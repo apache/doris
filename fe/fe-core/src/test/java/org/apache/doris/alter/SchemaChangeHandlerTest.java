@@ -2362,7 +2362,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             // A MODIFY PARTITION sends a storage policy to BE before it changes the partition metadata, so data may
             // already cool while the partitions show no policy.
             OlapTable changing = createBuildModeTable("sc_build_immediate_policy_changing");
-            Assertions.assertTrue(handler.reserveStoragePolicyChange(db.getId(), changing,
+            Assertions.assertTrue(handler.reserveStoragePolicyChange(db, changing, Lists.newArrayList("p1"),
                     "sc_build_immediate_policy"));
             try {
                 assertAddIndexRuns(changing, "ALTER TABLE test.sc_build_immediate_policy_changing ADD INDEX idx_v1"
@@ -2511,6 +2511,60 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                     + " because it has a storage policy or data in remote storage"), e.getMessage());
             Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
         } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testPartitionDropKeepsTableWideBuildAndPendingGuards() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        FeConstants.runningUnitTest = true;
+        try {
+            createDropIndexCooledPolicy();
+            String tableName = "sc_drop_build_policy_scope";
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, vi INT NULL, v1 STRING, v2 STRING, v3 STRING,"
+                    + " INDEX idx_v2 (v2) USING INVERTED, INDEX idx_v3 (v3) USING INVERTED) ENGINE=OLAP "
+                    + "DUPLICATE KEY(k1) PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (10),"
+                    + " PARTITION p2 VALUES LESS THAN (20)) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true')");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            String alter = "ALTER TABLE test." + tableName + " ";
+            String setP2 = alter + "MODIFY PARTITION (p2) SET ('storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "')";
+            alterTable(alter + "DROP INDEX idx_v2 PARTITION (p1)", connectContext);
+            IndexChangeJob drop = getIndexChangeJobs(tbl).get(0);
+            Assertions.assertTrue(drop.isPartitionIndexDrop(tbl));
+            expectException(alter + "MODIFY COLUMN vi BIGINT NULL",
+                    "has build index job, schema change is not allowed");
+
+            // A real BUILD of a different index on p1 still blocks a policy on p2, even with no pending builds.
+            runCommand("BUILD INDEX idx_v3 ON test." + tableName + " PARTITION (p1)");
+            IndexChangeJob build = getIndexChangeJobs(tbl).stream().filter(job -> !job.isPartitionIndexDrop(tbl))
+                    .findFirst().orElseThrow();
+            Assertions.assertTrue(build.getAlterInvertedIndexesInfo().startsWith("[ADD "));
+            Assertions.assertFalse(tbl.hasPendingIndexBuilds());
+            expectException(setP2, "while BUILD INDEX jobs on it have not finished");
+            build.cancel("test");
+
+            // Keep only p1 pending after a replay with no corresponding build job.
+            Index index = replayBuildImmediateAddIndex(db, tbl);
+            tbl.removePendingIndexBuilds(Lists.newArrayList(index.getIndexId()), tbl.getPartition("p2").getId());
+            Assertions.assertTrue(tbl.hasPendingIndexBuilds());
+            expectException(setP2, "while BUILD INDEX jobs on it have not finished");
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p2"));
+
+            tbl.removePendingIndexBuilds(Lists.newArrayList(index.getIndexId()), tbl.getPartition("p1").getId());
+            Assertions.assertFalse(tbl.hasPendingIndexBuilds());
+            Assertions.assertFalse(drop.isDone());
+            alterTable(setP2, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p2"));
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p1"));
+            drop.cancel("test");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
             Config.enable_storage_policy = enableStoragePolicy;
         }
     }

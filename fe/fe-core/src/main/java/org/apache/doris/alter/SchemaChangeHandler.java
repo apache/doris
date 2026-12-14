@@ -4454,9 +4454,8 @@ public class SchemaChangeHandler extends AlterHandler {
         checkCanSetStoragePolicy(db, olapTable, null, storagePolicy);
     }
 
-    // Throws if a storage policy is set on a partition with an unfinished DROP INDEX ... PARTITION job, since
-    // rowsets that cool before the job runs would keep the index. Jobs are matched by partition ID because a
-    // partition can be renamed while its job is unfinished.
+    // A partition DROP only conflicts with policies covering its partition. Match by ID across renames.
+    // Other index jobs and pending BUILD IMMEDIATE work still prevent a policy anywhere on the table.
     public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, Collection<String> partitionNames,
             String storagePolicy) throws DdlException {
         if (Strings.isNullOrEmpty(storagePolicy)) {
@@ -4476,18 +4475,25 @@ public class SchemaChangeHandler extends AlterHandler {
                     }
                 }
             }
-            if (partitionIds.isEmpty()) {
-                return;
-            }
+            boolean blocksTable = olapTable.hasPendingIndexBuilds();
             for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
-                if (indexChangeJob.getDbId() == db.getId() && indexChangeJob.getTableId() == olapTable.getId()
-                        && !indexChangeJob.isDone() && partitionIds.contains(indexChangeJob.getPartitionId())
-                        && indexChangeJob.isPartitionIndexDrop(olapTable)) {
+                if (indexChangeJob.getDbId() != db.getId() || indexChangeJob.getTableId() != olapTable.getId()
+                        || indexChangeJob.isDone()) {
+                    continue;
+                }
+                if (!indexChangeJob.isPartitionIndexDrop(olapTable)) {
+                    blocksTable = true;
+                } else if (partitionIds.contains(indexChangeJob.getPartitionId())) {
                     throw new DdlException("partition "
                             + olapTable.getPartition(indexChangeJob.getPartitionId()).getName() + " of table "
                             + olapTable.getName() + " has an unfinished DROP INDEX ... PARTITION job,"
                             + " please set the storage policy after it finishes.");
                 }
+            }
+            if (blocksTable) {
+                throw new DdlException("Can not set storage policy on table " + olapTable.getName()
+                        + " while BUILD INDEX jobs on it have not finished, because BUILD INDEX does not build rowsets"
+                        + " that cooled to remote storage; wait for them or cancel them first");
             }
         } finally {
             olapTable.readUnlock();
@@ -4497,13 +4503,14 @@ public class SchemaChangeHandler extends AlterHandler {
     // A MODIFY PARTITION that sets a storage policy sends it to BE before it changes the partition metadata. It
     // reserves the change under the table write lock, as BUILD IMMEDIATE takes that lock to pick its path and submit
     // its build jobs, so either the policy is rejected because build jobs exist or BUILD IMMEDIATE sees the change.
-    boolean reserveStoragePolicyChange(long dbId, OlapTable olapTable, String storagePolicy) throws DdlException {
+    boolean reserveStoragePolicyChange(Database db, OlapTable olapTable, Collection<String> partitionNames,
+            String storagePolicy) throws DdlException {
         if (Strings.isNullOrEmpty(storagePolicy)) {
             return false;
         }
         olapTable.writeLockOrDdlException();
         try {
-            checkNoIndexBuildBeforeStoragePolicy(dbId, olapTable, storagePolicy);
+            checkCanSetStoragePolicy(db, olapTable, partitionNames, storagePolicy);
             storagePolicyChanges.merge(olapTable.getId(), 1, Integer::sum);
         } finally {
             olapTable.writeUnlock();
@@ -4513,18 +4520,6 @@ public class SchemaChangeHandler extends AlterHandler {
 
     void releaseStoragePolicyChange(long tableId) {
         storagePolicyChanges.computeIfPresent(tableId, (id, count) -> count == 1 ? null : count - 1);
-    }
-
-    // BUILD INDEX builds only local rowsets, so data that cools before a build job reaches it stays unindexed while the
-    // job still finishes. Pending BUILD IMMEDIATE builds are jobs this master has yet to submit.
-    void checkNoIndexBuildBeforeStoragePolicy(long dbId, OlapTable olapTable, String storagePolicy)
-            throws DdlException {
-        if (!Strings.isNullOrEmpty(storagePolicy)
-                && (hasIndexChangeJobOnTable(dbId, olapTable.getId()) || olapTable.hasPendingIndexBuilds())) {
-            throw new DdlException("Can not set storage policy on table " + olapTable.getName()
-                    + " while BUILD INDEX jobs on it have not finished, because BUILD INDEX does not build rowsets"
-                    + " that cooled to remote storage; wait for them or cancel them first");
-        }
     }
 
     // schema change job is not allowed when index change job is running

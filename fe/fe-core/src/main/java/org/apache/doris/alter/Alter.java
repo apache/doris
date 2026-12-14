@@ -282,8 +282,6 @@ public class Alter {
             try {
                 ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable,
                         currentStoragePolicy);
-                ((SchemaChangeHandler) schemaChangeHandler).checkNoIndexBuildBeforeStoragePolicy(db.getId(),
-                        olapTable, currentStoragePolicy);
                 olapTable.setStoragePolicy(currentStoragePolicy);
             } finally {
                 olapTable.writeUnlock();
@@ -721,9 +719,7 @@ public class Alter {
                 checkModifyPartitionStoragePolicyResource(
                         olapTable, partitionNames, properties, clause.isTempPartition());
                 SchemaChangeHandler handler = (SchemaChangeHandler) schemaChangeHandler;
-                handler.checkCanSetStoragePolicy(db, olapTable, partitionNames,
-                        properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));
-                boolean reserved = handler.reserveStoragePolicyChange(db.getId(), olapTable,
+                boolean reserved = handler.reserveStoragePolicyChange(db, olapTable, partitionNames,
                         properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));
                 try {
                     handler.updatePartitionsProperties(db, tableName, partitionNames, properties);
