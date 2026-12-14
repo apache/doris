@@ -6841,24 +6841,28 @@ TEST(ParquetV2NativeDecoderTest, NestedBatchScratchEnforcesAggregateRetentionLim
 TEST(ParquetV2NativeDecoderTest, AggregateScratchKeepsLivePageAtRetentionLimit) {
     segment_v2::RowRanges ranges;
     tparquet::ColumnChunk chunk;
+    chunk.meta_data.codec = tparquet::CompressionCodec::UNCOMPRESSED;
     NativeFieldSchema field;
     MemoryBufferedReader stream(std::vector<uint8_t> {});
     ScalarColumnReader<false, false> reader(ranges, 1, chunk, nullptr, nullptr, nullptr);
     reader._chunk_reader = std::make_unique<ColumnChunkReader<false, false>>(
             &stream, &chunk, &field, nullptr, 1, nullptr, ParquetPageReadContext(false, ""));
+    ASSERT_TRUE(reader._chunk_reader->init().ok());
 
     constexpr size_t budget = 4UL << 20;
     constexpr size_t payload_size = 4186116;
     reader._chunk_reader->_reserve_decompress_buf(payload_size);
     reader._chunk_reader->_page_uses_decompress_buf = true;
     reader._chunk_reader->_active_decompress_bytes = payload_size;
-    reader._fixed_width_predicate_matches.reserve(4096);
+    // Decoder-owned idle scratch is released at the final aggregate-budget check.
+    reader._chunk_reader->_selected_dictionary_indices.reserve(4096);
     ASSERT_EQ(reader._chunk_reader->_decompress_buf_size, budget);
     ASSERT_GT(reader.retained_batch_scratch_bytes_for_test(), budget);
 
     for (int batch = 0; batch < 3; ++batch) {
         reader.release_batch_scratch(budget);
     }
+    EXPECT_EQ(reader._chunk_reader->_selected_dictionary_indices.capacity(), 0);
     EXPECT_EQ(reader.retained_batch_scratch_bytes_for_test(), budget);
     EXPECT_FALSE(reader._chunk_reader->_decompress_release_pending);
 }

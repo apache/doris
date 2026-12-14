@@ -30,6 +30,8 @@
 #include "core/column/column_nullable.h"
 #include "exec/runtime_filter/runtime_filter_wrapper.h"
 #include "runtime/thread_context.h"
+#include "testutil/test_config.h"
+#include "util/mem_info.h"
 
 namespace doris {
 namespace {
@@ -188,6 +190,45 @@ TEST(RuntimeInt32SetTest, FallsBackWhenBitmapExceedsQueryLimit) {
     tracker->set_limit(128 * 1024);
     EXPECT_EQ(probe(set, values, matches), expected);
     EXPECT_FALSE(set._bitmap.words);
+}
+
+TEST(RuntimeInt32SetTest, OptionalBitmapPreservesGcWaitAfterPressure) {
+    RuntimeInt32Set set(false);
+    for (int32_t key = 0; key < 128; ++key) {
+        set.insert(&key);
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-bitmap-pressure");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    const bool saved_wait_gc = memory.wait_gc();
+    Defer restore_wait([&] {
+        if (saved_wait_gc) {
+            memory.enable_wait_gc();
+        } else {
+            memory.disable_wait_gc();
+        }
+    });
+    memory.enable_wait_gc();
+
+    test::set_config(config::thread_wait_gc_max_milliseconds, 0);
+    std::array<int32_t, 128> values;
+    values.fill(1);
+    values.back() = 128;
+    std::array<uint8_t, 128> matches;
+    matches.fill(1);
+    auto expected = matches;
+    expected.back() = 0;
+    {
+        // Force the process check while leaving enough headroom in the query tracker.
+        const auto saved_limit = MemInfo::mem_limit();
+        MemInfo::set_mem_limit_for_test(1);
+        Defer restore_limit([&] { MemInfo::set_mem_limit_for_test(saved_limit); });
+        EXPECT_EQ(probe(set, values, matches), expected);
+    }
+    EXPECT_TRUE(memory.wait_gc());
+    EXPECT_FALSE(set._bitmap.words);
+    EXPECT_EQ(tracker->consumption(), 0);
 }
 
 TEST(RuntimeInt32SetTest, ProbeAfterInsertMergeAndClear) {

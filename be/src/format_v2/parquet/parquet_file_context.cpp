@@ -793,29 +793,33 @@ bool ParquetFileContext::is_local_file() const {
     return typeid_cast<const io::LocalFileReader*>(underlying) != nullptr;
 }
 
-std::optional<size_t> ParquetFileContext::local_read_ahead_budget(
-        const std::vector<ParquetPageCacheRange>& ranges) const {
+std::optional<ParquetLocalReadAhead> ParquetFileContext::local_read_ahead_budget(
+        const std::vector<ParquetPageCacheRange>& ranges, int64_t merge_read_slice_size) const {
     if (!is_local_file()) {
         return std::nullopt;
-    }
-    if (ranges.empty()) {
-        return 0;
     }
     const auto group_limit =
             static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
     const auto column_limit = static_cast<size_t>(std::max(0, config::parquet_column_max_buffer_mb))
                               << 20;
+    // Local streams bypass the merge reader but still honor its configured speculative I/O cap.
+    // Reads for an individual page can exceed the cap when the decoder needs the page in full.
+    const size_t slice_limit = merge_read_slice_size < 0 ? io::MergeRangeFileReader::READ_SLICE_SIZE
+                                                         : cast_set<size_t>(merge_read_slice_size);
+    const size_t max_per_column = std::min(column_limit, slice_limit);
+    ParquetLocalReadAhead budget {ranges.empty() ? 0 : group_limit, max_per_column};
     auto remaining = group_limit;
     for (const auto& range : ranges) {
-        const auto bytes = std::min(cast_set<size_t>(range.size), column_limit);
+        const auto bytes = std::min(cast_set<size_t>(range.size), max_per_column);
         if (bytes > remaining) {
             // Each leaf retains its buffer for the row group. Use demand reads for wide scans
             // so the first batch doesn't retain a chunk-sized buffer for every projected leaf.
-            return 0;
+            budget.remaining = 0;
+            break;
         }
         remaining -= bytes;
     }
-    return group_limit;
+    return budget;
 }
 
 bool ParquetFileContext::set_native_random_access_ranges(

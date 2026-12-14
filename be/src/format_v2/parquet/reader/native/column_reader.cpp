@@ -41,6 +41,7 @@
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
+#include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
 #include "format_v2/parquet/reader/native/level_decoder.h"
 #include "io/fs/tracing_file_reader.h"
@@ -785,10 +786,11 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
         // turn off prefetch data when using MergeRangeFileReader
         prefetch_buffer_size = 0;
     }
-    if (auto* remaining = options.local_read_ahead_remaining) {
+    if (auto* budget = options.local_read_ahead) {
         // Multiple readers can visit one leaf, so charge every actual stream against the budget.
-        prefetch_buffer_size = std::min(prefetch_buffer_size, *remaining);
-        *remaining -= prefetch_buffer_size;
+        prefetch_buffer_size =
+                std::min({prefetch_buffer_size, budget->max_per_column, budget->remaining});
+        budget->remaining -= prefetch_buffer_size;
     }
     _stream_reader = std::make_unique<io::BufferedFileStreamReader>(file, chunk_start, chunk_len,
                                                                     prefetch_buffer_size);

@@ -156,8 +156,17 @@ private:
         }
         uint64_t* data;
         try {
+            const bool wait_gc = memory.wait_gc();
+            // A hash probe can proceed under pressure. Preserve the scanner's GC wait for
+            // required allocations and never wait for it while holding the bitmap mutex.
+            memory.disable_wait_gc();
             ++enable_thread_catch_bad_alloc;
-            Defer restore_alloc_check {[] { --enable_thread_catch_bad_alloc; }};
+            Defer restore_alloc_check {[&] {
+                --enable_thread_catch_bad_alloc;
+                if (wait_gc) {
+                    memory.enable_wait_gc();
+                }
+            }};
             data = static_cast<uint64_t*>(Allocator<true>().alloc(bytes));
         } catch (const Exception& e) {
             // Other scanners can consume the available headroom after our initial check.

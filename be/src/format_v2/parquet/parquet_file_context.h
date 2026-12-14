@@ -49,6 +49,11 @@ struct NativeParquetPageIndex;
 class ParquetFileCrypto;
 class ParquetAdaptiveContext;
 
+struct ParquetLocalReadAhead {
+    size_t remaining;
+    size_t max_per_column;
+};
+
 // V2-owned footer/schema tree. Production planning and decoding consume this object directly;
 // Arrow metadata is intentionally not materialized from the serialized footer.
 class NativeParquetMetadata {
@@ -194,8 +199,8 @@ struct ParquetFileContext {
                                          int64_t merge_read_slice_size);
     // Only local execution readers share this read-ahead budget. Zero keeps page-sized reads.
     // The ranges come from validated physical chunks in the current projection.
-    std::optional<size_t> local_read_ahead_budget(
-            const std::vector<ParquetPageCacheRange>& ranges) const;
+    std::optional<ParquetLocalReadAhead> local_read_ahead_budget(
+            const std::vector<ParquetPageCacheRange>& ranges, int64_t merge_read_slice_size) const;
     bool is_local_file() const;
     const io::FileReaderSPtr& native_data_file() const {
         return native_row_group_file != nullptr ? native_row_group_file : native_file;

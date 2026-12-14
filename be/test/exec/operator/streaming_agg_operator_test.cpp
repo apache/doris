@@ -176,6 +176,9 @@ TEST_F(StreamingAggOperatorTest, AdjacentDecimalSumRunsCountAllBypassedInput) {
         EXPECT_EQ(local_state->_pre_aggregated_block->rows(), bypass ? 128 : 0);
         EXPECT_EQ(local_state->_get_hash_table_size(), bypass ? 0 : 128);
         EXPECT_EQ(local_state->_bypassed_input_rows, bypass ? 256 : 0);
+        if (bypass) {
+            EXPECT_EQ(local_state->_places.capacity(), 0);
+        }
 
         Block out;
         bool eos = false;

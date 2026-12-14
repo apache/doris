@@ -41,7 +41,6 @@
 #include "runtime/workload_management/io_context.h"
 #include "runtime/workload_management/memory_context.h"
 #include "runtime/workload_management/resource_context.h"
-#include "util/defer_op.h"
 
 namespace doris {
 class RuntimeState;
@@ -394,7 +393,6 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
     }
 
     uint32_t rows = (uint32_t)in_block->rows();
-    _places.resize(rows);
 
     if (_should_not_do_pre_agg(rows)) {
         // Compact runs can emit fewer rows than they received. None reached the hash table.
@@ -407,38 +405,12 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
             if (name == "sum" || name == "NullableV2(sum)") {
                 const auto starts = find_bigint_runs(*key_columns[0], rows);
                 if (!starts.empty()) {
-                    Arena arena;
-                    const auto stride =
-                            (p._total_size_of_aggregate_states + p._align_aggregate_states - 1) &
-                            ~(p._align_aggregate_states - 1);
-                    auto* states =
-                            arena.aligned_alloc(stride * starts.size(), p._align_aggregate_states);
-                    size_t constructed = 0;
-                    Defer destroy([&] {
-                        for (size_t group = 0; group < constructed; ++group) {
-                            _destroy_agg_status(states + stride * group);
-                        }
-                    });
-                    for (size_t group = 0; group < starts.size(); ++group) {
-                        auto* place = states + stride * group;
-                        RETURN_IF_ERROR(_create_agg_status(place));
-                        ++constructed;
-                        const auto end = group + 1 == starts.size() ? rows : starts[group + 1];
-                        std::fill(_places.data() + starts[group], _places.data() + end, place);
-                    }
-                    RETURN_IF_ERROR(evaluator->execute_batch_add(
-                            in_block, p._offsets_of_aggregate_states[0], _places.data(), arena));
                     auto key_column = key_columns[0]->clone_empty();
                     key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
                     auto values = evaluator->create_serialize_column();
                     values->reserve(starts.size());
-                    // Each aggregate state already occupies a fixed arena slot. Serialize it
-                    // directly to avoid an additional untracked pointer array.
-                    const auto offset = p._offsets_of_aggregate_states[0];
-                    for (size_t group = 0; group < starts.size(); ++group) {
-                        evaluator->serialize_without_key_to_column(states + stride * group + offset,
-                                                                   *values);
-                    }
+                    RETURN_IF_ERROR(
+                            evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
                     *out_block =
                             Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
                                     _probe_expr_ctxs[0]->root()->expr_name()},
@@ -515,6 +487,7 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
         }
         out_block->swap(Block(columns_with_schema));
     } else {
+        _places.resize(rows);
         bool need_agg = true;
         if (need_do_sort_limit != 1) {
             if (_use_simple_count) {
@@ -989,29 +962,33 @@ void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
         return;
     }
 
-    PaddedPODArray<uint8_t> group_ids;
-    std::array<uint32_t, MAX_COMPACT_STRING_GROUPS> first_rows;
-    const auto groups = compact_short_string_groups(key_columns, num_rows, group_ids, first_rows);
-    if (groups != 0) {
-        TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::compact_string_keys");
-        MutableColumns representatives;
-        ColumnRawPtrs representative_keys;
-        for (const auto* column : key_columns) {
-            auto compact = column->clone_empty();
-            for (size_t group = 0; group < groups; ++group) {
-                compact->insert_from(*column, first_rows[group]);
+    // End the optional row ID buffer's lifetime before the ordinary hash path allocates keys.
+    {
+        PaddedPODArray<uint8_t> group_ids;
+        std::array<uint32_t, MAX_COMPACT_STRING_GROUPS> first_rows;
+        const auto groups =
+                compact_short_string_groups(key_columns, num_rows, group_ids, first_rows);
+        if (groups != 0) {
+            TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::compact_string_keys");
+            MutableColumns representatives;
+            ColumnRawPtrs representative_keys;
+            for (const auto* column : key_columns) {
+                auto compact = column->clone_empty();
+                for (size_t group = 0; group < groups; ++group) {
+                    compact->insert_from(*column, first_rows[group]);
+                }
+                representative_keys.push_back(compact.get());
+                representatives.push_back(std::move(compact));
             }
-            representative_keys.push_back(compact.get());
-            representatives.push_back(std::move(compact));
+            std::array<AggregateDataPtr, MAX_COMPACT_STRING_GROUPS> representative_places;
+            _emplace_into_hash_table(representative_places.data(), representative_keys,
+                                     cast_set<uint32_t>(groups));
+            for (uint32_t row = 0; row < num_rows; ++row) {
+                places[row] = representative_places[group_ids[row]];
+            }
+            COUNTER_UPDATE(_hash_table_input_counter, num_rows - groups);
+            return;
         }
-        std::array<AggregateDataPtr, MAX_COMPACT_STRING_GROUPS> representative_places;
-        _emplace_into_hash_table(representative_places.data(), representative_keys,
-                                 cast_set<uint32_t>(groups));
-        for (uint32_t row = 0; row < num_rows; ++row) {
-            places[row] = representative_places[group_ids[row]];
-        }
-        COUNTER_UPDATE(_hash_table_input_counter, num_rows - groups);
-        return;
     }
 
     std::visit(Overload {[&](std::monostate& arg) -> void {

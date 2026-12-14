@@ -54,6 +54,7 @@ struct FileScanRequest;
 namespace doris::format::parquet {
 
 struct ParquetFileContext;
+struct ParquetLocalReadAhead;
 struct ParquetColumnSchema;
 struct ParquetPageCacheRange;
 struct ParquetScanRange;
@@ -315,7 +316,7 @@ private:
             const format::FileScanRequest& request,
             const std::vector<format::LocalColumnIndex>& physical_predicate_columns,
             int row_group_idx, const tparquet::RowGroup& row_group_metadata,
-            size_t* local_read_ahead_remaining);
+            ParquetLocalReadAhead* local_read_ahead);
 
     Status prefetch_current_row_group_columns(
             ParquetFileContext& file_context,

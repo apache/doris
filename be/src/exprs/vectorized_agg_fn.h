@@ -84,6 +84,10 @@ public:
     Status streaming_agg_serialize_to_column(Block* block, MutableColumnPtr& dst,
                                              const size_t num_rows, Arena& arena);
 
+    // Each start marks a nonempty contiguous run of rows for the same group.
+    Status streaming_agg_serialize_runs(Block* block, const IColumn::Selector& starts,
+                                        IColumn& dst);
+
     void add_range_single_place(int64_t partition_start, int64_t partition_end, int64_t frame_start,
                                 int64_t frame_end, AggregateDataPtr place, const IColumn** columns,
                                 Arena& arena, UInt8* use_null_result,

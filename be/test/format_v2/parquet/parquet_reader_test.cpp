@@ -6111,14 +6111,18 @@ TEST_F(NewParquetReaderTest, WideLocalFirstBlockReadsOnlyNeededPages) {
                                                       rows_per_group, writer.build()));
     PARQUET_THROW_NOT_OK(out->Close());
 
-    for (int projected : {2, columns}) {
-        SCOPED_TRACE(projected);
+    constexpr int small_slice = 64 << 10;
+    const std::array cases {std::pair {2, -1}, std::pair {columns, -1}, std::pair {2, small_slice}};
+    for (auto [projected, slice] : cases) {
+        SCOPED_TRACE(::testing::Message() << "columns=" << projected << ", slice=" << slice);
         io::FileReaderStats stats;
         auto io_ctx = std::make_shared<io::IOContext>();
         io_ctx->file_reader_stats = &stats;
         auto reader = create_reader(0, -1, nullptr, false, io_ctx);
         reader->set_batch_size(1);
-        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        TQueryOptions options;
+        options.__set_merge_read_slice_size(slice);
+        RuntimeState state {options, TQueryGlobals()};
         ASSERT_TRUE(reader->init(&state).ok());
         std::vector<format::ColumnDefinition> schema;
         ASSERT_TRUE(reader->get_schema(&schema).ok());
@@ -6144,7 +6148,9 @@ TEST_F(NewParquetReaderTest, WideLocalFirstBlockReadsOnlyNeededPages) {
             EXPECT_EQ(nullable_nested_column<ColumnInt32>(block, i).get_element(0), 42);
         }
         const size_t first_block_bytes = stats.read_bytes - before;
-        if (projected == columns) {
+        if (slice > 0) {
+            EXPECT_LE(first_block_bytes, static_cast<size_t>(projected * slice));
+        } else if (projected == columns) {
             // A wide projection needs one page per leaf for this batch, not eight whole chunks.
             RecordProperty("wide_first_block_read_bytes", std::to_string(first_block_bytes));
             RecordProperty("wide_first_block_peak_memory_bytes", std::to_string(peak_memory_bytes));
