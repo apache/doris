@@ -676,13 +676,18 @@ bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* o
         }
     }
 
-    // A linked schema change keeps the old segments, which have no file for a newly added ANN index.
-    const TabletIndex* new_ann_index = new_schema->ann_index(column_new);
-    const TabletIndex* old_ann_index = old_schema->ann_index(column_old);
-    if ((new_ann_index == nullptr) != (old_ann_index == nullptr)) {
-        return true;
-    }
-    return new_ann_index != nullptr && !new_ann_index->is_same_except_id(old_ann_index);
+    // Linked old segments keep their index data, so a changed ANN or NGRAM_BF index needs a rewrite.
+    // NGRAM_BF is compared on its own because replacing a column's BLOOMFILTER index with an NGRAM_BF
+    // index in one ALTER, or the reverse, keeps is_bf_column set.
+    auto index_changed = [](const TabletIndex* new_index, const TabletIndex* old_index) {
+        if (new_index == nullptr || old_index == nullptr) {
+            return new_index != old_index;
+        }
+        return !new_index->is_same_except_id(old_index);
+    };
+    return index_changed(new_schema->ann_index(column_new), old_schema->ann_index(column_old)) ||
+           index_changed(new_schema->get_ngram_bf_index(column_new.unique_id()),
+                         old_schema->get_ngram_bf_index(column_old.unique_id()));
 }
 
 MutableColumnPtr create_variant_binary_column() {
