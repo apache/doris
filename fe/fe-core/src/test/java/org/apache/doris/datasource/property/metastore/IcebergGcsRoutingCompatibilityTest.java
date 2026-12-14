@@ -57,7 +57,7 @@ class IcebergGcsRoutingCompatibilityTest {
 
     @ParameterizedTest
     @MethodSource("nativeStorageModes")
-    void preservesSdkStorageOptionsIndependentlyOfRestAuthentication(String key, String value, boolean nativeStorage) {
+    void preservesSdkStorageOptionsIndependentlyOfRestAuthentication(String key, String value) {
         for (boolean rest : new boolean[] {true, false}) {
             String[] ioKeys = rest ? new String[] {"", "io-impl", "iceberg.rest.io-impl"}
                     : new String[] {"io-impl"};
@@ -87,30 +87,33 @@ class IcebergGcsRoutingCompatibilityTest {
                 Configuration conf = new Configuration(false);
                 conf.set("fs.gs.impl", "example.GcsFileSystem");
                 properties.toFileIOProperties(ImmutableList.of(), options, conf);
-                String expected = nativeStorage ? (ioKey.isEmpty() ? null : RESOLVER) : HADOOP_GCS_RESOLVER;
-                Assertions.assertEquals(expected, options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + ioKey);
+                // Unset REST choices await server defaults; explicit resolvers preserve deferred scope selection.
+                Assertions.assertEquals(rest && ioKey.isEmpty() ? null : HADOOP_GCS_RESOLVER,
+                        options.get(CatalogProperties.FILE_IO_IMPL),
+                        key + ": " + ioKey);
+                Assertions.assertEquals(value, options.get(key));
             }
         }
     }
 
     private static Stream<Arguments> nativeStorageModes() {
         return Stream.of(
-                Arguments.of("gcs.oauth2.token", "synthetic-token", true),
-                Arguments.of("gcs.oauth2.token", "", true),
-                Arguments.of("gcs.oauth2.token", null, false),
-                Arguments.of("gcs.no-auth", "true", true),
-                Arguments.of("gcs.no-auth", "TRUE", true),
-                Arguments.of("gcs.no-auth", " true ", true),
-                Arguments.of("gcs.no-auth", "false", true),
-                Arguments.of("gcs.no-auth", null, false),
-                Arguments.of("gcs.impersonate.service-account", "identity@example.invalid", true),
-                Arguments.of("gcs.impersonate.service-account", "", true),
-                Arguments.of("gcs.impersonate.service-account", null, false),
-                Arguments.of("gcs.oauth2.token-expires-at", "1700000000000", true),
-                Arguments.of("gcs.oauth2.refresh-credentials-endpoint", "https://catalog.example.com/refresh", true),
-                Arguments.of("gcs.project-id", "test-project", true),
-                Arguments.of("gcs.client-lib-token", "client-tag", true),
-                Arguments.of("gcp.auth.credentials-json", "{\"type\":\"service_account\"}", false));
+                Arguments.of("gcs.oauth2.token", "synthetic-token"),
+                Arguments.of("gcs.oauth2.token", ""),
+                Arguments.of("gcs.oauth2.token", null),
+                Arguments.of("gcs.no-auth", "true"),
+                Arguments.of("gcs.no-auth", "TRUE"),
+                Arguments.of("gcs.no-auth", " true "),
+                Arguments.of("gcs.no-auth", "false"),
+                Arguments.of("gcs.no-auth", null),
+                Arguments.of("gcs.impersonate.service-account", "identity@example.invalid"),
+                Arguments.of("gcs.impersonate.service-account", ""),
+                Arguments.of("gcs.impersonate.service-account", null),
+                Arguments.of("gcs.oauth2.token-expires-at", "1700000000000"),
+                Arguments.of("gcs.oauth2.refresh-credentials-endpoint", "https://catalog.example.com/refresh"),
+                Arguments.of("gcs.project-id", "test-project"),
+                Arguments.of("gcs.client-lib-token", "client-tag"),
+                Arguments.of("gcp.auth.credentials-json", "{\"type\":\"service_account\"}"));
     }
 
     @ParameterizedTest
@@ -126,7 +129,7 @@ class IcebergGcsRoutingCompatibilityTest {
         Map<String, String> options = new HashMap<>(raw);
         options.putAll(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        Assertions.assertEquals(RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+        Assertions.assertEquals(HADOOP_GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     @Test
@@ -152,7 +155,7 @@ class IcebergGcsRoutingCompatibilityTest {
             properties.toFileIOProperties(ImmutableList.of(StorageProperties.createPrimary(raw)), options, conf);
             Assertions.assertEquals("test-access-key", conf.get("fs.s3a.access.key"));
             Assertions.assertFalse(raw.containsKey("fs.gs.impl"));
-            Assertions.assertEquals(HADOOP_GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+            Assertions.assertNull(options.get(CatalogProperties.FILE_IO_IMPL));
         } finally {
             Config.hadoop_config_dir = previousDirectory;
         }
