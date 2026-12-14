@@ -32,6 +32,7 @@ import org.testcontainers.utility.DockerImageName;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Set;
 
@@ -57,6 +58,17 @@ class PostgresCatalogIdentityITCase {
             statement.execute(
                     "CREATE TABLE cdc_catalog_scope.catalog_identity "
                             + "(id INT PRIMARY KEY, scoped_value TEXT)");
+            try (ResultSet tables =
+                            connection.getMetaData()
+                                    .getTables(null, "public", "catalog_identity", new String[] {"TABLE"});
+                    ResultSet columns =
+                            connection.getMetaData()
+                                    .getColumns(null, "public", "catalog_identity", "id")) {
+                assertThat(tables.next()).isTrue();
+                assertThat(tables.getString("TABLE_CAT")).isEqualTo(POSTGRES.getDatabaseName());
+                assertThat(columns.next()).isTrue();
+                assertThat(columns.getString("TABLE_CAT")).isEqualTo(POSTGRES.getDatabaseName());
+            }
         }
         PostgresConnectorConfig config =
                 new PostgresConnectorConfig(
@@ -76,7 +88,7 @@ class PostgresCatalogIdentityITCase {
                         registry ->
                                 PostgresValueConverter.of(config, StandardCharsets.UTF_8, registry),
                         PostgresConnection.CONNECTION_GENERAL)) {
-            for (String catalog : new String[] {null, POSTGRES.getDatabaseName()}) {
+            for (String catalog : new String[] {null, POSTGRES.getDatabaseName(), "cdc_database_alias"}) {
                 assertThat(
                                 connection.readTableNames(
                                         catalog, "public", "catalog_identity", new String[] {"TABLE"}))
