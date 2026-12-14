@@ -20,8 +20,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <vector>
 
+#include "core/custom_allocator.h"
 #include "exec/common/join_op_utils.h"
 
 namespace doris {
@@ -34,7 +34,7 @@ inline bool use_dense_asof_grouping(size_t rows, uint32_t bucket_size) {
 }
 
 template <typename Key>
-uint32_t find_asof_group(uint32_t head, const std::vector<AsofKeyLink>& links,
+uint32_t find_asof_group(uint32_t head, const DorisVector<AsofKeyLink>& links,
                          const Key* build_keys, const Key& key) {
     while (head != 0) {
         const auto& link = links[head - 1];
@@ -51,8 +51,8 @@ uint32_t find_asof_group(uint32_t head, const std::vector<AsofKeyLink>& links,
 template <bool DirectMapping, typename Key, typename IntType, typename ReadValue>
 void build_asof_groups(const Key* keys, std::span<const uint32_t> buckets,
                        std::span<uint32_t> heads, bool keep_null_key, const uint8_t* time_nulls,
-                       ReadValue read_value, std::vector<AsofIndexGroup<IntType>>& groups,
-                       std::vector<AsofKeyLink>& links) {
+                       ReadValue read_value, AsofIndexGroups<IntType>& groups,
+                       DorisVector<AsofKeyLink>& links) {
     const auto null_bucket = static_cast<uint32_t>(heads.size() - 1);
     const auto last = static_cast<uint32_t>(buckets.size() - 1);
     if constexpr (DirectMapping) {
@@ -105,6 +105,20 @@ void build_asof_groups(const Key* keys, std::span<const uint32_t> buckets,
             groups[id - 1].add_row(read_value(row), row);
         }
     }
+}
+
+// Account for retained capacity as we finalize each group. For example, a
+// group with only NULL times occupies a group slot but has no search arrays.
+template <typename IntType>
+size_t finalize_asof_groups(AsofIndexGroups<IntType>& groups,
+                            const DorisVector<AsofKeyLink>& links) {
+    auto bytes = [](const auto& v) { return v.capacity() * sizeof(v[0]); };
+    size_t retained = bytes(groups) + bytes(links);
+    for (auto& group : groups) {
+        group.sort_and_finalize();
+        retained += bytes(group.entries) + bytes(group.asof_values) + bytes(group.row_indexes);
+    }
+    return retained;
 }
 
 } // namespace doris

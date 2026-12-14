@@ -381,8 +381,7 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
         } else {
             const auto& data = typed_col->get_data();
             using IntType = typename AsofColumnIntType<ColType>::type;
-            auto& groups = _shared_state->asof_index_groups
-                                   .emplace<std::vector<AsofIndexGroup<IntType>>>();
+            auto& groups = _shared_state->asof_index_groups.emplace<AsofIndexGroups<IntType>>();
             auto build_groups = [&](auto& ctx) {
                 auto& table = *ctx.hash_table;
                 using Table = std::remove_reference_t<decltype(table)>;
@@ -401,9 +400,9 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
                     Overload {[](std::monostate&) { DORIS_CHECK(false); }, std::move(build_groups)},
                     _shared_state->hash_table_variant_vector.front()->method_variant);
             SCOPED_TIMER(_asof_index_sort_timer);
-            for (auto& group : groups) {
-                group.sort_and_finalize();
-            }
+            const size_t index_bytes = finalize_asof_groups(groups, _shared_state->asof_key_links);
+            COUNTER_UPDATE(_hash_table_memory_usage, index_bytes);
+            COUNTER_UPDATE(_memory_used_counter, index_bytes);
         }
     });
 
