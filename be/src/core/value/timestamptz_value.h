@@ -33,6 +33,41 @@ struct StringRef;
 
 struct CastParameters;
 
+// Split a timestamp in the Doris datetime range into UTC seconds and microseconds.
+inline bool epoch_micros_to_utc_civil(int64_t micros, cctz::civil_second* civil,
+                                      uint32_t* fraction) {
+    constexpr int64_t MICROS_PER_SECOND = 1'000'000;
+    int64_t seconds = micros / MICROS_PER_SECOND;
+    int64_t micros_fraction = micros % MICROS_PER_SECOND;
+    if (micros_fraction < 0) {
+        --seconds;
+        micros_fraction += MICROS_PER_SECOND;
+    }
+    const auto utc = cctz::utc_time_zone()
+                             .lookup(cctz::time_point<cctz::seconds>(cctz::seconds(seconds)))
+                             .cs;
+    if (utc.year() < 1 || utc.year() > 9999) {
+        return false;
+    }
+    *civil = utc;
+    *fraction = static_cast<uint32_t>(micros_fraction);
+    return true;
+}
+
+inline bool datetime_v2_from_epoch_micros(int64_t micros,
+                                          DateV2Value<DateTimeV2ValueType>* result) {
+    cctz::civil_second civil;
+    uint32_t fraction = 0;
+    if (!epoch_micros_to_utc_civil(micros, &civil, &fraction)) {
+        return false;
+    }
+    result->unchecked_set_time(
+            static_cast<uint16_t>(civil.year()), static_cast<uint8_t>(civil.month()),
+            static_cast<uint8_t>(civil.day()), static_cast<uint8_t>(civil.hour()),
+            static_cast<uint8_t>(civil.minute()), static_cast<uint8_t>(civil.second()), fraction);
+    return true;
+}
+
 // TIMESTAMPTZ can be understood as a DATETIME type with timezone conversion functionality.
 // Doris automatically handles timezone conversions internally.
 // The storage format of TIMESTAMPTZ is the same as DATETIMEV2, both are 8-byte integers

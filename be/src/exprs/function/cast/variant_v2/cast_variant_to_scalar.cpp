@@ -37,6 +37,7 @@
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -69,7 +70,10 @@ enum GroupIndex : size_t {
     TIMESTAMP_TZ_GROUP = TIMESTAMP_NANOS_GROUP + 1,
     STRING_GROUP = TIMESTAMP_TZ_GROUP + 1,
     UUID_GROUP = STRING_GROUP + 1,
-    GROUP_COUNT = UUID_GROUP + 1,
+    LARGEINT_GROUP = UUID_GROUP + 1,
+    JSONB_GROUP = LARGEINT_GROUP + 1,
+    UTC_NANOS_GROUP = JSONB_GROUP + 1,
+    GROUP_COUNT = UTC_NANOS_GROUP + 1,
 };
 
 struct ScalarGroup {
@@ -90,19 +94,18 @@ ScalarGroup& initialize_group(ScalarGroups& groups, size_t index, TypeFactory&& 
     return group;
 }
 
-void append_invalid(ScalarGroups& groups, size_t row) {
-    groups[INVALID_GROUP].source_rows.push_back(row);
+template <typename Type, typename Column = typename Type::ColumnType, typename Value>
+void append_value(ScalarGroups& groups, size_t index, size_t row, Value value) {
+    auto& group = initialize_group(groups, index, []() -> const DataTypePtr& {
+        static const DataTypePtr type = std::make_shared<Type>();
+        return type;
+    });
+    assert_cast<Column&>(*group.values).insert_value(value);
+    group.source_rows.push_back(row);
 }
 
-std::pair<int64_t, uint32_t> split_epoch_micros(int64_t micros) {
-    constexpr int64_t MICROS_PER_SECOND = 1'000'000;
-    int64_t seconds = micros / MICROS_PER_SECOND;
-    int64_t fraction = micros % MICROS_PER_SECOND;
-    if (fraction < 0) {
-        --seconds;
-        fraction += MICROS_PER_SECOND;
-    }
-    return {seconds, static_cast<uint32_t>(fraction)};
+void append_invalid(ScalarGroups& groups, size_t row) {
+    groups[INVALID_GROUP].source_rows.push_back(row);
 }
 
 int64_t nanos_to_micros(int64_t nanos) {
@@ -113,50 +116,23 @@ int64_t nanos_to_micros(int64_t nanos) {
     return micros;
 }
 
-bool epoch_micros_to_civil(int64_t micros, cctz::civil_second* civil, uint32_t* fraction) {
-    const auto [seconds, micros_fraction] = split_epoch_micros(micros);
-    const auto lookup =
-            cctz::utc_time_zone().lookup(cctz::time_point<cctz::seconds>(cctz::seconds(seconds)));
-    if (lookup.cs.year() < 1 || lookup.cs.year() > 9999) {
-        return false;
-    }
-    *civil = lookup.cs;
-    *fraction = micros_fraction;
-    return true;
-}
-
-void append_bool(ScalarGroups& groups, size_t row, bool value) {
-    auto& group =
-            initialize_group(groups, BOOL_GROUP, [] { return std::make_shared<DataTypeBool>(); });
-    assert_cast<ColumnUInt8&>(*group.values).insert_value(value);
-    group.source_rows.push_back(row);
-}
-
-void append_int(ScalarGroups& groups, size_t row, int64_t value) {
-    auto& group =
-            initialize_group(groups, INT_GROUP, [] { return std::make_shared<DataTypeInt64>(); });
-    assert_cast<ColumnInt64&>(*group.values).insert_value(value);
-    group.source_rows.push_back(row);
-}
-
-void append_float(ScalarGroups& groups, size_t row, float value) {
-    auto& group = initialize_group(groups, FLOAT_GROUP,
-                                   [] { return std::make_shared<DataTypeFloat32>(); });
-    assert_cast<ColumnFloat32&>(*group.values).insert_value(value);
-    group.source_rows.push_back(row);
-}
-
-void append_double(ScalarGroups& groups, size_t row, double value) {
-    auto& group = initialize_group(groups, DOUBLE_GROUP,
-                                   [] { return std::make_shared<DataTypeFloat64>(); });
-    assert_cast<ColumnFloat64&>(*group.values).insert_value(value);
-    group.source_rows.push_back(row);
-}
-
+template <bool Declared>
 void append_decimal(ScalarGroups& groups, size_t row, VariantDecimal value) {
     if (value.scale >= DECIMAL_SCALE_COUNT) {
         append_invalid(groups, row);
         return;
+    }
+    if constexpr (Declared) {
+        if (value.width == 16 && value.scale == 0) {
+            append_value<DataTypeInt128>(groups, LARGEINT_GROUP, row, value.unscaled);
+            return;
+        }
+        const auto limit =
+                DataTypeDecimal128::get_max_digits_number(DataTypeDecimal128::max_precision());
+        if (value.unscaled < -limit || value.unscaled > limit) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT,
+                            "Variant decimal value cannot be represented at scale {}", value.scale);
+        }
     }
     const size_t index = DECIMAL_GROUP_BEGIN + value.scale;
     auto& group = initialize_group(groups, index, [scale = value.scale] {
@@ -166,11 +142,10 @@ void append_decimal(ScalarGroups& groups, size_t row, VariantDecimal value) {
     group.source_rows.push_back(row);
 }
 
-void append_date(ScalarGroups& groups, size_t row, int32_t days_since_epoch) {
+bool append_date(ScalarGroups& groups, size_t row, int32_t days_since_epoch) {
     const cctz::civil_day civil = cctz::civil_day(1970, 1, 1) + days_since_epoch;
     if (civil.year() < 1 || civil.year() > 9999) {
-        append_invalid(groups, row);
-        return;
+        return false;
     }
     DateV2Value<DateV2ValueType> value;
     value.unchecked_set_time(static_cast<uint16_t>(civil.year()),
@@ -180,41 +155,31 @@ void append_date(ScalarGroups& groups, size_t row, int32_t days_since_epoch) {
             initialize_group(groups, DATE_GROUP, [] { return std::make_shared<DataTypeDateV2>(); });
     assert_cast<ColumnDateV2&>(*group.values).insert_value(value);
     group.source_rows.push_back(row);
+    return true;
 }
 
-void append_timestamp(ScalarGroups& groups, size_t row, int64_t micros, bool utc_adjusted) {
-    cctz::civil_second civil;
-    uint32_t fraction = 0;
-    if (!epoch_micros_to_civil(micros, &civil, &fraction)) {
-        append_invalid(groups, row);
-        return;
+bool append_timestamp(ScalarGroups& groups, size_t row, int64_t micros, bool utc_adjusted,
+                      bool utc_nanos = false) {
+    DateV2Value<DateTimeV2ValueType> value;
+    if (!datetime_v2_from_epoch_micros(micros, &value)) {
+        return false;
     }
     if (utc_adjusted) {
-        TimestampTzValue value;
-        value.unchecked_set_time(
-                static_cast<uint16_t>(civil.year()), static_cast<uint8_t>(civil.month()),
-                static_cast<uint8_t>(civil.day()), static_cast<uint8_t>(civil.hour()),
-                static_cast<uint8_t>(civil.minute()), static_cast<uint8_t>(civil.second()),
-                fraction);
-        auto& group = initialize_group(groups, TIMESTAMP_TZ_GROUP,
+        auto& group = initialize_group(groups, utc_nanos ? UTC_NANOS_GROUP : TIMESTAMP_TZ_GROUP,
                                        [] { return std::make_shared<DataTypeTimeStampTz>(6); });
-        assert_cast<ColumnTimeStampTz&>(*group.values).insert_value(value);
+        assert_cast<ColumnTimeStampTz&>(*group.values).insert_value(TimestampTzValue(value));
         group.source_rows.push_back(row);
-        return;
+        return true;
     }
-    DateV2Value<DateTimeV2ValueType> value;
-    value.unchecked_set_time(
-            static_cast<uint16_t>(civil.year()), static_cast<uint8_t>(civil.month()),
-            static_cast<uint8_t>(civil.day()), static_cast<uint8_t>(civil.hour()),
-            static_cast<uint8_t>(civil.minute()), static_cast<uint8_t>(civil.second()), fraction);
     auto& group = initialize_group(groups, TIMESTAMP_NTZ_GROUP,
                                    [] { return std::make_shared<DataTypeDateTimeV2>(6); });
     assert_cast<ColumnDateTimeV2&>(*group.values).insert_value(value);
     group.source_rows.push_back(row);
+    return true;
 }
 
 void append_timestamp_nanos(FunctionContext* context, ScalarGroups& groups, size_t row,
-                            int64_t nanos, bool utc_adjusted) {
+                            int64_t nanos, bool utc_adjusted, bool declared = false) {
     if (utc_adjusted) {
         DORIS_CHECK(context != nullptr);
         DORIS_CHECK(context->state() != nullptr);
@@ -230,8 +195,9 @@ void append_timestamp_nanos(FunctionContext* context, ScalarGroups& groups, size
         }
         nanos = static_cast<int64_t>(local_nanos);
     }
-    auto& group = initialize_group(groups, TIMESTAMP_NANOS_GROUP,
-                                   [] { return std::make_shared<DataTypeTimeStampNs>(); });
+    auto& group = initialize_group(
+            groups, declared && utc_adjusted ? UTC_NANOS_GROUP : TIMESTAMP_NANOS_GROUP,
+            [] { return std::make_shared<DataTypeTimeStampNs>(); });
     assert_cast<ColumnTimeStampNs&>(*group.values).insert_value(TimeStampNsValue(nanos));
     group.source_rows.push_back(row);
 }
@@ -260,117 +226,199 @@ void append_timestamp_nanos_string(FunctionContext* context, ScalarGroups& group
     append_string(groups, row, StringRef(text.data(), text.size()));
 }
 
+template <bool Declared = false>
 void classify_value(FunctionContext* context, ScalarGroups& groups, size_t row, VariantRef value,
-                    PrimitiveType target_primitive, bool forced_null) {
+                    PrimitiveType target_primitive, bool forced_null,
+                    AppendVariantJsonb append_jsonb = nullptr) {
     if (forced_null) {
         append_invalid(groups, row);
         return;
     }
-    switch (value.basic_type()) {
-    case VariantBasicType::SHORT_STRING:
+    const auto basic = value.basic_type();
+    const auto id = basic == VariantBasicType::PRIMITIVE ? value.primitive_id()
+                                                         : VariantPrimitiveId::NULL_VALUE;
+    if (basic == VariantBasicType::PRIMITIVE && id == VariantPrimitiveId::NULL_VALUE) {
+        append_invalid(groups, row);
+        return;
+    }
+    const auto append_as_jsonb = [&] {
+        auto& group = initialize_group(groups, JSONB_GROUP,
+                                       [] { return std::make_shared<DataTypeJsonb>(); });
+        append_jsonb(value, group.values.get());
+        group.source_rows.push_back(row);
+    };
+    const bool accepts_jsonb = is_string_type(target_primitive) || target_primitive == TYPE_JSONB;
+    const auto append_unsupported = [&] {
+        if constexpr (Declared) {
+            if (accepts_jsonb) {
+                append_as_jsonb();
+                return;
+            }
+            static_cast<void>(value.value_size());
+        }
+        append_invalid(groups, row);
+    };
+    const auto append_out_of_range = [&] {
+        if constexpr (Declared) {
+            append_as_jsonb();
+        } else {
+            append_invalid(groups, row);
+        }
+    };
+    if constexpr (Declared) {
+        if (target_primitive == TYPE_JSONB) {
+            append_as_jsonb();
+            return;
+        }
+    }
+    if (basic == VariantBasicType::SHORT_STRING || id == VariantPrimitiveId::STRING) {
         append_string(groups, row, value.get_string());
         return;
-    case VariantBasicType::OBJECT:
-    case VariantBasicType::ARRAY:
-        append_invalid(groups, row);
-        return;
-    case VariantBasicType::PRIMITIVE:
-        break;
     }
-
-    switch (value.primitive_id()) {
-    case VariantPrimitiveId::NULL_VALUE:
+    if constexpr (Declared) {
+        if (target_primitive == TYPE_IPV4 || target_primitive == TYPE_IPV6) {
+            static_cast<void>(value.value_size());
+            append_invalid(groups, row);
+            return;
+        }
+    }
+    if (basic == VariantBasicType::OBJECT || basic == VariantBasicType::ARRAY) {
+        append_unsupported();
+        return;
+    }
+    switch (id) {
     case VariantPrimitiveId::BINARY:
     case VariantPrimitiveId::TIME_NTZ_MICROS:
-        append_invalid(groups, row);
+        append_unsupported();
         return;
-    case VariantPrimitiveId::UUID: {
-        auto& group = initialize_group(groups, UUID_GROUP,
-                                       [] { return std::make_shared<DataTypeUUID>(); });
-        assert_cast<ColumnUUID&>(*group.values)
-                .insert_value(UUIDValue::from_big_endian(value.get_uuid().data()));
-        group.source_rows.push_back(row);
+    case VariantPrimitiveId::UUID:
+        append_value<DataTypeUUID, ColumnUUID>(groups, UUID_GROUP, row,
+                                               UUIDValue::from_big_endian(value.get_uuid().data()));
         return;
-    }
     case VariantPrimitiveId::TRUE_VALUE:
-        append_bool(groups, row, true);
+        append_value<DataTypeBool>(groups, BOOL_GROUP, row, true);
         return;
     case VariantPrimitiveId::FALSE_VALUE:
-        append_bool(groups, row, false);
+        append_value<DataTypeBool>(groups, BOOL_GROUP, row, false);
         return;
     case VariantPrimitiveId::INT8:
     case VariantPrimitiveId::INT16:
     case VariantPrimitiveId::INT32:
     case VariantPrimitiveId::INT64:
-        append_int(groups, row, value.get_int());
+        append_value<DataTypeInt64>(groups, INT_GROUP, row, value.get_int());
         return;
     case VariantPrimitiveId::FLOAT:
-        append_float(groups, row, value.get_float());
+        append_value<DataTypeFloat32>(groups, FLOAT_GROUP, row, value.get_float());
         return;
     case VariantPrimitiveId::DOUBLE:
-        append_double(groups, row, value.get_double());
+        append_value<DataTypeFloat64>(groups, DOUBLE_GROUP, row, value.get_double());
         return;
     case VariantPrimitiveId::DECIMAL4:
     case VariantPrimitiveId::DECIMAL8:
     case VariantPrimitiveId::DECIMAL16:
-        append_decimal(groups, row, value.get_decimal());
+        append_decimal<Declared>(groups, row, value.get_decimal());
         return;
     case VariantPrimitiveId::DATE:
-        append_date(groups, row, value.get_date());
+        if (!append_date(groups, row, value.get_date())) {
+            append_out_of_range();
+        }
         return;
     case VariantPrimitiveId::TIMESTAMP_MICROS:
-        append_timestamp(groups, row, value.get_timestamp_micros(), true);
+        if (!append_timestamp(groups, row, value.get_timestamp_micros(), true)) {
+            append_out_of_range();
+        }
         return;
     case VariantPrimitiveId::TIMESTAMP_NTZ_MICROS:
-        append_timestamp(groups, row, value.get_timestamp_ntz_micros(), false);
+        if (!append_timestamp(groups, row, value.get_timestamp_ntz_micros(), false)) {
+            append_out_of_range();
+        }
         return;
     case VariantPrimitiveId::TIMESTAMP_NANOS:
-        if (target_primitive == TYPE_STRING) {
+        // Storage preserves the encoded UTC offset when formatting strings.
+        if (Declared && accepts_jsonb) {
+            append_as_jsonb();
+            return;
+        }
+        if (!Declared && target_primitive == TYPE_STRING) {
             append_timestamp_nanos_string(context, groups, row, value.get_timestamp_nanos(), true);
             return;
         }
         if (target_primitive == TYPE_TIMESTAMP_NS) {
-            append_timestamp_nanos(context, groups, row, value.get_timestamp_nanos(), true);
+            append_timestamp_nanos(context, groups, row, value.get_timestamp_nanos(), true,
+                                   Declared);
             return;
         }
-        append_timestamp(groups, row, nanos_to_micros(value.get_timestamp_nanos()), true);
+        if (!append_timestamp(groups, row, nanos_to_micros(value.get_timestamp_nanos()), true,
+                              Declared)) {
+            append_out_of_range();
+        }
         return;
     case VariantPrimitiveId::TIMESTAMP_NTZ_NANOS:
-        if (target_primitive == TYPE_STRING) {
+        // The storage cast rounds to the declared precision from all nine digits.
+        if (!Declared && target_primitive == TYPE_STRING) {
             append_timestamp_nanos_string(context, groups, row, value.get_timestamp_ntz_nanos(),
                                           false);
             return;
         }
-        if (target_primitive == TYPE_TIMESTAMP_NS) {
+        if (Declared || target_primitive == TYPE_TIMESTAMP_NS) {
             append_timestamp_nanos(context, groups, row, value.get_timestamp_ntz_nanos(), false);
             return;
         }
-        append_timestamp(groups, row, nanos_to_micros(value.get_timestamp_ntz_nanos()), false);
+        if (!append_timestamp(groups, row, nanos_to_micros(value.get_timestamp_ntz_nanos()),
+                              false)) {
+            append_out_of_range();
+        }
         return;
+    case VariantPrimitiveId::NULL_VALUE:
     case VariantPrimitiveId::STRING:
-        append_string(groups, row, value.get_string());
-        return;
+        break;
     }
     throw Exception(ErrorCode::CORRUPTION, "Unknown Variant primitive id");
 }
 
+bool missing_cast_kernel(const Status& status, const IDataType& source, const IDataType& target) {
+    // The existing CAST wrappers report missing kernels through two generic status codes.
+    // Match those diagnostics at the single-group boundary and propagate actual execution errors.
+    if (status.is<ErrorCode::RUNTIME_ERROR>()) {
+        return status.msg().starts_with("not support  NonStrictMode: from ") &&
+               status.msg().ends_with(fmt::format(" cast to {} ", target.get_name()));
+    }
+    if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
+        const auto& message = status.msg();
+        return (message.starts_with("CAST AS ") &&
+                message.ends_with(fmt::format(" not supported {}", source.get_name()))) ||
+               message == fmt::format("Conversion from {} to {} is not supported",
+                                      source.get_name(), target.get_name());
+    }
+    return false;
+}
+
+enum class ScalarCastMode { SQL, DECLARED, DECLARED_UTC_NANOS };
+
 Status execute_non_strict_scalar_cast(FunctionContext* context, const ColumnPtr& source,
                                       const DataTypePtr& source_type,
-                                      const DataTypePtr& target_type, const char* source_name,
-                                      size_t rows, ColumnPtr* output) {
+                                      const DataTypePtr& nullable_target, const char* source_name,
+                                      size_t rows, ColumnPtr* output,
+                                      ScalarCastMode mode = ScalarCastMode::SQL) {
+    const bool declared = mode == ScalarCastMode::DECLARED;
     if (context == nullptr) {
         return Status::InternalError("Variant V2 scalar CAST requires a FunctionContext");
     }
-    auto cast_context = context->clone();
-    cast_context->set_enable_strict_mode(false);
-    const DataTypePtr nullable_target = make_nullable(target_type);
+    auto cast_context = declared ? nullptr : context->clone();
+    if (cast_context) {
+        cast_context->set_enable_strict_mode(false);
+        context = cast_context.get();
+    }
     Block temporary {{source, source_type, source_name},
                      {nullable_target->create_column(), nullable_target, "variant-v2-result"}};
-    WrapperType wrapper =
-            prepare_unpack_dictionaries(cast_context.get(), source_type, nullable_target);
-    Status status = wrapper(cast_context.get(), temporary, {0}, 1, rows, nullptr);
+    auto wrapper = prepare_unpack_dictionaries(context, source_type, nullable_target);
+    Status status = wrapper(context, temporary, {0}, 1, rows, nullptr);
     if (!status.ok()) {
-        if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
+        const auto& target_type =
+                assert_cast<const DataTypeNullable&>(*nullable_target).get_nested_type();
+        if ((!declared && status.is<ErrorCode::INVALID_ARGUMENT>()) ||
+            (mode != ScalarCastMode::SQL &&
+             missing_cast_kernel(status, *source_type, *target_type))) {
             *output = make_all_null_column(target_type, rows);
             return Status::OK();
         }
@@ -380,66 +428,51 @@ Status execute_non_strict_scalar_cast(FunctionContext* context, const ColumnPtr&
     return Status::OK();
 }
 
-Status execute_concrete_cast(FunctionContext* context, const ScalarGroup& group,
-                             const DataTypePtr& target_type, ColumnPtr* output) {
-    return execute_non_strict_scalar_cast(context, group.values->get_ptr(), group.type, target_type,
-                                          "variant-v2-group", group.source_rows.size(), output);
-}
-
 Status assemble_groups(FunctionContext* context, const ScalarGroups& groups,
-                       const DataTypePtr& target_type, size_t rows, ColumnPtr* output) {
-    const ScalarGroup* only_group = nullptr;
-    size_t only_group_index = 0;
+                       const DataTypePtr& target_type, size_t rows, ColumnPtr* output,
+                       bool declared = false) {
+    const DataTypePtr nullable_target = make_nullable(target_type);
+    MutableColumnPtr result;
+    IColumn::Permutation permutation;
+    size_t offset = 0;
     for (size_t index = 0; index < groups.size(); ++index) {
-        if (groups[index].source_rows.empty()) {
+        const auto& group = groups[index];
+        const size_t count = group.source_rows.size();
+        if (count == 0) {
             continue;
         }
-        if (only_group != nullptr) {
-            only_group = nullptr;
-            break;
+        const auto declared_mode = index == UTC_NANOS_GROUP ? ScalarCastMode::DECLARED_UTC_NANOS
+                                                            : ScalarCastMode::DECLARED;
+        const auto mode = declared ? declared_mode : ScalarCastMode::SQL;
+        ColumnPtr converted;
+        if (index != INVALID_GROUP) {
+            RETURN_IF_ERROR(execute_non_strict_scalar_cast(
+                    context, group.values->get_ptr(), group.type, nullable_target,
+                    "variant-v2-group", count, &converted, mode));
         }
-        only_group = &groups[index];
-        only_group_index = index;
-    }
-    if (only_group != nullptr && only_group->source_rows.size() == rows) {
-        if (only_group_index == INVALID_GROUP) {
-            *output = make_all_null_column(target_type, rows);
+        if (count == rows) {
+            *output = converted ? std::move(converted) : make_all_null_column(target_type, rows);
             return Status::OK();
         }
-        return execute_concrete_cast(context, *only_group, target_type, output);
-    }
-
-    MutableColumnPtr nested = target_type->create_column();
-    auto nulls = ColumnUInt8::create();
-    nested->reserve(rows);
-    nulls->reserve(rows);
-    IColumn::Permutation permutation(rows);
-    size_t concatenated_row = 0;
-
-    for (size_t index = 0; index < groups.size(); ++index) {
-        const ScalarGroup& group = groups[index];
-        if (group.source_rows.empty()) {
-            continue;
+        if (!result) {
+            result = nullable_target->create_column();
+            result->reserve(rows);
+            permutation.resize(rows);
         }
-        ColumnPtr cast_result;
-        if (index == INVALID_GROUP) {
-            cast_result = make_all_null_column(target_type, group.source_rows.size());
+        if (converted) {
+            result->insert_range_from(*converted, 0, count);
         } else {
-            RETURN_IF_ERROR(execute_concrete_cast(context, group, target_type, &cast_result));
+            result->insert_many_defaults(count);
         }
-        const auto& nullable = assert_cast<const ColumnNullable&>(*cast_result);
-        nested->insert_range_from(nullable.get_nested_column(), 0, group.source_rows.size());
-        nulls->insert_range_from(nullable.get_null_map_column(), 0, group.source_rows.size());
-        for (size_t source_row : group.source_rows) {
-            permutation[source_row] = concatenated_row++;
+        for (size_t row : group.source_rows) {
+            permutation[row] = offset++;
         }
     }
-    if (concatenated_row != rows) {
+    if (offset != rows) {
         return Status::InternalError("Variant V2 scalar grouping produced {} rows, expected {}",
-                                     concatenated_row, rows);
+                                     offset, rows);
     }
-    ColumnPtr concatenated = ColumnNullable::create(std::move(nested), std::move(nulls));
-    *output = concatenated->permute(permutation, rows);
+    *output = result ? result->permute(permutation, rows) : make_all_null_column(target_type, rows);
     return Status::OK();
 }
 
@@ -447,8 +480,9 @@ Status execute_typed_cast(FunctionContext* context, const ColumnPtr& source,
                           const DataTypePtr& source_type, const DataTypePtr& target_type,
                           size_t rows, ColumnPtr* output) {
     const DataTypePtr nullable_source = make_nullable(source_type);
-    return execute_non_strict_scalar_cast(context, source, nullable_source, target_type,
-                                          "variant-v2-typed", rows, output);
+    return execute_non_strict_scalar_cast(context, source, nullable_source,
+                                          make_nullable(target_type), "variant-v2-typed", rows,
+                                          output);
 }
 
 } // namespace
@@ -521,6 +555,17 @@ Status cast_typed_variant_to_scalar(FunctionContext* context, const ColumnVarian
     RETURN_IF_ERROR(execute_typed_cast(context, source.typed_column().get_ptr(),
                                        source.typed_type(), target_type, rows, &converted));
     return apply_forced_nulls(std::move(converted), forced_nulls, output);
+}
+
+Status cast_declared_scalar(FunctionContext* context, std::span<const VariantRef> values,
+                            const DataTypePtr& target, AppendVariantJsonb append_jsonb,
+                            ColumnPtr* output) {
+    ScalarGroups groups;
+    const auto primitive = target->get_primitive_type();
+    for (size_t row = 0; row < values.size(); ++row) {
+        classify_value<true>(context, groups, row, values[row], primitive, false, append_jsonb);
+    }
+    return assemble_groups(context, groups, target, values.size(), output, true);
 }
 
 Status cast_variant_refs_to_scalar(FunctionContext* context, std::span<const VariantRef> values,
