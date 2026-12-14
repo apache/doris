@@ -49,7 +49,9 @@
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
+#include "util/hash_util.hpp"
 #include "util/json/path_in_data.h"
+#include "util/thrift_util.h"
 
 namespace doris {
 class RowDescriptor;
@@ -115,9 +117,28 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->char_filter_map = std::move(config.char_filter_map);
     _analyzer_ctx->analyzer = _analyzer;
     _analyzer_ctx->analyzer_provider = _analyzer_provider;
+
+    // MATCH children identify the column and text. USING ANALYZER and settings such as
+    // lower_case live in TMatchPredicate and can change which row groups contain matches.
+    ThriftSerializer serializer(false, 256);
+    Status st = serializer.serialize(&node.match_predicate, &_match_predicate_key);
+    if (!st.ok()) {
+        // An incomplete key could let one analyzer prune another's matches.
+        LOG(WARNING) << "Cannot serialize MATCH predicate, condition cache disabled: " << st;
+        _match_predicate_key.clear();
+    }
 }
 
 VMatchPredicate::~VMatchPredicate() = default;
+
+uint64_t VMatchPredicate::get_digest(uint64_t seed) const {
+    const auto digest = VExpr::get_digest(seed);
+    // A virtual column can disable caching by returning zero. Preserve that decision.
+    if (digest == 0 || _match_predicate_key.empty()) {
+        return 0;
+    }
+    return HashUtil::hash64(_match_predicate_key.data(), _match_predicate_key.size(), digest);
+}
 
 Status VMatchPredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
                                 VExprContext* context) {
