@@ -72,6 +72,7 @@ import org.apache.doris.statistics.analysis.ExternalAnalysisTask;
 import org.apache.doris.statistics.analysis.PluginDrivenSampleAnalysisTask;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
+import org.apache.doris.thrift.TPartitionValuesSnapshot;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
@@ -1657,7 +1658,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * Read the partition_values() schema and values from one connector handle. A second schema
      * lookup by name could return a replacement table after the partitions have been listed.
      */
-    public Pair<List<Column>, Map<String, List<String>>> getPartitionValues() {
+    public Pair<List<Column>, Map<String, List<String>>> getPartitionValues(
+            Optional<TPartitionValuesSnapshot> requested) {
         makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
@@ -1666,12 +1668,30 @@ public class PluginDrivenExternalTable extends ExternalTable {
         MetadataRead read = observeConnectorMetadata(session, metadata);
         ConnectorTableHandle handle = resolveConnectorTableHandle(session, metadata)
                 .orElseThrow(() -> new IllegalStateException("Table not found: " + getName()));
-        ConnectorTableSchema schema = read.execute(() -> metadata.getTableSchema(session, handle));
+        ConnectorTableHandle selected;
+        ConnectorTableSchema schema;
+        if (requested.isPresent()) {
+            TPartitionValuesSnapshot version = requested.get();
+            if (!version.isSetSnapshotId() || !version.isSetSchemaId() || !version.isSetFingerprint()) {
+                throw new DorisConnectorException("Incomplete partition_values() snapshot for " + getName());
+            }
+            ConnectorMvccSnapshot pin = read.execute(() -> metadata.restorePartitionValuesSnapshot(
+                    session, handle, version.getSnapshotId(), version.getSchemaId(), version.getFingerprint()));
+            selected = read.execute(() -> metadata.applySnapshot(session, handle, pin));
+            schema = read.execute(() -> metadata.getTableSchema(session, selected, pin));
+        } else {
+            // Legacy requests and tables without a portable snapshot retain name-based binding.
+            selected = handle;
+            schema = read.execute(() -> metadata.getTableSchema(session, handle));
+        }
         PluginDrivenSchemaCacheValue view = toSchemaCacheValue(
                 metadata, session, getRemoteDbName(), getRemoteName(), schema);
         List<String> remoteNames = view.getPartitionColumnRemoteNames();
+        if (remoteNames.isEmpty()) {
+            throw new DorisConnectorException("Table " + getName() + " is not a partitioned table");
+        }
         List<ConnectorPartitionInfo> partitions =
-                read.execute(() -> metadata.listPartitions(session, handle, Optional.empty()));
+                read.execute(() -> metadata.listPartitions(session, selected, Optional.empty()));
         Map<String, List<String>> nameToValues = Maps.newLinkedHashMap();
         for (ConnectorPartitionInfo partition : partitions) {
             List<String> values = new ArrayList<>(remoteNames.size());

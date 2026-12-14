@@ -20,6 +20,7 @@ import org.apache.doris.thrift.TFetchSchemaTableDataRequest
 import org.apache.doris.thrift.TMetadataTableRequestParams
 import org.apache.doris.thrift.TMetadataType
 import org.apache.doris.thrift.TPartitionValuesMetadataParams
+import org.apache.doris.thrift.TPartitionValuesSnapshot
 import org.apache.doris.thrift.TPrimitiveType
 import org.apache.doris.thrift.TScalarType
 import org.apache.doris.thrift.TSchemaTableName
@@ -43,10 +44,14 @@ suite("test_paimon_partition_values", "p0,external,paimon") {
     """
     sql "DROP CATALOG IF EXISTS pv_paimon"
     sql "DROP CATALOG IF EXISTS pv_hive"
+    String reader = """
+        ${common}, 'meta.cache.paimon.table.ttl-second'='3600',
+        'meta.cache.paimon.partition_view.enable'='false'
+    """
     sql """CREATE CATALOG pv_paimon PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='hms', ${common},
+            'type'='paimon', 'paimon.catalog.type'='hms', ${reader},
             'warehouse'='hdfs://${host}:${hdfs}/user/hive/warehouse')"""
-    sql """CREATE CATALOG pv_hive PROPERTIES ('type'='hms', ${common})"""
+    sql """CREATE CATALOG pv_hive PROPERTIES ('type'='hms', ${reader})"""
     sql "SWITCH pv_paimon"
     sql "CREATE DATABASE IF NOT EXISTS paimon_partition_values_db"
     sql "USE paimon_partition_values_db"
@@ -74,7 +79,32 @@ suite("test_paimon_partition_values", "p0,external,paimon") {
         }
     }
 
-    // Capture the request for p INT. Replay it after replacement instead of racing the scheduler.
+    // A third catalog writes after both readers have pinned p=7. Disable only the derived
+    // partition-list cache so it cannot hide a fetch accidentally bound to the latest table.
+    sql "DROP CATALOG IF EXISTS pv_writer"
+    sql """CREATE CATALOG pv_writer PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='hms', ${common},
+            'warehouse'='hdfs://${host}:${hdfs}/user/hive/warehouse')"""
+    sql "DROP TABLE IF EXISTS pinned_values"
+    sql "CREATE TABLE pinned_values (id INT, p INT) ENGINE=paimon PARTITION BY (p) ()"
+    sql "INSERT INTO pinned_values VALUES (1, 7)"
+    def scanAndList = { catalog ->
+        """SELECT 'scan', p FROM ${catalog}.paimon_partition_values_db.pinned_values
+           UNION ALL
+           SELECT 'tvf', p FROM partition_values('catalog'='${catalog}',
+                    'database'='paimon_partition_values_db', 'table'='pinned_values')"""
+    }
+    ["pv_paimon", "pv_hive"].each { catalog ->
+        order_qt_baseline scanAndList(catalog)
+    }
+    sql "INSERT INTO pv_writer.paimon_partition_values_db.pinned_values VALUES (2, 9)"
+    ["pv_paimon", "pv_hive"].each { catalog ->
+        order_qt_pinned scanAndList(catalog)
+        sql "REFRESH TABLE ${catalog}.paimon_partition_values_db.pinned_values"
+        order_qt_refreshed scanAndList(catalog)
+    }
+
+    // Older requests without a snapshot still have to reject incompatible projected schemas.
     sql "DROP TABLE IF EXISTS changing_key"
     sql "CREATE TABLE changing_key (id INT, p INT) ENGINE=paimon PARTITION BY (p) ()"
     sql "INSERT INTO changing_key VALUES (1, 7)"
@@ -102,6 +132,15 @@ suite("test_paimon_partition_values", "p0,external,paimon") {
         def result = fetch(request)
         assertEquals(TStatusCode.OK, result.getStatus().getStatusCode())
         assertEquals(7, result.getDataBatch()[0].getColumnValue()[0].getIntVal())
+
+        // The presence of a pin requires successful restoration, even with matching projected types.
+        def invalid = request.deepCopy()
+        invalid.getMetadaTableParams().getPartitionValuesMetadataParams().setSnapshot(
+                new TPartitionValuesSnapshot().setSnapshotId(1L).setSchemaId(0L).setFingerprint("wrong-generation"))
+        def rejected = fetch(invalid)
+        assertEquals(TStatusCode.INTERNAL_ERROR, rejected.getStatus().getStatusCode())
+        assertTrue(rejected.getStatus().getErrorMsgs()[0].contains("partition_values() snapshot changed"))
+        assertFalse(rejected.isSetDataBatch())
     }
     sql "DROP TABLE changing_key"
     sql "CREATE TABLE changing_key (id INT, p STRING) ENGINE=paimon PARTITION BY (p) ()"

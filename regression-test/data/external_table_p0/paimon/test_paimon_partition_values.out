@@ -7,6 +7,34 @@ west
 east
 west
 
+-- !baseline --
+scan	7
+tvf	7
+
+-- !baseline --
+scan	7
+tvf	7
+
+-- !pinned --
+scan	7
+tvf	7
+
+-- !refreshed --
+scan	7
+scan	9
+tvf	7
+tvf	9
+
+-- !pinned --
+scan	7
+tvf	7
+
+-- !refreshed --
+scan	7
+scan	9
+tvf	7
+tvf	9
+
 -- !replanned --
 east
 

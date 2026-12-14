@@ -19,6 +19,7 @@ package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
+import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
@@ -28,14 +29,18 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.tvf.source.MetadataScanNode;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
@@ -46,6 +51,7 @@ import org.apache.doris.thrift.TFetchSchemaTableDataResult;
 import org.apache.doris.thrift.TMetaScanRange;
 import org.apache.doris.thrift.TMetadataTableRequestParams;
 import org.apache.doris.thrift.TPartitionValuesMetadataParams;
+import org.apache.doris.thrift.TPartitionValuesSnapshot;
 import org.apache.doris.thrift.TStatusCode;
 
 import org.apache.thrift.TDeserializer;
@@ -64,6 +70,64 @@ import java.util.Map;
 import java.util.Optional;
 
 class PartitionValuesProjectionTest {
+    @Test
+    void snapshotSurvivesTheMetadataRequestAndSharesThePlainScanPin() throws Exception {
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext(context, null);
+        context.setStatementContext(statement);
+        PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        DatabaseIf<?> db = Mockito.mock(DatabaseIf.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.when(table.getDatabase()).thenReturn(db);
+        Mockito.when(table.getName()).thenReturn("t");
+        Mockito.when(table.getType()).thenReturn(TableType.PLUGIN_EXTERNAL_TABLE);
+        Mockito.doReturn(catalog).when(db).getCatalog();
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.when(catalog.getName()).thenReturn("ctl");
+        Mockito.doReturn(Optional.of(db)).when(catalog).getDb("db");
+        Mockito.doReturn(table).when(db).getTableOrMetaException("t");
+
+        ConnectorMvccSnapshot latest = ConnectorMvccSnapshot.builder().snapshotId(17).schemaId(3)
+                .partitionValuesFingerprint("planned").property("private.option", "local").build();
+        PluginDrivenMvccSnapshot pin = PluginDrivenMvccSnapshot.deferred(latest);
+        Mockito.when(table.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(pin);
+        List<Column> columns = List.of(new Column("p", Type.INT, true));
+        Mockito.when(table.getPartitionColumns(Optional.of(pin))).thenReturn(columns);
+        TableScanParams branch = new TableScanParams("branch", Map.of(), List.of("other"));
+        Mockito.when(table.loadSnapshot(Optional.empty(), Optional.of(branch)))
+                .thenReturn(PluginDrivenMvccSnapshot.deferred(ConnectorMvccSnapshot.builder()
+                        .snapshotId(8).schemaId(1).partitionValuesFingerprint("branch").build()));
+        statement.loadSnapshots(table, Optional.empty(), Optional.of(branch));
+
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            contexts.when(ConnectContext::get).thenReturn(context);
+            Env env = Mockito.mock(Env.class);
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            CatalogMgr manager = Mockito.mock(CatalogMgr.class);
+            Mockito.when(env.getCatalogMgr()).thenReturn(manager);
+            Mockito.when(manager.getCatalog("ctl")).thenReturn(catalog);
+            AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+            Mockito.when(env.getAccessManager()).thenReturn(access);
+            Mockito.when(access.checkTblPriv(context, "ctl", "db", "t", PrivPredicate.SHOW)).thenReturn(true);
+
+            TMetadataTableRequestParams params = plan(new PartitionValuesTableValuedFunction(
+                    Map.of("catalog", "ctl", "database", "db", "table", "t")));
+            TPartitionValuesSnapshot expected = new TPartitionValuesSnapshot()
+                    .setSnapshotId(17).setSchemaId(3).setFingerprint("planned");
+            Assertions.assertEquals(expected, params.getPartitionValuesMetadataParams().getSnapshot());
+            statement.loadSnapshots(table, Optional.empty(), Optional.empty());
+            Mockito.verify(table).loadSnapshot(Optional.empty(), Optional.empty());
+            Mockito.when(table.getPartitionValues(Optional.of(expected)))
+                    .thenReturn(Pair.of(columns, Map.of("p=7", List.of("7"))));
+            TFetchSchemaTableDataResult result = MetadataGenerator.getMetadataTable(
+                    new TFetchSchemaTableDataRequest().setMetadaTableParams(params));
+            Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
+            Assertions.assertEquals(7, result.getDataBatch().get(0).getColumnValue().get(0).getIntVal());
+            Mockito.verify(table).getPartitionValues(Optional.of(expected));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"paimon", "hms"})
     void sameNameReplacementBetweenPlanningAndFetch(String catalogName) throws Exception {
@@ -85,6 +149,7 @@ class PartitionValuesProjectionTest {
             PartitionValuesTableValuedFunction tvf = new PartitionValuesTableValuedFunction(
                     Map.of("catalog", catalogName, "database", "db", "table", "t"));
             TMetadataTableRequestParams params = plan(tvf);
+            Assertions.assertFalse(params.getPartitionValuesMetadataParams().isSetSnapshot());
             TFetchSchemaTableDataRequest request = new TFetchSchemaTableDataRequest().setMetadaTableParams(params);
             TFetchSchemaTableDataResult original = MetadataGenerator.getMetadataTable(request);
             Assertions.assertEquals(TStatusCode.OK, original.getStatus().getStatusCode());
@@ -136,10 +201,10 @@ class PartitionValuesProjectionTest {
     private PluginDrivenExternalTable table(Type type, String value) {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.getType()).thenReturn(TableType.PLUGIN_EXTERNAL_TABLE);
-        Mockito.when(table.isPartitionedTable()).thenReturn(true);
         List<Column> columns = List.of(new Column("p", type, true));
         Mockito.when(table.getPartitionColumns(Optional.empty())).thenReturn(columns);
-        Mockito.when(table.getPartitionValues()).thenReturn(Pair.of(columns, Map.of("p=" + value, List.of(value))));
+        Mockito.when(table.getPartitionValues(Optional.empty()))
+                .thenReturn(Pair.of(columns, Map.of("p=" + value, List.of(value))));
         return table;
     }
 

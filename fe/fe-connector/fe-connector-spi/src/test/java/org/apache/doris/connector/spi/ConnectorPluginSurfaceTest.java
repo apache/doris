@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 50 adds sibling connector dispatch and per-table delegation.
-        Assertions.assertEquals("50.0", version.getProperty("api.version"));
+        // Major 51 adds portable partition snapshot fingerprints and restoration.
+        Assertions.assertEquals("51.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */

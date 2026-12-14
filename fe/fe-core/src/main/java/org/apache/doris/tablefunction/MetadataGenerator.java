@@ -41,7 +41,6 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.TableKeyMeta;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.View;
@@ -2254,15 +2253,9 @@ public class MetadataGenerator {
         String tblName = metaParams.getTable();
         List<TRow> dataBatch;
         try {
-            TableIf table = PartitionValuesTableValuedFunction.analyzeAndGetTable(ctlName, dbName, tblName, false);
-            TableType tableType = table.getType();
-            switch (tableType) {
-                case PLUGIN_EXTERNAL_TABLE:
-                    dataBatch = partitionValuesMetadataResultForPluginTable((PluginDrivenExternalTable) table, params);
-                    break;
-                default:
-                    return errorResult("not support table type " + tableType.name());
-            }
+            PluginDrivenExternalTable table = PartitionValuesTableValuedFunction.analyzeAndGetTable(
+                    ctlName, dbName, tblName, false);
+            dataBatch = partitionValuesMetadataResultForPluginTable(table, params);
             TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
             result.setDataBatch(dataBatch);
             result.setStatus(new TStatus(TStatusCode.OK));
@@ -2275,7 +2268,8 @@ public class MetadataGenerator {
 
     private static List<TRow> partitionValuesMetadataResultForPluginTable(PluginDrivenExternalTable table,
             TMetadataTableRequestParams params) {
-        Pair<List<Column>, Map<String, List<String>>> partitions = table.getPartitionValues();
+        Pair<List<Column>, Map<String, List<String>>> partitions = table.getPartitionValues(
+                Optional.ofNullable(params.getPartitionValuesMetadataParams().getSnapshot()));
         List<PartitionValueProjection> projected = PartitionValueProjection.bind(params, partitions.first);
         List<TRow> dataBatch = Lists.newArrayList();
         for (List<String> values : partitions.second.values()) {

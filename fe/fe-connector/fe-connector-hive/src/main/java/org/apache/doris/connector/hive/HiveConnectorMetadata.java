@@ -1585,6 +1585,17 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     }
 
     @Override
+    public ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+            ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+        if (handle instanceof HiveTableHandle) {
+            return ConnectorMetadata.super.restorePartitionValuesSnapshot(
+                    session, handle, snapshotId, schemaId, fingerprint);
+        }
+        return ownerOf(handle).forward(session, metadata -> metadata.restorePartitionValuesSnapshot(
+                session, handle, snapshotId, schemaId, fingerprint));
+    }
+
+    @Override
     public boolean listsPartitionsAtSnapshot(ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
             // Route a foreign (hudi) handle to its owning sibling: this answer decides whether fe-core pins the
