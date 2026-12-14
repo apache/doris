@@ -1190,6 +1190,82 @@ public class RuntimeFilterTest extends SSBTestBase {
         }
     }
 
+    @Test
+    public void testSharedCteWaitDoesNotAffectIndependentScan() {
+        RuntimeFilterContext context = runtimeFilterWaitContext(
+                "with t as (select lo_partkey as k, lo_quantity as q from lineorder)"
+                        + " select x.lo_custkey, p.q from lineorder x left join t p on x.lo_partkey = p.k"
+                        + " join t b on x.lo_partkey = b.k where b.q < 5", 1);
+        Assertions.assertEquals(2, context.getLegacyFilters().size());
+        List<RuntimeFilter> filters = context.getNereidsRuntimeFilter();
+        Assertions.assertEquals(2, filters.size());
+        Assertions.assertEquals(1, filters.stream()
+                .filter(filter -> filter.getTargetScan() instanceof PhysicalCTEConsumer).count());
+        for (RuntimeFilter filter : filters) {
+            boolean cteTarget = filter.getTargetScan() instanceof PhysicalCTEConsumer;
+            int target = context.getScanNodeOfLegacyRuntimeFilterTarget().get(filter.getTargetSlot()).getId().asInt();
+            List<Integer> waits = context.getLegacyFilters().stream()
+                    .map(org.apache.doris.planner.RuntimeFilter::toThrift)
+                    .filter(desc -> desc.getPlanIdToTargetExpr().containsKey(target))
+                    .map(desc -> desc.getWaitTimeMs()).collect(Collectors.toList());
+            Assertions.assertEquals(1, waits.size(), filter::toString);
+            if (cteTarget) {
+                Assertions.assertEquals(0, waits.get(0));
+            } else {
+                Assertions.assertEquals(connectContext.getSessionVariable().getRuntimeFilterWaitTimeMs(),
+                        waits.get(0), "An independent scan must keep its configured wait");
+            }
+        }
+    }
+
+    @Test
+    public void testSharedCteWaitFollowsBuildProducerReferences() {
+        RuntimeFilterContext context = runtimeFilterWaitContext(
+                "with t as (select lo_partkey as k, lo_quantity as q from lineorder),"
+                        + " u as (select k, q from t where q < 5)"
+                        + " select p.k from t p join (select k from u union all select k from u where q = 1) b"
+                        + " on p.k = b.k", 2);
+        Assertions.assertEquals(1, context.getLegacyFilters().size());
+        Assertions.assertInstanceOf(PhysicalCTEConsumer.class, context.getNereidsRuntimeFilter().get(0).getTargetScan());
+        Assertions.assertEquals(0, context.getLegacyFilters().get(0).toThrift().getWaitTimeMs());
+    }
+
+    @Test
+    public void testIndependentMaterializedCtesKeepTheirWait() {
+        RuntimeFilterContext context = runtimeFilterWaitContext(
+                "with t as (select lo_partkey as k, lo_quantity as q from lineorder),"
+                        + " u as (select p_partkey as k, p_size as q from part)"
+                        + " select p.k from t p join u b on p.k = b.k where b.q < 5"
+                        + " union all select p2.k from t p2 join u b2 on p2.k = b2.k"
+                        + " where p2.q < 3 and b2.q > 10", 2);
+        Assertions.assertEquals(2, context.getLegacyFilters().size());
+        for (RuntimeFilter filter : context.getNereidsRuntimeFilter()) {
+            Assertions.assertInstanceOf(PhysicalCTEConsumer.class, filter.getTargetScan());
+        }
+        context.getLegacyFilters().forEach(filter ->
+                Assertions.assertEquals(connectContext.getSessionVariable().getRuntimeFilterWaitTimeMs(),
+                        filter.toThrift().getWaitTimeMs()));
+    }
+
+    private RuntimeFilterContext runtimeFilterWaitContext(String sql, int producerCount) {
+        var session = connectContext.getSessionVariable();
+        boolean oldMaterialize = session.enableCTEMaterialize;
+        boolean oldExpand = session.expandRuntimeFilterByInnerJoin;
+        try {
+            session.enableCTEMaterialize = true;
+            session.expandRuntimeFilterByInnerJoin = true;
+            PlanChecker checker = PlanChecker.from(connectContext).analyze(sql).rewrite().optimize();
+            PhysicalPlan plan = new PlanPostProcessors(checker.getCascadesContext()).process(checker.getBestPlanTree());
+            Assertions.assertEquals(producerCount, plan.collect(PhysicalCTEProducer.class::isInstance).size());
+            RuntimeFilterContext context = checker.getCascadesContext().getRuntimeFilterContext();
+            new PhysicalPlanTranslator(new PlanTranslatorContext(checker.getCascadesContext())).translatePlan(plan);
+            return context;
+        } finally {
+            session.enableCTEMaterialize = oldMaterialize;
+            session.expandRuntimeFilterByInnerJoin = oldExpand;
+        }
+    }
+
     /**
      * The filter created on the shared producer replaces the filters of the consumers, so it has to keep the
      * requirement of that group not to be waited for. The producer feeds every consumer, while a filter which

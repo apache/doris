@@ -158,13 +158,36 @@ public class RuntimeFilterTranslator {
             if (group.size() == 1) {
                 createLegacyRuntimeFilter(group.get(0), node, ctx);
             } else {
-                createLegacyRuntimeFilterFromGroup(group, node, ctx);
+                createLegacyRuntimeFiltersWithSameWait(group, node, ctx);
             }
         }
     }
 
-    private void createLegacyRuntimeFilterFromGroup(List<RuntimeFilter> group,
+    private void createLegacyRuntimeFiltersWithSameWait(List<RuntimeFilter> group,
             PlanNode node, PlanTranslatorContext ctx) {
+        boolean nonBlocking = group.get(0).isNonBlocking();
+        if (group.stream().allMatch(filter -> filter.isNonBlocking() == nonBlocking)) {
+            createLegacyRuntimeFilterFromGroup(group, node, ctx, false);
+            return;
+        }
+
+        List<RuntimeFilter> waiting = new ArrayList<>();
+        List<RuntimeFilter> nonWaiting = new ArrayList<>();
+        for (RuntimeFilter filter : group) {
+            (filter.isNonBlocking() ? nonWaiting : waiting).add(filter);
+        }
+        // A descriptor has one deadline. Splitting off a remote target must not let the remaining
+        // local targets switch from the configured RF wait to the query-wide timeout.
+        boolean useRemoteWait = group.stream().map(RuntimeFilter::getTargetSlot)
+                .map(context.getScanNodeOfLegacyRuntimeFilterTarget()::get)
+                .anyMatch(scan -> scan instanceof CTEScanNode
+                        || (scan != null && !scan.getFragmentId().equals(node.getFragmentId())));
+        createLegacyRuntimeFilterFromGroup(waiting, node, ctx, useRemoteWait);
+        createLegacyRuntimeFilterFromGroup(nonWaiting, node, ctx, false);
+    }
+
+    private void createLegacyRuntimeFilterFromGroup(List<RuntimeFilter> group,
+            PlanNode node, PlanTranslatorContext ctx, boolean useRemoteWait) {
         try {
             RuntimeFilter head = group.get(0);
             Expr src = ExpressionTranslator.translate(head.getSrcExpr(), ctx);
@@ -243,11 +266,7 @@ public class RuntimeFilterTranslator {
                     setPruningMetadata(origFilter, scanNode, group.get(i));
                 }
                 origFilter.setBloomFilterSizeCalculatedByNdv(head.isBloomFilterSizeCalculatedByNdv());
-                // The merged legacy filter applies on every target of the group, so it may not wait when any
-                // of the filters it merges must not: the wait would put back the edge that the non-blocking
-                // filter of the group removes, and a target of that filter can then wait for a builder which
-                // itself waits for the target.
-                setWaitTimeMs(origFilter, group.stream().anyMatch(RuntimeFilter::isNonBlocking), isLocalTarget);
+                setWaitTimeMs(origFilter, head.isNonBlocking(), isLocalTarget && !useRemoteWait);
                 org.apache.doris.planner.RuntimeFilter finalizedFilter = finalize(origFilter);
                 scanNodeList.stream().filter(CTEScanNode.class::isInstance)
                         .forEach(f -> {

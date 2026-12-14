@@ -72,8 +72,11 @@ import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -119,17 +122,23 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
         return result;
     }
 
-    /** Prevent a filter from making consumers of one CTE wait on each other. */
-    private static void avoidBlockingOnSharedCte(RuntimeFilter filter, CTEId targetCteId) {
-        if (filter.isNonBlocking() || !(filter.getBuilderNode() instanceof AbstractPhysicalJoin)) {
-            return;
+    private static Set<CTEId> collectBuildCteIds(Plan build, Map<CTEId, PhysicalCTEProducer> producers) {
+        Set<CTEId> cteIds = new HashSet<>();
+        Deque<Plan> pending = new ArrayDeque<>();
+        pending.push(build);
+        while (!pending.isEmpty()) {
+            Plan plan = pending.pop();
+            if (plan instanceof PhysicalCTEConsumer) {
+                CTEId cteId = ((PhysicalCTEConsumer) plan).getCteId();
+                // A consumer is a leaf. Its producer can depend on another shared CTE.
+                if (cteIds.add(cteId)) {
+                    pending.push(Preconditions.checkNotNull(producers.get(cteId)));
+                }
+            } else {
+                plan.children().forEach(pending::push);
+            }
         }
-        // Sibling consumers read from the same producer. A blocking filter can delay a consumer
-        // that the build pipeline needs to drain before it can publish the filter.
-        if (filter.getBuilderNode().child(1).anyMatch(node -> node instanceof PhysicalCTEConsumer
-                && targetCteId.equals(((PhysicalCTEConsumer) node).getCteId()))) {
-            filter.setNonBlocking(true);
-        }
+        return cteIds;
     }
 
     /**
@@ -144,11 +153,17 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
         // collect the cte consumers that are runtime filter targets, grouped by the cte they read
         Map<CTEId, Set<PhysicalCTEConsumer>> cteIdToConsumersWithRF = Maps.newHashMap();
         Map<PhysicalCTEConsumer, Set<RuntimeFilter>> consumerToRFs = Maps.newHashMap();
+        Map<Plan, Set<CTEId>> buildCteIds = new IdentityHashMap<>();
         for (RuntimeFilter rf : rfCtx.getNereidsRuntimeFilter()) {
             PhysicalRelation target = rf.getTargetScan();
             if (target instanceof PhysicalCTEConsumer) {
                 PhysicalCTEConsumer consumer = (PhysicalCTEConsumer) target;
-                avoidBlockingOnSharedCte(rf, consumer.getCteId());
+                // A build that reads this producer needs to proceed before it can publish the filter.
+                if (!rf.isNonBlocking() && rf.getBuilderNode() instanceof AbstractPhysicalJoin
+                        && buildCteIds.computeIfAbsent(rf.getBuilderNode().child(1),
+                                build -> collectBuildCteIds(build, cteProducerMap)).contains(consumer.getCteId())) {
+                    rf.setNonBlocking(true);
+                }
                 cteIdToConsumersWithRF.computeIfAbsent(consumer.getCteId(), key -> Sets.newHashSet()).add(consumer);
                 consumerToRFs.computeIfAbsent(consumer, key -> Sets.newHashSet()).add(rf);
             }
