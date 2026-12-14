@@ -50,6 +50,39 @@ public class BackendPaimonRustCapabilityTest {
     }
 
     @Test
+    public void reuseImmutableCapabilitiesUntilEitherHeartbeatFieldChanges() {
+        Backend backend = new Backend(1, "127.0.0.1", 9050);
+        BackendHbResponse response = heartbeat();
+        response.setPaimonRustReaderSupported(true);
+        response.setConnectorCapabilities(Set.of("deltalake-delete-dv", "deltalake-delete-cow"));
+        backend.handleHbResponse(response, false);
+        Set<String> snapshot = backend.getConnectorCapabilities();
+        Assertions.assertSame(snapshot, backend.getConnectorCapabilities());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> snapshot.remove("paimon-rust-reader"));
+
+        BackendHbResponse replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(response), BackendHbResponse.class);
+        backend.handleHbResponse(replay, true);
+        Assertions.assertSame(snapshot, backend.getConnectorCapabilities());
+
+        replay.setPaimonRustReaderSupported(false);
+        Assertions.assertTrue(backend.handleHbResponse(replay, true));
+        Assertions.assertEquals(response.getConnectorCapabilities(), backend.getConnectorCapabilities());
+        replay.setPaimonRustReaderSupported(true);
+        backend.handleHbResponse(replay, true);
+        Assertions.assertEquals(snapshot, backend.getConnectorCapabilities());
+
+        replay.setConnectorCapabilities(Set.of("deltalake-delete-dv"));
+        Assertions.assertTrue(backend.handleHbResponse(replay, true));
+        Assertions.assertEquals(Set.of("paimon-rust-reader", "deltalake-delete-dv"),
+                backend.getConnectorCapabilities());
+        Assertions.assertEquals(Set.of("paimon-rust-reader", "deltalake-delete-dv", "deltalake-delete-cow"), snapshot);
+        backend.handleHbResponse(new BackendHbResponse(1, "127.0.0.1", 1000, "unavailable"), false);
+        Assertions.assertEquals(Set.of("paimon-rust-reader"), backend.getConnectorCapabilities());
+        backend.handleHbResponse(response, false);
+        Assertions.assertEquals(snapshot, backend.getConnectorCapabilities());
+    }
+
+    @Test
     public void testCapabilitySurvivesHeartbeatReplayAndBackendImage() {
         Backend backend = new Backend(1, "127.0.0.1", 9050);
         Assertions.assertFalse(backend.isPaimonRustReaderSupported());

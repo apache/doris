@@ -54,7 +54,6 @@ import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -67,6 +66,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class Backend implements Writable {
     private static final Logger LOG = LogManager.getLogger(Backend.class);
+    private static final Set<String> PAIMON_RUST_ONLY = Set.of("paimon-rust-reader");
 
     // Represent a meaningless IP
     public static final String DUMMY_IP = "0.0.0.0";
@@ -153,7 +153,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
-    // An image may predate a BE replacement. Only a heartbeat can authorize a new wire format.
+    // Keep the raw heartbeat for change detection. Scan planners only read the immutable snapshot.
+    private transient Set<String> advertisedConnectorCapabilities = Set.of();
     private transient volatile Set<String> connectorCapabilities = Set.of();
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
@@ -273,12 +274,9 @@ public class Backend implements Writable {
 
     /** Connector-facing capabilities reported by this backend. */
     public Set<String> getConnectorCapabilities() {
-        Set<String> advertised = connectorCapabilities;
-        if (!supportsPaimonRustReader) {
-            return advertised;
-        }
-        return advertised.isEmpty() ? Collections.singleton("paimon-rust-reader")
-                : ImmutableSet.<String>builder().addAll(advertised).add("paimon-rust-reader").build();
+        // After image restore only the legacy Paimon flag survives until the first heartbeat.
+        Set<String> snapshot = connectorCapabilities;
+        return snapshot.isEmpty() && supportsPaimonRustReader ? PAIMON_RUST_ONLY : snapshot;
     }
 
     public int getBePort() {
@@ -895,15 +893,16 @@ public class Backend implements Writable {
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
         boolean isChanged = false;
         if (hbResponse.getStatus() == HbStatus.OK) {
-            // Replace rather than merge: a legacy heartbeat after a downgrade advertises nothing.
-            if (!connectorCapabilities.equals(hbResponse.getConnectorCapabilities())) {
-                connectorCapabilities = Set.copyOf(hbResponse.getConnectorCapabilities());
-                isChanged = true;
-            }
-            // An absent capability also clears support after a downgrade or legacy heartbeat replay.
-            if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
-                isChanged = true;
+            // Rebuild only when either input changes. A legacy heartbeat clears advertised capabilities.
+            if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()
+                    || !advertisedConnectorCapabilities.equals(hbResponse.getConnectorCapabilities())) {
                 supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
+                advertisedConnectorCapabilities = Set.copyOf(hbResponse.getConnectorCapabilities());
+                connectorCapabilities = supportsPaimonRustReader && !advertisedConnectorCapabilities.isEmpty()
+                        ? ImmutableSet.<String>builder().addAll(advertisedConnectorCapabilities)
+                                .addAll(PAIMON_RUST_ONLY).build()
+                        : advertisedConnectorCapabilities;
+                isChanged = true;
             }
             if (!this.version.equals(hbResponse.getVersion())) {
                 isChanged = true;
@@ -987,6 +986,7 @@ public class Backend implements Writable {
             }
         } else {
             // for a bad BackendHbResponse, its hbTime is last succ hbTime, not this hbTime
+            advertisedConnectorCapabilities = Set.of();
             connectorCapabilities = Set.of();
             if (hbResponse.getHbTime() > 0) {
                 this.lastUpdateMs = hbResponse.getHbTime();
