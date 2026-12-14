@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -2021,7 +2023,19 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
 }
 
 TEST(BitmapValueTest, deserialize_with_size_limit) {
-    auto check_round_trip = [](const BitmapValue& bitmap) {
+    // Each prefix sits in its own heap buffer of exactly that length, so a read past
+    // the limit touches unowned memory and ASAN reports it.
+    auto check_truncated_prefixes = [](const std::string& encoded) {
+        for (size_t len = 0; len < encoded.size(); ++len) {
+            auto prefix = std::make_unique<char[]>(len > 0 ? len : 1);
+            memcpy(prefix.get(), encoded.data(), len);
+            BitmapValue decoded;
+            EXPECT_FALSE(decoded.deserialize(prefix.get(), len)) << "len=" << len;
+            EXPECT_TRUE(decoded.empty());
+        }
+    };
+
+    auto check_round_trip = [&](const BitmapValue& bitmap) {
         size_t size = bitmap.getSizeInBytes();
         // Fill the tail with a SINGLE32 type byte so an over-read would parse it.
         std::string buf(size + 16, static_cast<char>(BitmapTypeCode::SINGLE32));
@@ -2034,11 +2048,26 @@ TEST(BitmapValueTest, deserialize_with_size_limit) {
 
         EXPECT_FALSE(decoded.deserialize(buf.data(), size + 1));
         EXPECT_TRUE(decoded.empty());
-        for (size_t len = 0; len < size; ++len) {
-            EXPECT_FALSE(decoded.deserialize(buf.data(), len)) << "len=" << len;
-            EXPECT_TRUE(decoded.empty());
-        }
+        check_truncated_prefixes(buf.substr(0, size));
     };
+
+    {
+        // The serializer never writes SET_V2, so build it by hand.
+        std::string set_v2(1 + sizeof(uint32_t) + 2 * sizeof(uint64_t), '\0');
+        set_v2[0] = BitmapTypeCode::SET_V2;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(set_v2.data() + 1), 2U);
+        encode_fixed64_le(reinterpret_cast<uint8_t*>(set_v2.data() + 5), 7ULL);
+        encode_fixed64_le(reinterpret_cast<uint8_t*>(set_v2.data() + 13), (uint64_t(1) << 40));
+
+        BitmapValue decoded;
+        EXPECT_TRUE(decoded.deserialize(set_v2.data(), set_v2.size()));
+        EXPECT_EQ(decoded.to_string(), "7,1099511627776");
+
+        std::string with_trailing_byte = set_v2 + '\0';
+        EXPECT_FALSE(decoded.deserialize(with_trailing_byte.data(), with_trailing_byte.size()));
+        EXPECT_TRUE(decoded.empty());
+        check_truncated_prefixes(set_v2);
+    }
 
     // 33 values: one more than the SET type threshold, so these become BITMAP.
     std::vector<uint64_t> bits32;

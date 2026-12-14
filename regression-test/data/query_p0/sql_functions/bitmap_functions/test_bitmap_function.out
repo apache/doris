@@ -681,3 +681,8 @@ true
 6	true	0	\N
 7	false	1	4294967296
 
+-- !sql_bitmap_from_base64_nullif --
+1	52922226
+2	\N
+3	\N
+

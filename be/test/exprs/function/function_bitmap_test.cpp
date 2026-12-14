@@ -19,16 +19,28 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
+#include "core/block/block.h"
+#include "core/column/column_complex.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_bitmap.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/types.h"
 #include "core/value/bitmap_value.h"
+#include "exprs/function/function.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
+#include "exprs/function_context.h"
+#include "testutil/function_utils.h"
 #include "testutil/test_config.h"
 #include "util/url_coding.h"
 
@@ -350,6 +362,45 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set, -1,
                                                                -1, true));
     }
+}
+
+TEST(function_bitmap_test, function_bitmap_from_base64_skips_masked_rows) {
+    // NULLIF(v, 'AQ==') leaves "AQ==" under a NULL mask, and check_function cannot build
+    // such a column, so build the block by hand.
+    const std::vector<std::pair<std::string, uint8_t>> rows = {
+            {"AXKHJwM=", 0}, {"AQ==", 1}, {"AAAA", 1}, {"", 0}};
+    auto nested = ColumnString::create();
+    auto input_null_map = ColumnUInt8::create();
+    for (const auto& [value, is_null] : rows) {
+        nested->insert_data(value.data(), value.size());
+        input_null_map->insert_value(is_null);
+    }
+    auto input_type = make_nullable(std::make_shared<DataTypeString>());
+    auto result_type = make_nullable(std::make_shared<DataTypeBitMap>());
+    Block block({{ColumnNullable::create(std::move(nested), std::move(input_null_map)), input_type,
+                  "input"},
+                 {nullptr, result_type, "result"}});
+
+    auto function = SimpleFunctionFactory::instance().get_function(
+            "bitmap_from_base64", {block.get_by_position(0)}, result_type);
+    ASSERT_NE(function, nullptr);
+    FunctionUtils utils(result_type, {input_type}, false);
+    auto* context = utils.get_fn_ctx();
+    ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    Status st = function->execute(context, block, {0}, 1, rows.size());
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_TRUE(function->close(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(function->close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+
+    const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    const auto& bitmaps = assert_cast<const ColumnBitmap&>(result.get_nested_column()).get_data();
+    ASSERT_EQ(result.size(), rows.size());
+    EXPECT_FALSE(result.is_null_at(0));
+    EXPECT_EQ(bitmaps[0].to_string(), "52922226");
+    EXPECT_TRUE(result.is_null_at(1));
+    EXPECT_TRUE(result.is_null_at(2));
+    EXPECT_TRUE(result.is_null_at(3));
 }
 
 TEST(function_bitmap_test, function_bitmap_and_count) {

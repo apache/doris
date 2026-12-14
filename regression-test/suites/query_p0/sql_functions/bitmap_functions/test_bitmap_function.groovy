@@ -1048,4 +1048,25 @@ suite("test_bitmap_function") {
         sql """ SELECT bitmap_from_base64('AAAA') AS result; """
         exception "bitmap_from_base64 decode failed"
     }
+
+    // NULLIF keeps the malformed payload under the NULL mask; that row must not be decoded.
+    sql """ drop table if exists test_bitmap_from_base64_nullif """
+    sql """
+        CREATE TABLE test_bitmap_from_base64_nullif (
+            k INT,
+            v STRING
+        ) DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        properties("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_bitmap_from_base64_nullif VALUES
+            (1, 'AXKHJwM='),
+            (2, 'AQ=='),
+            (3, '');
+    """
+    qt_sql_bitmap_from_base64_nullif """
+        select k, bitmap_to_string(bitmap_from_base64(nullif(v, 'AQ==')))
+        from test_bitmap_from_base64_nullif order by k;
+    """
 }
