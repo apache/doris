@@ -48,21 +48,6 @@ public class SharedCteRuntimeFilterBackportTest {
     private final SlotReference producer = new SlotReference("producer", IntegerType.INSTANCE);
 
     @Test
-    public void testOnlyOptionalFiltersFromSiblingCteConsumersAreNonBlocking() {
-        RuntimeFilter filter = filter(TRuntimeFilterType.MIN_MAX, TMinMaxRuntimeFilterType.MIN_MAX, false);
-        RuntimeFilter bitmap = filter(TRuntimeFilterType.BITMAP, TMinMaxRuntimeFilterType.MIN_MAX, false);
-        RuntimeFilterContext context = new RuntimeFilterContext(new SessionVariable(),
-                RuntimeFilterId.createGenerator());
-
-        RuntimeFilterGenerator.splitSharedCteRuntimeFilter(filter, ImmutableSet.of(new CTEId(2)), context);
-        Assertions.assertFalse(filter.isNonBlocking());
-        RuntimeFilterGenerator.splitSharedCteRuntimeFilter(filter, ImmutableSet.of(cteId), context);
-        Assertions.assertTrue(filter.isNonBlocking());
-        RuntimeFilterGenerator.splitSharedCteRuntimeFilter(bitmap, ImmutableSet.of(cteId), context);
-        Assertions.assertFalse(bitmap.isNonBlocking());
-    }
-
-    @Test
     public void testMinAndMaxCannotReplaceEachOther() {
         RuntimeFilter min = filter(TRuntimeFilterType.MIN_MAX, TMinMaxRuntimeFilterType.MIN, false);
         RuntimeFilter max = filter(TRuntimeFilterType.MIN_MAX, TMinMaxRuntimeFilterType.MAX, false);

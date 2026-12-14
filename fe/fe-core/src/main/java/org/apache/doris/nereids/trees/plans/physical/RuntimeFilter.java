@@ -52,7 +52,6 @@ public class RuntimeFilter {
     private final boolean bloomFilterSizeCalculatedByNdv;
 
     private boolean nonBlocking;
-    private boolean useLocalWaitTimeout = true;
 
     /**
      * constructor
@@ -168,14 +167,6 @@ public class RuntimeFilter {
 
     public void setNonBlocking(boolean nonBlocking) {
         this.nonBlocking = nonBlocking;
-    }
-
-    public boolean useLocalWaitTimeout() {
-        return useLocalWaitTimeout;
-    }
-
-    public void setUseLocalWaitTimeout(boolean useLocalWaitTimeout) {
-        this.useLocalWaitTimeout = useLocalWaitTimeout;
     }
 
     public boolean isBloomFilterSizeCalculatedByNdv() {

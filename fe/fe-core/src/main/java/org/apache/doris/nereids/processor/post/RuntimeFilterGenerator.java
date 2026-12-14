@@ -64,19 +64,15 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -122,74 +118,6 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
         return result;
     }
 
-    private static Set<CTEId> collectBuildCteIds(Plan build, Map<CTEId, PhysicalCTEProducer> producers) {
-        Set<CTEId> cteIds = new HashSet<>();
-        Deque<Plan> pending = new ArrayDeque<>();
-        pending.push(build);
-        while (!pending.isEmpty()) {
-            Plan plan = pending.pop();
-            if (plan instanceof PhysicalCTEConsumer) {
-                CTEId cteId = ((PhysicalCTEConsumer) plan).getCteId();
-                // A consumer is a leaf. Its producer can depend on another shared CTE.
-                if (cteIds.add(cteId)) {
-                    pending.push(Preconditions.checkNotNull(producers.get(cteId)));
-                }
-            } else {
-                plan.children().forEach(pending::push);
-            }
-        }
-        return cteIds;
-    }
-
-    /** Separate targets that cannot wait for the build to read their CTE. */
-    @VisibleForTesting
-    public static RuntimeFilter splitSharedCteRuntimeFilter(RuntimeFilter filter, Set<CTEId> buildCteIds,
-            RuntimeFilterContext ctx) {
-        if (filter.isNonBlocking() || filter.getType() == TRuntimeFilterType.BITMAP) {
-            return null;
-        }
-        List<Integer> nonBlockingTargets = new ArrayList<>();
-        for (int i = 0; i < filter.getTargetScans().size(); i++) {
-            PhysicalRelation target = filter.getTargetScans().get(i);
-            if (target instanceof PhysicalCTEConsumer
-                    && buildCteIds.contains(((PhysicalCTEConsumer) target).getCteId())) {
-                nonBlockingTargets.add(i);
-            }
-        }
-        if (nonBlockingTargets.isEmpty()) {
-            return null;
-        }
-        if (nonBlockingTargets.size() == filter.getTargetScans().size()) {
-            filter.setNonBlocking(true);
-            return null;
-        }
-
-        // The original filter had a remote CTE target. Keep the configured RF wait for
-        // the remaining targets even if they all happen to be local after the split.
-        filter.setUseLocalWaitTimeout(false);
-        // One descriptor has one deadline. Keep the original ID on the targets that can wait.
-        int first = nonBlockingTargets.get(0);
-        RuntimeFilter split = new RuntimeFilter(ctx.getRuntimeFilterIdGen().getNextId(), filter.getSrcExpr(),
-                ImmutableList.of(filter.getTargetSlots().get(first)),
-                ImmutableList.of(filter.getTargetExpressions().get(first)), filter.getType(), filter.getExprOrder(),
-                filter.getBuilderNode(), filter.getBuildSideNdv(), filter.isBloomFilterSizeCalculatedByNdv(),
-                filter.gettMinMaxType(), filter.getTargetScans().get(first));
-        for (int i = 1; i < nonBlockingTargets.size(); i++) {
-            int target = nonBlockingTargets.get(i);
-            split.addTargetSlot(filter.getTargetSlots().get(target), filter.getTargetExpressions().get(target),
-                    filter.getTargetScans().get(target));
-        }
-        split.setNonBlocking(true);
-        for (int i = 0; i < split.getTargetSlots().size(); i++) {
-            ExprId targetId = split.getTargetSlots().get(i).getExprId();
-            ctx.removeFilter(filter, targetId);
-            ctx.getTargetExprIdToFilter().get(targetId).remove(filter);
-            ctx.setTargetExprIdToFilter(targetId, split);
-            split.getTargetScans().get(i).addAppliedRuntimeFilter(split);
-        }
-        return split;
-    }
-
     /**
      * Push the runtime filters of the consumers of a CTE into its producer, where one filter takes the
      * place of the identical filters of all the consumers. See {@link #selectPushableRuntimeFilters}.
@@ -199,25 +127,10 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
         Map<CTEId, PhysicalCTEProducer> cteProducerMap = plan.collect(PhysicalCTEProducer.class::isInstance)
                 .stream().collect(Collectors.toMap(p -> ((PhysicalCTEProducer) p).getCteId(),
                         p -> (PhysicalCTEProducer) p));
-        List<RuntimeFilter> filters = rfCtx.getNereidsRuntimeFilter();
-        List<RuntimeFilter> splitFilters = new ArrayList<>();
-        Map<Plan, Set<CTEId>> buildCteIds = new IdentityHashMap<>();
-        for (RuntimeFilter filter : filters) {
-            if (!filter.isNonBlocking() && filter.getType() != TRuntimeFilterType.BITMAP
-                    && filter.getTargetScans().stream().anyMatch(PhysicalCTEConsumer.class::isInstance)) {
-                AbstractPhysicalJoin<?, ?> builder = filter.getBuilderNode();
-                Set<CTEId> cteIds = buildCteIds.computeIfAbsent(builder.right(),
-                        build -> collectBuildCteIds(build, cteProducerMap));
-                RuntimeFilter split = splitSharedCteRuntimeFilter(filter, cteIds, rfCtx);
-                if (split != null) {
-                    splitFilters.add(split);
-                }
-            }
-        }
         // collect the cte consumers that are runtime filter targets, grouped by the cte they read
         Map<CTEId, Set<PhysicalCTEConsumer>> cteIdToConsumersWithRF = Maps.newHashMap();
         Map<PhysicalCTEConsumer, Set<RuntimeFilter>> consumerToRFs = Maps.newHashMap();
-        for (RuntimeFilter rf : Iterables.concat(filters, splitFilters)) {
+        for (RuntimeFilter rf : rfCtx.getNereidsRuntimeFilter()) {
             for (PhysicalRelation target : rf.getTargetScans()) {
                 if (target instanceof PhysicalCTEConsumer) {
                     PhysicalCTEConsumer consumer = (PhysicalCTEConsumer) target;
