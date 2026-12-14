@@ -148,12 +148,6 @@ public:
 
     size_t get_capacity() override { return _cache->get_capacity(); }
 
-    bool can_fit_size(const CacheKey& key, size_t charge) const {
-        DCHECK(_lru_cache_type == LRUCacheType::SIZE);
-        const auto* sharded_cache = dynamic_cast<const ShardedLRUCache*>(_cache.get());
-        return sharded_cache != nullptr && sharded_cache->can_fit_size(key, charge);
-    }
-
     uint64_t new_id() { return _cache->new_id(); };
 
     // Subclass can override this method to determine whether to do the minor or full gc

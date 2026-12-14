@@ -796,12 +796,6 @@ size_t ShardedLRUCache::get_capacity() {
     return _capacity;
 }
 
-bool ShardedLRUCache::can_fit_size(const CacheKey& key, size_t charge) const {
-    const size_t capacity = _shards[_shard(_hash_slice(key))]->get_capacity();
-    const size_t overhead = sizeof(LRUHandle) - 1 + key.size();
-    return overhead <= capacity && charge <= capacity - overhead;
-}
-
 Cache::Handle* ShardedLRUCache::insert(const CacheKey& key, void* value, size_t charge,
                                        CachePriority priority) {
     const uint32_t hash = _hash_slice(key);

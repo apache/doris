@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -59,10 +60,12 @@
 #include "format_v2/parquet/reader/native/page_reader.h"
 #include "io/fs/buffered_reader.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "storage/cache/page_cache.h"
 #include "util/bit_util.h"
 #include "util/block_compression.h"
 #include "util/cpu_info.h"
+#include "util/defer_op.h"
 #include "util/simd/bits.h"
 #include "util/simd/parquet_kernels.h"
 #include "util/unaligned.h"
@@ -1848,11 +1851,52 @@ void ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_try_cache_page(const Slice
     if (header.empty()) {
         return;
     }
-    const auto key = _page_reader->make_page_cache_key(_page_reader->header_start_offset());
     const std::array parts {Slice(header.data(), header.size()), level_bytes, payload};
-    if (!StoragePageCache::instance()->try_insert_data_page_copy(key, parts)) {
+    size_t bytes = 0;
+    for (const auto& part : parts) {
+        if (part.size > std::numeric_limits<size_t>::max() - bytes) {
+            return;
+        }
+        bytes += part.size;
+    }
+
+    std::optional<StoragePageCache::CacheKey> key;
+    std::unique_ptr<DataPage> page;
+    try {
+        key.emplace(_page_reader->make_page_cache_key(_page_reader->header_start_offset()));
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool wait_gc = memory.wait_gc();
+        // The reader can decode from its existing buffer. The optional cache allocation must
+        // leave the query's GC wait available for the next required allocation.
+        memory.disable_wait_gc();
+        ++enable_thread_catch_bad_alloc;
+        Defer restore_alloc_check([&] {
+            --enable_thread_catch_bad_alloc;
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            }
+        });
+        page = std::make_unique<DataPage>(bytes, true, segment_v2::DATA_PAGE);
+    } catch (const Exception& e) {
+        if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
+            throw;
+        }
+        return;
+    } catch (const std::bad_alloc&) {
         return;
     }
+
+    auto* output = page->data();
+    for (const auto& part : parts) {
+        if (!part.empty()) {
+            std::memcpy(output, part.data, part.size);
+            output += part.size;
+        }
+    }
+
+    PageCacheHandle handle;
+    StoragePageCache::instance()->insert(*key, page.get(), &handle, segment_v2::DATA_PAGE);
+    page.release();
     ++_chunk_statistics.page_cache_write_counter;
     if (decompressed) {
         ++_chunk_statistics.page_cache_decompressed_write_counter;
