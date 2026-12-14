@@ -30,6 +30,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <memory>
@@ -2008,6 +2009,136 @@ TEST(FileScannerV2Test, OpenErrorsNameSelectedRangeBeforePreparingReader) {
     EXPECT_EQ(scanner.get_current_scan_range_name(), range.path);
 }
 
+TEST(FileScannerV2Test, WholeFileLoadUsesEachFileGroupsCsvParameters) {
+    test::ScopedTempDirectory directory {"file_scanner_v2"};
+    TDescriptorTable thrift_descriptors;
+    const auto type = make_nullable(std::make_shared<DataTypeString>());
+    for (int tuple_id = 0; tuple_id < 3; ++tuple_id) {
+        TTupleDescriptor tuple;
+        tuple.__set_id(tuple_id);
+        tuple.__set_numNullBytes(1);
+        thrift_descriptors.tupleDescriptors.push_back(tuple);
+
+        TSlotDescriptor slot;
+        slot.__set_id(tuple_id);
+        slot.__set_parent(tuple_id);
+        slot.__set_slotType(type->to_thrift());
+        slot.__set_columnPos(0);
+        slot.__set_slotIdx(0);
+        slot.__set_nullIndicatorByte(0);
+        slot.__set_nullIndicatorBit(0);
+        slot.__set_isMaterialized(true);
+        slot.__set_colName("value");
+        thrift_descriptors.slotDescriptors.push_back(slot);
+    }
+    ObjectPool pool;
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descriptors, &descriptors).ok());
+    MockRuntimeState state;
+    state.set_desc_tbl(descriptors);
+    state._query_options.__set_parallel_instance(1);
+    state._query_options.__set_max_file_scanners_concurrency(1);
+
+    std::vector<TScanRangeParams> scan_ranges;
+    const std::vector<std::string> input_lines {"\"first\"\n", "\"second\"\n"};
+    for (size_t i = 0; i < input_lines.size(); ++i) {
+        const int source_id = cast_set<int>(i) + 1;
+        const auto path = directory.path() / fmt::format("group_{}.csv", source_id);
+        {
+            std::ofstream output(path);
+            output << input_lines[i];
+            ASSERT_TRUE(output.good());
+        }
+
+        TFileTextScanRangeParams text_params;
+        text_params.__set_column_separator(",");
+        text_params.__set_line_delimiter("\n");
+        text_params.__set_enclose(i == 0 ? '"' : '\0');
+        TFileAttributes attributes;
+        attributes.__set_text_params(text_params);
+        attributes.__set_read_by_column_def(true);
+
+        TFileScanSlotInfo file_slot;
+        file_slot.__set_slot_id(source_id);
+        file_slot.__set_is_file_slot(true);
+        TSlotRef ref;
+        ref.__set_slot_id(source_id);
+        ref.__set_tuple_id(source_id);
+        TExprNode slot_ref;
+        slot_ref.__set_node_type(TExprNodeType::SLOT_REF);
+        slot_ref.__set_type(type->to_thrift());
+        slot_ref.__set_num_children(0);
+        slot_ref.__set_is_nullable(true);
+        slot_ref.__set_slot_ref(ref);
+        TExpr expr;
+        expr.__set_nodes({slot_ref});
+
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_CSV_PLAIN);
+        params.__set_src_tuple_id(source_id);
+        params.__set_dest_tuple_id(0);
+        params.__set_num_of_columns_from_file(1);
+        params.__set_required_slots({file_slot});
+        params.__set_expr_of_dest_slot({{0, expr}});
+        params.__set_file_attributes(attributes);
+
+        TFileRangeDesc range;
+        range.__set_path(path.string());
+        range.__set_start_offset(0);
+        range.__set_size(cast_set<int64_t>(input_lines[i].size()));
+        range.__set_file_size(range.size);
+        TFileScanRange file_scan_range;
+        file_scan_range.__set_params(params);
+        file_scan_range.__set_ranges({range});
+        TScanRangeParams scan_range;
+        scan_range.scan_range.ext_scan_range.__set_file_scan_range(file_scan_range);
+        scan_ranges.push_back(std::move(scan_range));
+    }
+
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_limit(-1);
+    plan.__set_row_tuples({0});
+    TFileScanNode file_scan_node;
+    file_scan_node.__set_tuple_id(0);
+    plan.__set_file_scan_node(file_scan_node);
+    FileScanOperatorX node(&pool, plan, 0, *descriptors, 1);
+    ASSERT_TRUE(node.init(plan, &state).ok());
+    ASSERT_TRUE(node.prepare(&state).ok());
+
+    RuntimeProfile profile("whole_file_load_groups");
+    const std::map<int, std::pair<std::shared_ptr<BasicSharedState>,
+                                  std::vector<std::shared_ptr<Dependency>>>>
+            shared_state_map;
+    LocalStateInfo info {.parent_profile = &profile,
+                         .scan_ranges = scan_ranges,
+                         .shared_state = nullptr,
+                         .shared_state_map = shared_state_map,
+                         .task_idx = 0};
+    auto local_state = FileScanLocalState::create_unique(&state, &node);
+    ASSERT_TRUE(local_state->init(&state, info).ok());
+    std::list<ScannerSPtr> scanners;
+    ASSERT_TRUE(local_state->_init_scanners(&scanners).ok());
+    ASSERT_EQ(1, scanners.size());
+    auto& scanner = scanners.front();
+    ASSERT_TRUE(scanner->open(&state).ok());
+
+    std::vector<std::string> values;
+    bool eof = false;
+    while (!eof) {
+        Block block(descriptors->get_tuple_descriptor(0)->slots(), 0);
+        const auto status = scanner->get_block(&state, &block, &eof);
+        ASSERT_TRUE(status.ok()) << status;
+        for (size_t i = 0; i < block.rows(); ++i) {
+            values.push_back((*block.get_by_position(0).column)[i].get<TYPE_STRING>());
+        }
+    }
+    EXPECT_EQ((std::vector<std::string> {"first", "\"second\""}), values);
+    ASSERT_TRUE(scanner->close(&state).ok());
+}
+
 TEST(FileScannerV2Test, PrepareErrorsNameNextFileInsteadOfPreviousFile) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("prepare_error_context");
@@ -2263,10 +2394,10 @@ TEST(FileScannerV2Test, RemoteSplitSourceStopsLocallyWithoutQueryCancellation) {
     RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1);
     std::atomic_bool scanner_stop {true};
     bool has_next = true;
-    TFileRangeDesc range;
+    FileScanSplit split;
 
     ASSERT_FALSE(state.is_cancelled());
-    ASSERT_TRUE(source.get_next(&has_next, &range, &scanner_stop).ok());
+    ASSERT_TRUE(source.get_next(&has_next, &split, &scanner_stop).ok());
     EXPECT_FALSE(has_next);
 }
 
@@ -2853,12 +2984,12 @@ public:
     explicit RemoteStyleSplitSourceConnector(std::vector<TFileRangeDesc> ranges)
             : _ranges(std::move(ranges)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status get_next(bool* has_next, FileScanSplit* split, const std::atomic_bool*) override {
         std::scoped_lock lock(_lock);
         ++_get_next_calls;
         *has_next = _next < _ranges.size();
         if (*has_next) {
-            *range = _ranges[_next++];
+            split->range = _ranges[_next++];
         }
         return Status::OK();
     }
@@ -2882,12 +3013,12 @@ public:
     explicit BlockingRemoteStyleSplitSourceConnector(TFileRangeDesc range)
             : _range(std::move(range)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status get_next(bool* has_next, FileScanSplit* split, const std::atomic_bool*) override {
         std::unique_lock lock(_lock);
         if (!_source_returned) {
             _source_returned = true;
             *has_next = true;
-            *range = _range;
+            split->range = _range;
             return Status::OK();
         }
         _fetch_started = true;

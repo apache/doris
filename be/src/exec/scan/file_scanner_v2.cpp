@@ -359,16 +359,6 @@ Status FileScannerV2::_open_wrapped(RuntimeState* state) {
     }
     RETURN_IF_ERROR(_get_next_scan_range(&_first_scan_range));
     if (_first_scan_range) {
-        if (_is_load) {
-            _table_reader = std::make_unique<format::LoadTableReader>(
-                    state->desc_tbl().get_tuple_descriptor(_params->src_tuple_id),
-                    _output_tuple_desc);
-        } else {
-            RETURN_IF_ERROR(_create_table_reader_for_format(_current_range, &_table_reader));
-        }
-        DORIS_CHECK(_table_reader != nullptr);
-        RETURN_IF_ERROR(_init_expr_ctxes());
-        RETURN_IF_ERROR(_init_table_reader(_current_range));
         // Refine the first source split before yielding the scanner worker. Other scanners may be
         // waiting for its physical children, so deferring publication until a later get_block()
         // turn could let those waiters occupy the scan thread pool ahead of the producer.
@@ -384,13 +374,43 @@ Status FileScannerV2::_get_next_scan_range(bool* has_next) {
     RETURN_IF_ERROR(_split_source->get_next_split(has_next, &_current_split, &_should_stop));
     if (*has_next) {
         _current_range = _current_split.materialize_range();
-        RETURN_IF_ERROR(validate_file_scan_support(*_params, &_current_range));
+        RETURN_IF_ERROR(validate_file_scan_support(*_scan_params_for_split(), &_current_range));
     } else {
         _current_split = {};
         // Final counter publication happens after EOS. Keep the last materialized range so its
         // range-only file type still controls storage and load accounting during that publication.
     }
     return Status::OK();
+}
+
+const TFileScanRangeParams* FileScannerV2::_scan_params_for_split() const {
+    return _is_load && _current_split.scan_params != nullptr ? _current_split.scan_params : _params;
+}
+
+Status FileScannerV2::_ensure_table_reader_for_split() {
+    const auto* params = _scan_params_for_split();
+    if (_table_reader != nullptr && (params == _params || *params == *_params)) {
+        return Status::OK();
+    }
+    if (_table_reader != nullptr) {
+        RETURN_IF_ERROR(_table_reader->close());
+        _table_reader.reset();
+    }
+
+    _params = params;
+    if (_is_load) {
+        // A file group owns both the physical reader options and the source tuple and expressions.
+        auto* source_tuple = _state->desc_tbl().get_tuple_descriptor(_params->src_tuple_id);
+        if (source_tuple == nullptr) {
+            return Status::InvalidArgument("Missing source tuple {} for file load",
+                                           _params->src_tuple_id);
+        }
+        _table_reader = std::make_unique<format::LoadTableReader>(source_tuple, _output_tuple_desc);
+    } else {
+        RETURN_IF_ERROR(_create_table_reader_for_format(_current_range, &_table_reader));
+    }
+    RETURN_IF_ERROR(_init_expr_ctxes());
+    return _init_table_reader(_current_range);
 }
 
 Status FileScannerV2::_retire_current_source_split(std::vector<FileScanSplit> generated_splits) {
@@ -513,7 +533,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
 }
 
 Status FileScannerV2::_prepare_current_split() {
-    DORIS_CHECK(_table_reader != nullptr);
+    RETURN_IF_ERROR(_ensure_table_reader_for_split());
 
     const auto format_type = get_range_format_type(*_params, _current_range);
     _init_adaptive_batch_size_state(format_type);

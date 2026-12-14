@@ -54,7 +54,7 @@ Status SplitSourceConnector::get_next_split(bool* has_next, FileScanSplit* split
             continue;
         }
 
-        TFileRangeDesc range;
+        FileScanSplit source;
         bool has_source = false;
         // Record the in-flight claim before dropping the queue lock, so another scanner cannot
         // report raw EOS before this claim becomes an active source. The potentially blocking
@@ -63,7 +63,7 @@ Status SplitSourceConnector::get_next_split(bool* has_next, FileScanSplit* split
         _source_claim_in_progress = true;
         lock.unlock();
         const auto source_status =
-                get_next(&has_source, &range, scanner_stop == nullptr ? &_stopped : scanner_stop);
+                get_next(&has_source, &source, scanner_stop == nullptr ? &_stopped : scanner_stop);
         lock.lock();
         _source_claim_in_progress = false;
         if (source_status.ok() && !has_source) {
@@ -77,11 +77,7 @@ Status SplitSourceConnector::get_next_split(bool* has_next, FileScanSplit* split
             return Status::OK();
         }
         if (has_source) {
-            // A scanner reuses its output envelope across files. Reset child-only shared range and
-            // context state before installing a raw FE range, or materialization can read the
-            // previous child's file instead of this source.
-            *split = {};
-            split->range = std::move(range);
+            *split = std::move(source);
             split->is_source_split = true;
             split->source_split_id = _next_source_split_id++;
             split->source_progress = std::make_shared<SourceSplitProgress>();
@@ -115,6 +111,7 @@ Status SplitSourceConnector::finish_source_split(const FileScanSplit& source_spl
                 split.is_source_split = false;
                 split.source_split_id = 0;
                 split.source_progress = source_split.source_progress;
+                split.scan_params = source_split.scan_params;
                 _generated_splits.push_back(std::move(split));
             }
         }
@@ -134,16 +131,17 @@ void SplitSourceConnector::stop() {
     _split_ready.notify_all();
 }
 
-Status LocalSplitSourceConnector::get_next(bool* has_next, TFileRangeDesc* range,
+Status LocalSplitSourceConnector::get_next(bool* has_next, FileScanSplit* split,
                                            const std::atomic_bool* /*scanner_stop*/) {
     std::lock_guard<std::mutex> l(_range_lock);
     *has_next = false;
     if (_scan_index < _scan_ranges.size()) {
-        auto& ranges = _scan_ranges[_scan_index].scan_range.ext_scan_range.file_scan_range.ranges;
-        if (_range_index < ranges.size()) {
+        const auto& file_scan = _scan_ranges[_scan_index].scan_range.ext_scan_range.file_scan_range;
+        if (_range_index < file_scan.ranges.size()) {
             *has_next = true;
-            *range = ranges[_range_index++];
-            if (_range_index == ranges.size()) {
+            split->range = file_scan.ranges[_range_index++];
+            split->scan_params = file_scan.__isset.params ? &file_scan.params : nullptr;
+            if (_range_index == file_scan.ranges.size()) {
                 _scan_index++;
                 _range_index = 0;
             }
@@ -152,7 +150,7 @@ Status LocalSplitSourceConnector::get_next(bool* has_next, TFileRangeDesc* range
     return Status::OK();
 }
 
-Status RemoteSplitSourceConnector::get_next(bool* has_next, TFileRangeDesc* range,
+Status RemoteSplitSourceConnector::get_next(bool* has_next, FileScanSplit* split,
                                             const std::atomic_bool* scanner_stop) {
     std::lock_guard<std::mutex> l(_range_lock);
     *has_next = false;
@@ -210,7 +208,7 @@ Status RemoteSplitSourceConnector::get_next(bool* has_next, TFileRangeDesc* rang
         auto& ranges = _scan_ranges[_scan_index].scan_range.ext_scan_range.file_scan_range.ranges;
         if (_range_index < ranges.size()) {
             *has_next = true;
-            *range = ranges[_range_index++];
+            split->range = ranges[_range_index++];
             if (_range_index == ranges.size()) {
                 _scan_index++;
                 _range_index = 0;
