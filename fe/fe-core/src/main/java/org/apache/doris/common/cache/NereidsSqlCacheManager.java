@@ -89,6 +89,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -110,6 +111,7 @@ import java.util.stream.Stream;
  */
 public class NereidsSqlCacheManager {
     private static final Logger LOG = LogManager.getLogger(NereidsSqlCacheManager.class);
+    private static final int KEY_LOCK_STRIPES = 64;
     // key: <ctl.db>:<user>:<sql>
     // value: SqlCacheContext
     private volatile Cache<String, SqlCacheContext> sqlCaches;
@@ -120,12 +122,27 @@ public class NereidsSqlCacheManager {
     private final ConcurrentHashMap<Long, Set<String>> tableIdToSqlKeys = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<FullTableName, Set<String>> nameToSqlKeys = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, EntryDependencies> keyDependencies = new ConcurrentHashMap<>();
+    // Striped reentrant locks serialize each key's primary put with its removal cleanup
+    // (lock order: keyLock -> tableIdToSqlKeys / nameToSqlKeys).
+    private final Object[] keyLocks = createKeyLocks();
 
     public NereidsSqlCacheManager() {
         sqlCaches = buildSqlCaches(
                 Config.sql_cache_manage_num,
                 Config.expire_sql_cache_in_fe_second
         );
+    }
+
+    private static Object[] createKeyLocks() {
+        Object[] locks = new Object[KEY_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private Object lockFor(String key) {
+        return keyLocks[key.hashCode() & (KEY_LOCK_STRIPES - 1)];
     }
 
     public SqlCacheMetadataVersions.Snapshot newMetadataSnapshot() {
@@ -135,6 +152,12 @@ public class NereidsSqlCacheManager {
     @VisibleForTesting
     public Cache<String, SqlCacheContext> getSqlCaches() {
         return indexedSqlCachesView;
+    }
+
+    /** Return how many SQL cache keys are currently tracked in the reverse index for unit tests. */
+    @VisibleForTesting
+    public int trackedKeyCountForTest() {
+        return keyDependencies.size();
     }
 
     public void invalidateAboutTable(TableIf tableIf) {
@@ -157,16 +180,16 @@ public class NereidsSqlCacheManager {
         metadataVersions.invalidateTable(tableId, invalidateTableName);
         Set<String> invalidateKeys = new LinkedHashSet<>();
         if (tableId != -1L) {
-            tableIdToSqlKeys.computeIfPresent(tableId, (id, keys) -> {
+            Set<String> keys = tableIdToSqlKeys.remove(tableId);
+            if (keys != null) {
                 invalidateKeys.addAll(keys);
-                return null;
-            });
+            }
         }
         if (invalidateTableName != null) {
-            nameToSqlKeys.computeIfPresent(invalidateTableName, (name, keys) -> {
+            Set<String> keys = nameToSqlKeys.remove(invalidateTableName);
+            if (keys != null) {
                 invalidateKeys.addAll(keys);
-                return null;
-            });
+            }
         }
         if (!invalidateKeys.isEmpty()) {
             sqlCaches.invalidateAll(invalidateKeys);
@@ -176,16 +199,7 @@ public class NereidsSqlCacheManager {
     public void invalidateAll() {
         metadataVersions.invalidateAll();
         sqlCaches.invalidateAll();
-        tableIdToSqlKeys.forEach((id, ignored) -> tableIdToSqlKeys.computeIfPresent(id, (k, keys) -> {
-            keys.removeIf(sqlKey -> sqlCaches.getIfPresent(sqlKey) == null);
-            return keys.isEmpty() ? null : keys;
-        }));
-        nameToSqlKeys.forEach((name, ignored) -> nameToSqlKeys.computeIfPresent(name, (k, keys) -> {
-            keys.removeIf(sqlKey -> sqlCaches.getIfPresent(sqlKey) == null);
-            return keys.isEmpty() ? null : keys;
-        }));
-        keyDependencies.forEach((k, ignored) ->
-                keyDependencies.computeIfPresent(k, (key, deps) -> sqlCaches.getIfPresent(key) == null ? null : deps));
+        reconcileIndexes();
     }
 
     public void invalidateAboutDatabase(String catalog, String db) {
@@ -232,6 +246,7 @@ public class NereidsSqlCacheManager {
         newSqlCaches.putAll(sqlCacheManager.sqlCaches.asMap());
         sqlCacheManager.sqlCaches = newSqlCaches;
         newSqlCaches.cleanUp();
+        sqlCacheManager.reconcileIndexes();
     }
 
     private Cache<String, SqlCacheContext> buildSqlCaches(int sqlCacheNum, long expireAfterAccessSeconds) {
@@ -255,40 +270,56 @@ public class NereidsSqlCacheManager {
 
     private void putSqlCache(String key, SqlCacheContext context) {
         EntryDependencies deps = EntryDependencies.of(context);
-        // Put before indexing so any invalidateAboutTable that observes key in the index
-        // is guaranteed to invalidate the put entry (no untracked orphan).
-        sqlCaches.put(key, context);
-        EntryDependencies previous = keyDependencies.put(key, deps);
-        for (Long tableId : deps.tableIds) {
-            tableIdToSqlKeys.compute(tableId, (id, keys) -> {
-                Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
-                target.add(key);
-                return target;
-            });
-        }
-        for (FullTableName name : deps.names) {
-            nameToSqlKeys.compute(name, (n, keys) -> {
-                Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
-                target.add(key);
-                return target;
-            });
-        }
-        if (previous != null) {
-            for (Long oldId : previous.tableIds) {
-                if (!deps.tableIds.contains(oldId)) {
-                    removeKeyFromTableIdIndex(key, oldId);
+        synchronized (lockFor(key)) {
+            // Put primary entry BEFORE indexing so any invalidateAboutTable that observes key in the
+            // reverse index is guaranteed to invalidate this put entry, while holding lockFor(key)
+            // serializes index publication with any concurrent removal callback.
+            sqlCaches.put(key, context);
+            EntryDependencies previous = keyDependencies.put(key, deps);
+            for (Long tableId : deps.tableIds) {
+                tableIdToSqlKeys.compute(tableId, (id, keys) -> {
+                    Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+                    target.add(key);
+                    return target;
+                });
+            }
+            for (FullTableName name : deps.names) {
+                nameToSqlKeys.compute(name, (n, keys) -> {
+                    Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+                    target.add(key);
+                    return target;
+                });
+            }
+            if (previous != null) {
+                for (Long oldId : previous.tableIds) {
+                    if (!deps.tableIds.contains(oldId)) {
+                        removeKeyFromTableIdIndex(key, oldId);
+                    }
+                }
+                for (FullTableName oldName : previous.names) {
+                    if (!deps.names.contains(oldName)) {
+                        removeKeyFromNameIndex(key, oldName);
+                    }
                 }
             }
-            for (FullTableName oldName : previous.names) {
-                if (!deps.names.contains(oldName)) {
-                    removeKeyFromNameIndex(key, oldName);
-                }
+            // Guard against immediate eviction/invalidation before returning.
+            if (sqlCaches.getIfPresent(key) == null) {
+                cleanupKeyLocked(key, null);
             }
         }
     }
 
     private void onSqlCacheRemoved(String key, SqlCacheContext removedValue) {
-        EntryDependencies deps = keyDependencies.get(key);
+        synchronized (lockFor(key)) {
+            if (sqlCaches.getIfPresent(key) != null) {
+                return;
+            }
+            cleanupKeyLocked(key, removedValue);
+        }
+    }
+
+    private void cleanupKeyLocked(String key, SqlCacheContext removedValue) {
+        EntryDependencies deps = keyDependencies.remove(key);
         if (deps == null && removedValue != null) {
             deps = EntryDependencies.of(removedValue);
         }
@@ -300,15 +331,18 @@ public class NereidsSqlCacheManager {
                 removeKeyFromNameIndex(key, name);
             }
         }
-        keyDependencies.computeIfPresent(key, (k, existing) -> sqlCaches.getIfPresent(k) == null ? null : existing);
+    }
+
+    private void reconcileIndexes() {
+        for (String key : new ArrayList<>(keyDependencies.keySet())) {
+            if (sqlCaches.getIfPresent(key) == null) {
+                onSqlCacheRemoved(key, null);
+            }
+        }
     }
 
     private void removeKeyFromTableIdIndex(String key, long tableId) {
         tableIdToSqlKeys.computeIfPresent(tableId, (id, keys) -> {
-            EntryDependencies currentDeps = keyDependencies.get(key);
-            if (sqlCaches.getIfPresent(key) != null && currentDeps != null && currentDeps.tableIds.contains(tableId)) {
-                return keys;
-            }
             keys.remove(key);
             return keys.isEmpty() ? null : keys;
         });
@@ -316,10 +350,6 @@ public class NereidsSqlCacheManager {
 
     private void removeKeyFromNameIndex(String key, FullTableName name) {
         nameToSqlKeys.computeIfPresent(name, (n, keys) -> {
-            EntryDependencies currentDeps = keyDependencies.get(key);
-            if (sqlCaches.getIfPresent(key) != null && currentDeps != null && currentDeps.names.contains(name)) {
-                return keys;
-            }
             keys.remove(key);
             return keys.isEmpty() ? null : keys;
         });

@@ -38,8 +38,8 @@ import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -50,11 +50,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
@@ -153,11 +152,18 @@ public class SimpleAggCacheMgr {
         private final ColumnMinMax minMax;
         private final long version;
         private final long versionTime;
+        // Strong reference keeps the weak-valued per-table generation cell alive while this entry
+        // is resident in cache; GC reclaims unused cells automatically with no removalListener.
+        private final AtomicLong generationCell;
+        private final long generation;
 
-        CacheValue(ColumnMinMax minMax, long version, long versionTime) {
+        CacheValue(ColumnMinMax minMax, long version, long versionTime,
+                AtomicLong generationCell, long generation) {
             this.minMax = minMax;
             this.version = version;
             this.versionTime = versionTime;
+            this.generationCell = generationCell;
+            this.generation = generation;
         }
 
         ColumnMinMax minMax() {
@@ -171,6 +177,10 @@ public class SimpleAggCacheMgr {
         long versionTime() {
             return versionTime;
         }
+
+        boolean isGenerationCurrent() {
+            return generationCell == null || generationCell.get() == generation;
+        }
     }
 
     /**
@@ -180,11 +190,16 @@ public class SimpleAggCacheMgr {
         private final long rowCount;
         private final long version;
         private final long versionTime;
+        private final AtomicLong generationCell;
+        private final long generation;
 
-        RowCountValue(long rowCount, long version, long versionTime) {
+        RowCountValue(long rowCount, long version, long versionTime,
+                AtomicLong generationCell, long generation) {
             this.rowCount = rowCount;
             this.version = version;
             this.versionTime = versionTime;
+            this.generationCell = generationCell;
+            this.generation = generation;
         }
 
         long rowCount() {
@@ -198,6 +213,10 @@ public class SimpleAggCacheMgr {
         long versionTime() {
             return versionTime;
         }
+
+        boolean isGenerationCurrent() {
+            return generationCell == null || generationCell.get() == generation;
+        }
     }
 
     private static final Logger LOG = LogManager.getLogger(SimpleAggCacheMgr.class);
@@ -207,9 +226,9 @@ public class SimpleAggCacheMgr {
 
     private final AsyncLoadingCache<ColumnMinMaxKey, Optional<CacheValue>> cache;
     private final AsyncLoadingCache<Long, Optional<RowCountValue>> rowCountCache;
-    // Per-table secondary index so invalidateTable() evicts only this table's cached columns
-    // instead of scanning up to Config.stats_cache_size (default 500,000) entries.
-    private final ConcurrentHashMap<Long, Set<ColumnMinMaxKey>> tableMinMaxKeys = new ConcurrentHashMap<>();
+    // Weak-valued per-table invalidation generation so invalidateTable() is O(1) without scanning
+    // up to Config.stats_cache_size (default 500,000) entries or relying on executor removal callbacks.
+    private final Cache<Long, AtomicLong> tableInvalidationGenerations = Caffeine.newBuilder().weakValues().build();
 
     /**
      * Protected no-arg constructor for test subclassing.
@@ -224,16 +243,11 @@ public class SimpleAggCacheMgr {
         this.cache = Caffeine.newBuilder()
                 .maximumSize(Config.stats_cache_size)
                 .executor(executor)
-                .removalListener((ColumnMinMaxKey key, Optional<CacheValue> value, RemovalCause cause) -> {
-                    if (key != null && cause != RemovalCause.REPLACED) {
-                        onMinMaxKeyRemoved(key);
-                    }
-                })
-                .buildAsync(new CacheLoader());
+                .buildAsync(new CacheLoader(tableInvalidationGenerations));
         this.rowCountCache = Caffeine.newBuilder()
                 .maximumSize(Config.stats_cache_size)
                 .executor(executor)
-                .buildAsync(new RowCountLoader());
+                .buildAsync(new RowCountLoader(tableInvalidationGenerations));
     }
 
     private static SimpleAggCacheMgr getInstance() {
@@ -298,13 +312,13 @@ public class SimpleAggCacheMgr {
      */
     public Optional<ColumnMinMax> getStats(ColumnMinMaxKey key, long callerVersionTime,
             LongSupplier versionSupplier) {
-        CompletableFuture<Optional<CacheValue>> future = getOrTrackMinMax(key);
+        CompletableFuture<Optional<CacheValue>> future = cache.get(key);
         if (future.isDone()) {
             try {
                 Optional<CacheValue> cacheValue = future.get();
                 if (cacheValue.isPresent()) {
                     CacheValue value = cacheValue.get();
-                    if (value.versionTime() == callerVersionTime) {
+                    if (value.isGenerationCurrent() && value.versionTime() == callerVersionTime) {
                         // Times match — verify version to guard against two writes in the same ms.
                         // versionSupplier may be an RPC in cloud mode; it is only invoked here.
                         long callerVersion = versionSupplier.getAsLong();
@@ -341,45 +355,13 @@ public class SimpleAggCacheMgr {
      * Evict all cached simple aggregate values for a table.
      */
     public void invalidateTable(long tableId) {
+        AtomicLong generationCell = tableInvalidationGenerations.getIfPresent(tableId);
+        if (generationCell != null) {
+            generationCell.incrementAndGet();
+        }
         if (rowCountCache != null) {
             rowCountCache.synchronous().invalidate(tableId);
         }
-        if (cache != null) {
-            tableMinMaxKeys.computeIfPresent(tableId, (id, keys) -> {
-                cache.synchronous().invalidateAll(keys);
-                return null;
-            });
-        }
-    }
-
-    private CompletableFuture<Optional<CacheValue>> getOrTrackMinMax(ColumnMinMaxKey key) {
-        long tableId = key.getTableId();
-        Set<ColumnMinMaxKey> keys = tableMinMaxKeys.get(tableId);
-        if (keys != null && keys.contains(key)) {
-            CompletableFuture<Optional<CacheValue>> future = cache.get(key);
-            if (tableMinMaxKeys.get(tableId) == keys && keys.contains(key)) {
-                return future;
-            }
-        }
-        @SuppressWarnings("unchecked")
-        CompletableFuture<Optional<CacheValue>>[] holder = new CompletableFuture[1];
-        tableMinMaxKeys.compute(tableId, (id, set) -> {
-            Set<ColumnMinMaxKey> target = set != null ? set : ConcurrentHashMap.newKeySet();
-            target.add(key);
-            holder[0] = cache.get(key);
-            return target;
-        });
-        return holder[0];
-    }
-
-    private void onMinMaxKeyRemoved(ColumnMinMaxKey key) {
-        tableMinMaxKeys.computeIfPresent(key.getTableId(), (id, keys) -> {
-            if (cache.asMap().containsKey(key)) {
-                return keys;
-            }
-            keys.remove(key);
-            return keys.isEmpty() ? null : keys;
-        });
     }
 
     /** Create an isolated cache manager instance for unit tests. */
@@ -388,27 +370,18 @@ public class SimpleAggCacheMgr {
         return new SimpleAggCacheMgr(executor);
     }
 
-    /** Populate a min/max cache entry and track it in the per-table index for unit tests. */
+    /** Populate a min/max cache entry bound to the table's current invalidation generation for unit tests. */
     @VisibleForTesting
     public void putMinMaxForTest(ColumnMinMaxKey key, ColumnMinMax value, long version, long versionTime) {
-        tableMinMaxKeys.compute(key.getTableId(), (id, set) -> {
-            Set<ColumnMinMaxKey> target = set != null ? set : ConcurrentHashMap.newKeySet();
-            target.add(key);
-            cache.put(key, CompletableFuture.completedFuture(Optional.of(new CacheValue(value, version, versionTime))));
-            return target;
-        });
+        AtomicLong generationCell = tableInvalidationGenerations.get(key.getTableId(), ignored -> new AtomicLong());
+        cache.put(key, CompletableFuture.completedFuture(Optional.of(
+                new CacheValue(value, version, versionTime, generationCell, generationCell.get()))));
     }
 
     /** Return whether a min/max entry is currently resident in the cache for unit tests. */
     @VisibleForTesting
     public boolean hasMinMaxForTest(ColumnMinMaxKey key) {
         return cache.asMap().containsKey(key);
-    }
-
-    /** Return how many tables currently have entries tracked in the min/max index for unit tests. */
-    @VisibleForTesting
-    public int trackedTableCountForTest() {
-        return tableMinMaxKeys.size();
     }
 
     /**
@@ -437,7 +410,7 @@ public class SimpleAggCacheMgr {
                 Optional<RowCountValue> cached = future.get();
                 if (cached.isPresent()) {
                     RowCountValue value = cached.get();
-                    if (value.versionTime() == callerVersionTime) {
+                    if (value.isGenerationCurrent() && value.versionTime() == callerVersionTime) {
                         // Times match — verify version to guard against two writes in the same ms.
                         long callerVersion = versionSupplier.getAsLong();
                         if (callerVersion < 0) {
@@ -566,6 +539,12 @@ public class SimpleAggCacheMgr {
     protected static final class CacheLoader
             implements AsyncCacheLoader<ColumnMinMaxKey, Optional<CacheValue>> {
 
+        private final Cache<Long, AtomicLong> tableInvalidationGenerations;
+
+        CacheLoader(Cache<Long, AtomicLong> tableInvalidationGenerations) {
+            this.tableInvalidationGenerations = tableInvalidationGenerations;
+        }
+
         @Override
         public @NonNull CompletableFuture<Optional<CacheValue>> asyncLoad(
                 @NonNull ColumnMinMaxKey key, @NonNull Executor executor) {
@@ -580,6 +559,10 @@ public class SimpleAggCacheMgr {
         }
 
         private Optional<CacheValue> doLoad(ColumnMinMaxKey key) throws Exception {
+            AtomicLong generationCell = tableInvalidationGenerations.get(key.getTableId(),
+                    ignored -> new AtomicLong());
+            long generationBefore = generationCell.get();
+
             // Look up the table by its ID
             TableIf tableIf = Env.getCurrentInternalCatalog().getTableByTableId(key.getTableId());
             if (!(tableIf instanceof OlapTable)) {
@@ -634,10 +617,11 @@ public class SimpleAggCacheMgr {
             // Definitive check: compare version before and after the query.
             // A same-millisecond write would not be caught by versionTime alone but shows up here.
             long versionAfter = olapTable.getVisibleVersion();
-            if (versionAfter != versionBefore) {
+            if (versionAfter != versionBefore || generationCell.get() != generationBefore) {
                 return Optional.empty();
             }
-            return Optional.of(new CacheValue(new ColumnMinMax(minVal, maxVal), versionAfter, versionTimeBefore));
+            return Optional.of(new CacheValue(new ColumnMinMax(minVal, maxVal), versionAfter, versionTimeBefore,
+                    generationCell, generationBefore));
         }
     }
 
@@ -647,6 +631,12 @@ public class SimpleAggCacheMgr {
      */
     protected static final class RowCountLoader
             implements AsyncCacheLoader<Long, Optional<RowCountValue>> {
+
+        private final Cache<Long, AtomicLong> tableInvalidationGenerations;
+
+        RowCountLoader(Cache<Long, AtomicLong> tableInvalidationGenerations) {
+            this.tableInvalidationGenerations = tableInvalidationGenerations;
+        }
 
         @Override
         public @NonNull CompletableFuture<Optional<RowCountValue>> asyncLoad(
@@ -662,6 +652,9 @@ public class SimpleAggCacheMgr {
         }
 
         private Optional<RowCountValue> doLoad(Long tableId) throws Exception {
+            AtomicLong generationCell = tableInvalidationGenerations.get(tableId, ignored -> new AtomicLong());
+            long generationBefore = generationCell.get();
+
             TableIf tableIf = Env.getCurrentInternalCatalog().getTableByTableId(tableId);
             if (!(tableIf instanceof OlapTable)) {
                 return Optional.empty();
@@ -699,10 +692,11 @@ public class SimpleAggCacheMgr {
             // Definitive check: compare version before and after the query.
             // A same-millisecond write would not be caught by versionTime alone but shows up here.
             long versionAfter = olapTable.getVisibleVersion();
-            if (versionAfter != versionBefore) {
+            if (versionAfter != versionBefore || generationCell.get() != generationBefore) {
                 return Optional.empty();
             }
-            return Optional.of(new RowCountValue(count, versionAfter, versionTimeBefore));
+            return Optional.of(new RowCountValue(count, versionAfter, versionTimeBefore,
+                    generationCell, generationBefore));
         }
     }
 }

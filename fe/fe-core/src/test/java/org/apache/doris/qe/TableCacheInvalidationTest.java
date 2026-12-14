@@ -954,38 +954,49 @@ class TableCacheInvalidationTest extends TestWithFeService {
 
     @Test
     void perTableSecondaryIndexesTargetInvalidationsAndCleanUp() throws Exception {
-        // 1. SimpleAggCacheMgr: per-table index evicts only target table columns and leaves unrelated tables intact.
+        // 1. SimpleAggCacheMgr: per-table generation fence rejects invalidated columns without full-cache scans,
+        // including replacement loads across light-schema-change DROP/ADD column at unchanged data version.
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             SimpleAggCacheMgr aggMgr = SimpleAggCacheMgr.createForTest(executor);
             SimpleAggCacheMgr.ColumnMinMaxKey t1c1 = new SimpleAggCacheMgr.ColumnMinMaxKey(101L, "c1");
             SimpleAggCacheMgr.ColumnMinMaxKey t1c2 = new SimpleAggCacheMgr.ColumnMinMaxKey(101L, "c2");
             SimpleAggCacheMgr.ColumnMinMaxKey t2c1 = new SimpleAggCacheMgr.ColumnMinMaxKey(202L, "c1");
-            SimpleAggCacheMgr.ColumnMinMax dummy = new SimpleAggCacheMgr.ColumnMinMax("1", "10");
-            aggMgr.putMinMaxForTest(t1c1, dummy, 1L, 100L);
-            aggMgr.putMinMaxForTest(t1c2, dummy, 1L, 100L);
-            aggMgr.putMinMaxForTest(t2c1, dummy, 1L, 100L);
-            Assertions.assertEquals(2, aggMgr.trackedTableCountForTest());
+            SimpleAggCacheMgr.ColumnMinMax oldVal = new SimpleAggCacheMgr.ColumnMinMax("100", "200");
+            SimpleAggCacheMgr.ColumnMinMax newVal = new SimpleAggCacheMgr.ColumnMinMax("0", "0");
+            aggMgr.putMinMaxForTest(t1c1, oldVal, 1L, 100L);
+            aggMgr.putMinMaxForTest(t1c2, oldVal, 1L, 100L);
+            aggMgr.putMinMaxForTest(t2c1, oldVal, 1L, 100L);
 
+            // Invalidating an unrelated table must leave resident entries usable.
             aggMgr.invalidateTable(999L);
-            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t1c1));
-            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t2c1));
-            Assertions.assertEquals(2, aggMgr.trackedTableCountForTest());
+            Assertions.assertEquals("100", aggMgr.getStats(t1c1, 100L, () -> 1L).orElseThrow().minValue());
+            Assertions.assertEquals("100", aggMgr.getStats(t2c1, 100L, () -> 1L).orElseThrow().minValue());
 
+            // Invalidating table 101 must immediately reject and evict all of table 101's columns
+            // even at unchanged (version=1, versionTime=100), while preserving table 202.
             aggMgr.invalidateTable(101L);
+            Assertions.assertFalse(aggMgr.getStats(t1c1, 100L, () -> 1L).isPresent());
             Assertions.assertFalse(aggMgr.hasMinMaxForTest(t1c1));
+            Assertions.assertFalse(aggMgr.getStats(t1c2, 100L, () -> 1L).isPresent());
             Assertions.assertFalse(aggMgr.hasMinMaxForTest(t1c2));
-            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t2c1));
-            Assertions.assertEquals(1, aggMgr.trackedTableCountForTest());
+            Assertions.assertEquals("100", aggMgr.getStats(t2c1, 100L, () -> 1L).orElseThrow().minValue());
+
+            // Replacement entry for table 101 must remain fenced on subsequent DDL invalidation.
+            aggMgr.putMinMaxForTest(t1c1, newVal, 1L, 100L);
+            Assertions.assertEquals("0", aggMgr.getStats(t1c1, 100L, () -> 1L).orElseThrow().minValue());
+            aggMgr.invalidateTable(101L);
+            Assertions.assertFalse(aggMgr.getStats(t1c1, 100L, () -> 1L).isPresent());
+            Assertions.assertEquals("100", aggMgr.getStats(t2c1, 100L, () -> 1L).orElseThrow().minValue());
 
             aggMgr.invalidateTable(202L);
-            Assertions.assertFalse(aggMgr.hasMinMaxForTest(t2c1));
-            Assertions.assertEquals(0, aggMgr.trackedTableCountForTest());
+            Assertions.assertFalse(aggMgr.getStats(t2c1, 100L, () -> 1L).isPresent());
         } finally {
             executor.shutdownNow();
         }
 
-        // 2. NereidsSqlCacheManager: inverted index evicts single-table and multi-table JOIN queries accurately.
+        // 2. NereidsSqlCacheManager: inverted index evicts single-table and multi-table JOIN queries accurately,
+        // and shrinking sql_cache_manage_num reconciles the secondary indexes.
         NereidsSqlCacheManager sql = Env.getCurrentEnv().getSqlCacheManager();
         warmSql("only_target", target);
         warmSql("only_control", control);
@@ -1008,7 +1019,24 @@ class TableCacheInvalidationTest extends TestWithFeService {
         sql.invalidateAboutTable(control);
         Assertions.assertNull(sql.getSqlCaches().getIfPresent("only_control"));
 
-        // 3. NereidsSortedPartitionsCacheManager: per-table ID index evicts only target even after rename.
+        warmSql("resize_1", target);
+        warmSql("resize_2", control);
+        warmSql("resize_3", target);
+        Config.sql_cache_manage_num = 1;
+        try {
+            NereidsSqlCacheManager.updateConfig();
+            Assertions.assertEquals(1, sql.getSqlCaches().asMap().size());
+            Assertions.assertEquals(1, sql.trackedKeyCountForTest(),
+                    "shrinking sql_cache_manage_num must reconcile reverse indexes");
+        } finally {
+            Config.sql_cache_manage_num = 100;
+            NereidsSqlCacheManager.updateConfig();
+        }
+        sql.invalidateAll();
+        Assertions.assertEquals(0, sql.trackedKeyCountForTest());
+
+        // 3. NereidsSortedPartitionsCacheManager: per-table ID index evicts only target even after rename,
+        // reconciles on shrink, and tolerates null soft-value collection after ID removal.
         NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
         sorted.invalidateAll();
         getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
@@ -1028,10 +1056,37 @@ class TableCacheInvalidationTest extends TestWithFeService {
         sorted.invalidateTable(oldTargetId);
         Assertions.assertEquals(2, sorted.getPartitionCaches().estimatedSize(),
                 "invalidating retired tableId must not evict a recreated table sharing the same name");
+
+        // Shrinking cache_partition_meta_table_manage_num must reconcile secondary indexes.
+        Config.cache_partition_meta_table_manage_num = 1;
+        try {
+            NereidsSortedPartitionsCacheManager.updateConfig();
+            Assertions.assertEquals(1, sorted.getPartitionCaches().asMap().size());
+            Assertions.assertEquals(1, sorted.trackedKeyCountForTest(),
+                    "shrinking cache_partition_meta_table_manage_num must reconcile secondary indexes");
+        } finally {
+            Config.cache_partition_meta_table_manage_num = 100;
+            NereidsSortedPartitionsCacheManager.updateConfig();
+        }
+
+        // Simulate soft-value collection (null value) after table-ID invalidation already cleared keyToTableId.
         sorted.invalidateTable(recreated.getId());
-        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
         sorted.invalidateTable(control.getId());
-        Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize());
+        Assertions.assertEquals(0, sorted.getPartitionCaches().asMap().size());
+        Assertions.assertEquals(0, sorted.trackedKeyCountForTest());
+        Class<?> tableIdClass = Class.forName(
+                "org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager$TableIdentifier");
+        java.lang.reflect.Constructor<?> tableIdCtor = tableIdClass.getDeclaredConstructor(
+                String.class, String.class, String.class);
+        tableIdCtor.setAccessible(true);
+        Object missingKey = tableIdCtor.newInstance(
+                InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
+        Class<?> ctxClass = Class.forName(
+                "org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager$PartitionCacheContext");
+        java.lang.reflect.Method onEntryRemoved = NereidsSortedPartitionsCacheManager.class
+                .getDeclaredMethod("onEntryRemoved", tableIdClass, ctxClass);
+        onEntryRemoved.setAccessible(true);
+        Assertions.assertDoesNotThrow(() -> onEntryRemoved.invoke(sorted, missingKey, null));
     }
 
     @Test
