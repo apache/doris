@@ -38,12 +38,15 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.io.CountingDataOutputStream;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
 import org.apache.doris.nereids.trees.plans.commands.info.BuildIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.IndexDefinition;
+import org.apache.doris.persist.meta.MetaPersistMethod;
+import org.apache.doris.persist.meta.PersistMetaModules;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.task.AgentTask;
 import org.apache.doris.task.AgentTaskQueue;
@@ -62,6 +65,9 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
@@ -1179,5 +1185,123 @@ public class IndexChangeJobTest {
         alterOps.add(dropIndexOp);
         // Should not throw — IF EXISTS silently returns
         schemaChangeHandler.process(alterOps, db, olapTable);
+    }
+
+    // Adds an inverted index to the master's table and starts building it, which creates one job.
+    private IndexChangeJob createBuildIndexJob(SchemaChangeHandler schemaChangeHandler) throws UserException {
+        Database db = masterEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
+        OlapTable olapTable = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId1);
+        String indexName = "index1";
+        TableNameInfo tableNameInfo = new TableNameInfo(masterEnv.getInternalCatalog().getName(), db.getName(),
+                olapTable.getName());
+        IndexDefinition indexDefinition = new IndexDefinition(indexName, false,
+                Lists.newArrayList(olapTable.getBaseSchema().get(1).getName()),
+                "INVERTED",
+                Maps.newHashMap(), "balabala");
+        CreateIndexOp createIndexOp = new CreateIndexOp(tableNameInfo, indexDefinition, false);
+        createIndexOp.validate(new ConnectContext());
+        ArrayList<AlterOp> alterOps = new ArrayList<>();
+        alterOps.add(createIndexOp);
+        schemaChangeHandler.process(alterOps, db, olapTable);
+        alterOps.clear();
+        BuildIndexOp buildIndexOp = new BuildIndexOp(tableNameInfo, indexName, null, false);
+        buildIndexOp.validate(new ConnectContext());
+        alterOps.add(buildIndexOp);
+        schemaChangeHandler.process(alterOps, db, olapTable);
+        Assertions.assertEquals(1, schemaChangeHandler.getIndexChangeJobs().size());
+        return schemaChangeHandler.getIndexChangeJobs().values().stream().findAny().get();
+    }
+
+    // Writes the master's index change jobs with the image module and reads them into the slave,
+    // as an FE that starts from a checkpoint image does.
+    private void saveAndLoadIndexChangeJobImage() throws Exception {
+        MetaPersistMethod module = PersistMetaModules.MODULES_MAP.get("indexChangeJob");
+        Assertions.assertNotNull(module, "no image module saves index change jobs");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        CountingDataOutputStream out = new CountingDataOutputStream(bytes);
+        long savedChecksum = (long) module.writeMethod.invoke(masterEnv, out, 0L);
+        out.flush();
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+        long loadedChecksum = (long) module.readMethod.invoke(slaveEnv, in, 0L);
+        Assertions.assertEquals(savedChecksum, loadedChecksum);
+        Assertions.assertEquals(0, in.available());
+    }
+
+    @Test
+    // a build index job that is unfinished in the image resumes on the FE that loads the image
+    public void testUnfinishedBuildIndexJobResumesFromImage() throws Exception {
+        if (fakeEnv != null) {
+            fakeEnv.close();
+        }
+        fakeEnv = new FakeEnv();
+        if (fakeEditLog != null) {
+            fakeEditLog.close();
+        }
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        IndexChangeJob masterJob = createBuildIndexJob(masterEnv.getSchemaChangeHandler());
+        Assertions.assertEquals(IndexChangeJob.JobState.WAITING_TXN, masterJob.getJobState());
+
+        saveAndLoadIndexChangeJobImage();
+
+        FakeEnv.setEnv(slaveEnv);
+        SchemaChangeHandler slaveHandler = slaveEnv.getSchemaChangeHandler();
+        IndexChangeJob slaveJob = slaveHandler.getIndexChangeJobs().get(masterJob.getJobId());
+        Assertions.assertNotNull(slaveJob);
+        Assertions.assertEquals(IndexChangeJob.JobState.WAITING_TXN, slaveJob.getJobState());
+        Assertions.assertEquals(masterJob.getPartitionId(), slaveJob.getPartitionId());
+        Assertions.assertEquals(masterJob.getAlterInvertedIndexesInfo(), slaveJob.getAlterInvertedIndexesInfo());
+        Assertions.assertEquals(1, slaveHandler.getAllIndexChangeJobInfos().size());
+
+        // the slave sends the build tasks again and finishes the job
+        slaveHandler.runAfterCatalogReady();
+        Assertions.assertEquals(IndexChangeJob.JobState.RUNNING, slaveJob.getJobState());
+        List<AgentTask> tasks = AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX);
+        Assertions.assertEquals(3, tasks.size());
+        for (AgentTask agentTask : tasks) {
+            agentTask.setFinished(true);
+        }
+        slaveHandler.runAfterCatalogReady();
+        Assertions.assertEquals(IndexChangeJob.JobState.FINISHED, slaveJob.getJobState());
+    }
+
+    @Test
+    // finished build index jobs stay listed after an image load, and expired ones are dropped
+    public void testFinishedBuildIndexJobKeptInImageUntilExpired() throws Exception {
+        if (fakeEnv != null) {
+            fakeEnv.close();
+        }
+        fakeEnv = new FakeEnv();
+        if (fakeEditLog != null) {
+            fakeEditLog.close();
+        }
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler masterHandler = masterEnv.getSchemaChangeHandler();
+        IndexChangeJob finishedJob = createBuildIndexJob(masterHandler);
+        masterHandler.runAfterCatalogReady();
+        for (AgentTask agentTask : AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX)) {
+            agentTask.setFinished(true);
+        }
+        masterHandler.runAfterCatalogReady();
+        Assertions.assertEquals(IndexChangeJob.JobState.FINISHED, finishedJob.getJobState());
+
+        OlapTable olapTable = (OlapTable) masterEnv.getInternalCatalog()
+                .getDbOrDdlException(CatalogTestUtil.testDbId1).getTableOrDdlException(CatalogTestUtil.testTableId1);
+        IndexChangeJob expiredJob = new IndexChangeJob(masterEnv.getNextId(), CatalogTestUtil.testDbId1,
+                olapTable.getId(), olapTable.getName(), 1000L, 0, olapTable.getBaseSchema(), olapTable.getIndexes());
+        Assertions.assertTrue(expiredJob.cancelImpl("cancelled for the test"));
+        expiredJob.setFinishedTimeMs(System.currentTimeMillis() - (Config.history_job_keep_max_second + 60) * 1000L);
+        masterHandler.addIndexChangeJob(expiredJob);
+        Assertions.assertEquals(2, masterHandler.getIndexChangeJobs().size());
+
+        saveAndLoadIndexChangeJobImage();
+
+        SchemaChangeHandler slaveHandler = slaveEnv.getSchemaChangeHandler();
+        Assertions.assertEquals(1, slaveHandler.getIndexChangeJobs().size());
+        IndexChangeJob loadedJob = slaveHandler.getIndexChangeJobs().get(finishedJob.getJobId());
+        Assertions.assertEquals(IndexChangeJob.JobState.FINISHED, loadedJob.getJobState());
+        Assertions.assertEquals(finishedJob.getFinishedTimeMs(), loadedJob.getFinishedTimeMs());
+        Assertions.assertEquals(1, slaveHandler.getAllIndexChangeJobInfos().size());
     }
 }

@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.alter.Alter;
 import org.apache.doris.alter.AlterJobV2;
 import org.apache.doris.alter.AlterJobV2.JobType;
+import org.apache.doris.alter.IndexChangeJob;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.alter.QuotaType;
 import org.apache.doris.alter.SchemaChangeHandler;
@@ -2585,6 +2586,22 @@ public class Env {
         return newChecksum;
     }
 
+    public long loadIndexChangeJob(DataInputStream dis, long checksum) throws IOException, MetaNotFoundException {
+        int size = dis.readInt();
+        long newChecksum = checksum ^ size;
+        for (int i = 0; i < size; i++) {
+            IndexChangeJob indexChangeJob = IndexChangeJob.read(dis);
+            if (indexChangeJob.isExpire()) {
+                LOG.info("index change job {} is expired, ignore it", indexChangeJob.getJobId());
+                continue;
+            }
+            // The image holds each job in its last journaled state, so load it the way journal replay does.
+            this.getSchemaChangeHandler().replayIndexChangeJob(indexChangeJob);
+        }
+        LOG.info("finished replay indexChangeJob from image");
+        return newChecksum;
+    }
+
     public long loadBackupHandler(DataInputStream dis, long checksum) throws IOException {
         getBackupHandler().readFields(dis);
         getBackupHandler().setEnv(this);
@@ -2962,6 +2979,19 @@ public class Env {
             alterJobV2.write(dos);
         }
 
+        return checksum;
+    }
+
+    public long saveIndexChangeJob(CountingDataOutputStream dos, long checksum) throws IOException {
+        // Copy the jobs first, because the master may remove expired jobs while an image is being dumped.
+        List<IndexChangeJob> indexChangeJobs =
+                Lists.newArrayList(this.getSchemaChangeHandler().getIndexChangeJobs().values());
+        int size = indexChangeJobs.size();
+        checksum ^= size;
+        dos.writeInt(size);
+        for (IndexChangeJob indexChangeJob : indexChangeJobs) {
+            indexChangeJob.write(dos);
+        }
         return checksum;
     }
 
