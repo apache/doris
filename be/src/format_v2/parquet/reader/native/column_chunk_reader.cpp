@@ -1789,6 +1789,68 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::materialize_values(
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
+Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::materialize_flat_numeric(
+        IColumn& values, const DataTypeSerDe& serde, ParquetDecodeContext& context,
+        ParquetMaterializationState& state, const uint8_t* nulls, size_t num_values,
+        size_t num_nulls) {
+    SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+    if (num_values > _remaining_num_values || (_empty_value_section && num_values != num_nulls)) {
+        return Status::Corruption("Invalid Parquet page value count for flat numeric column");
+    }
+    RETURN_IF_ERROR(translate_value_encoding(_current_encoding, &context.encoding));
+    SCOPED_RAW_TIMER(&_chunk_statistics.materialization_time);
+    if (num_nulls == num_values) {
+        values.insert_many_defaults(num_values);
+    } else {
+        const size_t old_size = values.size();
+        const size_t physical = num_values - num_nulls;
+        // Identity numeric conversions cannot introduce NULLs. The decoder still performs
+        // the encoding-specific bounds checks, including validation of dictionary indices.
+        RETURN_IF_ERROR(
+                serde.read_column_from_parquet(values, *_page_decoder, context, physical, state));
+        if (num_nulls != 0) {
+            auto expand = [&](auto& typed) {
+                auto& data = typed.get_data();
+                data.resize(old_size + num_values);
+                // The compact prefix before the first NULL is already at its final offsets.
+                // A single NULL run needs only one overlapping move of the remaining values.
+                const auto* first = static_cast<const uint8_t*>(memchr(nulls, 1, num_values));
+                const size_t prefix = first - nulls;
+                auto* tail = data.data() + old_size + prefix;
+                const size_t remaining = physical - prefix;
+                if (num_nulls == 1 || memchr(first, 0, num_nulls) == nullptr) {
+                    if (remaining != 0) {
+                        memmove(tail + num_nulls, tail, remaining * sizeof(*tail));
+                    }
+                    memset(tail, 0, num_nulls * sizeof(*tail));
+                    return;
+                }
+                simd::expand_nullable_values(reinterpret_cast<uint8_t*>(tail), remaining, first,
+                                             num_values - prefix, sizeof(*tail));
+            };
+            switch (context.physical_type) {
+            case ParquetPhysicalType::INT32:
+                expand(assert_cast<ColumnInt32&>(values));
+                break;
+            case ParquetPhysicalType::INT64:
+                expand(assert_cast<ColumnInt64&>(values));
+                break;
+            case ParquetPhysicalType::FLOAT:
+                expand(assert_cast<ColumnFloat32&>(values));
+                break;
+            case ParquetPhysicalType::DOUBLE:
+                expand(assert_cast<ColumnFloat64&>(values));
+                break;
+            default:
+                return Status::InternalError("Unexpected Parquet flat numeric output type");
+            }
+        }
+    }
+    _remaining_num_values -= num_values;
+    return Status::OK();
+}
+
+template <bool IN_COLLECTION, bool OFFSET_INDEX>
 bool ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::supports_fused_nullable_selection(
         IColumn& column) const {
     return visit_nullable_expandable_column(column, [](auto&) {});
