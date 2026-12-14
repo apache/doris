@@ -304,36 +304,55 @@ void LRUCache::_lru_append(LRUHandle* list, LRUHandle* e) {
     }
 }
 
+void LRUCache::_ref_and_touch_entry_locked(LRUHandle* e) {
+    DCHECK(e->in_cache);
+    if (e->refs == 1) {
+        // The entry has only the cache reference and is on the eviction list.
+        _lru_remove(e);
+    }
+    e->refs++;
+    e->last_visit_time = UnixMillis();
+}
+
+void LRUCache::_refresh_lru_k_visit_locked(uint32_t hash) {
+    // Plain LRU shards do not keep admission history.
+    if (!_is_lru_k) {
+        return;
+    }
+    // A miss can refresh a rejected insertion's record, but only insert creates records.
+    auto it = _visits_lru_cache_map.find(hash);
+    if (it != _visits_lru_cache_map.end()) {
+        _visits_lru_cache_list.splice(_visits_lru_cache_list.begin(), _visits_lru_cache_list,
+                                      it->second);
+    }
+}
+
 Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
     std::lock_guard l(_mutex);
     ++_lookup_count;
     LRUHandle* e = _table.lookup(key, hash);
     if (e != nullptr) {
-        // we get it from _table, so in_cache must be true
-        DCHECK(e->in_cache);
-        if (e->refs == 1) {
-            // only in LRU free list, remove it from list
-            _lru_remove(e);
-        }
-        e->refs++;
+        _ref_and_touch_entry_locked(e);
         ++_hit_count;
-        e->last_visit_time = UnixMillis();
     } else {
         ++_miss_count;
-    }
-
-    // If key not exist in cache, and is lru k cache, and key in visits list,
-    // then move the key to beginning of the visits list.
-    // key in visits list indicates that the key has been inserted once after the cache is full.
-    if (e == nullptr && _is_lru_k) {
-        auto it = _visits_lru_cache_map.find(hash);
-        if (it != _visits_lru_cache_map.end()) {
-            _visits_lru_cache_list.splice(_visits_lru_cache_list.begin(), _visits_lru_cache_list,
-                                          it->second);
-        }
+        _refresh_lru_k_visit_locked(hash);
     }
     return reinterpret_cast<Cache::Handle*>(e);
 }
+
+namespace {
+
+void free_removed_entries(LRUHandle* head) {
+    // Cache values can release other caches; never destroy them under the shard lock.
+    while (head != nullptr) {
+        LRUHandle* next = head->next;
+        head->free();
+        head = next;
+    }
+}
+
+} // namespace
 
 void LRUCache::update_charge(Cache::Handle* handle, size_t charge) {
     auto* e = reinterpret_cast<LRUHandle*>(handle);
@@ -341,39 +360,89 @@ void LRUCache::update_charge(Cache::Handle* handle, size_t charge) {
     {
         std::lock_guard l(_mutex);
         // Erase/replacement may have removed this entry while its handle was held.
-        if (!e->in_cache || charge <= e->charge) {
+        if (!e->in_cache) {
             return;
         }
         DCHECK_GT(e->refs, 1);
-        size_t delta = charge - e->charge;
-        e->charge = charge;
-        e->total_size += delta;
-        _usage += delta;
-        if (e->total_size > _capacity) {
-            // This entry cannot fit even after evicting every other entry. Drop
-            // cache ownership now, while outstanding handles keep it alive.
-            bool removed = _table.remove(e);
-            DCHECK(removed);
-            e->in_cache = false;
-            _unref(e);
-            _usage -= e->total_size;
-        }
-        // Growing an existing entry does not need another element slot. The
-        // insertion eviction helpers also check count >= limit, so only call
-        // them when the updated usage exceeds the byte capacity.
-        if (_usage > _capacity) {
-            if (_cache_value_check_timestamp) {
-                _evict_from_lru_with_time(0, &to_remove_head);
-            } else {
-                _evict_from_lru(0, &to_remove_head);
+        _grow_entry_charge_locked(e, charge, &to_remove_head);
+    }
+    free_removed_entries(to_remove_head);
+}
+
+void LRUCache::update_charge_if_resident(const CacheKey& key, uint32_t hash,
+                                         const CacheValuePredicate& matches, size_t charge,
+                                         size_t tracking_delta, bool refresh_recency) {
+    LRUHandle* to_remove_head = nullptr;
+    {
+        std::scoped_lock l(_mutex);
+        LRUHandle* e = _table.lookup(key, hash);
+        // A segment can finish loading its PK index after an LRU-K rejection. Keep its
+        // existing admission record recent, just as the original PK lookup did.
+        if (e == nullptr) {
+            if (refresh_recency) {
+                _refresh_lru_k_visit_locked(hash);
             }
+            return;
+        }
+        DCHECK(e->in_cache);
+        const bool same_value = matches(e->value);
+        // The original PK lookup refreshed the entry for this key even if another
+        // segment replaced the one that finished loading.
+        if (refresh_recency) {
+            _ref_and_touch_entry_locked(e);
+        }
+        // A replaced segment's charge and tracker delta belong only to the original value.
+        if (same_value) {
+            // A PK-index update can publish a higher charge before the metadata update arrives.
+            // Apply the tracker delta even if charge growth is skipped or evicts the entry.
+            if (tracking_delta != 0) {
+                auto* value = static_cast<LRUCacheValueBase*>(e->value);
+                DCHECK(value != nullptr);
+                value->add_tracking_bytes(tracking_delta);
+            }
+            _grow_entry_charge_locked(e, charge, &to_remove_head);
+        }
+        // A PK charge can detach the entry while our reference is the last one. Queue it
+        // for destruction after unlocking, just as release() frees the last reference.
+        if (refresh_recency && _release_entry_locked(e)) {
+            e->next = to_remove_head;
+            to_remove_head = e;
         }
     }
-    // Cache values can release other caches; never destroy them under the shard lock.
-    while (to_remove_head != nullptr) {
-        LRUHandle* next = to_remove_head->next;
-        to_remove_head->free();
-        to_remove_head = next;
+    free_removed_entries(to_remove_head);
+}
+
+void LRUCache::_grow_entry_charge_locked(LRUHandle* e, size_t charge, LRUHandle** to_remove_head) {
+    // Concurrent lazy initializers can publish their snapshots out of order.
+    if (charge <= e->charge) {
+        return;
+    }
+    size_t delta = charge - e->charge;
+    e->charge = charge;
+    e->total_size += delta;
+    _usage += delta;
+    LRUHandle* growing_entry = e;
+    if (e->total_size > _capacity) {
+        // This entry cannot fit even after evicting every other entry.
+        _remove_charged_entry_locked(e, to_remove_head);
+        growing_entry = nullptr;
+    }
+    // Growing an existing entry does not need another element slot. The
+    // insertion eviction helpers also check count >= limit, so only call
+    // them when the updated usage exceeds the byte capacity.
+    if (_usage > _capacity) {
+        // Keep the growing entry out of the victim selection just as a held handle would,
+        // while leaving its LRU position and last visit time intact.
+        if (_cache_value_check_timestamp) {
+            _evict_from_lru_with_time(0, to_remove_head, growing_entry);
+        } else {
+            _evict_from_lru(0, to_remove_head, growing_entry);
+        }
+        // When other handles pin too many bytes, drop the growing entry if it has only
+        // the cache reference. A held entry will be checked again by release().
+        if (_usage > _capacity && growing_entry != nullptr && growing_entry->refs == 1) {
+            _remove_charged_entry_locked(growing_entry, to_remove_head);
+        }
     }
 }
 
@@ -382,33 +451,10 @@ void LRUCache::release(Cache::Handle* handle) {
         return;
     }
     auto* e = reinterpret_cast<LRUHandle*>(handle);
-    bool last_ref = false;
+    bool last_ref;
     {
         std::lock_guard l(_mutex);
-        // if last_ref is true, key may have been evict from the cache,
-        // or if it is lru k, first insert of key may have failed.
-        last_ref = _unref(e);
-        if (e->in_cache && e->refs == 1) {
-            // only exists in cache
-            if (_usage > _capacity) {
-                // take this opportunity and remove the item
-                bool removed = _table.remove(e);
-                DCHECK(removed);
-                e->in_cache = false;
-                _unref(e);
-                // `entry->in_cache = false` and `_usage -= entry->total_size;` and `_unref(entry)` should appear together.
-                // see the comment for old entry in `LRUCache::insert`.
-                _usage -= e->total_size;
-                last_ref = true;
-            } else {
-                // put it to LRU free list
-                if (e->priority == CachePriority::NORMAL) {
-                    _lru_append(&_lru_normal, e);
-                } else if (e->priority == CachePriority::DURABLE) {
-                    _lru_append(&_lru_durable, e);
-                }
-            }
-        }
+        last_ref = _release_entry_locked(e);
     }
 
     // free handle out of mutex
@@ -417,12 +463,43 @@ void LRUCache::release(Cache::Handle* handle) {
     }
 }
 
-void LRUCache::_evict_from_lru_with_time(size_t total_size, LRUHandle** to_remove_head) {
+bool LRUCache::_release_entry_locked(LRUHandle* e) {
+    // An evicted entry or an LRU-K rejection may lose its last reference here.
+    bool last_ref = _unref(e);
+    if (e->in_cache && e->refs == 1) {
+        // With only the cache reference left, an over-budget shard can drop this entry.
+        if (_usage > _capacity) {
+            bool removed = _table.remove(e);
+            DCHECK(removed);
+            e->in_cache = false;
+            _unref(e);
+            // See the old-entry accounting in insert().
+            _usage -= e->total_size;
+            return true;
+        }
+        if (e->priority == CachePriority::NORMAL) {
+            _lru_append(&_lru_normal, e);
+        } else if (e->priority == CachePriority::DURABLE) {
+            _lru_append(&_lru_durable, e);
+        }
+    }
+    return last_ref;
+}
+
+void LRUCache::_evict_from_lru_with_time(size_t total_size, LRUHandle** to_remove_head,
+                                         const LRUHandle* protected_entry) {
     // 1. evict normal cache entries
     while ((_usage + total_size > _capacity || _check_element_count_limit()) &&
            !_sorted_normal_entries_with_timestamp.empty()) {
-        auto entry_pair = _sorted_normal_entries_with_timestamp.begin();
-        LRUHandle* remove_handle = entry_pair->second;
+        auto entry_it = _sorted_normal_entries_with_timestamp.begin();
+        // Lazy charge growth must not refresh or move the entry whose weight is changing.
+        if (entry_it->second == protected_entry) {
+            ++entry_it;
+        }
+        if (entry_it == _sorted_normal_entries_with_timestamp.end()) {
+            break;
+        }
+        LRUHandle* remove_handle = entry_it->second;
         DCHECK(remove_handle != nullptr);
         DCHECK(remove_handle->priority == CachePriority::NORMAL);
         _evict_one_entry(remove_handle);
@@ -433,8 +510,14 @@ void LRUCache::_evict_from_lru_with_time(size_t total_size, LRUHandle** to_remov
     // 2. evict durable cache entries if need
     while ((_usage + total_size > _capacity || _check_element_count_limit()) &&
            !_sorted_durable_entries_with_timestamp.empty()) {
-        auto entry_pair = _sorted_durable_entries_with_timestamp.begin();
-        LRUHandle* remove_handle = entry_pair->second;
+        auto entry_it = _sorted_durable_entries_with_timestamp.begin();
+        if (entry_it->second == protected_entry) {
+            ++entry_it;
+        }
+        if (entry_it == _sorted_durable_entries_with_timestamp.end()) {
+            break;
+        }
+        LRUHandle* remove_handle = entry_it->second;
         DCHECK(remove_handle != nullptr);
         DCHECK(remove_handle->priority == CachePriority::DURABLE);
         _evict_one_entry(remove_handle);
@@ -443,11 +526,19 @@ void LRUCache::_evict_from_lru_with_time(size_t total_size, LRUHandle** to_remov
     }
 }
 
-void LRUCache::_evict_from_lru(size_t total_size, LRUHandle** to_remove_head) {
+void LRUCache::_evict_from_lru(size_t total_size, LRUHandle** to_remove_head,
+                               const LRUHandle* protected_entry) {
     // 1. evict normal cache entries
     while ((_usage + total_size > _capacity || _check_element_count_limit()) &&
            _lru_normal.next != &_lru_normal) {
         LRUHandle* old = _lru_normal.next;
+        // Charge growth cannot evict the idle entry whose weight it is updating.
+        if (old == protected_entry) {
+            old = old->next;
+            if (old == &_lru_normal) {
+                break;
+            }
+        }
         DCHECK(old->priority == CachePriority::NORMAL);
         _evict_one_entry(old);
         old->next = *to_remove_head;
@@ -457,6 +548,12 @@ void LRUCache::_evict_from_lru(size_t total_size, LRUHandle** to_remove_head) {
     while ((_usage + total_size > _capacity || _check_element_count_limit()) &&
            _lru_durable.next != &_lru_durable) {
         LRUHandle* old = _lru_durable.next;
+        if (old == protected_entry) {
+            old = old->next;
+            if (old == &_lru_durable) {
+                break;
+            }
+        }
         DCHECK(old->priority == CachePriority::DURABLE);
         _evict_one_entry(old);
         old->next = *to_remove_head;
@@ -475,6 +572,25 @@ void LRUCache::_evict_one_entry(LRUHandle* e) {
     // `entry->in_cache = false` and `_usage -= entry->total_size;` and `_unref(entry)` should appear together.
     // see the comment for old entry in `LRUCache::insert`.
     _usage -= e->total_size;
+}
+
+void LRUCache::_remove_charged_entry_locked(LRUHandle* e, LRUHandle** to_remove_head) {
+    DCHECK(e->in_cache);
+    // A segment can outgrow the shard after the loader released its handle. The
+    // cache's only reference is then on the LRU list, so use the normal eviction path.
+    if (e->refs == 1) {
+        _evict_one_entry(e);
+        e->next = *to_remove_head;
+        *to_remove_head = e;
+        return;
+    }
+
+    // An entry with outstanding handles is already off the eviction lists.
+    bool removed = _table.remove(e);
+    DCHECK(removed);
+    e->in_cache = false;
+    _usage -= e->total_size;
+    _unref(e);
 }
 
 bool LRUCache::_check_element_count_limit() {
@@ -582,12 +698,7 @@ Cache::Handle* LRUCache::insert(const CacheKey& key, uint32_t hash, void* value,
 
     // we free the entries here outside of mutex for
     // performance reasons
-    while (to_remove_head != nullptr) {
-        LRUHandle* next = to_remove_head->next;
-        to_remove_head->free();
-        to_remove_head = next;
-    }
-
+    free_removed_entries(to_remove_head);
     return reinterpret_cast<Cache::Handle*>(e);
 }
 
@@ -814,6 +925,14 @@ void ShardedLRUCache::release(Handle* handle) {
 void ShardedLRUCache::update_charge(Handle* handle, size_t charge) {
     auto* h = reinterpret_cast<LRUHandle*>(handle);
     _shards[_shard(h->hash)]->update_charge(handle, charge);
+}
+
+void ShardedLRUCache::update_charge_if_resident(const CacheKey& key,
+                                                const CacheValuePredicate& matches, size_t charge,
+                                                size_t tracking_delta, bool refresh_recency) {
+    const uint32_t hash = _hash_slice(key);
+    _shards[_shard(hash)]->update_charge_if_resident(key, hash, matches, charge, tracking_delta,
+                                                     refresh_recency);
 }
 
 void ShardedLRUCache::erase(const CacheKey& key) {

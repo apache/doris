@@ -45,12 +45,22 @@ public:
     // NOTE: footer is kept as shared_ptr to ensure its lifetime is at least as
     // long as this reader; callers should pass in the same footer shared_ptr
     // they own (e.g. from Segment::_get_segment_footer).
-    Status init_from_footer(std::shared_ptr<const SegmentFooterPB> footer,
-                            const io::FileReaderSPtr& file_reader, int32_t root_uid,
-                            OlapReaderStatistics* stats = nullptr,
-                            const io::IOContext* source_io_ctx = nullptr);
+    Status init_from_footer(
+            std::shared_ptr<const SegmentFooterPB> footer, const io::FileReaderSPtr& file_reader,
+            int32_t root_uid, OlapReaderStatistics* stats = nullptr,
+            const io::IOContext* source_io_ctx = nullptr,
+            std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers> shared_ptrs = nullptr);
 
     bool available() const { return _key_reader != nullptr; }
+
+#ifdef BE_TEST
+    // Test-only: expose the adopted offset table so tests can verify it is shared with the
+    // segment's ColumnMetaAccessor (same underlying object) rather than re-parsed per reader.
+    const std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers>& meta_ptrs_for_test()
+            const {
+        return _meta_ptrs;
+    }
+#endif
 
     // Lookup a single ColumnMetaPB by relative path. Returns NOT_FOUND if missing/unavailable.
     Status lookup_meta_by_path(const std::string& rel_path, ColumnMetaPB* out_meta,
@@ -78,7 +88,10 @@ private:
     // Shared footer to access Column Meta Region info (column_meta_entries).
     // Using shared_ptr prevents dangling pointer when the original owner releases it.
     std::shared_ptr<const SegmentFooterPB> _footer;
-    ExternalColMetaUtil::ExternalMetaPointers _meta_ptrs;
+    // Shared, immutable offset table. Adopted from the segment's ColumnMetaAccessor when
+    // available (shared_ptrs != nullptr) to avoid re-parsing a per-reader copy; otherwise
+    // parsed here. Shared ownership keeps the table alive after cache eviction.
+    std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers> _meta_ptrs;
     io::FileReaderSPtr _file_reader;
 
     // Global column_id of the variant root in external Column Meta Region.

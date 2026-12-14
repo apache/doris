@@ -44,6 +44,20 @@ public:
         _value_mem_tracker->consume(_value_tracking_bytes);
     }
 
+    // Grow the tracked bytes of a value that allocates memory lazily after it has been
+    // inserted (e.g. segment metadata materialized on first access). The delta is charged
+    // to both trackers and folded into the amounts released by the destructor, so
+    // mem_consumption()/value_mem_consumption() and the eventual release stay balanced.
+    void add_tracking_bytes(size_t delta) {
+        if (delta == 0) {
+            return;
+        }
+        _tracking_bytes += delta;
+        _value_tracking_bytes += delta;
+        _mem_tracker->consume(delta);
+        _value_mem_tracker->consume(delta);
+    }
+
 protected:
     size_t _tracking_bytes = 0;
     size_t _value_tracking_bytes = 0;
