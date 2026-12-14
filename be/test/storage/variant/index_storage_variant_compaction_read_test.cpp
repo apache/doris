@@ -461,21 +461,26 @@ TEST_F(IndexStorageVariantCompactionReadTest, PruneEmptyExtractedPathsAfterMowMe
     variant.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
     VariantPathSpec typed;
     typed.path = "typed";
-    variant.predefined_paths = {typed};
+    VariantPathSpec indexed;
+    indexed.path = "indexed";
+    variant.predefined_paths = {typed, indexed};
     options.variant_columns = {variant};
+    options.inverted_indexes = {IndexSpec::column_index(
+            75, "idx", 2, {{"field_pattern", "indexed"}, {"parser", "english"}})};
     ASSERT_TRUE(create_tablet(options).ok());
     // Cluster-key compaction consumes the delete bitmap when merging rows.
     tablet_schema()->_cluster_key_uids = {1};
     tablet()->tablet_meta()->set_tablet_state(TabletState::TABLET_RUNNING);
     IndexRowsetSpec spec;
     spec.batches.push_back(IndexBatch::single_variant(
-            {R"({"gone":7,"typed":"old"})", R"({"live":1})", R"({"live":2})"}));
+            {R"({"gone":7,"typed":"old","indexed":"old"})", R"({"live":1})", R"({"live":2})"}));
     auto source = write_rowset(spec);
     ASSERT_TRUE(source.has_value()) << source.error();
     auto before = probe_rowset(*source);
     ASSERT_TRUE(before.has_value()) << before.error();
     ASSERT_TRUE(has_variant_layout(*before, 2, "gone"));
     ASSERT_TRUE(has_variant_layout(*before, 2, "typed"));
+    ASSERT_TRUE(has_variant_layout(*before, 2, "indexed"));
     tablet()->tablet_meta()->delete_bitmap().add(
             {(*source)->rowset_id(), (*source)->segment(0).id(), 0}, 0);
 
@@ -490,6 +495,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, PruneEmptyExtractedPathsAfterMowMe
     EXPECT_TRUE(has_variant_layout(*after, 2, "live"));
     EXPECT_FALSE(has_variant_layout(*after, 2, "gone"));
     EXPECT_FALSE(has_variant_layout(*after, 2, "typed"));
+    EXPECT_TRUE(has_variant_layout(*after, 2, "indexed"));
 
     IndexReadOptions read;
     read.return_columns = {0, 1};
