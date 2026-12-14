@@ -1347,10 +1347,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     /**
-     * Record the estimated group count only when every grouping key is a direct column reference
-     * (possibly through Project column/alias passthrough and Filter) backed by a catalog scan
-     * with known column statistics. Derived expressions and non-scan boundaries conservatively
-     * keep the HASH fallback.
+     * Record a conservative upper bound on the group count only when every grouping key is a
+     * direct physical table column (possibly through Project column/alias passthrough and Filter)
+     * backed by a catalog scan with known column statistics. Uses the undiscounted product of
+     * scan-level column NDVs (including NULL if present) so multi-column discounting, correlated
+     * filter selectivity, derived expressions, and scan virtual columns conservatively keep HASH.
      */
     private void setEstimatedKnownGroupCount(
             PhysicalHashAggregate<? extends Plan> aggregate, AggregationNode aggregationNode) {
@@ -1402,17 +1403,38 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (!(current instanceof PhysicalCatalogRelation)) {
             return;
         }
+        Set<ExprId> virtualSlotIds = Collections.emptySet();
+        if (current instanceof PhysicalOlapScan) {
+            List<NamedExpression> virtualCols = ((PhysicalOlapScan) current).getVirtualColumns();
+            if (!virtualCols.isEmpty()) {
+                virtualSlotIds = virtualCols.stream()
+                        .map(NamedExpression::getExprId)
+                        .collect(Collectors.toSet());
+            }
+        }
         Statistics scanStats = current.getStats();
         if (scanStats == null) {
             return;
         }
+        long threshold = ConnectContext.get().getSessionVariable().streamingAggPassthroughNdvThreshold;
+        double jointNdvUpperBound = 1.0;
         for (Slot slot : slots) {
+            if (!(slot instanceof SlotReference)
+                    || !((SlotReference) slot).getOriginalColumn().isPresent()
+                    || virtualSlotIds.contains(slot.getExprId())) {
+                return;
+            }
             ColumnStatistic colStats = scanStats.findColumnStatistics(slot);
-            if (colStats == null || colStats.isUnKnown()) {
+            if (colStats == null || colStats.isUnKnown() || colStats.ndv < 0) {
+                return;
+            }
+            double distinctWithNull = Math.max(1.0, colStats.ndv + (colStats.numNulls != 0 ? 1.0 : 0.0));
+            jointNdvUpperBound *= distinctWithNull;
+            if (!Double.isFinite(jointNdvUpperBound) || jointNdvUpperBound > threshold) {
                 return;
             }
         }
-        aggregationNode.setEstimatedKnownGroupCount(aggregate.getStats().getRowCount());
+        aggregationNode.setEstimatedKnownGroupCount(jointNdvUpperBound);
     }
 
     /** Match only row-count aggregates over an unfiltered external file TVF. */

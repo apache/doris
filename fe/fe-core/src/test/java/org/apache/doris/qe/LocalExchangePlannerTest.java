@@ -724,6 +724,109 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
     }
 
     @Test
+    public void testStreamingAggConservativeNdvGuardsKeepHash() throws Exception {
+        // Guard against three high-cardinality cases:
+        // 1. Multi-column joint NDV exceeding threshold (6 cols with NDV 4 => 4^6 = 4096 > 1024),
+        //    even though StatsCalculator discounts multi-column NDV to well under 1024.
+        // 2. Correlated equality filters hiding a high-NDV grouping column (g has scan NDV 100k).
+        // 3. Virtual column pushed into OlapScan when experimental_enable_virtual_slot_for_cse=true.
+        createTable("CREATE TABLE IF NOT EXISTS test.t_ndv_guards ("
+                + "dist_k INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, "
+                + "f1 INT, f2 INT, f3 INT, g_high INT, a INT, b INT) "
+                + "DISTRIBUTED BY HASH(dist_k) BUCKETS 6 "
+                + "PROPERTIES ('replication_num'='1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) db.getTableOrMetaException("t_ndv_guards");
+        AnalysisInfo injected = new AnalysisInfoBuilder()
+                .setTblUpdateTime(table.getUpdateTime())
+                .setColName("")
+                .setRowCount(100000000L)
+                .setJobColumns(Collections.emptySet())
+                .setUserInject(true)
+                .setJobType(AnalysisInfo.JobType.MANUAL)
+                .build();
+        injected.addIndexRowCount(table.getBaseIndexId(), 100000000L);
+        Env.getCurrentEnv().getAnalysisManager().updateTableStatsForAlterStats(injected, table);
+
+        long catalogId = table.getDatabase().getCatalog().getId();
+        long dbId = table.getDatabase().getId();
+        long tableId = table.getId();
+        ColumnStatistic ndv4 = new ColumnStatisticBuilder(100000000.0)
+                .setNdv(4.0).setNumNulls(0.0).setMinValue(1.0).setMaxValue(4.0)
+                .setDataSize(400000000.0).setAvgSizeByte(4.0).build();
+        for (String col : new String[] {"c1", "c2", "c3", "c4", "c5", "c6"}) {
+            Env.getCurrentEnv().getStatisticsCache().putCache(
+                    new StatisticsCacheKey(catalogId, dbId, tableId, -1, col), ndv4);
+        }
+        ColumnStatistic ndv100 = new ColumnStatisticBuilder(100000000.0)
+                .setNdv(100.0).setNumNulls(0.0).setMinValue(1.0).setMaxValue(100.0)
+                .setDataSize(400000000.0).setAvgSizeByte(4.0).build();
+        for (String col : new String[] {"f1", "f2", "f3"}) {
+            Env.getCurrentEnv().getStatisticsCache().putCache(
+                    new StatisticsCacheKey(catalogId, dbId, tableId, -1, col), ndv100);
+        }
+        ColumnStatistic ndv100k = new ColumnStatisticBuilder(100000000.0)
+                .setNdv(100000.0).setNumNulls(0.0).setMinValue(1.0).setMaxValue(100000.0)
+                .setDataSize(400000000.0).setAvgSizeByte(4.0).build();
+        Env.getCurrentEnv().getStatisticsCache().putCache(
+                new StatisticsCacheKey(catalogId, dbId, tableId, -1, "g_high"), ndv100k);
+        ColumnStatistic ndv1024 = new ColumnStatisticBuilder(100000000.0)
+                .setNdv(1024.0).setNumNulls(0.0).setMinValue(0.0).setMaxValue(1023.0)
+                .setDataSize(400000000.0).setAvgSizeByte(4.0).build();
+        for (String col : new String[] {"a", "b"}) {
+            Env.getCurrentEnv().getStatisticsCache().putCache(
+                    new StatisticsCacheKey(catalogId, dbId, tableId, -1, col), ndv1024);
+        }
+
+        boolean prevEnableInternalSchemaDb = FeConstants.enableInternalSchemaDb;
+        FeConstants.enableInternalSchemaDb = true;
+        try {
+            setupLocalShuffleSession(sv -> {
+                sv.aggPhase = 2;
+                sv.streamingAggPassthroughNdvThreshold = 1024L;
+            });
+
+            // 1. Multi-column joint NDV: 4^6 = 4096 > 1024 -> keep LOCAL_HASH.
+            assertPlanShape(
+                    "select c1, c2, c3, c4, c5, c6, count(*) from test.t_ndv_guards "
+                            + "group by c1, c2, c3, c4, c5, c6",
+                    anyTree(
+                            agg(
+                                    localExchange(LOCAL_HASH,
+                                            localExchange(PT, olapScan("t_ndv_guards"))))));
+
+            // 2. Correlated filters over high-NDV column g_high (scan NDV 100k > 1024) -> keep LOCAL_HASH.
+            assertPlanShape(
+                    "select g_high, count(*) from test.t_ndv_guards "
+                            + "where f1 = 1 and f2 = 1 and f3 = 1 group by g_high",
+                    anyTree(
+                            agg(
+                                    localExchange(LOCAL_HASH,
+                                            localExchange(PT, olapScan("t_ndv_guards"))))));
+
+            // 3. Scan-level virtual slot from CSE (a * 1024 + b) -> keep LOCAL_HASH.
+            setupLocalShuffleSession(sv -> {
+                sv.aggPhase = 2;
+                sv.streamingAggPassthroughNdvThreshold = 1024L;
+                sv.experimentalEnableVirtualSlotForCse = true;
+            });
+            try {
+                assertPlanShape(
+                        "select a * 1024 + b, count(*) from test.t_ndv_guards "
+                                + "where a * 1024 + b > 0 group by a * 1024 + b",
+                        anyTree(
+                                agg(
+                                        localExchange(LOCAL_HASH,
+                                                localExchange(PT, olapScan("t_ndv_guards"))))));
+            } finally {
+                connectContext.getSessionVariable().experimentalEnableVirtualSlotForCse = false;
+            }
+        } finally {
+            FeConstants.enableInternalSchemaDb = prevEnableInternalSchemaDb;
+        }
+    }
+
+    @Test
     public void testRequireHashSatisfyAllHashShuffleTypes() {
         LocalExchangeNode.LocalExchangeTypeRequire requireHash = LocalExchangeNode.LocalExchangeTypeRequire.requireHash();
         Assertions.assertTrue(requireHash.satisfy(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE));
