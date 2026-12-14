@@ -37,6 +37,7 @@ import org.apache.paimon.types.RowType;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -171,9 +172,8 @@ final class PaimonBlobScanPlanner {
                 .map(DataField::id).collect(Collectors.toSet());
         List<PaimonScanRange> result = new ArrayList<>();
         try {
-            // Reuse the SDK's overlap grouping and latest-version selection. Flattening the
-            // DataSplit would duplicate rows, and selecting every .blob file would read obsolete
-            // versions after compaction.
+            // Reuse the SDK's overlap grouping for ordinary column files. BLOB bunches retain
+            // every pack version, so their physical coverage needs a separate native-reader check.
             for (List<DataFileMeta> group : DataEvolutionSplitRead.mergeRangesAndSort(dataSplit.dataFiles())) {
                 DataFileMeta anchor = findBlobParquetAnchor(group, projectedBlobIds);
                 if (anchor == null || !supportedAnchor.test(anchor)) {
@@ -192,8 +192,7 @@ final class PaimonBlobScanPlanner {
                     if (!projectedBlobIds.contains(field.id())) {
                         continue;
                     }
-                    if (bunch.rowCount() != anchor.rowCount()
-                            || first.nonNullFirstRowId() != anchor.nonNullFirstRowId()) {
+                    if (!coversAnchorExactly(bunch.files(), anchor)) {
                         return Optional.empty();
                     }
                     for (DataFileMeta blob : bunch.files()) {
@@ -216,6 +215,24 @@ final class PaimonBlobScanPlanner {
             throw new DorisConnectorException("Failed to plan native Paimon BLOB files: " + e.getMessage(), e);
         }
         return Optional.of(result);
+    }
+
+    private static boolean coversAnchorExactly(List<DataFileMeta> blobFiles, DataFileMeta anchor) {
+        // SDK bunch.rowCount() can report the full logical anchor range even for sparse packs
+        // or overlapping update versions. For anchor [100, 106), packs [100, 106) + [102, 104)
+        // need SDK version resolution, and [100, 103) needs SDK missing-row resolution.
+        // The native reader supports only consecutive, non-overlapping packs covering the anchor.
+        List<DataFileMeta> sortedFiles = blobFiles.stream()
+                .sorted(Comparator.comparingLong(DataFileMeta::nonNullFirstRowId)).collect(Collectors.toList());
+        long nextRowId = anchor.nonNullFirstRowId();
+        long endRowId = nextRowId + anchor.rowCount();
+        for (DataFileMeta file : sortedFiles) {
+            if (file.nonNullFirstRowId() != nextRowId || file.rowCount() > endRowId - nextRowId) {
+                return false;
+            }
+            nextRowId += file.rowCount();
+        }
+        return nextRowId == endRowId;
     }
 
     /**
