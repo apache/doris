@@ -25,7 +25,7 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         id INT NOT NULL,
         mixedRoot VARIANT<'label_*':TEXT, PROPERTIES(
             "variant_max_subcolumns_count"="1", "variant_max_sparse_column_statistics_size"="1",
-            "variant_enable_typed_paths_to_sparse"="false", "variant_sparse_hash_shard_count"="1")>,
+            "variant_doc_materialization_min_rows"="0", "variant_doc_hash_shard_count"="1")>,
         INDEX idx(mixedRoot) USING INVERTED PROPERTIES(
             "field_pattern"="label_*", "parser"="english", "norms"="true")
     ) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -126,7 +126,7 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     sql "DROP TABLE IF EXISTS ${plain}"
     sql """CREATE TABLE ${plain} (
         id INT NOT NULL, mixedRoot VARIANT<'string_*':TEXT,
-            PROPERTIES("variant_max_subcolumns_count"="2", "variant_enable_typed_paths_to_sparse"="false")>,
+            PROPERTIES("variant_max_subcolumns_count"="2", "variant_doc_materialization_min_rows"="0")>,
         `mixedroot.string_Key` INT,
         INDEX idx(mixedRoot) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1

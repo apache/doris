@@ -28,7 +28,7 @@ suite("test_variant_search_rowset_schema_30616", "p0") {
         sql """CREATE TABLE ${tbl} (
             id INT, overflowProperties VARIANT<'string_*':TEXT, PROPERTIES(
                 "variant_max_subcolumns_count"="2048", "variant_max_sparse_column_statistics_size"="10000",
-                "variant_enable_typed_paths_to_sparse"="false","variant_sparse_hash_shard_count"="1")>,
+                "variant_doc_materialization_min_rows"="0","variant_doc_hash_shard_count"="1")>,
             INDEX ix(overflowProperties) USING INVERTED PROPERTIES(
                 "field_pattern"="string_*","parser"="english","norms"="true")
         ) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES(

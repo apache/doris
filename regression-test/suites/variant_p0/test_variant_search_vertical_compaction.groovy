@@ -31,10 +31,10 @@ suite("test_variant_search_vertical_compaction", "p0,nonConcurrent") {
         id INT NOT NULL,
         v VARIANT<'label_*':TEXT, PROPERTIES(
             "variant_enable_nested_group"="false",
-            "variant_enable_typed_paths_to_sparse"="false",
+            "variant_doc_materialization_min_rows"="0",
             "variant_max_subcolumns_count"="1",
             "variant_max_sparse_column_statistics_size"="1",
-            "variant_sparse_hash_shard_count"="1")>,
+            "variant_doc_hash_shard_count"="1")>,
         INDEX idx(v) USING INVERTED PROPERTIES("field_pattern"="label_*","parser"="english")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES("replication_num"="1","inverted_index_storage_format"="V3",
@@ -58,8 +58,9 @@ suite("test_variant_search_vertical_compaction", "p0,nonConcurrent") {
         WHERE SEARCH('v.label_other:hit') ORDER BY id"""
 
     def checkResults = { long expectedRowsets ->
-        assertEquals([expectedRowsets, 4L], sql(rowsets)[0].collect { it.toLong() })
+        // In Cloud, scan first so the BE has synced the latest rowsets before we count them.
         assertEquals([[0L]], sql(missing))
+        assertEquals([expectedRowsets, 4L], sql(rowsets)[0].collect { it.toLong() })
         assertEquals([[1], [2], [3], [4]], sql(negated))
         assertEquals([[1], [3]], sql(indexed))
     }

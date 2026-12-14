@@ -1,0 +1,45 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_variant_search_omitted_paths", "p0") {
+    // V2 can mistake a TEXT leaf for a doc snapshot. V3 can embed it under the
+    // root instead of recording it in the external path index.
+    [V2: "__DORIS_VARIANT_DOC_VALUE__b0", V3: "__DORIS_VARIANT_SPARSE__"].each { format, leaf ->
+        def tbl = "test_variant_search_omitted_paths_${format}"
+        sql "DROP TABLE IF EXISTS ${tbl}"
+        sql """CREATE TABLE ${tbl} (
+            id INT, v VARIANT<'label_*':TEXT, PROPERTIES(
+                "variant_max_subcolumns_count"="1", "variant_max_sparse_column_statistics_size"="1",
+                "variant_doc_hash_shard_count"="2", "variant_enable_doc_mode"="false",
+                "variant_doc_materialization_min_rows"="0", "variant_enable_nested_group"="false")>,
+            INDEX idx(v) USING INVERTED PROPERTIES("field_pattern"="label_*","parser"="english")
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES("replication_num"="1", "storage_format"="${format}", "inverted_index_storage_format"="V3")"""
+        sql """INSERT INTO ${tbl} VALUES
+            (1, parse_to_variant('{"hot":1,"b":1,"c":2,"label_Key":{"${leaf}":"hit"}}')),
+            (2, parse_to_variant('{"hot":1}'))"""
+
+        ["v.label_Key:hit", "NOT v.label_Key:hit"].each { dsl ->
+            test {
+                sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}')"""
+                exception "SEARCH index unavailable for Variant field 'v.label_Key'"
+            }
+        }
+        // An unrelated missing field can still use the absence proof.
+        qt_missing """SELECT id FROM ${tbl} WHERE SEARCH('NOT v.label_missing:hit') ORDER BY id"""
+    }
+}
