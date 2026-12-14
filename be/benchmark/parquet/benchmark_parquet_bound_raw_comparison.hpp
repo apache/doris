@@ -67,7 +67,7 @@ static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
     for (auto _ : state) {
         matches.fill(1);
         const auto bound =
-                bind_once ? format::parquet::native::bind_raw_fixed_comparison(*filter, type, 0)
+                bind_once ? format::parquet::native::BoundRawFixedComparison::bind(*filter, type, 0)
                           : std::nullopt;
         if (bind_once && !bound) {
             state.SkipWithError("Could not bind MIN runtime filter");

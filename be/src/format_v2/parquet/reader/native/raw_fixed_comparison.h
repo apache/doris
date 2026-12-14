@@ -19,14 +19,33 @@
 
 #include <optional>
 #include <typeinfo>
+#include <utility>
 
-#include "exprs/bound_raw_fixed_comparison.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vectorized_fn_call.h"
 
 namespace doris::format::parquet::native {
 
-inline std::optional<BoundRawFixedComparison> bind_raw_fixed_comparison(
+// The Parquet consumer retains these operands across the decoded spans of one read.
+class BoundRawFixedComparison {
+public:
+    static std::optional<BoundRawFixedComparison> bind(const VExpr& expr,
+                                                       const DataTypePtr& data_type, int column_id);
+
+    Status execute(const uint8_t* values, size_t num_values, size_t value_width,
+                   uint8_t* matches) const {
+        return execute_raw_fixed_comparison(_operands, values, num_values, value_width, matches);
+    }
+
+private:
+    explicit BoundRawFixedComparison(RawFixedComparisonOperands operands)
+            : _operands(std::move(operands)) {}
+
+    RawFixedComparisonOperands _operands;
+};
+
+inline std::optional<BoundRawFixedComparison> BoundRawFixedComparison::bind(
         const VExpr& expr, const DataTypePtr& data_type, int column_id) {
     const auto* comparison = &expr;
     VExprSPtr impl;
@@ -42,8 +61,13 @@ inline std::optional<BoundRawFixedComparison> bind_raw_fixed_comparison(
     if (comparison == nullptr || typeid(*comparison) != typeid(VectorizedFnCall)) {
         return std::nullopt;
     }
-    return BoundRawFixedComparison::bind(static_cast<const VectorizedFnCall&>(*comparison),
-                                         data_type, column_id);
+    const auto& function = static_cast<const VectorizedFnCall&>(*comparison);
+    auto operands = extract_raw_fixed_comparison(function.function_name(), function.children(),
+                                                 data_type, column_id);
+    if (!operands) {
+        return std::nullopt;
+    }
+    return BoundRawFixedComparison(std::move(*operands));
 }
 
 } // namespace doris::format::parquet::native

@@ -876,7 +876,7 @@ public:
         for (size_t i = 0; i < _conjuncts.size(); ++i) {
             const auto& expr = *_conjuncts[i];
             BoundPredicate bound;
-            if (auto comparison = bind_raw_fixed_comparison(expr, _data_type, _column_id)) {
+            if (auto comparison = BoundRawFixedComparison::bind(expr, _data_type, _column_id)) {
                 bound = std::move(*comparison);
             } else if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr);
                        filter != nullptr && !filter->is_null_aware()) {
