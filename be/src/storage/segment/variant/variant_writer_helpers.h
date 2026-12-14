@@ -39,6 +39,12 @@ struct VariantShredderOptions;
 
 namespace variant_writer_helpers {
 
+// Compaction plans a superset of the paths that survive in each output segment.
+bool can_defer_subcolumn(const TabletSchema& schema, const TabletColumn& column);
+Status append_missing_rows(ColumnWriter* writer, const IColumn& sample, size_t rows);
+void prune_empty_subcolumns(SegmentFooterPB* footer,
+                            std::vector<std::unique_ptr<ColumnWriter>>& writers);
+
 bool has_extracted_variant_columns(const TabletSchema& tablet_schema, int parent_column_unique_id);
 
 Status validate_variant_v2_writer_layout(const TabletSchema& tablet_schema,

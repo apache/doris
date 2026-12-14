@@ -43,6 +43,60 @@
 
 namespace doris::segment_v2::variant_writer_helpers {
 
+bool can_defer_subcolumn(const TabletSchema& schema, const TabletColumn& column) {
+    if (!column.is_extracted_column() || !column.is_nullable() || column.is_nested_subcolumn() ||
+        (!is_scalar_type(column.type()) && column.type() != FieldType::OLAP_FIELD_TYPE_ARRAY)) {
+        return false;
+    }
+    const auto& parent = schema.column_by_uid(column.parent_unique_id());
+    return !parent.variant_enable_doc_mode() && !parent.variant_enable_nested_group();
+}
+
+Status append_missing_rows(ColumnWriter* writer, const IColumn& sample, size_t rows) {
+    if (writer->get_column()->type() != FieldType::OLAP_FIELD_TYPE_ARRAY) {
+        return writer->append_nulls(rows);
+    }
+    // ARRAY indexes need the normal append path. Bound the temporary offsets and NULL map
+    // even if the first value appears near the end of a large segment.
+    auto nulls = sample.clone_empty();
+    const size_t batch = std::min(rows, size_t {4096});
+    nulls->insert_many_defaults(batch);
+    while (rows != 0) {
+        const size_t count = std::min(rows, batch);
+        RETURN_IF_ERROR(writer->append(*nulls, 0, count));
+        rows -= count;
+    }
+    return Status::OK();
+}
+
+void prune_empty_subcolumns(SegmentFooterPB* footer,
+                            std::vector<std::unique_ptr<ColumnWriter>>& writers) {
+    // At the end of append each group has one meta per slot. Compact this slice before
+    // finish() can append more metas, and before the segment DESC fingerprint is computed.
+    auto* columns = footer->mutable_columns();
+    int next = columns->size() - cast_set<int>(writers.size());
+    int kept = next;
+    for (auto& writer : writers) {
+        const int index = next++;
+        if (!writer) {
+            continue;
+        }
+        if (auto* variant = dynamic_cast<VariantSubcolumnWriter*>(writer.get());
+            variant != nullptr && !variant->has_non_null_values()) {
+            writer.reset();
+            continue;
+        }
+        if (index != kept) {
+            columns->SwapElements(kept, index);
+        }
+        ++kept;
+    }
+    if (kept != columns->size()) {
+        columns->DeleteSubrange(kept, columns->size() - kept);
+        std::erase(writers, nullptr);
+    }
+}
+
 bool has_extracted_variant_columns(const TabletSchema& tablet_schema, int parent_column_unique_id) {
     return std::ranges::any_of(tablet_schema.columns(),
                                [parent_column_unique_id](const auto& column) {

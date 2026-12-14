@@ -182,7 +182,8 @@ private:
     // pos is the column's place in the open group, which is what the column
     // writers are indexed by; cid is its schema column id, which only the
     // footer meta records.
-    Status _create_column_writer(size_t pos, uint32_t cid, const TabletSchemaSPtr& tablet_schema);
+    Status _create_column_writer(size_t pos, uint32_t cid, const TabletSchemaSPtr& tablet_schema,
+                                 ColumnMetaPB* existing_meta = nullptr);
     // Opens a column group without its column writers: init() then creates
     // them all at once, write_block() one at a time.
     Status _open_group(const std::vector<uint32_t>& col_ids, bool has_key);
