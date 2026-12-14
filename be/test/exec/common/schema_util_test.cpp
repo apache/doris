@@ -1972,6 +1972,27 @@ TEST_F(SchemaUtilTest, compaction_decimal_subcolumns_preserve_range_and_scale) {
     const auto& element = array.value()->get_sub_column(0);
     EXPECT_EQ(element.type(), FieldType::OLAP_FIELD_TYPE_JSONB);
     EXPECT_TRUE(element.is_nullable());
+
+    // Nested paths use a separate compaction entry point for flattened arrays of objects.
+    const auto price = PathInDataBuilder().append("items", false).append("price", true).build();
+    const auto prices_two =
+            make_nullable(std::make_shared<DataTypeArray>(make_nullable(scale_two)));
+    const auto prices_four =
+            make_nullable(std::make_shared<DataTypeArray>(make_nullable(scale_four)));
+    ASSERT_TRUE(variant_util::VariantCompactionUtil::get_compaction_nested_columns(
+                        {price}, {{price, {prices_two, prices_four}}}, target->columns().front(),
+                        output, paths)
+                        .ok());
+    auto prices = output->column("v1.items.price");
+    ASSERT_TRUE(prices.has_value()) << prices.error();
+    ASSERT_EQ(prices.value()->type(), FieldType::OLAP_FIELD_TYPE_ARRAY);
+    EXPECT_TRUE(prices.value()->is_nullable());
+    ASSERT_EQ(prices.value()->get_subtype_count(), 1);
+    const auto& price_element = prices.value()->get_sub_column(0);
+    EXPECT_TRUE(price_element.is_nullable());
+    EXPECT_EQ(price_element.type(), FieldType::OLAP_FIELD_TYPE_DECIMAL64);
+    EXPECT_EQ(price_element.precision(), 11);
+    EXPECT_EQ(price_element.frac(), 4);
 }
 
 TEST_F(SchemaUtilTest, has_different_structure_in_same_path_indirect) {
