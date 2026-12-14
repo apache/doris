@@ -421,6 +421,8 @@ struct TQueryOptions {
   180: optional i32 max_file_scanners_concurrency = 0;
   181: optional i32 min_file_scanners_concurrency = 0;
   182: optional i32 ivf_nprobe = 32;
+  // Deprecated: retained for pre-version-21 nullable intermediate column compatibility.
+  // New execution always uses V2; never reuse field id 183.
   183: optional bool enable_aggregate_function_null_v2 = false;
 
   184: optional i32 cte_max_recursion_depth;
@@ -572,6 +574,10 @@ struct TQueryOptions {
   1007: optional bool enable_file_cache_io_adaptor = false;
   // Session-scoped scan read-ahead; absent fields from older FEs keep it disabled.
   1008: optional bool enable_query_read_ahead = false;
+  // Fraction of IVF lists to probe per segment (0, 1]: nprobe = ceil(ratio * nlist of that segment).
+  // 0 keeps the absolute ivf_nprobe. Segments built with adaptive nlist differ in nlist, so a
+  // ratio keeps the probed fraction (and recall) consistent across segment sizes.
+  1009: optional double ivf_nprobe_ratio = 0.0;
 }
 
 

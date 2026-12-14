@@ -73,12 +73,12 @@
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
 #include "format_v2/file_scan_context.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/reader/column_reader.h"
 #include "format_v2/schema_projection.h"
 #include "format_v2/schema_reader.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
@@ -2315,6 +2315,108 @@ TEST_F(NewParquetReaderTest, DirectParquetSchemaKeepsOrdinaryAndSpatialByteColum
     }
 }
 
+TEST_F(NewParquetReaderTest, FlatNullableNumbersKeepPhysicalValuesAlignedAcrossBatches) {
+    constexpr size_t rows_per_layout = 256;
+    constexpr size_t num_rows = rows_per_layout * 7;
+    auto is_null = [&](size_t row) {
+        const size_t pos = row % rows_per_layout;
+        switch (row / rows_per_layout) {
+        case 0:
+            return false;
+        case 1:
+            return pos == 0;
+        case 2:
+            return pos == rows_per_layout - 1;
+        case 3:
+            return pos >= 64 && pos < 96;
+        case 4:
+            return pos % 3 == 0;
+        case 5:
+            return true;
+        default:
+            return pos != 127;
+        }
+    };
+    arrow::Int32Builder integers;
+    arrow::DoubleBuilder doubles;
+    for (size_t row = 0; row < num_rows; ++row) {
+        if (is_null(row)) {
+            ASSERT_TRUE(integers.AppendNull().ok());
+            ASSERT_TRUE(doubles.AppendNull().ok());
+        } else {
+            ASSERT_TRUE(integers.Append(static_cast<int32_t>(row)).ok());
+            ASSERT_TRUE(doubles.Append(static_cast<double>(row) + 0.25).ok());
+        }
+    }
+    const auto table = arrow::Table::Make(
+            arrow::schema({arrow::field("i", arrow::int32()), arrow::field("d", arrow::float64())}),
+            {finish_array(&integers), finish_array(&doubles)});
+    for (const bool dictionary : {false, true}) {
+        ::parquet::WriterProperties::Builder props;
+        props.data_page_version(::parquet::ParquetDataPageVersion::V2);
+        if (dictionary) {
+            props.enable_dictionary();
+        } else {
+            props.disable_dictionary();
+            props.encoding("i", ::parquet::Encoding::DELTA_BINARY_PACKED);
+            props.encoding("d", ::parquet::Encoding::BYTE_STREAM_SPLIT);
+        }
+        auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+        ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 1024,
+                                                 props.build())
+                            .ok());
+        ASSERT_TRUE(output->Close().ok());
+        for (size_t batch : {127, 128, 129, 256, 511}) {
+            SCOPED_TRACE(testing::Message() << "dictionary=" << dictionary << " batch=" << batch);
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            auto reader = create_reader();
+            reader->set_batch_size(batch);
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            format::FileScanRequestBuilder builder(request.get());
+            for (const auto& column : schema) {
+                ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(column.local_id))
+                                    .ok());
+            }
+            ASSERT_TRUE(reader->open(request).ok());
+            size_t consumed = 0;
+            bool eof = false;
+            while (!eof) {
+                Block block;
+                for (const auto& column : schema) {
+                    block.insert({column.type->create_column(), column.type, column.name});
+                }
+                size_t rows = 0;
+                auto status = reader->get_block(&block, &rows, &eof);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_LE(rows + consumed, num_rows);
+                const auto& ints =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+                const auto& floats =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+                for (size_t i = 0; i < rows; ++i) {
+                    const auto row = consumed + i;
+                    ASSERT_EQ(ints.is_null_at(i), is_null(row));
+                    ASSERT_EQ(floats.is_null_at(i), is_null(row));
+                    if (!is_null(row)) {
+                        ASSERT_EQ(assert_cast<const ColumnInt32&>(ints.get_nested_column())
+                                          .get_element(i),
+                                  row);
+                        ASSERT_EQ(assert_cast<const ColumnFloat64&>(floats.get_nested_column())
+                                          .get_element(i),
+                                  row + 0.25);
+                    }
+                }
+                consumed += rows;
+            }
+            EXPECT_EQ(consumed, num_rows);
+            EXPECT_TRUE(reader->close().ok());
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, ReadsNullableBooleanDictionaryFromExternalWriter) {
     const char* source_root = std::getenv("ROOT");
     ASSERT_NE(source_root, nullptr);
@@ -2664,7 +2766,7 @@ TEST_F(NewParquetReaderTest, RootOnlyPartitionProjectionSurvivesFeSubdivision) {
             {0, file_size}, {0, half}, {half, file_size - half}};
     for (const auto& [start, length] : ranges) {
         SCOPED_TRACE(testing::Message() << "range [" << start << ", " << start + length << ")");
-        format::TableReader reader;
+        format::NativeTableReader reader;
         ASSERT_TRUE(reader.init({.projected_columns = projected_columns,
                                  .conjuncts = {},
                                  .format = format::FileFormat::PARQUET,
@@ -3560,7 +3662,7 @@ TEST_F(NewParquetReaderTest, ReadsFullyShreddedVariantTypedLeafProjection) {
     EXPECT_EQ(mutable_filtered->filter(keep), 1);
     EXPECT_TRUE(assert_cast<const ColumnVariantV2&>(*mutable_filtered).is_shredded());
 
-    // TableReader detaches mapped output columns before upper expressions run. Detachment must
+    // NativeTableReader detaches mapped output columns before upper expressions run. Detachment must
     // preserve an incomplete leaf projection because it has no canonical Variant to materialize.
     auto detached = IColumn::mutate(block.get_by_position(0).column);
     const auto& detached_variants = assert_cast<const ColumnVariantV2&>(

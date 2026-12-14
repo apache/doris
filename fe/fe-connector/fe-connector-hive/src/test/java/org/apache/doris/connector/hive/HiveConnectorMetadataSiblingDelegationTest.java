@@ -233,6 +233,10 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         elsewhere.put("beginTransaction",
                 "the two write plans downcast to different concrete transaction types, so the selection is"
                         + " symmetric and needs both directions; covered by HiveConnectorTransactionTest");
+        elsewhere.put("withIcebergViewMetadata",
+                "routes an Iceberg view's getViewDefinition, getViewMetadata and dropView to the iceberg sibling by"
+                        + " relation kind, because a view has no scan handle to carry; covered by"
+                        + " HiveConnectorMetadataViewTest#icebergViewsUseTheSiblingWithOrWithoutMirrorText");
         DELEGATIONS_DRIVEN_ELSEWHERE = Collections.unmodifiableMap(elsewhere);
     }
 
@@ -348,6 +352,15 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         Assertions.assertEquals(0, siblingConnector.getMetadataCount,
                 "a hive handle must never build/consult the iceberg sibling");
         Assertions.assertTrue(siblingMetadata.calls.isEmpty(), "the sibling must not be forwarded a hive handle");
+    }
+
+    @Test
+    public void pinnedColumnHandlesReachTheSiblingSnapshotOverload() {
+        HiveConnectorMetadata md = withSibling();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder().snapshotId(7).schemaId(2).build();
+        md.getColumnHandles(session, foreignHandle, snapshot);
+        Assertions.assertEquals(Collections.singletonList("getColumnHandlesAtSnapshot"), siblingMetadata.calls);
+        Assertions.assertSame(snapshot, siblingMetadata.lastSchemaSnapshot);
     }
 
     @Test
@@ -855,6 +868,14 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session,
                 ConnectorTableHandle handle) {
             calls.add("getColumnHandles");
+            return Collections.emptyMap();
+        }
+
+        @Override
+        public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session,
+                ConnectorTableHandle handle, ConnectorMvccSnapshot snapshot) {
+            calls.add("getColumnHandlesAtSnapshot");
+            lastSchemaSnapshot = snapshot;
             return Collections.emptyMap();
         }
 

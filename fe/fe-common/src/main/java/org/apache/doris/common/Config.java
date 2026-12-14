@@ -1243,6 +1243,12 @@ public class Config extends ConfigBase {
      */
     @ConfField public static boolean enable_metric_calculator = true;
 
+    @ConfField(description = "Comma-separated Kafka property names blocked on CREATE and ALTER ROUTINE LOAD, "
+            + "without the property. prefix. An explicit nonempty list replaces the defaults.")
+    public static String[] routine_load_kafka_property_blacklist = {
+            "sasl.kerberos.kinit.cmd", "sasl.kerberos.keytab", "plugin.library.paths", "ssl.engine.location"
+    };
+
     /**
      * the max routine load job num, including NEED_SCHEDULED, RUNNING, PAUSE
      */
@@ -1652,11 +1658,8 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true)
     public static boolean enable_access_file_without_broker = false;
 
-    /**
-     * Whether to allow the outfile function to export the results to the local disk.
-     * If set to true, there's risk to run out of FE disk capacity.
-     */
-    @ConfField
+    @Deprecated
+    @ConfField(description = "Deprecated and ignored. OUTFILE and EXPORT require remote storage.")
     public static boolean enable_outfile_to_local = false;
 
     /**
@@ -2135,8 +2138,13 @@ public class Config extends ConfigBase {
     // file-local one and fetch the wrong rows. The lance connector keeps its own copy of this number.
     public static final int LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION = 20;
 
+    // Version 20 adds Lance row locations and retains the existing nullable intermediate protocols.
+    // Unary requests with the old V2 flag can still use native columns below version 21.
+    // Version 21 unifies the native protocol for unary and variadic nullable aggregation.
+    public static final int UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION = 21;
+
     @ConfField(mutable = false)
-    public static int max_be_exec_version = LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.

@@ -30,7 +30,7 @@
 
 #include "common/status.h"
 #include "format_v2/file_reader.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris {
@@ -92,7 +92,7 @@ private:
                                      size_t* rows) const;
     // Takes the already-normalized array rather than the batch column: third-party drivers emit
     // Arrow variants the serdes reject, so normalization has to happen before this point.
-    Status _materialize_arrow_column(const std::string& column_name,
+    Status _materialize_arrow_column(const arrow::Field& field,
                                      const std::shared_ptr<arrow::Array>& array, int64_t num_rows,
                                      LocalColumnId file_column_id, const LocalIndex& block_position,
                                      Block* file_block) const;
@@ -114,7 +114,7 @@ private:
     std::unordered_map<std::string, LocalColumnId> _col_name_to_file_id;
 };
 
-class AdbcReader final : public TableReader {
+class AdbcReader final : public NativeTableReader {
 public:
     explicit AdbcReader(AdbcStreamFactory stream_factory = {});
 

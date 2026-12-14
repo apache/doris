@@ -21,6 +21,7 @@
 #include <memory>
 #include <vector>
 
+#include "cpp/sync_point.h"
 #include "io/io_common.h"
 #include "storage/olap_common.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
@@ -146,7 +147,16 @@ Status ExternalColMetaUtil::read_col_meta(const io::FileReaderSPtr& file_reader,
     buf.resize(static_cast<size_t>(size));
     size_t meta_read = 0;
     io::IOContext io_ctx = create_ext_meta_io_context(source_io_ctx, stats);
-    RETURN_IF_ERROR(file_reader->read_at(pos, Slice(buf.data(), buf.size()), &meta_read, &io_ctx));
+    auto read_status =
+            file_reader->read_at(pos, Slice(buf.data(), buf.size()), &meta_read, &io_ctx);
+    TEST_SYNC_POINT_CALLBACK("ExternalColMetaUtil::read_col_meta:read_status", &read_status);
+    if (read_status.is<ErrorCode::NOT_FOUND>()) {
+        // The footer already identified this column's metadata. A missing object at this point
+        // is a read failure, which callers must distinguish from a column absent from the segment.
+        return Status::IOError("Failed to read external column metadata for column {} from {}: {}",
+                               col_id, file_reader->path().native(), read_status.to_string());
+    }
+    RETURN_IF_ERROR(read_status);
     if (meta_read != size) {
         return Status::Corruption("short read ColumnMetaPB: expect={}, actual={}", size, meta_read);
     }

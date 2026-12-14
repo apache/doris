@@ -275,7 +275,10 @@ public class FunctionRegistry {
      */
     public List<FunctionBuilder> findUdfBuilder(String dbName, String name) {
         List<String> scopes = ImmutableList.of(GLOBAL_FUNCTION);
-        if (ConnectContext.get() != null) {
+        // In the body of a view whose names resolve in the view's saved namespace, an unqualified function has no
+        // database of the view to resolve in; the reader's current database would make it depend on who reads it.
+        if (ConnectContext.get() != null && (dbName != null || ConnectContext.get().getStatementContext() == null
+                || !ConnectContext.get().getStatementContext().inExternalViewScope())) {
             dbName = dbName == null ? ConnectContext.get().getDatabase() : dbName;
             if (dbName == null || !Env.getCurrentEnv().getAccessManager()
                     .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,

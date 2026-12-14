@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.scan;
 
+import org.apache.doris.analysis.CaseExpr;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.Expr;
@@ -42,6 +43,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.Counter;
 import org.apache.doris.common.profile.RuntimeProfile;
 import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.Connector;
@@ -799,7 +801,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 Map<String, String> explainProps = new HashMap<>(props);
                 explainProps.put(ScanNodePropertyKeys.SYNTHETIC_NATIVE_READ_SPLITS, String.valueOf(nativeReadSplitNum));
                 explainProps.put(ScanNodePropertyKeys.SYNTHETIC_TOTAL_READ_SPLITS, String.valueOf(totalReadSplitNum));
-                injectPushdownFacts(explainProps, limit, conjuncts.isEmpty());
+                // Tracking indices belong to the original predicates; EXPLAIN sees the final residual list.
+                injectPushdownFacts(explainProps, limit, conjuncts.isEmpty(),
+                        isTableLevelCountStarPushdown() && conjuncts.isEmpty());
                 if (detailLevel == TExplainLevel.VERBOSE) {
                     explainProps.put(ScanNodePropertyKeys.SYNTHETIC_EXPLAIN_VERBOSE, "true");
                 }
@@ -1350,6 +1354,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (conjuncts == null || conjuncts.isEmpty()) {
             return;
         }
+        // The SPI converter strips casts. Comparing the resulting strings could prune a compact
+        // UUID partition that matches the canonical UUID after casting.
+        List<Expr> metadataConjuncts = conjuncts.stream()
+                .filter(conjunct -> !containsUuidValueCast(conjunct))
+                .collect(Collectors.toList());
+        boolean allConjunctsPushable = metadataConjuncts.size() == conjuncts.size();
         // Reuse the connector filter result logical pruning already obtained for THIS scan: the partition
         // selection was materialized from that exact handle, so applying the predicate again could observe a
         // different remote generation and leave the batched split path resolving this selection's names
@@ -1357,10 +1367,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         Optional<FilterApplicationResult<ConnectorTableHandle>> reused =
                 reusedConnectorFilterResult(selectedPartitions);
         if (reused.isPresent()) {
-            ConnectorExpression currentPredicate = buildFilterConstraint(conjuncts).getExpression();
-            boolean samePredicate = connectorFilterCoversCurrentPredicate(selectedPartitions, currentPredicate);
+            boolean samePredicate = allConjunctsPushable && connectorFilterCoversCurrentPredicate(
+                    selectedPartitions, buildFilterConstraint(metadataConjuncts).getExpression());
             applyConnectorFilterResult(reused.get(), samePredicate);
             invalidatePredicateCaches();
+            return;
+        }
+        if (metadataConjuncts.isEmpty()) {
             return;
         }
         ConnectContext context = ConnectContext.get();
@@ -1380,7 +1393,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         ConnectorMetadata metadata = metadata();
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
-        ConnectorFilterConstraint constraint = buildFilterConstraint(conjuncts);
+        ConnectorFilterConstraint constraint = buildFilterConstraint(metadataConjuncts);
         Optional<FilterApplicationResult<ConnectorTableHandle>> result;
         try {
             result = readMetadata(() -> metadata.applyFilter(connectorSession, currentHandle, constraint));
@@ -1395,7 +1408,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             throw failure;
         }
         if (result.isPresent()) {
-            applyConnectorFilterResult(result.get(), true);
+            // Full consumption of the submitted subset does not consume the UUID cast residuals.
+            applyConnectorFilterResult(result.get(), allConjunctsPushable);
         }
         invalidatePredicateCaches();
     }
@@ -2007,6 +2021,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 .requiredPartitions(requiredPartitions)
                 .partitionsPrunedToEmpty(partitionsPrunedToEmpty)
                 .countPushdown(countPushdown)
+                .countStarOnly(isTableLevelCountStarPushdown() && conjuncts.isEmpty())
                 // Sampling selects FE ranges, so coarsening here would enlarge the sample itself.
                 .coarseSplitSize(applySample ? -1 : coarseSplitSizeForBeRefinement())
                 .aggregatePushdown(getPushDownAggNoGroupingOp() != TPushAggOp.NONE)
@@ -2414,7 +2429,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         pinMvccSnapshot();
         pinRewriteFileScope();
         queryFinishCleanup.bind(resolveScanProvider());
+        // Streaming sources enforce the same file-format admission as eager planning.
         return ConnectorScanRequest.builder(currentHandle, columns).filter(remainingFilter)
+                .backendCapabilities(commonBackendCapabilities(backendPolicy.getBackends()))
+                .countStarOnly(isTableLevelCountStarPushdown() && conjuncts.isEmpty())
                 .coarseSplitSize(isTableLevelCountStarPushdown() ? -1 : coarseSplitSizeForBeRefinement())
                 .scanContext(splitAssignment.getScanContext()).build();
     }
@@ -2737,20 +2755,25 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             }
         }
         super.createScanRangeLocations();
-        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
-        // Prune BEFORE delegating: "the connector took ALL the filtering" is only true of the pruned set, and
-        // the connector is told that below so it can decide whether limiting rows at the source is safe.
-        // ATTN this reordering is inert, but NOT for the reason it looks like: the property cache is already
-        // warm here, because super.createScanRangeLocations() asks for the file format type first, which loads
-        // it. So pruning cannot pull the connector call, the MVCC-snapshot/rewrite-scope/topn pins, or a
-        // wrapped load failure any earlier than they already happened. Keep this call below
-        // resolveScanProvider() above: the provider memo is keyed on handle identity, and the pins can replace
-        // the handle.
         pruneConjunctsFromNodeProperties();
+    }
+
+    @Override
+    protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
+        TFileFormatType format = getFileFormatType();
+        if (format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_ORC
+                || format == TFileFormatType.FORMAT_AVRO || format == TFileFormatType.FORMAT_TEXT
+                || format == TFileFormatType.FORMAT_JSON || Util.isCsvFormat(format)) {
+            prepareNativeFileSystemParams(locationProperties);
+        }
+        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
+        // Keep planning predicates intact: connectors such as Lance use them to select index
+        // ranges. Publish the eventual residual-filter fact without pruning the node yet.
         if (scanProvider != null) {
             // A copy, like the EXPLAIN path: the synthetic facts must not pollute the cached property map.
             Map<String, String> scanProps = new HashMap<>(getOrLoadScanNodeProperties());
-            injectPushdownFacts(scanProps, limit, conjuncts.isEmpty());
+            injectPushdownFacts(scanProps, limit, remainingConjunctsFromNodeProperties().isEmpty(),
+                    isTableLevelCountStarPushdown() && conjuncts.isEmpty());
             onPluginClassLoader(scanProvider, () -> {
                 scanProvider.populateScanLevelParams(params, scanProps);
                 if (vectorSearch != null) {
@@ -2765,15 +2788,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     /**
-     * Writes the two engine-only facts a connector needs to decide whether it may ask its source to stop
-     * early: the pushed-down limit, and whether the engine has any filtering left to do after the scan.
+     * Publishes limit, residual-filter and count-only semantics without changing planning inputs.
      * Both paths (EXPLAIN and thrift) inject them, so a connector reports the same thing it does.
      *
      * <p>Package-visible and static so the mapping is unit-testable without a planner.</p>
      */
-    static void injectPushdownFacts(Map<String, String> props, long pushdownLimit, boolean allConjunctsPushed) {
+    static void injectPushdownFacts(Map<String, String> props, long pushdownLimit, boolean allConjunctsPushed,
+            boolean countStarOnly) {
         props.put(ScanNodePropertyKeys.SYNTHETIC_PUSHDOWN_LIMIT, String.valueOf(pushdownLimit));
         props.put(ScanNodePropertyKeys.SYNTHETIC_ALL_CONJUNCTS_PUSHED, String.valueOf(allConjunctsPushed));
+        props.put(ScanNodePropertyKeys.SYNTHETIC_COUNT_STAR_ONLY, String.valueOf(countStarOnly));
     }
 
 
@@ -2789,14 +2813,20 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * implement tracking.</p>
      */
     private void pruneConjunctsFromNodeProperties() {
+        List<Expr> remaining = remainingConjunctsFromNodeProperties();
+        conjuncts.clear();
+        conjuncts.addAll(remaining);
+    }
+
+    private List<Expr> remainingConjunctsFromNodeProperties() {
         if (conjuncts == null || conjuncts.isEmpty()) {
-            return;
+            return Collections.emptyList();
         }
         ScanNodePropertiesResult result = getOrLoadPropertiesResult();
 
         if (!result.hasConjunctTracking()) {
-            // No conjunct tracking — do not prune (keep all conjuncts for safety)
-            return;
+            // Do not interpret missing tracking as a claim that every predicate was pushed.
+            return new ArrayList<>(conjuncts);
         }
 
         // notPushedSet indices are relative to the filtered conjunct list
@@ -2831,8 +2861,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 remaining.add(conjuncts.get(i));
             }
         }
-        conjuncts.clear();
-        conjuncts.addAll(remaining);
+        return remaining;
     }
 
     /**
@@ -3074,7 +3103,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * Builds the remaining filter expression from unconsumed conjuncts.
      * If no conjuncts remain, returns {@link Optional#empty()}.
      * Filters out CAST-containing predicates when the connector does not support CAST pushdown, and
-     * TIMESTAMPTZ and complex-kind casts ({@link #containsComplexKindCast}) for every connector.
+     * TIMESTAMPTZ, UUID value casts and complex-kind casts ({@link #containsComplexKindCast}) for every connector.
      */
     private Optional<ConnectorExpression> buildRemainingFilter() {
         if (conjuncts == null || conjuncts.isEmpty()) {
@@ -3090,7 +3119,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             // timezone, and a cast into or out of a complex type changes the shape of the value, so in
             // both cases the predicate and its LIMIT must stay local before type information is lost.
             if ((!supportsCast && containsCastExpr(conjunct)) || containsTimestampTzCast(conjunct)
-                    || containsComplexKindCast(conjunct)) {
+                    || containsComplexKindCast(conjunct) || containsUuidValueCast(conjunct)
+                    || containsUuidCase(conjunct)) {
                 continue;
             }
             pushableConjuncts.add(conjunct);
@@ -3103,6 +3133,40 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             return Optional.empty();
         }
         return Optional.of(ExprToConnectorExpressionConverter.convertConjuncts(pushableConjuncts));
+    }
+
+    private static boolean containsUuidCase(Expr expr) {
+        // CASE becomes an opaque SQL fragment. Its result type alone cannot reveal a UUID
+        // comparison with different remote ordering, so keep the whole conjunct and LIMIT local.
+        return expr.contains((Expr node) -> node instanceof CaseExpr
+                && node.contains((Expr child) -> containsUuidType(child.getType())));
+    }
+
+    static boolean containsUuidValueCast(Expr expr) {
+        // Erasing UUID-to-text casts lets a remote UUID comparator coerce compact text, losing rows.
+        // Keep nonidentity conversions and their LIMIT local before the neutral converter strips them.
+        return expr.contains((Expr node) -> node instanceof CastExpr
+                && (containsUuidType(node.getType()) || containsUuidType(node.getChild(0).getType()))
+                && !node.getType().equals(node.getChild(0).getType()));
+    }
+
+    private static boolean containsUuidType(Type type) {
+        // ARRAY<UUID> to ARRAY<STRING> changes element comparison just like a scalar UUID cast.
+        // The outer kind stays ARRAY, so the complex-kind guard alone cannot protect this conversion.
+        if (type.isUuid()) {
+            return true;
+        }
+        if (type instanceof ArrayType) {
+            return containsUuidType(((ArrayType) type).getItemType());
+        }
+        if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            return containsUuidType(map.getKeyType()) || containsUuidType(map.getValueType());
+        }
+        if (type instanceof StructType) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsUuidType(field.getType()));
+        }
+        return false;
     }
 
     static boolean containsTimestampTzCast(Expr expr) {

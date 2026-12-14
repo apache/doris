@@ -24,6 +24,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thrift/protocol/TBinaryProtocol.h>
+#include <thrift/server/TThreadedServer.h>
 #include <thrift/transport/TBufferTransports.h>
 #include <thrift/transport/TSSLServerSocket.h>
 #include <thrift/transport/TSSLSocket.h>
@@ -63,7 +64,7 @@
 #include "util/brpc_client_cache.h"
 #include "util/client_cache.h"
 #include "util/client_connection_provider.h"
-#include "util/debug/leakcheck_disabler.h"
+#include "util/debug/leak_annotations.h"
 #include "util/defer_op.h"
 #include "util/dns_cache.h"
 #include "util/private_rpc_tls.h"
@@ -76,6 +77,18 @@ extern char** environ;
 
 namespace doris {
 namespace {
+
+int start_internal_rpc_tls_test_server(brpc::Server& server,
+                                       const brpc::ServerOptions* options = nullptr) {
+    const int result = server.Start("127.0.0.1:0", options);
+#if defined(DORIS_LSAN_ENABLED) && (defined(__linux__) || defined(__APPLE__))
+    if (result == 0) {
+        // After Join, brpc 1.4 retains the pool so late bthreads can still use its mutex.
+        __lsan_ignore_object(server._keytable_pool);
+    }
+#endif
+    return result;
+}
 
 class InternalRpcTlsTest : public testing::Test {
 protected:
@@ -549,7 +562,7 @@ TEST_F(InternalRpcTlsTest, BrpcListenerRejectsPlaintextAndMissingOrUntrustedClie
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     brpc::ServerOptions server_options;
     ASSERT_TRUE(rpc_tls::configure_server(&server_options).ok());
-    ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    ASSERT_EQ(start_internal_rpc_tls_test_server(server, &server_options), 0);
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -580,7 +593,7 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     brpc::ServerOptions server_options;
     ASSERT_TRUE(rpc_tls::configure_server(&server_options).ok());
-    ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    ASSERT_EQ(start_internal_rpc_tls_test_server(server, &server_options), 0);
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -902,6 +915,10 @@ TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAnd
     ASSERT_TRUE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
     ASSERT_TRUE(server.start().ok());
     Defer shutdown {[&] { server.stop_for_testing(); }};
+    const auto* threaded =
+            dynamic_cast<apache::thrift::server::TThreadedServer*>(server._server.get());
+    ASSERT_NE(threaded, nullptr);
+    EXPECT_FALSE(threaded->threadFactory_->isDetached());
     DNSCache dns([](const std::string&, std::string& ip, bool, int* error) {
         ip = "127.0.0.1";
         *error = 0;
@@ -972,9 +989,11 @@ TEST_F(InternalRpcTlsTest, RemoteFrontendCallbacksRetainPlaintextAcrossReopenAnd
             std::make_shared<apache::thrift::transport::TServerSocket>("127.0.0.1", 0));
     second.set_server_socket(
             std::make_shared<apache::thrift::transport::TServerSocket>("127.0.0.1", 0));
-    ASSERT_TRUE(first.start().ok());
+    const auto first_status = first.start();
+    ASSERT_TRUE(first_status.ok()) << first_status;
     Defer stop_first {[&] { first.stop_for_testing(); }};
-    ASSERT_TRUE(second.start().ok());
+    const auto second_status = second.start();
+    ASSERT_TRUE(second_status.ok()) << second_status;
     Defer stop_second {[&] { second.stop_for_testing(); }};
     test::set_config(config::enable_tls, true);
     ClientCache<FrontendServiceClient> remote_cache(2, false);
@@ -1033,11 +1052,7 @@ TEST_F(InternalRpcTlsTest, RemoteDorisStreamingWritesOpenPlaintextStreamsWithPri
     RemoteStreamService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    {
-        // BRPC 1.4 retains its bthread keytable pool after Join; keep stream/client allocations checked.
-        debug::ScopedLeakCheckDisabler disable_lsan;
-        ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
-    }
+    ASSERT_EQ(0, start_internal_rpc_tls_test_server(server));
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -1063,7 +1078,7 @@ TEST_F(InternalRpcTlsTest, RemoteDorisBackendDoesNotUseTheLocalPrivateTlsPolicy)
     TlsEchoService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    ASSERT_EQ(0, start_internal_rpc_tls_test_server(server));
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -1119,7 +1134,7 @@ TEST_F(InternalRpcTlsTest, ExternalFunctionCacheRetainsPlaintextWhilePrivateTlsI
     PlainFunctionService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    ASSERT_EQ(0, start_internal_rpc_tls_test_server(server));
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();

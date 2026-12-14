@@ -75,6 +75,8 @@ struct TBackendInfo {
     // Keep field 13 reserved for Lance across upgrades; PME must have an independent wire ID.
     // Version 2 additionally covers AGS1 deletion vectors and extended Parquet key/algorithm handling.
     14: optional i32 native_file_encryption_version
+    // FORMAT_AVRO was reserved before native Avro data/delete reads were implemented.
+    15: optional bool supports_native_avro_reader
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

@@ -20,12 +20,15 @@
 #include <parquet/schema.h>
 #include <parquet/types.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -2924,6 +2927,113 @@ TEST(ParquetV2NativeDecoderTest, ByteStreamSplitRestoresFixedWidthRows) {
     EXPECT_EQ(consumer.values<float>(), std::vector<float>({-2.5F, 3.25F}));
 }
 
+template <typename T>
+static void check_delta_batch_widths() {
+    using U = std::make_unsigned_t<T>;
+    std::mt19937_64 random(1234);
+    for (unsigned width = 0; width <= sizeof(T) * 8; ++width) {
+        SCOPED_TRACE(width);
+        // One block of 128 deltas, first value zero and minimum delta -1.
+        std::vector<uint8_t> page {128, 1, 1, 129, 1, 0, 1, static_cast<uint8_t>(width)};
+        const size_t header = page.size();
+        page.resize(header + 16 * width);
+        std::vector<T> expected {0};
+        U last = 0;
+        const U mask = width == 8 * sizeof(T) ? ~U(0) : (U(1) << width) - 1;
+        for (size_t i = 0; i < 128; ++i) {
+            const U delta = static_cast<U>(random()) & mask;
+            for (unsigned j = 0; j < width; ++j) {
+                const size_t bit = i * width + j;
+                page[header + bit / 8] |= ((delta >> j) & 1) << (bit % 8);
+            }
+            last += delta - 1;
+            expected.push_back(std::bit_cast<T>(last));
+        }
+        for (uint32_t batch : {1, 7, 32, 33, 64, 127, 129}) {
+            SCOPED_TRACE(batch);
+            DeltaBitPackDecoder<T> decoder;
+            Slice input(page.data(), page.size());
+            decoder.set_expected_values(expected.size());
+            ASSERT_TRUE(decoder.set_data(&input).ok());
+            std::vector<T> actual;
+            std::vector<T> buffer(batch + 1, 42);
+            while (actual.size() < expected.size()) {
+                uint32_t count = 0;
+                ASSERT_TRUE(decoder.decode(buffer.data(), batch, &count).ok());
+                ASSERT_GT(count, 0);
+                ASSERT_LE(count, batch);
+                ASSERT_EQ(buffer.back(), 42);
+                actual.insert(actual.end(), buffer.begin(), buffer.begin() + count);
+            }
+            EXPECT_EQ(actual, expected);
+        }
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, DeltaPackedBatchesMatchScalarValuesAtEveryBitWidth) {
+    check_delta_batch_widths<int32_t>();
+    check_delta_batch_widths<int64_t>();
+}
+
+TEST(ParquetV2NativeDecoderTest, DeltaShortBatchIsRejectedBeforeUnpacking) {
+    // One complete initial value followed by only one byte of a one-bit miniblock.
+    std::array<uint8_t, 9> page {128, 1, 1, 129, 1, 0, 0, 1, 0};
+    Slice input(page.data(), page.size());
+    DeltaBitPackDecoder<int32_t> decoder;
+    decoder.set_expected_values(129);
+    ASSERT_TRUE(decoder.set_data(&input).ok());
+    int32_t first = -1;
+    uint32_t count = 0;
+    ASSERT_TRUE(decoder.decode(&first, 1, &count).ok());
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(first, 0);
+    std::array<int32_t, 32> output;
+    output.fill(-1);
+    EXPECT_FALSE(decoder.decode(output.data(), output.size(), &count).ok());
+    EXPECT_TRUE(
+            std::all_of(output.begin(), output.end(), [](int32_t value) { return value == -1; }));
+}
+
+TEST(ParquetV2NativeDecoderTest, FlatNullsHandleLiteralLookaheadAndRewind) {
+    std::array<char, 6> encoded {3, 0x66, 10, 1, 6, 0};
+    Slice slice(encoded.data(), encoded.size());
+    LevelDecoder decoder;
+    ASSERT_TRUE(decoder.init_v2(slice, 1, 16).ok());
+    level_t level = -1;
+    ASSERT_EQ(decoder.get_next_run(&level, 6), 1);
+    ASSERT_EQ(level, 0);
+    auto expect_nulls = [&](const std::vector<uint8_t>& expected) {
+        std::vector<uint8_t> actual(expected.size());
+        size_t count = 0;
+        ASSERT_TRUE(decoder.read_flat_nulls(actual.data(), actual.size(), &count).ok());
+        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(count, std::count(expected.begin(), expected.end(), 1));
+    };
+    expect_nulls({0, 0, 1, 1});
+    ASSERT_EQ(decoder.get_next(), 1);
+    decoder.rewind_one();
+    expect_nulls({0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1});
+    EXPECT_FALSE(decoder.has_levels());
+
+    char packed = 0x66;
+    Slice bits(&packed, 1);
+    ASSERT_TRUE(decoder.init(&bits, tparquet::Encoding::BIT_PACKED, 1, 8).ok());
+    expect_nulls({1, 0, 0, 1, 1, 0, 0, 1});
+}
+
+TEST(ParquetV2NativeDecoderTest, FlatNullsRejectTruncationBadLevelsAndPageOverrun) {
+    std::array<uint8_t, 9> out;
+    size_t count = 0;
+    LevelDecoder decoder;
+    for (const auto& invalid : {std::string("\x10\x07", 2), std::string("\x03", 1)}) {
+        ASSERT_TRUE(decoder.init_v2(Slice(invalid), 1, 8).ok());
+        EXPECT_FALSE(decoder.read_flat_nulls(out.data(), 8, &count).ok());
+    }
+    const std::string valid("\x10\x01", 2);
+    ASSERT_TRUE(decoder.init_v2(Slice(valid), 1, 8).ok());
+    EXPECT_FALSE(decoder.read_flat_nulls(out.data(), 9, &count).ok());
+}
+
 TEST(ParquetV2NativeDecoderTest, BitPackedLevelCursorOperationsPreservePosition) {
     char encoded[] = {static_cast<char>(0b00001101)};
     Slice levels(encoded, sizeof(encoded));
@@ -3122,13 +3232,10 @@ TEST(ParquetV2NativeDecoderTest, CompactDeltaSkipKeepsScratchBounded) {
     EXPECT_LE(decoder->retained_scratch_bytes(), 4096 * sizeof(int32_t) + 1);
 }
 
-TEST(ParquetV2NativeDecoderTest, DeltaPaddingBitCountIsWidenedBeforeCursorAdvance) {
-    int64_t padding_bits = 0;
-    ASSERT_TRUE(detail::checked_delta_padding_bits(64, std::numeric_limits<uint32_t>::max(),
-                                                   &padding_bits)
-                        .ok());
-    EXPECT_EQ(padding_bits, 64LL * std::numeric_limits<uint32_t>::max());
-    EXPECT_GT(padding_bits, std::numeric_limits<uint32_t>::max());
+TEST(ParquetV2NativeDecoderTest, DeltaBitCountIsWidenedForPayloadAndPadding) {
+    constexpr auto max_count = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(detail::delta_bit_count(64, max_count), 64LL * max_count);
+    EXPECT_EQ(detail::delta_bit_count(0, max_count), 0);
 }
 
 TEST(ParquetV2NativeDecoderTest, DeltaByteArraySkipsKeepScratchBounded) {
