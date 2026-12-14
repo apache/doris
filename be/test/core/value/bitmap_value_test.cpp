@@ -2046,10 +2046,38 @@ TEST(BitmapValueTest, deserialize_with_size_limit) {
         EXPECT_EQ(decoded.cardinality(), bitmap.cardinality());
         EXPECT_EQ(decoded.to_string(), bitmap.to_string());
 
-        EXPECT_FALSE(decoded.deserialize(buf.data(), size + 1));
-        EXPECT_TRUE(decoded.empty());
+        // Bytes after a complete bitmap are ignored.
+        BitmapValue with_tail;
+        EXPECT_TRUE(with_tail.deserialize(buf.data(), size + 1));
+        EXPECT_EQ(with_tail.to_string(), bitmap.to_string());
         check_truncated_prefixes(buf.substr(0, size));
     };
+
+    {
+        const char unknown_type[] = {9, 10, 11};
+        BitmapValue decoded;
+        EXPECT_FALSE(decoded.deserialize(unknown_type, sizeof(unknown_type)));
+        EXPECT_TRUE(decoded.empty());
+    }
+
+    {
+        // SET rejects duplicate values. The same payload with distinct values decodes.
+        auto set_payload = [](uint64_t first, uint64_t second) {
+            std::string payload(2 + 2 * sizeof(uint64_t), '\0');
+            payload[0] = BitmapTypeCode::SET;
+            payload[1] = 2;
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(payload.data() + 2), first);
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(payload.data() + 10), second);
+            return payload;
+        };
+        BitmapValue decoded;
+        const std::string duplicated = set_payload(7, 7);
+        EXPECT_FALSE(decoded.deserialize(duplicated.data(), duplicated.size()));
+        EXPECT_TRUE(decoded.empty());
+        const std::string distinct = set_payload(7, 9);
+        EXPECT_TRUE(decoded.deserialize(distinct.data(), distinct.size()));
+        EXPECT_EQ(decoded.to_string(), "7,9");
+    }
 
     {
         // The serializer never writes SET_V2, so build it by hand.
@@ -2064,8 +2092,9 @@ TEST(BitmapValueTest, deserialize_with_size_limit) {
         EXPECT_EQ(decoded.to_string(), "7,1099511627776");
 
         std::string with_trailing_byte = set_v2 + '\0';
-        EXPECT_FALSE(decoded.deserialize(with_trailing_byte.data(), with_trailing_byte.size()));
-        EXPECT_TRUE(decoded.empty());
+        BitmapValue with_tail;
+        EXPECT_TRUE(with_tail.deserialize(with_trailing_byte.data(), with_trailing_byte.size()));
+        EXPECT_EQ(with_tail.to_string(), "7,1099511627776");
         check_truncated_prefixes(set_v2);
     }
 

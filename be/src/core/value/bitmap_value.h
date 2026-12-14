@@ -2532,13 +2532,13 @@ public:
     // Return false if `src` begins with unknown type code, true otherwise.
     bool deserialize(const char* src) { return _deserialize(src); }
 
-    // Deserialize one bitmap value that occupies exactly `size` bytes of `src`.
-    // Never reads past `size`. Returns false and leaves an empty bitmap if the
-    // payload is malformed, truncated, or followed by extra bytes.
+    // Deserialize the first bitmap value from `src`, where `size` is the number of
+    // bytes available to the reader. Never reads past `size`. Bytes left after a
+    // complete bitmap are ignored. Returns false and leaves an empty bitmap if the
+    // payload is malformed, has an unknown type code, or is truncated.
     bool deserialize(const char* src, size_t size) {
-        size_t consumed = 0;
         try {
-            if (_deserialize(src, &consumed, size) && consumed == size) {
+            if (_deserialize(src, nullptr, size)) {
                 return true;
             }
         } catch (const Exception& e) {

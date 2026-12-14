@@ -311,8 +311,9 @@ struct BitmapFromBase64 {
             } else {
                 BitmapValue bitmap_val;
                 if (!bitmap_val.deserialize(decode_buff.data(), static_cast<size_t>(outlen))) {
-                    return Status::RuntimeError("bitmap_from_base64 decode failed: base64: {}",
-                                                std::string(src_str, src_size));
+                    res.emplace_back();
+                    null_map[i] = 1;
+                    continue;
                 }
                 res.emplace_back(std::move(bitmap_val));
             }
@@ -1220,8 +1221,8 @@ using FunctionBitmapMax = FunctionBitmapSingle<FunctionBitmapMaxImpl>;
 
 using FunctionBitmapToString = FunctionUnaryToType<BitmapToString, NameBitmapToString>;
 using FunctionBitmapToBase64 = FunctionUnaryToType<BitmapToBase64, NameBitmapToBase64>;
-// NULLIF can leave a malformed payload under a NULL mask, and a malformed payload fails the
-// statement, so masked rows must be skipped here instead of decoded by the default null handling.
+// A row under the input null mask can still hold its original payload (NULLIF keeps it), so
+// masked rows are skipped here instead of decoded by the default null handling.
 class FunctionBitmapFromBase64 : public FunctionBitmapAlwaysNull<BitmapFromBase64> {
 public:
     static FunctionPtr create() { return std::make_shared<FunctionBitmapFromBase64>(); }

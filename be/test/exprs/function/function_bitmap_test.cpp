@@ -27,6 +27,7 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -347,16 +348,22 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
     {
-        // "AQ==" is a SINGLE32 type byte without its 4-byte value.
-        DataSet data_set = {{{bitmap32_base64_1}, &bitmap32_1}, {{std::string("AQ==")}, Null()}};
-        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set, -1,
-                                                               -1, true));
+        // Invalid input is NULL on its own row and does not affect the rows after it.
+        // "AQ==" is a SINGLE32 type byte without its 4-byte value, "CQoL" starts with
+        // unknown type code 9, "!!!!" is not base64, and "AAAA" decodes to three 0x00
+        // bytes: a complete EMPTY bitmap followed by extra bytes.
+        DataSet data_set = {
+                {{bitmap32_base64_1}, &bitmap32_1},     {{std::string("AQ==")}, Null()},
+                {{bitmap64_base64_1}, &bitmap64_1},     {{std::string("CQoL")}, Null()},
+                {{std::string("!!!!")}, Null()},        {{bitmap32_base64_1}, &bitmap32_1},
+                {{std::string("AAAA")}, &empty_bitmap}, {{bitmap64_base64_1}, &bitmap64_1}};
+        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
     {
-        // "AAAA" decodes to three 0x00 bytes: an EMPTY bitmap followed by extra bytes.
-        DataSet data_set = {{{std::string("AAAA")}, Null()}};
-        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set, -1,
-                                                               -1, true));
+        // SET payload with two equal values. It is NULL on its row, and the next row decodes.
+        DataSet data_set = {{{std::string("BQIHAAAAAAAAAAcAAAAAAAAA")}, Null()},
+                            {{bitmap32_base64_1}, &bitmap32_1}};
+        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
 }
 
@@ -397,6 +404,33 @@ TEST(function_bitmap_test, function_bitmap_from_base64_skips_masked_rows) {
     EXPECT_TRUE(result.is_null_at(1));
     EXPECT_TRUE(result.is_null_at(2));
     EXPECT_TRUE(result.is_null_at(3));
+}
+
+TEST(function_bitmap_test, function_bitmap_from_base64_constant_null) {
+    // The default constant handling runs the function on the single row of a const null
+    // column, which takes the only-null path, and wraps the result back in a const column.
+    auto nested = ColumnString::create();
+    nested->insert_default();
+    auto constant_null = ColumnConst::create(
+            ColumnNullable::create(std::move(nested), ColumnUInt8::create(1, 1)), 3);
+    auto input_type = make_nullable(std::make_shared<DataTypeString>());
+    auto result_type = make_nullable(std::make_shared<DataTypeBitMap>());
+    Block block(
+            {{std::move(constant_null), input_type, "input"}, {nullptr, result_type, "result"}});
+
+    auto function = SimpleFunctionFactory::instance().get_function(
+            "bitmap_from_base64", {block.get_by_position(0)}, result_type);
+    ASSERT_NE(function, nullptr);
+    FunctionUtils utils(result_type, {input_type}, false);
+    auto* context = utils.get_fn_ctx();
+    ASSERT_TRUE(function->execute(context, block, {0}, 1, 3).ok());
+
+    const ColumnPtr full = block.get_by_position(1).column->convert_to_full_column_if_const();
+    const auto& result = assert_cast<const ColumnNullable&>(*full);
+    ASSERT_EQ(result.size(), 3);
+    EXPECT_TRUE(result.is_null_at(0));
+    EXPECT_TRUE(result.is_null_at(1));
+    EXPECT_TRUE(result.is_null_at(2));
 }
 
 TEST(function_bitmap_test, function_bitmap_and_count) {
