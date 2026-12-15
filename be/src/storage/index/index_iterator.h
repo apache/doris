@@ -59,15 +59,20 @@ public:
     void set_context(const IndexQueryContextPtr& context) { _context = context; }
     IndexQueryContextPtr get_context() const { return _context; }
 
-    // Set only when a VARIANT subtree is reconstructed but its index covers the exact leaf.
-    // SEARCH needs the leaf type. Its NULL bitmap cannot answer subtree NULL predicates.
-    void set_variant_leaf_type(const DataTypePtr& type) { _variant_leaf_type = type; }
+    // A field_pattern index may bind even when no scalar leaf type can be inferred.
+    // Its physical NULL bitmap still cannot represent a reconstructed subtree.
+    void set_variant_binding(bool reconstruct, const DataTypePtr& leaf_type) {
+        _requires_variant_reconstruction = reconstruct;
+        _variant_leaf_type = leaf_type;
+    }
+    bool requires_variant_reconstruction() const { return _requires_variant_reconstruction; }
     const DataTypePtr& variant_leaf_type() const { return _variant_leaf_type; }
 
 protected:
     IndexQueryContextPtr _context = nullptr;
 
 private:
+    bool _requires_variant_reconstruction = false;
     DataTypePtr _variant_leaf_type;
 };
 

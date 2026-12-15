@@ -1097,7 +1097,7 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
         // the physical leaf a is NULL but the subtree is not.
         if ((function->get_name() != "is_not_null_pred" &&
              function->get_name() != "is_null_pred") ||
-            iterators.front()->variant_leaf_type()) {
+            iterators.front()->requires_variant_reconstruction()) {
             return Status::OK();
         }
     }
