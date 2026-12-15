@@ -100,6 +100,10 @@ public class IvmIncrRefreshManager {
                 context.getConnectContext(), new OriginStatement(mtmv.getQuerySql(), 0));
         // SET_VAR hints are applied while parsing the MV query, before executeCommand runs.
         context.getConnectContext().setStatementContext(statementContext);
+        statementContext.setMtmvRefreshTargetId(mtmv.getId());
+        if (mtmv.hasMaterializedPolicyBaseline()) {
+            statementContext.setExpectedIncrementalPolicySignature(mtmv.getMaterializedPolicySignature());
+        }
         // The delta may only read the base partitions the MV's partition definition keeps. A base
         // partition outside that set, expired by partition_sync_limit, would otherwise still be
         // read through the delta and the join-opposite snapshot, and its rows would have no MV

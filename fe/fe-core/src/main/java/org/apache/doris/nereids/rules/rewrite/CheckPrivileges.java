@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.UserException;
@@ -105,9 +106,15 @@ public class CheckPrivileges extends ColumnPruning {
     public Plan visitLogicalRelation(LogicalRelation relation, PruneContext context) {
         if (relation instanceof LogicalCatalogRelation) {
             TableIf table = ((LogicalCatalogRelation) relation).getTable();
-            if (table instanceof OlapTableStreamWrapper
-                    && jobContext.getCascadesContext().getStatementContext().isIvmMTMVRewrite()) {
-                table = ((OlapTableStreamWrapper) table).getBaseTable();
+            StatementContext stmtCtx = jobContext.getCascadesContext().getStatementContext();
+            if (stmtCtx.isIvmMTMVRewrite()) {
+                if (table instanceof OlapTableStreamWrapper) {
+                    table = ((OlapTableStreamWrapper) table).getBaseTable();
+                } else if (table instanceof MTMV && table.getId() == stmtCtx.getMtmvRefreshTargetId()) {
+                    // Aggregate IVM refresh injects an internal self-read of the target MV's aggregate state;
+                    // the refresh target already passed its CREATE privilege check at the command entry.
+                    return super.visitLogicalRelation(relation, context);
+                }
             }
             checkColumnPrivileges(table, computeUsedColumns(relation, context.requiredSlotsIds));
         }

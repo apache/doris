@@ -234,7 +234,20 @@ public class MTMVOwnerTest {
                 Collections.singleton("id"));
         String shortSig = shortSnap.toSignature();
         Assertions.assertTrue(shortSig.startsWith("v1:"), "Expected readable v1 signature, got: " + shortSig);
-        Assertions.assertTrue(shortSig.contains("R:id > 1"));
+        Assertions.assertTrue(shortSig.contains("id > 1"));
+
+        // Length-delimited encoding prevents delimiter/comment collision between a row filter and a real mask.
+        MTMVPolicySignature commentFilterSnap = new MTMVPolicySignature();
+        commentFilterSnap.recordTablePolicy(null, "internal", "db1", "t1",
+                Collections.singletonList(RowFilterSpec.restrictive("1", "id > 1 -- ;M:phone=mask(phone)")),
+                Collections.emptyMap(),
+                Collections.singleton("id"));
+        MTMVPolicySignature realMaskSnap = new MTMVPolicySignature();
+        realMaskSnap.recordTablePolicy(null, "internal", "db1", "t1",
+                Collections.singletonList(RowFilterSpec.restrictive("1", "id > 1 -- ")),
+                Collections.singletonMap("phone", "mask(phone)"),
+                Collections.singleton("id"));
+        Assertions.assertNotEquals(commentFilterSnap.toSignature(), realMaskSnap.toSignature());
 
         StringBuilder longExpr = new StringBuilder("id IN (");
         for (int i = 0; i < 100; i++) {
@@ -292,18 +305,23 @@ public class MTMVOwnerTest {
         Assertions.assertTrue(restored.canBeCandidate());
         Assertions.assertTrue(restored.policyReferencesAnyColumn(baseTable, Collections.singleton("secret_col")));
 
-        // MIXED policy signature disables transparent rewrite until a full COMPLETE refresh.
+        // MIXED and NON_REUSABLE policy signatures both disable transparent rewrite.
         Deencapsulation.setField(mtmv, "materializedPolicySignature", MTMVPolicySignature.MIXED_SIGNATURE);
         Assertions.assertFalse(mtmv.canBeCandidate());
         Assertions.assertFalse(mtmv.isPolicySignatureMatched(sig1));
         Assertions.assertFalse(mtmv.isPolicySignatureMatched(""));
 
-        // Legacy MTMV JSON without psig/pcol defaults to empty signature and remains eligible.
+        Deencapsulation.setField(mtmv, "materializedPolicySignature", MTMVPolicySignature.NON_REUSABLE_SIGNATURE);
+        Assertions.assertFalse(mtmv.canBeCandidate());
+
+        // Legacy MTMV JSON without psig/pcol/mpb defaults to empty signature and infers baseline from SUCCESS.
         JsonObject legacyObj = JsonParser.parseString(json).getAsJsonObject();
         legacyObj.remove("psig");
         legacyObj.remove("pcol");
+        legacyObj.remove("mpb");
         MTMV legacy = GsonUtils.GSON.fromJson(legacyObj, MTMV.class);
         Assertions.assertEquals("", legacy.getMaterializedPolicySignature());
+        Assertions.assertTrue(legacy.hasMaterializedPolicyBaseline());
         Assertions.assertTrue(legacy.isPolicySignatureMatched(""));
         Assertions.assertTrue(legacy.canBeCandidate());
     }

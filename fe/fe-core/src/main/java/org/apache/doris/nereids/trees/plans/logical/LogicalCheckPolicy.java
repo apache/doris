@@ -320,7 +320,10 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
     private static void collectPolicyColumnNames(Expression expr, Set<String> target) {
         Set<UnboundSlot> slots = expr.collect(UnboundSlot.class::isInstance);
         for (UnboundSlot slot : slots) {
-            target.add(slot.getName().toLowerCase(Locale.ROOT));
+            List<String> nameParts = slot.getNameParts();
+            if (!nameParts.isEmpty()) {
+                target.add(nameParts.get(nameParts.size() - 1).toLowerCase(Locale.ROOT));
+            }
         }
     }
 
