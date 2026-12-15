@@ -233,8 +233,9 @@ protected:
         return expr;
     }
 
-    void prepare_op(int num_senders, bool merging, bool remote, int offset = 0, int limit = -1,
-                    bool projection = false,
+    void prepare_op(int num_senders, bool merging, bool remote,
+                    TPartitionType::type partition_type = TPartitionType::UNPARTITIONED,
+                    int offset = 0, int limit = -1, bool projection = false,
                     TRuntimeFilterType::type filter_type = TRuntimeFilterType::IN,
                     int filter_id = 0) {
         auto key_expr = slot_expr(9);
@@ -248,6 +249,7 @@ protected:
                         .add_planId_to_target_expr(99, slot_expr(777))
                         .build();
         TExchangeNode exchange;
+        exchange.__set_partition_type(partition_type);
         exchange.__set_offset(offset);
         if (merging) {
             TSortInfo sort_info;
@@ -290,8 +292,8 @@ protected:
     void init_op(bool merging = false, int offset = 0, int limit = -1, bool projection = false,
                  bool remote = false, TRuntimeFilterType::type filter_type = TRuntimeFilterType::IN,
                  int filter_id = 0) {
-        ASSERT_NO_FATAL_FAILURE(
-                prepare_op(1, merging, remote, offset, limit, projection, filter_type, filter_id));
+        ASSERT_NO_FATAL_FAILURE(prepare_op(1, merging, remote, TPartitionType::UNPARTITIONED,
+                                           offset, limit, projection, filter_type, filter_id));
         auto* state = _runtime_states[0].get();
         auto local_state = std::make_unique<MockExchangeSourceLocalState>(state, _op.get());
         _local_state = local_state.get();
@@ -306,6 +308,14 @@ protected:
         ASSERT_TRUE(local_state->init(state, info).ok());
         state->resize_op_id_to_local_state(-2);
         state->emplace_local_state(-1, std::move(local_state));
+    }
+
+    void init_bucket_receiver(int task_idx) {
+        _runtime_states[0]->_query_options.__set_runtime_filter_wait_time_ms(1000);
+        ASSERT_NO_FATAL_FAILURE(
+                prepare_op(1, false, true, TPartitionType::BUCKET_SHFFULE_HASH_PARTITIONED));
+        _op->set_bucket_dest_instances({{0, 0}});
+        ASSERT_NO_FATAL_FAILURE(init_stream_receiver(task_idx));
     }
 
     void publish_filter(
@@ -359,6 +369,33 @@ TEST_F(ExchangeRuntimeFilterTest, DoesNotWaitWithZeroBudget) {
     ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
     EXPECT_EQ(block.rows(), 3);
     EXPECT_FALSE(eos);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, BucketReceiverWithoutSendersSkipsPendingFilter) {
+    ASSERT_NO_FATAL_FAILURE(init_bucket_receiver(1));
+    auto* state = _runtime_states[0].get();
+    ASSERT_EQ(_local_state->dependencies().size(), 1);
+    EXPECT_TRUE(_local_state->dependencies().front()->ready());
+    ASSERT_FALSE(_local_state->waits_for_runtime_filters());
+    auto consumers = state->global_runtime_filter_mgr()->get_consume_filters(0);
+    ASSERT_EQ(consumers.size(), 1);
+    EXPECT_TRUE(consumers.front()->_filter_timer.empty());
+
+    // The unassigned instance must finish before the remote build publishes its filter.
+    ASSERT_TRUE(_local_state->open(state).ok());
+    Block block;
+    bool eos = false;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(block.empty());
+    ASSERT_NO_FATAL_FAILURE(publish_filter({2}));
+}
+
+TEST_F(ExchangeRuntimeFilterTest, BucketOwnerWaitsForPendingFilter) {
+    ASSERT_NO_FATAL_FAILURE(init_bucket_receiver(0));
+    ASSERT_EQ(_local_state->dependencies().size(), 1);
+    EXPECT_FALSE(_local_state->dependencies().front()->ready());
+    EXPECT_TRUE(_local_state->waits_for_runtime_filters());
 }
 
 TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTimeout) {
