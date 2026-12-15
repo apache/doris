@@ -587,10 +587,15 @@ TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseSh
     ASSERT_TRUE(has_sparse_path_stat(probe.value(), filler));
     ASSERT_TRUE(has_sparse_path_stat(probe.value(), unrelated));
     ASSERT_TRUE(has_sparse_path_stat(probe.value(), known_child));
+    ASSERT_FALSE(has_variant_layout(probe.value(), 2, known_child));
     ASSERT_FALSE(has_sparse_path_stat(probe.value(), "a.child"));
 
     auto read_schema = build_schema_with_variant_path_column(*tablet_schema(), 2, "v.a",
                                                              FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ASSERT_NE(read_schema, nullptr);
+    const std::string exact_path = "v." + known_child;
+    read_schema = build_schema_with_variant_path_column(*read_schema, 2, exact_path,
+                                                        FieldType::OLAP_FIELD_TYPE_VARIANT);
     ASSERT_NE(read_schema, nullptr);
     auto readable = inject_reader_schema_for_rowsets(reloaded.value(), std::move(read_schema));
     ASSERT_TRUE(readable.has_value()) << readable.error();
@@ -602,7 +607,7 @@ TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseSh
     read_options.need_ordered_result = true;
     read_options.return_columns = {0, static_cast<uint32_t>(column_id)};
     read_options.collect_variant_values = true;
-    auto result = read_rowsets(readable.value(), std::move(read_options));
+    auto result = read_rowsets(readable.value(), read_options);
     ASSERT_TRUE(result.has_value()) << result.error();
     ASSERT_EQ(result->rows_read, 3);
     ASSERT_TRUE(result->variant_values_by_uid.contains(uid));
@@ -613,6 +618,17 @@ TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseSh
     // unrelated string alone is larger than all the bytes needed for those children.
     EXPECT_GT(result->stats.variant_scan_sparse_column_bytes, 0);
     EXPECT_LT(result->stats.variant_scan_sparse_column_bytes, unrelated_value.size());
+
+    // Project the same key directly. Its complete shard must be selected even without a prefix hit.
+    const int32_t exact_id = column_id_by_path(exact_path);
+    ASSERT_GE(exact_id, 0);
+    read_options.return_columns = {0, static_cast<uint32_t>(exact_id)};
+    auto exact = read_rowsets(readable.value(), std::move(read_options));
+    ASSERT_TRUE(exact.has_value()) << exact.error();
+    const int32_t exact_uid = tablet_schema()->column(exact_id).unique_id();
+    ASSERT_TRUE(exact->variant_values_by_uid.contains(exact_uid));
+    EXPECT_EQ(canonical_variant_values(exact->variant_values_by_uid.at(exact_uid)),
+              canonical_variant_values({std::nullopt, std::nullopt, "40"}));
 }
 
 } // namespace doris::index_storage_test
