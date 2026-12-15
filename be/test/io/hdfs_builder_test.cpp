@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "cpp/sync_point.h"
+#include "util/defer_op.h"
 
 namespace doris {
 namespace {
@@ -63,6 +64,10 @@ TEST_P(HdfsBuilderRenewalTest, EmitsResolvedRenewalOnce) {
     const auto& test_case = GetParam();
     HDFSCommonBuilder builder;
     ASSERT_TRUE(builder.init_hdfs_builder().ok());
+#ifdef USE_HADOOP_HDFS
+    // This test never connects, so libhdfs does not consume and free the builder.
+    Defer free_builder {[&]() { hdfsFreeBuilder(builder.get()); }};
+#endif
     builder.set_hdfs_conf(HADOOP_SECURITY_AUTHENTICATION, test_case.authentication);
     builder.set_hdfs_conf("dfs.nameservices", "test-cluster");
     if (test_case.configured_renewal) {

@@ -145,6 +145,8 @@ void HDFSCommonBuilder::set_hdfs_conf_to_hdfs_builder() {
         // FE can expand core-default.xml's renewal=false into the incoming configuration.
         // libhdfs prepends settings and replays them in reverse order: false then true
         // would apply true then false. Resolve the map first and emit this key only once.
+        // TODO: Reuse keytab UGI/renewers by credentials across reconnects. Hadoop 3.4.2
+        // starts a renewer per login, and hdfsDisconnect does not stop it.
         set_hdfs_conf("hadoop.kerberos.keytab.login.autorenewal.enabled", TRUE_VALUE);
     }
     for (const auto& pair : hdfs_conf) {

@@ -143,6 +143,8 @@ private:
     void set_hdfs_confs(const HdfsBuildConf& conf, bool kerberos_login) {
         const bool enable_keytab_renewal = kerberos_login && config::kerberos_ccache_path.empty();
         if (enable_keytab_renewal) {
+            // TODO: Reuse keytab UGI/renewers by credentials across reconnects. Hadoop 3.4.2
+            // starts a renewer per login, and hdfsDisconnect does not stop it.
             set_hdfs_conf(KEYTAB_AUTO_RENEWAL_ENABLED, "true");
         }
         for (const auto& kv : conf.hdfs_confs()) {
