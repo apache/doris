@@ -598,7 +598,7 @@ public class IcebergProcedureOpsTest {
                 () -> releases.add("catalog-generation"), () -> { });
         ops.onTableCleanup = () -> releases.add("table");
         IcebergProcedureOps procOps = new IcebergProcedureOps(
-                Collections.emptyMap(), session -> ops, new RecordingConnectorContext(), tracker);
+                Collections.emptyMap(), session -> ops, new RecordingConnectorContext(), tracker, table -> () -> { });
 
         procOps.execute(SESSION, new IcebergTableHandle("db1", "t"), "rollback_to_snapshot",
                 ImmutableMap.of("snapshot_id", String.valueOf(snapshot)), null, Collections.emptyList());

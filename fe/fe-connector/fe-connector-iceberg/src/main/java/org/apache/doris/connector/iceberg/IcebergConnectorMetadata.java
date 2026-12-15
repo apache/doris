@@ -805,7 +805,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     /** Shares metadata generation and ownership without assuming the caller will execute a read. */
     private Table resolveStatementTable(ConnectorSession session, IcebergTableHandle handle) {
-        Table table;
+        Table table = IcebergStatementScope.getRewriteTable(session, handle.getDbName(), handle.getTableName());
+        if (table != null) {
+            return table;
+        }
         if (tableCache != null) {
             table = IcebergStatementScope.sharedBorrowedTable(session, handle.getDbName(), handle.getTableName(),
                     () -> tableCache.borrow(TableIdentifier.of(handle.getDbName(), handle.getTableName()),
@@ -2855,12 +2858,17 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
+        return Optional.of(retainedSnapshot(pin.snapshotId, pin.schemaId, pin.emptyPartitionStyle));
+    }
+
+    static ConnectorMvccSnapshot retainedSnapshot(long snapshotId, long schemaId,
+            ConnectorMvccPartitionView.Style emptyPartitionStyle) {
         ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
-                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true);
-        if (pin.snapshotId < 0) {
-            snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
+                .snapshotId(snapshotId).schemaId(schemaId).retainSchema(true);
+        if (snapshotId < 0) {
+            snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, emptyPartitionStyle.name());
         }
-        return Optional.of(snapshot.build());
+        return snapshot.build();
     }
 
     /**

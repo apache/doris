@@ -4039,6 +4039,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                         handle, e, "Failed to load table for scan, error message is:");
             }
         };
+        Table rewriteTable = IcebergStatementScope.getRewriteTable(session, handle.getDbName(), handle.getTableName());
+        if (rewriteTable != null) {
+            IcebergEncryptionRead.check(rewriteTable, catalogProps, context);
+            return wrapTableForScan(rewriteTable);
+        }
         Table raw = tableCache == null
                 ? resourceTracker == null
                         ? IcebergStatementScope.sharedTable(

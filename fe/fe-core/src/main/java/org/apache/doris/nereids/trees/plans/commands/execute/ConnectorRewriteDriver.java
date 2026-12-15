@@ -331,9 +331,11 @@ public class ConnectorRewriteDriver {
         List<ConnectorRewriteGroupTask> tasks = Lists.newArrayList();
         RewriteResultCollector collector = new RewriteResultCollector(groups.size(), tasks);
 
+        Runnable prepareGroupRead = () -> procedureOps.prepareRewriteSnapshot(
+                catalog.buildConnectorSession(), tableHandle, session);
         for (ConnectorRewriteGroup group : groups) {
             ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, txnId, connectorTx, table, ctx,
-                    operationSnapshot,
+                    operationSnapshot, prepareGroupRead,
                     new ConnectorRewriteGroupTask.RewriteResultCallback() {
                         @Override
                         public void onTaskCompleted(Long taskId) {

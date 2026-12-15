@@ -30,6 +30,7 @@ import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergCommitData;
 
 import com.google.common.base.Preconditions;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
@@ -62,6 +63,8 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -873,6 +876,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 return null;
             });
         } catch (Exception e) {
+            if (writeOperation == WriteOperation.REWRITE) {
+                // Iceberg marks failures for which it is safe to remove this rewrite's output files.
+                // An unknown commit outcome can include a validation failure as its cause.
+                List<Throwable> causes = ExceptionUtils.getThrowableList(e);
+                if (causes.stream().noneMatch(CommitStateUnknownException.class::isInstance)
+                        && causes.stream().anyMatch(CleanableFailure.class::isInstance)) {
+                    rollback();
+                }
+            }
             throw new DorisConnectorException(
                     "Failed to commit iceberg transaction: " + e.getMessage(), e);
         }

@@ -137,7 +137,7 @@ public class ConnectorRewriteDriverTest {
                             Assertions.assertEquals(Optional.of(snapshot), arguments.arguments().get(5));
                             Mockito.when(task.getId()).thenReturn((long) ids.incrementAndGet());
                             callbacks.put(task, (ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    arguments.arguments().get(6));
+                                    arguments.arguments().get(7));
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
             Mockito.when(tasks.addMemoryTask(Mockito.any())).thenAnswer(invocation -> {
@@ -316,7 +316,7 @@ public class ConnectorRewriteDriverTest {
                 MockedConstruction<ConnectorRewriteGroupTask> taskConstruction = Mockito.mockConstruction(
                         ConnectorRewriteGroupTask.class, (task, constructionContext) -> {
                             callback.set((ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    constructionContext.arguments().get(6));
+                                    constructionContext.arguments().get(7));
                             Mockito.when(task.getId()).thenReturn(11L);
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
@@ -382,7 +382,7 @@ public class ConnectorRewriteDriverTest {
                         ConnectorRewriteGroupTask.class, (task, constructionContext) -> {
                             Mockito.when(task.getId()).thenReturn((long) ids.incrementAndGet());
                             callbacks.put(task, (ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    constructionContext.arguments().get(6));
+                                    constructionContext.arguments().get(7));
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
             Mockito.when(transientTaskManager.addMemoryTask(Mockito.any())).thenAnswer(invocation -> {
@@ -575,7 +575,7 @@ public class ConnectorRewriteDriverTest {
                         ConnectorRewriteGroupTask.class, (task, constructionContext) -> {
                             Mockito.when(task.getId()).thenReturn((long) ids.incrementAndGet());
                             callbacks.put(task, (ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    constructionContext.arguments().get(6));
+                                    constructionContext.arguments().get(7));
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(harness.env);
             Mockito.when(harness.transientTaskManager.addMemoryTask(Mockito.any())).thenAnswer(invocation -> {

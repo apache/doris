@@ -849,7 +849,7 @@ public class IcebergConnector implements Connector {
         // via catalogOps.loadTable, so it shares the fully-threaded ops (newCatalogBackedOps) —
         // external_catalog.name must apply to ALTER TABLE ... EXECUTE on REST 3-level catalogs.
         return new IcebergProcedureOps(properties,
-                this::newCatalogBackedOps, context, catalogResourceTracker);
+                this::newCatalogBackedOps, context, catalogResourceTracker, this::cachedTableCleanup);
     }
 
     /**
