@@ -42,6 +42,9 @@ public:
 
     Status seek_to_ordinal(ordinal_t ord_idx) override;
 
+    // Values are materialized in rowid order, so contiguous rowids need no filter.
+    bool supports_sequential_read_for_rowids() const override { return true; }
+
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override;
 
     Status read_by_rowids(const rowid_t* rowids, const size_t count,

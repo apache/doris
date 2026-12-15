@@ -882,5 +882,66 @@ TEST(SparseColumnMergeIteratorTest, KeepsByteOrderWhenMergingMaterializedSubcolu
     EXPECT_EQ(actual, (std::vector<std::string> {"a-b", "a.c", "a.d"}));
 }
 
+TEST(BinaryColumnExtractIteratorV2Test, SharedCacheRereadsSequentialBatchWithDifferentRowCount) {
+    auto sparse = variant_util::create_variant_binary_column();
+    auto& map = assert_cast<ColumnMap&>(*sparse);
+    DataTypeInt64 int_type;
+    DataTypeString string_type;
+    auto ints = ColumnInt64::create();
+    for (int64_t value : {11, 22, 33, 44}) {
+        ints->insert_value(value);
+    }
+    auto strings = ColumnString::create();
+    strings->insert_data("mixed", 5);
+    append_storage_cell(map, "a", int_type, *ints, 0);
+    append_storage_cell(map, "b", int_type, *ints, 1);
+    map.get_offsets().push_back(2);
+    append_storage_cell(map, "b", string_type, *strings, 0);
+    map.get_offsets().push_back(3);
+    append_storage_cell(map, "a", int_type, *ints, 2);
+    map.get_offsets().push_back(4);
+    append_storage_cell(map, "b", int_type, *ints, 3);
+    map.get_offsets().push_back(5);
+
+    auto counters = std::make_shared<SparseReadCounters>();
+    auto cache = std::make_shared<BinaryColumnCache>(
+            std::make_unique<FixedSparseIterator>(std::move(sparse), counters),
+            variant_util::create_variant_binary_column());
+    OlapReaderStatistics stats;
+    StorageReadOptions read_options(stats);
+    auto extract_a = std::make_unique<BinaryColumnExtractIterator>("a", cache, &read_options);
+    auto extract_b = std::make_unique<BinaryColumnExtractIterator>("b", cache, &read_options);
+
+    ColumnIteratorOptions iterator_options;
+    iterator_options.stats = &stats;
+    ASSERT_TRUE(extract_a->init(iterator_options).ok());
+    ASSERT_TRUE(extract_b->init(iterator_options).ok());
+
+    ASSERT_TRUE(extract_a->seek_to_ordinal(0).ok());
+    auto a = make_v2_destination();
+    size_t rows = 3;
+    bool has_null = false;
+    ASSERT_TRUE(extract_a->next_batch(&rows, a, &has_null).ok());
+    ASSERT_EQ(rows, 3);
+    ASSERT_EQ(counters->next_batch, 1);
+
+    ASSERT_TRUE(extract_b->seek_to_ordinal(0).ok());
+    auto b = make_v2_destination();
+    rows = 2;
+    has_null = false;
+    ASSERT_TRUE(extract_b->next_batch(&rows, b, &has_null).ok());
+    ASSERT_EQ(rows, 2);
+    EXPECT_EQ(counters->seek, 2);
+    EXPECT_EQ(counters->next_batch, 2);
+
+    const auto& nullable_b = assert_cast<const ColumnNullable&>(*b);
+    const auto& variant_b = assert_cast<const ColumnVariantV2&>(nullable_b.get_nested_column());
+    ASSERT_EQ(variant_b.size(), 2);
+    EXPECT_FALSE(nullable_b.is_null_at(0));
+    EXPECT_FALSE(nullable_b.is_null_at(1));
+    EXPECT_EQ(variant_v2_json_at(variant_b, 0), "22");
+    EXPECT_EQ(variant_v2_json_at(variant_b, 1), "\"mixed\"");
+}
+
 } // namespace
 } // namespace doris::segment_v2
