@@ -88,37 +88,33 @@ struct AggregateFunctionUniqExactData {
 struct AggregateFunctionUniqVariantData {
     using Set = flat_hash_set<StringRef, StringRefHash>;
 
-    explicit AggregateFunctionUniqVariantData(bool is_window_function = false) {
-        if (is_window_function) {
-            // Several DISTINCT windows can grow together. Switch to 1 MiB chunks early
-            // so each state does not independently double its capacity for large frames.
-            window_arena = std::make_unique<Arena>(/*initial_size=*/4096, /*growth_factor=*/2,
-                                                   /*linear_growth_threshold=*/1024 * 1024);
-        }
-    }
-
-    // Window frames are recomputed after reset. Their keys must not accumulate in
-    // the shared arena, which also owns the live aggregate states.
-    std::unique_ptr<Arena> window_arena;
     Set set;
-
-    Arena& key_arena(Arena& arena) const { return window_arena ? *window_arena : arena; }
 
     static String get_name() { return "multi_distinct"; }
 
-    void reset() {
-        set.clear();
-        if (window_arena) {
-            window_arena->clear();
-        }
+    void reset() { set.clear(); }
+
+    static Arena& key_arena(Arena& shared, const IColumn&, ssize_t) { return shared; }
+    static Arena& key_arena(Arena& shared, size_t) { return shared; }
+};
+
+struct AggregateFunctionUniqVariantWindowData : AggregateFunctionUniqVariantData {
+    // Keep ordinary keys packed without doubling large buffers across concurrent windows.
+    Arena keys {4096, 2, 1024 * 1024};
+    // A wide key can leave most of a fixed-size chunk unused. Allocate its storage
+    // separately, rounded to pages, so it cannot displace small keys.
+    Arena wide_keys {4096, 1, 4096};
+
+    Arena& key_arena(Arena& shared, const IColumn& column, ssize_t row) {
+        return key_arena(shared, column.serialize_size_at(row));
     }
 
-    void insert_borrowed(StringRef key, Arena& arena) {
-        if (set.contains(key)) {
-            return;
-        }
-        key.data = key_arena(arena).insert(key.data, key.size);
-        set.emplace(key);
+    Arena& key_arena(Arena&, size_t size) { return size >= 128 * 1024 ? wide_keys : keys; }
+
+    void reset() {
+        set.clear();
+        keys.clear();
+        wide_keys.clear(true);
     }
 };
 
@@ -295,24 +291,16 @@ public:
     }
 };
 
-class AggregateFunctionUniqVariant final
-        : public IAggregateFunctionDataHelper<AggregateFunctionUniqVariantData,
-                                              AggregateFunctionUniqVariant>,
+template <typename State>
+class AggregateFunctionUniqVariantImpl final
+        : public IAggregateFunctionDataHelper<State, AggregateFunctionUniqVariantImpl<State>>,
           UnaryExpression,
           NotNullableAggregateFunction {
 public:
-    using Base = IAggregateFunctionDataHelper<AggregateFunctionUniqVariantData,
-                                              AggregateFunctionUniqVariant>;
+    using Base = IAggregateFunctionDataHelper<State, AggregateFunctionUniqVariantImpl<State>>;
 
-    explicit AggregateFunctionUniqVariant(const DataTypes& argument_types_)
-            : AggregateFunctionUniqVariant(false, argument_types_) {}
-
-    AggregateFunctionUniqVariant(bool is_window_function, const DataTypes& argument_types_)
-            : Base(argument_types_), _is_window_function(is_window_function) {}
-
-    void create(AggregateDataPtr __restrict place) const override {
-        new (place) AggregateFunctionUniqVariantData(_is_window_function);
-    }
+    explicit AggregateFunctionUniqVariantImpl(const DataTypes& argument_types_)
+            : Base(argument_types_) {}
 
     String get_name() const override { return AggregateFunctionUniqVariantData::get_name(); }
 
@@ -323,7 +311,7 @@ public:
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena& shared_arena) const override {
         auto& data = Base::data(place);
-        Arena& arena = data.key_arena(shared_arena);
+        Arena& arena = data.key_arena(shared_arena, *columns[0], row_num);
         const char* begin = nullptr;
         const StringRef key = columns[0]->serialize_value_into_arena(row_num, arena, begin);
         const auto [unused, inserted] = data.set.emplace(key);
@@ -340,7 +328,7 @@ public:
         const auto& source = Base::data(rhs);
         destination.set.reserve(destination.set.size() + source.set.size());
         for (const StringRef key : source.set) {
-            destination.insert_borrowed(key, arena);
+            insert_borrowed(destination, key, arena);
         }
     }
 
@@ -367,7 +355,7 @@ public:
         for (size_t index = 0; index < size; ++index) {
             StringRef borrowed;
             buf.read_binary(borrowed);
-            data.insert_borrowed(borrowed, arena);
+            insert_borrowed(data, borrowed, arena);
         }
     }
 
@@ -377,7 +365,18 @@ public:
     }
 
 private:
-    const bool _is_window_function;
+    static void insert_borrowed(State& data, StringRef key, Arena& arena) {
+        if (data.set.contains(key)) {
+            return;
+        }
+        key.data = data.key_arena(arena, key.size).insert(key.data, key.size);
+        data.set.emplace(key);
+    }
 };
+
+using AggregateFunctionUniqVariant =
+        AggregateFunctionUniqVariantImpl<AggregateFunctionUniqVariantData>;
+using AggregateFunctionUniqVariantWindow =
+        AggregateFunctionUniqVariantImpl<AggregateFunctionUniqVariantWindowData>;
 
 } // namespace doris
