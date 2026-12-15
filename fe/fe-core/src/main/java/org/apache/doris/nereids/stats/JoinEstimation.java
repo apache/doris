@@ -496,16 +496,20 @@ public class JoinEstimation {
             Statistics matchingStats = joinType.isLeftSemiOrAntiJoin() ? rightStats : leftStats;
             outputStats.columnStatistics().keySet().removeAll(matchingStats.columnStatistics().keySet());
             return outputStats;
+        } else if (joinType == JoinType.INNER_JOIN) {
+            updateJoinConditionColumnStatistics(innerJoinStats, join);
+            return innerJoinStats;
+        } else if (joinType.isAsofInnerJoin()) {
+            Statistics outputStats = estimateAsofInnerJoin(leftStats, rightStats, innerJoinStats, join);
+            updateJoinConditionColumnStatistics(outputStats, join);
+            return outputStats;
         }
         Statistics crossJoinStats = new StatisticsBuilder()
                 .setRowCount(Math.max(1, leftStats.getRowCount()) * Math.max(1, rightStats.getRowCount()))
                 .putColumnStatistics(leftStats.columnStatistics())
                 .putColumnStatistics(rightStats.columnStatistics())
                 .build();
-        if (joinType == JoinType.INNER_JOIN) {
-            updateJoinConditionColumnStatistics(innerJoinStats, join);
-            return innerJoinStats;
-        } else if (joinType == JoinType.LEFT_OUTER_JOIN) {
+        if (joinType == JoinType.LEFT_OUTER_JOIN) {
             double rowCount = Math.max(leftStats.getRowCount(), innerJoinStats.getRowCount());
             updateNumNullsForOuterJoin(crossJoinStats, innerJoinStats, leftStats, rightStats, rowCount);
             updateJoinConditionColumnStatistics(crossJoinStats, join);
@@ -532,10 +536,6 @@ public class JoinEstimation {
             updateNumNullsForOuterJoin(crossJoinStats, innerJoinStats, rightStats, leftStats, rowCount);
             updateJoinConditionColumnStatistics(crossJoinStats, join);
             return crossJoinStats.withRowCountAndEnforceValid(rowCount);
-        } else if (joinType.isAsofInnerJoin()) {
-            Statistics outputStats = estimateAsofInnerJoin(leftStats, rightStats, innerJoinStats, join);
-            updateJoinConditionColumnStatistics(outputStats, join);
-            return outputStats;
         } else if (joinType == JoinType.CROSS_JOIN) {
             updateJoinConditionColumnStatistics(crossJoinStats, join);
             return crossJoinStats;
