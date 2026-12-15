@@ -56,7 +56,8 @@ public class ShowStorageEnginesCommand extends ShowCommand {
         return builder.build();
     }
 
-    private ShowResultSet handleShowEngines(ConnectContext ctx, StmtExecutor executor) throws Exception {
+    @Override
+    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) {
         List<List<String>> rowSet = Lists.newArrayList();
         rowSet.add(Lists.newArrayList("Olap engine", "YES", "Default storage engine of Doris", "NO", "NO", "NO"));
         rowSet.add(Lists.newArrayList("MySQL", "YES", "MySQL server which data is in it", "NO", "NO", "NO"));
@@ -67,14 +68,7 @@ public class ShowStorageEnginesCommand extends ShowCommand {
         rowSet.add(Lists.newArrayList("ODBC", "YES", "ODBC driver which data we can connect", "NO", "NO", "NO"));
         rowSet.add(Lists.newArrayList("HUDI", "YES", "HUDI data lake which data is in it", "NO", "NO", "NO"));
 
-        // Only success
-        ShowResultSet resultSet = new ShowResultSet(getMetaData(), rowSet);
-        return resultSet;
-    }
-
-    @Override
-    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        return handleShowEngines(ctx, executor);
+        return new ShowResultSet(getMetaData(), rowSet);
     }
 
     @Override

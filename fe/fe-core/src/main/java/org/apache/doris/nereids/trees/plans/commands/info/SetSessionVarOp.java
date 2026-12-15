@@ -33,11 +33,9 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
-import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
-import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.planner.GroupCommitBlockSink;
 import org.apache.doris.qe.ConnectContext;
@@ -46,8 +44,6 @@ import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.system.HeartbeatFlags;
-
-import java.util.ArrayList;
 
 /**
  * SetSessionVarOp
@@ -75,7 +71,7 @@ public class SetSessionVarOp extends SetVarOp {
         value = ExpressionUtils.analyzeAndFoldToLiteral(ctx, expression);
 
         if (getType() == SetType.GLOBAL) {
-            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ADMIN");
             }
         }
@@ -177,10 +173,7 @@ public class SetSessionVarOp extends SetVarOp {
         if (isDefault) {
             return new SetVar(getType(), name, null);
         } else {
-            LogicalEmptyRelation plan = new LogicalEmptyRelation(
-                    ConnectContext.get().getStatementContext().getNextRelationId(), new ArrayList<>());
-            CascadesContext cascadesContext = CascadesContext.initContext(ctx.getStatementContext(), plan,
-                    PhysicalProperties.ANY);
+            CascadesContext cascadesContext = CascadesContext.initContextForExpression(ctx.getStatementContext());
             Expr expr = ExpressionTranslator.translate(value, new PlanTranslatorContext(cascadesContext));
             return new SetVar(getType(), name, expr);
         }

@@ -136,11 +136,12 @@ public class TableQueryPlanAction extends RestBaseController {
             if (Strings.isNullOrEmpty(sql)) {
                 return ResponseEntityBuilder.badRequest("POST body must contains [sql] root object");
             }
+            ConnectContext context = ConnectContext.get();
             LOG.info("receive SQL statement [{}] from external service [ user [{}]] for database [{}] table [{}]",
-                    sql, ConnectContext.get().getCurrentUserIdentity(), dbName, tblName);
+                    sql, context.getCurrentUserIdentity(), dbName, tblName);
 
             // check privilege for select, otherwise return HTTP 401
-            checkTblAuth(ConnectContext.get().getCurrentUserIdentity(), dbName, tblName, PrivPredicate.SELECT);
+            checkTblAuth(context.getCurrentUserIdentity(), dbName, tblName, PrivPredicate.SELECT);
             Table table;
             try {
                 Database db = Env.getCurrentInternalCatalog().getDbOrMetaException(dbName);
@@ -150,17 +151,13 @@ public class TableQueryPlanAction extends RestBaseController {
             }
             table.readLock();
             try {
-                if (ConnectContext.get() != null
-                        && ConnectContext.get().getSessionVariable() != null) {
-                    // Disable some optimizations, since it's not fully supported
-                    // TODO support it
-                    ConnectContext.get().getSessionVariable().setEnableTwoPhaseReadOpt(false);
-                }
+                // The exported plan does not support two-phase reads.
+                context.getSessionVariable().setEnableTwoPhaseReadOpt(false);
                 if (Config.isCloudMode()) { // Choose a cluster to for this query
-                    ConnectContext.get().getCloudCluster();
+                    context.getCloudCluster();
                 }
                 // parse/analysis/plan the sql and acquire tablet distributions
-                handleQuery(ConnectContext.get(), dbName, tblName, sql, resultMap);
+                handleQuery(context, dbName, tblName, sql, resultMap);
             } finally {
                 table.readUnlock();
             }

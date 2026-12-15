@@ -71,11 +71,11 @@ public class ShowCreateStreamCommand extends ShowCommand {
         PrivPredicate wanted;
         wanted = PrivPredicate.SHOW;
 
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(),
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
                 tblNameInfo.getCtl(), tblNameInfo.getDb(), tblNameInfo.getTbl(), wanted)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SHOW CREATE TABLE",
-                    ConnectContext.get().getQualifiedUser(),
-                    ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(),
+                    ctx.getRemoteIP(),
                     tblNameInfo.getDb() + ": " + tblNameInfo.getTbl());
         }
     }

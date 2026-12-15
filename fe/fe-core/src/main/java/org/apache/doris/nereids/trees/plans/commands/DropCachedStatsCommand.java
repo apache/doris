@@ -63,7 +63,7 @@ public class DropCachedStatsCommand extends Command implements NoForward {
      * validate
      */
     public void validate(ConnectContext ctx) throws UserException {
-        if (!ConnectContext.get().getSessionVariable().enableStats) {
+        if (!ctx.getSessionVariable().enableStats) {
             throw new UserException("Analyze function is forbidden, you should add `enable_stats=true`"
                 + " in your FE conf file");
         }
@@ -79,18 +79,19 @@ public class DropCachedStatsCommand extends Command implements NoForward {
         dbId = db.getId();
         catalogId = catalog.getId();
         // check permission
-        checkAnalyzePriv(catalogName, dbName, tblName);
+        checkAnalyzePriv(ctx, catalogName, dbName, tblName);
     }
 
-    private void checkAnalyzePriv(String catalogName, String dbName, String tblName) throws AnalysisException {
+    private void checkAnalyzePriv(ConnectContext ctx, String catalogName, String dbName, String tblName)
+            throws AnalysisException {
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), catalogName, dbName, tblName,
+                .checkTblPriv(ctx, catalogName, dbName, tblName,
                 PrivPredicate.DROP)) {
             ErrorReport.reportAnalysisException(
                     ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
                     "DROP",
-                    ConnectContext.get().getQualifiedUser(),
-                    ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(),
+                    ctx.getRemoteIP(),
                     dbName + "." + tblName);
         }
     }

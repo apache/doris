@@ -197,6 +197,11 @@ public class DescribeCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        // Temporary table resolution, schema readers and column authorization use the bound session.
+        return ctx.withThreadLocal(() -> describe(ctx));
+    }
+
+    private ShowResultSet describe(ConnectContext ctx) throws Exception {
         if (dbTableName != null) {
             dbTableName.analyze(ctx.getNameSpaceContext());
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
@@ -265,13 +270,13 @@ public class DescribeCommand extends ShowCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(),
+                .checkTblPriv(ctx,
                         dbTableName.getCtl(),
                         dbTableName.getDb(),
                         dbTableName.getTbl(),
                         PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "DESCRIBE",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     dbTableName.toString());
         }
 
@@ -314,7 +319,7 @@ public class DescribeCommand extends ShowCommand {
                 } else if (node instanceof RemoteIndexSchemaProcNode) {
                     remoteSchema = (RemoteIndexSchemaProcNode) node;
                 } else {
-                    rows.addAll(getResultRows(node));
+                    rows.addAll(getResultRows(ctx, node));
                 }
             } else {
                 Util.prohibitExternalCatalog(dbTableName.getCtl(), this.getClass().getSimpleName() + " ALL");
@@ -429,7 +434,7 @@ public class DescribeCommand extends ShowCommand {
 
         // Read the captured tablet schema without holding the table lock across the BE RPC.
         if (remoteSchema != null) {
-            rows.addAll(getResultRows(remoteSchema));
+            rows.addAll(getResultRows(ctx, remoteSchema));
         }
         return new ShowResultSet(getMetaData(), rows);
     }
@@ -437,15 +442,15 @@ public class DescribeCommand extends ShowCommand {
     /**
      * getResultRows
      */
-    private List<List<String>> getResultRows(ProcNodeInterface node) throws AnalysisException {
-        showComment = ConnectContext.get().getSessionVariable().showColumnCommentInDescribe;
+    private List<List<String>> getResultRows(ConnectContext ctx, ProcNodeInterface node) throws AnalysisException {
+        showComment = ctx.getSessionVariable().showColumnCommentInDescribe;
         Preconditions.checkNotNull(node);
         List<List<String>> rows = node.fetchResult().getRows();
         List<List<String>> res = new ArrayList<>();
         for (List<String> row : rows) {
             try {
                 Env.getCurrentEnv().getAccessManager()
-                        .checkColumnsPriv(ConnectContext.get().getCurrentUserIdentity(), dbTableName.getCtl(),
+                        .checkColumnsPriv(ctx.getCurrentUserIdentity(), dbTableName.getCtl(),
                                 dbTableName.getDb(), dbTableName.getTbl(), Sets.newHashSet(row.get(0)),
                                 PrivPredicate.SHOW);
                 res.add(row);

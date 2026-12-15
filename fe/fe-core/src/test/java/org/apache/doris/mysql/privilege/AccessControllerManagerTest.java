@@ -26,6 +26,7 @@ import org.apache.doris.authorization.AuthorizedSubject;
 import org.apache.doris.authorization.spi.AuthorizationContext;
 import org.apache.doris.authorization.spi.AuthorizationPlugin;
 import org.apache.doris.authorization.spi.AuthorizationPluginFactory;
+import org.apache.doris.catalog.AuthorizationInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AuthorizationException;
 import org.apache.doris.common.Config;
@@ -33,6 +34,7 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableMap;
@@ -63,6 +65,17 @@ public class AccessControllerManagerTest {
     public void tearDown() {
         Config.skip_catalog_priv_check = originalSkipCatalogPrivCheck;
         Config.access_controller_type = originalAccessControllerType;
+    }
+
+    @Test
+    public void persistedTablePrivilegesUseTheSuppliedSession() {
+        AccessControllerManager manager = Mockito.mock(AccessControllerManager.class, Mockito.CALLS_REAL_METHODS);
+        ConnectContext session = Mockito.mock(ConnectContext.class);
+        AuthorizationInfo info = new AuthorizationInfo("db", ImmutableSet.of("table"));
+        Mockito.doReturn(true).when(manager).checkTblPriv(session, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "db", "table", PrivPredicate.LOAD);
+
+        Assertions.assertTrue(manager.checkPrivByAuthInfo(session, info, PrivPredicate.LOAD));
     }
 
     @Test

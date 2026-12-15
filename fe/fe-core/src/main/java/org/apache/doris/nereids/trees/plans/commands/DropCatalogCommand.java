@@ -54,9 +54,9 @@ public class DropCatalogCommand extends DropCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager().checkCtlPriv(
-                ConnectContext.get(), catalogName, PrivPredicate.DROP)) {
+                ctx, catalogName, PrivPredicate.DROP)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_CATALOG_ACCESS_DENIED,
-                    ConnectContext.get().getQualifiedUser(), catalogName);
+                    ctx.getQualifiedUser(), catalogName);
         }
 
         Env.getCurrentEnv().getCatalogMgr().dropCatalog(catalogName, ifExists);

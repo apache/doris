@@ -25,6 +25,8 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.ExceptionDiagnosticUtils;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.StatementContext;
 
 import java.util.Map;
@@ -33,21 +35,37 @@ import java.util.stream.Stream;
 
 public class ConnectContextUtil {
 
-    // Sometimes it's necessary to parse SQL, but not in a user thread where no ConnectContext exists.
-    // In such cases, we need to simulate one—for example,
-    // when replaying metadata to parse materialized view (MV) creation statements.
-    // Note: After calling this method, ensure to invoke the cleanup() method of ConnectContext.
-    public static ConnectContext getDummyCtx(String dbName) {
-        ConnectContext ctx = new ConnectContext();
-        ctx.setDatabase(dbName);
-        StatementContext statementContext = new StatementContext();
-        statementContext.setConnectContext(ctx);
-        ctx.setStatementContext(statementContext);
-        ctx.setEnv(Env.getCurrentEnv());
-        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
-        ctx.getState().reset();
-        ctx.setThreadLocalInfo();
-        return ctx;
+    /** Bind a private session for replaying one statement. Closing the scope restores the caller's session. */
+    public static AutoCloseConnectContext openReplayContext(String dbName) {
+        AutoCloseConnectContext scope = new AutoCloseConnectContext();
+        try {
+            ConnectContext ctx = scope.connectContext;
+            ctx.setEnv(Env.getCurrentEnv());
+            ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
+            ctx.setDatabase(dbName);
+            ctx.setStatementContext(new StatementContext(ctx, null));
+            ctx.getState().reset();
+            return scope;
+        } catch (Throwable failure) {
+            scope.close();
+            throw failure;
+        }
+    }
+
+    public static Optional<Pair<ErrorCode, String>> initDefaultCatalog(ConnectContext ctx) {
+        // Match login semantics: a missing configured catalog leaves the initial internal catalog.
+        try {
+            String userInitCatalog = ctx.getEnv().getAuth().getInitCatalog(ctx.getQualifiedUser());
+            if (userInitCatalog != null && !userInitCatalog.equals(InternalCatalog.INTERNAL_CATALOG_NAME)) {
+                CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalog(userInitCatalog);
+                if (catalog != null) {
+                    ctx.getEnv().changeCatalog(ctx, userInitCatalog);
+                }
+            }
+        } catch (DdlException e) {
+            return Optional.of(Pair.of(e.getMysqlErrorCode(), e.getMessage()));
+        }
+        return Optional.empty();
     }
 
     public static Optional<Pair<ErrorCode, String>> initCatalogAndDb(ConnectContext ctx, String fullDbName) {

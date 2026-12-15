@@ -77,7 +77,7 @@ public class ShowTableIdCommand extends ShowCommand {
                 List<String> row = new ArrayList<>();
                 row.add(database.getFullName());
                 if (table.isTemporary()) {
-                    if (!Util.isTempTableInCurrentSession(table.getName())) {
+                    if (!Util.isTempTableInSession(table.getName(), ctx.getSessionId())) {
                         continue;
                     }
                     row.add(Util.getTempTableDisplayName(table.getName()));
@@ -96,7 +96,7 @@ public class ShowTableIdCommand extends ShowCommand {
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         // check access first
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "SHOW TABLE");
         }
         return handleShowTableId(ctx, executor);

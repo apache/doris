@@ -43,7 +43,10 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableComma
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.AuditLogHelper;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.tablefunction.CdcStreamTableValuedFunction;
@@ -54,6 +57,7 @@ import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.transaction.TransactionException;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -73,10 +77,11 @@ import java.util.stream.Collectors;
 @Getter
 public class StreamingInsertTask extends AbstractStreamingTask {
     private String sql;
-    private StmtExecutor stmtExecutor;
+    private volatile StmtExecutor stmtExecutor;
     private InsertIntoTableCommand taskCommand;
     private String currentDb;
-    private ConnectContext ctx;
+    @Getter(AccessLevel.NONE)
+    private AutoCloseConnectContext attemptScope;
     private StreamingJobProperties jobProperties;
     private Map<String, String> originTvfProps;
     private String cloudCluster;
@@ -110,6 +115,11 @@ public class StreamingInsertTask extends AbstractStreamingTask {
         this.noRetry = CdcStreamTableValuedFunction.NAME.equalsIgnoreCase(offsetProvider.getSourceType());
     }
 
+    @VisibleForTesting
+    ConnectContext getCtx() {
+        return attemptScope == null ? null : attemptScope.connectContext;
+    }
+
     @Override
     public void before() throws Exception {
         commitOffsetJson = null;
@@ -122,7 +132,8 @@ public class StreamingInsertTask extends AbstractStreamingTask {
         }
         this.status = TaskStatus.RUNNING;
         this.startTimeMs = System.currentTimeMillis();
-        ctx = InsertTask.makeConnectContext(userIdentity, currentDb);
+        attemptScope = new AutoCloseConnectContext(InsertTask.makeConnectContext(userIdentity, currentDb));
+        ConnectContext ctx = attemptScope.connectContext;
         ctx.setSessionVariable(jobProperties.getSessionVariable(ctx.getSessionVariable()));
         // apply after session merge so compute_group wins over session.cloud_cluster
         if (Config.isCloudMode() && StringUtils.isNotEmpty(cloudCluster)) {
@@ -174,6 +185,7 @@ public class StreamingInsertTask extends AbstractStreamingTask {
         }
         log.info("start to run streaming insert task, label {}, offset is {}", labelName, runningOffset.toString());
         String errMsg = null;
+        ConnectContext ctx = attemptScope.connectContext;
         if (auditEnabled) {
             ctx.setStartTime();
         }
@@ -250,8 +262,10 @@ public class StreamingInsertTask extends AbstractStreamingTask {
 
     @Override
     public List<Long> getScanBackendIds() {
-        if (stmtExecutor != null && stmtExecutor.getCoord() != null) {
-            return stmtExecutor.getCoord().getScanBackendIds();
+        StmtExecutor executor = stmtExecutor;
+        Coordinator coordinator = executor == null ? null : executor.getCoord();
+        if (coordinator != null) {
+            return coordinator.getScanBackendIds();
         }
         return Collections.emptyList();
     }
@@ -297,25 +311,26 @@ public class StreamingInsertTask extends AbstractStreamingTask {
     @Override
     public void cancel(boolean needWaitCancelComplete) {
         super.cancel(needWaitCancelComplete);
-        if (null != stmtExecutor) {
+        StmtExecutor executor = stmtExecutor;
+        if (executor != null) {
             log.info("cancelling streaming insert task, job id is {}, task id is {}",
                     getJobId(), getTaskId());
-            stmtExecutor.cancel(new Status(TStatusCode.CANCELLED, "streaming insert task cancelled"),
+            executor.cancel(new Status(TStatusCode.CANCELLED, "streaming insert task cancelled"),
                     needWaitCancelComplete);
         }
     }
 
     @Override
     public void closeOrReleaseResources() {
-        commitOffsetJson = null;
-        if (null != stmtExecutor) {
+        try (AutoCloseConnectContext scope = attemptScope) {
+            if (scope != null && scope.connectContext.queryId() != null) {
+                QeProcessorImpl.INSTANCE.unregisterQuery(scope.connectContext.queryId());
+            }
+        } finally {
+            commitOffsetJson = null;
             stmtExecutor = null;
-        }
-        if (null != taskCommand) {
             taskCommand = null;
-        }
-        if (null != ctx) {
-            ctx = null;
+            attemptScope = null;
         }
     }
 

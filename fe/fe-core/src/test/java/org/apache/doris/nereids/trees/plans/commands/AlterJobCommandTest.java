@@ -338,8 +338,11 @@ public class AlterJobCommandTest extends TestWithFeService {
     @ValueSource(longs = {0, SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES})
     public void testJobMetadataUsesSavedSqlMode(long jobMode) {
         long defaultMode = VariableMgr.getDefaultSessionVariable().getSqlMode();
+        long callerMode = connectContext.getSessionVariable().getSqlMode();
+        long editorMode = jobMode ^ SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES;
         try {
-            VariableMgr.getDefaultSessionVariable().setSqlMode(jobMode ^ SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
+            VariableMgr.getDefaultSessionVariable().setSqlMode(editorMode);
+            connectContext.getSessionVariable().setSqlMode(editorMode);
             StreamingInsertJob job = Deencapsulation.newInstance(StreamingInsertJob.class);
             job.setCurrentDbName("alter_job_priv");
             job.setCreateUser(connectContext.getCurrentUserIdentity());
@@ -355,9 +358,12 @@ public class AlterJobCommandTest extends TestWithFeService {
                         Assertions.assertFalse(shownSql.contains("metadata-mode-secret"));
                         Assertions.assertTrue(shownSql.contains(DatasourcePrintableMap.PASSWORD_MASK));
                     });
+            Assertions.assertSame(connectContext, ConnectContext.get());
+            Assertions.assertEquals(editorMode, connectContext.getSessionVariable().getSqlMode());
             Assertions.assertEquals(jobMode == 0, SqlModeHelper.hasNoBackSlashEscapes());
         } finally {
             VariableMgr.getDefaultSessionVariable().setSqlMode(defaultMode);
+            connectContext.getSessionVariable().setSqlMode(callerMode);
             connectContext.setThreadLocalInfo();
         }
     }
@@ -411,12 +417,12 @@ public class AlterJobCommandTest extends TestWithFeService {
                     null, null, Collections.emptyMap(), Collections.emptyMap());
             if (expectedError == null) {
                 command.run(connectContext, new StmtExecutor(connectContext, sql));
-                Mockito.verify(manager).alterJob(command);
+                Mockito.verify(manager).alterJob(connectContext, command);
             } else {
                 Exception denied = Assertions.assertThrows(Exception.class,
                         () -> command.run(connectContext, new StmtExecutor(connectContext, sql)));
                 Assertions.assertTrue(denied.getMessage().contains(expectedError), denied.getMessage());
-                Mockito.verify(manager, Mockito.never()).alterJob(Mockito.any());
+                Mockito.verify(manager, Mockito.never()).alterJob(Mockito.any(), Mockito.any());
             }
             Assertions.assertSame(connectContext, ConnectContext.get());
             Assertions.assertEquals(InternalCatalog.INTERNAL_CATALOG_NAME, connectContext.getDefaultCatalog());
@@ -453,7 +459,7 @@ public class AlterJobCommandTest extends TestWithFeService {
         Mockito.clearInvocations(provider);
         String replacement = ORIGINAL.replace("'s3.secret_key'='test'", "'s3.secret_key'='rotated-test-secret'");
         try {
-            job.alterJob(new AlterJobCommand("alter_credentials", Collections.emptyMap(), replacement,
+            job.alterJob(connectContext, new AlterJobCommand("alter_credentials", Collections.emptyMap(), replacement,
                     null, null, Collections.emptyMap(), Collections.emptyMap()));
         } finally {
             connectContext.setThreadLocalInfo();

@@ -78,7 +78,7 @@ public class SwitchCommand extends Command implements NoForward {
         Util.checkCatalogAllRules(catalogName);
 
         if (!Env.getCurrentEnv().getAccessManager().checkCtlPriv(
-                ConnectContext.get(), catalogName, PrivPredicate.SHOW)) {
+                context, catalogName, PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(
                     ErrorCode.ERR_CATALOG_ACCESS_DENIED, context.getQualifiedUser(), catalogName);
         }

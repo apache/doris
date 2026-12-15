@@ -17,15 +17,14 @@
 
 package org.apache.doris.arrowflight.sessions;
 
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.common.Status;
 import org.apache.doris.common.util.TokenMasker;
 import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 import org.apache.doris.mysql.authenticate.AuthenticatorManager;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectPoolMgr;
 import org.apache.doris.qe.ConnectScheduler;
-import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -40,10 +39,12 @@ import java.security.SecureRandom;
  * The Arrow Flight SQL sessions as the connection pool holds them. A bearer token is the peer
  * identity a session is registered in the pool under, nothing else: issuing a token is opening a
  * session, validating a token is looking its session up, and a session that has left the pool -
- * by whichever teardown path ({@link ConnectPoolMgr#unregisterConnection}) - has taken its token
- * with it. So the pool's quotas are the only admission control (a session that does not fit is
+ * by whichever teardown path ({@link ConnectContext#cleanup}) - has taken its token
+ * with it. AFTER_RESPONSE retains that registration while an existing result is delivered or expires;
+ * the context rejects new commands but admits result continuations. IMMEDIATE revokes it at once.
+ * So the pool's quotas are the only admission control (a session that does not fit is
  * refused, never one that does evicted), and the pool's timeout checker (wait_timeout) the only
- * expiry.
+ * session expiry. Result and deferred-query expiry are checked under the same context's execution owner.
  */
 public class FlightSessionsInConnectPool implements FlightSessionsManager {
     private static final Logger LOG = LogManager.getLogger(FlightSessionsInConnectPool.class);
@@ -70,46 +71,37 @@ public class FlightSessionsInConnectPool implements FlightSessionsManager {
         Preconditions.checkArgument(authenticated.isSuccess(), "Flight session requires an authenticated identity");
         final String token = newToken();
         ConnectContext connectContext = ConnectContext.forFlight(token);
-        ConnectContext previous = ConnectContext.get();
-        boolean registered = false;
         try {
-            connectContext.setEnv(Env.getCurrentEnv());
-            connectContext.setStartTime();
-            connectContext.setConnectScheduler(connectScheduler);
-            AuthenticatorManager.applyAuthenticateResponse(connectContext, remoteIp, authenticated);
-            // User properties may depend on the authenticated principal of a temporary user.
-            connectContext.setThreadLocalInfo();
-            connectContext.setUserQueryTimeout(
-                    connectContext.getEnv().getAuth().getQueryTimeout(connectContext.getQualifiedUser()));
-            connectContext.setUserInsertTimeout(
-                    connectContext.getEnv().getAuth().getInsertTimeout(connectContext.getQualifiedUser()));
-            connectScheduler.submit(connectContext);
-            ConnectPoolMgr pool = connectScheduler.getConnectPoolMgr();
-            int res = pool.registerConnection(connectContext);
-            if (res >= 0) {
-                String errMsg = pool.limitReachedMessage(connectContext, res);
-                LOG.warn("refuse arrow flight sql session, user: {}, remote: {}: {}",
-                        connectContext.getQualifiedUser(), connectContext.getRemoteHostPortString(), errMsg);
-                throw CallStatus.RESOURCE_EXHAUSTED.withDescription(errMsg).toRuntimeException();
-            }
-            registered = true;
-        } finally {
-            if (previous == null) {
-                ConnectContext.remove();
-            } else {
-                previous.setThreadLocalInfo();
-            }
-            if (!registered) {
-                connectContext.releaseProtocolSession();
-            }
+            return FlightProtocolAdapter.of(connectContext).callCommand(connectContext, () -> {
+                connectContext.setEnv(Env.getCurrentEnv());
+                connectContext.setStartTime();
+                connectContext.setConnectScheduler(connectScheduler);
+                AuthenticatorManager.applyAuthenticateResponse(connectContext, remoteIp, authenticated);
+                // User properties may depend on the authenticated principal of a temporary user.
+                connectContext.setUserQueryTimeout(
+                        connectContext.getEnv().getAuth().getQueryTimeout(connectContext.getQualifiedUser()));
+                connectContext.setUserInsertTimeout(
+                        connectContext.getEnv().getAuth().getInsertTimeout(connectContext.getQualifiedUser()));
+                connectScheduler.submit(connectContext);
+                ConnectPoolMgr pool = connectScheduler.getConnectPoolMgr();
+                int res = connectContext.registerClientSession(pool);
+                if (res >= 0) {
+                    String errMsg = pool.limitReachedMessage(connectContext, res);
+                    LOG.warn("refuse arrow flight sql session, user: {}, remote: {}: {}",
+                            connectContext.getQualifiedUser(), connectContext.getRemoteHostPortString(), errMsg);
+                    throw CallStatus.RESOURCE_EXHAUSTED.withDescription(errMsg).toRuntimeException();
+                }
+                // A token is a credential: log its masked id only.
+                LOG.info("open arrow flight sql session, connection id: {}, user: {}, remote: {}, token id: {}",
+                        connectContext.getConnectionId(), connectContext.getQualifiedUser(),
+                        connectContext.getRemoteHostPortString(), TokenMasker.tokenId(token));
+                return token;
+            });
+        } catch (Throwable failure) {
+            // Admission itself reads user properties before entering the command body.
+            connectContext.cleanup();
+            throw failure;
         }
-        // Never log the token itself: fe.log is routinely shipped off the FE host, and the token is
-        // accepted as a full credential for as long as the session lives. The id is enough to trace
-        // the session's lifecycle.
-        LOG.info("open arrow flight sql session, connection id: {}, user: {}, remote: {}, token id: {}",
-                connectContext.getConnectionId(), connectContext.getQualifiedUser(),
-                connectContext.getRemoteHostPortString(), TokenMasker.tokenId(token));
-        return token;
     }
 
     @Override
@@ -139,13 +131,6 @@ public class FlightSessionsInConnectPool implements FlightSessionsManager {
         LOG.info("close arrow flight sql session by client, connection id: {}, user: {}, remote: {}, token id: {}",
                 connectContext.getConnectionId(), connectContext.getQualifiedUser(),
                 connectContext.getRemoteHostPortString(), TokenMasker.tokenId(peerIdentity));
-        // The way a MySQL connection ends on its client's COM_QUIT: the channel's cached results, the
-        // deferred executors and the transaction are released and the pool's slots given back
-        // (unregisterConnection), and the session's temporary tables are dropped. A Flight session's
-        // commands need not run on the thread that closes it, so a statement that is still running
-        // is cancelled as well: no client will take its result.
         connectContext.cleanup();
-        connectContext.cancelQuery(new Status(TStatusCode.CANCELLED,
-                "session closed by client (CloseSession) from " + connectContext.getRemoteHostPortString()));
     }
 }

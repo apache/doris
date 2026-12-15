@@ -17,7 +17,6 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
-import org.apache.doris.analysis.CompoundPredicate.Operator;
 import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
@@ -27,9 +26,7 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.mysql.privilege.Auth;
-import org.apache.doris.mysql.privilege.PrivBitSet;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.mysql.privilege.Privilege;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
@@ -114,8 +111,7 @@ public class ShowClustersCommand extends ShowCommand {
         for (String clusterName : clusterNameSet) {
             // current_used, users
             if (!Env.getCurrentEnv().getAccessManager()
-                    .checkCloudPriv(ConnectContext.get().getCurrentUserIdentity(), clusterName,
-                            PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER)) {
+                    .checkCloudPriv(ctx, clusterName, PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER)) {
                 continue;
             }
             CloudComputeGroupMeta cg = cloudSys.getComputeGroupByName(clusterName);
@@ -136,8 +132,7 @@ public class ShowClustersCommand extends ShowCommand {
                 users.remove(Auth.ROOT_USER);
             }
             // common user, not admin
-            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx.getCurrentUserIdentity(),
-                    PrivPredicate.of(PrivBitSet.of(Privilege.ADMIN_PRIV), Operator.OR))) {
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
                 users.removeIf(user -> !user.equals(ctx.getQualifiedUser()));
             }
 

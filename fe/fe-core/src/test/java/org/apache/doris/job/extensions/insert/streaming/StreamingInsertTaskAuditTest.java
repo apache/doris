@@ -46,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableComma
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.AuditLogHelper;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
@@ -601,10 +602,12 @@ public class StreamingInsertTaskAuditTest {
         Mockito.when(catalog.getName()).thenReturn("internal");
         Mockito.when(env.getWorkloadRuntimeStatusMgr()).thenReturn(statusMgr);
 
+        AutoCloseConnectContext scope = null;
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
 
             ConnectContext ctx = InsertTask.makeConnectContext(UserIdentity.ROOT, "test_db");
+            scope = new AutoCloseConnectContext(ctx);
             ctx.getState().setOk();
             InsertIntoTableCommand command = Mockito.mock(InsertIntoTableCommand.class);
             if (expectAudit) {
@@ -631,7 +634,7 @@ public class StreamingInsertTaskAuditTest {
                     1L, 2L, sql, offsetProvider, "test_db", null,
                     Map.of("URI", ORIGIN_URI, "s3.secret_key", "private-value", "enclose", "\""),
                     UserIdentity.ROOT, null);
-            Deencapsulation.setField(task, "ctx", ctx);
+            Deencapsulation.setField(task, "attemptScope", scope);
             Deencapsulation.setField(task, "taskCommand", command);
             Deencapsulation.setField(task, "stmtExecutor", executor);
             Deencapsulation.setField(task, "runningOffset", offset);
@@ -660,7 +663,9 @@ public class StreamingInsertTaskAuditTest {
             Assertions.assertEquals(commandStartTime.get(), auditEvent.timestamp);
             return auditEvent;
         } finally {
-            ConnectContext.remove();
+            if (scope != null) {
+                scope.close();
+            }
         }
     }
 }

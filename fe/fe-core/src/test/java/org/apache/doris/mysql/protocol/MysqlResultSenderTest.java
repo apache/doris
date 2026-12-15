@@ -177,7 +177,7 @@ public class MysqlResultSenderTest {
         TMasterOpRequest request = new TMasterOpRequest();
         request.setClientDeprecatedEOF(true);
         request.setCursorFetchRequested(true);
-        MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+        MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(request);
         ctx.setConnectAttributes(ImmutableMap.of(
                 "_client_name", "MySQL Connector/J", "_client_version", "8.0.27"));
         ctx.getResultSender().sendResultSet(new CommonResultSet(
@@ -324,11 +324,11 @@ public class MysqlResultSenderTest {
         Assertions.assertEquals(1, payloads(channel).size());
         Assertions.assertEquals(0xff, payloads(channel).get(0)[0] & 0xff);
         ctx.getState().reset();
-        adapter.beforeStatement(ctx);
+        adapter.beforeStatement();
         adapter.finishCommand(ctx, null);
         Assertions.assertEquals(2, payloads(channel).size());
         Assertions.assertEquals(0, payloads(channel).get(1)[0] & 0xff);
-        Assertions.assertFalse(ctx.isKilled());
+        Assertions.assertFalse(ctx.isClosingOrClosed());
     }
 
     @Test
@@ -342,7 +342,7 @@ public class MysqlResultSenderTest {
         MysqlProtocolAdapter.of(ctx).finishCommand(ctx, executor);
         Assertions.assertEquals(MysqlStateType.ERR, ctx.getState().getStateType());
         Assertions.assertEquals(0xff, payloads(channel).get(0)[0] & 0xff);
-        Assertions.assertFalse(ctx.isKilled());
+        Assertions.assertFalse(ctx.isClosingOrClosed());
 
         // A subsequent command on the same channel has no old executor's cancellation.
         ctx.getState().reset();

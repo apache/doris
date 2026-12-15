@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.load.routineload.RoutineLoadJob;
 import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -61,10 +60,8 @@ public class ShowCreateRoutineLoadCommandTest {
         RoutineLoadManager routineLoadManager = Mockito.mock(RoutineLoadManager.class);
         RoutineLoadJob multiTableJob = Mockito.mock(RoutineLoadJob.class);
 
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
-                MockedStatic<ConnectContext> ctxStatic = Mockito.mockStatic(ConnectContext.class)) {
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
-            ctxStatic.when(ConnectContext::get).thenReturn(ctx);
             Mockito.when(env.getAccessManager()).thenReturn(accessManager);
             Mockito.when(env.getRoutineLoadManager()).thenReturn(routineLoadManager);
             Mockito.when(routineLoadManager.getJob("db1", "job1", true, null))
@@ -83,13 +80,13 @@ public class ShowCreateRoutineLoadCommandTest {
 
             Mockito.when(accessManager.checkDbPriv(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
                     Mockito.anyString(), Mockito.eq(PrivPredicate.LOAD))).thenReturn(false);
-            ShowResultSet withoutTheGrant = Deencapsulation.invoke(command, "handleShowCreateRoutineLoad");
+            ShowResultSet withoutTheGrant = command.doRun(ctx, null);
             Assertions.assertTrue(withoutTheGrant.getResultRows().isEmpty(),
                     "a multi table job was shown to an account holding no database level LOAD");
 
             Mockito.when(accessManager.checkDbPriv(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
                     Mockito.anyString(), Mockito.eq(PrivPredicate.LOAD))).thenReturn(true);
-            ShowResultSet withTheGrant = Deencapsulation.invoke(command, "handleShowCreateRoutineLoad");
+            ShowResultSet withTheGrant = command.doRun(ctx, null);
             Assertions.assertEquals(1, withTheGrant.getResultRows().size(),
                     "a multi table job was hidden from an account holding database level LOAD");
         }

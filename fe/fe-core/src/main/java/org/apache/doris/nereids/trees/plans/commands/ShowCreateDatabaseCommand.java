@@ -65,13 +65,13 @@ public class ShowCreateDatabaseCommand extends ShowCommand {
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         String ctlgName = catalogName;
         if (Strings.isNullOrEmpty(catalogName)) {
-            ctlgName = Env.getCurrentEnv().getCurrentCatalog().getName();
+            ctlgName = ctx.getCurrentCatalog().getName();
         }
         if (Strings.isNullOrEmpty(databaseName)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_WRONG_DB_NAME, databaseName);
         }
 
-        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(), ctlgName, databaseName,
+        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ctx, ctlgName, databaseName,
                 PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DB_ACCESS_DENIED_ERROR,
                     PrivPredicate.SHOW.getPrivs().toString(), databaseName);

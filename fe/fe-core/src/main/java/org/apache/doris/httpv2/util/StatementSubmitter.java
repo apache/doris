@@ -21,7 +21,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.httpv2.util.streamresponse.JsonStreamResponse;
 import org.apache.doris.httpv2.util.streamresponse.StreamResponseInf;
-import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -78,22 +77,20 @@ public class StatementSubmitter {
             Config.cloud_copy_into_statement_submitter_threads_num, "SQL submitter with block policy", true);
 
     public Future<ExecutionResultSet> submit(StmtContext queryCtx) {
-        Worker worker = new Worker(ConnectContext.get(), queryCtx);
-        return executor.submit(worker);
+        return executor.submit(new Worker(queryCtx));
     }
 
     public Future<ExecutionResultSet> submitBlock(StmtContext queryCtx) {
         LOG.debug("submitBlock {}", queryCtx);
-        Worker worker = new Worker(ConnectContext.get(), queryCtx);
-        return executorBlockPolicy.submit(worker);
+        return executorBlockPolicy.submit(new Worker(queryCtx));
     }
 
     private static class Worker implements Callable<ExecutionResultSet> {
-        private final ConnectContext ctx;
+        // HTTP can return before this task finishes. The worker owns its JDBC connection and
+        // only needs the submitted database, not the request context or its planner resources.
         private final StmtContext queryCtx;
 
-        public Worker(ConnectContext ctx, StmtContext queryCtx) {
-            this.ctx = ctx;
+        public Worker(StmtContext queryCtx) {
             this.queryCtx = queryCtx;
         }
 
@@ -101,7 +98,7 @@ public class StatementSubmitter {
         public ExecutionResultSet call() throws Exception {
             Connection conn = null;
             Statement stmt = null;
-            String dbUrl = String.format(DB_URL_PATTERN, Config.query_port, ctx.getDatabase());
+            String dbUrl = String.format(DB_URL_PATTERN, Config.query_port, queryCtx.database);
             try {
                 Class.forName(JDBC_DRIVER);
                 conn = DriverManager.getConnection(dbUrl, queryCtx.user, queryCtx.passwd);
@@ -266,6 +263,7 @@ public class StatementSubmitter {
     }
 
     public static class StmtContext {
+        public final String database;
         public String stmt;
         public String user;
         public String passwd;
@@ -275,8 +273,9 @@ public class StatementSubmitter {
         public HttpServletResponse response;
         public String clusterName;
 
-        public StmtContext(String stmt, String user, String passwd, long limit,
+        public StmtContext(String stmt, String database, String user, String passwd, long limit,
                             boolean isStream, HttpServletResponse response, String clusterName) {
+            this.database = database;
             this.stmt = stmt;
             this.user = user;
             this.passwd = passwd;

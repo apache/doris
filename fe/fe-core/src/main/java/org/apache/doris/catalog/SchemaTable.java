@@ -27,7 +27,6 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TSchemaTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
@@ -999,12 +998,12 @@ public class SchemaTable extends Table {
         return new Builder();
     }
 
-    public boolean shouldFetchAllFe() {
-        return ConnectContext.get().getSessionVariable().isFetchAllFeForSystemTable() && fetchAllFe;
+    public boolean shouldFetchAllFe(boolean fetchAllFeForSystemTable) {
+        return fetchAllFeForSystemTable && fetchAllFe;
     }
 
-    public boolean shouldAddAgg() {
-        if (!shouldFetchAllFe()) {
+    public boolean shouldAddAgg(boolean fetchAllFeForSystemTable) {
+        if (!shouldFetchAllFe(fetchAllFeForSystemTable)) {
             return false;
         }
         List<Column> columns = getColumns();

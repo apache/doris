@@ -44,10 +44,10 @@ public class AlterSystemRenameComputeGroupCommand extends Command implements For
         this.newName = newName;
     }
 
-    private void validate() throws AnalysisException {
+    private void validate(ConnectContext ctx) throws AnalysisException {
         // check admin or root auth, can rename
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN_OR_NODE)) {
+                .checkGlobalPriv(ctx, PrivPredicate.ADMIN_OR_NODE)) {
             String message = ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR.formatErrorMsg(
                     PrivPredicate.ADMIN_OR_NODE.getPrivs().toString());
             throw new org.apache.doris.nereids.exceptions.AnalysisException(message);
@@ -62,8 +62,8 @@ public class AlterSystemRenameComputeGroupCommand extends Command implements For
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate();
-        doRun(ctx);
+        validate(ctx);
+        doRun();
     }
 
     @Override
@@ -71,7 +71,7 @@ public class AlterSystemRenameComputeGroupCommand extends Command implements For
         return visitor.visitCommand(this, context);
     }
 
-    private void doRun(ConnectContext ctx) throws Exception {
+    private void doRun() throws Exception {
         try {
             // 1. send rename rpc to ms
             ((CloudSystemInfoService) Env.getCurrentSystemInfo()).renameComputeGroup(this.originalName, this.newName);

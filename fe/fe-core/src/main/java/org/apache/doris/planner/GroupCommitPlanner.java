@@ -203,8 +203,8 @@ public class GroupCommitPlanner {
     }
 
     // prepare command
-    public static void executeGroupCommitInsert(ConnectContext ctx, PreparedStatementContext preparedStmtCtx,
-            StatementContext statementContext) throws Exception {
+    public static void executeGroupCommitInsert(ConnectContext ctx, StmtExecutor executor,
+            PreparedStatementContext preparedStmtCtx, StatementContext statementContext) throws Exception {
         PrepareCommand prepareCommand = preparedStmtCtx.command;
         InsertIntoTableCommand command = (InsertIntoTableCommand) (prepareCommand.getLogicalPlan());
         OlapTable table = (OlapTable) command.getTable(ctx);
@@ -222,13 +222,13 @@ public class GroupCommitPlanner {
                 groupCommitPlanner = preparedStmtCtx.groupCommitPlanner.get();
                 reuse = true;
             } else {
-                // call nereids planner to check to sql
-                command.initPlan(ctx, new StmtExecutor(new ConnectContext(), ""), false);
+                // Planning belongs to the current EXECUTE, including its user and statement resources.
+                command.initPlan(ctx, executor, false);
                 List<String> targetColumnNames = command.getTargetColumns();
                 groupCommitPlanner = EnvFactory.getInstance()
                         .createGroupCommitPlanner((Database) table.getDatabase(), table,
                                 targetColumnNames, ctx.queryId(),
-                                ConnectContext.get().getSessionVariable().getGroupCommit());
+                                ctx.getSessionVariable().getGroupCommit());
                 // TODO use planner column size
                 groupCommitPlanner.targetColumnSize = targetColumnNames == null ? table.getBaseSchema().size() :
                         targetColumnNames.size();

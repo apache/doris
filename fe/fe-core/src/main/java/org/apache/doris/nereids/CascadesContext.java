@@ -52,10 +52,11 @@ import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.planner.RuntimeFilterId;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.Statistics;
@@ -160,33 +161,35 @@ public class CascadesContext implements ScheduleContext {
         this.currentJobContext = new JobContext(this, requireProperties);
         this.subqueryExprIsAnalyzed = new HashMap<>();
         IdGenerator<RuntimeFilterId> runtimeFilterIdGen = RuntimeFilterId.createGenerator();
-        this.runtimeFilterContext = new RuntimeFilterContext(getConnectContext().getSessionVariable(),
-                runtimeFilterIdGen);
+        SessionVariable sessionVariable = statementContext.getConnectContext().getSessionVariable();
+        this.runtimeFilterContext = new RuntimeFilterContext(sessionVariable, runtimeFilterIdGen);
         this.materializationContexts = new HashMap<>();
-        if (statementContext.getConnectContext() != null) {
-            ConnectContext connectContext = statementContext.getConnectContext();
-            SessionVariable sessionVariable = connectContext.getSessionVariable();
-            this.isEnableExprTrace = sessionVariable != null && sessionVariable.isEnableExprTrace();
-        } else {
-            this.isEnableExprTrace = false;
-        }
+        this.isEnableExprTrace = sessionVariable != null && sessionVariable.isEnableExprTrace();
         this.isLeadingDisableJoinReorder = isLeadingDisableJoinReorder;
         this.recursiveCteContext = Optional.ofNullable(recursiveCteContext);
     }
 
-    /** init a temporary context to rewrite expression */
-    public static CascadesContext initTempContext() {
-        ConnectContext connectContext = ConnectContext.get();
-        if (connectContext == null) {
-            connectContext = new ConnectContext();
+    /**
+     * Rewrite an expression with a temporary planning context. The result must not retain the context.
+     * An existing session and statement are borrowed; resources created here are closed before returning.
+     */
+    public static <T> T withTempContext(Function<CascadesContext, T> action) {
+        ConnectContext caller = ConnectContext.get();
+        try (AutoCloseConnectContext scope = caller == null ? new AutoCloseConnectContext() : null) {
+            ConnectContext session = scope == null ? caller : scope.connectContext;
+            StatementContext statement = session.getStatementContext();
+            if (statement != null) {
+                return action.apply(initContext(statement, DUMMY_PLAN, PhysicalProperties.ANY));
+            }
+            return StatementContext.withNestedStatement(session, "", child ->
+                    action.apply(initContext(child, DUMMY_PLAN, PhysicalProperties.ANY)));
         }
-        StatementContext statementContext = connectContext.getStatementContext();
-        if (statementContext == null) {
-            statementContext = new StatementContext(connectContext, new OriginStatement("", 0));
-        }
-        return newContext(Optional.empty(), Optional.empty(),
-                statementContext, DUMMY_PLAN,
-                new CTEContext(), PhysicalProperties.ANY, false, null);
+    }
+
+    /** Create a planning context for an expression without a table input. */
+    public static CascadesContext initContextForExpression(StatementContext statement) {
+        Plan input = new LogicalEmptyRelation(statement.getNextRelationId(), ImmutableList.of());
+        return initContext(statement, input, PhysicalProperties.ANY);
     }
 
     /**

@@ -142,14 +142,14 @@ public class ShowIndexCommand extends ShowCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(
-                ConnectContext.get(), tableNameInfo.getCtl(),
+                ctx, tableNameInfo.getCtl(),
                 tableNameInfo.getDb(), tableNameInfo.getTbl(), PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SHOW INDEX",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(), tableNameInfo.toSql());
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(), tableNameInfo.toSql());
         }
     }
 
-    private ShowResultSet handleShowIndex(ConnectContext ctx, StmtExecutor executor) throws Exception {
+    private ShowResultSet handleShowIndex(ConnectContext ctx) throws Exception {
         analyze(ctx);
 
         CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr()
@@ -291,7 +291,8 @@ public class ShowIndexCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        return handleShowIndex(ctx, executor);
+        // Catalog lookup and connector session creation both use the bound session.
+        return ctx.withThreadLocal(() -> handleShowIndex(ctx));
     }
 
     @Override

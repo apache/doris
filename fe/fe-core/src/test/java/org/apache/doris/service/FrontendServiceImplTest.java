@@ -1272,7 +1272,7 @@ public class FrontendServiceImplTest extends TestWithFeService {
         }
         assertInvalidToken(impl, "loadTxnBeginImpl", begin, "127.0.0.1");
         assertInvalidToken(impl, "loadTxnPreCommitImpl", preCommit);
-        assertInvalidToken(impl, "httpStreamPutImpl", plan, new TStreamLoadPutResult());
+        assertInvalidToken(impl, "httpStreamPutImpl", plan, new TStreamLoadPutResult(), connectContext);
     }
 
     @Test

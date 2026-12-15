@@ -29,7 +29,7 @@ import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.MTMVPartitionDefinition;
 import org.apache.doris.nereids.util.PlanChecker;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
@@ -81,7 +81,7 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
             alterTableSync("ALTER TABLE source2_" + suffix + " MODIFY COLUMN v VARCHAR(30)");
         }
 
-        MTMVAnalyzeQueryInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false));
+        MTMVAnalyzeQueryInfo analyzed = reanalyze(mv, false);
         Assertions.assertEquals(original.getPartitionCol(), analyzed.getMvPartitionInfo().getPartitionCol());
         Assertions.assertEquals(original.getPctInfos().size(), analyzed.getMvPartitionInfo().getPctInfos().size());
         Assertions.assertTrue(analyzed.getMvPartitionInfo().getPctInfos().containsAll(original.getPctInfos()));
@@ -96,8 +96,7 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         MTMV mv = createPartitionedMv("explicit_mv", "date_trunc(q, 'month')",
                 "SELECT dt AS q, v FROM explicit_source");
         alterTableSync("ALTER TABLE explicit_source MODIFY COLUMN v VARCHAR(30)");
-        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
-                .getMvPartitionInfo();
+        MTMVPartitionInfo analyzed = reanalyze(mv, false).getMvPartitionInfo();
         Assertions.assertEquals("q", analyzed.getPartitionCol());
         Assertions.assertEquals(mv.getMvPartitionInfo().getPctInfos(), analyzed.getPctInfos());
         Assertions.assertTrue(analyzed.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)
@@ -113,8 +112,7 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         MTMV mv = createPartitionedMv("coarser_mv_" + suffix, "date_trunc(q, 'day')",
                 "SELECT " + inner + " AS q, v FROM coarser_source_" + suffix);
         alterTableSync("ALTER TABLE coarser_source_" + suffix + " MODIFY COLUMN v VARCHAR(30)");
-        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
-                .getMvPartitionInfo();
+        MTMVPartitionInfo analyzed = reanalyze(mv, false).getMvPartitionInfo();
         Assertions.assertEquals("q", analyzed.getPartitionCol());
         Assertions.assertEquals(mv.getMvPartitionInfo().getPctInfos(), analyzed.getPctInfos());
         Assertions.assertEquals(
@@ -134,8 +132,7 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 "SELECT date_trunc(f.dt, 'day') AS trx_date, f.v, d.label "
                         + "FROM join_fact f INNER JOIN join_dim d ON f.k = d.k");
         alterTableSync("ALTER TABLE join_fact MODIFY COLUMN v VARCHAR(30)");
-        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
-                .getMvPartitionInfo();
+        MTMVPartitionInfo analyzed = reanalyze(mv, false).getMvPartitionInfo();
         Assertions.assertEquals("trx_date", analyzed.getPartitionCol());
         Assertions.assertEquals(mv.getMvPartitionInfo().getPctInfos(), analyzed.getPctInfos());
     }
@@ -164,7 +161,7 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         Assertions.assertEquals(alias, original.getPartitionCol());
 
         alterTableSync("ALTER TABLE " + table + " MODIFY COLUMN v VARCHAR(30)");
-        MTMVAnalyzeQueryInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, true));
+        MTMVAnalyzeQueryInfo analyzed = reanalyze(mv, true);
         Assertions.assertEquals(alias, analyzed.getMvPartitionInfo().getPartitionCol());
         Assertions.assertEquals(original.getPctInfos(), analyzed.getMvPartitionInfo().getPctInfos());
     }
@@ -203,13 +200,12 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
 
         executeNereidsSql("ALTER VIEW compat_view AS SELECT date_trunc(dt, 'day') AS q, v FROM compat_after");
         JobException sourceFailure = Assertions.assertThrows(JobException.class,
-                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
+                () -> reanalyze(mv, false));
         Assertions.assertTrue(sourceFailure.getMessage().contains("partition info changed"),
                 sourceFailure.getMessage());
 
         executeNereidsSql("ALTER VIEW compat_view AS SELECT date_trunc(dt, 'month') AS q, v FROM compat_before");
-        Assertions.assertThrows(JobException.class,
-                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
+        Assertions.assertThrows(JobException.class, () -> reanalyze(mv, false));
     }
 
     private void createDateSource(String table) throws Exception {
@@ -227,11 +223,13 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 .getTableOrAnalysisException(name);
     }
 
-    private ConnectContext refreshContext(MTMV mv, boolean disableMergeDateTrunc) {
-        ConnectContext context = MTMVPlanUtil.createMTMVContext(mv, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE);
-        if (disableMergeDateTrunc) {
-            context.getSessionVariable().setDisableNereidsExpressionRules("MERGE_DATE_TRUNC");
+    private MTMVAnalyzeQueryInfo reanalyze(MTMV mv, boolean disableMergeDateTrunc) throws JobException {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
+                MTMVPlanUtil.createMTMVContext(mv, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE))) {
+            if (disableMergeDateTrunc) {
+                scope.connectContext.getSessionVariable().setDisableNereidsExpressionRules("MERGE_DATE_TRUNC");
+            }
+            return MTMVPlanUtil.ensureMTMVQueryUsable(mv, scope.connectContext);
         }
-        return context;
     }
 }

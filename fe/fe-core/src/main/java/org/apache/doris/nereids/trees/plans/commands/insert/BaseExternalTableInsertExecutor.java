@@ -66,8 +66,8 @@ public abstract class BaseExternalTableInsertExecutor extends AbstractInsertExec
         super(ctx, table, labelName, planner, insertCtx, emptyInsert, jobId);
         transactionManager = table.getCatalog().getTransactionManager();
 
-        if (ConnectContext.get().getExecutor() != null) {
-            summaryProfile = Optional.of(ConnectContext.get().getExecutor().getSummaryProfile());
+        if (ctx.getExecutor() != null) {
+            summaryProfile = Optional.of(ctx.getExecutor().getSummaryProfile());
         }
     }
 

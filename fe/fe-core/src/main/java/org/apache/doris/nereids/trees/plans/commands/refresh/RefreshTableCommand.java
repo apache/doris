@@ -49,7 +49,7 @@ public class RefreshTableCommand extends Command implements ForwardWithSync {
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         tableNameInfo.analyze(ctx.getNameSpaceContext());
-        checkRefreshTableAccess();
+        checkRefreshTableAccess(ctx);
         // refresh table execute logic
         Env.getCurrentEnv().getRefreshManager()
                 .handleRefreshTable(tableNameInfo.getCtl(), tableNameInfo.getDb(), tableNameInfo.getTbl());
@@ -68,8 +68,8 @@ public class RefreshTableCommand extends Command implements ForwardWithSync {
     /**
      * check access.
      */
-    private void checkRefreshTableAccess() throws AnalysisException {
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(),
+    private void checkRefreshTableAccess(ConnectContext ctx) throws AnalysisException {
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
                 tableNameInfo.getCtl(), tableNameInfo.getDb(),
                 tableNameInfo.getTbl(), PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,

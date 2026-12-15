@@ -49,7 +49,7 @@ public abstract class FrontendOp extends AlterSystemOp {
 
     @Override
     public void validate(ConnectContext ctx) throws AnalysisException {
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.OPERATOR)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.OPERATOR)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                     ctx.getQualifiedUser());
         }

@@ -67,7 +67,7 @@ public class TruncateTableCommand extends Command implements ForwardWithSync {
         // it requires LOAD privilege, because we consider this operation as 'delete data', which is also a
         // 'load' operation.
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), tableNameInfo.getCtl(), tableNameInfo.getDb(),
+                .checkTblPriv(ctx, tableNameInfo.getCtl(), tableNameInfo.getDb(),
                 tableNameInfo.getTbl(), PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "LOAD");
         }

@@ -54,10 +54,10 @@ public class LockTablesCommand extends Command implements NoForward {
 
             // check auth
             if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(
-                    ConnectContext.get(), tableNameInfo, PrivPredicate.SELECT)) {
+                    ctx, tableNameInfo, PrivPredicate.SELECT)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SELECT",
-                        ConnectContext.get().getQualifiedUser(),
-                        ConnectContext.get().getRemoteIP(),
+                        ctx.getQualifiedUser(),
+                        ctx.getRemoteIP(),
                         tableNameInfo.toString());
             }
         }

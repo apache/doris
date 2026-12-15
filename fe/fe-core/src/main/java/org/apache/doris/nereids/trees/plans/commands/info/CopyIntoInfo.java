@@ -153,7 +153,7 @@ public class CopyIntoInfo {
     public void validate(ConnectContext ctx) throws DdlException, AnalysisException {
         if (this.optHints != null && this.optHints.containsKey(SessionVariable.CLOUD_CLUSTER)) {
             ((CloudEnv) Env.getCurrentEnv())
-                    .checkCloudClusterPriv(this.optHints.get("set_var").get(SessionVariable.CLOUD_CLUSTER));
+                    .checkCloudClusterPriv(this.optHints.get("set_var").get(SessionVariable.CLOUD_CLUSTER), ctx);
         }
         // generate a label
         String labelName = "copy_" + DebugUtil.printId(ctx.queryId()).replace("-", "_");

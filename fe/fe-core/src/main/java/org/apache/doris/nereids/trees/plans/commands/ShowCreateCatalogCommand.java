@@ -59,9 +59,9 @@ public class ShowCreateCatalogCommand extends ShowCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkCtlPriv(ConnectContext.get(), catalogName, PrivPredicate.SHOW)) {
+                .checkCtlPriv(ctx, catalogName, PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_CATALOG_ACCESS_DENIED,
-                    ConnectContext.get().getQualifiedUser(), catalogName);
+                    ctx.getQualifiedUser(), catalogName);
         }
 
         List<List<String>> rows = Env.getCurrentEnv().getCatalogMgr().showCreateCatalog(catalogName);

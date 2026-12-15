@@ -40,6 +40,7 @@ import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.plugin.audit.LoadAuditEvent;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.OriginStatement;
@@ -312,15 +313,13 @@ public abstract class BulkLoadJob extends LoadJob implements GsonPostProcessable
         }
         // Reset dataSourceInfo, it will be re-created in analyze
         fileGroupAggInfo = new BrokerFileGroupAggInfo();
-        NereidsParser nereidsParser = new NereidsParser();
-        ConnectContext ctx = ConnectContext.get();
         try {
             Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(dbId);
-            if (ctx == null) {
-                ctx = ConnectContextUtil.getDummyCtx(db.getName());
+            try (AutoCloseConnectContext replay = ConnectContext.get() == null
+                    ? ConnectContextUtil.openReplayContext(db.getName()) : null) {
+                LoadCommand command = (LoadCommand) new NereidsParser().parseSingle(originStmt.originStmt);
+                analyzeCommand(command, db, ConnectContext.get());
             }
-            LoadCommand command = (LoadCommand) nereidsParser.parseSingle(originStmt.originStmt);
-            analyzeCommand(command, db, ctx);
         } catch (Exception e) {
             LOG.info(new LogBuilder(LogKey.LOAD_JOB, id)
                     .add("origin_stmt", originStmt)

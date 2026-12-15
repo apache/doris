@@ -119,8 +119,8 @@ public class ShowQueuedAnalyzeJobsCommand extends ShowCommand {
             ErrorReport.reportAnalysisException(
                     ErrorCode.ERR_ACCESS_DENIED_ERROR,
                     "SHOW QUEUED ANALYZE JOBS",
-                    ConnectContext.get().getQualifiedUser(),
-                    ConnectContext.get().getRemoteIP());
+                    ctx.getQualifiedUser(),
+                    ctx.getRemoteIP());
         }
     }
 

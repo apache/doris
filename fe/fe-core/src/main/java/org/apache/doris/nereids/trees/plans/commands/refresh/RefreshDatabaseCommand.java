@@ -59,7 +59,7 @@ public class RefreshDatabaseCommand extends Command implements ForwardWithSync {
 
     private void validate(ConnectContext ctx) throws AnalysisException {
         if (Strings.isNullOrEmpty(catalogName)) {
-            catalogName = ConnectContext.get().getCurrentCatalog().getName();
+            catalogName = ctx.getCurrentCatalog().getName();
         }
         if (Strings.isNullOrEmpty(dbName)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_WRONG_DB_NAME, dbName);
@@ -77,7 +77,7 @@ public class RefreshDatabaseCommand extends Command implements ForwardWithSync {
                     ErrorCode.ERR_DBACCESS_DENIED_ERROR, ctx.getQualifiedUser(), dbName);
         }
         // check access
-        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(), catalogName,
+        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ctx, catalogName,
                 dbName, PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DB_ACCESS_DENIED_ERROR,
                     PrivPredicate.SHOW.getPrivs().toString(), dbName);

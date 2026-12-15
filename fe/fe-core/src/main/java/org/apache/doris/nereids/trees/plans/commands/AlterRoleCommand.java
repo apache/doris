@@ -49,7 +49,7 @@ public class AlterRoleCommand extends AlterCommand {
     @Override
     public void doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         // check if current user has GRANT priv on GLOBAL level.
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.GRANT)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ALTER ROLE");
         }
         Env.getCurrentEnv().getAuth().alterRole(role, comment);

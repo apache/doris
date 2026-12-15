@@ -22,9 +22,9 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -40,9 +40,9 @@ import org.apache.commons.lang3.StringUtils;
  * CLEAN TABLE QUERY STATS FROM db.table;
  */
 public class CleanQueryStatsCommand extends Command implements ForwardWithSync {
-    private String dbName;
-    private TableNameInfo tableNameInfo;
-    private Scope scope;
+    private final String dbName;
+    private final TableNameInfo tableNameInfo;
+    private final Scope scope;
 
     /**
      * CLEAN ALL QUERY STATS
@@ -76,78 +76,50 @@ public class CleanQueryStatsCommand extends Command implements ForwardWithSync {
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate(ctx);
-        handleCleanQueryStatsCommand(ctx);
+        // Both lookup and local application of the journal entry resolve names in the bound session.
+        ctx.withThreadLocal(() -> {
+            ctx.getEnv().cleanQueryStats(validateAndResolve(ctx));
+            return null;
+        });
     }
 
-    /**
-     * validate
-     */
-    public void validate(ConnectContext ctx) throws AnalysisException {
-        switch (scope) {
-            case ALL:
-                if (!Env.getCurrentEnv().getAccessManager()
-                        .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
-                            "CLEAN ALL QUERY STATS");
-                }
-                break;
-            case DB:
-                if (StringUtils.isEmpty(dbName)) {
-                    dbName = ctx.getDatabase();
-                }
-                if (StringUtils.isEmpty(dbName)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DB_ERROR);
-                }
-
-                Env.getCurrentEnv().getCurrentCatalog().getDbOrAnalysisException(dbName);
-                if (!Env.getCurrentEnv().getAccessManager()
-                        .checkDbPriv(ConnectContext.get(), ctx.getCurrentCatalog().getName(), dbName,
-                            PrivPredicate.ALTER)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
-                            "CLEAN DATABASE QUERY STATS FOR " + dbName);
-                }
-                break;
-            case TABLE:
-                tableNameInfo.analyze(ctx.getNameSpaceContext());
-                dbName = tableNameInfo.getDb();
-                if (StringUtils.isEmpty(dbName)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DB_ERROR);
-                }
-                DatabaseIf db = Env.getCurrentEnv().getCurrentCatalog().getDbOrAnalysisException(dbName);
-                db.getTableOrAnalysisException(tableNameInfo.getTbl());
-                if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), tableNameInfo.getCtl(), dbName, tableNameInfo.getTbl(),
-                            PrivPredicate.ALTER)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
-                            "CLEAN TABLE QUERY STATS FROM " + tableNameInfo);
-                }
-                break;
-            default:
-                throw new IllegalStateException("Unexpected value: " + scope);
-        }
-    }
-
-    private void handleCleanQueryStatsCommand(ConnectContext ctx) throws DdlException {
-        CleanQueryStatsInfo cleanQueryStatsInfo;
+    private CleanQueryStatsInfo validateAndResolve(ConnectContext ctx) throws AnalysisException {
         Env env = ctx.getEnv();
         switch (scope) {
             case ALL:
-                cleanQueryStatsInfo = new CleanQueryStatsInfo(
-                        Scope.ALL, env.getCurrentCatalog().getName(), null, null);
-                break;
+                if (!env.getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
+                            "CLEAN ALL QUERY STATS");
+                }
+                return new CleanQueryStatsInfo(scope, ctx.getCurrentCatalog().getName(), null, null);
             case DB:
-                cleanQueryStatsInfo = new CleanQueryStatsInfo(
-                        Scope.DB, env.getCurrentCatalog().getName(), tableNameInfo.getDb(), null);
-                break;
+                String database = StringUtils.isEmpty(dbName) ? ctx.getDatabase() : dbName;
+                if (StringUtils.isEmpty(database)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DB_ERROR);
+                }
+                CatalogIf<?> catalog = ctx.getCurrentCatalog();
+                catalog.getDbOrAnalysisException(database);
+                if (!env.getAccessManager().checkDbPriv(ctx, catalog.getName(), database, PrivPredicate.ALTER)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
+                            "CLEAN DATABASE QUERY STATS FOR " + database);
+                }
+                return new CleanQueryStatsInfo(scope, catalog.getName(), database, null);
             case TABLE:
-                cleanQueryStatsInfo = new CleanQueryStatsInfo(
-                        Scope.TABLE, env.getCurrentCatalog().getName(), tableNameInfo.getDb(), tableNameInfo.getTbl());
-                break;
+                tableNameInfo.analyze(ctx.getNameSpaceContext());
+                String ctl = tableNameInfo.getCtl();
+                String db = tableNameInfo.getDb();
+                DatabaseIf<?> target = env.getCatalogMgr().getCatalogOrAnalysisException(ctl)
+                        .getDbOrAnalysisException(db);
+                // Journal the internal name so replay cannot target a permanent table shadowed by a temporary one.
+                String table = target.getTableOrAnalysisException(tableNameInfo.getTbl()).getName();
+                if (!env.getAccessManager().checkTblPriv(ctx, tableNameInfo, PrivPredicate.ALTER)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
+                            "CLEAN TABLE QUERY STATS FROM " + tableNameInfo);
+                }
+                return new CleanQueryStatsInfo(scope, ctl, db, table);
             default:
-                throw new DdlException("Unknown scope: " + scope);
+                throw new IllegalStateException("Unexpected value: " + scope);
         }
-        env.cleanQueryStats(cleanQueryStatsInfo);
     }
 
     @Override

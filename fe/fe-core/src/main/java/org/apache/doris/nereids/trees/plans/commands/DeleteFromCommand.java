@@ -179,10 +179,10 @@ public class DeleteFromCommand extends Command implements ForwardWithSync, Expla
 
         // check auth
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), olapTable.getDatabase().getCatalog().getName(),
+                .checkTblPriv(ctx, olapTable.getDatabase().getCatalog().getName(),
                         olapTable.getDatabase().getFullName(), olapTable.getName(), PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     olapTable.getDatabase().getFullName() + "." + Util.getTempTableDisplayName(olapTable.getName()));
         }
 

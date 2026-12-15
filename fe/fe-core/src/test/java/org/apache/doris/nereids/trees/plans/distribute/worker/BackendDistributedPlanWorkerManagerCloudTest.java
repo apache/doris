@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.Auth;
@@ -43,7 +44,6 @@ class BackendDistributedPlanWorkerManagerCloudTest {
     @ValueSource(booleans = {false, true})
     void cloudSqlAndLoadUseOnlyTheAuthorizedComputeGroup(boolean loadJob) throws Exception {
         String oldCloudId = Config.cloud_unique_id;
-        ConnectContext previous = ConnectContext.get();
         Config.cloud_unique_id = "test_cloud";
         CloudEnv env = Mockito.mock(CloudEnv.class);
         Mockito.when(env.getAuth()).thenReturn(Mockito.mock(Auth.class));
@@ -52,7 +52,7 @@ class BackendDistributedPlanWorkerManagerCloudTest {
         ConnectContext context = Mockito.mock(ConnectContext.class);
         Mockito.when(context.getCurrentUserIdentity()).thenReturn(UserIdentity.ROOT);
         Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
-        Mockito.when(context.getCloudCluster()).thenReturn("authorized_group");
+        Mockito.when(context.computeGroupFromHintMsg()).thenReturn(Pair.of("authorized_group", "session variable"));
         ComputeGroup group = Mockito.mock(ComputeGroup.class);
         Mockito.when(group.getName()).thenReturn("authorized_group");
         Mockito.when(context.getComputeGroup()).thenReturn(group);
@@ -60,9 +60,6 @@ class BackendDistributedPlanWorkerManagerCloudTest {
         backend.setBePort(9060);
         backend.setAlive(true);
         Mockito.when(group.getBackendList()).thenReturn(List.of(backend));
-        // Load planning reads the job's thread context; SQL planning uses its supplied context.
-        Mockito.doCallRealMethod().when(context).setThreadLocalInfo();
-        context.setThreadLocalInfo();
         try (MockedStatic<Env> envAccess = Mockito.mockStatic(Env.class)) {
             envAccess.when(Env::getCurrentEnv).thenReturn(env);
             envAccess.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
@@ -70,24 +67,19 @@ class BackendDistributedPlanWorkerManagerCloudTest {
                     context, false, loadJob);
             Assertions.assertEquals(10001L,
                     manager.randomAvailableWorker(InternalCatalog.INTERNAL_CATALOG_ID).id());
-            Mockito.verify(env).checkCloudClusterPriv("authorized_group");
+            Mockito.verify(env).checkCloudClusterPriv("authorized_group", context);
 
             Mockito.doThrow(new DdlException("compute group access denied"))
-                    .when(env).checkCloudClusterPriv("authorized_group");
+                    .when(env).checkCloudClusterPriv("authorized_group", context);
             Assertions.assertThrows(UserException.class,
                     () -> new BackendDistributedPlanWorkerManager(context, false, loadJob));
 
-            Mockito.doNothing().when(env).checkCloudClusterPriv("authorized_group");
+            Mockito.doNothing().when(env).checkCloudClusterPriv("authorized_group", context);
             Mockito.when(group.getBackendList()).thenReturn(List.of());
             Assertions.assertThrows(UserException.class,
                     () -> new BackendDistributedPlanWorkerManager(context, false, loadJob));
         } finally {
             Config.cloud_unique_id = oldCloudId;
-            if (previous == null) {
-                ConnectContext.remove();
-            } else {
-                previous.setThreadLocalInfo();
-            }
         }
     }
 }

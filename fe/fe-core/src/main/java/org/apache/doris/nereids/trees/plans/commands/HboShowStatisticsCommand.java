@@ -115,7 +115,7 @@ public class HboShowStatisticsCommand extends ShowCommand {
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+                .checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             throw new AnalysisException("Access denied: HBO statistics management requires ADMIN privilege");
         }
         if (scope != null && !SCOPE_PINNED.equals(scope) && !SCOPE_LEARNED.equals(scope)) {

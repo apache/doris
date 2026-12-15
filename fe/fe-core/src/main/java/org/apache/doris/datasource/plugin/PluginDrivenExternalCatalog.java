@@ -1645,24 +1645,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * Builds a {@link ConnectorSession} from the current thread's {@link ConnectContext}.
      */
     public ConnectorSession buildConnectorSession() {
-        ConnectContext ctx = ConnectContext.get();
-        if (ctx != null) {
-            // Interactive path: inject the user's delegated credential when the connector opts in
-            // (SUPPORTS_USER_SESSION). The credential rides the session and is consumed connector-side.
-            return ConnectorSessionBuilder.from(ctx)
-                    .withCatalogId(getId())
-                    .withCatalogName(getName())
-                    .withCatalogProperties(catalogProperty.getProperties())
-                    .withUserSessionCapability(supportsUserSession())
-                    .build();
-        }
-        // Background/internal path (no ConnectContext): never carries a delegated credential — a
-        // session=user connector then fails closed on interactive callers and gets no borrowed identity here.
-        return ConnectorSessionBuilder.create()
-                .withCatalogId(getId())
-                .withCatalogName(getName())
-                .withCatalogProperties(catalogProperty.getProperties())
-                .build();
+        return connectorSessionBuilder().build();
     }
 
     /**
@@ -1674,22 +1657,15 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * isolation while giving connector metadata and table borrowers a deterministic release boundary.
      */
     public ConnectorSession buildCrossStatementSession() {
+        return connectorSessionBuilder().withStatementScope(new ConnectorStatementScopeImpl()).build();
+    }
+
+    private ConnectorSessionBuilder connectorSessionBuilder() {
         ConnectContext ctx = ConnectContext.get();
-        if (ctx != null) {
-            return ConnectorSessionBuilder.from(ctx)
-                    .withCatalogId(getId())
-                    .withCatalogName(getName())
-                    .withCatalogProperties(catalogProperty.getProperties())
-                    .withUserSessionCapability(supportsUserSession())
-                    .withStatementScope(new ConnectorStatementScopeImpl())
-                    .build();
-        }
-        return ConnectorSessionBuilder.create()
-                .withCatalogId(getId())
-                .withCatalogName(getName())
-                .withCatalogProperties(catalogProperty.getProperties())
-                .withStatementScope(new ConnectorStatementScopeImpl())
-                .build();
+        ConnectorSessionBuilder builder = ctx == null ? ConnectorSessionBuilder.create()
+                : ConnectorSessionBuilder.from(ctx).withUserSessionCapability(supportsUserSession());
+        return builder.withCatalogId(getId()).withCatalogName(getName())
+                .withCatalogProperties(catalogProperty.getProperties());
     }
 
     /** Builds an operation-scoped session for a BE metadata call after the FE has checked the relayed user. */

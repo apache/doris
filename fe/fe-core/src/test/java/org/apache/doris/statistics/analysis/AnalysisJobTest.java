@@ -17,6 +17,7 @@
 
 package org.apache.doris.statistics.analysis;
 
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.statistics.util.StatisticsUtil;
@@ -211,7 +212,11 @@ public class AnalysisJobTest {
 
         AnalysisJob job = Mockito.spy(new AnalysisJob(info, Collections.singletonList(task1)));
         Mockito.doNothing().when(job).updateTaskState(ArgumentMatchers.any(), ArgumentMatchers.anyString());
-        Mockito.doNothing().when(job).executeWithExceptionOnFail(ArgumentMatchers.any());
+        Mockito.doAnswer(call -> {
+            StmtExecutor executor = call.getArgument(0);
+            Assertions.assertEquals("a48a05f7d2f079b74481e2909a7fa79b", executor.getContext().getSqlHash());
+            return null;
+        }).when(job).executeWithExceptionOnFail(ArgumentMatchers.any());
 
         job.queryFinished = new HashSet<>();
         job.queryFinished.add(task2);
@@ -219,7 +224,7 @@ public class AnalysisJobTest {
         job.flushBuffer();
         Assertions.assertEquals(0, job.queryFinished.size());
         Assertions.assertEquals(0, job.buf.size());
-        Assertions.assertEquals("a48a05f7d2f079b74481e2909a7fa79b", job.stmtExecutor.getContext().getSqlHash());
+        Mockito.verify(job).executeWithExceptionOnFail(ArgumentMatchers.any());
     }
 
 }

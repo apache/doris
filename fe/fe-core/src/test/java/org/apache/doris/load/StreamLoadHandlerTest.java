@@ -83,6 +83,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class StreamLoadHandlerTest {
     @Test
@@ -208,7 +209,7 @@ public class StreamLoadHandlerTest {
                 .setGroupCommitMode("async_mode");
         TStreamLoadPutResult result = new TStreamLoadPutResult();
         StreamLoadHandler handler = Mockito.spy(new StreamLoadHandler(request, null, result));
-        Mockito.doNothing().when(handler).setCloudCluster();
+        Mockito.doReturn(Mockito.mock(ConnectContext.class)).when(handler).ensurePlanningContext();
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
             Mockito.when(catalog.getDbNullable("db")).thenReturn(db);
@@ -241,10 +242,15 @@ public class StreamLoadHandlerTest {
                 .setUser("").setToken("test-token").setGroupCommitMode("sync_mode");
         FrontendServiceImpl service = Mockito.mock(FrontendServiceImpl.class, Mockito.CALLS_REAL_METHODS);
         Mockito.doReturn(true).when(service).checkToken("test-token");
+        ConnectContext previous = ConnectContext.get();
+        AtomicReference<ConnectContext> validation = new AtomicReference<>();
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
                 MockedConstruction<MasterOpExecutor> validators = Mockito.mockConstruction(MasterOpExecutor.class,
-                        (validator, context) -> Mockito.doThrow(new DdlException("planner has not replayed the ALTER"))
-                                .when(validator).syncJournalAndGetGroupCommitTableStatus("db", "tbl", 5000))) {
+                        (validator, context) -> {
+                            validation.set((ConnectContext) context.arguments().get(0));
+                            Mockito.doThrow(new DdlException("planner has not replayed the ALTER"))
+                                    .when(validator).syncJournalAndGetGroupCommitTableStatus("db", "tbl", 5000);
+                        })) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
             TStreamLoadPutResult result = service.streamLoadPut(request);
             Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, result.getStatus().getStatusCode());
@@ -252,6 +258,8 @@ public class StreamLoadHandlerTest {
                     .contains("planner has not replayed the ALTER"));
             Assertions.assertFalse(result.isSetPipelineParams());
             Assertions.assertEquals(1, validators.constructed().size());
+            Assertions.assertTrue(validation.get().isClosingOrClosed());
+            Assertions.assertSame(previous, ConnectContext.get());
             Mockito.verify(catalog, Mockito.never()).getDbNullable("db");
         }
     }
@@ -452,13 +460,13 @@ public class StreamLoadHandlerTest {
             Deencapsulation.setField(Env.getCurrentEnv(), "systemInfo", systemInfoService);
             ConnectContext.remove();
 
-            StreamLoadHandler handler = new StreamLoadHandler(
-                    request, null, new TStreamLoadPutResult());
-            handler.setCloudCluster();
-
-            Assertions.assertEquals("backend_compute_group",
-                    ConnectContext.get().getSessionVariable().getCloudCluster());
-            Assertions.assertEquals("backend_compute_group", request.getCloudCluster());
+            try (StreamLoadHandler handler = new StreamLoadHandler(request, null, new TStreamLoadPutResult())) {
+                handler.ensurePlanningContext();
+                Assertions.assertEquals("backend_compute_group",
+                        ConnectContext.get().getSessionVariable().getCloudCluster());
+                Assertions.assertEquals("backend_compute_group", request.getCloudCluster());
+            }
+            Assertions.assertNull(ConnectContext.get());
         } finally {
             ConnectContext.remove();
             Config.cloud_unique_id = originalCloudUniqueId;
@@ -580,14 +588,11 @@ public class StreamLoadHandlerTest {
             mockedEnv.when(Env::getCurrentSystemInfo).thenReturn(systemInfoService);
             ConnectContext.remove();
 
-            StreamLoadHandler handler = new StreamLoadHandler(
-                    request, null, new TStreamLoadPutResult());
-            try {
-                handler.setCloudCluster();
-                Assertions.fail("group commit should validate compute group privilege");
-            } catch (DdlException e) {
-                Assertions.assertTrue(e.getMessage().contains("USAGE denied"));
+            try (StreamLoadHandler handler = new StreamLoadHandler(request, null, new TStreamLoadPutResult())) {
+                DdlException failure = Assertions.assertThrows(DdlException.class, handler::ensurePlanningContext);
+                Assertions.assertTrue(failure.getMessage().contains("USAGE denied"));
             }
+            Assertions.assertNull(ConnectContext.get());
 
             Mockito.verify(cloudEnv).changeCloudCluster(
                     Mockito.eq("backend_compute_group"), Mockito.any(ConnectContext.class));

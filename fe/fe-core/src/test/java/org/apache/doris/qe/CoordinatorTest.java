@@ -70,16 +70,35 @@ public class CoordinatorTest extends TestWithFeService {
     public void testCoordinatorScanRangeNum() throws IOException {
         NereidsPlanner planner = plan("select * from test.tbl");
         Coordinator coordinator = (Coordinator) EnvFactory.getInstance()
-                .createCoordinator(connectContext, planner, null);
+                .createCoordinator(planner, null);
         int scanRangeNum = coordinator.getScanRangeNum();
         Assertions.assertEquals(10, scanRangeNum);
+    }
+
+    @Test
+    public void forwardedCoordinatorUsesItsOriginatingSession() throws IOException {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(ConnectContext.forMysqlProxy("forwarded"))) {
+            ConnectContext proxy = scope.connectContext;
+            proxy.setEnv(connectContext.getEnv());
+            proxy.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
+            proxy.setCurrentConnectedFEIp("192.0.2.10");
+            NereidsPlanner planner = plan("select * from test.tbl", proxy);
+            Coordinator coordinator = EnvFactory.getInstance().createCoordinator(planner, null);
+            try {
+                String host = connectContext.withThreadLocal(() ->
+                        coordinator.getCoordinatorContext().directConnectFrontendAddress.get().getHostname());
+                Assertions.assertEquals("192.0.2.10", host);
+            } finally {
+                coordinator.close();
+            }
+        }
     }
 
     @Test
     public void testCoordinatorScanRangeNum2() throws IOException {
         NereidsPlanner planner = plan("select * from information_schema.columns");
         Coordinator coordinator = (Coordinator) EnvFactory.getInstance()
-                .createCoordinator(connectContext, planner, null);
+                .createCoordinator(planner, null);
         int scanRangeNum = coordinator.getScanRangeNum();
         Assertions.assertEquals(0, scanRangeNum);
     }
@@ -110,7 +129,7 @@ public class CoordinatorTest extends TestWithFeService {
         ConnectContext context = createDefaultCtx();
         NereidsPlanner planner = plan("select * from test.tbl", context);
         Status cancelReason = new Status(statusCode, "terminate before fragment dispatch");
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(planner, null) {
             @Override
             protected void processTopSink(CoordinatorContext coordinatorContext,
                     PipelineDistributedPlan topPlan) throws AnalysisException {
@@ -131,7 +150,7 @@ public class CoordinatorTest extends TestWithFeService {
         Mockito.doThrow(new RuntimeException("scan cleanup failed")).when(failingScan).stop();
         ScanNode remainingScan = Mockito.mock(ScanNode.class);
         AtomicInteger cancelInternalCalls = new AtomicInteger();
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(planner, null) {
             @Override
             protected void cancelInternal(Status status) {
                 cancelInternalCalls.incrementAndGet();
@@ -154,7 +173,7 @@ public class CoordinatorTest extends TestWithFeService {
     @Test
     public void testStopSplitGenerationUsesCoordinatorContextScans() throws Exception {
         Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
-                connectContext, plan("select * from test.tbl"), null);
+                plan("select * from test.tbl"), null);
         ScanNode scan = Mockito.mock(ScanNode.class);
         coordinator.getCoordinatorContext().scanNodes.clear();
         coordinator.getCoordinatorContext().scanNodes.add(scan);
@@ -168,7 +187,7 @@ public class CoordinatorTest extends TestWithFeService {
     @Test
     public void testCloseContinuesAfterScanCleanupFailure() throws Exception {
         Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
-                connectContext, plan("select * from test.tbl"), null);
+                plan("select * from test.tbl"), null);
         ScanNode failingScan = Mockito.mock(ScanNode.class);
         Mockito.doThrow(new RuntimeException("scan cleanup failed")).when(failingScan).stop();
         ScanNode remainingScan = Mockito.mock(ScanNode.class);
@@ -185,7 +204,7 @@ public class CoordinatorTest extends TestWithFeService {
     public void testQueueCancellationPrefersRetainedTerminalReason() throws Exception {
         ConnectContext context = createDefaultCtx();
         NereidsPlanner planner = plan("select * from test.tbl", context);
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(planner, null) {
             @Override
             protected void cancelInternal(Status status) {
             }
@@ -206,7 +225,7 @@ public class CoordinatorTest extends TestWithFeService {
         Status cancelReason = new Status(TStatusCode.TIMEOUT, "timeout before cleanup");
         ScanNode scanNode = Mockito.mock(ScanNode.class);
         AtomicInteger cancelInternalCalls = new AtomicInteger();
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(planner, null) {
             @Override
             protected void cancelInternal(Status status) {
                 // updateStatusIfOk calls this while publishing; simulate a partially initialized processor
@@ -229,7 +248,7 @@ public class CoordinatorTest extends TestWithFeService {
     @Test
     public void testCoordinatorRetainsScanLifecycleAndBackendIds() throws Exception {
         Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
-                connectContext, plan("select * from test.tbl"), null);
+                plan("select * from test.tbl"), null);
         ScanNode scan = Mockito.mock(ScanNode.class);
         Mockito.when(scan.getScanBackendIds()).thenReturn(Set.of(10001L));
         coordinator.getCoordinatorContext().scanNodes.clear();
@@ -247,16 +266,36 @@ public class CoordinatorTest extends TestWithFeService {
         CloudEnvFactory factory = new CloudEnvFactory();
         NereidsPlanner planner = plan("select * from test.tbl");
         Assertions.assertEquals(Coordinator.class,
-                factory.createCoordinator(connectContext, planner, null).getClass());
-        Coordinator insert = factory.createCoordinator(connectContext, planner, null, 123L);
+                factory.createCoordinator(planner, null).getClass());
+        Coordinator insert = factory.createCoordinator(planner, null, 123L);
         Assertions.assertEquals(123L, insert.getJobId());
-        Coordinator load = factory.createCoordinator(456L, connectContext.queryId(), planner.getDescTable(),
+        Coordinator load = factory.createCoordinator(connectContext, 456L,
+                connectContext.queryId(), planner.getDescTable(),
                 planner.getFragments(), planner.getScanNodes(), "UTC", false, false);
+        Assertions.assertSame(connectContext, load.getCoordinatorContext().connectContext);
+        Assertions.assertFalse(connectContext.isClosingOrClosed());
         Assertions.assertEquals(Coordinator.class, load.getClass());
         Assertions.assertEquals(456L, load.getJobId());
         Assertions.assertTrue(load.getQueryOptions().isNewVersionUnixTimestamp());
         Assertions.assertTrue(load.getQueryOptions().isNewVersionPercentile());
         Assertions.assertTrue(load.getQueryOptions().isNewVersionBitmapOpCount());
+    }
+
+    @Test
+    public void testLoadCoordinatorBorrowsExplicitContextWithoutThreadBinding() throws Exception {
+        NereidsPlanner planner = plan("select * from test.tbl");
+        ConnectContext.remove();
+        try {
+            Coordinator coordinator = EnvFactory.getInstance().createCoordinator(connectContext, 456L,
+                    connectContext.queryId(), planner.getDescTable(), planner.getFragments(),
+                    planner.getScanNodes(), "UTC", false, false);
+            Assertions.assertSame(connectContext, coordinator.getCoordinatorContext().connectContext);
+            Assertions.assertNull(ConnectContext.get());
+            coordinator.close();
+            Assertions.assertFalse(connectContext.isClosingOrClosed());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
     }
 
     @ParameterizedTest
@@ -273,7 +312,7 @@ public class CoordinatorTest extends TestWithFeService {
             StmtExecutor executor = new StmtExecutor(context,
                     "insert into test.tbl select * from http_stream('format'='csv','csv_schema'='c1:int')");
             executor.generateHttpStreamPlan(context.queryId());
-            Coordinator coordinator = EnvFactory.getInstance().createCoordinator(context, executor.planner(), null);
+            Coordinator coordinator = EnvFactory.getInstance().createCoordinator(executor.planner(), null);
             coordinator.setLoadMemLimit(123456L);
             TPipelineFragmentParams params = coordinator.getStreamLoadPlan();
             Assertions.assertEquals(123456L, params.getQueryOptions().getLoadMemLimit());
@@ -290,7 +329,7 @@ public class CoordinatorTest extends TestWithFeService {
     @Test
     public void testBackendCancellationUsesNereidsTasksAndSkipsRemoteCatalogs() throws Exception {
         Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
-                connectContext, plan("select * from test.tbl"), null);
+                plan("select * from test.tbl"), null);
         Backend backend = new Backend(10001L, "127.0.0.1", 9050);
         backend.setAlive(true);
         PipelineExecutionTask task = Mockito.mock(
@@ -317,7 +356,7 @@ public class CoordinatorTest extends TestWithFeService {
     @ValueSource(longs = {-1L, 0L})
     public void testBackendEpochInitializationCancelsWaitingQuery(long capturedEpoch) throws Exception {
         Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
-                connectContext, plan("select * from test.tbl"), null);
+                plan("select * from test.tbl"), null);
         Backend backend = new Backend(10001L, "127.0.0.1", 9050);
         backend.setAlive(true);
         backend.setLastStartTime(capturedEpoch);
@@ -345,7 +384,7 @@ public class CoordinatorTest extends TestWithFeService {
         NereidsPlanner planner = plan("select * from test.tbl");
         Assertions.assertFalse(planner.getDistributedPlans().isEmpty());
         Assertions.assertEquals(Coordinator.class,
-                EnvFactory.getInstance().createCoordinator(connectContext, planner, null).getClass());
+                EnvFactory.getInstance().createCoordinator(planner, null).getClass());
     }
 
     private NereidsPlanner plan(String sql) throws IOException {

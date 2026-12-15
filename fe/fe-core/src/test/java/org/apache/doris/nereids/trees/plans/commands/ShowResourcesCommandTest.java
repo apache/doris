@@ -28,7 +28,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Like;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
-import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -38,38 +37,33 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 
-public class ShowResourcesCommandTest extends TestWithFeService {
+public class ShowResourcesCommandTest {
     // RESOURCE_PROC_NODE_TITLE_NAMES copy from org.apache.doris.catalog.ResourceMgr
     public static final ImmutableList<String> RESOURCE_PROC_NODE_TITLE_NAMES = new ImmutableList.Builder<String>()
             .add("Name").add("ResourceType").add("Item").add("Value")
             .build();
 
-    @Override
-    protected void runBeforeAll() throws Exception {
-        createDatabase("test");
-    }
-
     @Test
     void testValidate() throws UserException {
         // test where is null and like is null
         ShowResourcesCommand sr = new ShowResourcesCommand(null, null, null, -1, -1);
-        Assertions.assertTrue(sr.validate(connectContext));
+        Assertions.assertTrue(sr.validate());
 
         // test where is null, like is not null
         sr = new ShowResourcesCommand(null, "%m%", null, -1, -1);
-        Assertions.assertTrue(sr.validate(connectContext));
+        Assertions.assertTrue(sr.validate());
 
         // test where is not null ,like is not null
         Expression where1 = new EqualTo(new UnboundSlot(Lists.newArrayList("Name")),
                 new StringLiteral("es_resource"));
         sr = new ShowResourcesCommand(where1, "%es%", null, -1, -1);
-        Assertions.assertTrue(sr.validate(connectContext));
+        Assertions.assertTrue(sr.validate());
 
         // test where is not null , like is null
         Expression where2 = new EqualTo(new UnboundSlot(Lists.newArrayList("Name")),
                 new StringLiteral("es_resource"));
         sr = new ShowResourcesCommand(where2, null, null, -1, -1);
-        Assertions.assertTrue(sr.validate(connectContext));
+        Assertions.assertTrue(sr.validate());
         Assertions.assertTrue(sr.isAccurateMatch());
 
         // test where is And, child(0) or child(1) is ComparisonPredicate
@@ -79,7 +73,7 @@ public class ShowResourcesCommandTest extends TestWithFeService {
                 new StringLiteral("es_resource%"));
         Expression where3 = new And(equalTo, like);
         sr = new ShowResourcesCommand(where3, null, null, -1, -1);
-        Assertions.assertTrue(sr.validate(connectContext));
+        Assertions.assertTrue(sr.validate());
 
         // test where is Or
         Expression equalTo4 = new EqualTo(new UnboundSlot(Lists.newArrayList("ResourceType")),
@@ -89,7 +83,7 @@ public class ShowResourcesCommandTest extends TestWithFeService {
         Expression where4 = new Or(equalTo4, equalTo5);
         sr = new ShowResourcesCommand(where4, null, null, -1, -1);
         ShowResourcesCommand finalSr = sr;
-        Assertions.assertThrows(AnalysisException.class, () -> finalSr.validate(connectContext));
+        Assertions.assertThrows(AnalysisException.class, () -> finalSr.validate());
 
         // test where is And, child(0) or child(1) is EqualTo
         Expression equalTo1 = new EqualTo(new UnboundSlot(Lists.newArrayList("Name")),
@@ -98,7 +92,7 @@ public class ShowResourcesCommandTest extends TestWithFeService {
                 new StringLiteral("jdbc"));
         Expression where8 = new And(equalTo1, equalTo2);
         sr = new ShowResourcesCommand(where8, null, null, -1, -1);
-        Assertions.assertTrue(sr.validate(connectContext));
+        Assertions.assertTrue(sr.validate());
 
         // test where is And, child(0) or child(1) is EqualTo, but not Name or ResourceType
         Expression equalTo6 = new EqualTo(new UnboundSlot(Lists.newArrayList("Name11")),
@@ -108,7 +102,7 @@ public class ShowResourcesCommandTest extends TestWithFeService {
         Expression where9 = new And(equalTo6, equalTo7);
         sr = new ShowResourcesCommand(where9, null, null, -1, -1);
         ShowResourcesCommand finalSr2 = sr;
-        Assertions.assertThrows(AnalysisException.class, () -> finalSr2.validate(connectContext));
+        Assertions.assertThrows(AnalysisException.class, () -> finalSr2.validate());
     }
 
     @Test

@@ -48,9 +48,9 @@ public class ShowRepositoriesCommand extends ShowCommand {
         super(PlanType.SHOW_REPOSITORIES_COMMAND);
     }
 
-    private void validate() throws AnalysisException {
+    private void validate(ConnectContext ctx) throws AnalysisException {
         // check auth
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                     PrivPredicate.ADMIN.getPrivs().toString());
         }
@@ -66,7 +66,7 @@ public class ShowRepositoriesCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate();
+        validate(ctx);
         List<List<String>> repoInfos = Env.getCurrentEnv().getBackupHandler().getRepoMgr().getReposInfo();
         return new ShowResultSet(getMetaData(), repoInfos);
     }

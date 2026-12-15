@@ -52,11 +52,11 @@ public class ResumeMTMVInfo {
             throw new AnalysisException("RESUME MATERIALIZED VIEW only supports MV in internal catalog, got: "
                     + mvName.getCtl());
         }
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(),
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
                 InternalCatalog.INTERNAL_CATALOG_NAME, mvName.getDb(),
                 mvName.getTbl(), PrivPredicate.ALTER_CREATE)) {
             String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("ALTER",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     mvName.getDb() + ": " + mvName.getTbl());
             throw new AnalysisException(message);
         }

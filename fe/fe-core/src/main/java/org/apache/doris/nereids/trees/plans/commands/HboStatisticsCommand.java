@@ -160,7 +160,7 @@ public class HboStatisticsCommand extends Command {
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+                .checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             throw new AnalysisException("Access denied: HBO statistics management requires ADMIN privilege");
         }
         HboPlanStatisticsManager hboManager = Env.getCurrentEnv().getHboPlanStatisticsManager();

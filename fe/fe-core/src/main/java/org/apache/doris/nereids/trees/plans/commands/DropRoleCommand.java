@@ -52,7 +52,7 @@ public class DropRoleCommand extends DropCommand {
         }
         FeNameFormat.checkRoleName(role, false /* can not be superuser */, "Can not drop role");
         // check if current user has GRANT priv on GLOBAL level.
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.GRANT)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "DROP ROLE");
         }
         Env.getCurrentEnv().getAuth().dropRole(role, ifExists);

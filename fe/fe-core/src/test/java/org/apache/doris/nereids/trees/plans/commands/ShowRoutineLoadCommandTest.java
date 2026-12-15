@@ -19,7 +19,6 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.load.routineload.RoutineLoadJob;
 import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -66,10 +65,8 @@ public class ShowRoutineLoadCommandTest extends TestWithFeService {
         RoutineLoadManager routineLoadManager = Mockito.mock(RoutineLoadManager.class);
         RoutineLoadJob droppedTableJob = Mockito.mock(RoutineLoadJob.class);
 
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
-                MockedStatic<ConnectContext> ctxStatic = Mockito.mockStatic(ConnectContext.class)) {
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
-            ctxStatic.when(ConnectContext::get).thenReturn(ctx);
             Mockito.when(env.getAccessManager()).thenReturn(accessManager);
             Mockito.when(env.getRoutineLoadManager()).thenReturn(routineLoadManager);
             Mockito.when(ctx.getDatabase()).thenReturn("db1");
@@ -87,17 +84,16 @@ public class ShowRoutineLoadCommandTest extends TestWithFeService {
                     .thenThrow(new NullPointerException("table is required"));
 
             ShowRoutineLoadCommand command = new ShowRoutineLoadCommand(null, null, true);
-            command.validate(ctx);
 
             Mockito.when(accessManager.checkDbPriv(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
                     Mockito.anyString(), Mockito.eq(PrivPredicate.LOAD))).thenReturn(true);
-            ShowResultSet withTheGrant = Deencapsulation.invoke(command, "handleShowRoutineLoad");
+            ShowResultSet withTheGrant = command.doRun(ctx, null);
             Assertions.assertEquals(1, withTheGrant.getResultRows().size(),
                     "a job whose table is gone was hidden from an account holding database level LOAD");
 
             Mockito.when(accessManager.checkDbPriv(Mockito.nullable(ConnectContext.class), Mockito.anyString(),
                     Mockito.anyString(), Mockito.eq(PrivPredicate.LOAD))).thenReturn(false);
-            ShowResultSet withoutTheGrant = Deencapsulation.invoke(command, "handleShowRoutineLoad");
+            ShowResultSet withoutTheGrant = command.doRun(ctx, null);
             Assertions.assertTrue(withoutTheGrant.getResultRows().isEmpty(),
                     "a job whose table is gone was shown to an account holding no database level LOAD");
         }
@@ -117,10 +113,8 @@ public class ShowRoutineLoadCommandTest extends TestWithFeService {
         RoutineLoadJob grantedJob = Mockito.mock(RoutineLoadJob.class);
         RoutineLoadJob droppedTableJob = Mockito.mock(RoutineLoadJob.class);
 
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
-                MockedStatic<ConnectContext> ctxStatic = Mockito.mockStatic(ConnectContext.class)) {
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
-            ctxStatic.when(ConnectContext::get).thenReturn(ctx);
             Mockito.when(env.getAccessManager()).thenReturn(accessManager);
             Mockito.when(env.getRoutineLoadManager()).thenReturn(routineLoadManager);
             Mockito.when(ctx.getDatabase()).thenReturn("db1");
@@ -150,8 +144,7 @@ public class ShowRoutineLoadCommandTest extends TestWithFeService {
                     Mockito.anyString(), Mockito.eq(PrivPredicate.LOAD))).thenReturn(false);
 
             ShowRoutineLoadCommand command = new ShowRoutineLoadCommand(null, null, true);
-            command.validate(ctx);
-            ShowResultSet result = Deencapsulation.invoke(command, "handleShowRoutineLoad");
+            ShowResultSet result = command.doRun(ctx, null);
 
             Assertions.assertEquals(1, result.getResultRows().size(),
                     "a job naming no table was decided by the grant on the table the job before it named");

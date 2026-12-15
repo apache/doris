@@ -99,8 +99,7 @@ public class Coordinator implements CoordInterface {
     private final boolean needEnqueue;
 
     // sql execution
-    public Coordinator(ConnectContext context,
-            NereidsPlanner planner, StatsErrorEstimator statsErrorEstimator) {
+    public Coordinator(NereidsPlanner planner, StatsErrorEstimator statsErrorEstimator) {
         this.coordinatorContext = CoordinatorContext.buildForSql(planner, this);
         this.needEnqueue = true;
 
@@ -118,8 +117,7 @@ public class Coordinator implements CoordInterface {
     }
 
     // load, with JobId
-    public Coordinator(ConnectContext context,
-            NereidsPlanner planner, StatsErrorEstimator statsErrorEstimator, long jobId) {
+    public Coordinator(NereidsPlanner planner, StatsErrorEstimator statsErrorEstimator, long jobId) {
         this.coordinatorContext = CoordinatorContext.buildForSql(planner, this);
         this.needEnqueue = true;
 
@@ -131,12 +129,12 @@ public class Coordinator implements CoordInterface {
     }
 
     // broker load
-    public Coordinator(Long jobId, TUniqueId queryId, DescriptorTable descTable,
+    public Coordinator(ConnectContext context, Long jobId, TUniqueId queryId, DescriptorTable descTable,
             List<PlanFragment> fragments, List<PipelineDistributedPlan> distributedPlans,
             List<ScanNode> scanNodes, String timezone, boolean loadZeroTolerance,
             boolean enableProfile) {
         this.coordinatorContext = CoordinatorContext.buildForLoad(
-                this, jobId, queryId, fragments, distributedPlans, scanNodes,
+                this, context, jobId, queryId, fragments, distributedPlans, scanNodes,
                 descTable, timezone, loadZeroTolerance, enableProfile
         );
         // same reason in `setForInsert`

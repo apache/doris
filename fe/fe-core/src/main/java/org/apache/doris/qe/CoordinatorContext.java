@@ -162,6 +162,7 @@ public class CoordinatorContext {
     // for broker load
     private CoordinatorContext(
             Coordinator coordinator,
+            ConnectContext connectContext,
             long jobId,
             List<PlanFragment> fragments,
             List<PipelineDistributedPlan> distributedPlans,
@@ -183,7 +184,7 @@ public class CoordinatorContext {
         this.descriptorTable = descriptorTable;
         this.executionProfile = executionProfile;
 
-        this.connectContext = ConnectContext.get();
+        this.connectContext = connectContext;
         this.runtimeFilters = ImmutableList.of();
         this.topnFilters = ImmutableList.of();
         this.jobProcessor = new LoadProcessor(this, jobId);
@@ -314,6 +315,7 @@ public class CoordinatorContext {
 
     public static CoordinatorContext buildForLoad(
             Coordinator coordinator,
+            ConnectContext connectContext,
             long jobId, TUniqueId queryId,
             List<PlanFragment> fragments,
             List<PipelineDistributedPlan> distributedPlans,
@@ -339,7 +341,7 @@ public class CoordinatorContext {
                         .collect(Collectors.toList())
         );
 
-        return new CoordinatorContext(coordinator, jobId, fragments, distributedPlans,
+        return new CoordinatorContext(coordinator, connectContext, jobId, fragments, distributedPlans,
                 scanNodes, queryId, queryOptions, queryGlobals, DescriptorToThriftConverter.toThrift(descTable),
                 executionProfile);
     }
@@ -462,7 +464,7 @@ public class CoordinatorContext {
     private TNetworkAddress computeDirectConnectCoordinator() {
         if (connectContext != null && connectContext.isProxy()
                 && !StringUtils.isEmpty(connectContext.getCurrentConnectedFEIp())) {
-            return new TNetworkAddress(ConnectContext.get().getCurrentConnectedFEIp(), Config.rpc_port);
+            return new TNetworkAddress(connectContext.getCurrentConnectedFEIp(), Config.rpc_port);
         } else {
             return coordinatorAddress;
         }

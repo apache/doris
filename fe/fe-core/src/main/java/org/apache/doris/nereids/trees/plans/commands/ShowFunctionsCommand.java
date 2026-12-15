@@ -225,7 +225,7 @@ public class ShowFunctionsCommand extends ShowCommand {
         }
 
         if (!FunctionUtil.isGlobalFunction(type)) {
-            if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
+            if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ctx,
                     InternalCatalog.INTERNAL_CATALOG_NAME, dbName, PrivPredicate.SELECT)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_DB_ACCESS_DENIED_ERROR,
                         PrivPredicate.SELECT.getPrivs().toString(), dbName);

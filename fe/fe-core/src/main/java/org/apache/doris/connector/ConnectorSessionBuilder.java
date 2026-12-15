@@ -176,7 +176,14 @@ public final class ConnectorSessionBuilder {
                 }
             }
         }
-        ConnectorStatementScope scope = captureStatementScope();
+        // Builders created without an explicit session can still run on a statement's thread.
+        ConnectContext ctx = connectContext != null ? connectContext : ConnectContext.get();
+        StatementContext statement = ctx == null ? null : ctx.getStatementContext();
+        ConnectorStatementScope scope = statementScope;
+        if (scope == null) {
+            scope = statement == null ? ConnectorStatementScope.NONE
+                    : statement.getConnectorStatementScopeForNewSession();
+        }
         if (scope != ConnectorStatementScope.NONE && connectContext != null) {
             StmtExecutor owner = connectContext.getExecutor();
             if (owner != null) {
@@ -187,52 +194,11 @@ public final class ConnectorSessionBuilder {
                 });
             }
         }
+        int beExecVersion = statement != null && statement.hasBeExecVersion()
+                ? statement.getBeExecVersion() : Config.be_exec_version;
         return new ConnectorSessionImpl(queryId, user, timeZone, locale,
                 catalogId, catalogName, catalogProperties, sessionProperties, sid, cred,
-                scope, captureBeExecVersion());
-    }
-
-    /**
-     * Captures the backend execution version that NereidsPlanner pinned for the current statement, which the
-     * query options sent to the backends and the write handle carry too. It is read off the same statement
-     * context as {@link #captureStatementScope()}. Without a statement context, or before the planner pins the
-     * version (offline planning, commands that plan no query, tests), it is {@code Config.be_exec_version}.
-     */
-    private int captureBeExecVersion() {
-        ConnectContext ctx = connectContext != null ? connectContext : ConnectContext.get();
-        if (ctx == null) {
-            return Config.be_exec_version;
-        }
-        StatementContext sc = ctx.getStatementContext();
-        if (sc == null || !sc.hasBeExecVersion()) {
-            return Config.be_exec_version;
-        }
-        return sc.getBeExecVersion();
-    }
-
-    /**
-     * Captures the per-statement scope at build time (the request thread). An explicit test override wins;
-     * otherwise read it off the originating {@link ConnectContext}'s statement context (preferring the
-     * retained context from {@link #from} over the thread-local, so a session built off the request thread
-     * still captures correctly). Two-level null (no context / no statement context) yields
-     * {@link ConnectorStatementScope#NONE} -- mirrors {@code MvccUtil.getSnapshotFromContext}, and so does a
-     * statement whose scope is already closed (see {@link StatementContext#getConnectorStatementScopeForNewSession}).
-     * Capturing the reference here (not reading it live) lets off-thread scan pumps that reuse this one session
-     * reach the same scope even though they have no ConnectContext thread-local.
-     */
-    private ConnectorStatementScope captureStatementScope() {
-        if (statementScope != null) {
-            return statementScope;
-        }
-        ConnectContext ctx = connectContext != null ? connectContext : ConnectContext.get();
-        if (ctx == null) {
-            return ConnectorStatementScope.NONE;
-        }
-        StatementContext sc = ctx.getStatementContext();
-        if (sc == null) {
-            return ConnectorStatementScope.NONE;
-        }
-        return sc.getConnectorStatementScopeForNewSession();
+                scope, beExecVersion);
     }
 
     /**

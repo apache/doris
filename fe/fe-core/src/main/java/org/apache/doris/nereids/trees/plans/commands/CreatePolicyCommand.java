@@ -131,7 +131,7 @@ public class CreatePolicyCommand extends Command implements ForwardWithSync {
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         validate(ctx);
-        Policy policy = createPolicy(ctx, executor);
+        Policy policy = createPolicy(executor);
         Env.getCurrentEnv().getPolicyMgr().createPolicy(policy, ifNotExists);
         if (droppedReading != null) {
             // Set here rather than left to the executor's plain setOk: this is the only chance to tell the
@@ -159,7 +159,7 @@ public class CreatePolicyCommand extends Command implements ForwardWithSync {
                 // check auth
                 // check if can create policy and use storage_resource
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+                        .checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                             PrivPredicate.ADMIN.getPrivs().toString());
                 }
@@ -168,7 +168,7 @@ public class CreatePolicyCommand extends Command implements ForwardWithSync {
             default:
                 // check auth
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
+                        .checkGlobalPriv(ctx, PrivPredicate.GRANT)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                             PrivPredicate.GRANT.getPrivs().toString());
                 }
@@ -258,7 +258,7 @@ public class CreatePolicyCommand extends Command implements ForwardWithSync {
         }
     }
 
-    private Policy createPolicy(ConnectContext ctx, StmtExecutor executor) throws AnalysisException {
+    private Policy createPolicy(StmtExecutor executor) throws AnalysisException {
         long policyId = Env.getCurrentEnv().getNextId();
         switch (policyType) {
             case STORAGE:

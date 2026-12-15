@@ -55,7 +55,7 @@ import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.AutoCloseConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -291,20 +291,18 @@ public class ExpressionAnalyzerTest {
                 new StructField("Σ", "Σ", IntegerType.INSTANCE, true, "", false)));
         SlotReference payload = new SlotReference(
                 new ExprId(1), "payload", structType, true, ImmutableList.of());
-        ConnectContext connectContext = new ConnectContext();
-        connectContext.setThreadLocalInfo();
-        try {
-            CascadesContext cascadesContext = CascadesContext.initTempContext();
-            ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(payload)),
-                    cascadesContext, true, true);
+        try (AutoCloseConnectContext ignored = new AutoCloseConnectContext()) {
+            CascadesContext.withTempContext(cascadesContext -> {
+                ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(payload)),
+                        cascadesContext, true, true);
 
-            Expression analyzed = analyzer.analyze(new UnboundSlot("payload", "Σ"));
+                Expression analyzed = analyzer.analyze(new UnboundSlot("payload", "Σ"));
 
-            Assertions.assertInstanceOf(Alias.class, analyzed);
-            Assertions.assertInstanceOf(ElementAt.class, analyzed.child(0));
-            Assertions.assertEquals("σ", ((StringLikeLiteral) analyzed.child(0).child(1)).getStringValue());
-        } finally {
-            ConnectContext.remove();
+                Assertions.assertInstanceOf(Alias.class, analyzed);
+                Assertions.assertInstanceOf(ElementAt.class, analyzed.child(0));
+                Assertions.assertEquals("σ", ((StringLikeLiteral) analyzed.child(0).child(1)).getStringValue());
+                return null;
+            });
         }
     }
 

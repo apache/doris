@@ -56,7 +56,7 @@ public class RecoverDatabaseCommand extends RecoverCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                         PrivPredicate.ALTER_CREATE)) {
             ErrorReport.reportAnalysisException(
                     ErrorCode.ERR_DBACCESS_DENIED_ERROR, ctx.getQualifiedUser(), dbName);

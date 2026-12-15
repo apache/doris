@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -29,6 +30,7 @@ import org.apache.doris.qe.ConnectScheduler;
 import org.apache.doris.qe.FEOpExecutor;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
@@ -76,7 +78,6 @@ public class KillUtilsTest {
         // Setup basic expectations
         Mockito.when(mockCtx.getConnectScheduler()).thenReturn(mockScheduler);
         Mockito.when(mockCtx.getState()).thenReturn(mockState);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("test_user");
         Mockito.when(mockCtx.getQualifiedUser()).thenReturn("test_user");
 
         // Mock static methods
@@ -125,7 +126,18 @@ public class KillUtilsTest {
         KillUtils.killByConnectionId(mockCtx, true, connectionId);
 
         // Verify method calls
-        Mockito.verify(mockCtx).setKilled();
+        Mockito.verify(mockCtx).requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
+        Mockito.verify(mockState).setOk();
+    }
+
+    @Test
+    public void testKillQueryOnOwnConnectionDoesNotRequestClosure() throws DdlException {
+        int connectionId = 123;
+        Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockCtx);
+        Mockito.when(mockCtx.killIfOwnedBy("test_user", false)).thenReturn(true);
+        KillUtils.killByConnectionId(mockCtx, false, connectionId);
+        Mockito.verify(mockCtx).killIfOwnedBy("test_user", false);
+        Mockito.verify(mockCtx, Mockito.never()).requestClose(Mockito.any());
         Mockito.verify(mockState).setOk();
     }
 
@@ -135,13 +147,13 @@ public class KillUtilsTest {
 
         // Mock different context but same user
         Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockKillCtx);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("test_user");
-        Mockito.when(mockCtx.getQualifiedUser()).thenReturn("test_user");
+        Mockito.when(mockKillCtx.killIfOwnedBy("test_user", true)).thenReturn(true);
 
         KillUtils.killByConnectionId(mockCtx, true, connectionId);
 
         // Verify method calls
-        Mockito.verify(mockKillCtx).kill(true);
+        Mockito.verify(mockKillCtx).killIfOwnedBy("test_user", true);
+        Mockito.verifyNoInteractions(mockAccessManager);
         Mockito.verify(mockState).setOk();
     }
 
@@ -151,7 +163,6 @@ public class KillUtilsTest {
 
         // Mock different context with different user but admin privilege
         Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockKillCtx);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("other_user");
         Mockito.when(mockCtx.getQualifiedUser()).thenReturn("admin_user");
         Mockito.when(mockAccessManager.checkGlobalPriv(mockCtx, PrivPredicate.ADMIN)).thenReturn(true);
 
@@ -168,7 +179,6 @@ public class KillUtilsTest {
 
         // Mock different context with different user and no admin privilege
         Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockKillCtx);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("other_user");
         Mockito.when(mockCtx.getQualifiedUser()).thenReturn("non_admin_user");
         Mockito.when(mockAccessManager.checkGlobalPriv(mockCtx, PrivPredicate.ADMIN)).thenReturn(false);
 
@@ -179,6 +189,7 @@ public class KillUtilsTest {
 
         Assertions.assertTrue(exception.getMessage().contains(
                 "errCode = 2, detailMessage = You are not owner of thread or query: 123"));
+        Mockito.verify(mockKillCtx, Mockito.never()).kill(Mockito.anyBoolean());
         Assertions.assertTrue(exception.getMessage().contains(String.valueOf(connectionId)));
     }
 
@@ -186,7 +197,7 @@ public class KillUtilsTest {
     @Test
     public void testKillQueryByQueryIdFoundOnCurrentNode() throws UserException {
         String queryId = "test_query_id";
-        ConnectContext mockKillQueryCtx = Mockito.mock(ConnectContext.class);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
         ExecuteEnv mockExecEnv = Mockito.mock(ExecuteEnv.class);
         ConnectScheduler mockQueryScheduler = Mockito.mock(ConnectScheduler.class);
 
@@ -195,17 +206,14 @@ public class KillUtilsTest {
             mockedExecEnv.when(ExecuteEnv::getInstance).thenReturn(mockExecEnv);
             Mockito.when(mockExecEnv.getScheduler()).thenReturn(mockQueryScheduler);
 
-            // Mock finding the connection context for the query
-            Mockito.when(mockQueryScheduler.getContextWithQueryId(queryId)).thenReturn(mockKillQueryCtx);
-
-            // Set up user permission check to pass (same user)
-            Mockito.when(mockKillQueryCtx.getQualifiedUser()).thenReturn("test_user");
+            Mockito.when(mockQueryScheduler.findQueryByIdOrTraceId(queryId))
+                    .thenReturn(new ConnectContext.QueryTarget("test_user", executor));
 
             // Execute the method being tested
             KillUtils.killQueryByQueryId(mockCtx, queryId, mockOriginStmt);
 
             // Verify kill method was called and state was correctly set
-            Mockito.verify(mockKillQueryCtx).kill(false);
+            Mockito.verify(executor).cancel(Mockito.any(Status.class));
             Mockito.verify(mockState).setOk();
         }
     }
@@ -224,7 +232,7 @@ public class KillUtilsTest {
             Mockito.when(mockExecEnv.getScheduler()).thenReturn(mockQueryScheduler);
 
             // Mock query not found
-            Mockito.when(mockQueryScheduler.getContextWithQueryId(queryId)).thenReturn(null);
+            Mockito.when(mockQueryScheduler.findQueryByIdOrTraceId(queryId)).thenReturn(null);
             Mockito.when(mockCtx.isProxy()).thenReturn(true);
 
             // Mock ErrorReport.reportDdlException method which will throw an exception
@@ -257,7 +265,7 @@ public class KillUtilsTest {
             Mockito.when(mockExecEnv.getScheduler()).thenReturn(mockQueryScheduler);
 
             // Mock query not found
-            Mockito.when(mockQueryScheduler.getContextWithQueryId(queryId)).thenReturn(null);
+            Mockito.when(mockQueryScheduler.findQueryByIdOrTraceId(queryId)).thenReturn(null);
 
             Mockito.when(mockCtx.isProxy()).thenReturn(false);
             Mockito.when(mockEnv.getFrontends(null)).thenReturn(frontends);
@@ -311,7 +319,7 @@ public class KillUtilsTest {
             Mockito.when(mockExecEnv.getScheduler()).thenReturn(mockQueryScheduler);
 
             // Mock query not found
-            Mockito.when(mockQueryScheduler.getContextWithQueryId(queryId)).thenReturn(null);
+            Mockito.when(mockQueryScheduler.findQueryByIdOrTraceId(queryId)).thenReturn(null);
 
             Mockito.when(mockCtx.isProxy()).thenReturn(false);
             Mockito.when(mockEnv.getFrontends(null)).thenReturn(frontends);
