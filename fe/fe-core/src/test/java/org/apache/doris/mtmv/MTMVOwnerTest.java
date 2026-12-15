@@ -18,6 +18,7 @@
 package org.apache.doris.mtmv;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.authorization.RowFilterSpec;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
@@ -61,8 +62,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class MTMVOwnerTest {
@@ -115,7 +119,8 @@ public class MTMVOwnerTest {
         Assertions.assertEquals(UserIdentity.ADMIN, adminCtx.getCurrentUserIdentity());
 
         ConnectContext syncMvCtx = MTMVPlanUtil.createBasicMvContext(
-                null, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE, Collections.emptyMap());
+                null, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE, Collections.emptyMap(),
+                UserIdentity.ADMIN);
         Assertions.assertEquals(UserIdentity.ADMIN, syncMvCtx.getCurrentUserIdentity());
     }
 
@@ -221,7 +226,36 @@ public class MTMVOwnerTest {
     }
 
     @Test
-    public void testMaterializedWithPolicyDisablesRewriteCandidateAndPersists() {
+    public void testPolicySnapshotShortRawAndLongHashedSignature() {
+        MTMVPolicySignature shortSnap = new MTMVPolicySignature();
+        shortSnap.recordTablePolicy(null, "internal", "db1", "t1",
+                Collections.singletonList(RowFilterSpec.restrictive("1", "id > 1")),
+                Collections.emptyMap(),
+                Collections.singleton("id"));
+        String shortSig = shortSnap.toSignature();
+        Assertions.assertTrue(shortSig.startsWith("v1:"), "Expected readable v1 signature, got: " + shortSig);
+        Assertions.assertTrue(shortSig.contains("R:id > 1"));
+
+        StringBuilder longExpr = new StringBuilder("id IN (");
+        for (int i = 0; i < 100; i++) {
+            if (i > 0) {
+                longExpr.append(',');
+            }
+            longExpr.append(i);
+        }
+        longExpr.append(')');
+        MTMVPolicySignature longSnap = new MTMVPolicySignature();
+        longSnap.recordTablePolicy(null, "internal", "db1", "t1",
+                Collections.singletonList(RowFilterSpec.restrictive("2", longExpr.toString())),
+                Collections.emptyMap(),
+                Collections.singleton("id"));
+        String longSig = longSnap.toSignature();
+        Assertions.assertTrue(longSig.startsWith("sha256:"), "Expected sha256 signature, got: " + longSig);
+        Assertions.assertEquals("sha256:".length() + 64, longSig.length());
+    }
+
+    @Test
+    public void testMaterializedPolicySignaturePersistsAndGatesMixedState() {
         MTMV mtmv = new MTMV();
         mtmv.setId(1L);
         mtmv.setMvPartitionInfo(new MTMVPartitionInfo());
@@ -235,20 +269,42 @@ public class MTMVOwnerTest {
         mtmv.setStatus(status);
 
         Assertions.assertTrue(mtmv.canBeCandidate());
+        Assertions.assertEquals("", mtmv.getMaterializedPolicySignature());
+        Assertions.assertTrue(mtmv.isPolicySignatureMatched(""));
 
-        Deencapsulation.setField(mtmv, "materializedWithPolicy", true);
-        Assertions.assertFalse(mtmv.canBeCandidate());
-        Assertions.assertTrue(mtmv.isMaterializedWithPolicy());
+        BaseTableInfo baseTable = new BaseTableInfo(new TableNameInfo("db1", "t1"));
+        Map<BaseTableInfo, Set<String>> policyCols = new LinkedHashMap<>();
+        policyCols.put(baseTable, new LinkedHashSet<>(Collections.singletonList("secret_col")));
+        String sig1 = "v1:`internal`.`db1`.`t1`[R:secret_col > 1]";
+        Deencapsulation.setField(mtmv, "materializedPolicySignature", sig1);
+        Deencapsulation.setField(mtmv, "materializedPolicyColumns", policyCols);
+
+        // Uniform policy signature stays eligible for owner transparent rewrite.
+        Assertions.assertTrue(mtmv.canBeCandidate());
+        Assertions.assertTrue(mtmv.isPolicySignatureMatched(sig1));
+        Assertions.assertFalse(mtmv.isPolicySignatureMatched(""));
+        Assertions.assertTrue(mtmv.policyReferencesAnyColumn(baseTable, Collections.singleton("SECRET_COL")));
+        Assertions.assertFalse(mtmv.policyReferencesAnyColumn(baseTable, Collections.singleton("other_col")));
 
         String json = GsonUtils.GSON.toJson(mtmv);
         MTMV restored = GsonUtils.GSON.fromJson(json, MTMV.class);
-        Assertions.assertTrue(restored.isMaterializedWithPolicy());
-        Assertions.assertFalse(restored.canBeCandidate());
+        Assertions.assertEquals(sig1, restored.getMaterializedPolicySignature());
+        Assertions.assertTrue(restored.canBeCandidate());
+        Assertions.assertTrue(restored.policyReferencesAnyColumn(baseTable, Collections.singleton("secret_col")));
 
+        // MIXED policy signature disables transparent rewrite until a full COMPLETE refresh.
+        Deencapsulation.setField(mtmv, "materializedPolicySignature", MTMVPolicySignature.MIXED_SIGNATURE);
+        Assertions.assertFalse(mtmv.canBeCandidate());
+        Assertions.assertFalse(mtmv.isPolicySignatureMatched(sig1));
+        Assertions.assertFalse(mtmv.isPolicySignatureMatched(""));
+
+        // Legacy MTMV JSON without psig/pcol defaults to empty signature and remains eligible.
         JsonObject legacyObj = JsonParser.parseString(json).getAsJsonObject();
-        legacyObj.remove("mwp");
+        legacyObj.remove("psig");
+        legacyObj.remove("pcol");
         MTMV legacy = GsonUtils.GSON.fromJson(legacyObj, MTMV.class);
-        Assertions.assertFalse(legacy.isMaterializedWithPolicy());
+        Assertions.assertEquals("", legacy.getMaterializedPolicySignature());
+        Assertions.assertTrue(legacy.isPolicySignatureMatched(""));
         Assertions.assertTrue(legacy.canBeCandidate());
     }
 

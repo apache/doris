@@ -71,15 +71,25 @@ public class MTMVCache {
     private final List<Pair<Plan, StructInfo>> partRulesRewrittenPlanAndStructInfos;
     // Guarantees expressed only in the definition's output slots, including session-variable guards.
     private final Set<Expression> outputPredicates;
+    // Canonical signature of row/column policies applied when constructing this cache.
+    private final String policySignature;
 
     public MTMVCache(Pair<Plan, StructInfo> allRulesRewrittenPlanAndStructInfo, Plan originalFinalPlan,
             Statistics statistics, List<Pair<Plan, StructInfo>> partRulesRewrittenPlanAndStructInfos,
             Set<Expression> outputPredicates) {
+        this(allRulesRewrittenPlanAndStructInfo, originalFinalPlan, statistics,
+                partRulesRewrittenPlanAndStructInfos, outputPredicates, "");
+    }
+
+    public MTMVCache(Pair<Plan, StructInfo> allRulesRewrittenPlanAndStructInfo, Plan originalFinalPlan,
+            Statistics statistics, List<Pair<Plan, StructInfo>> partRulesRewrittenPlanAndStructInfos,
+            Set<Expression> outputPredicates, String policySignature) {
         this.allRulesRewrittenPlanAndStructInfo = allRulesRewrittenPlanAndStructInfo;
         this.originalFinalPlan = originalFinalPlan;
         this.statistics = statistics;
         this.partRulesRewrittenPlanAndStructInfos = partRulesRewrittenPlanAndStructInfos;
         this.outputPredicates = ImmutableSet.copyOf(outputPredicates);
+        this.policySignature = MTMVPolicySignature.normalizeSignature(policySignature);
     }
 
     public Pair<Plan, StructInfo> getAllRulesRewrittenPlanAndStructInfo() {
@@ -94,10 +104,14 @@ public class MTMVCache {
         return outputPredicates;
     }
 
+    public String getPolicySignature() {
+        return policySignature;
+    }
+
     /** Keep the definition plan without claiming that its predicates hold for stored rows. */
     public MTMVCache withoutOutputPredicates() {
         return new MTMVCache(allRulesRewrittenPlanAndStructInfo, originalFinalPlan,
-                statistics, partRulesRewrittenPlanAndStructInfos, ImmutableSet.of());
+                statistics, partRulesRewrittenPlanAndStructInfos, ImmutableSet.of(), policySignature);
     }
 
     public Statistics getStatistics() {
@@ -182,7 +196,7 @@ public class MTMVCache {
             }
             return new MTMVCache(finalPlanStructInfoPair, addGuardRewritePlan, needCost
                     ? cascadesContext.getMemo().getRoot().getStatistics() : null, tmpPlanUsedForRewrite,
-                    outputPredicates);
+                    outputPredicates, mvSqlStatementContext.getAppliedDataPolicySignature());
         } finally {
             createCacheContext.getStatementContext().setForceRecordTmpPlan(false);
             mvSqlStatementContext.setForceRecordTmpPlan(false);

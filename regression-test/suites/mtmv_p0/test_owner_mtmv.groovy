@@ -156,6 +156,16 @@ suite("test_owner_mtmv") {
     waitingMTMVTaskFinished(rpJobName)
     order_qt_rp_mv_data "SELECT id, val FROM ${rpMvName}"
 
+    // Owner with the matching row policy can transparently rewrite queries on base table to the MV.
+    connect(rpOwnerUser, pwd, context.config.jdbcUrl) {
+        sql """use ${dbName};"""
+        sql """SET enable_materialized_view_rewrite = true;"""
+        def ownerExplain = sql """EXPLAIN SELECT id, val FROM ${baseTbl}"""
+        assertTrue(ownerExplain.toString().contains(rpMvName),
+                "Expected owner query to rewrite to ${rpMvName}, explain: ${ownerExplain}")
+        order_qt_owner_base_with_rp "SELECT id, val FROM ${baseTbl}"
+    }
+
     // Unrestricted root query on base table must still see all rows (including id=1).
     sql """SET enable_materialized_view_rewrite = true;"""
     order_qt_root_base_data "SELECT id, val FROM ${baseTbl}"
@@ -163,6 +173,11 @@ suite("test_owner_mtmv") {
     // Dropping the row policy without rebuilding must still not expose stale filtered MV rows to rewrite.
     sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
     order_qt_root_base_after_drop_rp "SELECT id, val FROM ${baseTbl}"
+    connect(rpOwnerUser, pwd, context.config.jdbcUrl) {
+        sql """use ${dbName};"""
+        sql """SET enable_materialized_view_rewrite = true;"""
+        order_qt_owner_base_after_drop_rp "SELECT id, val FROM ${baseTbl}"
+    }
 
     // After a complete refresh without any policy, the MV contains all rows again.
     sql """REFRESH MATERIALIZED VIEW ${rpMvName} COMPLETE;"""
@@ -201,7 +216,7 @@ suite("test_owner_mtmv") {
         sql """use ${dbName};"""
         sql """
             CREATE MATERIALIZED VIEW ${partRpMvName}
-            BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
+            BUILD IMMEDIATE REFRESH AUTO ON MANUAL
             PARTITION BY (dt)
             DISTRIBUTED BY HASH(id) BUCKETS 2
             PROPERTIES ("replication_num" = "1")
@@ -212,7 +227,13 @@ suite("test_owner_mtmv") {
     waitingMTMVTaskFinished(partRpJobName)
     order_qt_part_rp_mv_data "SELECT dt, id, val FROM ${partRpMvName}"
 
-    sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
+    // Dropping the row policy causes the next AUTO refresh to detect policy signature mismatch
+    // and escalate to COMPLETE refresh even without new base-table writes.
     sql """drop row policy if exists rp_mtmv_owner_part on ${dbName}.${partBaseTbl} for ${rpOwnerUser};"""
+    sql """REFRESH MATERIALIZED VIEW ${partRpMvName} AUTO;"""
+    waitingMTMVTaskFinished(partRpJobName)
+    order_qt_part_rp_mv_after_auto_refresh "SELECT dt, id, val FROM ${partRpMvName}"
+
+    sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
     sql """drop user if exists '${rpOwnerUser}'@'%';"""
 }

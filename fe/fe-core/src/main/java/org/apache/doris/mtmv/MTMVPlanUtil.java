@@ -471,11 +471,6 @@ public class MTMVPlanUtil {
     }
 
     public static ConnectContext createBasicMvContext(@Nullable ConnectContext parentContext,
-            List<RuleType> disableRules, Map<String, String> sessionVariables) {
-        return createBasicMvContext(parentContext, disableRules, sessionVariables, UserIdentity.ADMIN);
-    }
-
-    public static ConnectContext createBasicMvContext(@Nullable ConnectContext parentContext,
             List<RuleType> disableRules, Map<String, String> sessionVariables, UserIdentity userIdentity) {
         ConnectContext ctx = new ConnectContext();
         ctx.setEnv(Env.getCurrentEnv());
@@ -569,18 +564,25 @@ public class MTMVPlanUtil {
         private final Set<TableIf> oneLevelTables;
         private final boolean containsOneRowRelation;
         private final boolean hasDuplicateBaseTable;
+        private final String policySignature;
 
         public QueryAnalysisResult(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
                 boolean containsOneRowRelation) {
-            this(allLevelTables, oneLevelTables, containsOneRowRelation, false);
+            this(allLevelTables, oneLevelTables, containsOneRowRelation, false, "");
         }
 
         public QueryAnalysisResult(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
                 boolean containsOneRowRelation, boolean hasDuplicateBaseTable) {
+            this(allLevelTables, oneLevelTables, containsOneRowRelation, hasDuplicateBaseTable, "");
+        }
+
+        public QueryAnalysisResult(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
+                boolean containsOneRowRelation, boolean hasDuplicateBaseTable, String policySignature) {
             this.allLevelTables = allLevelTables;
             this.oneLevelTables = oneLevelTables;
             this.containsOneRowRelation = containsOneRowRelation;
             this.hasDuplicateBaseTable = hasDuplicateBaseTable;
+            this.policySignature = MTMVPolicySignature.normalizeSignature(policySignature);
         }
 
         public Set<TableIf> getAllLevelTables() {
@@ -597,6 +599,10 @@ public class MTMVPlanUtil {
 
         public boolean hasDuplicateBaseTable() {
             return hasDuplicateBaseTable;
+        }
+
+        public String getPolicySignature() {
+            return policySignature;
         }
     }
 
@@ -628,7 +634,8 @@ public class MTMVPlanUtil {
                 return new QueryAnalysisResult(Sets.newHashSet(ctx.getStatementContext().getTables().values()),
                         Sets.newHashSet(ctx.getStatementContext().getOneLevelTables().values()),
                         planner.getAnalyzedPlan().containsType(LogicalOneRowRelation.class),
-                        hasDuplicateBaseTable[0]);
+                        hasDuplicateBaseTable[0],
+                        ctx.getStatementContext().getAppliedDataPolicySignature());
             } finally {
                 ctx.setStatementContext(original);
             }

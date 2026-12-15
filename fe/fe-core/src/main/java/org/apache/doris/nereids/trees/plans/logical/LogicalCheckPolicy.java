@@ -31,6 +31,7 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -60,6 +61,7 @@ import com.google.common.collect.ImmutableList;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -231,6 +233,8 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
 
         Optional<SqlCacheContext> sqlCacheContext = statementContext.getSqlCacheContext();
         boolean hasDataMask = false;
+        Map<String, String> appliedMasks = null;
+        Set<String> policyReferencedCols = null;
         // One question for the whole relation rather than one per column: that is what the contract offers
         // and why - a source answering over the network would otherwise be reached once per column.
         Set<String> outputColumns = new LinkedHashSet<>();
@@ -268,6 +272,15 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
                 );
                 dataMasks.add(alias);
                 hasDataMask = true;
+                if (appliedMasks == null) {
+                    appliedMasks = new LinkedHashMap<>();
+                }
+                appliedMasks.put(slot.getName().toLowerCase(Locale.ROOT), dataMaskPolicy.get().getMaskSql());
+                if (policyReferencedCols == null) {
+                    policyReferencedCols = new LinkedHashSet<>();
+                }
+                policyReferencedCols.add(slot.getName().toLowerCase(Locale.ROOT));
+                collectPolicyColumnNames(childOfAlias, policyReferencedCols);
             } else {
                 dataMasks.add(slot);
             }
@@ -286,15 +299,29 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         }
 
         boolean hasRowPolicy = !CollectionUtils.isEmpty(rowPolicies);
+        Expression mergedRowPolicy = hasRowPolicy ? mergeRowPolicy(rowPolicies, nereidsParser) : null;
         if (hasRowPolicy || hasDataMask) {
-            statementContext.setAppliedDataPolicy(true);
+            if (mergedRowPolicy != null) {
+                if (policyReferencedCols == null) {
+                    policyReferencedCols = new LinkedHashSet<>();
+                }
+                collectPolicyColumnNames(mergedRowPolicy, policyReferencedCols);
+            }
+            statementContext.getOrCreateAppliedDataPolicy().recordTablePolicy(
+                    table, ctlName, dbName, tableName, rowPolicies, appliedMasks, policyReferencedCols);
         }
 
         return new RelatedPolicy(
-                Optional.ofNullable(hasRowPolicy
-                        ? mergeRowPolicy(rowPolicies, nereidsParser) : null),
+                Optional.ofNullable(mergedRowPolicy),
                 hasDataMask ? Optional.of(dataMasks.build()) : Optional.empty()
         );
+    }
+
+    private static void collectPolicyColumnNames(Expression expr, Set<String> target) {
+        Set<UnboundSlot> slots = expr.collect(UnboundSlot.class::isInstance);
+        for (UnboundSlot slot : slots) {
+            target.add(slot.getName().toLowerCase(Locale.ROOT));
+        }
     }
 
     /**

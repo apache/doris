@@ -21,6 +21,11 @@ mv_owner_mtmv_basic	u_mtmv_owner_basic
 3	c
 4	d
 
+-- !owner_base_with_rp --
+2	b
+3	c
+4	d
+
 -- !root_base_data --
 1	a
 2	b
@@ -28,6 +33,12 @@ mv_owner_mtmv_basic	u_mtmv_owner_basic
 4	d
 
 -- !root_base_after_drop_rp --
+1	a
+2	b
+3	c
+4	d
+
+-- !owner_base_after_drop_rp --
 1	a
 2	b
 3	c
@@ -41,5 +52,11 @@ mv_owner_mtmv_basic	u_mtmv_owner_basic
 
 -- !part_rp_mv_data --
 2024-01-01	2	b
+2024-01-02	3	d
+
+-- !part_rp_mv_after_auto_refresh --
+2024-01-01	1	a
+2024-01-01	2	b
+2024-01-02	1	c
 2024-01-02	3	d
 

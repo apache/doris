@@ -693,6 +693,14 @@ public class MTMVRelationManager implements MTMVHookService {
                     .await();
             return true;
         }
+        if (mtmv.policyReferencesAnyColumn(baseTableInfo, queryJudgedChange.columns())) {
+            LOG.info("Invalidate MV, the MV owner data policy reads a column the change is about. "
+                            + "baseTable={}, columns={}, mtmv={}", baseTableInfo, queryJudgedChange.columns(),
+                    mtmv.getName());
+            mtmv.invalidateWholeMv("The MV owner data policy reads a column the change is about: "
+                    + baseTableInfo).await();
+            return true;
+        }
         // And the answer has to be about the table the change left. The analysis reads the table as it is
         // now, and a light change is applied before this hook runs, so a table that has moved on since --
         // a column taken away and added back under the same name, say -- would have been analysed in that
