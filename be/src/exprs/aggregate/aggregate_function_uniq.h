@@ -88,8 +88,14 @@ struct AggregateFunctionUniqExactData {
 struct AggregateFunctionUniqVariantData {
     using Set = flat_hash_set<StringRef, StringRefHash>;
 
-    explicit AggregateFunctionUniqVariantData(bool is_window_function = false)
-            : window_arena(is_window_function ? std::make_unique<Arena>() : nullptr) {}
+    explicit AggregateFunctionUniqVariantData(bool is_window_function = false) {
+        if (is_window_function) {
+            // Several DISTINCT windows can grow together. Switch to 1 MiB chunks early
+            // so each state does not independently double its capacity for large frames.
+            window_arena = std::make_unique<Arena>(/*initial_size=*/4096, /*growth_factor=*/2,
+                                                   /*linear_growth_threshold=*/1024 * 1024);
+        }
+    }
 
     // Window frames are recomputed after reset. Their keys must not accumulate in
     // the shared arena, which also owns the live aggregate states.
