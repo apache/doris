@@ -274,6 +274,15 @@ bool VariantColumnReader::_has_literal_text_template(const PathInData& path) con
 Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path,
                                                              const ColumnIteratorOptions& options,
                                                              bool use_rowset_template) const {
+    const auto& name = path.get_path();
+    const auto prefix = name + ".";
+    const auto may_contain_path = [&](std::string_view key) {
+        return key.empty() || key == name || key.starts_with(prefix);
+    };
+    // A materialized leaf omitted from the path metadata is invisible to the sparse key scan.
+    if (std::ranges::any_of(_omitted_materialized_paths, may_contain_path)) {
+        return true;
+    }
     if (!is_exceeded_sparse_column_limit()) {
         return false;
     }
@@ -285,15 +294,6 @@ Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& p
 
     // A slash-bearing descendant can miss the writer template and remain in sparse storage.
     // Descendants hash independently, so check every bucket and read only key columns.
-    const auto& name = path.get_path();
-    const auto prefix = name + ".";
-    const auto may_contain_path = [&](std::string_view key) {
-        return key.empty() || key == name || key.starts_with(prefix);
-    };
-    // A materialized leaf omitted from the path metadata is invisible to the sparse key scan.
-    if (std::ranges::any_of(_omitted_materialized_paths, may_contain_path)) {
-        return true;
-    }
     auto key_options = options;
     key_options.is_predicate_column = false;
     MutableColumnPtr batch = ColumnString::create();
