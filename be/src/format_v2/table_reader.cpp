@@ -1756,7 +1756,8 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
                                 file_format_to_string(_format));
 }
 
-std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range) {
+std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range,
+                                                             TFileType::type system_type) {
     auto file_description = std::make_unique<io::FileDescription>();
     file_description->path = range.path;
     file_description->file_size = range.__isset.file_size ? range.file_size : -1;
@@ -1766,9 +1767,7 @@ std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDes
     if (range.__isset.fs_name) {
         file_description->fs_name = range.fs_name;
     }
-    if (range.__isset.file_cache_admission) {
-        file_description->file_cache_admission = range.file_cache_admission;
-    }
+    file_description->set_cache_policy(range, system_type);
     return file_description;
 }
 
@@ -1826,7 +1825,8 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         return Status::OK();
     }
     _current_task = std::make_unique<ScanTask>();
-    _current_task->data_file = create_file_description(options.current_range);
+    _current_task->data_file =
+            create_file_description(options.current_range, _system_properties->system_type);
     _current_task->file_context = options.file_context;
     _current_task->format_split_id = options.format_split_id;
     _current_task->format_split_id_end = options.format_split_id_end;

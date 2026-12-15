@@ -272,6 +272,9 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
 
 std::string build_page_cache_file_key(const io::FileReader& file_reader,
                                       const io::FileDescription& file_description) {
+    if (file_description.bypass_shared_cache) {
+        return {};
+    }
     return detail::build_native_file_cache_key(
             file_description.fs_name, file_reader.path().native(), file_description.mtime,
             file_reader.mtime(), file_description.file_size,

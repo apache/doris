@@ -16,6 +16,7 @@
 // under the License.
 
 // Licensed to the Apache Software Foundation (ASF) ...
+import org.apache.doris.regression.action.ProfileAction
 import com.sun.net.httpserver.HttpServer
 import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpExchange
@@ -246,6 +247,31 @@ suite("test_http_tvf", "p2") {
             "hive.parquet.time-zone" = "UTC"
         ) order by id limit 10;
     """
+
+    def settings = [enable_file_scanner_v2: true, enable_file_cache: true,
+                    enable_parquet_file_page_cache: true, enable_sql_cache: false,
+                    enable_query_cache: false, enable_profile: true, profile_level: 2]
+    def previous = settings.collectEntries { name, value -> [(name): sql("SELECT @@${name}")[0][0]] }
+    try {
+        settings.each { name, value -> sql "SET ${name} = ${value}" }
+        // Exercise ordinary HTTP range reads with both shared caches requested.
+        for (boolean v2 : [false, true]) {
+            sql "SET enable_file_scanner_v2 = ${v2}"
+            String token = "http_tvf_cache_${UUID.randomUUID().toString().replace('-', '')}"
+            def result = sql """SELECT '${token}', sum(id) FROM http(
+                        "uri" = "${httpUrl("external_table_p0/tvf/t.parquet")}", "format" = "parquet")"""
+            assertNotNull(result[0][1])
+            String profile = new ProfileAction(context).getProfileBySql(token,
+                    ["PageReadCount", "PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount"])
+            assertTrue((profile =~ /PageReadCount:\s*[1-9]/).find())
+            for (String counter : ["PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount",
+                                   "FileFooterHitCache", "BytesScannedFromCache", "BytesWriteIntoCache"]) {
+                assertFalse((profile =~ /\b${counter}:\s*[1-9]/).find(), "Unexpected ${counter} for v2=${v2}")
+            }
+        }
+    } finally {
+        previous.each { name, value -> sql "SET ${name} = ${value}" }
+    }
 
     qt_sql09 """
         select arr_map, id from
