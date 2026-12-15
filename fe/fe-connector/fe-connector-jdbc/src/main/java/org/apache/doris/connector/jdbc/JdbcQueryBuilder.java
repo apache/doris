@@ -868,6 +868,11 @@ public final class JdbcQueryBuilder {
             // An ARRAY literal has no spelling the remote dialects share, and its elements' text is not SQL.
             return null;
         }
+        // Backslash escapes depend on the remote dialect and session. Binary literals use hex instead.
+        if (val instanceof String && ((String) val).indexOf('\\') >= 0
+                && !"VARBINARY".equalsIgnoreCase(lit.getType().getTypeName())) {
+            return null;
+        }
         if (dbType == JdbcDbType.MYSQL && "UUID".equalsIgnoreCase(lit.getType().getTypeName())
                 && (!(val instanceof String) || !isMariaDbUuid((String) val))) {
             return null;

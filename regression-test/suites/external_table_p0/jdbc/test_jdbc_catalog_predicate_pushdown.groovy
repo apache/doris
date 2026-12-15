@@ -50,6 +50,21 @@ suite("test_jdbc_catalog_predicate_pushdown", "p0,external") {
 
         sql "set enable_jdbc_cast_predicate_push_down = false;"
 
+        // A path comparison must run before LIMIT, even if a sibling predicate is pushable.
+        def pathQuery = """select k8 from test1
+                           where k8 > 0 and k3 = 'dir\\\\notes' limit 1"""
+        explain {
+            sql(pathQuery)
+            check { String plan ->
+                def remote = plan.readLines().find { it.contains("QUERY: SELECT") }
+                assertNotNull(remote)
+                assertTrue(remote.contains("`k8` > 0"), remote)
+                assertFalse(remote.contains("notes"), remote)
+                assertFalse(remote.contains("LIMIT"), remote)
+            }
+        }
+        assertEquals([], sql(pathQuery))
+
         // Case 1: Non-pushable predicate only
         // date(datetime_c) is NOT pushed to remote QUERY
         explain {
