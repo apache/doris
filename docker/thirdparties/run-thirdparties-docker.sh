@@ -1060,7 +1060,7 @@ start_kafka() {
 prepare_hive_data() {
     local groups=()
     if (( RUN_HIVE2 )); then groups+=("$(hive_bootstrap_groups_for hive2)"); fi
-    if (( RUN_HIVE3 )) && ! hive_prebake_enabled hive3; then groups+=("$(hive_bootstrap_groups_for hive3)"); fi
+    if (( RUN_HIVE3 )); then groups+=("$(hive_bootstrap_groups_for hive3)"); fi
     HIVE_BOOTSTRAP_GROUPS="$(bootstrap_merge_groups "${groups[@]}")" \
         bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-data.sh"
 }
@@ -1271,7 +1271,7 @@ maybe_refresh_hive_data() {
 
 hive_prebake_enabled() {
     [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 && $STOP == 0 && $NEED_LOAD_DATA == 1 &&
-       $HIVE_MODULES == all && ( $HIVE_MODE == refresh || $HIVE_MODE == rebuild ) && $1 == hive3 ]]
+       $HIVE_MODULES == all && ( $HIVE_MODE == refresh || $HIVE_MODE == rebuild ) ]]
 }
 
 fresh_hive_volumes() {
@@ -1299,7 +1299,11 @@ try_hive_snapshot() {
 }
 
 start_prebaked_hive() {
-    local version=$1 prefix=$2 status candidate=${HIVE3_PREBAKE_CANDIDATE:-}
+    local version=$1 prefix=$2 status candidate
+    case "$version" in
+        hive2) candidate=${HIVE2_PREBAKE_CANDIDATE:-} ;;
+        hive3) candidate=${HIVE3_PREBAKE_CANDIDATE:-} ;;
+    esac
     fresh_hive_volumes "$version" "$prefix" || return 70
     if try_hive_snapshot "$version" "$candidate"; then
         summary_result=hit
@@ -1367,7 +1371,7 @@ start_hive_stack() {
     start_prebake_summary "$hive_version"
     HIVE_RUNTIME_DIR=$(bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version")
 
-    if hive_prebake_enabled "$hive_version"; then
+    if hive_prebake_enabled; then
         summary_fp=$(bash "$ROOT/docker-compose/hive/prebake.sh" fingerprint "$hive_version") || summary_fp=""
         render_hive_compose "$hive_version"
         start_prebaked_hive "$hive_version" "$volume_prefix"
@@ -2006,8 +2010,11 @@ if [[ "${RUN_RANGER}" -eq 1 ]]; then
     launch_component "ranger" "${LOG_ROOT}/start_ranger.log" start_ranger
 fi
 if (( RUN_HIVE2 || RUN_HIVE3 )); then
-    if (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]] &&
-        { (( RUN_HIVE2 )) || ! hive_prebake_enabled hive3; }; then
+    if hive_prebake_enabled; then
+        # A worker requests its own source data only on a miss. The data lock
+        # serializes extraction and the invocation ID deduplicates shared inputs.
+        export HIVE_PREPARE_RUN_ID="$$-$RANDOM-$(date +%s)"
+    elif (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]]; then
         # Prepare the union once while unrelated components start. Start the
         # Hive jobs only after extraction succeeds, so neither reads partial data.
         launch_component hive-prepare "${LOG_ROOT}/start_hive_prepare.log" prepare_hive_data

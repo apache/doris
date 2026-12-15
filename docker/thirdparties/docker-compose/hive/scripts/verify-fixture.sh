@@ -17,8 +17,8 @@
 # under the License.
 
 set -euo pipefail
-version=${1:?expected hive3}
-[[ $version == hive3 && ${2:-} == --mode && ${3:-} =~ ^(export|restore)$ ]] || exit 2
+version=${1:?expected hive2 or hive3}
+[[ ( $version == hive2 || $version == hive3 ) && ${2:-} == --mode && ${3:-} =~ ^(export|restore)$ ]] || exit 2
 mode=$3
 dir=$(cd "$(dirname "$0")/.." && pwd)
 . "$dir/hive-${version#hive}x_settings.env"
@@ -73,8 +73,13 @@ SELECT 'region',r_regionkey FROM tpch1_parquet.region LIMIT 6;
 SELECT 'view',bill_code FROM default.test_view3 LIMIT 2;
 SELECT 'day',day FROM multi_catalog.datev2_csv LIMIT 2;
 SELECT 'partition',int_part FROM partition_type.int_partition WHERE int_part=1 LIMIT 1;"
-sql+="SELECT 'wide',col1 FROM multi_catalog.wide_table1_orc LIMIT 1;
-SELECT 'logs',machine_name FROM multi_catalog.logs1_parquet LIMIT 1;"
+if [[ $version == hive3 ]]; then
+    sql+="SELECT 'wide',col1 FROM multi_catalog.wide_table1_orc LIMIT 1;
+    SELECT 'logs',machine_name FROM multi_catalog.logs1_parquet LIMIT 1;"
+else
+    sql+="SELECT 'tiny',col1 FROM default.orc_tiny_stripes LIMIT 1;
+    SHOW TABLES IN default LIKE 'hive_recursive_directories_table';"
+fi
 rows=$(docker exec "$hive-server" beeline -u "jdbc:hive2://127.0.0.1:$HS_PORT/default" -n health_check \
     --silent=true --showHeader=false --outputformat=tsv2 -e "$sql")
 grep -Fxq $'fixture\t1\taaa' <<<"$rows"
@@ -83,8 +88,13 @@ for key in 0 1 2 3 4; do grep -Fxq $'region\t'"$key" <<<"$rows"; done
 grep -Fxq $'view\tbill_code1' <<<"$rows"
 grep -Fxq $'day\t2000-01-01' <<<"$rows"
 grep -Fxq $'partition\t1' <<<"$rows"
-grep -Eq $'^wide\t[0-9]+' <<<"$rows"
-grep -Eq $'^logs\t.+' <<<"$rows"
+if [[ $version == hive3 ]]; then
+    grep -Eq $'^wide\t[0-9]+' <<<"$rows"
+    grep -Eq $'^logs\t.+' <<<"$rows"
+else
+    grep -Eq $'^tiny\t-?[0-9]+' <<<"$rows"
+    grep -Fxq hive_recursive_directories_table <<<"$rows"
+fi
 
 if [[ $mode == export ]]; then
     check=address-audit

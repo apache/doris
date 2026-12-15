@@ -146,7 +146,7 @@ export_snapshot() {
 
 command=${1:-}
 version=${2:-hive3}
-[[ $version == hive3 ]] || fail "expected hive3"
+[[ $version == hive2 || $version == hive3 ]] || fail "expected hive2 or hive3"
 case "$command" in
     fingerprint) metadata fingerprint; exit ;;
     verify) exec bash "$dir/scripts/verify-fixture.sh" "$version" "${@:3}" ;;

@@ -33,7 +33,7 @@ common = importlib.import_module("prebake-common")
 require = common.require
 SNAPSHOT_FORMAT = 1
 BUILDER_REVISION = 1
-VERSIONS = ("hive3",)
+VERSIONS = ("hive2", "hive3")
 FIXED = ("fixture-jars.manifest", "hadoop-hive.env.tpl", "scripts/bin/hadoop", "scripts/bin/hive",
          "scripts/bootstrap/bootstrap-groups.sh", "scripts/fixture-lib.sh",
          "scripts/hive-common-lib.sh", "scripts/hive-module-lib.sh", "scripts/init-hive-baseline.sh",
@@ -62,18 +62,28 @@ def inputs(version):
     for tree in TREES:
         require((ROOT / tree).is_dir(), f"missing fixture tree: {tree}")
         names.update(p.relative_to(ROOT).as_posix() for p in (ROOT / tree).rglob("*") if p.is_file())
-    excluded = set(lines("scripts/bootstrap/hive2_only.run_sh.list") +
-                   lines("scripts/bootstrap/hive2_only.preinstalled_hql.list"))
+    other = "hive3" if version == "hive2" else "hive2"
+    excluded = set()
+    for path in (ROOT / "scripts/bootstrap").glob(f"{other}_only.*.list"):
+        excluded.update(lines(path.relative_to(ROOT)))
     for pattern in ("scripts/auxlib/*.tar.gz", "scripts/create_external_paimon_scripts/*.hql",
                     "scripts/bootstrap/*.list", "scripts/create_preinstalled_scripts/*.hql",
                     "scripts/data/*/*/run.sh", "scripts/data/*/*/*.hql", "scripts/data/*/*/data.tar.gz"):
         for path in ROOT.glob(pattern):
+            if version == "hive2" and path.parent.name == "create_external_paimon_scripts":
+                continue
             name = path.relative_to(ROOT).as_posix()
             relative = path.relative_to(ROOT / "scripts")
             if relative.as_posix() not in excluded and relative.with_name("run.sh").as_posix() not in excluded:
                 names.add(name)
-    archives = lines(ARCHIVES)
-    require(len(archives) == 8, "expected eight Hive fixture archives")
+    archives = []
+    for entry in lines(ARCHIVES):
+        obj, digest = entry.split()
+        if obj.endswith(".tar.gz") and "data/" + obj.split("/pipeline_data/")[-1][:-7] in excluded:
+            continue
+        require(re.fullmatch(common.HEX, digest), "invalid fixture archive digest")
+        archives.append(entry)
+    require(len(archives) == (6 if version == "hive2" else 8), "unexpected Hive fixture archives")
     return common.ordered(names), common.ordered(archives)
 
 

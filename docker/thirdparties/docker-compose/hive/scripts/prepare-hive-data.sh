@@ -30,9 +30,17 @@ echo "Prepare hive data with bootstrap groups: ${groups}"
 
 # Local fixture archives always live directly beside their run.sh. Do not
 # unpack nested archives from previously downloaded test data.
+prepared_groups=""
+if [[ -n ${HIVE_PREPARE_RUN_ID:-} && -s $cache/local.ready ]]; then
+    read -r previous previous_groups <"$cache/local.ready"
+    if [[ $previous == "$HIVE_PREPARE_RUN_ID" ]]; then prepared_groups=$previous_groups; fi
+fi
 extract_archives=()
 for archive in "${CUR_DIR}"/data/*/*/data.tar.gz; do
     [[ -f "$archive" ]] || continue
+    if [[ -n $prepared_groups ]] && bootstrap_archive_selected "$prepared_groups" "${archive#"$CUR_DIR"/}"; then
+        continue
+    fi
     if bootstrap_archive_selected "$groups" "${archive#"$CUR_DIR"/}"; then
         extract_archives+=("$archive")
     fi
@@ -42,6 +50,12 @@ if (( ${#extract_archives[@]} )); then
         echo "Extracting hive data $0"
         tar -xzf "$0" -C "$(dirname "$0")"
     '
+fi
+
+if [[ -n ${HIVE_PREPARE_RUN_ID:-} ]]; then
+    merged=$groups
+    if [[ -n $prepared_groups ]]; then merged=$(bootstrap_merge_groups "$prepared_groups" "$groups"); fi
+    echo "$HIVE_PREPARE_RUN_ID $merged" >"$cache/local.ready"
 fi
 
 prepare_archive() (

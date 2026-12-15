@@ -18,7 +18,7 @@
 
 services:
   namenode:
-    image: bde2020/hadoop-namenode:2.0.0-hadoop2.7.4-java8
+    image: bde2020/hadoop-namenode:2.0.0-hadoop2.7.4-java8@sha256:54a9482c51d4e701e530f15ef2e01ca2d3a15545760c42ea6ad0e65e8196c335
     restart: always
     hostname: ${HIVE_HOST_ALIAS}
     environment:
@@ -41,7 +41,7 @@ services:
     network_mode: "host"
 
   datanode:
-    image: bde2020/hadoop-datanode:2.0.0-hadoop2.7.4-java8
+    image: bde2020/hadoop-datanode:2.0.0-hadoop2.7.4-java8@sha256:5623fca5e36d890983cdc6cfd29744d1d65476528117975b3af6a80d99b3c62f
     restart: always
     hostname: ${HIVE_HOST_ALIAS}
     env_file:
@@ -63,7 +63,7 @@ services:
     network_mode: "host"
 
   hive-server:
-    image: bde2020/hive:2.3.2-postgresql-metastore
+    image: bde2020/hive:2.3.2-postgresql-metastore@sha256:620267768985bb57e52a86db9263a354e92d0202319d835678852539b21e0895
     hostname: ${HIVE_HOST_ALIAS}
     env_file:
       - ./hadoop-hive-2x.env
@@ -93,7 +93,7 @@ services:
 
 
   hive-metastore:
-    image: bde2020/hive:2.3.2-postgresql-metastore
+    image: bde2020/hive:2.3.2-postgresql-metastore@sha256:620267768985bb57e52a86db9263a354e92d0202319d835678852539b21e0895
     hostname: ${HIVE_HOST_ALIAS}
     env_file:
       - ./hadoop-hive-2x.env
@@ -110,6 +110,7 @@ services:
       - ./scripts:/mnt/scripts
       - ${HIVE_RUNTIME_DIR}:/mnt/hive-auxlib:ro
       - ${HIVE_VOLUME_PREFIX}-state:/mnt/state
+      - ./fixture-archives.manifest:/mnt/fixture-archives.manifest:ro
     depends_on:
       hive-metastore-postgresql:
         condition: service_healthy
@@ -121,7 +122,7 @@ services:
     network_mode: "host"
 
   hive-metastore-postgresql:
-    image: bde2020/hive-metastore-postgresql:2.3.0
+    image: bde2020/hive-metastore-postgresql:2.3.0@sha256:9ab91699d15131b874829e6572006cd9d9f1cca413f438b6f21c65b412152bf1
     container_name: ${CONTAINER_UID}hive2-metastore-postgresql
     ports:
       - "${PG_PORT}:5432"
