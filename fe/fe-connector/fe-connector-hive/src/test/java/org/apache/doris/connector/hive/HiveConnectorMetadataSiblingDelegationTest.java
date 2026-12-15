@@ -283,6 +283,8 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         // merely the call: hive has no time travel, and answering for a hudi-on-HMS table would report the
         // gateway's snapshot-blindness and leave every FOR TIME AS OF query with partition=0/0.
         boolean pinsPartitions = md.listsPartitionsAtSnapshot(session, foreignHandle);
+        ConnectorMvccSnapshot restored = md.restorePartitionValuesSnapshot(
+                session, foreignHandle, 42L, 7L, "partition-fingerprint");
 
         // Every per-handle method reached the sibling (proves the divert covers the whole surface).
         Assertions.assertEquals(RecordingSiblingMetadata.EXPECTED_METHODS, siblingMetadata.calls,
@@ -308,6 +310,12 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                         + "real partition set for a time-travel query or an empty one");
         Assertions.assertEquals(RecordingSiblingMetadata.SENTINEL_FILE_SIZES, fileSizes,
                 "listFileSizes must return the sibling's file sizes, not hive's empty list");
+        Assertions.assertSame(session, siblingMetadata.lastRestoreSession);
+        Assertions.assertSame(foreignHandle, siblingMetadata.lastRestoreHandle);
+        Assertions.assertSame(siblingMetadata.restoredSnapshot, restored);
+        Assertions.assertEquals(42L, restored.getSnapshotId());
+        Assertions.assertEquals(7L, restored.getSchemaId());
+        Assertions.assertEquals(Optional.of("partition-fingerprint"), restored.getPartitionValuesFingerprint());
 
         // Handle-out methods must return the sibling's handle/result UNMODIFIED (a rewrap poisons a scan cast).
         Assertions.assertSame(siblingMetadata.filterResult, filter, "applyFilter must return the sibling result");
@@ -352,6 +360,8 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         Assertions.assertNotNull(pin);
         Assertions.assertEquals(-1L, pin.getSnapshotId(), "hive's pin is the empty (-1) last-modified pin");
         Assertions.assertTrue(pin.isLastModifiedFreshness(), "hive's pin flags last-modified freshness");
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> md.restorePartitionValuesSnapshot(session, hive, 42L, 7L, "partition-fingerprint"));
 
         Assertions.assertEquals(0, siblingConnector.getMetadataCount,
                 "a hive handle must never build/consult the iceberg sibling");
@@ -831,7 +841,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 "getTableSchemaAtSnapshot", "getMvccPartitionView", "resolveTimeTravel",
                 "applySnapshot", "getSyntheticScanPredicates", "applyRewriteFileScope",
                 "applyTopnLazyMaterialization", "listSupportedSysTables", "getSysTableHandle",
-                "isPartitionValuesSysTable", "listsPartitionsAtSnapshot"));
+                "isPartitionValuesSysTable", "listsPartitionsAtSnapshot", "restorePartitionValuesSnapshot"));
 
         // The exact set + order of ALTER-DDL / validate methods the foreign-handle write test drives (Rule-9
         // completeness lock for §4.4 W1: dropping a guard, or adding one that should not forward, fails the test).
@@ -846,6 +856,9 @@ public class HiveConnectorMetadataSiblingDelegationTest {
 
         final List<String> calls = new ArrayList<>();
         ConnectorMvccSnapshot lastSchemaSnapshot;
+        ConnectorSession lastRestoreSession;
+        ConnectorTableHandle lastRestoreHandle;
+        ConnectorMvccSnapshot restoredSnapshot;
         ConnectorExpression lastDeletePredicate;
         String lastBoundWriteMetadataIdentity;
         BooleanSupplier lastCancellation;
@@ -1043,6 +1056,17 @@ public class HiveConnectorMetadataSiblingDelegationTest {
             calls.add("listsPartitionsAtSnapshot");
             // Distinctive: hive answers a hard-coded false, having no time travel of its own.
             return true;
+        }
+
+        @Override
+        public ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+                ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+            calls.add("restorePartitionValuesSnapshot");
+            lastRestoreSession = session;
+            lastRestoreHandle = handle;
+            restoredSnapshot = ConnectorMvccSnapshot.builder().snapshotId(snapshotId).schemaId(schemaId)
+                    .partitionValuesFingerprint(fingerprint).build();
+            return restoredSnapshot;
         }
 
         // ---- §4.4 W1: ALTER-DDL mutators + write validators (the write-delegation surface) ----
