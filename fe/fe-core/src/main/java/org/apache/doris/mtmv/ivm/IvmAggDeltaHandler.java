@@ -52,6 +52,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -104,7 +105,7 @@ class IvmAggDeltaHandler {
      */
     static final class DeltaPlanParts {
         /** Top project above the delta aggregate: [row_id, group_keys, delta_agg_outputs...] */
-        private final LogicalProject<?> topDeltaProject;
+        private final Plan deltaPlan;
         /** Row-id slot from the top project (hash of group keys, or 0 for scalar). */
         private final Slot rowIdSlot;
         /** Delta group-count slot resolved from topDeltaProject output. */
@@ -123,10 +124,10 @@ class IvmAggDeltaHandler {
          */
         private final Map<String, Slot> groupKeySlotsByName;
 
-        private DeltaPlanParts(LogicalProject<?> topDeltaProject, Slot rowIdSlot, Slot deltaGroupCountSlot,
+        private DeltaPlanParts(Plan deltaPlan, Slot rowIdSlot, Slot deltaGroupCountSlot,
                 Map<IvmAggDeltaSlotRef, Slot> applyDeltaSlots, List<Slot> deltaGroupKeySlots,
                 Map<String, Slot> groupKeySlotsByName) {
-            this.topDeltaProject = topDeltaProject;
+            this.deltaPlan = deltaPlan;
             this.rowIdSlot = rowIdSlot;
             this.deltaGroupCountSlot = deltaGroupCountSlot;
             this.applyDeltaSlots = applyDeltaSlots;
@@ -289,7 +290,21 @@ class IvmAggDeltaHandler {
             groupKeySlotsByName.put(resolved.getName(), resolved);
         }
 
-        return new DeltaPlanParts(topDeltaProject, outputByName.get(Column.IVM_ROW_ID_COL),
+        Plan deltaPlan = topDeltaProject;
+        if (!aggMeta.isScalarAgg()
+                && aggMeta.getAggTargets().stream().allMatch(aggFunctionRegistry::supportsNetZeroSkip)
+                && !normalizedAgg.child().anyMatch(
+                        node -> node instanceof LogicalJoin || node instanceof LogicalRepeat)) {
+            Set<Slot> states = new LinkedHashSet<>();
+            states.add(deltaGroupCountSlot);
+            states.addAll(applyDeltaSlots.values());
+            List<Expression> zeroChecks = new ArrayList<>(states.size());
+            for (Slot state : states) {
+                zeroChecks.add(new NullSafeEqual(state, aggExpressionBuilder.zeroOf(state.getDataType())));
+            }
+            deltaPlan = new LogicalFilter<>(ImmutableSet.of(new Not(ExpressionUtils.and(zeroChecks))), topDeltaProject);
+        }
+        return new DeltaPlanParts(deltaPlan, outputByName.get(Column.IVM_ROW_ID_COL),
                 deltaGroupCountSlot, applyDeltaSlots, deltaGroupKeySlots, groupKeySlotsByName);
     }
 
@@ -330,7 +345,7 @@ class IvmAggDeltaHandler {
         // a row_id hash collision between distinct groups cannot conflate MV rows with delta rows.
         LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.RIGHT_OUTER_JOIN,
                 buildApplyJoinConjuncts(ctx, rawMvScan, mvRowId, delta),
-                mvPlan, delta.topDeltaProject, JoinReorderContext.EMPTY);
+                mvPlan, delta.deltaPlan, JoinReorderContext.EMPTY);
         // The MV-side group count distinguishes "delta row matched no MV row" from "matched a
         // group whose row-id is NULL" (single-key row-ids may be NULL); COUNT(*) is never NULL
         // for a stored group, so a NULL mv group count means the delta row is unmatched.
