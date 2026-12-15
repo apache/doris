@@ -26,6 +26,7 @@
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
+#include "testutil/test_config.h"
 
 namespace doris::vector_search_utils {
 Status save_to_directory(segment_v2::VectorIndex* index,
@@ -300,3 +301,11 @@ create_tmp_ann_index_reader(std::map<std::string, std::string> properties) {
     return std::make_pair(std::move(mock_tablet_index), ann_reader);
 }
 } // namespace doris::vector_search_utils
+
+namespace doris {
+
+DORIS_TEST_SUITE_CONFIG(VectorSearchTest) {
+    declare_vector_search_test_config();
+}
+
+} // namespace doris

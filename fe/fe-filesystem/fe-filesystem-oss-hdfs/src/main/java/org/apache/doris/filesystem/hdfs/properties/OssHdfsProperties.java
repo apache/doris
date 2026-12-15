@@ -92,7 +92,8 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
             description = "The secret key of OSS.")
     private String secretKey = "";
 
-    @ConnectorProperty(names = {"oss.hdfs.region", "oss.region", "dlf.region", "fs.oss.region"},
+    // A DLF region must bind identically for metadata and storage, including the SDK spelling.
+    @ConnectorProperty(names = {"oss.hdfs.region", "oss.region", "dlf.region", "dlf.catalog.region", "fs.oss.region"},
             required = false,
             description = "The region of OSS.")
     private String region = "";

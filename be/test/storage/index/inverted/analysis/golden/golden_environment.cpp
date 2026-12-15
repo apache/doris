@@ -30,6 +30,7 @@
 #include "runtime/index_policy/index_policy_mgr.h"
 #include "storage/index/inverted/analysis/analyzer/kuromoji/dict/kuromoji_dict_format.h"
 #include "storage/index/inverted/analysis/analyzer/kuromoji/dict/kuromoji_dictionary_builder.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2::inverted_index::golden {
 
@@ -278,14 +279,10 @@ Status write_golden_kuromoji_dictionary(const std::string& dir) {
 
 GoldenEnvironment::GoldenEnvironment()
         : _source_root(std::filesystem::current_path()),
-          _saved_dict_path(config::inverted_index_dict_path),
-          _saved_enable_kuromoji(config::enable_kuromoji_analyzer),
           _saved_policy_mgr(ExecEnv::GetInstance()->_index_policy_mgr) {}
 
 GoldenEnvironment::~GoldenEnvironment() {
     ExecEnv::GetInstance()->_index_policy_mgr = _saved_policy_mgr;
-    config::inverted_index_dict_path = _saved_dict_path;
-    config::enable_kuromoji_analyzer = _saved_enable_kuromoji;
 }
 
 Status GoldenEnvironment::init(const std::vector<GoldenConfig>& configs) {
@@ -299,8 +296,8 @@ Status GoldenEnvironment::init(const std::vector<GoldenConfig>& configs) {
     }
     std::filesystem::create_directory(dir / "kuromoji");
     RETURN_IF_ERROR(write_golden_kuromoji_dictionary((dir / "kuromoji").string()));
-    config::inverted_index_dict_path = dir.string();
-    config::enable_kuromoji_analyzer = true;
+    test::set_config(config::inverted_index_dict_path, dir.string());
+    test::set_config(config::enable_kuromoji_analyzer, true);
 
     std::vector<TIndexPolicy> policies;
     std::set<std::string> names;

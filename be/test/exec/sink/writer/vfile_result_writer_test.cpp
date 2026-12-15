@@ -21,14 +21,19 @@
 #include <google/protobuf/stubs/callback.h>
 #include <gtest/gtest.h>
 
+#include <any>
 #include <filesystem>
+#include <iterator>
 #include <map>
 
+#include "cpp/sync_point.h"
 #include "exec/operator/result_sink_operator.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
 #include "io/fs/local_file_system.h"
-#include "service/backend_options.h"
+#include "runtime/runtime_state.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
+#include "util/defer_op.h"
 #include "util/thrift_util.h"
 #include "util/uid_util.h"
 
@@ -37,17 +42,33 @@ namespace doris {
 class VFileResultWriterTest : public testing::Test {
 protected:
     void SetUp() override {
-        auto fs = io::global_local_filesystem();
-        ASSERT_TRUE(fs->delete_directory(_directory).ok());
-        ASSERT_TRUE(fs->create_directory(_directory).ok());
         _options.file_path = _directory + "/part_";
         _options.file_format = TFileFormatType::FORMAT_CSV_PLAIN;
         _fragment_id.__set_hi(0x123456789abcdef);
         _fragment_id.__set_lo(0xfedcba987654321);
     }
 
-    void TearDown() override {
-        EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_directory).ok());
+    Status open_with_mock_broker(VFileResultWriter& writer, RuntimeProfile& profile) {
+        // Back the broker with a temporary directory so the test can check the created file.
+        // The writer still validates the requested backend before selecting the test filesystem.
+        auto* sync = SyncPoint::get_instance();
+        const bool was_enabled = sync->get_enable();
+        Defer restore_processing([&] {
+            if (!was_enabled) {
+                sync->disable_processing();
+            }
+        });
+        SyncPoint::CallbackGuard guard;
+        sync->set_call_back(
+                "VFileResultWriter::create_file_writer",
+                [](auto&& args) {
+                    auto* type = std::any_cast<TFileType::type*>(args[0]);
+                    ASSERT_EQ(TFileType::FILE_BROKER, *type);
+                    *type = TFileType::FILE_LOCAL;
+                },
+                &guard);
+        sync->enable_processing();
+        return writer.open(&_state, &profile);
     }
 
     std::unique_ptr<VFileResultWriter> make_writer(
@@ -92,24 +113,21 @@ protected:
         auto writer = make_writer(storage_type);
         writer->_state = &_state;
         writer->_init_profile(&profile);
-        ASSERT_TRUE(writer->_get_next_file_name(&writer->_file_name).ok());
+        writer->_file_name = writer->_get_next_file_name();
         const auto prefix = _options.file_path + print_id(_fragment_id) + "_";
         const auto expected_path = prefix + "0." + expected_suffix;
         ASSERT_EQ(expected_path, writer->_file_name);
         ASSERT_TRUE(writer->_send_result().ok());
         const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
-        const auto host = storage_type == TStorageBackendType::LOCAL
-                                  ? "file:///" + BackendOptions::get_localhost()
-                                  : "";
-        EXPECT_EQ(host + expected_path, batch.attached_infos.at("SingleFileURL"));
-        EXPECT_EQ(host + prefix + "*", batch.attached_infos.at("URL"));
+        EXPECT_EQ(expected_path, batch.attached_infos.at("SingleFileURL"));
+        EXPECT_EQ(prefix + "*", batch.attached_infos.at("URL"));
         EXPECT_EQ(batch.attached_infos.at("URL"), mysql_url(batch.rows[0]));
     }
 
-    void check_created_local_file(const std::string& expected_path) {
+    void check_created_file(const std::string& expected_path) {
         RuntimeProfile profile {"VFileResultWriterTest"};
-        auto writer = make_writer(TStorageBackendType::LOCAL);
-        ASSERT_TRUE(writer->open(&_state, &profile).ok());
+        auto writer = make_writer(TStorageBackendType::BROKER);
+        ASSERT_TRUE(open_with_mock_broker(*writer, profile).ok());
         ASSERT_EQ(expected_path, writer->_file_name);
         ASSERT_TRUE(writer->close(Status::OK()).ok());
         bool exists = false;
@@ -118,14 +136,14 @@ protected:
         ASSERT_EQ(1, writer->_sinker->_result_batch_queue.size());
         const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
         const auto& infos = batch.attached_infos;
-        EXPECT_EQ("file:///" + BackendOptions::get_localhost() + expected_path,
-                  infos.at("SingleFileURL"));
+        EXPECT_EQ(expected_path, infos.at("SingleFileURL"));
         EXPECT_EQ("1", infos.at("FileNumber"));
         EXPECT_EQ('*', infos.at("URL").back());
         EXPECT_EQ(infos.at("URL"), mysql_url(batch.rows[0]));
     }
 
-    const std::string _directory = std::filesystem::absolute("ut_dir/vfile_result_writer_test");
+    test::ScopedTempDirectory _temp_dir {"vfile-result-writer"};
+    const std::string _directory = _temp_dir.path().string();
     MockRuntimeState _state;
     VExprContextSPtrs _exprs;
     TResultFileSinkOptions _thrift_options;
@@ -136,7 +154,7 @@ protected:
 TEST_F(VFileResultWriterTest, SingleFileUrlMatchesCreatedFile) {
     _options.file_suffix = "custom.csv.gz";
     _options.compression_type = TFileCompressType::GZ;
-    check_created_local_file(_options.file_path + print_id(_fragment_id) + "_0.custom.csv.gz");
+    check_created_file(_options.file_path + print_id(_fragment_id) + "_0.custom.csv.gz");
 }
 
 TEST_F(VFileResultWriterTest, SingleFileSuffixesAndStorageUrls) {
@@ -148,7 +166,6 @@ TEST_F(VFileResultWriterTest, SingleFileSuffixesAndStorageUrls) {
             {TFileCompressType::LZ4BLOCK, "csv.lz4"},
             {TFileCompressType::ZSTD, "csv.zstd"}};
     const std::pair<TStorageBackendType::type, std::string> paths[] = {
-            {TStorageBackendType::LOCAL, _directory + "/part_"},
             {TStorageBackendType::S3, "s3://bucket/path/part_"},
             {TStorageBackendType::BROKER, "hdfs://namenode/path/part_"},
             {TStorageBackendType::HDFS, "hdfs://namenode/path/part_"}};
@@ -163,9 +180,9 @@ TEST_F(VFileResultWriterTest, SingleFileSuffixesAndStorageUrls) {
             for (const auto& [format, suffix] : formats) {
                 _options.file_format = format;
                 _options.file_suffix.clear();
-                check_single_file_urls(storage_type, suffix);
+                ASSERT_NO_FATAL_FAILURE(check_single_file_urls(storage_type, suffix));
                 _options.file_suffix = "custom.suffix";
-                check_single_file_urls(storage_type, "custom.suffix");
+                ASSERT_NO_FATAL_FAILURE(check_single_file_urls(storage_type, "custom.suffix"));
             }
         }
     }
@@ -179,26 +196,25 @@ TEST_F(VFileResultWriterTest, SingleFileUrlPreservesPadding) {
     for (const auto& [padding, index] : indices) {
         _options.file_path = _directory + "/padding_" + std::to_string(padding) + "_";
         _options.file_name_padding = padding;
-        check_created_local_file(_options.file_path + print_id(_fragment_id) + "_" + index +
-                                 ".custom.csv.gz");
+        check_created_file(_options.file_path + print_id(_fragment_id) + "_" + index +
+                           ".custom.csv.gz");
     }
 }
 
 TEST_F(VFileResultWriterTest, ZeroAndMultipleFilesKeepWildcard) {
     for (int count : {0, 2}) {
         RuntimeProfile profile {"VFileResultWriterTest"};
-        auto writer = make_writer(TStorageBackendType::LOCAL);
+        auto writer = make_writer(TStorageBackendType::BROKER);
         writer->_state = &_state;
         writer->_init_profile(&profile);
         for (int i = 0; i < count; ++i) {
-            ASSERT_TRUE(writer->_get_next_file_name(&writer->_file_name).ok());
+            writer->_file_name = writer->_get_next_file_name();
         }
         ASSERT_TRUE(writer->_send_result().ok());
         const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
         EXPECT_EQ(std::to_string(count), batch.attached_infos.at("FileNumber"));
         EXPECT_EQ(0, batch.attached_infos.count("SingleFileURL"));
-        EXPECT_EQ("file:///" + BackendOptions::get_localhost() + _options.file_path +
-                          print_id(_fragment_id) + "_*",
+        EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*",
                   batch.attached_infos.at("URL"));
         EXPECT_EQ(batch.attached_infos.at("URL"), mysql_url(batch.rows[0]));
     }
@@ -219,23 +235,21 @@ TEST_F(VFileResultWriterTest, SharedSenderPreservesEverySingleFileUrl) {
         ++_fragment_id.lo;
         _state._fragment_instance_id = _fragment_id;
         RuntimeProfile profile {"VFileResultWriterTest"};
-        auto writer = make_writer(TStorageBackendType::LOCAL, sinker);
-        ASSERT_TRUE(writer->open(&_state, &profile).ok());
+        auto writer = make_writer(TStorageBackendType::BROKER, sinker);
+        ASSERT_TRUE(open_with_mock_broker(*writer, profile).ok());
         const std::string path = _options.file_path + print_id(_fragment_id) + "_0.csv";
         ASSERT_EQ(path, writer->_file_name);
         ASSERT_TRUE(writer->close(Status::OK()).ok());
         bool exists = false;
         ASSERT_TRUE(io::global_local_filesystem()->exists(path, &exists).ok());
         ASSERT_TRUE(exists);
-        const std::string url_prefix = "file:///" + BackendOptions::get_localhost();
-        expected_infos.push_back(
-                {{"FileNumber", "1"},
-                 {"TotalRows", "0"},
-                 {"FileSize", "0"},
-                 {"URL", url_prefix + _options.file_path + print_id(_fragment_id) + "_*"},
-                 {"SingleFileURL", url_prefix + path},
-                 {"WriteTimeSec", "0.000"},
-                 {"WriteSpeedKB", "0.00"}});
+        expected_infos.push_back({{"FileNumber", "1"},
+                                  {"TotalRows", "0"},
+                                  {"FileSize", "0"},
+                                  {"URL", _options.file_path + print_id(_fragment_id) + "_*"},
+                                  {"SingleFileURL", path},
+                                  {"WriteTimeSec", "0.000"},
+                                  {"WriteSpeedKB", "0.00"}});
         ASSERT_EQ(i + 1, sinker->_result_batch_queue.size());
         EXPECT_EQ(expected_infos.back(),
                   sinker->_result_batch_queue.back()->result_batch.attached_infos);
@@ -266,6 +280,32 @@ TEST_F(VFileResultWriterTest, SharedSenderPreservesEverySingleFileUrl) {
     EXPECT_TRUE(sinker->_instance_rows_in_queue.empty());
     for (const auto& [id, rows] : sinker->_instance_rows) {
         EXPECT_EQ(0, rows);
+    }
+}
+
+TEST_F(VFileResultWriterTest, RejectsLegacyLocalOutfileBeforeCleanupOrWrite) {
+    for (bool delete_existing : {false, true}) {
+        SCOPED_TRACE(delete_existing);
+        test::ScopedTempDirectory directory("outfile-data");
+        const auto existing = directory.path() / "preexisting";
+        ASSERT_TRUE(std::filesystem::create_directory(existing));
+
+        TResultFileSinkOptions thrift_options;
+        thrift_options.__set_file_path((directory.path() / "part-").string());
+        thrift_options.__set_file_format(TFileFormatType::FORMAT_CSV_PLAIN);
+        thrift_options.__set_delete_existing_files(delete_existing);
+        ResultFileOptions options(thrift_options);
+        RuntimeState state;
+        const VExprContextSPtrs output_exprs;
+        VFileResultWriter writer(&options, TStorageBackendType::LOCAL, TUniqueId(), output_exprs,
+                                 nullptr, nullptr, false, RowDescriptor(), nullptr, nullptr);
+
+        EXPECT_TRUE(writer.open(&state, state.runtime_profile())
+                            .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+        ASSERT_TRUE(std::filesystem::is_directory(existing));
+        EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory.path()),
+                                std::filesystem::directory_iterator()),
+                  1);
     }
 }
 

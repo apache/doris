@@ -28,6 +28,7 @@
 #include "common/config.h"
 #include "common/kerberos/kerberos_ticket_mgr.h"
 #include "common/logging.h"
+#include "cpp/sync_point.h"
 #include "io/fs/hdfs.h"
 #include "runtime/exec_env.h"
 #include "util/string_util.h"
@@ -137,29 +138,18 @@ std::string HDFSCommonBuilder::get_hdfs_conf_value(const std::string& key,
 }
 
 void HDFSCommonBuilder::set_hdfs_conf_to_hdfs_builder() {
+    if (get_hdfs_conf_value(HADOOP_SECURITY_AUTHENTICATION, "simple") == "kerberos") {
+        // FE can expand core-default.xml's renewal=false into the incoming configuration.
+        // libhdfs prepends settings and replays them in reverse order: false then true
+        // would apply true then false. Resolve the map first and emit this key only once.
+        set_hdfs_conf("hadoop.kerberos.keytab.login.autorenewal.enabled", TRUE_VALUE);
+    }
     for (const auto& pair : hdfs_conf) {
+        LOG(INFO) << "set hdfs config key: " << pair.first << ", value: " << pair.second;
+        TEST_SYNC_POINT_CALLBACK("HDFSCommonBuilder::set_hdfs_conf_to_hdfs_builder", pair.first,
+                                 pair.second);
         hdfsBuilderConfSetStr(hdfs_builder, pair.first.c_str(), pair.second.c_str());
     }
-}
-
-// This method is deprecated, will be removed later
-Status HDFSCommonBuilder::set_kerberos_ticket_cache() {
-    // kerberos::KerberosConfig config;
-    // config.set_principal_and_keytab(hdfs_kerberos_principal, hdfs_kerberos_keytab);
-    // config.set_krb5_conf_path(config::kerberos_krb5_conf_path);
-    // config.set_refresh_interval(config::kerberos_refresh_interval_second);
-    // config.set_min_time_before_refresh(600);
-    // kerberos::KerberosTicketMgr* ticket_mgr = ExecEnv::GetInstance()->kerberos_ticket_mgr();
-    // RETURN_IF_ERROR(ticket_mgr->get_or_set_ticket_cache(config, &ticket_cache));
-    // // ATTN, can't use ticket_cache->get_ticket_cache_path() directly,
-    // // it may cause the kerberos ticket cache path in libhdfs is empty,
-    // kerberos_ticket_path = ticket_cache->get_ticket_cache_path();
-    // hdfsBuilderSetUserName(hdfs_builder, hdfs_kerberos_principal.c_str());
-    // hdfsBuilderSetKerbTicketCachePath(hdfs_builder, kerberos_ticket_path.c_str());
-    // hdfsBuilderSetForceNewInstance(hdfs_builder);
-    // LOG(INFO) << "get kerberos ticket path: " << kerberos_ticket_path
-    //           << " with principal: " << hdfs_kerberos_principal;
-    return Status::OK();
 }
 
 THdfsParams parse_properties(const std::map<std::string, std::string>& properties) {
@@ -207,7 +197,6 @@ Status create_hdfs_builder(const THdfsParams& hdfsParams, const std::string& fs_
         // set other conf
         for (const THdfsConf& conf : hdfsParams.hdfs_conf) {
             builder->set_hdfs_conf(conf.key, conf.value);
-            LOG(INFO) << "set hdfs config key: " << conf.key << ", value: " << conf.value;
             if (strcmp(conf.key.c_str(), "hadoop.security.authentication") == 0) {
                 auth_type = conf.value;
             }
@@ -227,9 +216,6 @@ Status create_hdfs_builder(const THdfsParams& hdfsParams, const std::string& fs_
         hdfsBuilderSetPrincipal(builder->get(), builder->hdfs_kerberos_principal.c_str());
         hdfsBuilderSetKerb5Conf(builder->get(), doris::config::kerberos_krb5_conf_path.c_str());
         hdfsBuilderSetKeyTabFile(builder->get(), builder->hdfs_kerberos_keytab.c_str());
-        hdfsBuilderConfSetStr(builder->get(), "hadoop.kerberos.keytab.login.autorenewal.enabled",
-                              "true");
-        // RETURN_IF_ERROR(builder->set_kerberos_ticket_cache());
     } else {
         if (hdfsParams.__isset.user) {
             builder->hadoop_user = hdfsParams.user;

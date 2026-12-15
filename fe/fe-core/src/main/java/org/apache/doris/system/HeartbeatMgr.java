@@ -64,6 +64,7 @@ import org.apache.logging.log4j.Logger;
 import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -217,6 +218,14 @@ public class HeartbeatMgr extends MasterDaemon {
                 isChanged = handleHbResponse(response, false);
 
                 if (isChanged) {
+                    if (response instanceof BackendHbResponse) {
+                        BackendHbResponse backendResponse = (BackendHbResponse) response;
+                        Backend backend = nodeMgr.getBackend(backendResponse.getBeId());
+                        // A backend can be removed while the asynchronous heartbeat is in flight.
+                        if (backend != null) {
+                            response = backend.heartbeatForJournal(backendResponse);
+                        }
+                    }
                     hbPackage.addHbResponse(response);
                 }
             } catch (InterruptedException | ExecutionException e) {
@@ -439,7 +448,7 @@ public class HeartbeatMgr extends MasterDaemon {
                     long beStartTime = tBackendInfo.getBeStartTime();
                     String nodeRole = Tag.VALUE_MIX;
                     if (tBackendInfo.isSetBeNodeRole()) {
-                        nodeRole = tBackendInfo.getBeNodeRole();
+                        nodeRole = tBackendInfo.getBeNodeRole().toLowerCase(Locale.ROOT);
                     }
 
                     long fragmentNum = tBackendInfo.getFragmentExecutingCount();
@@ -455,6 +464,14 @@ public class HeartbeatMgr extends MasterDaemon {
                             fragmentNum, lastFragmentUpdateTime, isShutDown, arrowFlightSqlPort, beMemory);
                     response.setPaimonRustReaderSupported(tBackendInfo.isSetSupportsPaimonRustReader()
                             && tBackendInfo.isSupportsPaimonRustReader());
+                    response.setNativeFileEncryptionSupported(tBackendInfo.isSetSupportsNativeFileEncryption()
+                            && tBackendInfo.isSupportsNativeFileEncryption());
+                    response.setLanceApproxModeSupported(tBackendInfo.isSetSupportsLanceApproxMode()
+                            && tBackendInfo.isSupportsLanceApproxMode());
+                    response.setNativeFileEncryptionVersion(tBackendInfo.isSetNativeFileEncryptionVersion()
+                            ? tBackendInfo.getNativeFileEncryptionVersion() : 0);
+                    response.setNativeAvroReaderSupported(tBackendInfo.isSetSupportsNativeAvroReader()
+                            && tBackendInfo.isSupportsNativeAvroReader());
                     ok = true;
                     return response;
                 } else {

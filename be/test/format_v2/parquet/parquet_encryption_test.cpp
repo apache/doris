@@ -22,10 +22,14 @@
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/encryption/encryption.h>
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+#include <parquet/encryption/encryption_internal.h>
+#endif
 #include <thrift/protocol/TCompactProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -63,6 +67,7 @@
 #include "runtime/thread_context.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/thrift_util.h"
@@ -74,10 +79,51 @@ const std::string KEY = "synthetic-key123";
 const std::string AAD = "synthetic-file-aad";
 
 #if __has_include(<parquet/encryption/encryption_internal.h>)
+std::vector<uint8_t> correct_plaintext_ctr_fixture(std::vector<uint8_t> bytes,
+                                                   const std::string& key) {
+    const uint32_t footer_size = decode_fixed32_le(bytes.data() + bytes.size() - 8);
+    const size_t footer_start = bytes.size() - 8 - footer_size;
+    tparquet::FileMetaData metadata;
+    uint32_t consumed = 0;
+    DORIS_CHECK(deserialize_crypto_metadata(std::span(bytes).subspan(footer_start, footer_size),
+                                            &consumed, &metadata)
+                        .ok());
+    const auto aes = metadata.encryption_algorithm.AES_GCM_V1;
+    tparquet::AesGcmCtrV1 ctr;
+    ctr.__set_aad_file_unique(aes.aad_file_unique);
+    ctr.__set_aad_prefix(aes.aad_prefix);
+    ctr.__set_supply_aad_prefix(aes.supply_aad_prefix);
+    tparquet::EncryptionAlgorithm algorithm;
+    algorithm.__set_AES_GCM_CTR_V1(ctr);
+    metadata.__set_encryption_algorithm(algorithm);
+    ThriftSerializer serializer(true, 1024);
+    std::vector<uint8_t> encoded;
+    DORIS_CHECK(serializer.serialize(&metadata, &encoded).ok());
+    const std::string aad = ::parquet::encryption::CreateFooterAad(AAD + aes.aad_file_unique);
+    ::parquet::encryption::AesEncryptor signer(::parquet::ParquetCipher::AES_GCM_V1,
+                                               static_cast<int32_t>(key.size()), true, false);
+    std::vector<uint8_t> signed_footer(encoded.size() + 28);
+    const auto written = signer.Encrypt(
+            encoded, {reinterpret_cast<const uint8_t*>(key.data()), key.size()},
+            {reinterpret_cast<const uint8_t*>(aad.data()), aad.size()}, signed_footer);
+    DORIS_CHECK(written == signed_footer.size());
+    bytes.resize(footer_start);
+    bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+    bytes.insert(bytes.end(), signed_footer.begin(), signed_footer.begin() + 12);
+    bytes.insert(bytes.end(), signed_footer.end() - 16, signed_footer.end());
+    std::array<uint8_t, 4> length;
+    encode_fixed32_le(length.data(), static_cast<uint32_t>(encoded.size() + 28));
+    bytes.insert(bytes.end(), length.begin(), length.end());
+    bytes.insert(bytes.end(), {'P', 'A', 'R', '1'});
+    return bytes;
+}
+
 std::vector<uint8_t> encrypted_file(
         bool dictionary = true,
         ::parquet::ParquetDataPageVersion page_version = ::parquet::ParquetDataPageVersion::V1,
-        const std::string& key = KEY, bool plaintext_footer = false, int32_t rows_per_group = 4) {
+        const std::string& key = KEY, bool plaintext_footer = false, int32_t rows_per_group = 4,
+        ::parquet::ParquetCipher::type cipher = ::parquet::ParquetCipher::AES_GCM_V1,
+        const std::string& column_key = "") {
     auto sink = ::arrow::io::BufferOutputStream::Create().ValueOrDie();
     auto schema = ::parquet::schema::GroupNode::Make(
             "schema", ::parquet::Repetition::REQUIRED,
@@ -85,9 +131,15 @@ std::vector<uint8_t> encrypted_file(
                                                     ::parquet::Type::INT32)});
     ::parquet::FileEncryptionProperties::Builder encryption {
             ::arrow::util::SecureString(std::string(key))};
-    encryption.aad_prefix(AAD)->disable_aad_prefix_storage();
+    encryption.aad_prefix(AAD)->disable_aad_prefix_storage()->algorithm(cipher);
     if (plaintext_footer) {
         encryption.set_plaintext_footer();
+    }
+    if (!column_key.empty()) {
+        ::parquet::ColumnEncryptionProperties::Builder column;
+        column.key(::arrow::util::SecureString(std::string(column_key)))
+                ->key_metadata("synthetic-column-reference");
+        encryption.encrypted_columns({{"id", column.build()}});
     }
     ::parquet::WriterProperties::Builder properties;
     properties.encryption(encryption.build())
@@ -116,7 +168,13 @@ std::vector<uint8_t> encrypted_file(
     }
     writer->Close();
     auto bytes = sink->Finish().ValueOrDie();
-    return {bytes->data(), bytes->data() + bytes->size()};
+    std::vector<uint8_t> result(bytes->data(), bytes->data() + bytes->size());
+    if (plaintext_footer && cipher == ::parquet::ParquetCipher::AES_GCM_CTR_V1) {
+        // Arrow 24's writer labels every signed footer GCM even when its pages use CTR. Correct and
+        // re-sign this synthetic fixture; the production reader must obey the declared file algorithm.
+        result = correct_plaintext_ctr_fixture(std::move(result), key);
+    }
+    return result;
 }
 
 #endif
@@ -550,7 +608,7 @@ TEST(ParquetEncryptionTest, PlaintextFilesRejectEncryptionParameters) {
     ParquetFileContext context;
     io::FileDescription description;
     auto status = context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
-                               description, false, false, false, &info);
+                               description, false, false, &info);
     EXPECT_NE(status.to_string().find("[ENCRYPTED_FOOTER_REQUIRED]"), std::string::npos) << status;
     ParquetFileContext plain;
     ASSERT_TRUE(
@@ -575,11 +633,11 @@ TEST(ParquetEncryptionTest, SeparateColumnKeysAndOrdinalBoundsAreRejected) {
     }
     column.crypto_metadata.__set_ENCRYPTION_WITH_COLUMN_KEY(tparquet::EncryptionWithColumnKey());
     auto status = ParquetFileCrypto::validate_column(column, 0, 0);
-    EXPECT_NE(status.to_string().find("[COLUMN_KEY_UNSUPPORTED]"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find("[INVALID_COLUMN_METADATA]"), std::string::npos) << status;
     column.__isset.crypto_metadata = false;
     column.__set_encrypted_column_metadata("opaque-encrypted-column-metadata");
     status = ParquetFileCrypto::validate_column(column, 0, 0);
-    EXPECT_NE(status.to_string().find("[COLUMN_KEY_UNSUPPORTED]"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find("[INVALID_COLUMN_METADATA]"), std::string::npos) << status;
 }
 
 TEST(ParquetEncryptionTest, OversizedFooterLengthIsRejectedBeforeAnAdditionalRead) {
@@ -589,7 +647,7 @@ TEST(ParquetEncryptionTest, OversizedFooterLengthIsRejectedBeforeAnAdditionalRea
     auto info = parameters();
     ParquetFileContext context;
     io::FileDescription description;
-    EXPECT_FALSE(context.open(file, nullptr, false, description, false, false, false, &info).ok());
+    EXPECT_FALSE(context.open(file, nullptr, false, description, false, false, &info).ok());
     EXPECT_EQ(file->read_count(), 1);
 }
 
@@ -650,7 +708,7 @@ void verify_decrypted_page_scratch(::parquet::ParquetDataPageVersion version,
     ParquetFileContext context;
     io::FileDescription description;
     const auto info = parameters();
-    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, false, &info).ok());
+    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
     auto field = *context.native_metadata->schema().get_column(0);
     const auto& chunk = context.native_metadata->to_thrift().row_groups[0].columns[0];
     std::shared_ptr<ParquetColumnCrypto> crypto;
@@ -672,7 +730,7 @@ void verify_decrypted_page_scratch(::parquet::ParquetDataPageVersion version,
         ASSERT_EQ(read, 1);
         ASSERT_EQ(output->size(), 1);
         if (row == -1) {
-            EXPECT_EQ((*output)[0].get<TYPE_STRING>(), large);
+            EXPECT_EQ((*output)[0].get<TYPE_VARBINARY>().str(), large);
             EXPECT_EQ(page_reader.active_scratch_bytes(), page_reader._decrypted_page.size());
             // The next value still uses the large page; active bytes must prevent idle probes
             // from scheduling a release that would defeat steady-state page reuse.
@@ -683,7 +741,7 @@ void verify_decrypted_page_scratch(::parquet::ParquetDataPageVersion version,
         } else if (row % 5 == 4) {
             EXPECT_TRUE((*output)[0].is_null());
         } else {
-            EXPECT_EQ((*output)[0].get<TYPE_STRING>(),
+            EXPECT_EQ((*output)[0].get<TYPE_VARBINARY>().str(),
                       std::string(256, static_cast<char>('a' + row % 26)));
         }
         if (row == 0) {
@@ -731,7 +789,7 @@ Status native_rows(const std::vector<uint8_t>& bytes, const TFileEncryptionInfo&
     ParquetFileContext context;
     io::FileDescription description;
     description.is_immutable = true;
-    RETURN_IF_ERROR(context.open(file, nullptr, true, description, false, false, false, &info));
+    RETURN_IF_ERROR(context.open(file, nullptr, true, description, false, false, &info));
     EXPECT_FALSE(context.native_page_cache_enabled);
     EXPECT_EQ(context.native_footer_cache_hits, 0);
     std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
@@ -867,6 +925,113 @@ TEST(ParquetEncryptionTest, EncryptedNestedPageVersionsPreserveNullAndEmptyShape
     }
 }
 
+// Compare both readers for every cipher/footer pair; assertion macros inflate the matrix complexity.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST(ParquetEncryptionTest, PlaintextFooterAndCtrReadThroughNativePages) {
+    for (bool plaintext_footer : {false, true}) {
+        for (auto cipher :
+             {::parquet::ParquetCipher::AES_GCM_V1, ::parquet::ParquetCipher::AES_GCM_CTR_V1}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "plaintext=" << plaintext_footer << " cipher=" << cipher);
+            auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V2, KEY,
+                                        plaintext_footer, 4, cipher);
+            ::parquet::FileDecryptionProperties::Builder decryption;
+            decryption.footer_key(::arrow::util::SecureString(std::string(KEY)))->aad_prefix(AAD);
+            ::parquet::ReaderProperties reader_properties;
+            reader_properties.file_decryption_properties(decryption.build());
+            ::parquet::arrow::FileReaderBuilder reference_builder;
+            ASSERT_TRUE(reference_builder
+                                .Open(std::make_shared<::arrow::io::BufferReader>(
+                                              ::arrow::Buffer::Wrap(bytes)),
+                                      reader_properties)
+                                .ok());
+            auto reference = reference_builder.Build().ValueOrDie()->ReadTable();
+            ASSERT_TRUE(reference.ok()) << reference.status();
+            ASSERT_EQ(reference.ValueOrDie()->num_rows(), 8);
+            std::vector<std::vector<Field>> rows;
+            const auto status = native_rows(bytes, parameters(), &rows);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(rows.size(), 1);
+            ASSERT_EQ(rows[0].size(), 8);
+            for (int row = 0; row < 8; ++row) {
+                EXPECT_EQ(rows[0][row].get<TYPE_INT>(), row + 1);
+            }
+        }
+    }
+}
+
+// This matrix crosses independent key lengths, algorithms and footer modes.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST(ParquetEncryptionTest,
+     IndependentColumnKeysAuthenticateEveryRowGroupAndNeverUseCachedPlaintext) {
+    for (bool plaintext : {false, true}) {
+        for (auto cipher :
+             {::parquet::ParquetCipher::AES_GCM_V1, ::parquet::ParquetCipher::AES_GCM_CTR_V1}) {
+            for (size_t length : {16, 24, 32}) {
+                SCOPED_TRACE(::testing::Message()
+                             << plaintext << " cipher=" << cipher << " key=" << length);
+                const std::string column_key(length, 'c');
+                auto bytes = encrypted_file(false, ::parquet::ParquetDataPageVersion::V1, KEY,
+                                            plaintext, 4, cipher, column_key);
+                auto info = parameters();
+                info.__set_version(2);
+                info.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+                std::vector<std::vector<Field>> rows;
+                const auto status = native_rows(bytes, info, &rows);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(rows.size(), 1);
+                ASSERT_EQ(rows[0].size(), 8);
+                for (int row = 0; row < 8; ++row) {
+                    EXPECT_EQ(rows[0][row].get<TYPE_INT>(), row + 1);
+                }
+                // Keep the file identity and footer key warm while changing only an independent column key.
+                auto wrong = info;
+                wrong.column_keys[0] = std::string(length, 'z');
+                EXPECT_FALSE(native_rows(bytes, wrong, &rows).ok());
+                auto missing = info;
+                missing.column_keys.erase(0);
+                const auto absent = native_rows(bytes, missing, &rows);
+                EXPECT_NE(absent.to_string().find("[MISSING_COLUMN_KEY]"), std::string::npos)
+                        << absent;
+                auto extra = info;
+                extra.column_keys[2 << 16] = column_key;
+                const auto surplus = native_rows(bytes, extra, &rows);
+                EXPECT_NE(surplus.to_string().find("[INVALID_COLUMN_KEYS]"), std::string::npos)
+                        << surplus;
+            }
+        }
+    }
+}
+
+TEST(ParquetEncryptionTest, IndependentColumnKeyDescriptorsRejectMalformedMapsBeforeSetup) {
+    for (auto [ordinal, length] :
+         std::vector<std::pair<int32_t, size_t>> {{-1, 16}, {32768, 16}, {0, 15}, {0, 33}}) {
+        auto info = parameters();
+        info.__set_version(2);
+        info.__set_column_keys({{ordinal, std::string(length, 'x')}});
+        std::shared_ptr<ParquetFileCrypto> crypto;
+        const auto status = ParquetFileCrypto::create(info, crypto_metadata(), &crypto);
+        EXPECT_NE(status.to_string().find("[INVALID_COLUMN_KEYS]"), std::string::npos) << status;
+        EXPECT_EQ(crypto, nullptr);
+    }
+    auto legacy = parameters();
+    legacy.__set_column_keys({{0, std::string(16, 'x')}});
+    std::shared_ptr<ParquetFileCrypto> crypto;
+    EXPECT_FALSE(ParquetFileCrypto::create(legacy, crypto_metadata(), &crypto).ok());
+}
+
+TEST(ParquetEncryptionTest, PlaintextFooterSignatureRejectsWrongKeyAndChangedMetadata) {
+    auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V1, KEY, true);
+    std::vector<std::vector<Field>> rows;
+    auto status = native_rows(bytes, parameters(std::string(16, 'x')), &rows);
+    EXPECT_NE(status.to_string().find("[FOOTER_AUTHENTICATION_FAILED]"), std::string::npos)
+            << status;
+    bytes[bytes.size() - 9] ^= 1;
+    status = native_rows(bytes, parameters(), &rows);
+    EXPECT_NE(status.to_string().find("[FOOTER_AUTHENTICATION_FAILED]"), std::string::npos)
+            << status;
+}
+
 // Assertion macros inflate complexity in this dictionary/page-version/key-size matrix.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST(ParquetEncryptionTest, NativePagesMatchReferenceAcrossKeysEncodingsAndRowGroups) {
@@ -946,7 +1111,7 @@ TEST(ParquetEncryptionTest, WrongKeyMissingAadCorruptFooterAndHeaderFailWithoutL
         ParquetFileContext context;
         io::FileDescription description;
         auto status = context.open(std::make_shared<EncryptionMemoryReader>(corrupt), nullptr, true,
-                                   description, false, false, false, &bad_info);
+                                   description, false, false, &bad_info);
         ASSERT_FALSE(status.ok()) << failure;
         EXPECT_EQ(status.to_string().find(KEY), std::string::npos);
         EXPECT_EQ(status.to_string().find(AAD), std::string::npos);
@@ -968,7 +1133,7 @@ TEST(ParquetEncryptionTest, AuthenticatesDictionaryAndDataPayloadsBeforeDecompre
     ParquetFileContext context;
     io::FileDescription description;
     ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
-                             description, false, false, false, &info)
+                             description, false, false, &info)
                         .ok());
     const auto& column = context.native_metadata->to_thrift().row_groups[0].columns[0].meta_data;
     for (int64_t header : {column.dictionary_page_offset, column.data_page_offset}) {
@@ -1047,7 +1212,7 @@ TEST(ParquetEncryptionTest, ClosingFileContextReleasesItsKeyOwner) {
     auto info = parameters();
     ParquetFileContext context;
     io::FileDescription description;
-    ASSERT_TRUE(context.open(file, nullptr, true, description, false, false, false, &info).ok());
+    ASSERT_TRUE(context.open(file, nullptr, true, description, false, false, &info).ok());
     std::weak_ptr<const ParquetFileCrypto> key = context.native_metadata->encryption();
     ASSERT_FALSE(key.expired());
     ASSERT_TRUE(context.close().ok());
@@ -1071,7 +1236,7 @@ void verify_reader_close(const std::filesystem::path& path, size_t file_size, bo
         info.key[0] ^= 1;
     }
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    ParquetReader reader(properties, description, io_context, nullptr, std::nullopt, false, false,
+    ParquetReader reader(properties, description, io_context, nullptr, std::nullopt, false,
                          std::nullopt, false, nullptr, info);
     auto status = reader.init(&state);
     if (cancelled) {
@@ -1084,6 +1249,20 @@ void verify_reader_close(const std::filesystem::path& path, size_t file_size, bo
     EXPECT_EQ(reader._file_reader, nullptr);
     EXPECT_EQ(reader._tracing_file_reader, nullptr);
     EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(ParquetEncryptionTest, DescriptorWipesEveryTemporaryKeyBeforeReset) {
+    auto info = parameters();
+    info.__set_version(2);
+    info.__set_column_keys(
+            {{0, std::string(16, 'a')}, {1, std::string(24, 'b')}, {65536, std::string(32, 'c')}});
+    ParquetReader::_wipe_decryption_keys(info);
+    EXPECT_TRUE(info.key.empty());
+    ASSERT_EQ(3, info.column_keys.size());
+    for (const auto& [ordinal, key] : info.column_keys) {
+        EXPECT_TRUE(key.empty()) << ordinal;
+    }
+    ParquetReader::_wipe_decryption_keys(info);
 }
 
 TEST(ParquetEncryptionTest, CloseClearsKeysAfterSuccessfulCancelledAndFailedInitialization) {
@@ -1163,14 +1342,15 @@ void verify_java_index_scan(const std::filesystem::path& path, bool encrypted, b
     description->file_size = std::filesystem::file_size(path);
     TQueryOptions options;
     const bool previous_page_index = config::enable_parquet_page_index;
-    config::enable_parquet_page_index = pruning;
-    Defer restore_page_index {[&] { config::enable_parquet_page_index = previous_page_index; }};
+    test::set_config(config::enable_parquet_page_index, pruning);
+    Defer restore_page_index {
+            [&] { test::set_config(config::enable_parquet_page_index, previous_page_index); }};
     options.__set_enable_parquet_filter_by_bloom_filter(pruning);
     RuntimeState state {options, TQueryGlobals()};
     RuntimeProfile profile("encrypted_index_scan");
     ParquetReader reader(
-            properties, description, nullptr, &profile, std::nullopt, false, false, std::nullopt,
-            false, nullptr,
+            properties, description, nullptr, &profile, std::nullopt, false, std::nullopt, false,
+            nullptr,
             encrypted ? std::optional(parameters(KEY, "synthetic-index-aad")) : std::nullopt);
     ASSERT_TRUE(reader.init(&state).ok());
     auto request = std::make_shared<FileScanRequest>();
@@ -1241,7 +1421,7 @@ TEST(ParquetEncryptionTest, MissingEncryptedBloomFilterRetainsCandidateRowGroups
     ParquetFileContext context;
     io::FileDescription description;
     ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(encrypted_file()), nullptr,
-                             false, description, false, false, false, &info)
+                             false, description, false, false, &info)
                         .ok());
     std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
     ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
@@ -1288,11 +1468,11 @@ TEST(ParquetEncryptionTest, IndexAuthenticationBindsModuleRowGroupColumnAndFile)
     ParquetFileContext other_file;
     io::FileDescription description;
     ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
-                             description, false, false, false, &info)
+                             description, false, false, &info)
                         .ok());
     ASSERT_TRUE(other_file
                         .open(std::make_shared<EncryptionMemoryReader>(encrypted_file()), nullptr,
-                              false, description, false, false, false, &info)
+                              false, description, false, false, &info)
                         .ok());
     const auto& chunk = context.native_metadata->to_thrift().row_groups[0].columns[0];
     std::shared_ptr<ParquetColumnCrypto> correct;
@@ -1311,6 +1491,34 @@ TEST(ParquetEncryptionTest, IndexAuthenticationBindsModuleRowGroupColumnAndFile)
     ASSERT_TRUE(other_file.close().ok());
 }
 
+// Both loaders must reject incomplete authenticated maps before they can prune rows.
+TEST(ParquetEncryptionTest, EncryptedIndexesRejectUncoveredDataSuffix) {
+    const auto bytes = encrypted_file();
+    auto info = parameters();
+    for (bool offset_only : {false, true}) {
+        SCOPED_TRACE(offset_only);
+        auto file = std::make_shared<EncryptionMemoryReader>(bytes);
+        ParquetFileContext context;
+        io::FileDescription description;
+        ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
+        auto metadata = context.native_metadata->to_thrift();
+        auto& chunk = metadata.row_groups[0].columns[0].meta_data;
+        // An index ending before its owning chunk can omit a data page. Its authenticated
+        // ordinals cannot authorize pruning, even when every listed location is in bounds.
+        chunk.__set_total_compressed_size(chunk.total_compressed_size + 1);
+        auto invalid_metadata = std::make_unique<NativeParquetMetadata>(
+                std::move(metadata), 0, context.native_metadata->encryption());
+        context.native_metadata = invalid_metadata.get();
+        std::unordered_map<int, NativeParquetPageIndex> pages;
+        std::unordered_map<int, tparquet::OffsetIndex> offsets;
+        const auto status = offset_only ? context.load_native_offset_indexes(0, {0}, &offsets)
+                                        : context.load_native_page_indexes(0, {0}, &pages);
+        EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+        EXPECT_NE(status.to_string().find("[INVALID_INDEX]"), std::string::npos) << status;
+        ASSERT_TRUE(context.close().ok());
+    }
+}
+
 TEST(ParquetEncryptionTest, EncryptedIndexRangesRejectInvalidOffsetsBeforeIo) {
     auto bytes = encrypted_file();
     auto info = parameters();
@@ -1318,8 +1526,7 @@ TEST(ParquetEncryptionTest, EncryptedIndexRangesRejectInvalidOffsetsBeforeIo) {
         auto file = std::make_shared<EncryptionMemoryReader>(bytes);
         ParquetFileContext context;
         io::FileDescription description;
-        ASSERT_TRUE(
-                context.open(file, nullptr, false, description, false, false, false, &info).ok());
+        ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
         auto metadata = context.native_metadata->to_thrift();
         metadata.row_groups[0].columns[0].__set_offset_index_offset(-1);
         auto crypto = context.native_metadata->encryption();
@@ -1343,7 +1550,7 @@ TEST(ParquetEncryptionTest, EncryptedBloomAuthenticationAndLengthFailuresPropaga
     ParquetFileContext base;
     io::FileDescription description;
     ASSERT_TRUE(base.open(std::make_shared<EncryptionMemoryReader>(original), nullptr, false,
-                          description, false, false, false, &info)
+                          description, false, false, &info)
                         .ok());
     const auto& metadata = base.native_metadata->to_thrift().row_groups[0].columns[0].meta_data;
     ASSERT_TRUE(metadata.__isset.bloom_filter_offset);
@@ -1363,7 +1570,7 @@ TEST(ParquetEncryptionTest, EncryptedBloomAuthenticationAndLengthFailuresPropaga
         }
         ParquetFileContext context;
         ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
-                                 description, false, false, false, &info)
+                                 description, false, false, &info)
                             .ok());
         std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
         ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
@@ -1394,7 +1601,7 @@ TEST(ParquetEncryptionTest, EncryptedIndexAuthenticationFailureIsNotOptional) {
     io::FileDescription description;
     ASSERT_TRUE(original_context
                         .open(std::make_shared<EncryptionMemoryReader>(original), nullptr, false,
-                              description, false, false, false, &info)
+                              description, false, false, &info)
                         .ok());
     const auto chunk = original_context.native_metadata->to_thrift().row_groups[0].columns[0];
     for (bool column : {false, true}) {
@@ -1404,7 +1611,7 @@ TEST(ParquetEncryptionTest, EncryptedIndexAuthenticationFailureIsNotOptional) {
         bytes.at(offset + length - 1) ^= 1;
         ParquetFileContext context;
         ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
-                                 description, false, false, false, &info)
+                                 description, false, false, &info)
                             .ok());
         std::unordered_map<int, NativeParquetPageIndex> pages;
         auto status = context.load_native_page_indexes(0, {0}, &pages);
@@ -1464,7 +1671,7 @@ void verify_large_index_block(bool encrypted) {
     auto info = parameters();
     ParquetFileContext context;
     io::FileDescription description;
-    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, false,
+    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false,
                              encrypted ? &info : nullptr)
                         .ok());
     const auto& chunks = context.native_metadata->to_thrift().row_groups[0].columns;
@@ -1517,7 +1724,7 @@ TEST(ParquetEncryptionTest, ManyPageEncryptedIndexesFitNativeContainerBudget) {
     auto info = parameters();
     ParquetFileContext context;
     io::FileDescription description;
-    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, false, &info).ok());
+    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
     for (int group = 0; group < 2; ++group) {
         std::unordered_map<int, NativeParquetPageIndex> indexes;
         const auto status = context.load_native_page_indexes(group, {0}, &indexes);
@@ -1573,7 +1780,7 @@ void verify_encrypted_histogram(int16_t max_definition_level, int32_t pages) {
     auto info = parameters();
     ParquetFileContext context;
     io::FileDescription description;
-    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, false, &info).ok());
+    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
     std::unordered_map<int, NativeParquetPageIndex> indexes;
     const auto status = context.load_native_page_indexes(0, {0}, &indexes);
     ASSERT_TRUE(status.ok()) << status;
@@ -1644,8 +1851,7 @@ TEST(ParquetEncryptionTest, EncryptedIndexesLoadAndIndexedReadsKeepPhysicalPageO
             auto info = parameters();
             ParquetFileContext context;
             io::FileDescription description;
-            ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, false, &info)
-                                .ok());
+            ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
             std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
             ASSERT_TRUE(
                     build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
@@ -1662,7 +1868,7 @@ TEST(ParquetEncryptionTest, LevelsOnlyReaderDecryptsNullableNestedShape) {
     auto info = parameters(KEY, "0123456789abcdef");
     ParquetFileContext context;
     io::FileDescription description;
-    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, false, &info).ok());
+    ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
     std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
     ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
     std::unique_ptr<CountColumnReader> reader;
@@ -1693,7 +1899,7 @@ TEST(ParquetEncryptionTest, PhysicalReaderAcceptsParametersWithoutOpeningSqlAdmi
     description->path = path;
     description->file_size = bytes.size();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    ParquetReader reader(properties, description, nullptr, nullptr, std::nullopt, false, false,
+    ParquetReader reader(properties, description, nullptr, nullptr, std::nullopt, false,
                          std::nullopt, false, nullptr, parameters());
     ASSERT_TRUE(reader.init(&state).ok());
     auto request = std::make_shared<FileScanRequest>();
@@ -1716,14 +1922,13 @@ TEST(ParquetEncryptionTest, PhysicalReaderAcceptsParametersWithoutOpeningSqlAdmi
     EXPECT_EQ(total, 8);
     ASSERT_TRUE(reader.close().ok());
 }
-TEST(ParquetEncryptionTest, PlaintextFooterEncryptionIsExplicitlyUnsupported) {
+TEST(ParquetEncryptionTest, PlaintextFooterEncryptionStillRequiresAKey) {
     auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V1, KEY, true);
     ParquetFileContext context;
     io::FileDescription description;
     auto status = context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
                                description);
-    EXPECT_NE(status.to_string().find("[PLAINTEXT_FOOTER_UNSUPPORTED]"), std::string::npos)
-            << status;
+    EXPECT_NE(status.to_string().find("[MISSING_KEY]"), std::string::npos) << status;
 }
 
 TEST(ParquetEncryptionTest, WrongNonemptyFileAadFailsAuthentication) {
@@ -1771,7 +1976,7 @@ TEST(ParquetEncryptionTest, AuthenticationBindsHeadersToModulesAndPhysicalOrdina
     ParquetFileContext context;
     io::FileDescription description;
     ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
-                             description, false, false, false, &info)
+                             description, false, false, &info)
                         .ok());
     const auto& column = context.native_metadata->to_thrift().row_groups[0].columns[0];
     size_t offset = column.meta_data.data_page_offset;
@@ -1808,7 +2013,7 @@ TEST(ParquetEncryptionTest, DependencyBundleMustBeRebuiltForDecryption) {
     ParquetFileContext context;
     io::FileDescription description;
     auto info = parameters(KEY, "0123456789abcdef");
-    auto status = context.open(file, nullptr, false, description, false, false, false, &info);
+    auto status = context.open(file, nullptr, false, description, false, false, &info);
     EXPECT_NE(status.to_string().find("[PME_DEPENDENCY_UNAVAILABLE]"), std::string::npos) << status;
 }
 #endif

@@ -31,9 +31,6 @@
 #include <deque>
 #include <mutex>
 #include <thread>
-#ifdef BE_TEST
-#include <atomic>
-#endif
 
 #include "common/logging.h"
 #include "runtime/thread_context.h"
@@ -48,17 +45,18 @@ static constexpr std::chrono::milliseconds PROCESS_TERMINATE_TIMEOUT {1000};
 static constexpr std::chrono::milliseconds BACKGROUND_REAP_INTERVAL {1000};
 
 #ifdef BE_TEST
-static std::atomic<int> FORCED_CHILD_EXIT_TIMEOUTS {0};
+// The waits that force_child_exit_timeouts_for_test() turns into timeouts are the calling
+// thread's. The background reaper waits on a thread of its own for the pids it owns: with one
+// count for the whole process, a pid an earlier test had left to the reaper made the reaper take
+// a timeout forced for a test's own shutdown() or fork(), whose child then really exited.
+static thread_local int forced_child_exit_timeouts = 0;
 
 static bool consume_forced_child_exit_timeout() {
-    int remaining = FORCED_CHILD_EXIT_TIMEOUTS.load(std::memory_order_relaxed);
-    while (remaining > 0) {
-        if (FORCED_CHILD_EXIT_TIMEOUTS.compare_exchange_weak(remaining, remaining - 1,
-                                                             std::memory_order_relaxed)) {
-            return true;
-        }
+    if (forced_child_exit_timeouts == 0) {
+        return false;
     }
-    return false;
+    --forced_child_exit_timeouts;
+    return true;
 }
 #endif
 
@@ -153,7 +151,7 @@ bool PythonUDFProcess::wait_background_reaped_for_test(pid_t pid,
 }
 
 void PythonUDFProcess::force_child_exit_timeouts_for_test(int count) {
-    FORCED_CHILD_EXIT_TIMEOUTS.store(count, std::memory_order_relaxed);
+    forced_child_exit_timeouts = count;
 }
 #endif
 

@@ -31,7 +31,19 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.index.ConnectorIndex;
+import org.apache.doris.connector.spi.index.ConnectorIndexOps;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
+import org.apache.doris.datasource.infoschema.ExternalMysqlDatabase;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -41,15 +53,20 @@ import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.List;
 
 /**
  * show index command
  */
 public class ShowIndexCommand extends ShowCommand {
+    /** The width of the Properties column, in bytes. */
+    private static final int MAX_PROPERTIES_BYTES = 400;
     private static final ShowResultSetMetaData META_DATA =
             ShowResultSetMetaData.builder()
                     .addColumn(new Column("Table", ScalarType.createVarchar(128)))
@@ -135,12 +152,76 @@ public class ShowIndexCommand extends ShowCommand {
     private ShowResultSet handleShowIndex(ConnectContext ctx, StmtExecutor executor) throws Exception {
         analyze(ctx);
 
-        DatabaseIf db = Env.getCurrentEnv().getCatalogMgr()
-                .getCatalogOrAnalysisException(tableNameInfo.getCtl())
-                .getDbOrAnalysisException(tableNameInfo.getDb());
+        CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr()
+                .getCatalogOrAnalysisException(tableNameInfo.getCtl());
+        DatabaseIf db = catalog.getDbOrAnalysisException(tableNameInfo.getDb());
         boolean mysqlCompatible = ctx.getSessionVariable().enableMysqlCompatibleIndexMetadata();
         List<List<String>> rows = mysqlCompatible ? mysqlCompatibleRows(db) : legacyRows(db);
+        rows.addAll(connectorIndexRows(catalog, db, mysqlCompatible));
         return new ShowResultSet(getMetaData(), rows);
+    }
+
+    /**
+     * The indexes the connector of a plugin catalog lists for the table ({@link ConnectorIndexOps}), one row per
+     * column of each index in either layout; none for a catalog whose metadata does not list indexes, which shows
+     * only the rows above and is not asked to look the table up.
+     */
+    private List<List<String>> connectorIndexRows(CatalogIf<?> catalog, DatabaseIf<?> db, boolean mysqlCompatible)
+            throws AnalysisException {
+        // External catalogs expose Doris-owned system databases alongside their connector databases.
+        if (!(catalog instanceof PluginDrivenExternalCatalog)
+                || db instanceof ExternalInfoSchemaDatabase || db instanceof ExternalMysqlDatabase) {
+            return Collections.emptyList();
+        }
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        ConnectorSession session = pluginCatalog.buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, pluginCatalog.getConnector());
+        if (!(metadata instanceof ConnectorIndexOps)) {
+            return Collections.emptyList();
+        }
+        TableIf table = db.getTableOrAnalysisException(tableNameInfo.getTbl());
+        Preconditions.checkState(table instanceof PluginDrivenExternalTable,
+                "plugin catalog %s returned a %s", catalog.getName(), table.getClass().getName());
+        PluginDrivenExternalTable pluginTable = (PluginDrivenExternalTable) table;
+        PluginDrivenExternalTable.MetadataRead read = pluginTable.observeConnectorMetadata(session, metadata);
+        ConnectorTableHandle handle = pluginTable.resolveConnectorTableHandle(session, metadata)
+                .orElseThrow(() -> new AnalysisException("Table '" + tableNameInfo.getDb() + "."
+                        + tableNameInfo.getTbl() + "' does not exist"));
+        List<ConnectorIndex> indexes;
+        try {
+            indexes = read.execute(() -> ((ConnectorIndexOps) metadata).listIndexes(session, handle));
+        } catch (DorisConnectorException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        return buildConnectorIndexRows(mysqlCompatible ? table.getDisplayName() : table.getName(), indexes,
+                mysqlCompatible);
+    }
+
+    @VisibleForTesting
+    static List<List<String>> buildConnectorIndexRows(String tableName, List<ConnectorIndex> indexes,
+            boolean mysqlCompatible) throws AnalysisException {
+        List<List<String>> rows = Lists.newArrayList();
+        for (ConnectorIndex index : indexes) {
+            if (index.getProperties().getBytes(StandardCharsets.UTF_8).length > MAX_PROPERTIES_BYTES) {
+                throw new AnalysisException("Index '" + index.getName() + "' of table '" + tableName
+                        + "' has properties longer than " + MAX_PROPERTIES_BYTES + " bytes");
+            }
+            List<String> columns = index.getColumns();
+            for (int i = 0; i < columns.size(); i++) {
+                String seqInIndex = String.valueOf(i + 1);
+                if (mysqlCompatible) {
+                    // Nothing says the index is unique, ordered or of known cardinality, and the connector does not
+                    // report the column's nullability: those cells are NULL, as MySQL reports what does not apply.
+                    rows.add(Lists.newArrayList(tableName, "1", index.getName(), seqInIndex, columns.get(i), null,
+                            null, null, null, null, index.getIndexType(), "", "", "YES", null,
+                            index.getProperties()));
+                } else {
+                    rows.add(Lists.newArrayList(tableName, "", index.getName(), seqInIndex, columns.get(i), "", "",
+                            "", "", "", index.getIndexType(), "", index.getProperties()));
+                }
+            }
+        }
+        return rows;
     }
 
     /**

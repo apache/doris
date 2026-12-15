@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -539,11 +540,18 @@ Status ColumnReader::create(const ColumnReaderOptions& opts, const ColumnMetaPB&
 
 ColumnReader::ColumnReader() = default;
 
+ColumnReader::ColumnReader(FieldType type, FieldType item_type)
+        : _meta_type(type), _meta_children_column_type(item_type), _type(type) {}
+
 ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                            uint64_t num_rows, io::FileReaderSPtr file_reader)
         : _use_index_page_cache(!config::disable_storage_page_cache),
           _opts(opts),
           _num_rows(num_rows),
+          // The protobuf UID is unsigned and represents the invalid -1 UID as UINT32_MAX.
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1)
+                                  ? meta.raw_data_bytes()
+                                  : 0),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(DictEncodingType::UNKNOWN_DICT_ENCODING) {
     _meta_length = meta.length();
@@ -558,6 +566,23 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
 }
 
 ColumnReader::~ColumnReader() = default;
+
+Status ColumnReader::healthy_status() const {
+    RETURN_IF_ERROR(_healthy_status.status());
+    // Child ownership is fixed before publication. Array/Map metadata can have
+    // an unused nullable-helper slot, so only inspect populated child slots.
+    for (const auto& reader : _sub_readers) {
+        if (reader != nullptr) {
+            RETURN_IF_ERROR(reader->healthy_status());
+        }
+    }
+    // Index readers, unlike column children, are added lazily under this lock.
+    std::shared_lock lock(_load_index_lock);
+    for (const auto& [id, reader] : _index_readers) {
+        RETURN_IF_ERROR(reader->healthy_status());
+    }
+    return Status::OK();
+}
 
 int64_t ColumnReader::get_metadata_size() const {
     return sizeof(ColumnReader) + (_segment_zone_map ? _segment_zone_map->ByteSizeLong() : 0);
@@ -678,6 +703,34 @@ Status ColumnReader::new_index_iterator(const std::shared_ptr<IndexFileReader>& 
         }
     }
     return Status::OK();
+}
+
+Status ConstantColumnReader::new_index_iterator(
+        const std::shared_ptr<IndexFileReader>& index_file_reader, const TabletIndex* index_meta,
+        const std::string& rowset_id, uint32_t segment_id, size_t rows_of_segment,
+        std::unique_ptr<IndexIterator>* iterator) {
+    // BUILD INDEX can write an inverted index for a default column without writing column pages.
+    // A call without an index meta, e.g. new_index_iterator(nullptr, nullptr, ...), asks for no
+    // index and gets no iterator.
+    if (index_meta == nullptr || !index_meta->is_inverted_index()) {
+        return Status::OK();
+    }
+    // Before BUILD INDEX, the segment may have no index container at all.
+    auto status = index_file_reader->init(config::inverted_index_read_buffer_size);
+    if (status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>() ||
+        status.is<ErrorCode::INVERTED_INDEX_BYPASS>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(status);
+
+    // A container created for another column can exist before this index is built.
+    bool exists = false;
+    RETURN_IF_ERROR(index_file_reader->index_file_exist(index_meta, &exists));
+    if (!exists) {
+        return Status::OK();
+    }
+    return ColumnReader::new_index_iterator(index_file_reader, index_meta, rowset_id, segment_id,
+                                            rows_of_segment, iterator);
 }
 
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
@@ -888,14 +941,19 @@ Status ColumnReader::_load_ordinal_index(bool use_page_cache, bool kept_in_memor
     if (!_ordinal_index) {
         return Status::InternalError("ordinal_index not inited");
     }
-    return _ordinal_index->load(use_page_cache, kept_in_memory, iter_opts.stats, &iter_opts.io_ctx);
+    return _load_with_health_check([&] {
+        return _ordinal_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
+                                    &iter_opts.io_ctx);
+    });
 }
 
 Status ColumnReader::_load_zone_map_index(bool use_page_cache, bool kept_in_memory,
                                           const ColumnIteratorOptions& iter_opts) {
     if (_zone_map_index != nullptr) {
-        return _zone_map_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
-                                     &iter_opts.io_ctx);
+        return _load_with_health_check([&] {
+            return _zone_map_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
+                                         &iter_opts.io_ctx);
+        });
     }
     return Status::OK();
 }
@@ -974,7 +1032,7 @@ Status ColumnReader::_load_index(const std::shared_ptr<IndexFileReader>& index_f
     if (index_file_reader->get_storage_format() == InvertedIndexStorageFormatPB::SNII) {
         // Mirrors the writer-side split in IndexColumnWriter::create: text is
         // served by the SPIMI reader, numerics by the SNII-native BKD.
-        if (is_string_type(type)) {
+        if (is_string_type(type) || index_meta->is_variant_values_index()) {
             auto reader_type = should_analyzer ? InvertedIndexReaderType::FULLTEXT
                                                : InvertedIndexReaderType::STRING_TYPE;
             index_reader = SniiIndexReader::create_shared(
@@ -987,6 +1045,11 @@ Status ColumnReader::_load_index(const std::shared_ptr<IndexFileReader>& index_f
                     "SNII inverted index storage format does not support index type {}", type);
         }
         _index_readers[index_meta->index_id()] = index_reader;
+        return Status::OK();
+    }
+
+    // Only SNII segments store values indexes.
+    if (index_meta->is_variant_values_index()) {
         return Status::OK();
     }
 
@@ -1038,8 +1101,10 @@ bool ColumnReader::has_bloom_filter_index(bool ngram) const {
 Status ColumnReader::_load_bloom_filter_index(bool use_page_cache, bool kept_in_memory,
                                               const ColumnIteratorOptions& iter_opts) {
     if (_bloom_filter_index != nullptr) {
-        return _bloom_filter_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
-                                         &iter_opts.io_ctx);
+        return _load_with_health_check([&] {
+            return _bloom_filter_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
+                                             &iter_opts.io_ctx);
+        });
     }
     return Status::OK();
 }
@@ -1058,8 +1123,9 @@ Status ColumnReader::get_ordinal_index_reader(OrdinalIndexReader*& reader,
                                               OlapReaderStatistics* index_load_stats) {
     CHECK(_ordinal_index) << fmt::format("ordinal index is null for column reader of type {}",
                                          std::to_string(int(_meta_type)));
-    RETURN_IF_ERROR(
-            _ordinal_index->load(_use_index_page_cache, _opts.kept_in_memory, index_load_stats));
+    RETURN_IF_ERROR(_load_with_health_check([&] {
+        return _ordinal_index->load(_use_index_page_cache, _opts.kept_in_memory, index_load_stats);
+    }));
     reader = _ordinal_index.get();
     return Status::OK();
 }
@@ -1069,12 +1135,18 @@ Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColu
 }
 
 Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column,
-                                  const StorageReadOptions* opt, bool enable_read_ahead) {
+                                  const StorageReadOptions* opt) {
     if (is_empty()) {
         *iterator = std::make_unique<EmptyFileColumnIterator>();
         return Status::OK();
     }
     if (is_scalar_type(_meta_type)) {
+        // Recursive child factories have no read options. Only a top-level scan's bound
+        // file binding selects read-ahead; point reads retain ordinary iterators.
+        const bool enable_read_ahead =
+                opt != nullptr && opt->file_read_ahead != nullptr &&
+                opt->io_ctx.reader_type == ReaderType::READER_QUERY &&
+                (tablet_column == nullptr || !tablet_column->is_extracted_column());
         if (is_string_type(_meta_type)) {
             if (enable_read_ahead) {
                 *iterator = std::make_unique<ReadAheadStringColumnIterator>(shared_from_this());

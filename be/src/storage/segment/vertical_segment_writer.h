@@ -153,6 +153,7 @@ public:
     // its index sections, and the key indexes if it holds the key columns. Ends
     // with clear(), so the next init() can follow.
     Status finalize_columns(uint64_t* index_size);
+    std::string variant_desc_fingerprint() const;
     // Ends the segment, once every group is in.
     Status finalize_footer(uint64_t* segment_file_size,
                            SegmentIndexFileCacheInfo* index_file_cache_info = nullptr);
@@ -250,6 +251,7 @@ private:
 
     SegmentFooterPB _footer;
     SegmentIndexFileCacheInfo _index_file_cache_info;
+    uint64_t _inline_index_bytes = 0;
     size_t _num_short_key_columns;
 
     std::unique_ptr<ShortKeyIndexBuilder> _short_key_index_builder;

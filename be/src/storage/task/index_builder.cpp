@@ -17,6 +17,7 @@
 
 #include "storage/task/index_builder.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <mutex>
@@ -49,6 +50,18 @@
 #include "util/trace.h"
 
 namespace doris {
+
+namespace {
+
+int32_t index_column_ordinal(const TabletSchema& schema, const TOlapTableIndex& index) {
+    // A dropped and re-added column can have the same name with a different unique ID.
+    if (!index.column_unique_ids.empty() && index.column_unique_ids[0] >= 0) {
+        return schema.field_index(index.column_unique_ids[0]);
+    }
+    return schema.field_index(index.columns[0]);
+}
+
+} // namespace
 
 IndexBuilder::IndexBuilder(StorageEngine& engine, TabletSharedPtr tablet,
                            const std::vector<TColumn>& columns,
@@ -182,18 +195,12 @@ Status IndexBuilder::update_inverted_index_info() {
             for (const auto& t_inverted_index : _alter_inverted_indexes) {
                 DCHECK_EQ(t_inverted_index.columns.size(), 1);
                 auto column_name = t_inverted_index.columns[0];
-                auto column_idx = output_rs_tablet_schema->field_index(column_name);
+                auto column_idx = index_column_ordinal(*output_rs_tablet_schema, t_inverted_index);
                 if (column_idx < 0) {
-                    if (!t_inverted_index.column_unique_ids.empty()) {
-                        auto column_unique_id = t_inverted_index.column_unique_ids[0];
-                        column_idx = output_rs_tablet_schema->field_index(column_unique_id);
-                    }
-                    if (column_idx < 0) {
-                        LOG(WARNING) << "referenced column was missing. "
-                                     << "[column=" << column_name
-                                     << " referenced_column=" << column_idx << "]";
-                        continue;
-                    }
+                    LOG(WARNING) << "referenced column was missing. "
+                                 << "[column=" << column_name << " referenced_column=" << column_idx
+                                 << "]";
+                    continue;
                 }
                 auto column = output_rs_tablet_schema->column(column_idx);
 
@@ -260,20 +267,33 @@ Status IndexBuilder::update_inverted_index_info() {
                 }
             })
         } else {
-            // base on input rowset's tablet_schema to build
-            // output rowset's tablet_schema which only add
-            // the indexes specified in this build index request
-            for (auto t_inverted_index : _alter_inverted_indexes) {
-                TabletIndex index;
-                index.init_from_thrift(t_inverted_index, *input_rs_tablet_schema);
-                auto column_uid = index.col_unique_ids()[0];
-                if (column_uid < 0) {
+            for (const auto& t_inverted_index : _alter_inverted_indexes) {
+                auto column_idx = index_column_ordinal(*output_rs_tablet_schema, t_inverted_index);
+                // A light ADD COLUMN leaves old segments without column pages. Add the task's
+                // column definition so the segment reader supplies its default to the index writer.
+                // Only a table with column unique IDs allows a light ADD COLUMN. A missing column
+                // with unique ID -1, e.g. one the schema never had, takes the skip path below.
+                if (column_idx < 0 && t_inverted_index.index_type == TIndexType::INVERTED &&
+                    !t_inverted_index.column_unique_ids.empty() &&
+                    t_inverted_index.column_unique_ids[0] >= 0) {
+                    const auto column_uid = t_inverted_index.column_unique_ids[0];
+                    // The task schema is the table's base schema, which holds every indexed column.
+                    const auto column =
+                            std::ranges::find(_columns, column_uid, &TColumn::col_unique_id);
+                    DORIS_CHECK(column != _columns.end());
+                    output_rs_tablet_schema->append_column(TabletColumn(*column));
+                    column_idx = output_rs_tablet_schema->field_index(column_uid);
+                }
+                if (column_idx < 0) {
                     LOG(WARNING) << "referenced column was missing. "
                                  << "[column=" << t_inverted_index.columns[0]
-                                 << " referenced_column=" << column_uid << "]";
+                                 << " referenced_column=" << column_idx << "]";
                     continue;
                 }
-                const TabletColumn& col = output_rs_tablet_schema->column_by_uid(column_uid);
+                const TabletColumn& col = output_rs_tablet_schema->column(column_idx);
+                const auto column_uid = col.unique_id();
+                TabletIndex index;
+                index.init_from_thrift(t_inverted_index, std::vector<int32_t> {column_uid});
 
                 // inverted index
                 auto exist_indexs = output_rs_tablet_schema->inverted_indexs(col);
@@ -618,19 +638,12 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                 DCHECK_EQ(inverted_index.columns.size(), 1);
                 auto index_id = inverted_index.index_id;
                 auto column_name = inverted_index.columns[0];
-                auto column_idx = output_rowset_schema->field_index(column_name);
+                auto column_idx = index_column_ordinal(*output_rowset_schema, inverted_index);
                 if (column_idx < 0) {
-                    if (inverted_index.__isset.column_unique_ids &&
-                        !inverted_index.column_unique_ids.empty()) {
-                        column_idx = output_rowset_schema->field_index(
-                                inverted_index.column_unique_ids[0]);
-                    }
-                    if (column_idx < 0) {
-                        LOG(WARNING) << "referenced column was missing. "
-                                     << "[column=" << column_name
-                                     << " referenced_column=" << column_idx << "]";
-                        continue;
-                    }
+                    LOG(WARNING) << "referenced column was missing. "
+                                 << "[column=" << column_name << " referenced_column=" << column_idx
+                                 << "]";
+                    continue;
                 }
                 auto column = output_rowset_schema->column(column_idx);
                 // variant column is not support for building index
@@ -724,6 +737,7 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                 // create iterator for each segment
                 OlapReaderStatistics stats;
                 StorageReadOptions read_options(stats);
+                read_options.skip_index_iterators = true;
                 auto schema = std::make_shared<ReadSchema>(project_columns_by_ordinal(
                         output_rowset_schema->columns(), return_columns));
                 std::unique_ptr<RowwiseIterator> iter;
@@ -936,7 +950,11 @@ Status IndexBuilder::_build_snii_indexes_for_segment(const TabletSchemaSPtr& out
         const int32_t column_idx = output_rowset_schema->field_index(col_unique_id);
         DORIS_CHECK_GE(column_idx, 0);
         const TabletColumn& column = output_rowset_schema->column(column_idx);
-        DORIS_CHECK(segment_v2::IndexColumnWriter::check_support_inverted_index(column));
+        if (!segment_v2::IndexColumnWriter::check_support_inverted_index(column)) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, false>(
+                    "Generic index builder does not support column {} of type {}", column.name(),
+                    TabletColumn::get_string_by_field_type(column.type()));
+        }
         return_columns.emplace_back(column_idx);
         std::vector<std::pair<int64_t, int64_t>> signs;
         for (const TabletIndex* index_meta : index_metas) {
@@ -961,6 +979,7 @@ Status IndexBuilder::_build_snii_indexes_for_segment(const TabletSchemaSPtr& out
 
     OlapReaderStatistics stats;
     StorageReadOptions read_options(stats);
+    read_options.skip_index_iterators = true;
     auto schema = std::make_shared<ReadSchema>(
             project_columns_by_ordinal(output_rowset_schema->columns(), return_columns));
     std::unique_ptr<RowwiseIterator> iter;
@@ -1026,7 +1045,7 @@ Status IndexBuilder::_write_inverted_index_data(TabletSchemaSPtr tablet_schema, 
         auto inverted_index = _alter_inverted_indexes[i];
         auto index_id = inverted_index.index_id;
         auto column_name = inverted_index.columns[0];
-        auto column_idx = tablet_schema->field_index(column_name);
+        auto column_idx = index_column_ordinal(*tablet_schema, inverted_index);
         DBUG_EXECUTE_IF("IndexBuilder::_write_inverted_index_data_column_idx_is_negative",
                         { column_idx = -1; })
         if (column_idx < 0) {
@@ -1229,8 +1248,8 @@ Status IndexBuilder::do_build_inverted_index() {
     }
 
     DCHECK(!_alter_index_ids.empty());
-    _input_rowsets =
-            _tablet->pick_candidate_rowsets_to_build_inverted_index(_alter_index_ids, _is_drop_op);
+    _input_rowsets = DORIS_TRY(
+            _tablet->pick_candidate_rowsets_to_build_inverted_index(_alter_index_ids, _is_drop_op));
     if (_input_rowsets.empty()) {
         LOG(INFO) << "_input_rowsets is empty";
         return Status::OK();

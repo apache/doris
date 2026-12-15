@@ -17,32 +17,46 @@
 
 package org.apache.doris.datasource.split;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VarAttrDef;
+import org.apache.doris.rpc.NativeFileEncryptionSupport;
+import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TExternalScanRange;
+import org.apache.doris.thrift.TFetchSplitBatchRequest;
+import org.apache.doris.thrift.TFetchSplitBatchResult;
 import org.apache.doris.thrift.TFileEncryptionInfo;
+import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TIcebergFileDesc;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
+import org.apache.thrift.TBase;
+import org.apache.thrift.protocol.TBinaryProtocol;
+import org.apache.thrift.transport.TIOStreamTransport;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.OutputStream;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
 import java.time.Duration;
@@ -63,6 +77,131 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class SplitSourceTest {
+    @Test
+    void largeMetadataHasByteBackpressureAndBoundedLosslessFetches() throws Exception {
+        Backend target = Mockito.mock(Backend.class);
+        SplitAssignment owner = new SplitAssignment(Mockito.mock(FederationBackendPolicy.class),
+                Mockito.mock(SplitGenerator.class), Mockito.mock(SplitToScanRange.class),
+                Collections.emptyMap(), Collections.emptyList(), true, 8, 1024);
+        SplitAssignment.AssignmentQueue queue = owner.getAssignedSplits(target);
+        String payload = "A".repeat(3 << 20);
+        List<TScanRangeLocations> input = new ArrayList<>();
+        for (int index = 0; index < 40; index++) {
+            TFileRangeDesc file = new TFileRangeDesc().setPath("metadata-" + index)
+                    .setFormatType(TFileFormatType.FORMAT_JNI).setTableFormatParams(
+                            new TTableFormatFileDesc().setIcebergParams(
+                                    new TIcebergFileDesc().setSerializedSplit(payload)));
+            input.add(new TScanRangeLocations().setLocations(Collections.emptyList()).setScanRange(
+                    new TScanRange().setExtScanRange(new TExternalScanRange().setFileScanRange(
+                            new TFileScanRange().setRanges(new ArrayList<>(List.of(file)))))));
+        }
+        CountDownLatch offered = new CountDownLatch(1);
+        AtomicInteger firstOffer = new AtomicInteger();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> producer = executor.submit(() -> {
+                try {
+                    int offset = queue.offer(input, 0);
+                    firstOffer.set(offset);
+                    offered.countDown();
+                    while (offset < input.size() && owner.needMoreSplit()) {
+                        offset += queue.offer(input, offset, 100, TimeUnit.MILLISECONDS);
+                    }
+                    owner.finishSchedule();
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(failure);
+                }
+            });
+            Assertions.assertTrue(offered.await(10, TimeUnit.SECONDS));
+            SplitSource source = new SplitSource(target, owner, 5000, 64);
+            List<String> paths = new ArrayList<>();
+            for (List<TScanRangeLocations> batch = source.getNextBatch(1000); !batch.isEmpty();
+                    batch = source.getNextBatch(1000)) {
+                Assertions.assertTrue(wireBytes(new TFetchSplitBatchResult().setSplits(batch)) < (8L << 20),
+                        "Individually valid metadata tasks must not combine into an oversized RPC");
+                for (TScanRangeLocations location : batch) {
+                    location.getScanRange().getExtScanRange().getFileScanRange().getRanges()
+                            .forEach(file -> paths.add(file.getPath()));
+                }
+            }
+            producer.get(10, TimeUnit.SECONDS);
+            Assertions.assertTrue(firstOffer.get() < input.size(),
+                    "Count-only queues can retain gigabytes of individually bounded metadata rows");
+            Assertions.assertEquals(java.util.stream.IntStream.range(0, 40)
+                    .mapToObj(index -> "metadata-" + index).collect(java.util.stream.Collectors.toList()), paths);
+        } finally {
+            owner.stop();
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void byteBackpressureResumesAndObservesTerminalCallbacks(boolean fail) throws Exception {
+        TScanRangeLocations large = ranges.get(0).deepCopy();
+        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                .setPath("A".repeat(9 << 20));
+        List<TScanRangeLocations> batch = Collections.nCopies(4, large);
+        Assertions.assertEquals(3, assignment.offerBatch(backend, batch, 0, () -> { }));
+        Assertions.assertTrue(assignment.getAssignedSplits(backend).remainingCapacity() > 0);
+        Assertions.assertEquals(0, assignment.offerBatch(backend, batch, 3, () -> {
+            if (fail) {
+                assignment.setException(new UserException("byte-limited producer failure"));
+            } else {
+                assignment.stop();
+            }
+        }));
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        if (fail) {
+            UserException error = Assertions.assertThrows(UserException.class, () -> source.getNextBatch(1000));
+            Assertions.assertTrue(error.getMessage().contains("byte-limited producer failure"));
+        } else {
+            Assertions.assertTrue(source.getNextBatch(1000).isEmpty());
+            Assertions.assertTrue(source.getNextBatch(1000).isEmpty());
+        }
+    }
+
+    @Test
+    void oversizedSingleRangeFailsBeforeEnteringTheQueue() throws Exception {
+        TScanRangeLocations large = ranges.get(0).deepCopy();
+        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                .setPath("A".repeat(101 << 20));
+        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> assignment.getAssignedSplits(backend).offer(List.of(large), 0));
+        Assertions.assertTrue(failure.getMessage().contains("SCAN_RANGE_TOO_LARGE"));
+    }
+
+    @Test
+    void existingLargeSingleRangeIsSentAloneWithoutBlockingTheNextRange() throws Exception {
+        TScanRangeLocations large = ranges.get(0).deepCopy();
+        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                .setPath("A".repeat(9 << 20));
+        assignment.getAssignedSplits(backend).offer(List.of(large, ranges.get(1)), 0);
+        assignment.finishSchedule();
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        Assertions.assertEquals(List.of(large), source.getNextBatch(1000));
+        Assertions.assertEquals(List.of(ranges.get(1)), source.getNextBatch(1000));
+        Assertions.assertTrue(source.getNextBatch(1000).isEmpty());
+    }
+
+    private static long wireBytes(TBase<?, ?> value) throws Exception {
+        long[] bytes = {0};
+        value.write(new TBinaryProtocol(new TIOStreamTransport(new OutputStream() {
+            @Override
+            public void write(int value) {
+                bytes[0]++;
+            }
+
+            @Override
+            public void write(byte[] value, int offset, int length) {
+                bytes[0] += length;
+            }
+        })));
+        return bytes[0];
+    }
+
     private Backend backend;
     private SplitAssignment assignment;
     private List<Split> splits;
@@ -258,7 +397,7 @@ public class SplitSourceTest {
         CountDownLatch waiting = new CountDownLatch(1);
         Mockito.doAnswer(invocation -> {
             waiting.countDown();
-            TScanRangeLocations split = (TScanRangeLocations) invocation.callRealMethod();
+            SplitAssignment.QueuedSplit split = (SplitAssignment.QueuedSplit) invocation.callRealMethod();
             if (fail) {
                 assignment.setException(new UserException("awaited split failure"));
             } else {
@@ -441,6 +580,75 @@ public class SplitSourceTest {
         assignment.finishSchedule();
         Assertions.assertEquals(ranges.subList(1, 2), second.getNextBatch(1));
         Assertions.assertTrue(second.getNextBatch(1).isEmpty());
+    }
+
+    @Test
+    void capableBackendReceivesEncryptedSplitsWithoutPerRequestNegotiation() throws Exception {
+        TFileRangeDesc file = ranges.get(0).getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0);
+        file.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);
+        file.setTableFormatParams(new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc()
+                .setEncryptionInfo(new TFileEncryptionInfo().setVersion(1)
+                        .setKey(new byte[16]).setAadPrefix(new byte[0]))));
+        assignment.addToQueue(splits.subList(0, 1));
+        assignment.finishSchedule();
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        SplitSourceManager manager = new SplitSourceManager();
+        manager.registerSplitSource(source);
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSplitSourceManager()).thenReturn(manager);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class);
+                MockedStatic<NativeFileEncryptionSupport> proof = Mockito.mockStatic(NativeFileEncryptionSupport.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            proof.when(() -> NativeFileEncryptionSupport.supported(backend)).thenReturn(true);
+            FrontendServiceImpl frontend = Mockito.mock(FrontendServiceImpl.class, Mockito.CALLS_REAL_METHODS);
+            // A coordinated deployment needs the verified backend capability, not a second RPC version handshake.
+            TFetchSplitBatchResult response = frontend.fetchSplitBatch(new TFetchSplitBatchRequest()
+                    .setSplitSourceId(source.getUniqueId()).setMaxNumSplits(10));
+            Assertions.assertEquals(TStatusCode.OK, response.getStatus().getStatusCode());
+            Assertions.assertEquals(ranges.subList(0, 1), response.getSplits());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dropped", "replaced", "moved"})
+    void encryptedLazySplitsStopWhenBackendRegistrationChanges(String change) throws Exception {
+        for (TScanRangeLocations range : ranges.subList(0, 2)) {
+            TFileRangeDesc file = range.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0);
+            file.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);
+            file.setTableFormatParams(new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc()
+                    .setEncryptionInfo(new TFileEncryptionInfo().setVersion(1)
+                            .setKey(new byte[16]).setAadPrefix(new byte[0]))));
+        }
+        Mockito.when(backend.getId()).thenReturn(42L);
+        TNetworkAddress bound = new TNetworkAddress("192.0.2.1", 8060);
+        Mockito.when(backend.getBrpcAddress()).thenReturn(bound);
+        SystemInfoService service = Mockito.mock(SystemInfoService.class);
+        Mockito.when(service.getBackend(42L)).thenReturn(backend);
+        assignment.addToQueue(splits.subList(0, 2));
+        assignment.finishSchedule();
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class);
+                MockedStatic<NativeFileEncryptionSupport> proof = Mockito.mockStatic(
+                        NativeFileEncryptionSupport.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentSystemInfo).thenReturn(service);
+            proof.when(() -> NativeFileEncryptionSupport.supported(backend)).thenReturn(true);
+            Assertions.assertEquals(ranges.subList(0, 1), source.getNextBatch(1));
+            if (change.equals("dropped")) {
+                Mockito.when(service.getBackend(42L)).thenReturn(null);
+            } else if (change.equals("replaced")) {
+                Backend replacement = Mockito.mock(Backend.class);
+                Mockito.when(replacement.getId()).thenReturn(42L);
+                Mockito.when(replacement.getBrpcAddress()).thenReturn(bound);
+                proof.when(() -> NativeFileEncryptionSupport.supported(replacement)).thenReturn(true);
+                Mockito.when(service.getBackend(42L)).thenReturn(replacement);
+            } else {
+                Mockito.when(backend.getBrpcAddress()).thenReturn(new TNetworkAddress("192.0.2.1", 8061));
+            }
+            UserException error = Assertions.assertThrows(UserException.class, () -> source.getNextBatch(1));
+            Assertions.assertTrue(error.getMessage().contains("READ_UNAVAILABLE"));
+            Assertions.assertSame(error, Assertions.assertThrows(UserException.class, () -> source.getNextBatch(1)));
+            Assertions.assertTrue(assignment.isStop());
+        }
     }
 
     @Test

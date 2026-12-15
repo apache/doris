@@ -26,6 +26,7 @@
 #include "storage/tablet/base_tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/time.h"
 
 namespace doris {
@@ -116,7 +117,7 @@ void collect_at(ActiveTabletCollector& collector, const std::shared_ptr<BaseTabl
 // tablet must not be crowded out by query traffic.
 TEST(ActiveTabletStatsTest, TakesIndependentTopListsByRate) {
     const auto old_cap = config::report_active_tablet_max_num;
-    config::report_active_tablet_max_num = 1;
+    test::set_config(config::report_active_tablet_max_num, 1);
 
     // Same shape as the report walk: one start(), then one collect() per tablet.
     auto slow_query = make_baselined_tablet(1, kNowMs - 10 * kReportIntervalMs);
@@ -134,7 +135,7 @@ TEST(ActiveTabletStatsTest, TakesIndependentTopListsByRate) {
         collector.collect(tablet);
     }
     collector.take_top_n();
-    config::report_active_tablet_max_num = old_cap;
+    test::set_config(config::report_active_tablet_max_num, old_cap);
 
     ASSERT_EQ(collector.query_candidates().size(), 1);
     EXPECT_EQ(collector.query_candidates().front().tablet_id, 2);

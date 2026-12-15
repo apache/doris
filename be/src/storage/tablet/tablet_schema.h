@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/AgentService_types.h>
-#include <gen_cpp/Types_types.h>
 #include <gen_cpp/olap_common.pb.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/segment_v2.pb.h>
@@ -79,6 +77,8 @@ public:
         int32_t doc_hash_shard_count = 64;
 
         bool enable_nested_group = false;
+
+        VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     };
 
     TabletColumn();
@@ -182,11 +182,11 @@ public:
     static std::string get_string_by_aggregation_type(FieldAggregationMethod aggregation_type);
     static FieldType get_field_type_by_string(const std::string& str);
     static FieldAggregationMethod get_aggregation_type_by_string(const std::string& str);
-    static uint32_t get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length);
     bool is_row_store_column() const;
     std::string get_aggregation_name() const { return _aggregation_name; }
     bool get_result_is_nullable() const { return _result_is_nullable; }
     int get_be_exec_version() const { return _be_exec_version; }
+    const DataTypePtr& get_agg_state_result_type() const { return _agg_state_result_type; }
     bool has_path_info() const { return _column_path != nullptr && !_column_path->empty(); }
     const PathInDataPtr& path_info_ptr() const { return _column_path; }
     // If it is an extracted column from variant column
@@ -284,6 +284,10 @@ public:
 
     void set_variant_enable_nested_group(bool val) { _variant.enable_nested_group = val; }
 
+    VariantSerializeTypePB variant_serialize_type() const { return _variant.serialize_type; }
+
+    void set_variant_serialize_type(VariantSerializeTypePB val) { _variant.serialize_type = val; }
+
     bool is_decimal() const { return _is_decimal; }
 
 private:
@@ -323,6 +327,7 @@ private:
 
     bool _result_is_nullable = false;
     int _be_exec_version = -1;
+    DataTypePtr _agg_state_result_type;
 
     // The extracted sub-columns from "variant" contain the following information:
     int32_t _parent_col_unique_id = -1; // "variant" -> col_unique_id
@@ -371,6 +376,8 @@ public:
                                                bool escape_percent = false);
 
     bool is_inverted_index() const { return _index_type == IndexType::INVERTED; }
+
+    bool is_variant_values_index() const;
 
     bool is_ann_index() const { return _index_type == IndexType::ANN; }
 
@@ -639,8 +646,6 @@ public:
     const TabletIndex* get_ngram_bf_index(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(const TabletColumn& column) const;
-    const TabletIndex* get_index(int32_t col_unique_id, IndexType index_type,
-                                 const std::string& suffix_path) const;
     void update_indexes_from_thrift(const std::vector<doris::TOlapTableIndex>& indexes);
     // If schema version is not set, it should be -1
     int32_t schema_version() const { return _schema_version; }

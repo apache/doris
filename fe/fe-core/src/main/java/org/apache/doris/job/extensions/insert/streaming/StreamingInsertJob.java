@@ -64,6 +64,7 @@ import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
+import org.apache.doris.nereids.parser.LogicalPlanBuilder;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -72,10 +73,14 @@ import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertUtils;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShowResultSetMetaData;
+import org.apache.doris.qe.SqlModeHelper;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.Backend;
@@ -105,6 +110,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -142,7 +148,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     protected long autoResumeCount;
     @Getter
     @SerializedName("props")
-    private Map<String, String> properties;
+    private volatile Map<String, String> properties;
     private StreamingJobProperties jobProperties;
     // Soft cap on produced-but-unconsumed splits buffered on FE; checked before each round,
     // so the actual backlog may overshoot by up to one fetch batch.
@@ -419,9 +425,13 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return value;
     }
 
+    public boolean isTvfJob() {
+        return tvfType != null;
+    }
+
     private SourceOffsetProvider createOffsetProvider(Map<String, String> jdbcSourceProps) {
         SourceOffsetProvider provider;
-        if (tvfType != null) {
+        if (isTvfJob()) {
             provider = SourceOffsetProviderFactory.createSourceOffsetProvider(tvfType, jobProperties);
         } else {
             provider = new JdbcSourceOffsetProvider(getJobId(), dataSourceType, jdbcSourceProps);
@@ -501,8 +511,12 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             ConnectContext previousContext = ConnectContext.get();
             try {
                 makeConnectContext();
-                LogicalPlan logicalPlan = new NereidsParser().parseSingle(getExecuteSql());
+                long sqlMode = getSqlMode();
+                LogicalPlan logicalPlan = SqlModeHelper.withSqlMode(sqlMode,
+                        () -> new NereidsParser().parseSingle(getExecuteSql()));
                 this.baseCommand = (InsertIntoTableCommand) logicalPlan;
+            } catch (AnalysisException e) {
+                throw new IllegalStateException("Invalid streaming job session variables", e);
             } finally {
                 // Subsequent privilege checks must retain the caller's identity and session roles.
                 ConnectContext.remove();
@@ -518,7 +532,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
      */
     public void validateAlterOffset(String offset) throws AnalysisException {
         try {
-            if (tvfType != null) {
+            if (isTvfJob()) {
                 offsetProvider.ensureInitialized(getJobId(), getOriginTvfProps());
             }
             offsetProvider.validateAlterOffset(offset);
@@ -553,6 +567,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             List<String> logParts = new ArrayList<>();
 
             validateComputeGroupProperty(alterJobCommand.getProperties());
+            List<String> updatedTables = alterJobCommand.getIncludeTables();
 
             // Prepare the merged source properties before mutating the job.
             Map<String, String> mergedSourceProperties = null;
@@ -560,13 +575,15 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             if (!alterJobCommand.getSourceProperties().isEmpty()) {
                 mergedSourceProperties = new HashMap<>(this.sourceProperties);
                 mergedSourceProperties.putAll(alterJobCommand.getSourceProperties());
-                if (alterJobCommand.getSourceProperties().containsKey(DataSourceConfigKeys.SERVER_ID)
-                        || alterJobCommand.getSourceProperties()
-                                .containsKey(DataSourceConfigKeys.SNAPSHOT_PARALLELISM)) {
-                    DataSourceConfigValidator.validateServerIdConfig(mergedSourceProperties);
-                }
+                validateAlterSourceProperties(alterJobCommand, mergedSourceProperties);
                 newConvertedSourceProperties = buildConvertedSourceProperties(mergedSourceProperties);
             }
+            Map<String, String> mergedTargetProperties = targetProperties;
+            if (!alterJobCommand.getTargetProperties().isEmpty()) {
+                mergedTargetProperties = new HashMap<>(targetProperties);
+                mergedTargetProperties.putAll(alterJobCommand.getTargetProperties());
+            }
+            alterIncludeTables(updatedTables, newConvertedSourceProperties);
 
             // update sql
             if (StringUtils.isNotEmpty(alterJobCommand.getSql())) {
@@ -584,7 +601,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 String offsetProperty = alterJobCommand.getProperties().get(StreamingJobProperties.OFFSET_PROPERTY);
                 if (StringUtils.isNotEmpty(offsetProperty)) {
                     Offset offset = validateOffset(offsetProperty);
-                    if (Config.isCloudMode()) {
+                    if (Config.isCloudMode() && isTvfJob()) {
                         resetCloudProgress(offset);
                     }
                     offsetProvider.updateOffset(offset);
@@ -607,13 +624,86 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
             // update target properties
             if (!alterJobCommand.getTargetProperties().isEmpty()) {
-                this.targetProperties.putAll(alterJobCommand.getTargetProperties());
+                this.targetProperties = mergedTargetProperties;
                 logParts.add("target properties: " + alterJobCommand.getTargetProperties());
             }
             log.info("Alter streaming job {}, {}", getJobId(), String.join(", ", logParts));
             logUpdateOperation();
         } finally {
             writeUnlock();
+        }
+    }
+
+    public void prepareIncludeTables(AlterJobCommand command) throws AnalysisException, JobException {
+        List<String> updatedTables = command.getIncludeTables();
+        if (updatedTables == null) {
+            return;
+        }
+        List<String> addedTables;
+        Map<String, String> source;
+        Map<String, String> target;
+        writeLock();
+        try {
+            if (new HashSet<>(updatedTables).equals(new HashSet<>(syncTables))) {
+                return;
+            }
+            if (!JobStatus.PAUSED.equals(getJobStatus())) {
+                throw new AnalysisException("Only PAUSED job can be altered");
+            }
+            if (command.getProperties().containsKey(StreamingJobProperties.OFFSET_PROPERTY)) {
+                throw new AnalysisException("Cannot alter include_tables and offset together");
+            }
+            validateComputeGroupProperty(command.getProperties());
+            addedTables = new ArrayList<>(updatedTables);
+            addedTables.removeAll(syncTables);
+            source = new HashMap<>(sourceProperties);
+            source.putAll(command.getSourceProperties());
+            validateAlterSourceProperties(command, source);
+            target = new HashMap<>(targetProperties);
+            target.putAll(command.getTargetProperties());
+            // Reject invalid changes before creating targets or expanding the publication.
+            offsetProvider.restoreFromPersistInfo(offsetProviderPersist);
+            offsetProvider.validateAlterIncludeTables(updatedTables);
+        } finally {
+            writeUnlock();
+        }
+        source = buildConvertedSourceProperties(source);
+        try {
+            // Prepare resources before entering JobManager's global write lock.
+            StreamingJobUtils.validateAndCreateTables(targetDb, dataSourceType,
+                    source, target, updatedTables, addedTables);
+            if (dataSourceType == DataSourceType.POSTGRES) {
+                PostgresResourceValidator.ensurePublicationCoversTables(
+                        source, String.valueOf(getJobId()), updatedTables);
+            }
+        } catch (Exception e) {
+            throw new JobException("Failed to prepare include_tables change: " + e.getMessage(), e);
+        }
+    }
+
+    private void alterIncludeTables(List<String> updatedTables,
+            Map<String, String> newConvertedSourceProperties) throws JobException {
+        if (updatedTables == null || new HashSet<>(updatedTables).equals(new HashSet<>(syncTables))) {
+            return;
+        }
+        // A paused job may not have restored its committed progress after an FE restart.
+        // Restore metadata here; RESUME reloads split queues outside JobManager's lock.
+        offsetProvider.restoreFromPersistInfo(offsetProviderPersist);
+        offsetProvider.validateAlterIncludeTables(updatedTables);
+        List<String> addedTables = new ArrayList<>(updatedTables);
+        addedTables.removeAll(syncTables);
+
+        offsetProvider.applyIncludeTablesChange(updatedTables, addedTables);
+        offsetProvider.ensureInitialized(getJobId(), newConvertedSourceProperties);
+        syncTables = updatedTables;
+        offsetProviderPersist = offsetProvider.getPersistInfo();
+        needRebuildReader = true;
+    }
+
+    private void validateAlterSourceProperties(AlterJobCommand command, Map<String, String> mergedSourceProperties) {
+        if (command.getSourceProperties().containsKey(DataSourceConfigKeys.SERVER_ID)
+                || command.getSourceProperties().containsKey(DataSourceConfigKeys.SNAPSHOT_PARALLELISM)) {
+            DataSourceConfigValidator.validateServerIdConfig(mergedSourceProperties);
         }
     }
 
@@ -640,7 +730,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     private void prepareSchemaChangeResume(JobStatus status) {
-        if (tvfType != null) {
+        if (isTvfJob()) {
             return;
         }
         // Schema-change failures cannot auto-resume, so this transition confirms user acceptance.
@@ -694,7 +784,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         }
     }
 
-    private boolean tryPauseJob(FailureReason reason) throws JobException {
+    boolean tryPauseJob(FailureReason reason) throws JobException {
         lock.writeLock().lock();
         try {
             if (!isActive()
@@ -782,7 +872,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     protected AbstractStreamingTask createStreamingTask() throws JobException {
-        if (tvfType != null) {
+        if (isTvfJob()) {
             this.runningStreamTask = createStreamingInsertTask();
         } else {
             this.runningStreamTask = createStreamingMultiTblTask();
@@ -840,7 +930,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     private Map<String, String> getProviderProps() throws JobException {
-        return tvfType != null ? getOriginTvfProps() : getConvertedSourceProperties();
+        return isTvfJob() ? getOriginTvfProps() : getConvertedSourceProperties();
     }
 
     protected AbstractStreamingTask createStreamingInsertTask() {
@@ -1175,7 +1265,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             modifyPropertiesInternal(replayJob.getProperties());
             if (replayPersistInfo != null) {
                 setOffsetProviderPersist(replayPersistInfo);
-                if (tvfType != null) {
+                if (isTvfJob()) {
                     offsetProvider.restoreFromPersistInfo(offsetProviderPersist);
                 }
             } else {
@@ -1205,6 +1295,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         if (replayJob.getTargetProperties() != null) {
             this.targetProperties = replayJob.getTargetProperties();
         }
+        if (replayJob.syncTables != null) {
+            this.syncTables = replayJob.syncTables;
+        }
         setExecuteSql(replayJob.getExecuteSql());
         // SQL-derived caches must be invalidated together so the next parse uses the replayed SQL.
         this.baseCommand = null;
@@ -1224,8 +1317,11 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             this.cloudCluster = inputProperties.get(StreamingJobProperties.COMPUTE_GROUP_PROPERTY);
             offsetProvider.setCloudCluster(this.cloudCluster);
         }
-        this.properties.putAll(inputProperties);
-        this.jobProperties = new StreamingJobProperties(this.properties);
+        // Metadata readers may still be using the previous property map.
+        Map<String, String> mergedProperties = new LinkedHashMap<>(properties);
+        mergedProperties.putAll(inputProperties);
+        this.jobProperties = new StreamingJobProperties(mergedProperties);
+        this.properties = mergedProperties;
         recomputeDerivedFields();
     }
 
@@ -1294,7 +1390,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         } else {
             trow.addToColumnValue(new TCell().setStringVal(""));
         }
-        if (tvfType != null) {
+        if (isTvfJob()) {
             trow.addToColumnValue(new TCell().setStringVal(
                     jobStatistic == null ? "" : jobStatistic.toJson()));
         } else {
@@ -1349,31 +1445,33 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         }
     }
 
-    private static boolean checkPrivilege(ConnectContext ctx, String  sql) throws AnalysisException {
-        LogicalPlan logicalPlan = new NereidsParser().parseSingle(sql);
+    private static boolean checkInsertPrivilege(ConnectContext ctx, LogicalPlan logicalPlan, String currentDb)
+            throws AnalysisException {
         if (!(logicalPlan instanceof InsertIntoTableCommand)) {
             throw new AnalysisException("Streaming jobs only support INSERT statements");
         }
         LogicalPlan logicalQuery = ((InsertIntoTableCommand) logicalPlan).getLogicalQuery();
-        List<String> targetTable = InsertUtils.getTargetTableQualified(logicalQuery, ctx);
-        Preconditions.checkArgument(targetTable.size() == 3, "target table name is invalid");
+        List<String> nameParts = ((UnboundLogicalSink<?>) logicalQuery).getNameParts();
+        Preconditions.checkArgument(!nameParts.isEmpty() && nameParts.size() <= 3, "target table name is invalid");
+        String database = nameParts.size() == 1 ? currentDb : nameParts.get(nameParts.size() - 2);
+        String table = nameParts.get(nameParts.size() - 1);
         if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
                 InternalCatalog.INTERNAL_CATALOG_NAME,
-                targetTable.get(1),
-                targetTable.get(2),
+                database,
+                table,
                 PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
                     ctx.getQualifiedUser(),
                     ctx.getRemoteIP(),
-                    targetTable.get(1),
-                    targetTable.get(2));
+                    database,
+                    table);
         }
         return true;
     }
 
     public static boolean checkPrivilege(ConnectContext ctx, String sql, String targetDb) throws AnalysisException {
         if (StringUtils.isNotEmpty(sql)) {
-            return checkPrivilege(ctx, sql);
+            return checkInsertPrivilege(ctx, new NereidsParser().parseSingle(sql), ctx.getDatabase());
         } else if (StringUtils.isNotEmpty(targetDb)) {
             return checkHasSourceJobPriv(ctx, targetDb);
         } else {
@@ -1382,9 +1480,24 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         }
     }
 
+    /** Return the SQL mode applied before a streaming task parses its INSERT. */
+    public long getSqlMode() throws AnalysisException {
+        String sqlMode = getProperties().get(StreamingJobProperties.SESSION_VAR_PREFIX + SessionVariable.SQL_MODE);
+        if (sqlMode == null) {
+            return VariableMgr.getDefaultSqlMode();
+        }
+        try {
+            return Long.parseLong(sqlMode);
+        } catch (NumberFormatException e) {
+            throw new AnalysisException("Invalid streaming job session.sql_mode", e);
+        }
+    }
+
     public boolean checkPrivilege(ConnectContext ctx) throws AnalysisException {
         if (StringUtils.isNotEmpty(getExecuteSql())) {
-            return checkPrivilege(ctx, getExecuteSql());
+            LogicalPlan plan = SqlModeHelper.withSqlMode(getSqlMode(), () -> new NereidsParser()
+                    .parseSingle(getExecuteSql(), new LogicalPlanBuilder(Collections.emptyMap())));
+            return checkInsertPrivilege(ctx, plan, getCurrentDbName());
         } else if (StringUtils.isNotEmpty(getTargetDb())) {
             return checkHasSourceJobPriv(ctx, targetDb);
         } else {
@@ -1397,7 +1510,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         ConnectContext ctx = InsertTask.makeConnectContext(userIdentity, getCurrentDbName());
         try {
             if (StringUtils.isNotEmpty(getExecuteSql())) {
-                LogicalPlan logicalPlan = new NereidsParser().parseSingle(getExecuteSql());
+                LogicalPlan logicalPlan = SqlModeHelper.withSqlMode(getSqlMode(),
+                        () -> new NereidsParser().parseSingle(getExecuteSql()));
                 LogicalPlan logicalQuery = ((InsertIntoTableCommand) logicalPlan).getLogicalQuery();
                 List<String> targetTable = InsertUtils.getTargetTableQualified(logicalQuery, ctx);
                 Preconditions.checkArgument(targetTable.size() == 3, "target table name is invalid");
@@ -1415,6 +1529,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 log.info("insert sql and target db are both empty");
                 return false;
             }
+        } catch (AnalysisException e) {
+            throw new IllegalStateException("Invalid streaming job session variables", e);
         } finally {
             ctx.cleanup();
         }
@@ -1435,7 +1551,12 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     private String generateEncryptedSql() {
         makeConnectContext();
         TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
-        new NereidsParser().parseForEncryption(getExecuteSql(), indexInSqlToString);
+        try {
+            SqlModeHelper.withSqlMode(getSqlMode(),
+                    () -> new NereidsParser().parseForEncryption(getExecuteSql(), indexInSqlToString));
+        } catch (AnalysisException e) {
+            throw new IllegalStateException("Invalid streaming job session variables", e);
+        }
         BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
         String encryptSql = BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
         setEncryptedSql(encryptSql);
@@ -1555,6 +1676,10 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     public void replayOnCloudMode() throws JobException {
+        // FROM-TO jobs recover progress from FE checkpoints.
+        if (!isTvfJob()) {
+            return;
+        }
         Cloud.GetStreamingTaskCommitAttachRequest.Builder builder =
                 Cloud.GetStreamingTaskCommitAttachRequest.newBuilder()
                         .setRequestIp(FrontendOptions.getLocalHostAddressCached());
@@ -1608,7 +1733,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         }
         if (offsetProvider == null) {
             offsetProvider = createOffsetProvider(sourceProperties);
-            if (tvfType != null) {
+            if (isTvfJob()) {
                 offsetProvider.restoreFromPersistInfo(offsetProviderPersist);
             }
         }
@@ -1794,6 +1919,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     private void persistOffsetProviderIfNeed(
             JdbcSourceOffsetProvider jdbcOffsetProvider, long currentTimeMs) {
+        String schemas = jdbcOffsetProvider.getTableSchemas();
         this.offsetProviderPersist = jdbcOffsetProvider.getPersistInfo();
         if (this.offsetProviderPersist == null) {
             return;
@@ -1805,7 +1931,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
         logUpdateOperation(jdbcOffsetProvider.isTableSchemasDirty()
                 ? offsetProviderPersist : jdbcOffsetProvider.getPersistInfoWithoutTableSchemas());
-        jdbcOffsetProvider.markTableSchemasPersisted();
+        jdbcOffsetProvider.markTableSchemasPersisted(schemas);
         lastOffsetPersistTimeMs = currentTimeMs;
     }
 
@@ -1836,7 +1962,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         closeOffsetProvider();
 
         // s3 tvf clean offset
-        if (tvfType != null && Config.isCloudMode()) {
+        if (isTvfJob() && Config.isCloudMode()) {
             Cloud.DeleteStreamingJobResponse resp = null;
             try {
                 Cloud.DeleteStreamingJobRequest req = Cloud.DeleteStreamingJobRequest.newBuilder()

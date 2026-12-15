@@ -276,10 +276,14 @@ TEST_F(DataTypeJsonbSerDeTest, ArrowMemNotAligned) {
     uintptr_t address = reinterpret_cast<uintptr_t>(offsets_ptr);
     EXPECT_EQ((reinterpret_cast<uintptr_t>(address) % 4), 1);
 
-    // 5.Test read_column_from_arrow
+    // 5.Test read_column_from_arrow, into a column of its own: column_jsonb is the dataset the
+    // whole suite shares, and the row this appended to it made serdes read past the end of its
+    // round-tripped column (Check failed: n < size()) whenever gtest shuffled this test first.
     cctz::time_zone tz;
-    auto st = serde_jsonb->read_column_from_arrow(*column_jsonb, arr.get(), 0, 1, tz);
+    auto column = ColumnString::create();
+    auto st = serde_jsonb->read_column_from_arrow(*column, arr.get(), 0, 1, tz);
     EXPECT_TRUE(st.ok());
+    EXPECT_EQ(column->size(), 1);
 }
 
 TEST_F(DataTypeJsonbSerDeTest, FixedSizeBinaryReadColumnFromArrowWithNonZeroStart) {

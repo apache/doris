@@ -53,6 +53,7 @@
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
 
@@ -1003,11 +1004,11 @@ TEST(DorisSniiFileReaderConcurrencyTest, ParallelPathMatchesSerialPath) {
 // restored on exit so a test never leaks them into its siblings.
 struct InlineReadConfigGuard {
     explicit InlineReadConfigGuard(int32_t value) : _saved(config::snii_inline_read_max_segments) {
-        config::snii_inline_read_max_segments = value;
+        test::set_config(config::snii_inline_read_max_segments, value);
         DorisSniiFileReader::reset_read_latency_for_test();
     }
     ~InlineReadConfigGuard() {
-        config::snii_inline_read_max_segments = _saved;
+        test::set_config(config::snii_inline_read_max_segments, _saved);
         DorisSniiFileReader::reset_read_latency_for_test();
     }
     InlineReadConfigGuard(const InlineReadConfigGuard&) = delete;
