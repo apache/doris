@@ -1043,9 +1043,6 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
         }
     }
 
-    if (iterators.empty()) {
-        return Status::OK();
-    }
     if (_fn.name.function_name == "multi_match") {
         // The last two operands are the match mode and query, never indexed fields.
         if (arguments.size() != 2 || !children()[estimated_size - 2]->is_literal() ||
@@ -1053,12 +1050,15 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
             return Status::InvalidArgument("multi_match requires a literal match mode and query");
         }
         // A skipped VARIANT cast would make the union miss rows matching only that field.
-        // A NULL query always yields an empty bitmap without reading any index.
+        // Even without iterators, let MULTI_MATCH validate the mode and return an empty
+        // bitmap for a NULL query. It has no row-level fallback.
         if (iterators.size() + arguments.size() != estimated_size &&
             !arguments.back().column->is_null_at(0)) {
             return Status::InvalidArgument(
                     "multi_match requires a usable inverted index for every field");
         }
+    } else if (iterators.empty()) {
+        return Status::OK();
     }
     if (arguments.empty()) {
         // Only NULL predicates can use an index without a literal. For {"a":{"child":30}},
