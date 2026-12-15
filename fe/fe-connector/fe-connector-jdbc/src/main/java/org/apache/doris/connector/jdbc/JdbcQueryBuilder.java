@@ -801,8 +801,9 @@ public final class JdbcQueryBuilder {
 
         // 0b. Fallback expressions with no arguments are pre-rendered SQL fragments
         if (func.getArguments().isEmpty() && !funcName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
-            // The function name is actually a SQL snippet from Expr.toSql() fallback
-            return funcName;
+            // Pre-rendered expressions such as CASE hide their literals from literalToSql.
+            // Keep the whole fragment local when remote backslash handling could change its meaning.
+            return funcName.indexOf('\\') >= 0 ? null : funcName;
         }
 
         // 1. Check for time arithmetic patterns (years_add → DATE_ADD)
