@@ -29,6 +29,7 @@
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/variant/variant_batch_builder.h"
@@ -153,6 +154,30 @@ int64_t result(const IAggregateFunction& function, ConstAggregateDataPtr place) 
     auto output = ColumnInt64::create();
     function.insert_result_into(place, *output);
     return output->get_data().front();
+}
+
+TEST(AggregateFunctionUniqStringTest, MergeOverlappingStatesAcrossPrefetchBoundary) {
+    AggregateFunctionUniq<TYPE_VARCHAR, AggregateFunctionUniqExactData<TYPE_VARCHAR>> function(
+            {std::make_shared<DataTypeString>()});
+    AggregateState destination(function);
+    AggregateState scratch(function);
+    for (size_t count : {0, 1, 15, 16, 17, 257}) {
+        AggregateState source(function);
+        auto keys = ColumnString::create();
+        for (size_t i = 0; i < count; ++i) {
+            auto key = std::to_string(i);
+            keys->insert_data(key.data(), key.size());
+        }
+        add_column(function, source, *keys);
+        ColumnString serialized;
+        VectorBufferWriter writer(serialized);
+        function.serialize(source.place, writer);
+        writer.commit();
+        VectorBufferReader reader(serialized.get_data_at(0));
+        function.deserialize_and_merge(destination.place, scratch.place, reader, destination.arena);
+        EXPECT_FALSE(reader.has_remaining());
+        EXPECT_EQ(result(function, destination.place), count);
+    }
 }
 
 TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedValues) {
