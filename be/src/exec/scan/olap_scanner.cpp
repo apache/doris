@@ -333,6 +333,18 @@ Status OlapScanner::_open_impl(RuntimeState* state) {
     RETURN_IF_ERROR(Scanner::_open_impl(state));
     SCOPED_TIMER(_local_state->cast<OlapScanLocalState>()._reader_init_timer);
 
+    auto& params = _tablet_reader_params;
+    if (_local_state->cast<OlapScanLocalState>().coalesce_string_runs() && _limit < 0 &&
+        _shared_scan_limit == nullptr && _total_rf_num == 0 && _conjuncts.empty() &&
+        params.tablet_schema->keys_type() == DUP_KEYS && !params.read_orderby_key &&
+        !params.read_changelog && params.read_schema->num_read_columns() == 1 &&
+        _virtual_column_exprs.empty() && _intermediate_projections.empty() &&
+        (!_has_projection ||
+         (_projections.size() == 1 && _projections[0]->root()->is_slot_ref()))) {
+        const auto type = params.read_schema->column(0)->type();
+        params.allow_constant_string_blocks = type == FieldType::OLAP_FIELD_TYPE_VARCHAR ||
+                                              type == FieldType::OLAP_FIELD_TYPE_STRING;
+    }
     auto res = _tablet_reader->init(_tablet_reader_params);
     if (!res.ok()) {
         // init() also runs the eager first-row read that evaluates pushed-down expressions,
@@ -816,14 +828,20 @@ Status OlapScanner::get_block_after_projects(RuntimeState* state, Block* block, 
         return Scanner::get_block_after_projects(state, block, eos);
     }
 
-    // A recycled constant is not a writable destination for the next read.
-    if (block->columns() == 1 && is_column_const(*block->get_by_position(0).column)) {
-        block->clear();
-    }
+    // A direct scan with an identity slot projection can forward storage
+    // constants. Never reuse a constant as a writable destination.
+    auto read = [&](Block* out) {
+        if (out->columns() == 1 && is_column_const(*out->get_by_position(0).column)) {
+            out->clear();
+        }
+        return _tablet_reader_params.allow_constant_string_blocks
+                       ? get_block(state, out, eos)
+                       : Scanner::get_block_after_projects(state, out, eos);
+    };
     if (_pending_run_block.rows() != 0) {
         block->swap(_pending_run_block);
     } else {
-        RETURN_IF_ERROR(Scanner::get_block_after_projects(state, block, eos));
+        RETURN_IF_ERROR(read(block));
     }
     StringRef key;
     if (*eos || block->columns() != 1 || block->rows() < 2 ||
@@ -835,7 +853,7 @@ Status OlapScanner::get_block_after_projects(RuntimeState* state, Block* block, 
     // for the next call, preserving the order and multiplicity of all rows.
     size_t rows = block->rows();
     for (int i = 1; i < 16 && !*eos && !_should_stop; ++i) {
-        RETURN_IF_ERROR(Scanner::get_block_after_projects(state, &_pending_run_block, eos));
+        RETURN_IF_ERROR(read(&_pending_run_block));
         if (_pending_run_block.rows() == 0) {
             break;
         }
@@ -849,7 +867,11 @@ Status OlapScanner::get_block_after_projects(RuntimeState* state, Block* block, 
         _pending_run_block.clear_column_data();
     }
     auto& column = block->get_by_position(0).column;
-    column = ColumnConst::create(column->cut(0, 1), rows);
+    if (const auto* constant = check_and_get_column<ColumnConst>(column.get())) {
+        column = ColumnConst::create(constant->get_data_column_ptr(), rows);
+    } else {
+        column = ColumnConst::create(column->cut(0, 1), rows);
+    }
     return Status::OK();
 }
 

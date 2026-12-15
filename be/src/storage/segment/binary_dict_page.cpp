@@ -266,6 +266,20 @@ void BinaryDictPageDecoder::set_dict_decoder(uint32_t num_dict_items, StringRef*
     _dict_word_info = dict_word_info;
 };
 
+const StringRef* BinaryDictPageDecoder::uniform_word(size_t count) const {
+    if (!is_dict_encoding() || count == 0 || _options.only_read_offsets ||
+        count > _bit_shuffle_ptr->_num_elements - _bit_shuffle_ptr->_cur_index) {
+        return nullptr;
+    }
+    const auto* codes = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0)) +
+                        _bit_shuffle_ptr->_cur_index;
+    if (count > 1 &&
+        (codes[0] != codes[1] || memcmp(codes, codes + 1, (count - 1) * sizeof(*codes)) != 0)) {
+        return nullptr;
+    }
+    return &_dict_word_info[codes[0]];
+}
+
 // A sorted dictionary page often contains long runs of a single code. Copy
 // the initialized prefix in doubling steps instead of decoding every row.
 static void append_repeated_string(ColumnString& dst, StringRef value, size_t count) {
@@ -331,11 +345,9 @@ Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
         const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
         size_t start_index = _bit_shuffle_ptr->_cur_index;
 
-        const auto* codes = data_array + start_index;
-        if (auto* strings = check_and_get_column<ColumnString>(dst.get());
-            strings && max_fetch >= 16 && codes[0] == codes[1] &&
-            memcmp(codes, codes + 1, (max_fetch - 1) * sizeof(*codes)) == 0) {
-            append_repeated_string(*strings, _dict_word_info[codes[0]], max_fetch);
+        const auto* word = max_fetch >= 16 ? uniform_word(max_fetch) : nullptr;
+        if (auto* strings = check_and_get_column<ColumnString>(dst.get()); strings && word) {
+            append_repeated_string(*strings, *word, max_fetch);
         } else {
             dst->insert_many_dict_data(data_array, start_index, _dict_word_info, max_fetch,
                                        _num_dict_items);

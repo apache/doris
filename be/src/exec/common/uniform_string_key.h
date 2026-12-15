@@ -19,6 +19,7 @@
 
 #include <cstring>
 
+#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 
@@ -27,6 +28,9 @@ namespace doris {
 // Sorted keys often span whole blocks. Check both boundaries and bytes: repeated
 // bytes alone would also match e.g. ["aa", "a", "aaa"].
 inline bool uniform_string_key(const IColumn* column, StringRef& key) {
+    if (const auto* constant = check_and_get_column<ColumnConst>(column)) {
+        column = &constant->get_data_column();
+    }
     if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
         if (nullable->has_null()) {
             return false;
