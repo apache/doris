@@ -1192,11 +1192,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Resolve scan-scoped credentials after planning using the same URI normalizer as BE paths.
         Map<String, String> tableVendedToken = context != null
                 ? extractVendedToken(table, restVendedCredentialsEnabled()) : Collections.emptyMap();
-        UnaryOperator<String> baseNormalizer = newUriNormalizer(tableVendedToken);
+        UnaryOperator<String> baseNormalizer = newUriNormalizer(table, tableVendedToken);
         Map<String, String> scanRawToken = IcebergScanCredentialResolver.resolveForPaths(
                 extractedCreds, plannedRawPaths, baseNormalizer, qualifiedTable);
         Map<String, String> effectiveToken = extractedCreds.isScanScoped() ? scanRawToken : tableVendedToken;
-        UnaryOperator<String> uriNormalizer = newUriNormalizer(effectiveToken);
+        UnaryOperator<String> uriNormalizer = newUriNormalizer(table, effectiveToken);
         Map<String, String> backendCredentialOverrides = Collections.emptyMap();
         if (extractedCreds.isScanScoped() && !keptTasks.isEmpty()) {
             backendCredentialOverrides = context == null ? Collections.emptyMap()
@@ -1225,11 +1225,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         for (int i = 0; i < keptTasks.size(); i++) {
             FileScanTask task = keptTasks.get(i);
             TIcebergResidualExpr residualExpr = keptResiduals.get(i);
-            long splitTarget = selectFeSplitSize(task, targetSplitSize, boundedCoarseSize);
-            for (FileScanTask splitTask : task.split(splitTarget)) {
+            // A task with a residual cannot advertise BE refinement. Size and weight it like a delete task.
+            long taskCoarseSize = residualExpr == null ? boundedCoarseSize : -1L;
+            for (FileScanTask splitTask : splitFileTask(task, targetSplitSize, taskCoarseSize)) {
                 IcebergScanRange range = buildRangeForTask(
                         splitTask, table, scanSchema, formatVersion, partitioned, orderedPartitionKeys, zone,
-                        uriNormalizer, targetSplitSize, boundedCoarseSize, rewriteScope, rewritableDeleteSupply,
+                        uriNormalizer, targetSplitSize, taskCoarseSize, rewriteScope, rewritableDeleteSupply,
                         scratch, scanContext::checkCancelled, residualExpr);
                 if (range != null) {
                     ranges.add(range);
@@ -3645,24 +3646,26 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Preconditions.checkArgument(fallbackSize > 0, "Split size must be positive: %s", fallbackSize);
         // Preserve the SDK iterable's lazy enumeration and close ownership while selecting per file.
         Iterable<FileScanTask> splits = FluentIterable.from(tasks)
-                .transformAndConcat(task -> {
-                    DataFile file = task.file();
-                    // Iceberg's offset-aware splitter ignores targetSize and emits every stored
-                    // offset. Keep such Avro files whole rather than rewalking their prefix per block.
-                    if (hasExcessAvroOffsets(file)) {
-                        return Collections.singletonList(task);
-                    }
-                    // The BE keeps a single reader for encrypted Parquet, so preserve its SDK splits.
-                    if (canUseCoarseSplit(task, coarseSize) && task.start() == 0
-                            && task.length() == file.fileSizeInBytes() && task.length() <= coarseSize
-                            && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
-                        // The SDK ignores the target size when offsets are stored in the file metadata.
-                        // Keep the whole file so the BE can coalesce adjacent physical granules.
-                        return Collections.singletonList(task);
-                    }
-                    return task.split(selectFeSplitSize(task, fallbackSize, coarseSize));
-                });
+                .transformAndConcat(task -> splitFileTask(task, fallbackSize, coarseSize));
         return CloseableIterable.combine(splits, tasks);
+    }
+
+    private static Iterable<FileScanTask> splitFileTask(FileScanTask task, long fallbackSize, long coarseSize) {
+        DataFile file = task.file();
+        // Iceberg's offset-aware splitter ignores targetSize and emits every stored
+        // offset. Keep such Avro files whole rather than rewalking their prefix per block.
+        if (hasExcessAvroOffsets(file)) {
+            return Collections.singletonList(task);
+        }
+        // The BE keeps a single reader for encrypted Parquet, so preserve its SDK splits.
+        if (canUseCoarseSplit(task, coarseSize) && task.start() == 0
+                && task.length() == file.fileSizeInBytes() && task.length() <= coarseSize
+                && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
+            // The SDK ignores the target size when offsets are stored in the file metadata.
+            // Keep the whole file so the BE can coalesce adjacent physical granules.
+            return Collections.singletonList(task);
+        }
+        return task.split(selectFeSplitSize(task, fallbackSize, coarseSize));
     }
 
     private static boolean hasExcessAvroOffsets(ContentFile<?> file) {
