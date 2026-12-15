@@ -21,6 +21,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
+#include <cstring>
 #include <ostream>
 #include <utility>
 
@@ -265,6 +266,30 @@ void BinaryDictPageDecoder::set_dict_decoder(uint32_t num_dict_items, StringRef*
     _dict_word_info = dict_word_info;
 };
 
+// A sorted dictionary page often contains long runs of a single code. Copy
+// the initialized prefix in doubling steps instead of decoding every row.
+static void append_repeated_string(ColumnString& dst, StringRef value, size_t count) {
+    auto& chars = dst.get_chars();
+    auto& offsets = dst.get_offsets();
+    const size_t base = chars.size();
+    const size_t rows = offsets.size();
+    const size_t bytes = value.size * count;
+    ColumnString::check_chars_length(base + bytes, rows + count);
+    offsets.resize(rows + count);
+    for (size_t i = 0; i < count; ++i) {
+        offsets[rows + i] = static_cast<uint32_t>(base + (i + 1) * value.size);
+    }
+    if (bytes) {
+        chars.resize(base + bytes);
+        auto* out = chars.data() + base;
+        memcpy(out, value.data, value.size);
+        for (size_t filled = value.size; filled < bytes; filled *= 2) {
+            memcpy(out + filled, out, std::min(filled, bytes - filled));
+        }
+    }
+    dst.sanity_check_simple();
+}
+
 Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
     if (!is_dict_encoding()) {
         dst = dst->convert_to_predicate_column_if_dictionary();
@@ -306,8 +331,15 @@ Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
         const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
         size_t start_index = _bit_shuffle_ptr->_cur_index;
 
-        dst->insert_many_dict_data(data_array, start_index, _dict_word_info, max_fetch,
-                                   _num_dict_items);
+        const auto* codes = data_array + start_index;
+        if (auto* strings = check_and_get_column<ColumnString>(dst.get());
+            strings && max_fetch >= 16 && codes[0] == codes[1] &&
+            memcmp(codes, codes + 1, (max_fetch - 1) * sizeof(*codes)) == 0) {
+            append_repeated_string(*strings, _dict_word_info[codes[0]], max_fetch);
+        } else {
+            dst->insert_many_dict_data(data_array, start_index, _dict_word_info, max_fetch,
+                                       _num_dict_items);
+        }
     }
 
     _bit_shuffle_ptr->_cur_index += max_fetch;
