@@ -21,6 +21,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
+#include <charconv>
 #include <memory>
 #include <roaring/roaring.hh>
 #include <string>
@@ -1377,7 +1378,10 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
 
         // case 1: single sparse column
         std::string rel_str = relative.get_path();
-        if (rel_str == SPARSE_COLUMN_PATH) {
+        // V3 can also embed ordinary TEXT leaves containing the sparse marker.
+        // Leave them unhandled so they remain evidence against a missing path.
+        const bool is_map = col.type() == static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP);
+        if (is_map && rel_str == SPARSE_COLUMN_PATH) {
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Always load sparse stats from the sparse column's own meta.
@@ -1401,9 +1405,13 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
 
         // case 2: bucketized sparse column
         std::string bucket_prefix = std::string(SPARSE_COLUMN_PATH) + ".b";
-        if (rel_str.starts_with(bucket_prefix)) {
-            uint32_t idx =
-                    static_cast<uint32_t>(atoi(rel_str.substr(bucket_prefix.size()).c_str()));
+        if (is_map && rel_str.starts_with(bucket_prefix)) {
+            uint32_t idx;
+            const char* end = rel_str.data() + rel_str.size();
+            const auto [ptr, ec] = std::from_chars(rel_str.data() + bucket_prefix.size(), end, idx);
+            if (ec != std::errc() || ptr != end) {
+                return Status::OK();
+            }
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Additively merge per-bucket sparse stats into the unified statistics.
@@ -1420,7 +1428,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         if (rel_str.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
             // Only a MAP is a physical snapshot. A TEXT leaf such as
             // label_Key.__DORIS_VARIANT_DOC_VALUE__b0 still counts for SEARCH on label_Key.
-            if (col.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP)) {
+            if (!is_map) {
                 _omitted_materialized_paths.push_back(rel_str);
             }
             size_t bucket = rel_str.rfind('b');
