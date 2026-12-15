@@ -20,6 +20,7 @@
 #include <bthread/mutex.h>
 #include <gen_cpp/olap_common.pb.h>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -129,11 +130,51 @@ public:
     Status init(const POpenLoadStreamRequest* request);
 
     void add_source(int64_t src_id) {
-        std::lock_guard lock_guard(_lock);
+        std::lock_guard<std::mutex> lock_guard(_open_streams_lock);
         _open_streams[src_id]++;
         if (_is_incremental) {
-            _total_streams++;
+            _total_streams.fetch_add(1, std::memory_order_acq_rel);
         }
+        _active_streams.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    // Undo add_source() when brpc::StreamAccept fails before brpc takes ownership.
+    // Note: `_active_streams` must be decremented AFTER unlocking `_open_streams_lock`
+    // so `this` cannot be destroyed while `_open_streams_lock` is being unlocked.
+    bool rollback_source(int64_t src_id) {
+        {
+            std::lock_guard<std::mutex> lock_guard(_open_streams_lock);
+            auto it = _open_streams.find(src_id);
+            // Guard find() against duplicate/concurrent rollback or close after decoupling
+            // _open_streams_lock so missing src_id never inserts -1 via operator[].
+            if (it != _open_streams.end() && --it->second == 0) {
+                _open_streams.erase(it);
+            }
+            if (_is_incremental) {
+                _total_streams.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+        return _active_streams.fetch_sub(1, std::memory_order_acq_rel) <= 1;
+    }
+
+    void on_accept_failed(int64_t src_id);
+
+    int32_t active_streams() const { return _active_streams.load(std::memory_order_acquire); }
+
+    bool can_release() const {
+        if (_active_streams.load(std::memory_order_acquire) > 0) {
+            return false;
+        }
+        int32_t closed = _close_rpc_cnt.load(std::memory_order_acquire);
+        int32_t failed_accept = _failed_accept_cnt.load(std::memory_order_acquire);
+        int32_t total = _total_streams.load(std::memory_order_acquire);
+        // `closed + failed_accept >= total` covers single-stream accept failure (0 + 1 >= 1),
+        // incremental accept failure (rollback_source() decrements _total_streams back to 0, so
+        // 0 + 0 >= 0), and all-failed multi-stream opens (0 + total >= total). When `0 <
+        // failed_accept < total` and remaining streams from LoadStreamStubs::open() or concurrent
+        // senders have not opened yet, keep LoadStream alive so failed_accept is preserved until
+        // the remaining streams close instead of creating a fresh LoadStream that would leak.
+        return closed + failed_accept >= total;
     }
 
     // Count this CLOSE_LOAD. Returns true once CLOSE_LOAD from all streams has been
@@ -184,13 +225,16 @@ private:
 private:
     PUniqueId _load_id;
     std::unordered_map<int64_t, IndexStreamSharedPtr> _index_streams_map;
-    int32_t _total_streams = 0;
-    int32_t _close_load_cnt = 0;
+    std::atomic<int32_t> _total_streams = 0;
+    std::atomic<int32_t> _close_load_cnt = 0;
     // Only used by close_load.force_last_source, protected by _lock.
     int64_t _debug_last_close_src_id = -1;
     std::atomic<int32_t> _close_rpc_cnt = 0;
+    std::atomic<int32_t> _failed_accept_cnt = 0;
+    std::atomic<int32_t> _active_streams = 0;
     std::vector<PTabletID> _tablets_to_commit;
     bthread::Mutex _lock;
+    std::mutex _open_streams_lock;
     std::unordered_map<int64_t, int32_t> _open_streams;
     int64_t _txn_id = 0;
     std::shared_ptr<OlapTableSchemaParam> _schema;
@@ -210,6 +254,6 @@ private:
     bool _is_incremental = false;
 };
 
-using LoadStreamPtr = std::unique_ptr<LoadStream>;
+using LoadStreamPtr = std::shared_ptr<LoadStream>;
 
 } // namespace doris
