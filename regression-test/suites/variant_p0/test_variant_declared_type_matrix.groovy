@@ -111,14 +111,23 @@ suite("test_variant_declared_type_matrix", "p0,nonConcurrent") {
                         row.getAsJsonArray(array).collect(canonical), "ARRAY<${label}>".toString())
             }
         }
-        // Older writers accepted quoted dates inside text arrays in mixed batches.
+        // Quoted date literals must work with or without native arrays in the same batch.
         sql """
             INSERT INTO ${table} VALUES
-                (5, parse_to_variant(json_object('a_day', '["''2024-02-29''"]'))),
-                (6, parse_to_variant('{"a_day":[null]}'))
+                (5, parse_to_variant(json_object(
+                    'a_day', '["''2024-02-29''"]',
+                    'a_dt', '["''2024-02-29 12:34:56.123456''"]',
+                    'a_ns', '["''2024-02-29 12:34:56.123456789''"]'))),
+                (6, parse_to_variant('{"a_day":[null],"a_dt":[null],"a_ns":[null]}'))
+        """
+        sql """
+            INSERT INTO ${table} VALUES
+                (7, parse_to_variant(json_object('a_day', '["2024-02-29" ]'))),
+                (8, parse_to_variant(json_object('a_day', '[,"2024-02-29"]'))),
+                (9, parse_to_variant(json_object('a_day', '["''2024-02-29''","bad","2024-03-01" ]')))
         """
         quickRunTest("text_date_array_${sparse}", """
-            SELECT id, v['a_day'] FROM ${table} WHERE id >= 5 ORDER BY id
+            SELECT id, v['a_day'], v['a_dt'], v['a_ns'] FROM ${table} WHERE id >= 5 ORDER BY id
         """)
         sql "DROP TABLE ${table}"
     }

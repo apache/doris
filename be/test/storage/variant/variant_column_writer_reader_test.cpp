@@ -616,6 +616,24 @@ TEST(VariantPathBuilderTest, DeclaredTypeMatrixPreservesValuesAcrossBatchesAndAr
     }
 }
 
+TEST(VariantPathBuilderTest, DeclaredNestedDateArrayPreservesQuotedText) {
+    // Older schemas can declare nested arrays even though current DDL disallows them.
+    VariantBatchBuilder input;
+    auto row = input.begin_row();
+    row.add_string(StringRef(R"([["'2024-02-29'","2024-03-01" ],[],[null]])"));
+    row.finish();
+    const auto values = input.finish_batch();
+
+    segment_v2::VariantPathBuilder builder(PathInData("days"));
+    const auto days = std::make_shared<DataTypeArray>(std::make_shared<DataTypeDateV2>());
+    ASSERT_TRUE(builder.bind_declared_type(std::make_shared<DataTypeArray>(days)).ok());
+    ASSERT_TRUE(builder.append(values.value_at(0), 0).ok());
+    ASSERT_TRUE(builder.flush_declared().ok());
+    ASSERT_EQ(builder.non_null_rows(), 1);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0),
+              R"([["2024-02-29", "2024-03-01"], [], [null]])");
+}
+
 TEST(VariantPathBuilderTest, DeclaredConversionKeepsRowsAtPendingBatchBoundary) {
     VariantBatchBuilder input;
     {
