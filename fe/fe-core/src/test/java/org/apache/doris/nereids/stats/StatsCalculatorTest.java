@@ -36,6 +36,7 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -61,6 +62,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
@@ -727,17 +729,57 @@ public class StatsCalculatorTest {
                 LogicalJoin<Plan, Plan> join = new LogicalJoin<>(joinType, ImmutableList.of(equal),
                         new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
                 Statistics output = JoinEstimation.estimate(left, right, join);
+                Assertions.assertEquals(ImmutableSet.of(retainedKey), output.columnStatistics().keySet());
                 Assertions.assertEquals(300, output.findColumnStatistics(retainedKey).ndv);
             }
         }
 
         Statistics left = new Statistics(10_000, ImmutableMap.of(leftKey, wideKey));
-        Statistics unknownRight = new Statistics(10_000, ImmutableMap.of(rightKey, ColumnStatistic.UNKNOWN));
+        SlotReference rightValue = new SlotReference("rightValue", IntegerType.INSTANCE);
+        Statistics unknownRight = new Statistics(10_000, ImmutableMap.of(
+                rightKey, ColumnStatistic.UNKNOWN, rightValue, narrowKey));
         LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
                 ImmutableList.of(new EqualTo(leftKey, rightKey)),
                 new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
-        Assertions.assertEquals(1_000,
-                JoinEstimation.estimate(left, unknownRight, join).findColumnStatistics(leftKey).ndv);
+        Statistics output = JoinEstimation.estimate(left, unknownRight, join);
+        Assertions.assertEquals(ImmutableSet.of(leftKey), output.columnStatistics().keySet());
+        Assertions.assertEquals(1_000, output.findColumnStatistics(leftKey).ndv);
+    }
+
+    @Test
+    public void testSemiJoinUsesTightestNdvBound() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        SlotReference c = new SlotReference("c", IntegerType.INSTANCE);
+        Statistics left = new Statistics(10_000, ImmutableMap.of(a,
+                new ColumnStatisticBuilder(10_000).setNdv(1_000).build()));
+        Statistics right = new Statistics(10_000, ImmutableMap.of(
+                b, new ColumnStatisticBuilder(10_000).setNdv(100).build(),
+                c, new ColumnStatisticBuilder(10_000).setNdv(300).build()));
+        ImmutableList<Expression> equalities = ImmutableList.of(new EqualTo(a, b), new EqualTo(c, a));
+        for (List<Expression> predicates : ImmutableList.of(equalities, equalities.reverse())) {
+            LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN, predicates,
+                    new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
+            Statistics output = JoinEstimation.estimate(left, right, join);
+            Assertions.assertEquals(ImmutableSet.of(a), output.columnStatistics().keySet());
+            Assertions.assertEquals(100, output.findColumnStatistics(a).ndv);
+        }
+    }
+
+    @Test
+    public void testSemiJoinDoesNotBoundKeyThroughLossyCast() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", TinyIntType.INSTANCE);
+        Statistics left = new Statistics(10_000, ImmutableMap.of(a,
+                new ColumnStatisticBuilder(10_000).setNdv(1_000).build()));
+        Statistics right = new Statistics(10_000, ImmutableMap.of(b,
+                new ColumnStatisticBuilder(10_000).setNdv(10).build()));
+        LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(new EqualTo(new Cast(a, TinyIntType.INSTANCE), b)),
+                new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
+        Statistics output = JoinEstimation.estimate(left, right, join);
+        Assertions.assertEquals(ImmutableSet.of(a), output.columnStatistics().keySet());
+        Assertions.assertEquals(1_000, output.findColumnStatistics(a).ndv);
     }
 
     @Test
@@ -755,6 +797,7 @@ public class StatsCalculatorTest {
             LogicalJoin<Plan, Plan> join = new LogicalJoin<>(type, ImmutableList.of(new EqualTo(rightKey, leftKey)),
                     new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
             Statistics output = JoinEstimation.estimate(left, right, join);
+            Assertions.assertEquals(ImmutableSet.of(keepLeft ? leftKey : rightKey), output.columnStatistics().keySet());
             Assertions.assertEquals(1_000, output.findColumnStatistics(keepLeft ? leftKey : rightKey).ndv);
         }
     }
@@ -772,6 +815,8 @@ public class StatsCalculatorTest {
                 new DistributeHint(DistributeType.NONE), Optional.of(new MarkJoinSlotReference("mark")),
                 new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
         Statistics output = JoinEstimation.estimate(left, right, join);
+        Assertions.assertEquals(left.getRowCount(), output.getRowCount());
+        Assertions.assertEquals(ImmutableSet.of(leftKey), output.columnStatistics().keySet());
         Assertions.assertEquals(1_000, output.findColumnStatistics(leftKey).ndv);
     }
 

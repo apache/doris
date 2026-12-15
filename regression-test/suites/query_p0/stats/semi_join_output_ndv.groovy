@@ -41,4 +41,19 @@ suite("semi_join_output_ndv") {
         contains "stats=10,"
     }
     order_qt_semi_join_groups groupedSemiJoin
+
+    // A projected IN keeps all 20 left keys. Only the left k should have stats in the mark join group.
+    explain {
+        sql """
+            MEMO PLAN SELECT k, k IN (SELECT k FROM semi_join_output_ndv_right) AS matched
+            FROM semi_join_output_ndv_left
+        """
+        check { plan ->
+            plan.split(/(?m)^Group\[/).any { group ->
+                def keys = group.readLines().findAll { it.trim().startsWith("k#") && it.contains(" -> ndv=") }
+                group.contains("LogicalJoin[") && group.contains("isMarkJoin=true") &&
+                        keys.size() == 1 && (keys[0] =~ /ndv=20(\.0+)?,/)
+            }
+        }
+    }
 }
