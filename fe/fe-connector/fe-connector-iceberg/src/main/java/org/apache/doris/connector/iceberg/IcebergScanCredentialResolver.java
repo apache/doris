@@ -28,13 +28,14 @@ import org.apache.iceberg.io.SupportsStorageCredentials;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
 /**
@@ -114,8 +115,15 @@ final class IcebergScanCredentialResolver {
         if (unwrappedScanIO == unwrappedTableIO) {
             return ExtractedCredentials.fallbackToTable();
         }
-        Map<String, String> props = new HashMap<>(unwrappedScanIO.properties());
-        String planId = props.remove(REST_SCAN_PLAN_ID_KEY);
+        Map<String, String> props = new HashMap<>();
+        // Iceberg 1.12 constructs the scan FileIO from catalog properties. LoadTable
+        // properties can provide a more specific endpoint for this table.
+        Map<String, String> scanProperties = unwrappedScanIO.properties();
+        copyRoutingProperties(scanProperties, props);
+        if (unwrappedTableIO != null) {
+            copyRoutingProperties(unwrappedTableIO.properties(), props);
+        }
+        String planId = scanProperties.get(REST_SCAN_PLAN_ID_KEY);
         List<StorageCredential> credentials = unwrappedScanIO instanceof SupportsStorageCredentials
                 ? ((SupportsStorageCredentials) unwrappedScanIO).credentials()
                 : Collections.emptyList();
@@ -139,96 +147,88 @@ final class IcebergScanCredentialResolver {
         }
     }
 
-    /**
-     * Resolves a single raw credential map covering all planned data and delete file paths.
-     * Returns an empty map when no scan-scoped credentials apply (table-level fallback).
-     */
-    static Map<String, String> resolveForPaths(ExtractedCredentials extracted,
-            Collection<String> rawFilePaths, UnaryOperator<String> uriNormalizer, String tableName) {
+    private static void copyRoutingProperties(Map<String, String> source, Map<String, String> target) {
+        // Do not inherit keys or session tokens from the catalog or table identity.
+        // Canonicalize aliases at each layer so a later client.region overrides an earlier s3.region.
+        String region = source.getOrDefault("s3.region", source.get("client.region"));
+        if (region != null) {
+            target.put("s3.region", region);
+        }
+        for (String key : List.of("s3.endpoint", "s3.path-style-access")) {
+            if (source.containsKey(key)) {
+                target.put(key, source.get(key));
+            }
+        }
+    }
+
+    static Map<String, String> resolveForPaths(ExtractedCredentials extracted, Collection<String> rawFilePaths,
+            Function<Map<String, String>, UnaryOperator<String>> normalizerFactory, String tableName) {
         if (extracted == null || !extracted.isScanScoped()) {
             return Collections.emptyMap();
         }
         return resolveForPaths(extracted.credentials(), extracted.sanitizedIoProps(),
-                rawFilePaths, uriNormalizer, tableName);
+                rawFilePaths, normalizerFactory, tableName);
     }
 
+    private record Candidate(String prefix, String normalizedPrefix, Map<String, String> config,
+            UnaryOperator<String> normalizer) {
+        int matchLength(String path) {
+            if (prefixMatches(normalize(normalizer, path), normalizedPrefix)) {
+                return normalizedPrefix.length();
+            }
+            return prefixMatches(path, prefix) ? prefix.length() : -1;
+        }
+    }
+
+    /** Resolve prefixes with the same endpoint and identity used to build the final scan ranges. */
     static Map<String, String> resolveForPaths(List<StorageCredential> credentials,
-            Map<String, String> sanitizedIoProps, Collection<String> rawFilePaths,
-            UnaryOperator<String> uriNormalizer, String tableName) {
-        if (credentials == null || credentials.isEmpty()) {
+            Map<String, String> ioProps, Collection<String> rawFilePaths,
+            Function<Map<String, String>, UnaryOperator<String>> normalizerFactory, String tableName) {
+        if (credentials.isEmpty() || rawFilePaths.isEmpty()) {
             return Collections.emptyMap();
         }
-        UnaryOperator<String> normalizer = uriNormalizer != null ? uriNormalizer : UnaryOperator.identity();
-
-        Map<String, String> matchedConfig = null;
-        if (rawFilePaths == null || rawFilePaths.isEmpty()) {
-            // Empty task set (e.g. residual pruned every split): require consistent configs if any exist.
-            for (StorageCredential credential : credentials) {
-                Map<String, String> sanitized = sanitizeConfig(credential.config());
-                if (matchedConfig == null) {
-                    matchedConfig = sanitized;
-                } else if (!matchedConfig.equals(sanitized)) {
-                    throw multipleDistinctCredentials(tableName);
-                }
-            }
-        } else {
-            for (String rawPath : rawFilePaths) {
-                StorageCredential best = matchLongestPrefix(credentials, rawPath, normalizer);
-                if (best == null) {
-                    throw new DorisConnectorException(
-                            "No scan-scoped storage credential prefix matches file path '" + rawPath
-                                    + "' for table " + tableName);
-                }
-                Map<String, String> sanitized = sanitizeConfig(best.config());
-                if (matchedConfig == null) {
-                    matchedConfig = sanitized;
-                } else if (!matchedConfig.equals(sanitized)) {
-                    throw multipleDistinctCredentials(tableName);
-                }
-            }
-        }
-
-        Map<String, String> merged = new HashMap<>();
-        if (sanitizedIoProps != null) {
-            // Scan FileIO inherits catalog properties, including the previous identity and secrets.
-            for (String key : List.of("s3.endpoint", "s3.region", "client.region", "s3.path-style-access")) {
-                if (sanitizedIoProps.containsKey(key)) {
-                    merged.put(key, sanitizedIoProps.get(key));
-                }
-            }
-        }
-        if (matchedConfig != null) {
-            merged.putAll(matchedConfig);
-        }
-        merged.remove(REST_SCAN_PLAN_ID_KEY);
-        return Collections.unmodifiableMap(merged);
-    }
-
-    static StorageCredential matchLongestPrefix(List<StorageCredential> credentials, String rawPath,
-            UnaryOperator<String> uriNormalizer) {
-        Objects.requireNonNull(rawPath, "rawPath");
-        String normalizedPath = normalize(uriNormalizer, rawPath);
-        StorageCredential best = null;
-        int bestLen = -1;
-        boolean ambiguous = false;
+        Map<Map<String, String>, UnaryOperator<String>> normalizers = new HashMap<>();
+        List<Candidate> candidates = new ArrayList<>();
         for (StorageCredential credential : credentials) {
-            if (credential == null || credential.prefix() == null || credential.prefix().isEmpty()) {
+            String prefix = credential.prefix();
+            if (prefix == null || prefix.isEmpty() || !couldMatch(prefix, rawFilePaths)) {
                 continue;
             }
-            String rawPrefix = credential.prefix();
-            String normalizedPrefix = normalize(uriNormalizer, rawPrefix);
-            int matchedLen = -1;
-            if (prefixMatches(normalizedPath, normalizedPrefix)) {
-                matchedLen = normalizedPrefix.length();
-            } else if (prefixMatches(rawPath, rawPrefix)) {
-                matchedLen = rawPrefix.length();
+            Map<String, String> config = new HashMap<>();
+            copyRoutingProperties(ioProps, config);
+            config.putAll(sanitizeConfig(credential.config()));
+            copyRoutingProperties(credential.config(), config);
+            config.remove("client.region");
+            UnaryOperator<String> normalizer = normalizers.computeIfAbsent(config, normalizerFactory);
+            candidates.add(new Candidate(prefix, normalize(normalizer, prefix), config, normalizer));
+        }
+
+        Map<String, String> matchedConfig = null;
+        for (String path : rawFilePaths) {
+            Map<String, String> best = matchLongestPrefix(candidates, path);
+            if (best == null) {
+                throw new DorisConnectorException("No scan-scoped storage credential prefix matches file path '"
+                        + path + "' for table " + tableName);
             }
+            if (matchedConfig != null && !matchedConfig.equals(best)) {
+                throw multipleDistinctCredentials(tableName);
+            }
+            matchedConfig = best;
+        }
+        return Collections.unmodifiableMap(matchedConfig);
+    }
+
+    private static Map<String, String> matchLongestPrefix(List<Candidate> candidates, String path) {
+        Map<String, String> best = null;
+        int bestLen = -1;
+        boolean ambiguous = false;
+        for (Candidate candidate : candidates) {
+            int matchedLen = candidate.matchLength(path);
             if (matchedLen > bestLen) {
                 bestLen = matchedLen;
-                best = credential;
+                best = candidate.config();
                 ambiguous = false;
-            } else if (best != null && matchedLen == bestLen
-                    && !sanitizeConfig(best.config()).equals(sanitizeConfig(credential.config()))) {
+            } else if (best != null && matchedLen == bestLen && !best.equals(candidate.config())) {
                 ambiguous = true;
             }
         }
@@ -236,6 +236,26 @@ final class IcebergScanCredentialResolver {
             throw new DorisConnectorException("Conflicting Iceberg scan credentials for the same prefix");
         }
         return best;
+    }
+
+    // A plan can list unrelated prefixes without the endpoint needed to build a storage
+    // adapter for them. Rule out disjoint S3 keys before using their credentials. Leave
+    // relative locations and unfamiliar schemes to the table's normalizer.
+    private static boolean couldMatch(String prefix, Collection<String> paths) {
+        if (!isS3Path(prefix)) {
+            return true;
+        }
+        String keyPrefix = prefix.substring(prefix.indexOf(':') + 3);
+        for (String path : paths) {
+            if (!isS3Path(path) || prefixMatches(path.substring(path.indexOf(':') + 3), keyPrefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isS3Path(String path) {
+        return path.startsWith("s3://") || path.startsWith("s3a://") || path.startsWith("s3n://");
     }
 
     private static boolean prefixMatches(String path, String prefix) {

@@ -98,6 +98,19 @@ public class IcebergResidualConverterTest {
     }
 
     @Test
+    public void preservesDecimalComparisonBoundaries() {
+        assertSingleLiteral(Expressions.lessThan("dec", "1.234"), TIcebergResidualLiteralType.DECIMAL, lit -> {
+            Assertions.assertEquals("1.234", lit.getStringVal());
+            Assertions.assertEquals(11, lit.getDecimalPrecision());
+            Assertions.assertEquals(3, lit.getDecimalScale());
+        });
+        Assertions.assertThrows(DorisConnectorException.class, () -> IcebergResidualConverter.convert(
+                Expressions.in("dec", "1.230", "2.00"), SCHEMA, "db.t"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> IcebergResidualConverter.convert(
+                Expressions.lessThan("dec", "1E+80"), SCHEMA, "db.t"));
+    }
+
+    @Test
     public void convertsAllSupportedScalarLiteralTypes() {
         UUID uuid = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
         assertSingleLiteral(Expressions.equal("b", true), TIcebergResidualLiteralType.BOOLEAN,

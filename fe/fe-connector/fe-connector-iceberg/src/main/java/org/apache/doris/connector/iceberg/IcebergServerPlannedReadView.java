@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import com.google.common.collect.Maps;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DeleteFiles;
@@ -36,6 +37,7 @@ import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.RewriteManifests;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaAwareDataTableScan;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
@@ -59,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Statement read of a server-planned REST table.
@@ -78,10 +81,21 @@ final class IcebergServerPlannedReadView implements Table, SupportsDistributedSc
     private final TableMetadata pinned;
     private final long pinnedSnapshotId;
     private final Labels labels;
+    private final Map<Integer, PartitionSpec> scanSpecs;
 
-    private IcebergServerPlannedReadView(Table delegate, TableMetadata metadata) {
+    private IcebergServerPlannedReadView(Table delegate, TableMetadata metadata, Schema specSchema) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
-        this.pinned = detach(delegate, metadata);
+        this.pinned = metadata;
+        if (specSchema == null) {
+            this.scanSpecs = null;
+        } else {
+            // A spec added after the selected snapshot may not bind to its schema. Only bind specs
+            // referenced by returned tasks. Discovering them from manifests would bypass REST planning.
+            Map<Integer, PartitionSpec> cache = new ConcurrentHashMap<>();
+            Map<Integer, PartitionSpec> specs = pinned != null ? pinned.specsById() : delegate.specs();
+            this.scanSpecs = Maps.transformValues(specs, spec -> cache.computeIfAbsent(spec.specId(),
+                    id -> spec.toUnbound().bind(specSchema, true)));
+        }
         Snapshot current = this.pinned == null ? null : this.pinned.currentSnapshot();
         this.pinnedSnapshotId = current == null ? -1L : current.snapshotId();
         Labels loaded = delegate instanceof SupportsLabels ? ((SupportsLabels) delegate).labels() : null;
@@ -94,18 +108,11 @@ final class IcebergServerPlannedReadView implements Table, SupportsDistributedSc
             return (IcebergServerPlannedReadView) table;
         }
         TableMetadata metadata = table instanceof BaseTable ? ((BaseTable) table).operations().current() : null;
-        return new IcebergServerPlannedReadView(table, metadata);
+        return pinDetached(table, detach(table, metadata));
     }
 
-    /**
-     * Pins {@code metadata} when the cache already detached it. {@code metadata} may still be the
-     * live object; the constructor copies it unless doing so would fetch an unloaded snapshot list.
-     */
-    static IcebergServerPlannedReadView pin(Table table, TableMetadata metadata) {
-        if (table instanceof IcebergServerPlannedReadView) {
-            return (IcebergServerPlannedReadView) table;
-        }
-        return new IcebergServerPlannedReadView(table, metadata);
+    static IcebergServerPlannedReadView pinDetached(Table table, TableMetadata metadata) {
+        return new IcebergServerPlannedReadView(table, metadata, null);
     }
 
     /**
@@ -158,6 +165,9 @@ final class IcebergServerPlannedReadView implements Table, SupportsDistributedSc
 
     @Override
     public Map<Integer, PartitionSpec> specs() {
+        if (scanSpecs != null) {
+            return scanSpecs;
+        }
         return pinned != null ? pinned.specsById() : delegate.specs();
     }
 
@@ -342,6 +352,12 @@ final class IcebergServerPlannedReadView implements Table, SupportsDistributedSc
         }
         if (projectSchema) {
             scan = scan.project(selectedSchema);
+        }
+        if (selectedSchema != null && !selectedSchema.sameSchema(delegate.schema())) {
+            // The REST parser evaluates residuals against each task's spec. Binding by a reused
+            // column name in today's schema can turn a historical predicate into a constant.
+            return SchemaAwareDataTableScan.withPlanningTable(scan,
+                    new IcebergServerPlannedReadView(delegate, pinned, selectedSchema));
         }
         return scan;
     }

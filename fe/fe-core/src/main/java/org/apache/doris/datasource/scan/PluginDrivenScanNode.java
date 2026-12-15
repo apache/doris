@@ -95,6 +95,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.rpc.FileScanEncryption;
+import org.apache.doris.rpc.FileScanRequirements;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TColumnCategory;
@@ -104,6 +105,8 @@ import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
+import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TUnit;
@@ -195,6 +198,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // -1 / false until computeBatchMode runs.
     private long streamingSplitEstimate = -1;
     private boolean streamingBatch;
+    private boolean hasRangeFilter;
 
     // FIX-E (explain gap): native (ORC/Parquet) vs total scan-range counts accumulated in getSplits()
     // from ConnectorScanRange.isNativeReadRange(), surfaced to the connector's appendExplainInfo for the
@@ -2733,6 +2737,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         // Delegate format-specific Thrift construction to the connector SPI
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
+        if (FileScanRequirements.hasRangeFilter(tableFormatFileDesc)) {
+            hasRangeFilter = true;
+        }
         if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())) {
             // Shared protection fences late encrypted files without changing a range's physical reader.
             params.setFormatType(rangeDesc.getFormatType());
@@ -2746,6 +2753,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         rangeDesc.setTableFormatParams(tableFormatFileDesc);
     }
 
+
+    @Override
+    protected void toThrift(TPlanNode planNode) {
+        super.toThrift(planNode);
+        if (hasRangeFilter) {
+            // A backend can restart after the capability check. An older reader would ignore
+            // an optional filter field but must reject an unknown execution node.
+            planNode.setNodeType(TPlanNodeType.FILE_SCAN_NODE_WITH_RANGE_FILTERS);
+        }
+    }
 
     @Override
     protected boolean isFileCacheAdmissionApplicable() {

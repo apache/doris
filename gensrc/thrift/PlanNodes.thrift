@@ -64,7 +64,9 @@ enum TPlanNodeType {
   REC_CTE_NODE = 35,
   REC_CTE_SCAN_NODE = 36,
   BUCKETED_AGGREGATION_NODE = 37,
-  LOCAL_EXCHANGE_NODE = 38
+  LOCAL_EXCHANGE_NODE = 38,
+  // Older readers must reject a fragment whose per-range filters they would otherwise skip.
+  FILE_SCAN_NODE_WITH_RANGE_FILTERS = 39
 }
 
 struct TKeyRange {

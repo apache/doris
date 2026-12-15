@@ -326,13 +326,11 @@ final class IcebergTableCache {
 
         private Table snapshotReadTable() {
             if (IcebergScanPlanning.requiresServerSideScanPlanning(table)) {
-                TableMetadata metadata = null;
-                if (table instanceof BaseTable) {
-                    metadata = snapshotMetadataJson == null
-                            ? ((BaseTable) table).operations().current()
-                            : TableMetadataParser.fromJson(snapshotMetadataLocation, snapshotMetadataJson);
+                if (snapshotMetadataJson == null) {
+                    return IcebergServerPlannedReadView.pin(table);
                 }
-                return IcebergServerPlannedReadView.pin(table, metadata);
+                return IcebergServerPlannedReadView.pinDetached(table,
+                        TableMetadataParser.fromJson(snapshotMetadataLocation, snapshotMetadataJson));
             }
             if (!(table instanceof BaseTable)) {
                 return table;

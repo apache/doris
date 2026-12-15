@@ -232,6 +232,13 @@ final class IcebergResidualConverter {
             Set<?> values = predicate.asSetPredicate().literalSet();
             List<TIcebergResidualLiteral> lits = new ArrayList<>(values.size());
             for (Object value : values) {
+                // Iceberg uses BigDecimal.equals for a bound set, unlike scalar comparison.
+                // The native reader compares numerically, so require the column's exact scale.
+                if (value instanceof BigDecimal && ((BigDecimal) value).scale()
+                        != ((Types.DecimalType) field.type()).scale()) {
+                    throw unsupported(tableName, originalResidual,
+                            "decimal set literal scale differs from the column", null);
+                }
                 lits.add(convertLiteral(value, field.type(), tableName, originalResidual));
             }
             node.setLiterals(lits);
@@ -330,10 +337,18 @@ final class IcebergResidualConverter {
             case DECIMAL: {
                 Types.DecimalType decType = (Types.DecimalType) type;
                 BigDecimal decimal = (BigDecimal) value;
+                // Rounding the boundary to the column's scale changes both strict inequalities
+                // and equality. Check the expanded size before formatting exponent notation.
+                int scale = Math.max(decType.scale(), decimal.scale());
+                long integerDigits = Math.max(decType.precision() - decType.scale(),
+                        (long) decimal.precision() - decimal.scale());
+                if (integerDigits + scale > 76) {
+                    throw unsupported(tableName, originalResidual, "decimal exceeds Decimal256 precision", null);
+                }
                 lit.setType(TIcebergResidualLiteralType.DECIMAL);
                 lit.setStringVal(decimal.toPlainString());
-                lit.setDecimalPrecision(decType.precision());
-                lit.setDecimalScale(decType.scale());
+                lit.setDecimalPrecision((int) integerDigits + scale);
+                lit.setDecimalScale(scale);
                 return lit;
             }
             default:

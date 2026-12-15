@@ -34,6 +34,26 @@
 3
 4
 
+-- !tag_before_rename --
+1	7
+
+-- !tag_cached --
+1	7
+
+-- !tag_client --
+1	7
+
+-- !tag_server --
+1	7
+
+-- !partition --
+1	7
+1	9
+
+-- !lineage --
+1	0
+2	1
+
 -- !client_after --
 1
 2
