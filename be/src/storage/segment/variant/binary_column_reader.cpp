@@ -223,6 +223,21 @@ Status CombineMultipleBinaryColumnIterator::seek_to_ordinal(ordinal_t ord_idx) {
     return Status::OK();
 }
 
+Status CombineMultipleBinaryColumnIterator::init_prefetcher(const SegmentPrefetchParams& params) {
+    for (auto& it : _iters) {
+        RETURN_IF_ERROR(it->init_prefetcher(params));
+    }
+    return Status::OK();
+}
+
+void CombineMultipleBinaryColumnIterator::collect_prefetchers(
+        std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
+        PrefetcherInitMethod init_method) {
+    for (auto& it : _iters) {
+        it->collect_prefetchers(prefetchers, init_method);
+    }
+}
+
 // Before #70001 sparse rows could be in path-component order (a.c before a-d).
 // A multi-bucket merge already sorts by full path. For one legacy bucket, only
 // allocate a permutation if an appended row is actually out of order.

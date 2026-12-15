@@ -93,6 +93,8 @@ struct BinaryColumnCache {
         READ_BY_ROWIDS = 3,
     };
     State state = State::INVALID;
+    // Several exact paths can share one MAP. Register its prefetchers once per scan.
+    bool prefetch_pending = false;
 
     ordinal_t offset = 0;              // Current offset position for sequential reads
     std::unique_ptr<rowid_t[]> rowids; // Cached row IDs for random access reads
