@@ -36,11 +36,19 @@
 
 #include "agent/be_exec_version_manager.h"
 #include "common/config.h"
+#include "core/arena.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_number.h"
+#include "core/string_buffer.hpp"
+#include "exprs/aggregate/aggregate_function_percentile.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "exprs/aggregate/aggregate_function_state_union.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "testutil/test_config.h"
 
 namespace doris {
@@ -225,6 +233,189 @@ TEST_F(BlockReaderAggFlushTest, PeriodicFlushManyWindowsSingleGroup) {
     ASSERT_EQ(target_columns[1]->size(), 1);
     int64_t expected = static_cast<int64_t>(kRows) * (kRows + 1) / 2; // 5050
     EXPECT_EQ(read_int64(*target_columns[1], 0), expected);
+}
+
+namespace block_reader_tdigest_test {
+
+AggregateFunctionPtr make_percentile_approx_union_fn(DataTypePtr* agg_state_type_out) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto nested = AggregateFunctionSimpleFactory::instance().get(
+            "percentile_approx", {double_type, double_type}, double_type, false,
+            BeExecVersionManager::get_newest_version(), {.column_names = {}});
+    DCHECK(nested != nullptr);
+    nested->set_version(BeExecVersionManager::get_newest_version());
+    auto state_type = std::make_shared<DataTypeAggState>(
+            DataTypes {double_type, double_type}, false, "percentile_approx",
+            BeExecVersionManager::get_newest_version(), double_type);
+    if (agg_state_type_out != nullptr) {
+        *agg_state_type_out = state_type;
+    }
+    return AggregateStateUnion::create(nested, {state_type}, state_type);
+}
+
+std::string serialize_partial(double start_value, size_t count) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto fn = AggregateFunctionSimpleFactory::instance().get(
+            "percentile_approx", {double_type, double_type}, double_type, false,
+            BeExecVersionManager::get_newest_version(), {.column_names = {}});
+    DCHECK(fn != nullptr);
+    fn->set_version(BeExecVersionManager::get_newest_version());
+
+    auto values = ColumnFloat64::create();
+    auto quantiles = ColumnFloat64::create();
+    for (size_t i = 0; i < count; ++i) {
+        values->insert_value(start_value + static_cast<double>(i));
+        quantiles->insert_value(0.5);
+    }
+    const IColumn* cols[] = {values.get(), quantiles.get()};
+    Arena arena;
+    AggregateFunctionGuard guard(fn.get());
+    fn->add_batch_single_place(count, guard.data(), cols, arena);
+    auto out = ColumnString::create();
+    fn->serialize_without_key_to_column(guard.data(), *out);
+    return out->get_data_at(0).to_string();
+}
+
+double finalize_serialized_state(StringRef serialized) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto fn = AggregateFunctionSimpleFactory::instance().get(
+            "percentile_approx", {double_type, double_type}, double_type, false,
+            BeExecVersionManager::get_newest_version(), {.column_names = {}});
+    DCHECK(fn != nullptr);
+    fn->set_version(BeExecVersionManager::get_newest_version());
+
+    Arena arena;
+    AggregateFunctionGuard guard(fn.get());
+    VectorBufferReader reader(serialized);
+    fn->deserialize(guard.data(), reader, arena);
+    auto res = ColumnFloat64::create();
+    fn->insert_result_into(guard.data(), *res);
+    return res->get_element(0);
+}
+
+std::unique_ptr<Block> make_agg_state_source_block(const DataTypePtr& agg_state_type, size_t n_rows,
+                                                   size_t samples_per_row, int64_t key_value) {
+    auto block = Block::create_unique();
+    auto key_col = ColumnInt64::create();
+    auto val_col = ColumnString::create();
+    for (size_t i = 0; i < n_rows; ++i) {
+        key_col->insert_value(key_value);
+        const std::string bytes =
+                serialize_partial(static_cast<double>(i * samples_per_row), samples_per_row);
+        val_col->insert_data(bytes.data(), bytes.size());
+    }
+    block->insert({std::move(key_col), std::make_shared<DataTypeInt64>(), "k"});
+    block->insert({std::move(val_col), agg_state_type, "v"});
+    return block;
+}
+
+} // namespace block_reader_tdigest_test
+
+class BlockReaderAggStatePercentileTrackingTest : public testing::Test {};
+
+DORIS_TEST_SUITE_CONFIG(BlockReaderAggStatePercentileTrackingTest) {
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+TEST_F(BlockReaderAggStatePercentileTrackingTest,
+       CompactionTrackerTracksDigestAcrossPeriodicFlushCloseAndEarlyExit) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    constexpr size_t kBatchMaxRows = 4;
+    constexpr size_t kRows = 10;
+    constexpr size_t kSamplesPerRow = 128;
+
+    DataTypePtr agg_state_type;
+    auto union_fn = block_reader_tdigest_test::make_percentile_approx_union_fn(&agg_state_type);
+    ASSERT_NE(union_fn, nullptr);
+    auto src_block = block_reader_tdigest_test::make_agg_state_source_block(
+            agg_state_type, kRows, kSamplesPerRow, /*key_value=*/7);
+
+    auto compaction_tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::COMPACTION, "BlockReaderPercentileApproxCompaction");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(compaction_tracker);
+    test::set_config(config::enable_adaptive_batch_size, false);
+
+    auto configure_reader = [&](BlockReader& reader) {
+        reader._reader_context.batch_size = kBatchMaxRows;
+        reader._agg_columns_idx = {1};
+        reader._stored_data_columns = make_stored_columns(*src_block, kBatchMaxRows);
+        reader._stored_has_null_tag.assign(reader._stored_data_columns.size(), false);
+        reader._stored_has_variable_length_tag = {false, true};
+        auto* place = new char[union_fn->size_of_data()];
+        union_fn->create(place);
+        reader._agg_functions.push_back(union_fn);
+        reader._agg_places.push_back(place);
+    };
+
+    // 1. Normal completion across multiple mid-group flush windows under COMPACTION tracker.
+    std::string final_state_bytes;
+    {
+        BlockReader reader;
+        configure_reader(reader);
+        MutableColumns target_columns;
+        target_columns.push_back(ColumnInt64::create());
+        target_columns.push_back(ColumnString::create());
+
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        const int64_t baseline = compaction_tracker->consumption();
+
+        for (size_t i = 0; i < kRows; ++i) {
+            reader._next_row.block = std::shared_ptr<Block>(src_block.get(), [](Block*) {});
+            reader._next_row.row_pos = static_cast<int>(i);
+            reader._next_row.is_same = (i > 0);
+            reader._append_agg_data(target_columns);
+        }
+
+        // Group is still open after periodic flushes: TrackedTDigest must be live in COMPACTION tracker.
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_GT(compaction_tracker->consumption(), baseline);
+        const auto& live_state =
+                *reinterpret_cast<const PercentileApproxState*>(reader._agg_places[0]);
+        ASSERT_NE(live_state.digest, nullptr);
+        ASSERT_NE(live_state.digest->unprocessed().data(), nullptr);
+        EXPECT_TRUE(compaction_tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(live_state.digest->unprocessed().data())));
+
+        // Close group, emit merged AGG_STATE, and reset place.
+        reader._agg_data_counters.push_back(reader._last_agg_data_counter);
+        reader._last_agg_data_counter = 0;
+        reader._update_agg_data(target_columns);
+        ASSERT_EQ(target_columns[1]->size(), 1);
+        final_state_bytes = target_columns[1]->get_data_at(0).to_string();
+    }
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(compaction_tracker->consumption(), 0);
+    EXPECT_TRUE(compaction_tracker->_address_sanitizers.empty());
+    EXPECT_TRUE(compaction_tracker->_error_address_sanitizers.empty());
+    EXPECT_NEAR(block_reader_tdigest_test::finalize_serialized_state(
+                        StringRef(final_state_bytes.data(), final_state_bytes.size())),
+                static_cast<double>(kRows * kSamplesPerRow - 1) / 2.0, 2.0);
+
+    // 2. Early exit mid-group: ~BlockReader() destroys unfinished TrackedTDigest cleanly.
+    {
+        BlockReader reader;
+        configure_reader(reader);
+        MutableColumns target_columns;
+        target_columns.push_back(ColumnInt64::create());
+        target_columns.push_back(ColumnString::create());
+
+        for (size_t i = 0; i < kBatchMaxRows + 1; ++i) {
+            reader._next_row.block = std::shared_ptr<Block>(src_block.get(), [](Block*) {});
+            reader._next_row.row_pos = static_cast<int>(i);
+            reader._next_row.is_same = (i > 0);
+            reader._append_agg_data(target_columns);
+        }
+        const auto& live_state =
+                *reinterpret_cast<const PercentileApproxState*>(reader._agg_places[0]);
+        ASSERT_NE(live_state.digest, nullptr);
+        ASSERT_NE(live_state.digest->unprocessed().data(), nullptr);
+        EXPECT_TRUE(compaction_tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(live_state.digest->unprocessed().data())));
+    }
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(compaction_tracker->consumption(), 0);
+    EXPECT_TRUE(compaction_tracker->_address_sanitizers.empty());
+    EXPECT_TRUE(compaction_tracker->_error_address_sanitizers.empty());
 }
 
 } // namespace doris

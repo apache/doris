@@ -90,7 +90,7 @@ struct PercentileApproxState {
             if (!std::isfinite(compression) || compression < 2048 || compression > 10000) {
                 compression = 10000;
             }
-            digest = TDigest::create_unique(compression);
+            digest = TrackedTDigest::create_unique(compression);
             check_quantile(quantile);
             target_quantile = quantile;
             compressions = compression;
@@ -124,7 +124,7 @@ struct PercentileApproxState {
         buf.read_binary(compressions);
         std::string str;
         buf.read_binary(str);
-        digest = TDigest::create_unique(compressions);
+        digest = TrackedTDigest::create_unique(compressions);
         digest->unserialize((uint8_t*)str.c_str());
     }
 
@@ -143,7 +143,7 @@ struct PercentileApproxState {
         if (!init_flag || digest->total_size() == 0) {
             target_quantile = rhs.target_quantile;
             compressions = rhs.compressions;
-            digest = TDigest::create_unique(compressions);
+            digest = TrackedTDigest::create_unique(compressions);
             init_flag = true;
         } else if (UNLIKELY(target_quantile != rhs.target_quantile ||
                             compressions != rhs.compressions)) {
@@ -167,11 +167,11 @@ struct PercentileApproxState {
     void reset() {
         target_quantile = INIT_QUANTILE;
         init_flag = false;
-        digest = TDigest::create_unique(compressions);
+        digest = TrackedTDigest::create_unique(compressions);
     }
 
     bool init_flag = false;
-    std::unique_ptr<TDigest> digest;
+    std::unique_ptr<TrackedTDigest> digest;
     double target_quantile = INIT_QUANTILE;
     float compressions = 10000;
 };
@@ -356,7 +356,7 @@ struct PercentileApproxArrayState {
             levels.permutation[i] = i;
         }
         if (!levels.empty()) {
-            digest = TDigest::create_unique(compressions);
+            digest = TrackedTDigest::create_unique(compressions);
         }
         init_flag = true;
     }
@@ -400,7 +400,7 @@ struct PercentileApproxArrayState {
         }
         std::string str;
         buf.read_binary(str);
-        digest = TDigest::create_unique(compressions);
+        digest = TrackedTDigest::create_unique(compressions);
         digest->unserialize(reinterpret_cast<const uint8_t*>(str.data()));
     }
 
@@ -412,7 +412,7 @@ struct PercentileApproxArrayState {
         if (!has_samples()) {
             levels = rhs.levels;
             compressions = rhs.compressions;
-            digest = TDigest::create_unique(compressions);
+            digest = TrackedTDigest::create_unique(compressions);
             init_flag = true;
         } else if (UNLIKELY(compressions != rhs.compressions ||
                             levels.quantiles != rhs.levels.quantiles)) {
@@ -445,7 +445,7 @@ struct PercentileApproxArrayState {
 
     bool init_flag = false;
     PercentileLevels levels;
-    std::unique_ptr<TDigest> digest;
+    std::unique_ptr<TrackedTDigest> digest;
     float compressions = 10000;
 };
 

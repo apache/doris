@@ -20,13 +20,22 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <bit>
+#include <cstdint>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <vector>
 
+#include "common/config.h"
+#include "common/exception.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -384,6 +393,433 @@ TEST_F(TDigestTest, SingletonGroupsKeepMemoryProportionalToData) {
     for (size_t i = 0; i < kGroups; ++i) {
         EXPECT_FLOAT_EQ(static_cast<float>(i), digests[i]->quantile(0.5f));
     }
+}
+
+namespace tdigest_tracking_test {
+
+std::vector<uint8_t> decode_hex(std::string_view hex) {
+    std::vector<uint8_t> out;
+    out.reserve(hex.size() / 2);
+    auto hex_val = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') {
+            return static_cast<uint8_t>(c - '0');
+        }
+        return static_cast<uint8_t>(10 + (c - 'a'));
+    };
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        out.push_back(static_cast<uint8_t>((hex_val(hex[i]) << 4) | hex_val(hex[i + 1])));
+    }
+    return out;
+}
+
+template <typename Digest>
+std::vector<uint8_t> serialize_digest(Digest& digest) {
+    std::vector<uint8_t> out(digest.serialized_size());
+    digest.serialize(out.data());
+    return out;
+}
+
+template <typename Digest>
+size_t vector_capacity_bytes(const Digest& digest) {
+    return (digest._processed.capacity() + digest._unprocessed.capacity()) * sizeof(Centroid) +
+           digest._cumulative.capacity() * sizeof(Weight);
+}
+
+// Baseline serialized payloads and IEEE-754 bit patterns captured on unmodified
+// dfef549661a before TDigestImpl parameterization.
+constexpr std::string_view kBaselineWeightedC2048Hex =
+        "7401000000000045ffff7f7fffff7fff001000000000000000400000000000000000000000001b43"
+        "00000000280000000000a0c10000803f000088c100000040000060c100004040000030c100008040"
+        "000000c10000a0400000a0c00000c040000000c00000e0400000803f0000803f0000804000000040"
+        "0000e040000040400000204100008040000050410000a040000080410000c040000098410000e040"
+        "0000b0410000803f0000c841000000400000e041000040400000f84100008040000008420000a040"
+        "000014420000c040000020420000e04000002c420000803f00003842000000400000444200004040"
+        "000050420000804000005c420000a040000068420000c040000074420000e040000080420000803f"
+        "000086420000004000008c42000040400000924200008040000098420000a04000009e420000c040"
+        "0000a4420000e0400000aa420000803f0000b042000000400000b642000040400000bc4200008040"
+        "0000c2420000a04000000000";
+
+constexpr std::string_view kBaselineScalarC2048Hex =
+        "38050000000000450000ccc100009542001000000000000000400000000000000000804200008042"
+        "400000000000ccc10000803f0000bcc10000803f0000b4c10000803f0000a4c10000803f00009cc1"
+        "0000803f00008cc10000803f000084c10000803f000078c10000803f000058c10000803f000048c1"
+        "0000803f000028c10000803f000018c10000803f0000d0c00000803f0000b0c00000803f000060c0"
+        "0000803f000020c00000803f000000bf0000803f0000003f0000803f000060400000803f00009040"
+        "0000803f0000d0400000803f0000f0400000803f000018410000803f000028410000803f00003841"
+        "0000803f000058410000803f000068410000803f000084410000803f00008c410000803f0000a441"
+        "0000803f0000ac410000803f0000bc410000803f0000c4410000803f0000d4410000803f0000dc41"
+        "0000803f0000f4410000803f0000fc410000803f000006420000803f00000a420000803f00001242"
+        "0000803f000016420000803f000022420000803f000026420000803f00002e420000803f00003242"
+        "0000803f00003a420000803f00003e420000803f000042420000803f00004a420000803f00004e42"
+        "0000803f000056420000803f00005a420000803f000066420000803f00006a420000803f00007242"
+        "0000803f000076420000803f00007e420000803f000081420000803f000087420000803f00008942"
+        "0000803f00008d420000803f00008f420000803f000093420000803f000095420000803f40000000"
+        "000024410000803f00007d420000803f00009a410000803f008090420000803f0000e2410000803f"
+        "0080a2420000803f000015420000803f0080b4420000803f000039420000803f0080c6420000803f"
+        "00005d420000803f000034410000803f008080420000803f0000a2410000803f008092420000803f"
+        "0000ea410000803f0080a4420000803f000019420000803f0080b6420000803f00003d420000803f"
+        "0080c8420000803f000061420000803f000044410000803f008082420000803f0000aa410000803f"
+        "008094420000803f0000f2410000803f0080a6420000803f00001d420000803f0080b8420000803f"
+        "000041420000803f0080ca420000803f000065420000803f000054410000803f008084420000803f"
+        "0000b2410000803f008096420000803f0000fa410000803f0080a8420000803f000021420000803f"
+        "0080ba420000803f000045420000803f0080cc420000803f000069420000803f000064410000803f"
+        "008086420000803f0000ba410000803f008098420000803f000001420000803f0080aa420000803f"
+        "000025420000803f0080bc420000803f000049420000803f0080ce420000803f00006d420000803f"
+        "000074410000803f008088420000803f0000c2410000803f00809a420000803f000005420000803f"
+        "0080ac420000803f000029420000803f0080be420000803f00004d420000803f410000000000003f"
+        "0000c03f0000204000006040000090400000b0400000d0400000f040000008410000184100002841"
+        "00003841000048410000584100006841000078410000844100008c410000944100009c410000a441"
+        "0000ac410000b4410000bc410000c4410000cc410000d4410000dc410000e4410000ec410000f441"
+        "0000fc41000002420000064200000a4200000e42000012420000164200001a4200001e4200002242"
+        "0000264200002a4200002e42000032420000364200003a4200003e42000042420000464200004a42"
+        "00004e42000052420000564200005a4200005e42000062420000664200006a4200006e4200007242"
+        "0000764200007a4200007e4200008042";
+
+constexpr std::string_view kBaselineArrayC2048Hex =
+        "f403000000000045ffff7f7fffff7fff00100000000000000040000000000000000000000000f042"
+        "0000000078000000000000000000803f0000e8410000803f000068420000803f0000ae420000803f"
+        "000040400000803f000000420000803f000074420000803f0000b4420000803f0000c0400000803f"
+        "00000c420000803f000080420000803f0000ba420000803f000010410000803f000018420000803f"
+        "000086420000803f0000c0420000803f000040410000803f000024420000803f00008c420000803f"
+        "0000c6420000803f000070410000803f000030420000803f000092420000803f0000cc420000803f"
+        "000090410000803f00003c420000803f000098420000803f0000d2420000803f0000a8410000803f"
+        "000048420000803f00009e420000803f0000d8420000803f0000c0410000803f000054420000803f"
+        "0000a4420000803f0000de420000803f0000d8410000803f000060420000803f0000aa420000803f"
+        "0000803f0000803f0000f0410000803f00006c420000803f0000b0420000803f000080400000803f"
+        "000004420000803f000078420000803f0000b6420000803f0000e0400000803f000010420000803f"
+        "000082420000803f0000bc420000803f000020410000803f00001c420000803f000088420000803f"
+        "0000c2420000803f000050410000803f000028420000803f00008e420000803f0000c8420000803f"
+        "000080410000803f000034420000803f000094420000803f0000ce420000803f000098410000803f"
+        "000040420000803f00009a420000803f0000d4420000803f0000b0410000803f00004c420000803f"
+        "0000a0420000803f0000da420000803f0000c8410000803f000058420000803f0000a6420000803f"
+        "0000e0420000803f0000e0410000803f000064420000803f0000ac420000803f000000400000803f"
+        "0000f8410000803f000070420000803f0000b2420000803f0000a0400000803f000008420000803f"
+        "00007c420000803f0000b8420000803f000000410000803f000014420000803f000084420000803f"
+        "0000be420000803f000030410000803f000020420000803f00008a420000803f0000c4420000803f"
+        "000060410000803f00002c420000803f000090420000803f0000ca420000803f000088410000803f"
+        "000038420000803f000096420000803f0000d0420000803f0000a0410000803f000044420000803f"
+        "00009c420000803f0000d6420000803f0000b8410000803f000050420000803f0000a2420000803f"
+        "0000dc420000803f0000d0410000803f00005c420000803f0000a8420000803f000000000000803f"
+        "0000e8410000803f000068420000803f0000ae420000803f000040400000803f000000420000803f"
+        "000074420000803f00000000";
+
+template <typename Digest>
+void verify_baseline_compatibility() {
+    // 1. Scalar digest with processed + unprocessed merge.
+    {
+        const auto baseline_bytes = decode_hex(kBaselineScalarC2048Hex);
+        Digest d1(2048);
+        Digest d2(2048);
+        for (int i = 0; i < 64; ++i) {
+            d1.add(static_cast<float>((i * 37) % 101) - 25.5f);
+            d2.add(static_cast<float>((i * 53) % 97) + 10.25f);
+        }
+        d1.compress();
+        d1.merge(&d2);
+        EXPECT_EQ(serialize_digest(d1), baseline_bytes);
+
+        Digest restored(2048);
+        restored.unserialize(baseline_bytes.data());
+        EXPECT_EQ(serialize_digest(restored), baseline_bytes);
+
+        const std::vector<std::pair<float, uint32_t>> expected {
+                {0.0f, 0xc1cc0000U}, {0.25f, 0x416e0000U}, {0.5f, 0x42238000U},
+                {0.9f, 0x42a9e666U}, {1.0f, 0x42ce8000U},
+        };
+        for (const auto& [q, bits] : expected) {
+            EXPECT_EQ(std::bit_cast<uint32_t>(d1.quantile(q)), bits) << "q=" << q;
+            EXPECT_EQ(std::bit_cast<uint32_t>(restored.quantile(q)), bits) << "q=" << q;
+        }
+    }
+
+    // 2. Weighted digest.
+    {
+        const auto baseline_bytes = decode_hex(kBaselineWeightedC2048Hex);
+        Digest dw(2048);
+        for (int i = 0; i < 40; ++i) {
+            dw.add(static_cast<float>(i * 3 - 20), static_cast<float>((i % 7) + 1));
+        }
+        EXPECT_EQ(serialize_digest(dw), baseline_bytes);
+
+        Digest restored(2048);
+        restored.unserialize(baseline_bytes.data());
+        EXPECT_EQ(serialize_digest(restored), baseline_bytes);
+
+        const std::vector<std::pair<float, uint32_t>> expected {
+                {0.0f, 0xc1a00000U},
+                {0.5f, 0x421a7627U},
+                {0.95f, 0x42bab6dbU},
+                {1.0f, 0x42c20000U},
+        };
+        for (const auto& [q, bits] : expected) {
+            EXPECT_EQ(std::bit_cast<uint32_t>(dw.quantile(q)), bits) << "q=" << q;
+            EXPECT_EQ(std::bit_cast<uint32_t>(restored.quantile(q)), bits) << "q=" << q;
+        }
+    }
+
+    // 3. Batch quantiles (percentile_approx_array).
+    {
+        const auto baseline_bytes = decode_hex(kBaselineArrayC2048Hex);
+        Digest da(2048);
+        for (int i = 0; i < 120; ++i) {
+            da.add(static_cast<float>((i * 29) % 113));
+        }
+        EXPECT_EQ(serialize_digest(da), baseline_bytes);
+
+        Digest restored(2048);
+        restored.unserialize(baseline_bytes.data());
+        EXPECT_EQ(serialize_digest(restored), baseline_bytes);
+
+        const std::vector<double> levels {0.9, 0.0, 0.5, 0.1, 1.0, 0.99};
+        const std::vector<size_t> perm {1, 3, 2, 0, 5, 4};
+        const std::vector<uint64_t> expected_bits {0x4059200000000000ULL, 0x0000000000000000ULL,
+                                                   0x404bc00000000000ULL, 0x4023000000000000ULL,
+                                                   0x405c000000000000ULL, 0x405bd33340000000ULL};
+        std::vector<double> out_live(levels.size());
+        std::vector<double> out_restored(levels.size());
+        da.quantiles(levels.data(), perm.data(), levels.size(), out_live.data());
+        restored.quantiles(levels.data(), perm.data(), levels.size(), out_restored.data());
+        for (size_t i = 0; i < levels.size(); ++i) {
+            EXPECT_EQ(std::bit_cast<uint64_t>(out_live[i]), expected_bits[i]) << "i=" << i;
+            EXPECT_EQ(std::bit_cast<uint64_t>(out_restored[i]), expected_bits[i]) << "i=" << i;
+        }
+    }
+}
+
+} // namespace tdigest_tracking_test
+
+class TrackedTDigestTest : public ::testing::Test {};
+
+DORIS_TEST_SUITE_CONFIG(TrackedTDigestTest) {
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+TEST_F(TrackedTDigestTest, TracksBuffersAndMatchesPreChangeBaseline) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "TrackedTDigestTest_Baseline");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    const int64_t baseline = tracker->consumption();
+
+    // Untracked TDigest keeps baseline compatibility and does not touch QUERY tracker.
+    tdigest_tracking_test::verify_baseline_compatibility<TDigest>();
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), baseline);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+
+    // TrackedTDigest keeps exact baseline compatibility and accounts its buffers.
+    tdigest_tracking_test::verify_baseline_compatibility<TrackedTDigest>();
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), baseline);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+
+    {
+        auto d1 = TrackedTDigest::create_unique(2048.0f);
+        auto d2 = TrackedTDigest::create_unique(2048.0f);
+        for (int i = 0; i < 4096; ++i) {
+            d1->add(static_cast<float>(i));
+            d2->add(static_cast<float>(i + 4096));
+        }
+        d1->compress();
+        d1->merge(d2.get());
+        d1->compress();
+
+        auto bounded = TrackedTDigest::create_unique(128.0f);
+        bounded->merge_bounded(d1.get());
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+
+        const int64_t expected_min_bytes =
+                static_cast<int64_t>(tdigest_tracking_test::vector_capacity_bytes(*d1) +
+                                     tdigest_tracking_test::vector_capacity_bytes(*d2) +
+                                     tdigest_tracking_test::vector_capacity_bytes(*bounded));
+        EXPECT_GE(tracker->consumption() - baseline, expected_min_bytes);
+        EXPECT_FALSE(tracker->_address_sanitizers.empty());
+        ASSERT_NE(d1->processed().data(), nullptr);
+        EXPECT_TRUE(tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(d1->processed().data())));
+        ASSERT_NE(d1->_cumulative.data(), nullptr);
+        EXPECT_TRUE(tracker->_address_sanitizers.contains(d1->_cumulative.data()));
+        ASSERT_NE(d2->unprocessed().data(), nullptr);
+        EXPECT_TRUE(tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(d2->unprocessed().data())));
+        ASSERT_NE(bounded->processed().data(), nullptr);
+        EXPECT_TRUE(tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(bounded->processed().data())));
+    }
+
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), baseline);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+}
+
+TEST_F(TrackedTDigestTest, WorkloadMemoryProfiles) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "TrackedTDigestTest_Workloads");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    const int64_t baseline = tracker->consumption();
+
+    // 1. Many singleton groups stay proportional to data (< 1 KiB/group average).
+    {
+        constexpr size_t kGroups = 512;
+        std::vector<std::unique_ptr<TrackedTDigest>> groups;
+        groups.reserve(kGroups);
+        for (size_t i = 0; i < kGroups; ++i) {
+            auto d = TrackedTDigest::create_unique(10000.0f);
+            d->add(static_cast<float>(i));
+            groups.push_back(std::move(d));
+        }
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        const int64_t tracked = tracker->consumption() - baseline;
+        EXPECT_GT(tracked, 0);
+        EXPECT_LT(tracked, static_cast<int64_t>(kGroups * 1024));
+    }
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), baseline);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+
+    // 2. Few large groups track hundreds of KiB of digest buffers.
+    {
+        auto g1 = TrackedTDigest::create_unique(10000.0f);
+        auto g2 = TrackedTDigest::create_unique(10000.0f);
+        for (int i = 0; i < 20000; ++i) {
+            g1->add(static_cast<float>(i));
+            g2->add(static_cast<float>(i * 2));
+        }
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_GT(tracker->consumption() - baseline, 256 * 1024);
+    }
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), baseline);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+
+    // 3. Skewed groups + two-phase merge tracks _merge_processed temporary vector and releases cleanly.
+    {
+        std::vector<std::unique_ptr<TrackedTDigest>> partials;
+        for (int p = 0; p < 4; ++p) {
+            auto d = TrackedTDigest::create_unique(2048.0f);
+            for (int i = 0; i < 2048; ++i) {
+                d->add(static_cast<float>(p * 2048 + i));
+            }
+            d->compress();
+            partials.push_back(std::move(d));
+        }
+        auto merged = TrackedTDigest::create_unique(2048.0f);
+        std::vector<const TrackedTDigest*> ptrs;
+        for (const auto& p : partials) {
+            ptrs.push_back(p.get());
+        }
+        merged->add(ptrs);
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_GT(tracker->consumption() - baseline,
+                  static_cast<int64_t>(tdigest_tracking_test::vector_capacity_bytes(*merged)));
+        EXPECT_NEAR(merged->quantile(0.5f), 4095.5f, 16.0f);
+    }
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), baseline);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+}
+
+TEST_F(TrackedTDigestTest, DirectLimitFailureCleansUpTrackedMemory) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "TrackedTDigestTest_OOM", 1024 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore_catch {[] { --enable_thread_catch_bad_alloc; }};
+
+    auto assert_clean = [&]() {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+        EXPECT_TRUE(tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    };
+
+    // 1. add() hits direct limit on unprocessed vector growth.
+    tracker->set_limit(4 * 1024);
+    {
+        TrackedTDigest digest(10000.0f);
+        bool caught = false;
+        try {
+            for (int i = 0; i < 4096; ++i) {
+                digest.add(static_cast<float>(i));
+            }
+        } catch (const Exception& e) {
+            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
+        }
+        EXPECT_TRUE(caught);
+    }
+    assert_clean();
+
+    // 2. merge() hits direct limit during _merge_processed / _merge_unprocessed.
+    std::vector<uint8_t> large_payload;
+    {
+        TDigest donor(2048.0f);
+        for (int i = 0; i < 4096; ++i) {
+            donor.add(static_cast<float>(i));
+        }
+        donor.compress();
+        large_payload = tdigest_tracking_test::serialize_digest(donor);
+    }
+    {
+        tracker->set_limit(1024 * 1024);
+        TrackedTDigest src(2048.0f);
+        src.unserialize(large_payload.data());
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        // Tighten limit to just above src so merging into dst must exceed the budget.
+        tracker->set_limit(tracker->consumption() + 1024);
+        TrackedTDigest dst(2048.0f);
+        bool caught = false;
+        try {
+            dst.merge(&src);
+        } catch (const Exception& e) {
+            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
+        }
+        EXPECT_TRUE(caught);
+    }
+    assert_clean();
+
+    // 3. unserialize() hits direct limit on buffer resize.
+    tracker->set_limit(1024);
+    {
+        TrackedTDigest digest(2048.0f);
+        bool caught = false;
+        try {
+            digest.unserialize(large_payload.data());
+        } catch (const Exception& e) {
+            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
+        }
+        EXPECT_TRUE(caught);
+    }
+    assert_clean();
+
+    // 4. Lazy _process() triggered by quantile() hits direct limit and destroys cleanly.
+    {
+        tracker->set_limit(1024 * 1024);
+        TrackedTDigest digest(2048.0f);
+        for (int i = 0; i < 2048; ++i) {
+            digest.add(static_cast<float>(i));
+        }
+        ASSERT_TRUE(digest.have_unprocessed());
+        ASSERT_TRUE(digest.processed().empty());
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        // Tight limit blocks allocating _processed / _cumulative during lazy _process().
+        tracker->set_limit(tracker->consumption() + 512);
+        bool caught = false;
+        try {
+            static_cast<void>(digest.quantile(0.5f));
+        } catch (const Exception& e) {
+            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
+        }
+        EXPECT_TRUE(caught);
+    }
+    assert_clean();
 }
 
 } // namespace doris

@@ -22,8 +22,19 @@
 #include <string>
 #include <thread>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
+#include "core/arena.h"
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_agg_state.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_number.h"
+#include "core/string_buffer.hpp"
 #include "exprs/aggregate/aggregate_function_min_max.h"
+#include "exprs/aggregate/aggregate_function_percentile.h"
+#include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "exprs/aggregate/aggregate_function_state_union.h"
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
 #include "load/memtable/memtable_flush_executor.h"
@@ -588,6 +599,293 @@ TEST_F(MemTableWriterFailureTest, LaterResultFailureLeavesAllStatesForRowCleanup
     EXPECT_EQ(First::destroyed, 1);
     EXPECT_EQ(Second::created, 1);
     EXPECT_EQ(Second::destroyed, 1);
+}
+
+namespace memtable_tdigest_test {
+
+std::string serialize_percentile_approx_partial(double start_value, size_t count, double quantile) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto fn = AggregateFunctionSimpleFactory::instance().get(
+            "percentile_approx", {double_type, double_type}, double_type, false,
+            BeExecVersionManager::get_newest_version(), {.column_names = {}});
+    DCHECK(fn != nullptr);
+    fn->set_version(BeExecVersionManager::get_newest_version());
+
+    auto values = ColumnFloat64::create();
+    auto quantiles = ColumnFloat64::create();
+    for (size_t i = 0; i < count; ++i) {
+        values->insert_value(start_value + static_cast<double>(i));
+        quantiles->insert_value(quantile);
+    }
+    const IColumn* cols[] = {values.get(), quantiles.get()};
+    Arena arena;
+    AggregateFunctionGuard state(fn.get());
+    fn->add_batch_single_place(count, state.data(), cols, arena);
+    auto out = ColumnString::create();
+    fn->serialize_without_key_to_column(state.data(), *out);
+    return out->get_data_at(0).to_string();
+}
+
+double read_serialized_percentile_approx(StringRef serialized) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto fn = AggregateFunctionSimpleFactory::instance().get(
+            "percentile_approx", {double_type, double_type}, double_type, false,
+            BeExecVersionManager::get_newest_version(), {.column_names = {}});
+    DCHECK(fn != nullptr);
+    fn->set_version(BeExecVersionManager::get_newest_version());
+
+    Arena arena;
+    AggregateFunctionGuard state(fn.get());
+    VectorBufferReader reader(serialized);
+    fn->deserialize(state.data(), reader, arena);
+    auto res_col = ColumnFloat64::create();
+    fn->insert_result_into(state.data(), *res_col);
+    return res_col->get_element(0);
+}
+
+void build_agg_state_percentile_schema(TabletSchemaPB* schema_pb) {
+    schema_pb->set_keys_type(AGG_KEYS);
+    testutil::add_column_pb(schema_pb, 0, "k", "INT", true, false);
+    ColumnPB* agg_col = schema_pb->add_column();
+    agg_col->set_unique_id(1);
+    agg_col->set_name("v");
+    agg_col->set_type("AGG_STATE");
+    agg_col->set_is_key(false);
+    agg_col->set_is_nullable(false);
+    agg_col->set_aggregation("percentile_approx");
+    agg_col->set_length(1);
+    agg_col->set_index_length(0);
+    agg_col->set_result_is_nullable(false);
+    DataTypeFactory::instance()
+            .create_data_type(PrimitiveType::TYPE_DOUBLE, false)
+            ->to_protobuf(agg_col->mutable_agg_state_result_type());
+    agg_col->set_be_exec_version(BeExecVersionManager::get_newest_version());
+    for (int i = 0; i < 2; ++i) {
+        auto* arg = agg_col->add_children_columns();
+        arg->set_unique_id(2 + i);
+        arg->set_name("arg" + std::to_string(i));
+        arg->set_type("DOUBLE");
+        arg->set_is_key(false);
+        arg->set_is_nullable(false);
+        arg->set_aggregation("NONE");
+        arg->set_length(8);
+    }
+}
+
+// Wraps AggregateStateUnion to enable fault injection specifically on the N-th add()
+// so the first row populates a live TrackedTDigest and a later duplicate merge fails
+// inside TrackedTDigest allocation rather than in earlier MemTable scratch vectors.
+class FaultOnNthUnionAdd final : public AggregateStateUnion {
+public:
+    FaultOnNthUnionAdd(AggregateFunctionPtr nested, const DataTypes& args, DataTypePtr ret,
+                       int fail_on_call)
+            : AggregateStateUnion(std::move(nested), args, std::move(ret)),
+              _fail_on_call(fail_on_call) {}
+
+    void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
+             Arena& arena) const override {
+        ++_add_calls;
+        if (_add_calls == _fail_on_call) {
+            const auto old_prob = config::mem_alloc_fault_probability;
+            Defer restore_prob {
+                    [&] { test::set_config(config::mem_alloc_fault_probability, old_prob); }};
+            test::set_config(config::mem_alloc_fault_probability, 1.0);
+            AggregateStateUnion::add(place, columns, row_num, arena);
+            return;
+        }
+        AggregateStateUnion::add(place, columns, row_num, arena);
+    }
+
+    int add_calls() const { return _add_calls; }
+
+private:
+    int _fail_on_call = 0;
+    mutable int _add_calls = 0;
+};
+
+} // namespace memtable_tdigest_test
+
+class MemTableAggStatePercentileTrackingTest : public testing::Test {
+protected:
+    void SetUp() override { _thread_context = std::make_unique<ScopedInitThreadContext>(); }
+
+    struct MemTableBundle {
+        std::shared_ptr<ResourceContext> resource_ctx;
+        std::shared_ptr<MemTrackerLimiter> write_tracker;
+        std::shared_ptr<MemTracker> mem_tracker;
+        std::unique_ptr<MemTable> memtable;
+        Block input;
+    };
+
+    MemTableBundle create_memtable(const std::string& label, const std::vector<int32_t>& keys,
+                                   const std::vector<std::string>& partials) {
+        MemTableBundle bundle;
+        bundle.resource_ctx = ResourceContext::create_shared();
+        bundle.resource_ctx->memory_context()->set_mem_tracker(
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, label));
+        bundle.write_tracker =
+                bundle.resource_ctx->memory_context()->mem_tracker()->write_tracker();
+
+        TabletSchemaPB schema_pb;
+        memtable_tdigest_test::build_agg_state_percentile_schema(&schema_pb);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        auto agg_state_type = DataTypeFactory::instance().create_data_type(schema->column(1));
+
+        auto tdesc = testutil::create_descriptor_table(
+                {{.type = TYPE_INT, .column_name = "k", .nullable = false},
+                 {.type = TYPE_STRING, .column_name = "v", .nullable = false}});
+        DescriptorTbl* desc_tbl = nullptr;
+        EXPECT_TRUE(DescriptorTbl::create(&_pool, tdesc, &desc_tbl).ok());
+        auto* tuple_desc = desc_tbl->get_tuple_descriptor(0);
+        tuple_desc->slots()[1]->_type = agg_state_type;
+
+        bundle.memtable = std::make_unique<MemTable>(1, schema, &tuple_desc->slots(), tuple_desc,
+                                                     false, nullptr, bundle.resource_ctx, false);
+        bundle.mem_tracker = bundle.memtable->mem_tracker();
+
+        for (const auto* slot : tuple_desc->slots()) {
+            bundle.input.insert(ColumnWithTypeAndName(slot->get_empty_mutable_column(),
+                                                      slot->type(), slot->col_name()));
+        }
+        auto cols = bundle.input.mutate_columns_scoped();
+        for (size_t i = 0; i < keys.size(); ++i) {
+            cols.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&keys[i]), 0);
+            cols.mutable_columns()[1]->insert_data(partials[i].data(), partials[i].size());
+        }
+        return bundle;
+    }
+
+    static void destroy_on_worker_thread(std::unique_ptr<MemTable> memtable) {
+        std::thread worker([mt = std::move(memtable)]() mutable { mt.reset(); });
+        worker.join();
+    }
+
+    std::unique_ptr<ScopedInitThreadContext> _thread_context;
+    ObjectPool _pool;
+};
+
+DORIS_TEST_SUITE_CONFIG(MemTableAggStatePercentileTrackingTest) {
+    config::crash_in_memory_tracker_inaccurate = true;
+    config::enable_address_sanitizers_with_stack_trace = true;
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest,
+       DuplicateKeyAggTracksDigestBuffersAcrossShrinkFlushCancelAndFailure) {
+    // Prepare serialized percentile_approx partials on the test thread outside write_tracker.
+    constexpr size_t kSamplesPerPartial = 512;
+    const std::string p0 = memtable_tdigest_test::serialize_percentile_approx_partial(
+            0.0, kSamplesPerPartial, 0.5);
+    const std::string p1 = memtable_tdigest_test::serialize_percentile_approx_partial(
+            static_cast<double>(kSamplesPerPartial), kSamplesPerPartial, 0.5);
+    const std::string p2 = memtable_tdigest_test::serialize_percentile_approx_partial(
+            static_cast<double>(2 * kSamplesPerPartial), kSamplesPerPartial, 0.5);
+
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1, 2};
+
+    // 1. Unique-key control: shrink_memtable_by_agg() does not initialize AggregateStateUnion.
+    int64_t unique_usage = 0;
+    {
+        auto unique_bundle = create_memtable("MemTableAggStateUnique", {1, 2, 3}, {p0, p1, p2});
+        ASSERT_TRUE(unique_bundle.memtable->insert(&unique_bundle.input, rows).ok());
+        unique_bundle.memtable->shrink_memtable_by_agg();
+        ASSERT_EQ(unique_bundle.memtable->_row_in_blocks->size(), 3);
+        EXPECT_FALSE(unique_bundle.memtable->_row_in_blocks->front()->has_init_agg());
+        unique_usage = unique_bundle.memtable->memory_usage();
+        destroy_on_worker_thread(std::move(unique_bundle.memtable));
+        EXPECT_EQ(unique_bundle.mem_tracker->consumption(), 0);
+        EXPECT_TRUE(unique_bundle.write_tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(unique_bundle.write_tracker->_error_address_sanitizers.empty());
+    }
+
+    // 2. Duplicate keys: shrink_memtable_by_agg() creates PercentileApproxState (TrackedTDigest),
+    //    registers its DorisVector buffers in write_tracker, and flushes cleanly on a worker thread.
+    {
+        auto dup_bundle = create_memtable("MemTableAggStateDuplicate", {7, 7, 7}, {p0, p1, p2});
+        ASSERT_TRUE(dup_bundle.memtable->insert(&dup_bundle.input, rows).ok());
+        dup_bundle.memtable->shrink_memtable_by_agg();
+        ASSERT_EQ(dup_bundle.memtable->_row_in_blocks->size(), 1);
+        auto* row = dup_bundle.memtable->_row_in_blocks->front().get();
+        ASSERT_TRUE(row->has_init_agg());
+
+        const auto& state = *reinterpret_cast<const PercentileApproxState*>(row->agg_places(1));
+        ASSERT_NE(state.digest, nullptr);
+        ASSERT_NE(state.digest->unprocessed().data(), nullptr);
+        EXPECT_TRUE(dup_bundle.write_tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(state.digest->unprocessed().data())));
+        EXPECT_GT(dup_bundle.memtable->memory_usage(), unique_usage);
+        EXPECT_GE(dup_bundle.memtable->memory_usage(),
+                  static_cast<int64_t>(dup_bundle.memtable->_input_mutable_block.allocated_bytes() +
+                                       state.digest->unprocessed().capacity() * sizeof(Centroid)));
+
+        // Flush on a separate thread matching FlushToken::_flush_memtable_impl tracker context.
+        Status flush_st;
+        std::string merged_serialized;
+        std::thread flusher([&]() {
+            SCOPED_ATTACH_TASK(dup_bundle.resource_ctx);
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(dup_bundle.write_tracker);
+            SCOPED_CONSUME_MEM_TRACKER(dup_bundle.mem_tracker);
+            std::unique_ptr<Block> output;
+            flush_st = dup_bundle.memtable->to_block(&output);
+            if (flush_st.ok() && output != nullptr && output->rows() == 1) {
+                merged_serialized = output->get_by_position(1).column->get_data_at(0).to_string();
+                dup_bundle.memtable->_is_flush_success = true;
+            }
+            output.reset();
+        });
+        flusher.join();
+        ASSERT_TRUE(flush_st.ok()) << flush_st;
+        ASSERT_FALSE(merged_serialized.empty());
+        EXPECT_NEAR(memtable_tdigest_test::read_serialized_percentile_approx(
+                            StringRef(merged_serialized.data(), merged_serialized.size())),
+                    static_cast<double>(3 * kSamplesPerPartial - 1) / 2.0, 2.0);
+
+        destroy_on_worker_thread(std::move(dup_bundle.memtable));
+        EXPECT_EQ(dup_bundle.mem_tracker->consumption(), 0);
+        EXPECT_TRUE(dup_bundle.write_tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(dup_bundle.write_tracker->_error_address_sanitizers.empty());
+    }
+
+    // 3. Cancel before flush with live TrackedTDigest in agg_places destroys cleanly on another thread.
+    {
+        auto cancel_bundle = create_memtable("MemTableAggStateCancel", {9, 9, 9}, {p0, p1, p2});
+        ASSERT_TRUE(cancel_bundle.memtable->insert(&cancel_bundle.input, rows).ok());
+        cancel_bundle.memtable->shrink_memtable_by_agg();
+        ASSERT_TRUE(cancel_bundle.memtable->_row_in_blocks->front()->has_init_agg());
+        destroy_on_worker_thread(std::move(cancel_bundle.memtable));
+        EXPECT_EQ(cancel_bundle.mem_tracker->consumption(), 0);
+        EXPECT_TRUE(cancel_bundle.write_tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(cancel_bundle.write_tracker->_error_address_sanitizers.empty());
+    }
+
+    // 4. Allocation failure specifically on the 2nd duplicate partial merge inside TrackedTDigest
+    //    leaves a live half-merged state that ~MemTable() must destroy cleanly under write_tracker.
+    {
+        auto fail_bundle = create_memtable("MemTableAggStateFail", {11, 11, 11}, {p0, p1, p2});
+        ASSERT_TRUE(fail_bundle.memtable->insert(&fail_bundle.input, rows).ok());
+        auto orig_union = std::dynamic_pointer_cast<AggregateStateUnion>(
+                fail_bundle.memtable->_agg_functions[1]);
+        ASSERT_NE(orig_union, nullptr);
+        auto fault_union = std::make_shared<memtable_tdigest_test::FaultOnNthUnionAdd>(
+                orig_union->_function, orig_union->get_argument_types(),
+                orig_union->get_return_type(), /*fail_on_call=*/2);
+        fail_bundle.memtable->_agg_functions[1] = fault_union;
+
+        Status fail_st;
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fail_bundle.write_tracker);
+            SCOPED_CONSUME_MEM_TRACKER(fail_bundle.mem_tracker);
+            std::unique_ptr<Block> output;
+            fail_st = fail_bundle.memtable->to_block(&output);
+        }
+        EXPECT_EQ(fault_union->add_calls(), 2);
+        EXPECT_EQ(fail_st.code(), ErrorCode::MEM_LIMIT_EXCEEDED);
+        destroy_on_worker_thread(std::move(fail_bundle.memtable));
+        EXPECT_EQ(fail_bundle.mem_tracker->consumption(), 0);
+        EXPECT_TRUE(fail_bundle.write_tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(fail_bundle.write_tracker->_error_address_sanitizers.empty());
+    }
 }
 
 } // namespace doris

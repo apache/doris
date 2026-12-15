@@ -17,19 +17,26 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
 
+#include "agent/be_exec_version_manager.h"
+#include "common/config.h"
+#include "common/exception.h"
 #include "core/arena.h"
+#include "core/block/block.h"
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -39,6 +46,11 @@
 #include "exprs/aggregate/aggregate_function_percentile.h"
 #include "exprs/aggregate/aggregate_function_quantile_state.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "exprs/aggregate/aggregate_function_state_combine.h"
+#include "exprs/function/function_agg_state_finalize.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/tdigest.h"
 
@@ -785,6 +797,323 @@ TEST(AggregateFunctionPercentileApproxArrayTest, HandlesNonFiniteParameters) {
         expect_results_equal(read_result(function_with_compression, memory.get()), expected);
         function_with_compression->destroy(memory.get());
     }
+}
+
+namespace agg_percentile_tracking_test {
+
+AggregateFunctionPtr get_agg_function(const std::string& name, const DataTypes& args,
+                                      const DataTypePtr& result_type, bool result_nullable) {
+    auto fn = AggregateFunctionSimpleFactory::instance().get(
+            name, args, result_type, result_nullable, BeExecVersionManager::get_newest_version(),
+            {.column_names = {}});
+    if (fn) {
+        fn->set_version(BeExecVersionManager::get_newest_version());
+    }
+    return fn;
+}
+
+MutableColumnPtr make_nullable_doubles(const std::vector<std::optional<double>>& values) {
+    auto nested = ColumnFloat64::create();
+    auto null_map = ColumnUInt8::create();
+    for (const auto& v : values) {
+        nested->insert_value(v.value_or(0.0));
+        null_map->insert_value(v.has_value() ? 0 : 1);
+    }
+    return ColumnNullable::create(std::move(nested), std::move(null_map));
+}
+
+} // namespace agg_percentile_tracking_test
+
+class PercentileApproxMemoryTrackingTest : public ::testing::Test {};
+
+DORIS_TEST_SUITE_CONFIG(PercentileApproxMemoryTrackingTest) {
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+TEST_F(PercentileApproxMemoryTrackingTest, ScalarWeightedArrayNullableCombineAndFinalizeTracked) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "PercentileApproxTracking_Lifecycle");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+
+    const auto double_type = std::make_shared<DataTypeFloat64>();
+    const auto nullable_double = make_nullable(double_type);
+    const auto array_type = std::make_shared<DataTypeArray>(nullable_double);
+
+    constexpr size_t kRows = 1024;
+    std::vector<double> raw_values(kRows);
+    std::vector<double> raw_weights(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        raw_values[i] = static_cast<double>((i * 37) % 1000);
+        raw_weights[i] = static_cast<double>((i % 5) + 1);
+    }
+    auto val_col = create_values(raw_values);
+    auto weight_col = create_values(raw_weights);
+    auto q_col = create_values(std::vector<double>(kRows, 0.5));
+    auto c_col = create_values(std::vector<double>(kRows, 2048.0));
+    auto q_arr_col = create_quantiles({0.1, 0.5, 0.9}, kRows);
+    Arena arena;
+
+    auto verify_lifecycle = [&](const AggregateFunctionPtr& fn, std::vector<const IColumn*> cols,
+                                bool is_array) {
+        ASSERT_NE(fn, nullptr);
+        auto serialized_col = fn->create_serialize_column();
+        auto result_col = fn->get_return_type()->create_column();
+        serialized_col->reserve(4);
+        result_col->reserve(4);
+
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        const int64_t baseline = tracker->consumption();
+
+        std::unique_ptr<char[]> place1(new char[fn->size_of_data()]);
+        std::unique_ptr<char[]> place2(new char[fn->size_of_data()]);
+        fn->create(place1.get());
+        fn->create(place2.get());
+        {
+            Defer destroy_places {[&] {
+                fn->destroy(place1.get());
+                fn->destroy(place2.get());
+            }};
+            fn->add_batch_single_place(kRows, place1.get(), cols.data(), arena);
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            EXPECT_GT(tracker->consumption() - baseline, 0);
+            EXPECT_FALSE(tracker->_address_sanitizers.empty());
+            if (!is_array) {
+                const auto& st = *reinterpret_cast<const PercentileApproxState*>(place1.get());
+                ASSERT_NE(st.digest, nullptr);
+                ASSERT_NE(st.digest->unprocessed().data(), nullptr);
+                EXPECT_TRUE(tracker->_address_sanitizers.contains(
+                        const_cast<Centroid*>(st.digest->unprocessed().data())));
+            } else {
+                const auto& st = *reinterpret_cast<const PercentileApproxArrayState*>(place1.get());
+                ASSERT_NE(st.digest, nullptr);
+                ASSERT_NE(st.digest->unprocessed().data(), nullptr);
+                EXPECT_TRUE(tracker->_address_sanitizers.contains(
+                        const_cast<Centroid*>(st.digest->unprocessed().data())));
+            }
+
+            {
+                VectorBufferWriter writer(assert_cast<ColumnString&>(*serialized_col));
+                fn->serialize(place1.get(), writer);
+                writer.commit();
+            }
+            {
+                VectorBufferReader reader(serialized_col->get_data_at(0));
+                fn->deserialize(place2.get(), reader, arena);
+            }
+            fn->merge(place1.get(), place2.get(), arena);
+            fn->insert_result_into(place1.get(), *result_col);
+            fn->reset(place1.get());
+            fn->reset(place2.get());
+        }
+        serialized_col.reset();
+        result_col.reset();
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_LE(tracker->consumption(), baseline);
+        EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    };
+
+    // 1. Scalar percentile_approx (non-null).
+    verify_lifecycle(agg_percentile_tracking_test::get_agg_function(
+                             "percentile_approx", {double_type, double_type, double_type},
+                             double_type, false),
+                     {val_col.get(), q_col.get(), c_col.get()}, false);
+
+    // 2. Weighted percentile_approx_weighted (4-param).
+    verify_lifecycle(
+            agg_percentile_tracking_test::get_agg_function(
+                    "percentile_approx_weighted",
+                    {double_type, double_type, double_type, double_type}, double_type, false),
+            {val_col.get(), weight_col.get(), q_col.get(), c_col.get()}, false);
+
+    // 3. Array percentile_approx_array (3-param).
+    verify_lifecycle(agg_percentile_tracking_test::get_agg_function(
+                             "percentile_approx_array", {double_type, array_type, double_type},
+                             array_type, false),
+                     {val_col.get(), q_arr_col.get(), c_col.get()}, true);
+
+    // 4. Nullable V2 wrapper + AggregateStateCombine + FunctionAggStateFinalize on
+    //    non-null, all-null, and mixed-null groups (serialized via ColumnNullable(ColumnString)).
+    {
+        auto nullable_fn = agg_percentile_tracking_test::get_agg_function(
+                "percentile_approx", {nullable_double, double_type, double_type}, nullable_double,
+                true);
+        ASSERT_NE(nullable_fn, nullptr);
+        auto states_col = nullable_fn->create_serialize_column();
+        ASSERT_TRUE(is_column_nullable(*states_col));
+
+        const std::vector<std::vector<std::optional<double>>> groups {
+                {10.0, 20.0, 30.0, 40.0},
+                {std::nullopt, std::nullopt, std::nullopt},
+                {std::nullopt, 5.0, std::nullopt, 15.0, 25.0},
+        };
+        auto q_small = create_values(std::vector<double>(5, 0.5));
+        auto c_small = create_values(std::vector<double>(5, 2048.0));
+        for (const auto& group : groups) {
+            auto nullable_vals = agg_percentile_tracking_test::make_nullable_doubles(group);
+            const IColumn* group_cols[] = {nullable_vals.get(), q_small.get(), c_small.get()};
+            AggregateFunctionGuard guard(nullable_fn.get());
+            nullable_fn->add_batch_single_place(group.size(), guard.data(), group_cols, arena);
+            auto one_state = nullable_fn->create_serialize_column();
+            nullable_fn->serialize_without_key_to_column(guard.data(), *one_state);
+            states_col->insert_range_from(*one_state, 0, 1);
+        }
+
+        auto combine_fn = AggregateStateCombine::create(nullable_fn,
+                                                        {nullable_double, double_type, double_type},
+                                                        nullable_fn->get_serialized_type());
+        ASSERT_NE(combine_fn, nullptr);
+        auto combined_states = nullable_fn->create_serialize_column();
+        for (size_t row = 0; row < states_col->size(); ++row) {
+            AggregateFunctionGuard guard(combine_fn.get());
+            combine_fn->deserialize_from_column_row(guard.data(), *states_col, row, arena);
+            auto one = nullable_fn->create_serialize_column();
+            nullable_fn->serialize_without_key_to_column(guard.data(), *one);
+            combined_states->insert_range_from(*one, 0, 1);
+        }
+
+        auto finalize_fn = FunctionAggStateFinalize::create({nullable_fn->get_serialized_type()},
+                                                            nullable_double, nullable_fn);
+        Block block {{std::move(combined_states), nullable_fn->get_serialized_type(), "state"},
+                     {nullptr, nullable_double, "result"}};
+        ASSERT_TRUE(finalize_fn->execute(nullptr, block, {0}, 1, groups.size()).ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        ASSERT_EQ(res.size(), 3);
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_FALSE(res.is_null_at(2));
+        const auto& res_vals = assert_cast<const ColumnFloat64&>(res.get_nested_column());
+        EXPECT_NEAR(res_vals.get_element(0), 25.0, 1.0);
+        EXPECT_NEAR(res_vals.get_element(2), 15.0, 1.0);
+    }
+
+    val_col.reset();
+    weight_col.reset();
+    q_col.reset();
+    c_col.reset();
+    q_arr_col.reset();
+    arena.clear(true);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+}
+
+TEST_F(PercentileApproxMemoryTrackingTest, FinalizeAndArrayOutputLazyCompressFailureCleansUp) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    const auto double_type = std::make_shared<DataTypeFloat64>();
+    const auto nullable_double = make_nullable(double_type);
+    const auto array_type = std::make_shared<DataTypeArray>(nullable_double);
+
+    constexpr size_t kSamples = 8192;
+    std::vector<double> values(kSamples);
+    for (size_t i = 0; i < kSamples; ++i) {
+        values[i] = static_cast<double>(i);
+    }
+
+    // Build uncompressed serialized states on an unlimited preparation tracker.
+    auto build_serialized_state = [&](const AggregateFunctionPtr& fn,
+                                      std::vector<const IColumn*> cols) -> ColumnPtr {
+        Arena build_arena;
+        AggregateFunctionGuard guard(fn.get());
+        fn->add_batch_single_place(kSamples, guard.data(), cols.data(), build_arena);
+        auto col = fn->create_serialize_column();
+        fn->serialize_without_key_to_column(guard.data(), *col);
+        return col;
+    };
+
+    auto val_col = create_values(values);
+    auto q_col = create_values(std::vector<double>(kSamples, 0.5));
+    auto c_col = create_values(std::vector<double>(kSamples, 2048.0));
+    auto q_arr_col = create_quantiles({0.1, 0.5, 0.9}, kSamples);
+
+    auto scalar_fn = agg_percentile_tracking_test::get_agg_function(
+            "percentile_approx", {double_type, double_type, double_type}, double_type, false);
+    auto array_fn = agg_percentile_tracking_test::get_agg_function(
+            "percentile_approx_array", {double_type, array_type, double_type}, array_type, false);
+    ASSERT_NE(scalar_fn, nullptr);
+    ASSERT_NE(array_fn, nullptr);
+
+    auto scalar_state_col =
+            build_serialized_state(scalar_fn, {val_col.get(), q_col.get(), c_col.get()});
+    auto array_state_col =
+            build_serialized_state(array_fn, {val_col.get(), q_arr_col.get(), c_col.get()});
+
+    // Measure deserialized digest memory so we can place the tight limit strictly between
+    // deserialize() (~64 KiB _unprocessed + output/arena headroom <= 20 KiB) and lazy _process()
+    // (~48 KiB additional _processed + _cumulative).
+    auto test_finalize_oom = [&](const AggregateFunctionPtr& fn, const ColumnPtr& states_col) {
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                        "PercentileApproxFinalizeOOM", 1024 * 1024);
+        tracker->set_enable_check_limit(true);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+
+        int64_t deserialize_bytes = 0;
+        {
+            Arena probe_arena;
+            AggregateFunctionGuard probe(fn.get());
+            fn->deserialize_from_column_row(probe.data(), *states_col, 0, probe_arena);
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            deserialize_bytes = tracker->consumption();
+        }
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        ASSERT_EQ(tracker->consumption(), 0);
+        ASSERT_GE(deserialize_bytes, 64 * 1024);
+
+        // 1. Real FunctionAggStateFinalize path: deserialize succeeds, lazy _process() fails,
+        //    DEFER(destroy) cleans up the temporary state, and partial output is not published.
+        {
+            auto finalize_fn = FunctionAggStateFinalize::create({fn->get_serialized_type()},
+                                                                fn->get_return_type(), fn);
+            Block block {{states_col, fn->get_serialized_type(), "state"},
+                         {nullptr, fn->get_return_type(), "result"}};
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            const int64_t baseline = tracker->consumption();
+
+            tracker->set_limit(baseline + deserialize_bytes + 20 * 1024);
+            ++enable_thread_catch_bad_alloc;
+            Defer restore_catch {[] { --enable_thread_catch_bad_alloc; }};
+
+            Status st = finalize_fn->execute(nullptr, block, {0}, 1, states_col->size());
+            EXPECT_EQ(st.code(), ErrorCode::MEM_ALLOC_FAILED);
+            EXPECT_EQ(block.get_by_position(1).column.get(), nullptr);
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            EXPECT_EQ(tracker->consumption(), baseline);
+            EXPECT_TRUE(tracker->_address_sanitizers.empty());
+            EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+        }
+
+        // 2. Direct insert_result_into() path with pre-allocated output column: guarantees
+        //    MEM_ALLOC_FAILED fires strictly inside quantile()/quantiles() lazy _process()
+        //    (including array output where nested ColumnFloat64 resizes before null_map/offsets).
+        {
+            tracker->set_limit(1024 * 1024);
+            auto output = fn->get_return_type()->create_column();
+            output->reserve(4);
+            Arena eval_arena;
+            AggregateFunctionGuard guard(fn.get());
+            fn->deserialize_from_column_row(guard.data(), *states_col, 0, eval_arena);
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            tracker->set_limit(tracker->consumption() + 512);
+            ++enable_thread_catch_bad_alloc;
+            Defer restore_catch {[] { --enable_thread_catch_bad_alloc; }};
+
+            bool caught = false;
+            try {
+                fn->insert_result_into(guard.data(), *output);
+            } catch (const Exception& e) {
+                caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
+            }
+            EXPECT_TRUE(caught);
+        }
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+        EXPECT_TRUE(tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    };
+
+    test_finalize_oom(scalar_fn, scalar_state_col);
+    test_finalize_oom(array_fn, array_state_col);
 }
 
 } // namespace doris

@@ -50,11 +50,13 @@
 #include <iostream>
 #include <memory>
 #include <queue>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/factory_creator.h"
 #include "common/logging.h"
+#include "core/custom_allocator.h"
 
 namespace doris {
 
@@ -94,52 +96,67 @@ private:
     Weight _weight = 0;
 };
 
-struct CentroidList {
-    CentroidList(const std::vector<Centroid>& s) : iter(s.cbegin()), end(s.cend()) {}
-    std::vector<Centroid>::const_iterator iter;
-    std::vector<Centroid>::const_iterator end;
-
-    bool advance() { return ++iter != end; }
-};
-
-class CentroidListComparator {
-public:
-    CentroidListComparator() = default;
-
-    bool operator()(const CentroidList& left, const CentroidList& right) const {
-        return left.iter->mean() > right.iter->mean();
-    }
-};
-
-using CentroidListQueue =
-        std::priority_queue<CentroidList, std::vector<CentroidList>, CentroidListComparator>;
-
 struct CentroidComparator {
     bool operator()(const Centroid& a, const Centroid& b) const { return a.mean() < b.mean(); }
 };
 
-class TDigest {
-    ENABLE_FACTORY_CREATOR(TDigest);
+// Shared T-Digest implementation parameterized by container tracking policy.
+// When TrackMemory is true, the three core centroid/cumulative buffers and
+// _merge_processed's temporary sorted vector use DorisVector so allocations are
+// reported to the current thread's MemTrackerLimiter and consumer trackers.
+// Tiny transient queues (TDigestQueue, CentroidListQueue, batch) stay on
+// std::vector to avoid per-call address-sanitizer overhead.
+template <bool TrackMemory, typename Derived>
+class TDigestImpl {
+protected:
+    ~TDigestImpl() = default;
+
+public:
+    template <typename T>
+    using Buffer = std::conditional_t<TrackMemory, DorisVector<T>, std::vector<T>>;
+    using CentroidVector = Buffer<Centroid>;
+    using WeightVector = Buffer<Weight>;
+
+private:
+    struct CentroidList {
+        explicit CentroidList(const CentroidVector& s) : iter(s.cbegin()), end(s.cend()) {}
+        typename CentroidVector::const_iterator iter;
+        typename CentroidVector::const_iterator end;
+
+        bool advance() { return ++iter != end; }
+    };
+
+    class CentroidListComparator {
+    public:
+        CentroidListComparator() = default;
+
+        bool operator()(const CentroidList& left, const CentroidList& right) const {
+            return left.iter->mean() > right.iter->mean();
+        }
+    };
+
+    using CentroidListQueue =
+            std::priority_queue<CentroidList, std::vector<CentroidList>, CentroidListComparator>;
 
     class TDigestComparator {
     public:
         TDigestComparator() = default;
 
-        bool operator()(const TDigest* left, const TDigest* right) const {
+        bool operator()(const Derived* left, const Derived* right) const {
             return left->total_size() > right->total_size();
         }
     };
     using TDigestQueue =
-            std::priority_queue<const TDigest*, std::vector<const TDigest*>, TDigestComparator>;
+            std::priority_queue<const Derived*, std::vector<const Derived*>, TDigestComparator>;
 
 public:
-    TDigest() : TDigest(10000) {}
+    TDigestImpl() : TDigestImpl(10000) {}
 
-    explicit TDigest(Value compression) : TDigest(compression, 0) {}
+    explicit TDigestImpl(Value compression) : TDigestImpl(compression, 0) {}
 
-    TDigest(Value compression, Index buffer_size) : TDigest(compression, buffer_size, 0) {}
+    TDigestImpl(Value compression, Index buffer_size) : TDigestImpl(compression, buffer_size, 0) {}
 
-    TDigest(Value compression, Index unmerged_size, Index merged_size)
+    TDigestImpl(Value compression, Index unmerged_size, Index merged_size)
             : _compression(compression),
               _max_processed(processed_size(merged_size, compression)),
               _max_unprocessed(unprocessed_size(unmerged_size, compression)) {
@@ -152,9 +169,9 @@ public:
         // exactly the same compression thresholds as before.
     }
 
-    TDigest(std::vector<Centroid>&& processed, std::vector<Centroid>&& unprocessed,
-            Value compression, Index unmerged_size, Index merged_size)
-            : TDigest(compression, unmerged_size, merged_size) {
+    TDigestImpl(CentroidVector&& processed, CentroidVector&& unprocessed, Value compression,
+                Index unmerged_size, Index merged_size)
+            : TDigestImpl(compression, unmerged_size, merged_size) {
         _processed = std::move(processed);
         _unprocessed = std::move(unprocessed);
 
@@ -167,7 +184,7 @@ public:
         _update_cumulative();
     }
 
-    static Weight weight(std::vector<Centroid>& centroids) noexcept {
+    static Weight weight(CentroidVector& centroids) noexcept {
         Weight w = 0.0;
         for (auto centroid : centroids) {
             w += centroid.weight();
@@ -175,9 +192,10 @@ public:
         return w;
     }
 
-    TDigest(const TDigest&) = default;
+    TDigestImpl(const TDigestImpl&) = default;
+    TDigestImpl& operator=(const TDigestImpl&) = delete;
 
-    TDigest& operator=(TDigest&& o) {
+    TDigestImpl& operator=(TDigestImpl&& o) {
         _compression = o._compression;
         _max_processed = o._max_processed;
         _max_unprocessed = o._max_unprocessed;
@@ -191,9 +209,9 @@ public:
         return *this;
     }
 
-    TDigest(TDigest&& o)
-            : TDigest(std::move(o._processed), std::move(o._unprocessed), o._compression,
-                      o._max_unprocessed, o._max_processed) {}
+    TDigestImpl(TDigestImpl&& o)
+            : TDigestImpl(std::move(o._processed), std::move(o._unprocessed), o._compression,
+                          o._max_unprocessed, o._max_processed) {}
 
     static inline Index processed_size(Index size, Value compression) noexcept {
         return (size == 0) ? static_cast<Index>(2 * std::ceil(compression)) : size;
@@ -204,31 +222,33 @@ public:
     }
 
     // merge in another t-digest
-    void merge(const TDigest* other) {
-        std::vector<const TDigest*> others {other};
+    void merge(const Derived* other) {
+        std::vector<const Derived*> others {other};
         add(others.cbegin(), others.cend());
     }
 
-    void merge_preserving_extrema(const TDigest* other) {
+    void merge_preserving_extrema(const Derived* other) {
         // A low-C source can have min=0 while its first weighted centroid has mean=33.
         // Bulk merging centroids alone would lose the true endpoint in a high-C target.
-        _min = std::min(_min, other->_min);
-        _max = std::max(_max, other->_max);
+        const TDigestImpl* src = other;
+        _min = std::min(_min, src->_min);
+        _max = std::max(_max, src->_max);
         merge(other);
     }
 
     // Recompress a larger partial into a low-compression state without retaining its
     // entire pending buffer. A bulk merge of 60000 pending centroids into C=128
     // otherwise leaves that allocation behind even after _process() clears it.
-    void merge_bounded(const TDigest* other) {
+    void merge_bounded(const Derived* other) {
         // Processed centroids carry weights, but their means are not the original
         // endpoints. Preserve the source's recorded extrema as well as pending values.
-        _min = std::min(_min, other->_min);
-        _max = std::max(_max, other->_max);
-        for (const auto& centroid : other->_processed) {
+        const TDigestImpl* src = other;
+        _min = std::min(_min, src->_min);
+        _max = std::max(_max, src->_max);
+        for (const auto& centroid : src->_processed) {
             add(centroid.mean(), centroid.weight());
         }
-        for (const auto& centroid : other->_unprocessed) {
+        for (const auto& centroid : src->_unprocessed) {
             _min = std::min(_min, centroid.mean());
             _max = std::max(_max, centroid.mean());
             add(centroid.mean(), centroid.weight());
@@ -240,34 +260,34 @@ public:
         // once per partial so capacities follow the compressed sizes rather than
         // the high-C source or prior geometric growth.
         // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        std::vector<Centroid>(_processed).swap(_processed);
-        std::vector<Centroid>().swap(_unprocessed);
+        CentroidVector(_processed).swap(_processed);
+        CentroidVector().swap(_unprocessed);
         // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        std::vector<Weight>(_cumulative).swap(_cumulative);
+        WeightVector(_cumulative).swap(_cumulative);
     }
 
-    const std::vector<Centroid>& processed() const { return _processed; }
+    const CentroidVector& processed() const { return _processed; }
 
-    const std::vector<Centroid>& unprocessed() const { return _unprocessed; }
+    const CentroidVector& unprocessed() const { return _unprocessed; }
 
     Index max_unprocessed() const { return _max_unprocessed; }
 
     Index max_processed() const { return _max_processed; }
 
-    void add(std::vector<const TDigest*> digests) { add(digests.cbegin(), digests.cend()); }
+    void add(std::vector<const Derived*> digests) { add(digests.cbegin(), digests.cend()); }
 
     // merge in a vector of tdigests in the most efficient manner possible
     // in constant space
     // works for any value of K_HIGH_WATER
-    void add(std::vector<const TDigest*>::const_iterator iter,
-             std::vector<const TDigest*>::const_iterator end) {
+    void add(typename std::vector<const Derived*>::const_iterator iter,
+             typename std::vector<const Derived*>::const_iterator end) {
         if (iter != end) {
             auto size = std::distance(iter, end);
             TDigestQueue pq(TDigestComparator {});
             for (; iter != end; iter++) {
                 pq.push((*iter));
             }
-            std::vector<const TDigest*> batch;
+            std::vector<const Derived*> batch;
             batch.reserve(size);
 
             size_t total_size = 0;
@@ -534,8 +554,8 @@ public:
         return true;
     }
 
-    void add(std::vector<Centroid>::const_iterator iter,
-             std::vector<Centroid>::const_iterator end) {
+    void add(typename CentroidVector::const_iterator iter,
+             typename CentroidVector::const_iterator end) {
         while (iter != end) {
             const size_t diff = std::distance(iter, end);
             const size_t room = _max_unprocessed - _unprocessed.size();
@@ -664,11 +684,11 @@ private:
 
     Value _unprocessed_weight = 0.0;
 
-    std::vector<Centroid> _processed;
+    CentroidVector _processed;
 
-    std::vector<Centroid> _unprocessed;
+    CentroidVector _unprocessed;
 
-    std::vector<Weight> _cumulative;
+    WeightVector _cumulative;
 
     // return mean of i-th centroid
     Value _mean(int64_t i) const noexcept { return _processed[i].mean(); }
@@ -677,7 +697,7 @@ private:
     Weight _weight(int64_t i) const noexcept { return _processed[i].weight(); }
 
     // append all unprocessed centroids into current unprocessed vector
-    void _merge_unprocessed(const std::vector<const TDigest*>& tdigests) {
+    void _merge_unprocessed(const std::vector<const Derived*>& tdigests) {
         if (tdigests.size() == 0) {
             return;
         }
@@ -686,14 +706,15 @@ private:
         // and copies the whole buffer whenever `total` exceeds the current capacity, so
         // merging many small digests would cost O(n^2) copies. insert() grows geometrically.
         for (const auto& td : tdigests) {
-            _unprocessed.insert(_unprocessed.end(), td->_unprocessed.cbegin(),
-                                td->_unprocessed.cend());
-            _unprocessed_weight += td->_unprocessed_weight;
+            const TDigestImpl* src = td;
+            _unprocessed.insert(_unprocessed.end(), src->_unprocessed.cbegin(),
+                                src->_unprocessed.cend());
+            _unprocessed_weight += src->_unprocessed_weight;
         }
     }
 
     // merge all processed centroids together into a single sorted vector
-    void _merge_processed(const std::vector<const TDigest*>& tdigests) {
+    void _merge_processed(const std::vector<const Derived*>& tdigests) {
         if (tdigests.size() == 0) {
             return;
         }
@@ -701,12 +722,13 @@ private:
         size_t total = 0;
         CentroidListQueue pq(CentroidListComparator {});
         for (const auto& td : tdigests) {
-            const auto& sorted = td->_processed;
+            const TDigestImpl* src = td;
+            const auto& sorted = src->_processed;
             auto size = sorted.size();
             if (size > 0) {
                 pq.push(CentroidList(sorted));
                 total += size;
-                _processed_weight += td->_processed_weight;
+                _processed_weight += src->_processed_weight;
             }
         }
         if (total == 0) {
@@ -718,7 +740,7 @@ private:
             total += _processed.size();
         }
 
-        std::vector<Centroid> sorted;
+        CentroidVector sorted;
         VLOG_CRITICAL << "total " << total;
         sorted.reserve(total);
 
@@ -800,7 +822,7 @@ private:
         _update_cumulative();
     }
 
-    size_t _check_weights(const std::vector<Centroid>& sorted, Value total) {
+    size_t _check_weights(const CentroidVector& sorted, Value total) {
         size_t bad_weight = 0;
         auto k1 = 0.0;
         auto q = 0.0;
@@ -898,4 +920,51 @@ private:
         return previous_mean * previous_weight + next_mean * next_weight;
     }
 };
+
+// Concrete std::vector-backed digest kept as a named class (not a type alias) so
+// core/value/quantile_state.h's forward declaration `class TDigest;` stays valid.
+// QuantileState shares digests across trackers via COW shared_ptr, so its buffers
+// remain on std::vector alongside BitmapValue and HyperLogLog.
+class TDigest final : public TDigestImpl<false, TDigest> {
+    ENABLE_FACTORY_CREATOR(TDigest);
+
+public:
+    using Base = TDigestImpl<false, TDigest>;
+    using Base::Base;
+
+    TDigest() = default;
+    TDigest(const TDigest&) = default;
+    TDigest(TDigest&&) = default;
+    // Match the original TDigest special-member contract (copy assignment deleted
+    // because move operations are user-declared) and avoid -Wdefaulted-function-deleted.
+    TDigest& operator=(const TDigest&) = delete;
+    TDigest& operator=(TDigest&&) = default;
+};
+
+// DorisVector-backed digest for exclusively owned aggregate states
+// (PercentileApproxState / PercentileApproxArrayState), where allocation, growth,
+// and destruction stay paired under the same task's MemTrackerLimiter.
+class TrackedTDigest final : public TDigestImpl<true, TrackedTDigest> {
+    ENABLE_FACTORY_CREATOR(TrackedTDigest);
+
+public:
+    using Base = TDigestImpl<true, TrackedTDigest>;
+    using Base::Base;
+
+    TrackedTDigest() = default;
+    TrackedTDigest(const TrackedTDigest&) = default;
+    TrackedTDigest(TrackedTDigest&&) = default;
+    TrackedTDigest& operator=(const TrackedTDigest&) = delete;
+    TrackedTDigest& operator=(TrackedTDigest&&) = default;
+};
+
+static_assert(std::is_copy_constructible_v<TDigest>);
+static_assert(!std::is_copy_assignable_v<TDigest>);
+static_assert(std::is_move_constructible_v<TDigest>);
+static_assert(std::is_move_assignable_v<TDigest>);
+static_assert(std::is_copy_constructible_v<TrackedTDigest>);
+static_assert(!std::is_copy_assignable_v<TrackedTDigest>);
+static_assert(std::is_move_constructible_v<TrackedTDigest>);
+static_assert(std::is_move_assignable_v<TrackedTDigest>);
+
 } // namespace doris
