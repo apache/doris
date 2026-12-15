@@ -34,7 +34,7 @@ services:
       - CATALOG_JDBC_PASSWORD=password
       - CATALOG_WAREHOUSE=s3://${awsBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${awsEndpoint}
+      - CATALOG_S3_ENDPOINT=${awsEndpoint}
       - CATALOG_S3_REGION=${awsRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
@@ -61,7 +61,7 @@ services:
       - CATALOG_JDBC_PASSWORD=password
       - CATALOG_WAREHOUSE=s3://${ossBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${ossEndpoint}
+      - CATALOG_S3_ENDPOINT=${ossEndpoint}
       - CATALOG_S3_REGION=${ossRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
@@ -88,7 +88,7 @@ services:
       - CATALOG_JDBC_PASSWORD=password
       - CATALOG_WAREHOUSE=s3://${cosBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${cosEndpoint}
+      - CATALOG_S3_ENDPOINT=${cosEndpoint}
       - CATALOG_S3_REGION=${cosRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
@@ -115,7 +115,7 @@ services:
       - CATALOG_JDBC_PASSWORD=password
       - CATALOG_WAREHOUSE=s3://${obsBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${obsEndpoint}
+      - CATALOG_S3_ENDPOINT=${obsEndpoint}
       - CATALOG_S3_REGION=${obsRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
@@ -143,7 +143,7 @@ services:
       - CATALOG_JDBC_PASSWORD=password
       - CATALOG_WAREHOUSE=s3://${gcsBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${gcsEndpoint}
+      - CATALOG_S3_ENDPOINT=${gcsEndpoint}
       - CATALOG_S3_REGION=auto
       - CATALOG_S3_PATH__STYLE__ACCESS=true
     healthcheck:

@@ -34,7 +34,8 @@ import java.util.List;
  */
 
 public class Sem extends NullableAggregateFunction
-        implements UnaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
+        implements UnaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction,
+        FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(DoubleType.INSTANCE).args(DoubleType.INSTANCE));

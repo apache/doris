@@ -157,10 +157,52 @@ TEST(FileScannerV2Test, CountStarPlaceholderIsNotASemanticProjection) {
                                                             std::vector<int32_t> {}));
 }
 
-TEST(FileScannerV2Test, AdaptiveBatchSizeRunsForCountFallbackOnly) {
+TEST(FileScannerV2Test, AdaptiveBatchSizeRunsForAggregateFallbackOnly) {
     EXPECT_TRUE(FileScannerV2::TEST_should_run_adaptive_batch_size(true, false));
     EXPECT_FALSE(FileScannerV2::TEST_should_run_adaptive_batch_size(true, true));
     EXPECT_FALSE(FileScannerV2::TEST_should_run_adaptive_batch_size(false, false));
+}
+
+DORIS_TEST_CONFIG(FileScannerV2Test, AggregateOutputDoesNotTrainAdaptiveBatchSize) {
+    config::enable_adaptive_batch_size = true;
+}
+
+TEST(FileScannerV2Test, AggregateOutputDoesNotTrainAdaptiveBatchSize) {
+    TQueryOptions options;
+    options.__set_batch_size(8192);
+    options.__set_preferred_block_size_bytes(1024 * 1024);
+    RuntimeState state(options, TQueryGlobals());
+    RuntimeProfile profile("aggregate_adaptive");
+    auto reader = std::make_unique<format::NativeTableReader>();
+    auto* runtime = reader.get();
+    FileScannerV2 scanner(&state, &profile, std::move(reader));
+    scanner._adaptive_batch_predicted_rows_counter =
+            ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
+    scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
+    scanner._adaptive_batch_probe_count_counter = ADD_COUNTER(&profile, "Probes", TUnit::UNIT);
+    scanner._current_split.source_progress = std::make_shared<SourceSplitProgress>();
+    scanner._init_adaptive_batch_size_state(TFileFormatType::FORMAT_PARQUET);
+    ASSERT_NE(scanner._block_size_predictor, nullptr);
+    auto type = std::make_shared<DataTypeInt32>();
+    auto values = ColumnInt32::create();
+    values->insert_value(1);
+    values->insert_value(5);
+    Block block {{std::move(values), type, "value"}};
+
+    // The reader's execution state, rather than the requested opcode, controls both histories.
+    runtime->_current_split_uses_aggregate_pushdown = true;
+    EXPECT_FALSE(scanner._should_run_adaptive_batch_size());
+    scanner._update_adaptive_batch_size(block);
+    EXPECT_FALSE(scanner._block_size_predictor->has_history());
+    EXPECT_FALSE(
+            scanner._current_split.source_progress->adaptive_batch_bytes_per_row().has_value());
+
+    runtime->_current_split_uses_aggregate_pushdown = false;
+    EXPECT_TRUE(scanner._should_run_adaptive_batch_size());
+    scanner._update_adaptive_batch_size(block);
+    EXPECT_TRUE(scanner._block_size_predictor->has_history());
+    EXPECT_TRUE(scanner._current_split.source_progress->adaptive_batch_bytes_per_row().has_value());
+    EXPECT_EQ(scanner._adaptive_batch_probe_count_counter->value(), 1);
 }
 
 class AvroLoadSourceTest : public testing::Test {

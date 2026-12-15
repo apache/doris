@@ -121,9 +121,9 @@ bool FlussHybridReader::current_split_pruned() const {
     return _current_split_reader->current_split_pruned();
 }
 
-bool FlussHybridReader::current_split_uses_metadata_count() const {
+bool FlussHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status FlussHybridReader::abort_split() {

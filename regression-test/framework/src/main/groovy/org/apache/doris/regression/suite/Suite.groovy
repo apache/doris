@@ -193,7 +193,7 @@ class Suite implements GroovyInterceptable {
     }
 
     String getPythonUdfRuntimeVersion() {
-        return requireConf("pythonUdfRuntimeVersion")
+        return getConf("pythonUdfRuntimeVersion") ?: "3.8.10"
     }
 
     void onSuccess(Closure callback) {

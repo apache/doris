@@ -652,7 +652,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountEmitsSyntheticRows) {
     options.all_runtime_filters_applied = true;
     options.current_range.table_format_params.__set_table_level_row_count(5);
     ASSERT_TRUE(reader.prepare_split(options).ok());
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});
@@ -690,7 +690,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountDisabledByConjuncts) {
 
     const auto status = reader.prepare_split(options);
     EXPECT_FALSE(status.ok());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});
@@ -806,7 +806,7 @@ TEST_F(PaimonRustTableReaderTest, DirectPathTruncatesBoundedStringColumns) {
     // Utf8, so the direct Arrow path must enforce truncate_char_or_varchar_
     // columns itself: a value written under an old wider schema and read into
     // a column narrowed to VARCHAR(3) truncates to "abc" — the semantics
-    // NativeTableReader::finalize_chunk applies on the normal path, which this
+    // NativeTableReader::materialize_output applies on the normal path, which this
     // direct path bypasses. Unbounded STRING columns and non-string columns
     // stay untouched, and with the option off nothing truncates.
     const auto fill_block = [] {

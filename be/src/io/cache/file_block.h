@@ -123,20 +123,17 @@ public:
 
     bool is_downloader() const;
 
-    FileCacheType cache_type() const { return _key.meta.type; }
+    // Current LRU queue, including TTL while the block is protected.
+    FileCacheType lru_queue_type() const { return _key.meta.lru_queue_type; }
+
+    // Assigned at admission. The block returns to this class when TTL protection ends.
+    FileCacheType cache_class() const { return _key.meta.cache_class; }
 
     int64_t tablet_id() const { return _key.meta.tablet_id; }
-
-    void set_tablet_id(int64_t id) { _key.meta.tablet_id = id; }
 
     static uint64_t get_caller_id();
 
     std::string get_info_for_log() const;
-
-    [[nodiscard]] Status change_cache_type(FileCacheType new_type);
-
-    [[nodiscard]] Status change_cache_type_lock(FileCacheType new_type,
-                                                std::lock_guard<std::mutex>&);
 
     uint64_t expiration_time() const { return _key.meta.expiration_time; }
 

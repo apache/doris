@@ -657,6 +657,40 @@ static Status validate_minmax_aggregate_statistics(const ParquetColumnSchema& co
     }
 }
 
+// REQUIRED only constrains definition levels. Fallible logical conversions such as DATE can
+// still materialize NULL in non-strict mode, before a table-level NOT NULL check.
+static bool parquet_decoding_can_yield_null(const ParquetColumnSchema& column) {
+    if (column.type->is_nullable()) {
+        return true;
+    }
+    if (column.kind != ParquetColumnSchemaKind::PRIMITIVE) {
+        return column.kind == ParquetColumnSchemaKind::VARIANT;
+    }
+    const auto type = column.type->get_primitive_type();
+    const auto& descriptor = column.type_descriptor;
+    switch (descriptor.physical_type) {
+    case tparquet::Type::BOOLEAN:
+        return type != TYPE_BOOLEAN;
+    case tparquet::Type::INT32:
+        return type != TYPE_INT || descriptor.is_unsigned_integer;
+    case tparquet::Type::INT64:
+        return type != TYPE_BIGINT || descriptor.is_unsigned_integer;
+    case tparquet::Type::FLOAT:
+        return type != TYPE_FLOAT;
+    case tparquet::Type::DOUBLE:
+        return type != TYPE_DOUBLE;
+    case tparquet::Type::FIXED_LEN_BYTE_ARRAY:
+        if (type == TYPE_UUID && descriptor.fixed_length == 16) {
+            return false;
+        }
+        [[fallthrough]];
+    case tparquet::Type::BYTE_ARRAY:
+        return !is_string_type(type) && type != TYPE_VARBINARY;
+    default:
+        return true;
+    }
+}
+
 void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_schema,
                                             format::ColumnDefinition* field) const {
     if (column_schema.parquet_field_id >= 0) {
@@ -666,6 +700,10 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
     }
     field->local_id = column_schema.local_id;
     field->name = column_schema.name;
+    field->decoded_nullable =
+            column_schema.type != nullptr
+                    ? std::optional<bool>(parquet_decoding_can_yield_null(column_schema))
+                    : std::nullopt;
     field->type = column_schema.type != nullptr && !column_schema.type->is_nullable()
                           ? make_nullable(column_schema.type)
                           : column_schema.type;
@@ -927,6 +965,12 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
     if (_global_rowid_context.has_value()) {
         file_schema->push_back(format::global_rowid_column_definition());
     }
+    return Status::OK();
+}
+
+Status ParquetReader::apply_uuid_types(format::ColumnDefinition* file_column) {
+    auto* schema = _state->file_schema.at(file_column->local_id).get();
+    parquet::apply_uuid_types(file_column, schema);
     return Status::OK();
 }
 

@@ -1763,6 +1763,15 @@ inline bool JsonbPath::parse_member(Stream* stream, JsonbPath* path) {
             continue;
         } else if (stream->peek() == DOUBLE_QUOTE) {
             if (left_quotation_marks == nullptr) {
+                // A quoted member must start the leg, e.g. $."a b". In $.aaaa"b" the quote
+                // is not an opening quote; accepting it used to keep the unquoted prefix's
+                // length in leg_len while moving leg_ptr past the quote, so the leg covered
+                // the closing quote and bytes past the end of the path. JSON_INSERT/JSON_SET
+                // then wrote those out-of-bounds bytes as the new key, and remove_escapes()
+                // could read and write past the path buffer.
+                if (stream->get_leg_len() != 0) {
+                    return false;
+                }
                 left_quotation_marks = stream->position();
                 // Called by function_jsonb.cpp, the variables passed in originate from a mutable block;
                 // using const_cast is acceptable.

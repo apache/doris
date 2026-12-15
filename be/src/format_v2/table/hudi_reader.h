@@ -54,6 +54,9 @@ protected:
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
 private:
+    static bool annotate_uuid_leaves(const format::ColumnDefinition& table_column,
+                                     format::ColumnDefinition* file_column,
+                                     format::TableColumnMappingMode mode);
     int64_t _split_schema_id = -1;
 };
 
@@ -76,7 +79,7 @@ public:
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
     Status get_block(Block* block, bool* eos) override;
     bool current_split_pruned() const override;
-    bool current_split_uses_metadata_count() const override;
+    bool current_split_uses_aggregate_pushdown() const override;
     Status abort_split() override;
     Status close() override;
     void set_batch_size(size_t batch_size) override;

@@ -1332,6 +1332,14 @@ render_hive_compose() {
     env_file="$(hive_env_file_for "${hive_version}")"
     env_tpl="$(hive_env_template_for "${hive_version}")"
 
+    # HMS validates storage itself; keep its Paimon bucket route on the configured Spark/MinIO port.
+    local paimon_minio_port
+    paimon_minio_port="${MINIO_API_PORT:-$(
+        . "${ROOT}/docker-compose/iceberg/iceberg.env"
+        printf '%s' "${MINIO_API_PORT}"
+    )}"
+    export PAIMON_HMS_MINIO_ENDPOINT="http://${IP_HOST}:${paimon_minio_port}"
+
     envsubst <"${compose_tpl}" >"${compose_file}"
     envsubst <"${ROOT}/docker-compose/hive/hadoop-hive.env.tpl" >"${env_file}"
     envsubst <"${env_tpl}" >>"${env_file}"
@@ -1863,6 +1871,16 @@ start_iceberg_rest() {
         if [[ "${STOP}" -eq 1 ]]; then
             compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" \
                 rm -s -f iceberg-rest-hdfs hdfs-datanode hdfs-namenode
+
+            # Compose rm leaves the bridge behind. Limit cleanup to this project's fixture network.
+            local network
+            network="$(docker_cli network ls --quiet \
+                --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-iceberg-rest}" \
+                --filter "label=com.docker.compose.network=${CONTAINER_UID}iceberg-rest")"
+            if [[ -n "${network}" ]] && \
+                    [[ "$(docker_cli network inspect --format '{{len .Containers}}' "${network}")" == 0 ]]; then
+                docker_cli network rm "${network}"
+            fi
         else
             compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" up -d --wait iceberg-rest-hdfs
         fi

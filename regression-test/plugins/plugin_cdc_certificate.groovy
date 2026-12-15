@@ -24,14 +24,7 @@ import org.apache.doris.regression.suite.Suite
 Suite.metaClass.withCdcCertificateUrl = { String service, Closure action ->
     File ca = new File(System.getProperty("DORIS_HOME"), "docker/thirdparties/docker-compose/${service}/certs/root.crt")
     byte[] certificate = ca.bytes
-    String host = delegate.getConf("httpTvfHost")
-    if (!host) {
-        host = delegate.getConf("externalEnvIp")
-        if (!host || InetAddress.getByName(host).isLoopbackAddress()
-                || InetAddress.getByName(host).isAnyLocalAddress()) {
-            host = InetAddress.getLocalHost().getHostAddress()
-        }
-    }
+    String host = delegate.getConf("httpTvfHost") ?: InetAddress.getLocalHost().getHostAddress()
     HttpServer server = HttpServer.create(new InetSocketAddress(0), 0)
     server.createContext("/root.crt", { exchange ->
         try {

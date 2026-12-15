@@ -137,19 +137,24 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
     ]
 
     Map fixture = cloudFixtures[provider]
+    String region = suite.requireConf(fixture.region as String)
+    // OSS signs with a region such as cn-beijing.
+    if (provider == "oss") {
+        region = region.replaceFirst(/^oss-/, "")
+    }
     def cloudProperties = { String propertyPrefix ->
         """
             'location-in-properties' = 'true',
             'warehouse' = '${fixture.scheme}://${suite.requireConf(fixture.bucket as String)}/${fixturePrefix}',
             '${propertyPrefix}.access_key' = '${suite.requireConf(fixture.ak as String)}',
             '${propertyPrefix}.secret_key' = '${suite.requireConf(fixture.sk as String)}',
-            '${propertyPrefix}.endpoint' = '${suite.requireConf(fixture.endpoint as String)}'
+            '${propertyPrefix}.endpoint' = '${suite.requireConf(fixture.endpoint as String)}',
+            '${propertyPrefix}.region' = '${region}'
         """
     }
     if (provider == "gcs") {
         String bucket = suite.requireConf("gcsBucket")
         String endpoint = suite.requireConf("gcsEndpoint")
-        String region = suite.requireConf("gcsRegion")
         String ak = suite.requireConf("gcsAccessKey")
         String sk = suite.requireConf("gcsSecretKey")
         String probeKey = "${fixturePrefix}/probe"
@@ -179,12 +184,6 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
     }
 
     String writerPrefix = fixture.properties.first()
-    String region = suite.requireConf(fixture.region as String)
-    // OSS signs with a region such as cn-beijing.
-    if (provider == "oss") {
-        region = region.replaceFirst(/^oss-/, "")
-    }
-    String writerProperties = cloudProperties(writerPrefix) + ", '${writerPrefix}.region' = '${region}'"
     Map<String, String> readers = [:]
     ["", "support_"].each { support ->
         // The switch uses the provider name, including for the GCS variant with s3.* properties.
@@ -194,6 +193,6 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
             readers["${support}${tag}".toString()] = hiveCatalog + fsSupport + cloudProperties(propertyPrefix)
         }
     }
-    suite.checkPaimonHmsFixture("ph_${provider}_writer_${runId}", hiveCatalog + writerProperties,
+    suite.checkPaimonHmsFixture("ph_${provider}_writer_${runId}", hiveCatalog + cloudProperties(writerPrefix),
             dbName, runId, fixture.count as int, fixture.label as String, readers)
 }
