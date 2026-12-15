@@ -28,6 +28,9 @@ import org.apache.doris.nereids.properties.DistributionSpecHash.ShuffleType;
 import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -277,7 +280,38 @@ public class ChildrenPropertiesRegulator extends PlanVisitor<List<List<PhysicalP
             return false;
         }
 
+        // A bucketed sink builds a separate table per instance. Wide strings can
+        // dominate compact MIN/MAX states even at a low global NDV/input ratio.
+        if (sv.aggPhase == 0 && sv.bucketedAggNumBuckets == 0 && sv.isEnableLocalShuffle()
+                && highCardThreshold > 0 && highCardThreshold < 1
+                && aggregate.getGroupByExpressions().size() == 1) {
+            Expression key = aggregate.getGroupByExpressions().get(0);
+            ColumnStatistic stats = inputStats.findColumnStatistics(key);
+            if (key.getDataType().isStringLikeType() && stats != null && !stats.isUnKnown
+                    && stats.avgSizeByte > 16 && stats.ndv > AggregateUtils.LOW_NDV_THRESHOLD) {
+                String cluster = sv.resolveCloudClusterName(ConnectContext.get());
+                int instances = sv.getParallelExecInstanceNum(cluster);
+                if (instances > 1 && preferShuffleForStringExtrema(
+                        stats, rows, instances, highCardThreshold, aggregate.getAggregateFunctions())) {
+                    return false;
+                }
+            }
+        }
         return true;
+    }
+
+    static boolean preferShuffleForStringExtrema(ColumnStatistic stats, double rows, int instances,
+            double threshold, Set<AggregateFunction> functions) {
+        // Hash shuffle can concentrate the work on one task. Require known, balanced keys.
+        if (!StatisticsUtil.isBalanced(stats, instances, ShuffleKeyPruneUtils.shuffleKeyHotValueThreshold, rows)) {
+            return false;
+        }
+        // Estimate occupied groups per sink assuming independent draws from the key domain.
+        double localRows = rows / instances;
+        double localGroups = -stats.ndv * Math.expm1(-localRows / stats.ndv);
+        return localGroups > localRows * threshold && !functions.isEmpty()
+                && functions.stream().allMatch(fn -> (fn instanceof Min || fn instanceof Max)
+                        && !fn.isDistinct() && (fn.getDataType().isNumericType() || fn.getDataType().isDateLikeType()));
     }
 
     private boolean childIsCTEConsumer() {
