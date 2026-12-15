@@ -138,15 +138,22 @@ TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
         set->insert(&values[row]);
     }
     matches.fill(1);
-    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
-                                                  "runtime-in-bitmap-owner", 16);
+    // Admission reserves both the two bitmap words and a padded output batch.
+    constexpr int64_t bitmap_bytes = 2 * sizeof(uint64_t);
+    const int64_t output_bytes =
+            PaddedPODArray<int32_t>::allocated_bytes_for_elements(values.size());
+    auto owner = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::QUERY, "runtime-in-bitmap-owner", bitmap_bytes + output_bytes);
     owner->set_enable_check_limit(true);
     {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
         EXPECT_EQ(probe(*set, values, matches), matches);
-        // Two words fill the limit. The next checked allocation must see their charge.
-        EXPECT_EQ(owner->consumption(), 16);
-        EXPECT_FALSE(owner->check_limit(1).ok());
+        ASSERT_TRUE(set->_bitmap.words);
+        // Only the bitmap stays charged after the unused output reservation is released.
+        EXPECT_EQ(owner->reserved_consumption(), 0);
+        EXPECT_EQ(owner->consumption(), bitmap_bytes);
+        EXPECT_TRUE(owner->check_limit(output_bytes).ok());
+        EXPECT_FALSE(owner->check_limit(output_bytes + 1).ok());
     }
 
     auto cleanup = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
@@ -278,14 +285,22 @@ TEST(RuntimeInt32SetTest, OptionalBitmapPreservesGcWaitAfterPressure) {
     auto expected = matches;
     expected.back() = 0;
     {
-        // Force the process check while leaving enough headroom in the query tracker.
+        // Reservation checks the soft limit. Keep the hard limit low as well so an
+        // accidental checked allocation would enter the GC wait path.
         const auto saved_limit = MemInfo::mem_limit();
+        const auto saved_soft_limit = MemInfo::soft_mem_limit();
+        Defer restore_limits([&] {
+            MemInfo::set_mem_limit_for_test(saved_limit);
+            MemInfo::set_soft_mem_limit_for_test(saved_soft_limit);
+        });
+        MemInfo::set_soft_mem_limit_for_test(1);
         MemInfo::set_mem_limit_for_test(1);
-        Defer restore_limit([&] { MemInfo::set_mem_limit_for_test(saved_limit); });
         EXPECT_EQ(probe(set, values, matches), expected);
     }
     EXPECT_TRUE(memory.wait_gc());
+    EXPECT_TRUE(set._bitmap_ready.load());
     EXPECT_FALSE(set._bitmap.words);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
     EXPECT_EQ(tracker->consumption(), 0);
 }
 
