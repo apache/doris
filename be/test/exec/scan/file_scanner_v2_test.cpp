@@ -59,9 +59,9 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
-#include "cpp/sync_point.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/file_scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exec/scan/file_scan_io_context.h"
@@ -82,9 +82,9 @@
 #include "format_v2/table/fluss_hybrid_reader.h"
 #include "format_v2/table/hive_reader.h"
 #include "format_v2/table/iceberg_reader.h"
+#include "format_v2/table/load_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
-#include "format_v2/table/load_reader.h"
 #include "storage/id_manager.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -1437,7 +1437,7 @@ public:
         if (close_calls != nullptr) {
             ++*close_calls;
         }
-        return format::TableReader::close();
+        return format::NativeTableReader::close();
     }
 
     Status build_physical_splits(const FileScanSplit&, std::vector<FileScanSplit>*,
@@ -1528,7 +1528,7 @@ void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::
     EXPECT_EQ(warnings.messages(), expected_messages);
 }
 
-void check_scan_observation(std::unique_ptr<format::TableReader> reader,
+void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
                             const TFileRangeDesc& range_template, const std::string& prefix,
                             bool ignore, const Status& expected_status, int range_count,
                             ExpectedScanObservation expected) {
@@ -1557,6 +1557,7 @@ void check_scan_observation(std::unique_ptr<format::TableReader> reader,
     scan.__set_tuple_id(0);
     plan.__set_file_scan_node(scan);
     FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    parent._push_down_agg_type = TPushAggOp::type::NONE;
     FileScanLocalState local_state(&state, &parent);
     TFileScanRangeParams params;
     params.__set_format_type(range_template.format_type);
@@ -1705,7 +1706,7 @@ protected:
             sp->set_call_back(
                     "FileScannerV2::read_by_rows::create_reader",
                     [&](auto&& args) {
-                        *try_any_cast<std::unique_ptr<format::TableReader>*>(args[0]) =
+                        *try_any_cast<std::unique_ptr<format::ITableReader>*>(args[0]) =
                                 std::move(reader);
                     },
                     &guard);
