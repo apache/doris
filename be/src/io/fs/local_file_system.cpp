@@ -78,7 +78,12 @@ Status LocalFileSystem::create_file_impl(const Path& file, FileWriterPtr* writer
         return localfs_error(errno, fmt::format("failed to create file {}", file.native()));
     }
     bool sync_data = opts != nullptr ? opts->sync_file_data : true;
-    *writer = std::make_unique<LocalFileWriter>(file, fd, sync_data);
+    auto local_writer = std::make_unique<LocalFileWriter>(file, fd, sync_data);
+    if (opts && opts->sync_parent_on_create) {
+        // On failure the unpublished writer closes and unlinks the incomplete WAL.
+        RETURN_IF_ERROR(local_writer->sync_parent_dir());
+    }
+    *writer = std::move(local_writer);
     return Status::OK();
 }
 

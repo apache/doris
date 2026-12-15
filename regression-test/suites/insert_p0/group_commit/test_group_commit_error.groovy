@@ -37,27 +37,47 @@ suite("test_group_commit_error", "nonConcurrent") {
         assertTrue(false, "Failed to find BE config: " + key)
     }
 
+    def set_config_on_be = { String backend_id, String key, String value ->
+        def (code, out, err) = update_be_config(backendId_to_backendIP.get(backend_id),
+                backendId_to_backendHttpPort.get(backend_id), key, value)
+        assertEquals(0, code, err)
+        assertEquals("OK", parseJson(out.trim())[0].status, out)
+    }
     def set_be_config = { String key, String value ->
-        for (String backend_id : backendId_to_backendIP.keySet()) {
-            def (code, out, err) = update_be_config(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id), key, value)
-            logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
-            assertEquals(code, 0)
-        }
+        backendId_to_backendIP.keySet().each { set_config_on_be(it, key, value) }
     }
 
+    def syncConfig = "group_commit_wal_sync_before_ack"
+    def originSyncConfig = [:]
     def originBeConfig = [:]
     for (String backend_id : backendId_to_backendIP.keySet()) {
+        originSyncConfig[backend_id] = get_be_config(backend_id, syncConfig)
         originBeConfig[backend_id] = get_be_config(backend_id, beConfigName)
     }
 
     onFinish {
+        def cleanupErrors = []
         for (String backend_id : originBeConfig.keySet()) {
-            def (code, out, err) = update_be_config(backendId_to_backendIP.get(backend_id),
-                    backendId_to_backendHttpPort.get(backend_id), beConfigName, originBeConfig[backend_id])
-            logger.info("restore config: code=" + code + ", out=" + out + ", err=" + err)
+            for (def entry : [[syncConfig, originSyncConfig[backend_id]],
+                              [beConfigName, originBeConfig[backend_id]]]) {
+                try {
+                    set_config_on_be(backend_id, entry[0], entry[1])
+                } catch (Throwable t) {
+                    cleanupErrors.add("restore ${entry[0]} on BE ${backend_id} failed: ${t.message}")
+                }
+            }
         }
-        GetDebugPoint().clearDebugPointsForAllBEs()
-        GetDebugPoint().clearDebugPointsForAllFEs()
+        try {
+            GetDebugPoint().clearDebugPointsForAllBEs()
+        } catch (Throwable t) {
+            cleanupErrors.add("clear BE debug points failed: ${t.message}")
+        }
+        try {
+            GetDebugPoint().clearDebugPointsForAllFEs()
+        } catch (Throwable t) {
+            cleanupErrors.add("clear FE debug points failed: ${t.message}")
+        }
+        assertTrue(cleanupErrors.isEmpty(), cleanupErrors.join("; "))
     }
 
     set_be_config(beConfigName, "20000")
@@ -75,6 +95,51 @@ suite("test_group_commit_error", "nonConcurrent") {
 
     GetDebugPoint().clearDebugPointsForAllBEs()
     GetDebugPoint().clearDebugPointsForAllFEs()
+    try {
+        GetDebugPoint().enableDebugPointForAllBEs("LocalFileWriter.sync.fail")
+        sql "set group_commit = async_mode"
+        set_be_config(syncConfig, "false")
+        sql "insert into ${tableName} values (-1, -1)"
+        set_be_config(syncConfig, "true")
+        // A forced synchronous plan bypasses the async WAL sync even after SET async_mode.
+        if (isGroupCommitMode()) {
+            sql "insert into ${tableName} values (0, 0)"
+        } else {
+            test {
+                sql "insert into ${tableName} values (0, 0)"
+                exception "injected WAL sync failure"
+            }
+        }
+        // Verify positive async INSERT succeeds and commits when WAL sync is enabled and healthy.
+        GetDebugPoint().disableDebugPointForAllBEs("LocalFileWriter.sync.fail")
+        sql "insert into ${tableName} values (-2, -2)"
+        def syncedVisible = false
+        for (int i = 0; i < 30; i++) {
+            def rows = sql "select count(*) from ${tableName} where k = -2 and v = -2"
+            if (rows[0][0] == 1) {
+                syncedVisible = true
+                break
+            }
+            sleep(1000)
+        }
+        assertTrue(syncedVisible, "async insert with group_commit_wal_sync_before_ack=true did not commit")
+    } finally {
+        def cleanupErrors = []
+        try {
+            GetDebugPoint().disableDebugPointForAllBEs("LocalFileWriter.sync.fail")
+        } catch (Throwable t) {
+            cleanupErrors.add("disable LocalFileWriter.sync.fail failed: ${t.message}")
+        }
+        for (String backend_id : originSyncConfig.keySet()) {
+            try {
+                set_config_on_be(backend_id, syncConfig, originSyncConfig[backend_id])
+            } catch (Throwable t) {
+                cleanupErrors.add("restore ${syncConfig} on BE ${backend_id} failed: ${t.message}")
+            }
+        }
+        assertTrue(cleanupErrors.isEmpty(), cleanupErrors.join("; "))
+    }
+
     try {
         GetDebugPoint().enableDebugPointForAllFEs("OlapInsertExecutor.beginTransaction.failed")
         sql """ set group_commit = async_mode """
