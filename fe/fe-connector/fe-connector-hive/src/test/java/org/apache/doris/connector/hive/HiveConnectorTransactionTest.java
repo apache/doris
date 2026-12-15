@@ -727,6 +727,192 @@ public class HiveConnectorTransactionTest {
                 "the pending MPU must be aborted exactly once across repeated rollbacks; calls=" + objStorage.calls);
     }
 
+    private HiveConnectorTransaction stagedAddTransaction(RecordingHmsClient client, DFSFileSystem fs,
+            Path root, boolean overwrite) {
+        client.table = table(true, Map.of());
+        HiveConnectorTransaction txn = newTxnWithFs(client, fs);
+        txn.beginWrite(null, DB, TBL, new HiveWriteContext(overwrite ? WriteOperation.OVERWRITE
+                : WriteOperation.INSERT, overwrite, Map.of(), "query-1", TFileType.FILE_HDFS,
+                root.resolve("stage").toString()));
+        return txn;
+    }
+
+    private static void stagePartition(HiveConnectorTransaction txn, Path root, String name, TUpdateMode mode)
+            throws Exception {
+        Path source = Files.createDirectories(root.resolve("stage").resolve(name));
+        Files.writeString(source.resolve("query-1-new"), "new");
+        THivePartitionUpdate update = pu(name, mode, source.toString(), List.of("query-1-new"), 3, 1);
+        update.getLocation().setTargetPath(root.resolve(name).toString());
+        txn.addCommitData(serialize(update));
+    }
+
+    @Test
+    void stagedAddRejectsOccupiedTarget(@TempDir Path root) throws Exception {
+        for (String name : List.of("dt=empty", "dt=file", "dt=occupied")) {
+            Path target = root.resolve(name);
+            if (name.equals("dt=file")) {
+                Files.writeString(target, "old");
+            } else {
+                Files.createDirectory(target);
+                if (name.equals("dt=occupied")) {
+                    Files.writeString(target.resolve("old"), "old");
+                }
+            }
+            RecordingHmsClient client = new RecordingHmsClient();
+            try (DFSFileSystem fs = new DFSFileSystem(Map.of());
+                    HiveConnectorTransaction txn = stagedAddTransaction(client, fs, root, false)) {
+                stagePartition(txn, root, name, TUpdateMode.NEW);
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(error.getMessage().contains("already exists"), error.getMessage());
+                Assertions.assertTrue(error.getMessage().contains(target.toString()), error.getMessage());
+            }
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+            Assertions.assertFalse(Files.exists(target.resolve(name)));
+        }
+        Assertions.assertTrue(Files.isDirectory(root.resolve("dt=empty")));
+        Assertions.assertEquals("old", Files.readString(root.resolve("dt=file")));
+        Assertions.assertEquals("old", Files.readString(root.resolve("dt=occupied/old")));
+    }
+
+    @Test
+    void stagedAddRejectsMissingSource(@TempDir Path root) throws Exception {
+        RecordingHmsClient client = new RecordingHmsClient();
+        try (DFSFileSystem fs = new DFSFileSystem(Map.of());
+                HiveConnectorTransaction txn = stagedAddTransaction(client, fs, root, true)) {
+            stagePartition(txn, root, "dt=b", TUpdateMode.NEW);
+            Path source = root.resolve("stage/dt=b");
+            Files.delete(source.resolve("query-1-new"));
+            Files.delete(source);
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(error.getMessage().contains("does not exist"), error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains(source.toString()), error.getMessage());
+        }
+        Assertions.assertTrue(client.addedPartitions.isEmpty());
+        Assertions.assertFalse(Files.exists(root.resolve("dt=b")));
+    }
+
+    @Test
+    void stagedAddPropagatesLookupFailures(@TempDir Path root) throws Exception {
+        for (boolean source : List.of(true, false)) {
+            String name = source ? "dt=source" : "dt=target";
+            Path path = (source ? root.resolve("stage") : root).resolve(name);
+            IOException cause = source ? new java.nio.file.AccessDeniedException(path.toString())
+                    : new java.net.SocketTimeoutException("timed out");
+            RecordingHmsClient client = new RecordingHmsClient();
+            try (DFSFileSystem fs = new DFSFileSystem(Map.of()) {
+                @Override
+                public boolean exists(Location location) throws IOException {
+                    if (location.uri().equals(path.toString())) {
+                        throw cause;
+                    }
+                    return super.exists(location);
+                }
+            }; HiveConnectorTransaction txn = stagedAddTransaction(client, fs, root, false)) {
+                stagePartition(txn, root, name, TUpdateMode.NEW);
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                // The SQL executor reports the deepest cause, not the outer exception.
+                Throwable rootCause = error;
+                while (rootCause.getCause() != null) {
+                    rootCause = rootCause.getCause();
+                }
+                String message = rootCause.getMessage();
+                Assertions.assertTrue(message.contains("partition " + name + " of db.t"), message);
+                Assertions.assertTrue(message.contains(root.resolve("stage").resolve(name).toString()), message);
+                Assertions.assertTrue(message.contains(root.resolve(name).toString()), message);
+                Assertions.assertTrue(message.contains(cause.getMessage()), message);
+                Assertions.assertSame(cause, error.getSuppressed()[0]);
+            }
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+            Assertions.assertFalse(Files.exists(root.resolve(name)));
+        }
+    }
+
+    @Test
+    void stagedAddChecksWholeBatchBeforeAnyMove(@TempDir Path root) throws Exception {
+        RecordingHmsClient client = new RecordingHmsClient();
+        Path append = Files.createDirectory(root.resolve("dt=append"));
+        Path alter = Files.createDirectory(root.resolve("dt=alter"));
+        Files.writeString(alter.resolve("old"), "old");
+        client.partitions = List.of(new HmsPartitionInfo(List.of("append"), append.toString(),
+                "input", "output", "serde", Map.of()));
+        List<String> targets = new ArrayList<>();
+        List<String> mutations = Collections.synchronizedList(new ArrayList<>());
+        try (DFSFileSystem fs = new DFSFileSystem(Map.of()) {
+            @Override
+            public boolean exists(Location location) throws IOException {
+                Path path = Path.of(location.uri());
+                if (root.equals(path.getParent()) && location.fileName().startsWith("dt=new")) {
+                    // Partition actions come from a map. Reject the last ADD regardless of iteration order.
+                    targets.add(location.uri());
+                    return targets.size() == 2;
+                }
+                return super.exists(location);
+            }
+
+            @Override
+            public void rename(Location src, Location dst) throws IOException {
+                mutations.add("rename " + dst);
+                super.rename(src, dst);
+            }
+
+            @Override
+            public void renameDirectory(Location src, Location dst, Runnable whenSrcNotExists) throws IOException {
+                mutations.add("renameDirectory " + dst);
+                super.renameDirectory(src, dst, whenSrcNotExists);
+            }
+
+            @Override
+            public void mkdirs(Location location) throws IOException {
+                mutations.add("mkdirs " + location);
+                super.mkdirs(location);
+            }
+
+            @Override
+            public void delete(Location location, boolean recursive) throws IOException {
+                // Hadoop listings qualify local children with file: even for a scheme-less staging root.
+                Path path = Path.of(new org.apache.hadoop.fs.Path(location.uri()).toUri().getPath());
+                if (!path.startsWith(root.resolve("stage"))) {
+                    mutations.add("delete " + location);
+                }
+                super.delete(location, recursive);
+            }
+        }; HiveConnectorTransaction txn = stagedAddTransaction(client, fs, root, true)) {
+            stagePartition(txn, root, "dt=append", TUpdateMode.APPEND);
+            stagePartition(txn, root, "dt=alter", TUpdateMode.OVERWRITE);
+            stagePartition(txn, root, "dt=new1", TUpdateMode.NEW);
+            stagePartition(txn, root, "dt=new2", TUpdateMode.NEW);
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertEquals(2, targets.size());
+            Assertions.assertEquals(Set.of(root.resolve("dt=new1").toString(), root.resolve("dt=new2").toString()),
+                    Set.copyOf(targets));
+            Assertions.assertTrue(error.getMessage().contains(targets.get(1)), error.getMessage());
+        }
+        Assertions.assertTrue(mutations.isEmpty(), mutations::toString);
+        Assertions.assertTrue(client.addedPartitions.isEmpty());
+        Assertions.assertFalse(Files.exists(root.resolve("dt=new1")));
+        Assertions.assertFalse(Files.exists(root.resolve("dt=new2")));
+        Assertions.assertTrue(Files.isDirectory(append));
+        Assertions.assertFalse(Files.exists(append.resolve("query-1-new")));
+        Assertions.assertFalse(Files.exists(alter.resolve("query-1-new")));
+        Assertions.assertFalse(Files.exists(root.resolve("_temp_query-1_dt=alter")));
+        Assertions.assertFalse(client.calls.stream().anyMatch(call -> call.startsWith("addPartitions:")
+                || call.startsWith("dropPartition:") || call.startsWith("update")), client.calls::toString);
+        Assertions.assertEquals("old", Files.readString(alter.resolve("old")));
+    }
+
+    @Test
+    void stagedAddPublishesWhenTargetIsFree(@TempDir Path root) throws Exception {
+        RecordingHmsClient client = new RecordingHmsClient();
+        try (DFSFileSystem fs = new DFSFileSystem(Map.of());
+                HiveConnectorTransaction txn = stagedAddTransaction(client, fs, root, false)) {
+            stagePartition(txn, root, "dt=b", TUpdateMode.NEW);
+            txn.commit();
+        }
+        Assertions.assertEquals(1, client.addedPartitions.size());
+        Assertions.assertEquals(root.resolve("dt=b").toString(), client.addedPartitions.get(0).getLocation());
+        Assertions.assertEquals("new", Files.readString(root.resolve("dt=b/query-1-new")));
+    }
+
     @Test
     public void testCommitAddsNewPartitionOnce() throws TException {
         // GAP-7: the 20-at-a-time batching moved INTO ThriftHmsClient.addPartitions, so the committer must
@@ -1031,6 +1217,11 @@ public class HiveConnectorTransactionTest {
         @Override
         public void rename(Location src, Location dst) throws IOException {
             delegate.rename(src, dst);
+        }
+
+        @Override
+        public void renameDirectory(Location src, Location dst, Runnable whenSrcNotExists) throws IOException {
+            delegate.renameDirectory(src, dst, whenSrcNotExists);
         }
 
         @Override
