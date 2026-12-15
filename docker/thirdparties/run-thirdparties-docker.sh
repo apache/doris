@@ -1408,6 +1408,9 @@ start_hive_stack() {
     # backing host IP to change across restarts. Stopping needs no DNS setup.
     require_rootless_host_network
     ensure_hosts_alias "${HIVE_HOST_ALIAS}" "${IP_HOST}"
+    if [[ "${hive_version}" == hive3 ]]; then
+        bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-runtime.sh"
+    fi
 
     # refresh/rebuild: tear down the stack and clear volumes first.
     # fast: keep existing volumes and only restore the baseline when they are empty.

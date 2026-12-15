@@ -40,9 +40,20 @@ prepare_hive_aux_lib() {
         tar -xzvf "${file}" -C "${aux_lib}"
     done
 
-    cp -r "${aux_lib}"/* /opt/hive/lib/
-
+    # The Hadoop 3 GCS and OBS providers are auto-discovered even on HDFS
+    # reads. Neither can be loaded by Hive 2's Hadoop 2.7 FileSystem.
     shopt -s nullglob
+    for file in "${aux_lib}"/*.jar; do
+        case "${file##*/}" in
+        gcs-connector-hadoop3-*.jar|hadoop-huaweicloud-3.*.jar)
+            if [[ ",${HIVE_BOOTSTRAP_GROUPS:-}," == *,hive2_only,* ]]; then
+                continue
+            fi
+            ;;
+        esac
+        cp -f "$file" /opt/hive/lib/
+    done
+
     local juicefs_jars=("${aux_lib}"/juicefs-hadoop-*.jar)
     if (( ${#juicefs_jars[@]} > 0 )); then
         local target=""
