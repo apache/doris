@@ -39,6 +39,8 @@ suite("topn_lazy_nested_limit") {
         from (select * from topn_lazy_nested_limit order by s, id limit 17 offset 1) q
         order by rank_value, id limit 48
     """
+    // Run the same SQL through both sort phases without reusing the first result.
+    sql "set enable_sql_cache = false"
     // Only the inner TopN qualifies. Both rank_value and v can be read after it.
     sql "set topn_lazy_materialization_threshold = 47"
     sql "set sort_phase_num = 1"
@@ -50,6 +52,22 @@ suite("topn_lazy_nested_limit") {
     sql "set sort_phase_num = 2"
     qt_merge_plan "explain shape plan ${nested}"
     qt_merge_result nested
+
+    // The pushed-down TopN orders by id and fetches s for the join. Left ids 7, 8, 9
+    // have keys 11, 18, 6, so the last row has no right-side match.
+    def joinByFetchedKey = """
+        l.id, r.id from topn_lazy_nested_limit l
+        left join topn_lazy_nested_limit r on l.s = r.id
+        order by l.id limit 3
+    """
+    explain {
+        sql "shape plan select ${joinByFetchedKey}"
+        contains "PhysicalLazyMaterialize["
+    }
+    check_sqls_result_equal(
+        "select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${joinByFetchedKey}",
+        "select ${joinByFetchedKey}"
+    )
 
     sql "set enable_topn_expr_pullup = true"
     def withExpr = """
