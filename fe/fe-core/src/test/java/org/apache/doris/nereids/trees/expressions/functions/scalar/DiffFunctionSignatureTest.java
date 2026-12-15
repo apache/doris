@@ -20,11 +20,15 @@ package org.apache.doris.nereids.trees.expressions.functions.scalar;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.ComputeSignature;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -317,6 +321,96 @@ public class DiffFunctionSignatureTest {
             Assertions.assertEquals(throughTimeStampTz(slots.get(0)), wallClock.child(i), sql);
             Assertions.assertEquals(asTimeStampTz(slots.get(0)), fallback.child(i), sql);
         }
+    }
+
+    /**
+     * The converted call evaluates every argument in both calls of the coalesce, so the conversion is
+     * only for arguments that can be evaluated twice. A non-deterministic argument such as
+     * {@code if(rand() > 0.5, null, a)} can read differently in the fallback outside a projection,
+     * where no common subexpression is shared, so a call with one binds and is coerced as on master:
+     * TIMESTAMPTZ, one cast per argument, and each argument evaluated once.
+     */
+    @Test
+    public void testNondeterministicArgumentsBindAsBefore() {
+        SlotReference left = SlotReference.of("a", VarcharType.SYSTEM_DEFAULT);
+        SlotReference right = SlotReference.of("b", VarcharType.SYSTEM_DEFAULT);
+        Expression nondeterministic = new If(new GreaterThan(new Random(), new DoubleLiteral(0.5)),
+                new NullLiteral(VarcharType.SYSTEM_DEFAULT), left);
+        for (NamedDiffConstructor c : DIFF_CONSTRUCTORS) {
+            for (List<Expression> args : ImmutableList.of(
+                    ImmutableList.of(nondeterministic, right), ImmutableList.of(right, nondeterministic))) {
+                Expression call = (Expression) c.constructor.apply(args.get(0), args.get(1));
+                String name = c.name + "(" + args.get(0).toSql() + ", " + args.get(1).toSql() + ")";
+                assertBindsArgs(TimeStampTzType.class, call, name);
+                Assertions.assertSame(call, call.prepareBeforeTypeCoercion(), name + " should not be converted");
+                Expression coerced = TypeCoercionUtils.processBoundFunction((BoundFunction) call);
+                Assertions.assertEquals(call.getClass(), coerced.getClass(), name + " should not be wrapped");
+                Assertions.assertEquals(ImmutableList.of(asTimeStampTz(args.get(0)), asTimeStampTz(args.get(1))),
+                        coerced.children(), name + ": each arg should be cast straight to TIMESTAMPTZ(6)");
+            }
+        }
+    }
+
+    /**
+     * The check is on what an argument computes, not on its shape: a deterministic expression with no
+     * subquery, such as {@code if(a > b, null, a)}, is converted as a slot is.
+     */
+    @Test
+    public void testDeterministicExpressionArgumentsAreConverted() {
+        SlotReference left = SlotReference.of("a", VarcharType.SYSTEM_DEFAULT);
+        SlotReference right = SlotReference.of("b", VarcharType.SYSTEM_DEFAULT);
+        Expression deterministic = new If(new GreaterThan(left, right),
+                new NullLiteral(VarcharType.SYSTEM_DEFAULT), left);
+        for (NamedDiffConstructor c : DIFF_CONSTRUCTORS) {
+            for (List<Expression> args : ImmutableList.of(
+                    ImmutableList.of(deterministic, right), ImmutableList.of(right, deterministic))) {
+                Expression call = (Expression) c.constructor.apply(args.get(0), args.get(1));
+                String name = c.name + "(" + args.get(0).toSql() + ", " + args.get(1).toSql() + ")";
+                assertBindsArgs(DateTimeV2Type.class, call, name);
+                Expression coerced = TypeCoercionUtils.processBoundFunction((BoundFunction) call);
+                Assertions.assertInstanceOf(Coalesce.class, coerced, name + " should be converted");
+                Assertions.assertEquals(
+                        ImmutableList.of(throughTimeStampTz(args.get(0)), throughTimeStampTz(args.get(1))),
+                        coerced.child(0).children(), name + ": the wall-clock call");
+                Assertions.assertEquals(ImmutableList.of(asTimeStampTz(args.get(0)), asTimeStampTz(args.get(1))),
+                        coerced.child(1).children(), name + ": the fallback");
+            }
+        }
+    }
+
+    /**
+     * The shape from review: a filter, where a duplicated {@code rand()} is not shared, keeps one call
+     * and one {@code rand()}.
+     */
+    @Test
+    public void testNondeterministicArgumentInAFilterIsEvaluatedOnce() {
+        String sql = "select a from (select '2021-01-01 01:00:00' as a, '2021-01-01 00:00:00' as b) t"
+                + " where hours_diff(if(rand() > 0.5, null, a), b) is null";
+        Plan plan = PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(sql).getPlan();
+        Assertions.assertTrue(collect(plan, Coalesce.class).isEmpty(), sql + ": the call should not be converted");
+        List<Expression> calls = collect(plan, HoursDiff.class);
+        Assertions.assertEquals(1, calls.size(), sql);
+        assertBindsArgs(TimeStampTzType.class, calls.get(0), sql);
+        Assertions.assertEquals(1, collect(plan, Random.class).size(), sql + ": rand() should be evaluated once");
+    }
+
+    /**
+     * A join condition is unnested only when it holds exactly one subquery, and the analyzer binds the
+     * call before it unnests, so a subquery argument copied into both calls of the coalesce would leave
+     * a valid join condition unnested. A call with a subquery argument binds as on master, and the
+     * subquery is unnested.
+     */
+    @Test
+    public void testSubqueryArgumentInAJoinConditionIsUnnested() {
+        String sql = "select * from (select '2021-01-01 00:00:00' as a) t1"
+                + " join (select '2021-01-01 01:00:00' as b) t2"
+                + " on hours_diff((select max(c) from (select '2021-01-01 02:00:00' as c) t3), t2.b) > 0";
+        Plan plan = PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(sql).getPlan();
+        Assertions.assertTrue(collect(plan, SubqueryExpr.class).isEmpty(), sql + ": the subquery should be unnested");
+        Assertions.assertTrue(collect(plan, Coalesce.class).isEmpty(), sql + ": the call should not be converted");
+        List<Expression> calls = collect(plan, HoursDiff.class);
+        Assertions.assertEquals(1, calls.size(), sql);
+        assertBindsArgs(TimeStampTzType.class, calls.get(0), sql);
     }
 
     /**

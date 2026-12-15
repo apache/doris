@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.types.DataType;
@@ -57,6 +58,13 @@ import java.util.List;
  * either cast mode, and the converted call is wrapped as {@code coalesce(converted, before)}, where
  * {@code before} is the TIMESTAMPTZ call it was before the move. Such a row keeps the result it had,
  * so every input that computed before the move still computes.
+ *
+ * <p>The converted call evaluates every argument in both of its calls, so the TIMESTAMPTZ overload is
+ * tried last only when every argument can be evaluated twice. A non-deterministic argument, such as
+ * {@code if(rand() > 0.5, null, a)}, could read differently in the fallback where no common
+ * subexpression is shared. A subquery argument would be copied before subqueries are unnested, and a
+ * join condition is unnested only when it holds exactly one subquery. A call with such an argument is
+ * searched in list order, so it binds and is coerced as on master and evaluates each argument once.
  */
 public interface SearchSignatureForDateDiff extends ExplicitlyCastableSignature {
 
@@ -97,9 +105,19 @@ public interface SearchSignatureForDateDiff extends ExplicitlyCastableSignature 
         return TypeCoercionUtils.castIfNotSameType(argument, TimeStampTzType.MAX);
     }
 
-    /** whether the call has a string-typed argument and no string literal to inspect */
+    /**
+     * whether the call has a string-typed argument, no string literal to inspect, and only arguments
+     * that its conversion can evaluate twice
+     */
     static boolean searchesTimeStampTzLast(List<Expression> arguments) {
-        return hasStringArgument(arguments) && !hasInspectableStringLiteral(arguments);
+        return hasStringArgument(arguments) && !hasInspectableStringLiteral(arguments)
+                && canEvaluateTwice(arguments);
+    }
+
+    /** whether no argument is non-deterministic or holds a subquery, either of which the conversion would copy */
+    static boolean canEvaluateTwice(List<Expression> arguments) {
+        return arguments.stream().noneMatch(argument -> argument.containsNondeterministic()
+                || argument.containsType(SubqueryExpr.class));
     }
 
     /** whether the signature takes a TIMESTAMPTZ argument */
