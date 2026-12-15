@@ -554,22 +554,8 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                        ColumnSelectVector& select_vector,
                                        int64_t* materialization_time) {
     auto& selection = state.selection;
-    selection.ranges.clear();
-    selection.total_values = select_vector.num_values();
-    selection.selected_values = 0;
-
-    size_t cursor = 0;
-    ColumnSelectVector::DataReadType read_type;
-    while (const size_t run_length = select_vector.get_next_run<true>(&read_type)) {
-        DORIS_CHECK(read_type == ColumnSelectVector::CONTENT ||
-                    read_type == ColumnSelectVector::FILTERED_CONTENT);
-        if (read_type == ColumnSelectVector::CONTENT) {
-            selection.ranges.push_back({.first = cursor, .count = run_length});
-            selection.selected_values += run_length;
-        }
-        cursor += run_length;
-    }
-    DORIS_CHECK_EQ(cursor, selection.total_values);
+    // Reuse the materialization buffer and the same range builder as dictionary reads.
+    select_vector.consume_filtered_non_null_selection(selection);
     if (selection.selected_values == 0) {
         return decoder.skip_values(selection.total_values);
     }
