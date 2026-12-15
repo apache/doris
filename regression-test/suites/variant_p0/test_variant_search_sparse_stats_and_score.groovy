@@ -83,15 +83,18 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         WHERE SEARCH('NOT MIXEDROOT.label_key:hit') ORDER BY id"""))
 
     // The inline footer can omit a materialized key containing the nested-group marker.
-    sql "TRUNCATE TABLE ${tbl}"
-    sql """INSERT INTO ${tbl} VALUES
-        (1, parse_to_variant('{"hot":1,"aaa_noise":1,"label_left__D0_ng__right":"hit","label_Key":{"leaf__D0_ng__suffix":"hit"}}')),
-        (2, parse_to_variant('{"hot":1}'))"""
-    ["mixedRoot.label_left__D0_ng__right", "mixedRoot.label_Key"].each { field ->
-        [field + ":hit", "NOT " + field + ":hit"].each { dsl ->
-            test {
-                sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
-                exception "SEARCH index unavailable for Variant field '" + field + "'"
+    // Check both complete and saturated sparse statistics.
+    ["", '"aaa_noise":1,'].each { noise ->
+        sql "TRUNCATE TABLE ${tbl}"
+        sql """INSERT INTO ${tbl} VALUES
+            (1, parse_to_variant('{"hot":1,${noise}"label_left__D0_ng__right":"hit","label_Key":{"leaf__D0_ng__suffix":"hit"}}')),
+            (2, parse_to_variant('{"hot":1}'))"""
+        ["mixedRoot.label_left__D0_ng__right", "mixedRoot.label_Key"].each { field ->
+            [field + ":hit", "NOT " + field + ":hit"].each { dsl ->
+                test {
+                    sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
+                    exception "SEARCH index unavailable for Variant field '" + field + "'"
+                }
             }
         }
     }
@@ -144,5 +147,26 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
             assertEquals([id], rows.collect { it[0] })
             assertTrue(rows[0][1].toDouble() > 0)
         }
+        // The SQL parent is case-insensitive, but no row matches both JSON keys.
+        def both = sql("""SELECT id, score() AS s FROM ${plain}
+            WHERE SEARCH('${parent}.string_Key:hit AND ${parent}.string_key:hit')
+            ORDER BY s DESC LIMIT 2""")
+        assertTrue(both.isEmpty())
     }
+
+    // A root values index cannot supply norms or postings for an inherited leaf.
+    sql "DROP TABLE IF EXISTS test_variant_search_values_score"
+    sql """CREATE TABLE test_variant_search_values_score (
+        id INT NOT NULL, v VARIANT<PROPERTIES("variant_max_subcolumns_count"="2",
+            "variant_doc_materialization_min_rows"="0")>,
+        INDEX vals(v) USING INVERTED PROPERTIES("parser"="english", "variant_index_scope"="values"),
+        INDEX idx(v) USING INVERTED PROPERTIES("parser"="english", "norms"="true", "support_phrase"="true")
+    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES("replication_num"="1", "inverted_index_storage_format"="SNII")"""
+    sql """INSERT INTO test_variant_search_values_score VALUES
+        (1, parse_to_variant('{"s":"hit"}')), (2, parse_to_variant('{"s":"other"}'))"""
+    def scored = sql """SELECT id, score() AS s FROM test_variant_search_values_score
+        WHERE SEARCH('v.s:hit') ORDER BY s DESC LIMIT 2"""
+    assertEquals([1], scored.collect { it[0] })
+    assertTrue(scored[0][1].toDouble() > 0)
 }
