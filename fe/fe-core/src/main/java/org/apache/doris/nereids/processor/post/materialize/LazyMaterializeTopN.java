@@ -54,6 +54,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,6 +66,7 @@ import java.util.Set;
  */
 public class LazyMaterializeTopN extends PlanPostProcessor {
     private static final Logger LOG = LogManager.getLogger(LazyMaterializeTopN.class);
+    private final Map<PhysicalTopN<?>, Boolean> externalSearchByTopN = new IdentityHashMap<>();
     private boolean hasMaterialized = false;
 
     @Override
@@ -89,6 +91,30 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         return super.visitPhysicalTopN(topN, ctx);
     }
 
+    // Only TopNs can be queried again when the rewrite falls back to an inner sort.
+    @VisibleForTesting
+    boolean hasExternalSearch(Plan plan) {
+        if (plan instanceof PhysicalTopN) {
+            PhysicalTopN<?> topN = (PhysicalTopN<?>) plan;
+            Boolean cached = externalSearchByTopN.get(topN);
+            if (cached != null) {
+                return cached;
+            }
+            boolean result = hasExternalSearch(topN.child());
+            externalSearchByTopN.put(topN, result);
+            return result;
+        }
+        if (MaterializeProbeVisitor.isExternalSearch(plan)) {
+            return true;
+        }
+        for (Plan child : plan.children()) {
+            if (hasExternalSearch(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private Plan computeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
         // Keep the local sort directly below its merge or exchange. Only the final stage can fetch rows.
         if (topN.getSortPhase().isLocal()) {
@@ -98,7 +124,7 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         // a search table function below this TopN are fetched late when the search's connector allowed it.
         int threshold = SessionVariable.getTopNLazyMaterializationThreshold();
         boolean thresholdAdmitsTopN = threshold > 0 && threshold >= topN.getLimit();
-        if (!thresholdAdmitsTopN && !topN.anyMatch(MaterializeProbeVisitor::isExternalSearch)) {
+        if (!thresholdAdmitsTopN && !hasExternalSearch(topN)) {
             return topN;
         }
         try {
