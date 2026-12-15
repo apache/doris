@@ -37,4 +37,26 @@ suite("test_variant_v2_year_zero_date", "p0") {
         FROM test_variant_v2_year_zero_date
         ORDER BY id
     """
+
+    // Read the same typed document into two segments. Only the second has a non-DATEV2 day.
+    sql "DROP TABLE IF EXISTS test_variant_v2_year_zero_groups"
+    sql """
+        CREATE TABLE test_variant_v2_year_zero_groups (
+            id INT, v VARIANT<PROPERTIES ("variant_enable_doc_mode" = "false")>
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true")
+    """
+    sql """
+        INSERT INTO test_variant_v2_year_zero_groups
+        SELECT id, v FROM test_variant_v2_year_zero_date WHERE id = 2
+    """
+    sql """
+        INSERT INTO test_variant_v2_year_zero_groups
+        SELECT id, v FROM test_variant_v2_year_zero_date WHERE id = 2
+        UNION ALL SELECT 3, JSON_PARSE('{"d":"0000-02-29"}')
+    """
+    qt_group_year_zero """
+        SELECT v, COUNT(*) FROM test_variant_v2_year_zero_groups
+        GROUP BY v ORDER BY MIN(id)
+    """
 }
