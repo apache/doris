@@ -53,7 +53,7 @@ public:
     }
 
     Status seek_to_ordinal(ordinal_t ord) override {
-        return _sparse_column_cache->seek_to_ordinal(ord);
+        return _sparse_column_cache->seek_to_ordinal(ord, *_read_opts->stats);
     }
 
     ordinal_t get_current_ordinal() const override {

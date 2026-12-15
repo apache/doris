@@ -52,6 +52,7 @@
 #include "core/value/decimalv2_value.h"
 #include "core/value/vdatetime_value.h" //for VecDateTime
 #include "io/fs/file_reader.h"
+#include "runtime/runtime_profile.h"
 #include "storage/cache/page_cache.h"
 #include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/bloom_filter/bloom_filter.h"
@@ -3120,6 +3121,25 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
 
 Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t count,
                                           MutableColumnPtr& dst) {
+    return read_by_rowids_with_seek_stats(rowids, count, dst, RowidSeekStats::NONE);
+}
+
+Status FileColumnIterator::_seek_for_rowid_read(rowid_t rowid, RowidSeekStats seek_stats) {
+    if (seek_stats != RowidSeekStats::NONE) {
+        ++_opts.stats->block_lazy_read_seek_num;
+        if (seek_stats == RowidSeekStats::COUNT_AND_TIME) {
+            SCOPED_RAW_TIMER(&_opts.stats->block_lazy_read_seek_ns);
+            return seek_to_ordinal(rowid);
+        }
+    }
+    return seek_to_ordinal(rowid);
+}
+
+// The existing decoding loop remains shared by tracked and untracked reads.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
+Status FileColumnIterator::read_by_rowids_with_seek_stats(const rowid_t* rowids, size_t count,
+                                                          MutableColumnPtr& dst,
+                                                          RowidSeekStats seek_stats) {
     if (!need_to_read()) {
         DLOG(INFO) << "File column iterator column " << _column_name << " skip reading.";
         _convert_to_place_holder_column(dst, count);
@@ -3142,7 +3162,7 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
         size_t total_read_count = 0;
         size_t nrows_to_read = 0;
         while (remaining > 0) {
-            RETURN_IF_ERROR(seek_to_ordinal(rowids[total_read_count]));
+            RETURN_IF_ERROR(_seek_for_rowid_read(rowids[total_read_count], seek_stats));
 
             nrows_to_read = std::min(remaining, _page.remaining());
 
@@ -3207,7 +3227,7 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
     size_t total_read_count = 0;
     size_t nrows_to_read = 0;
     while (remaining > 0) {
-        RETURN_IF_ERROR(seek_to_ordinal(rowids[total_read_count]));
+        RETURN_IF_ERROR(_seek_for_rowid_read(rowids[total_read_count], seek_stats));
 
         // number of rows to be read from this page
         nrows_to_read = std::min(remaining, _page.remaining());
