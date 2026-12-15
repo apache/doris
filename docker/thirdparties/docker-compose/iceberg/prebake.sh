@@ -30,77 +30,11 @@ usage() {
     fail "usage: prebake.sh fingerprint | export [--tag candidate-ID] | restore [REPO@sha256:DIGEST] | verify --mode core|full | promote REPO@sha256:DIGEST FINGERPRINT"
 }
 
-# Only the registry operations see the temporary credentials. In particular,
-# Compose and helper pulls retain the user's Docker Hub configuration.
-registry() (
-    unset THIRD_PARTY_PREBAKE_PASSWORD
-    if [[ -n "$auth" ]]; then
-        unset DOCKER_CONTEXT
-        export DOCKER_CONFIG="$auth" DOCKER_HOST="$endpoint"
-    fi
-    timeout --kill-after=10s 600 docker "$@"
-)
+. "$ROOT/prebake-common.sh"
 
-setup_registry() {
-    local host=${THIRD_PARTY_PREBAKE_REGISTRY:?set THIRD_PARTY_PREBAKE_REGISTRY}
-    local path=${THIRD_PARTY_PREBAKE_IMAGE_REPO:?set THIRD_PARTY_PREBAKE_IMAGE_REPO}
-    [[ $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?$ && $path =~ ^[a-z0-9][a-z0-9._/-]*$ &&
-        ($host == localhost || $host == *.* || $host == *:*) ]] ||
-        fail "expected a registry host[:port] and repository path"
-    repo="$host/$path"
-    auth=""
-    local user=${THIRD_PARTY_PREBAKE_USER:-} password=${THIRD_PARTY_PREBAKE_PASSWORD:-}
-    unset THIRD_PARTY_PREBAKE_PASSWORD
-    if [[ -z "$user" && -z "$password" ]]; then
-        return 0
-    fi
-    [[ -n "$user" && -n "$password" ]] || fail "provide both prebake user and password"
-    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
-    [[ $endpoint == unix://* ]] || fail "explicit credentials require a local Docker socket"
-    auth="$work/auth"
-    mkdir -m 700 "$auth"
-    # A nonempty auths map suppresses CLI auto-detection of a system credential helper.
-    printf '{"auths":{"%s":{}}}\n' "$host" >"$auth/config.json"
-    printf '%s\n' "$password" | registry login --username "$user" --password-stdin "$host"
-}
-
-# Always use a single manifest, including on engines with the containerd store.
-# Resolve the registry digest, not the image configuration ID.
-pull_digest() {
-    local ref=$1 output
-    if ! output=$(registry pull "$ref" 2>&1); then
-        printf '%s\n' "$output" >&2
-        case "$output" in
-            *"manifest unknown"*|*"manifest for "*" not found"*|*"$ref: not found") return 3 ;;
-        esac
-        return 1
-    fi
-    printf '%s\n' "$output" >&2
-    local digest
-    digest=$(sed -n 's/^Digest: \(sha256:[0-9a-f]*\)$/\1/p' <<<"$output")
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-    printf '%s\n' "$digest"
-}
-
-check_ref() {
-    [[ $1 == "$repo@"* && ${1#*@} =~ ^sha256:[0-9a-f]{64}$ ]] ||
-        fail "expected immutable digest in the configured repository"
-}
-
-# The image is only a data carrier. It is never started.
 fetch_snapshot() {
-    local ref=$1 digest image
-    digest=$(pull_digest "$ref")
-    if [[ "$ref" == *@* && "$repo@$digest" != "$ref" ]]; then
-        fail "registry returned a different digest"
-    fi
-    echo "Resolved $repo@$digest"
-    image=$(docker image inspect --format '{{.Id}}' "$repo@$digest")
-    carrier=$(docker create --pull=never "$image" /noop)
-    docker cp "$carrier:/manifest.json" "$work/manifest.json"
-    docker cp "$carrier:/snapshot.tar.gz" "$work/snapshot.tar.gz"
-    docker rm -v "$carrier" >/dev/null
-    carrier=""
+    resolve_snapshot "$1"
+    copy_snapshot
     metadata validate "$work" "$pg_major"
 }
 
@@ -204,26 +138,6 @@ restore_snapshot() {
     echo "Restored verified Iceberg snapshot $fingerprint"
 }
 
-promote() {
-    local source=$1 target=$2 existing status
-    check_ref "$source"
-    [[ "$target" == "$fingerprint" ]] || fail "target must equal the current fingerprint"
-    if existing=$(pull_digest "$repo:$target"); then
-        [[ "$repo@$existing" == "$source" ]] || fail "immutable tag conflict: $existing"
-        echo "Already promoted: $source"
-        return
-    else
-        status=$?
-        [[ $status == 3 ]] || fail "cannot check existing immutable tag"
-    fi
-    fetch_snapshot "$source"
-    docker tag "$source" "$repo:$target"
-    registry push "$repo:$target"
-    existing=$(pull_digest "$repo:$target")
-    [[ "$repo@$existing" == "$source" ]] || fail "promotion changed manifest digest"
-    echo "Promoted $repo:$target -> $existing"
-}
-
 command=${1:-}
 [[ $# -gt 0 ]] || usage
 shift
@@ -258,7 +172,7 @@ trap 'exit 130' INT TERM HUP
 if [[ $command == export ]]; then
     metadata clean
 fi
-setup_registry
+setup_registry iceberg
 postgres_info
 case "$command" in
     export)

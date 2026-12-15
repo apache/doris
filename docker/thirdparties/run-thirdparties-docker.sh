@@ -1344,14 +1344,45 @@ reset_iceberg_stack() {
     fi
 }
 
+# Each component runs in its own background shell. Only these fixed fields,
+# counters and a validated hash prefix may reach the summary.
+prebake_summary() {
+    [[ $summary_fp =~ ^[0-9a-f]{64}$ ]] || summary_fp=none
+    echo "PREBAKE_SUMMARY component=$summary_component result=$summary_result fp=${summary_fp:0:12} restore_s=$restore_s up_s=$up_s verify_s=$verify_s total_s=$((SECONDS - summary_start)) reason=$summary_reason"
+}
+
+start_prebake_summary() {
+    summary_component=$1
+    summary_fp=""
+    summary_start=$SECONDS
+    summary_result=cold
+    summary_reason=disabled
+    restore_s=0
+    up_s=0
+    verify_s=0
+}
+
+# Preserve the command's status even when timing a failed restore or verification.
+time_prebake_step() {
+    local counter=$1 start=$SECONDS rc=0
+    shift
+    "$@" || rc=$?
+    printf -v "$counter" '%d' "$(( ${!counter} + SECONDS - start ))"
+    return "$rc"
+}
+
 start_restored_iceberg() {
     local dir="$1"
-    bash "$dir/prebake.sh" restore "${ICEBERG_PREBAKE_CANDIDATE:-}" || return $?
+    summary_reason=restore
+    time_prebake_step restore_s bash "$dir/prebake.sh" restore "${ICEBERG_PREBAKE_CANDIDATE:-}" || return $?
     export ICEBERG_PREBAKE_RESTORED=1
-    bash "$dir/prepare-jars.sh" || return 1
-    bash "$dir/prepare-paimon-jars.sh" || return 1
-    compose_up_stack "$dir/iceberg.yaml" "$dir/iceberg.env" -d --wait || return 1
-    bash "$dir/scripts/verify-fixture.sh" --mode full || return 1
+    summary_reason=runtime
+    bash "$dir/prepare-jars.sh" || return $?
+    bash "$dir/prepare-paimon-jars.sh" || return $?
+    summary_reason=up
+    time_prebake_step up_s compose_up_stack "$dir/iceberg.yaml" "$dir/iceberg.env" -d --wait || return $?
+    summary_reason=verify
+    time_prebake_step verify_s bash "$dir/scripts/verify-fixture.sh" --mode full
 }
 
 start_iceberg() {
@@ -1377,6 +1408,11 @@ start_iceberg() {
         return
     fi
 
+    start_prebake_summary iceberg
+    if [[ -f "$iceberg_dir/prebake.py" ]]; then
+        summary_fp=$(python3 "$iceberg_dir/prebake.py" fingerprint 2>/dev/null) || summary_fp=""
+    fi
+    if [[ "$prebake" == 1 && "$clean_reset" == 0 ]]; then summary_reason=preserve; fi
     if [[ "${clean_reset}" != "0" && "${clean_reset}" != "1" ]]; then
         echo "ERROR: Invalid ICEBERG_CLEAN_RESET='${clean_reset}' (expected 0 or 1)" >&2
         return 1
@@ -1390,7 +1426,10 @@ start_iceberg() {
         reset_iceberg_stack "$iceberg_dir" || return 1
         if [[ "$prebake" == 1 ]]; then
             if start_restored_iceberg "$iceberg_dir"; then
+                summary_result=hit
+                summary_reason=ok
                 echo "Iceberg prebake hit"
+                prebake_summary
                 return 0
             else
                 status=$?
@@ -1400,6 +1439,8 @@ start_iceberg() {
                 echo "Iceberg restore cleanup failed or interrupted (exit $status)" >&2
                 return "$status"
             fi
+            summary_result=fallback
+            summary_reason="${summary_reason}_$status"
             export ICEBERG_PREBAKE_RESTORED=0
             reset_iceberg_stack "$iceberg_dir" || return 1
             echo "Iceberg prebake failed (exit $status), falling back to clean build" >&2
@@ -1412,10 +1453,11 @@ start_iceberg() {
     if [[ "${clean_reset}" != "1" ]]; then
         compose_down_stack "${compose_file}" "${env_file}" --remove-orphans || return 1
     fi
-    compose_up_stack "${compose_file}" "${env_file}" -d --wait || return 1
+    time_prebake_step up_s compose_up_stack "${compose_file}" "${env_file}" -d --wait || return 1
     if [[ "$prebake" == 1 && "$clean_reset" == 1 ]]; then
-        bash "$iceberg_dir/scripts/verify-fixture.sh" --mode full || return 1
+        time_prebake_step verify_s bash "$iceberg_dir/scripts/verify-fixture.sh" --mode full || return 1
     fi
+    prebake_summary
 }
 
 start_hudi() {

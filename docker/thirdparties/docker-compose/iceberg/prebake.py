@@ -19,7 +19,7 @@
 """Canonical Iceberg snapshot inputs and offline validation. No Docker SDK."""
 import argparse
 import datetime
-import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -38,20 +38,10 @@ FILES = (
 )
 TREES = ("scripts/create_preinstalled_scripts", "scripts/preinstalled_data")
 DIRECTORIES = ("input/pgdata", "input/minio_data", "output/spark-warehouse")
-HEX = r"[0-9a-f]{64}"
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def sha256(path):
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.digest()
+sys.path.insert(0, str(ROOT.parents[1]))
+common = importlib.import_module("prebake-common")
+HEX, require, sha256 = common.HEX, common.require, common.sha256
+file_hash = common.file_hash
 
 
 def input_files(root):
@@ -63,16 +53,7 @@ def input_files(root):
             require(not path.is_symlink(), f"symlink in fixture inputs: {path}")
             if not path.is_dir():
                 paths.append(path.relative_to(root).as_posix())
-    return sorted(paths, key=lambda p: p.encode("utf-8"))
-
-
-def file_hash(root, names):
-    digest = hashlib.sha256()
-    for name in names:
-        path = root / name
-        require(path.is_file() and not path.is_symlink(), f"invalid fixture input: {name}")
-        digest.update(name.encode("utf-8") + b"\0" + sha256(path))
-    return digest
+    return common.ordered(paths)
 
 
 def postgres_image():
@@ -87,11 +68,9 @@ def postgres_image():
 
 
 def fingerprint(root, image, platform):
-    h = file_hash(root, input_files(root))
-    for key, value in (("postgres_image", image), ("platform", platform),
-                       ("snapshot_format", SNAPSHOT_FORMAT), ("builder_revision", BUILDER_REVISION)):
-        h.update(f"{key}={value}\0".encode("utf-8"))
-    return h.hexdigest()
+    return common.hash_fields(file_hash(root, input_files(root)), (
+        ("postgres_image", image), ("platform", platform),
+        ("snapshot_format", SNAPSHOT_FORMAT), ("builder_revision", BUILDER_REVISION)))
 
 
 def seed():
@@ -159,12 +138,7 @@ def manifest(directory, pg_major, create):
     else:
         require(path.is_file() and not path.is_symlink(), "expected a regular snapshot manifest")
         data = json.loads(path.read_text(encoding="utf-8"))
-        require(isinstance(data, dict) and set(data) == set(expected) | {
-            "source_commit", "created_at", "snapshot_sha256"}, "invalid manifest fields")
-        for k, v in expected.items():
-            require(type(data[k]) is type(v) and data[k] == v, f"manifest mismatch: {k}")
-        require(re.fullmatch(r"[0-9a-f]{40}", data["source_commit"]), "invalid source_commit")
-        datetime.datetime.strptime(data["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+        common.validate_manifest(data, expected)
     expected["snapshot_sha256"] = sha256(archive).hex()
     if not create:
         require(data["snapshot_sha256"] == expected["snapshot_sha256"],

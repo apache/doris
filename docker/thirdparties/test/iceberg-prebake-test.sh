@@ -27,7 +27,7 @@ fixture="$sandbox/thirdparties"
 ice="$fixture/docker-compose/iceberg"
 export ice
 mkdir -p "$sandbox/bin" "$ice/scripts" "$fixture/docker-compose/hive/scripts/bootstrap"
-cp "$root"/{run-thirdparties-docker.sh,docker-command.sh,docker-health.sh,juicefs-helpers.sh,custom_settings.env} "$fixture"
+cp "$root"/{run-thirdparties-docker.sh,prebake-common.sh,prebake-common.py,docker-command.sh,docker-health.sh,juicefs-helpers.sh,custom_settings.env} "$fixture"
 cp "$root/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh" "$fixture/docker-compose/hive/scripts/bootstrap"
 src="$root/docker-compose/iceberg"
 awk '
@@ -61,6 +61,7 @@ export DOCKER_HOST="unix://$sandbox/daemon.sock" DOCKER_CONFIG="$sandbox/origina
 export original="$DOCKER_CONFIG"
 mkdir "$original"
 printf '{"credsStore":"offline-test"}\n' >"$original/config.json"
+unset THIRD_PARTY_PREBAKE_NAMESPACE ICEBERG_PREBAKE_IMAGE_REPO
 unset THIRD_PARTY_PREBAKE_ENABLED ICEBERG_CLEAN_RESET ICEBERG_POSTGRES_IMAGE ICEBERG_PREBAKE_CANDIDATE
 unset THIRD_PARTY_PREBAKE_USER THIRD_PARTY_PREBAKE_PASSWORD DOCKER_DEFAULT_PLATFORM DOCKER_CONTEXT
 unset ICEBERG_FIXTURE_MANIFEST ICEBERG_ARCHIVE_CACHE_DIR ICEBERG_DATA_DIR PAIMON_JAR_DIR
@@ -365,3 +366,17 @@ reject env REMOTE_DIGEST="sha256:$(printf '%064d' 2)" "${prebake[@]}" promote "$
 grep -q 'immutable tag conflict' "$log"
 absent 'push '
 echo 'PASS immutable promotion, idempotence and conflict'
+
+# One redacted summary per worker, regardless of the chosen path.
+ok "${launch[@]}"
+grep -Eq '^PREBAKE_SUMMARY component=iceberg result=hit fp=[0-9a-f]{12} restore_s=[0-9]+ up_s=[0-9]+ verify_s=[0-9]+ total_s=[0-9]+ reason=ok$' "$fixture/logs/start_iceberg.log"
+fallback env FAIL_HIT_VERIFY=1 "${launch[@]}"
+grep -Eq '^PREBAKE_SUMMARY component=iceberg result=fallback .* reason=verify_[0-9]+$' "$fixture/logs/start_iceberg.log"
+ok env ICEBERG_CLEAN_RESET=0 "${launch[@]}"
+grep -Eq '^PREBAKE_SUMMARY component=iceberg result=cold .* reason=preserve$' "$fixture/logs/start_iceberg.log"
+. "$fixture/prebake-common.sh"
+[[ $(prebake_repository iceberg) == tests/iceberg ]]
+export THIRD_PARTY_PREBAKE_NAMESPACE=ns
+[[ $(prebake_repository iceberg) == ns/iceberg ]]
+[[ $(ICEBERG_PREBAKE_IMAGE_REPO=custom/ice prebake_repository iceberg) == custom/ice ]]
+echo 'PASS summary and repository precedence'
