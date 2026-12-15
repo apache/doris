@@ -91,7 +91,7 @@ public final class IcebergSchemaBuilder {
      * @throws DorisConnectorException if a column type cannot be represented in Iceberg
      */
     public static Schema buildSchema(List<ConnectorColumn> columns) {
-        IdAllocator ids = new IdAllocator(columns.size());
+        IdAllocator ids = new IdAllocator(columns.size(), true);
         List<Types.NestedField> fields = new ArrayList<>(columns.size());
         for (int i = 0; i < columns.size(); i++) {
             ConnectorColumn col = columns.get(i);
@@ -152,6 +152,9 @@ public final class IcebergSchemaBuilder {
                 }
                 return Types.StructType.of(sub);
             }
+            case "VARBINARY":
+                // not FIXED(n): VARBINARY(n) is a maximum length, FIXED(n) an exact one
+                return ids.allowBinary ? Types.BinaryType.get() : IcebergTypeMapping.toIcebergPrimitive(type);
             default:
                 return IcebergTypeMapping.toIcebergPrimitive(type);
         }
@@ -319,15 +322,8 @@ public final class IcebergSchemaBuilder {
      */
     public static int getEffectiveFormatVersion(Map<String, String> requestProperties,
             Map<String, String> catalogProperties) {
-        String formatVersion = catalogProperties.get(
-                CatalogProperties.TABLE_OVERRIDE_PREFIX + TableProperties.FORMAT_VERSION);
-        if (formatVersion == null) {
-            formatVersion = requestProperties.get(TableProperties.FORMAT_VERSION);
-            if (formatVersion == null) {
-                formatVersion = catalogProperties.get(
-                        CatalogProperties.TABLE_DEFAULT_PREFIX + TableProperties.FORMAT_VERSION);
-            }
-        }
+        String formatVersion = getEffectiveTableProperty(requestProperties, catalogProperties,
+                TableProperties.FORMAT_VERSION);
         if (formatVersion == null) {
             return 2;
         }
@@ -338,6 +334,19 @@ public final class IcebergSchemaBuilder {
         }
     }
 
+    /** Catalog overrides take precedence over a table request and catalog defaults. */
+    static String getEffectiveTableProperty(Map<String, String> requestProperties,
+            Map<String, String> catalogProperties, String key) {
+        String value = catalogProperties.get(CatalogProperties.TABLE_OVERRIDE_PREFIX + key);
+        if (value == null) {
+            value = requestProperties.get(key);
+        }
+        if (value == null) {
+            value = catalogProperties.get(CatalogProperties.TABLE_DEFAULT_PREFIX + key);
+        }
+        return value;
+    }
+
     /**
      * The effective iceberg data file format for a CREATE TABLE: catalog {@code table-default} properties, then
      * the table request, then catalog {@code table-override} properties, each overriding the former; of the
@@ -346,13 +355,18 @@ public final class IcebergSchemaBuilder {
      */
     public static FileFormat getEffectiveFileFormat(Map<String, String> requestProperties,
             Map<String, String> catalogProperties) {
+        return IcebergWriterHelper.toFileFormat(getEffectiveFileFormatName(requestProperties, catalogProperties));
+    }
+
+    // Spatial writes require exactly Parquet; toFileFormat also accepts substring aliases.
+    static String getEffectiveFileFormatName(Map<String, String> requestProperties,
+            Map<String, String> catalogProperties) {
         Map<String, String> effective = new HashMap<>();
         copyFileFormat(effective, catalogProperties, CatalogProperties.TABLE_DEFAULT_PREFIX);
         copyFileFormat(effective, requestProperties, "");
         copyFileFormat(effective, catalogProperties, CatalogProperties.TABLE_OVERRIDE_PREFIX);
-        String fileFormat = effective.containsKey(WRITE_FORMAT) ? effective.get(WRITE_FORMAT)
+        return effective.containsKey(WRITE_FORMAT) ? effective.get(WRITE_FORMAT)
                 : effective.getOrDefault(TableProperties.DEFAULT_FILE_FORMAT, FileFormat.PARQUET.name());
-        return IcebergWriterHelper.toFileFormat(fileFormat);
     }
 
     private static void copyFileFormat(Map<String, String> effective, Map<String, String> properties,
@@ -472,9 +486,16 @@ public final class IcebergSchemaBuilder {
     /** Sequential Iceberg field-id allocator for nested fields (legacy {@code DorisTypeToIcebergType} scheme). */
     private static final class IdAllocator {
         private int next;
+        // false for ALTER, so MODIFY still resolves VARBINARY against the existing column
+        private final boolean allowBinary;
 
         IdAllocator(int start) {
+            this(start, false);
+        }
+
+        IdAllocator(int start, boolean allowBinary) {
             this.next = start;
+            this.allowBinary = allowBinary;
         }
 
         int next() {

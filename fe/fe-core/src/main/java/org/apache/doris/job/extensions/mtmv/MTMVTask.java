@@ -335,19 +335,23 @@ public class MTMVTask extends AbstractTask {
     // reason is ivmFallbackReason. A fallback that committed nothing did not change how the MV was refreshed.
     @SerializedName("ifb")
     private boolean ivmFallback;
+    // Assigned under the MV write lock when this result is accepted. Zero denotes a legacy or canceled result.
+    @SerializedName("iss")
+    private long ivmSummarySeq;
     // The kinds of work this task has committed, which ivmRefreshMethod is decided from. Concurrent because a STOP
     // decides it from the cancel thread while the worker may still be committing.
     private transient Set<IvmRefreshMethod> committedRefreshKinds = ConcurrentHashMap.newKeySet();
     // Set once the incremental attempt has given up for a reason that counts as a fallback: what an attempt
     // commits after that is the fallback's work. Only the worker thread reads and writes it.
     private transient boolean fallingBack;
+    private transient boolean hasDuplicateBaseTable;
     // What this task reports as its failure reason if it fails at this point; see ivmFailureReason. Moved along as
     // the task passes its stages, and set to an IvmFailureReason where a request that may not fall back fails.
     // Only the worker thread writes it, and it is read as the worker reports the failure.
     private transient String failureStage = IvmRefreshFailureStage.OTHER.name();
     private long mtmvSchemaChangeVersion;
-    // Published only after a signature-mismatch fallback succeeds and its task result is accepted.
-    private transient String refreshedIvmPlanSignature;
+    // Passed to the task result handler and cleared before the task enters history.
+    private transient volatile IvmPlanSignature refreshedIvmPlanSignature;
 
     private Map<MvccTableInfo, MvccSnapshot> snapshots = Maps.newHashMap();
 
@@ -363,6 +367,7 @@ public class MTMVTask extends AbstractTask {
     // only for test
     public MTMVTask(MTMV mtmv, MTMVRelation relation, MTMVTaskContext taskContext) {
         this.mtmv = mtmv;
+        this.mtmvId = mtmv.getId();
         this.relation = relation;
         this.taskContext = taskContext;
     }
@@ -391,6 +396,7 @@ public class MTMVTask extends AbstractTask {
             failureStage = IvmRefreshFailureStage.QUERY_UNUSABLE.name();
             MTMVPlanUtil.QueryAnalysisResult queryAnalysis = MTMVPlanUtil.getBaseTableFromQuery(
                     mtmv.getQuerySql(), ctx);
+            this.hasDuplicateBaseTable = queryAnalysis.hasDuplicateBaseTable();
             this.relation = MTMVPlanUtil.generateMTMVRelation(queryAnalysis.getAllLevelTables(),
                     queryAnalysis.getOneLevelTables());
             checkNoRowTtlBaseTable();
@@ -432,14 +438,36 @@ public class MTMVTask extends AbstractTask {
                         fallingBack = givingUpTheIncrementalAttemptIsAFallback();
                         if (ivmResult == AttemptResultType.FALLBACK_TO_COMPLETE) {
                             disablePartitionRefresh = true;
+                        } else if (isPartialPartitionFallback()) {
+                            // Rebuild refreshContext so the PARTITIONS fallback sees any base-table
+                            // commits that arrived after the initial context build and triggered IVM
+                            // fallback. If rebuilding fails, escalate to COMPLETE instead of failing
+                            // a fallback-enabled refresh.
+                            try {
+                                refreshContext = buildRefreshContext(tableIfs);
+                            } catch (Exception e) {
+                                LOG.warn("Failed to rebuild fallback context for mv={}, taskId={}. "
+                                        + "Continuing with COMPLETE refresh.",
+                                        mtmv.getName(), getTaskId(), e);
+                                disablePartitionRefresh = true;
+                            }
                         }
                         break;
                     case PARTITIONS:
                         if (disablePartitionRefresh) {
                             break;
                         }
-                        if (executePartitionBasedRefresh(refreshContext, request, ctx)) {
-                            return;
+                        try {
+                            if (executePartitionBasedRefresh(refreshContext, request, ctx)) {
+                                return;
+                            }
+                        } finally {
+                            // Record rebuilt partitions only for the row-level agg fallback route
+                            // (which previously reported via COMPLETE), preserving existing
+                            // accounting for direct PARTITIONS and PLAN_PATTERN_UNSUPPORTED paths.
+                            if (fallingBack && isPartialPartitionFallback()) {
+                                recordRebuiltPartitions(request);
+                            }
                         }
                         break;
                     case COMPLETE:
@@ -907,11 +935,8 @@ public class MTMVTask extends AbstractTask {
             try {
                 executePartitionBasedRefresh(refreshContext, RefreshMode.PARTITIONS, ctx, toRebuild);
             } catch (JobException e) {
-                // The rebuild reads the tables the MV does not partition by through their streams at the
-                // offsets, so an offset changelog.ttl_seconds has expired stops it the way it stops the delta
-                // below. Only a failure whose one repair is COMPLETE becomes a fallback here: the rebuild already
-                // is the partition refresh, and the sync-and-retry the delta has for a missing MV partition does
-                // not exist on this path. Any other failure still fails the attempt.
+                // The partition rebuild can encounter an expired stream offset or an incompatible layout.
+                // Both require a whole-MV rebuild. Other failures still fail the attempt.
                 String detail = Util.getRootCauseMessage(e);
                 Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(detail)
                         .filter(IvmFailureReason::requiresCompleteRefresh);
@@ -1004,8 +1029,10 @@ public class MTMVTask extends AbstractTask {
         // recorded only if the refresh commits; see captureLatestEpochs.
         Map<String, Long> capturedEpochs = captureLatestEpochs(incrementalScope);
         IvmIncrRefreshResult ivmResult;
+        AtomicReference<IvmPlanSignature> signatureRef = new AtomicReference<>();
         try {
             ivmResult = executeWithRetry(() -> {
+                signatureRef.set(null);
                 ConnectContext ivmConnectContext = MTMVPlanUtil.createMTMVContext(mtmv,
                         MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
                 try {
@@ -1014,7 +1041,7 @@ public class MTMVTask extends AbstractTask {
                             ivmConnectContext,
                             getRefreshAuditStmt(RefreshMode.INCREMENTAL, Sets.newHashSet(incrementalScope)),
                             this::recordQueryId,
-                            this::registerExecutor);
+                            createRefreshConsumer(signatureRef));
                     mtmv.validateIvmRefreshStart(mtmvSchemaChangeVersion);
                     return ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
                 } finally {
@@ -1027,6 +1054,11 @@ public class MTMVTask extends AbstractTask {
         }
         if (ivmResult.isSuccess()) {
             recordCommitted(IvmRefreshMethod.INCREMENTAL);
+            IvmPlanSignature signature = signatureRef.get();
+            if (signature != null) {
+                mtmv.initializeIvmPlanSignature(signature, mtmvSchemaChangeVersion, getTaskId(),
+                        IvmRefreshMethod.INCREMENTAL);
+            }
             this.partitionSnapshots.putAll(capturedSnapshots);
             recordRefreshCompleted(incrementalScope);
             commitCapturedEpochs(capturedEpochs);
@@ -1304,6 +1336,47 @@ public class MTMVTask extends AbstractTask {
         return AttemptResultType.FALLBACK_ALLOWED;
     }
 
+    private boolean isPartialPartitionFallback() {
+        return ivmFallbackReasonEnum()
+                .map(IvmFailureReason::allowsPartialPartitionFallback)
+                .orElse(false);
+    }
+
+    private Optional<IvmFailureReason> ivmFallbackReasonEnum() {
+        if (ivmFallbackReason == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(IvmFailureReason.valueOf(ivmFallbackReason));
+        } catch (IllegalArgumentException e) {
+            return Optional.empty();
+        }
+    }
+
+    private boolean canUsePartialPartitionFallback(List<String> plannedPartitions) {
+        if (hasDuplicateBaseTable) {
+            return false;
+        }
+        if (mtmv.getMvPartitionInfo() == null
+                || mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE) {
+            return false;
+        }
+        // If an earlier dirty-partition rebuild ran in the same task before the failed delta,
+        // excludingRebuiltPartitions may have filtered out a partition that changed again before
+        // the delta failed. Fall back to COMPLETE so no pending delete is skipped.
+        if (!partitionSnapshots.isEmpty()) {
+            return false;
+        }
+        Set<String> allPartitions = mtmv.getPartitionNames();
+        if (allPartitions.size() <= 1 || plannedPartitions.isEmpty()) {
+            return false;
+        }
+        // Only allow PARTITIONS fallback when a strict subset of MV partitions needs refresh.
+        // Any non-PCT base table change causes getMTMVNeedRefreshPartitions to return all MV
+        // partitions, so strict-subset guarantees only PCT base partitions changed.
+        return plannedPartitions.size() < allPartitions.size();
+    }
+
     private boolean executePartitionBasedRefresh(MTMVRefreshContext refreshContext,
             RefreshRequest request, ConnectContext ctx) throws JobException, AnalysisException {
         PartitionRefreshPlan partitionPlan = planPartitionRefresh(refreshContext, request);
@@ -1314,6 +1387,15 @@ public class MTMVTask extends AbstractTask {
                 return false;
             }
             throw new JobException(partitionPlan.fallbackReason);
+        }
+        if (fallingBack && mtmv.isIvm()
+                && isPartialPartitionFallback()
+                && request.allowFallback && !canUsePartialPartitionFallback(partitionPlan.partitions)) {
+            LOG.warn("IVM {} fallback cannot narrow to a strict subset of MV partitions "
+                    + "(planned={}, total={}), mv={}, taskId={}. Continuing with COMPLETE refresh.",
+                    ivmFallbackReason, partitionPlan.partitions.size(), mtmv.getPartitionNames().size(),
+                    mtmv.getName(), getTaskId());
+            return false;
         }
         recordRefreshScope(partitionPlan.partitions);
         this.refreshMode = generateRefreshMode(partitionPlan.partitions);
@@ -1337,9 +1419,30 @@ public class MTMVTask extends AbstractTask {
         if (refreshMode == MTMVTaskRefreshMode.NOT_REFRESH) {
             return true;
         }
-        executePartitionBasedRefresh(partitionPlan.context, RefreshMode.PARTITIONS, ctx,
-                partitionPlan.partitions);
-        return true;
+        try {
+            executePartitionBasedRefresh(partitionPlan.context, RefreshMode.PARTITIONS, ctx,
+                    partitionPlan.partitions);
+            return true;
+        } catch (JobException e) {
+            Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(
+                    Util.getRootCauseMessage(e))
+                    .filter(candidate -> candidate == IvmFailureReason.PLAN_SIGNATURE_MISMATCH
+                            || candidate == IvmFailureReason.CHANGELOG_BROKEN);
+            if (reason.isEmpty()) {
+                throw e;
+            }
+            String reasonName = reason.get().name();
+            if (!request.allowFallback) {
+                failureStage = reasonName;
+                throw e;
+            }
+            ivmFallbackReason = reasonName;
+            fallingBack = true;
+            LOG.warn("IVM partition refresh fell back for mv={}, reason={}, taskId={}. "
+                    + "Continuing with COMPLETE refresh.",
+                    mtmv.getName(), reasonName, getTaskId());
+            return false;
+        }
     }
 
     private void executePartitionBasedRefresh(MTMVRefreshContext context, RefreshMode refreshMode,
@@ -1379,8 +1482,7 @@ public class MTMVTask extends AbstractTask {
         boolean refreshAllPartitions = Sets.newHashSet(partitions).equals(mtmv.getPartitionNames());
         // A whole-MV COMPLETE resets the stream baselines as it rebuilds the rows. Publish the
         // matching layout signature with that successful baseline, including a capacity change.
-        // A partition refresh cannot publish a signature for partitions it did not rebuild.
-        boolean capturePlanSignature = refreshMode == RefreshMode.COMPLETE && mtmv.isIvm()
+        boolean replacePlanSignature = refreshMode == RefreshMode.COMPLETE && useIvmFallbackStreams
                 && !mtmv.isIvmAppendOnlyDupTable();
         IvmPlanSignature refreshedPlanSignature = null;
         for (int i = 0; i < execNum; i++) {
@@ -1394,8 +1496,9 @@ public class MTMVTask extends AbstractTask {
             if (useIvmFallbackStreams) {
                 StreamReadMode nonPctReadMode = i == 0 && refreshAllPartitions
                         ? StreamReadMode.RESET : StreamReadMode.SNAPSHOT;
-                rewriteContext = Optional.of(
-                        IvmRewriteContext.full(mtmv, batchResetPartitionIds, nonPctReadMode));
+                rewriteContext = Optional.of(refreshMode == RefreshMode.PARTITIONS
+                        ? IvmRewriteContext.partitions(mtmv, batchResetPartitionIds, nonPctReadMode)
+                        : IvmRewriteContext.complete(mtmv, batchResetPartitionIds, nonPctReadMode));
             }
             // The requirement this batch is read under, captured before the read below and recorded once
             // the read's data has committed, next to its snapshots. Capturing it per batch keeps an
@@ -1409,7 +1512,7 @@ public class MTMVTask extends AbstractTask {
             try {
                 IvmPlanSignature batchPlanSignature = refreshPartitionsWithRetry(
                         execPartitionNames, tableWithPartKey, rewriteContext, refreshMode);
-                if (capturePlanSignature) {
+                if (replacePlanSignature) {
                     batchPlanSignature = Objects.requireNonNull(batchPlanSignature,
                             "IVM COMPLETE refresh did not produce a plan signature");
                     if (refreshedPlanSignature == null) {
@@ -1418,6 +1521,9 @@ public class MTMVTask extends AbstractTask {
                         throw new JobException("IVM COMPLETE refresh generated inconsistent plan signatures, mv="
                                 + mtmv.getName());
                     }
+                } else if (batchPlanSignature != null) {
+                    mtmv.initializeIvmPlanSignature(batchPlanSignature, mtmvSchemaChangeVersion, getTaskId(),
+                            IvmRefreshMethod.PARTITION_REBUILD);
                 }
             } catch (Exception e) {
                 LOG.error("Execution failed after retries, mvName: {}, taskId: {}",
@@ -1451,8 +1557,12 @@ public class MTMVTask extends AbstractTask {
                 commitCapturedEpochs(batchCapturedEpochs);
             }
         }
-        if (capturePlanSignature) {
-            refreshedIvmPlanSignature = refreshedPlanSignature.getSha256();
+        if (replacePlanSignature) {
+            refreshedIvmPlanSignature = refreshedPlanSignature;
+            // The cancel thread may have recorded the result before this worker finished the last batch.
+            if (getStatus() == TaskStatus.CANCELED) {
+                refreshedIvmPlanSignature = null;
+            }
         }
         LOG.info("MTMVTask refresh used snapshot: {}, mvDbName: {}, mvName: {}, taskId: {}", partitionSnapshots,
                 mtmv.getDatabase().getFullName(), mtmv.getName(), getTaskId());
@@ -1516,7 +1626,7 @@ public class MTMVTask extends AbstractTask {
             pctTableInfos.add(pctInfo.getTableInfo());
         }
         // Every table of the plan that is not a PCT table is read through its stream: the partition
-        // refresh gives those tables a read mode (IvmRewriteContext.full).
+        // refresh gives those tables a read mode (IvmRewriteContext.partitions).
         for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
             if (pctTableInfos.contains(baseTableInfo)) {
                 continue;
@@ -1724,19 +1834,15 @@ public class MTMVTask extends AbstractTask {
             return null;
         }
         return Objects.requireNonNull(signatureRef.get(),
-                "IVM COMPLETE refresh did not produce a plan signature");
+                "IVM refresh did not produce a plan signature");
     }
 
     /**
-     * Builds the executor consumer for a COMPLETE refresh: registers the executing
-     * statement for cancellation, and when the command finishes (consumer invoked with
-     * {@code null}), captures the IVM plan signature into {@code signatureRef} from the
-     * still-registered executor before it is cleared.
+     * Registers the refresh executor for cancellation and captures the plan signature on completion,
+     * before the null callback clears the executor.
      */
     private Consumer<StmtExecutor> createRefreshConsumer(AtomicReference<IvmPlanSignature> signatureRef) {
         return executor -> {
-            // executor == null 且 this.executor 仍注册:executeCommand 的 finally 回调,
-            // 命令已执行完成,在 registerExecutor(null) 清空字段前先摘取 IVM 签名。
             if (executor == null && this.executor != null && this.executor.planner() != null) {
                 ((NereidsPlanner) this.executor.planner())
                         .getCascadesContext()
@@ -1956,19 +2062,24 @@ public class MTMVTask extends AbstractTask {
     public void runTask() throws JobException {
         LOG.info("mtmv task runTask, taskId: {}", super.getTaskId());
         MTMVJob job = (MTMVJob) getJobOrJobException();
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("mtmv task get writeLock start, taskId: {}", super.getTaskId());
+        }
+        job.writeLock();
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("mtmv task get writeLock end, taskId: {}", super.getTaskId());
+        }
         try {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("mtmv task get writeLock start, taskId: {}", super.getTaskId());
-            }
-            job.writeLock();
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("mtmv task get writeLock end, taskId: {}", super.getTaskId());
-            }
+            Env.getCurrentEnv().getMtmvService().beginRefresh(mtmvId);
             super.runTask();
         } finally {
+            boolean changed = Env.getCurrentEnv().getMtmvService().finishRefresh(mtmvId);
             job.writeUnlock();
             if (LOG.isDebugEnabled()) {
                 LOG.debug("mtmv task release writeLock, taskId: {}", super.getTaskId());
+            }
+            if (changed) {
+                Env.getCurrentEnv().getMtmvService().triggerOnCommitAfterRefresh(dbId, mtmvId);
             }
         }
     }
@@ -2188,8 +2299,10 @@ public class MTMVTask extends AbstractTask {
         return ivmCapturedEpochs == null ? Collections.emptyMap() : Maps.newHashMap(ivmCapturedEpochs);
     }
 
-    public String getRefreshedIvmPlanSignature() {
-        return refreshedIvmPlanSignature;
+    public IvmPlanSignature takeRefreshedIvmPlanSignature() {
+        IvmPlanSignature signature = refreshedIvmPlanSignature;
+        refreshedIvmPlanSignature = null;
+        return signature;
     }
 
     public IvmRefreshMethod getIvmRefreshMethod() {
@@ -2198,6 +2311,18 @@ public class MTMVTask extends AbstractTask {
 
     public String getIvmFailureReason() {
         return ivmFailureReason;
+    }
+
+    public boolean belongsToMtmv(long mvId) {
+        return mtmvId == mvId;
+    }
+
+    public long getIvmSummarySeq() {
+        return ivmSummarySeq;
+    }
+
+    public void setIvmSummarySeq(long ivmSummarySeq) {
+        this.ivmSummarySeq = ivmSummarySeq;
     }
 
     public boolean isIvmFallback() {

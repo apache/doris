@@ -35,12 +35,13 @@ namespace {
 
 TFileEncryptionInfo encryption_info() {
     TFileEncryptionInfo info;
-    info.__set_version(1);
+    info.__set_version(2);
     std::string key(16, 'k');
     key[0] = '\0';
     key[1] = static_cast<char>(255);
     info.__set_key(key);
     info.__set_aad_prefix(std::string("\0aad\xff", 5));
+    info.__set_column_keys({{65537, std::string(24, 'c')}});
     return info;
 }
 
@@ -84,6 +85,27 @@ TEST(FileEncryptionInfoTest, BinaryAndCompactPreserveEveryByte) {
     round_trip<TCompactProtocolT<TMemoryBuffer>>();
 }
 
+TEST(FileEncryptionInfoTest, ColumnMapsValidateVersionOrdinalsAndLengths) {
+    auto info = encryption_info();
+    info.__set_version(1);
+    EXPECT_STREQ(file_encryption_validation_error(info), "File encryption [INVALID_COLUMN_KEYS]");
+    info.__isset.column_keys = false;
+    EXPECT_EQ(file_encryption_validation_error(info), nullptr);
+    info.__set_version(2);
+    for (int32_t ordinal : {-1, 32768}) {
+        info.__set_column_keys({{ordinal, std::string(16, 'c')}});
+        EXPECT_STREQ(file_encryption_validation_error(info),
+                     "File encryption [INVALID_COLUMN_KEYS]");
+    }
+    info.__set_column_keys({{0x7fff7fff, std::string(32, 'c')}});
+    EXPECT_EQ(file_encryption_validation_error(info), nullptr);
+    info.__set_column_keys({{0, std::string(15, 'c')}});
+    EXPECT_STREQ(file_encryption_validation_error(info), "File encryption [INVALID_COLUMN_KEYS]");
+    info = encryption_info();
+    info.__set_aad_prefix(std::string(65537, 'a'));
+    EXPECT_STREQ(file_encryption_validation_error(info), "File encryption [INVALID_DESCRIPTOR]");
+}
+
 TEST(FileEncryptionInfoTest, NestedPrintAndThriftDebugStringAreRedacted) {
     const auto info = encryption_info();
     std::ostringstream stream;
@@ -92,9 +114,11 @@ TEST(FileEncryptionInfoTest, NestedPrintAndThriftDebugStringAreRedacted) {
     const auto nested = apache::thrift::to_string(std::vector<TFileEncryptionInfo> {info});
     EXPECT_NE(nested.find("<redacted>"), std::string::npos);
     EXPECT_EQ(nested.find("kkkk"), std::string::npos);
+    EXPECT_EQ(nested.find("cccc"), std::string::npos);
     const auto debug = apache::thrift::ThriftDebugString(info);
     EXPECT_NE(debug.find("redacted"), std::string::npos);
     EXPECT_EQ(debug.find("kkkk"), std::string::npos);
+    EXPECT_EQ(debug.find("cccc"), std::string::npos);
 }
 
 TEST(FileEncryptionInfoTest, JsonIsDiagnosticOnly) {
@@ -104,6 +128,7 @@ TEST(FileEncryptionInfoTest, JsonIsDiagnosticOnly) {
     const auto diagnostic = buffer->getBufferAsString();
     EXPECT_NE(diagnostic.find("redacted"), std::string::npos);
     EXPECT_EQ(diagnostic.find("a2tr"), std::string::npos);
+    EXPECT_EQ(diagnostic.find("Y2Nj"), std::string::npos);
 }
 
 } // namespace

@@ -311,7 +311,7 @@ size_t ObjStorageClientHash::operator()(const ObjStorageClientConfig& config) co
                 size_t seed =
                         fields(client.provider, conn.endpoint, conn.ca_cert_file,
                                conn.max_connections, conn.connect_timeout, conn.request_timeout,
-                               conn.max_retries, auth_hash(client.auth));
+                               conn.max_retries, conn.follow_redirects, auth_hash(client.auth));
                 if constexpr (std::is_same_v<C, AzureObjStorageConfig>) {
                     combine(seed, client.retry_too_many_requests);
                 } else {

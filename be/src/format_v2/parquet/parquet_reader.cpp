@@ -117,9 +117,9 @@ bool collect_variant_terminal_fallback_leaf_ids(const ParquetColumnSchema& schem
 
 namespace {
 
-bool variant_leaf_projection_is_safe_for_row_group_impl(
-        const tparquet::RowGroup& row_group, const ParquetColumnSchema& schema,
-        const format::LocalColumnIndex& projection) {
+bool variant_residual_columns_are_prunable_impl(const tparquet::RowGroup& row_group,
+                                                const ParquetColumnSchema& schema,
+                                                const format::LocalColumnIndex& projection) {
     if (schema.kind != ParquetColumnSchemaKind::VARIANT || schema.max_repetition_level != 0 ||
         !format::is_partial_projection(&projection)) {
         return false;
@@ -147,26 +147,130 @@ bool variant_leaf_projection_is_safe_for_row_group_impl(
 
 } // namespace
 
-bool detail::variant_leaf_projection_is_safe_for_row_group(
+bool detail::variant_residual_columns_are_prunable_for_row_group(
         const tparquet::RowGroup& row_group, const ParquetColumnSchema& schema,
         const format::LocalColumnIndex& projection) {
-    return variant_leaf_projection_is_safe_for_row_group_impl(row_group, schema, projection);
+    return variant_residual_columns_are_prunable_impl(row_group, schema, projection);
+}
+
+namespace {
+
+void remove_child_projection(format::LocalColumnIndex* projection, int32_t local_id) {
+    std::erase_if(projection->children, [local_id](const format::LocalColumnIndex& child) {
+        return child.local_id() == local_id;
+    });
+}
+
+void prune_variant_residual_columns_impl(const ParquetColumnSchema& schema,
+                                         format::LocalColumnIndex* projection) {
+    const auto* value = schema_child_by_name(schema, "value");
+    const auto* typed_value = schema_child_by_name(schema, "typed_value");
+    if (value != nullptr && typed_value != nullptr &&
+        typed_value->kind == ParquetColumnSchemaKind::PRIMITIVE) {
+        // Terminal wrapper: statistics proved its residual is entirely NULL for this row group,
+        // so the shredded leaf alone answers every row.
+        remove_child_projection(projection, value->local_id);
+        return;
+    }
+    if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
+        // The root dictionary is only needed to decode a residual.
+        if (const auto* metadata = schema_child_by_name(schema, "metadata"); metadata != nullptr) {
+            remove_child_projection(projection, metadata->local_id);
+        }
+    }
+    for (auto& child_projection : projection->children) {
+        const auto* child = projected_schema_child(schema, child_projection.local_id());
+        if (child != nullptr) {
+            prune_variant_residual_columns_impl(*child, &child_projection);
+        }
+    }
+}
+
+} // namespace
+
+namespace {
+
+// A leaf projection can only answer rows whose value sits outside the shredded leaf if it actually
+// reads the residual beside that leaf, and the root dictionary needed to decode it. A projection
+// that omits either cannot serve those rows, and nothing else would notice: the leaf would report
+// them as absent.
+bool variant_projection_carries_residuals_impl(const ParquetColumnSchema& schema,
+                                               const format::LocalColumnIndex& projection) {
+    if (schema.kind == ParquetColumnSchemaKind::VARIANT && schema.max_repetition_level != 0) {
+        // A repeated Variant produces one physical entry per array element, not per row. The
+        // per-row residual merge and the row-group statistics both address rows, so a repeated
+        // Variant keeps the complete wrapper exactly as it did before leaf projections existed.
+        return false;
+    }
+    const auto* value = schema_child_by_name(schema, "value");
+    const auto* typed_value = schema_child_by_name(schema, "typed_value");
+    const auto projects = [&projection](int32_t local_id) {
+        return std::ranges::any_of(projection.children, [local_id](const auto& child) {
+            return child.local_id() == local_id;
+        });
+    };
+    if (value != nullptr && typed_value != nullptr) {
+        if (typed_value->kind == ParquetColumnSchemaKind::PRIMITIVE) {
+            return projects(value->local_id);
+        }
+        if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
+            const auto* metadata = schema_child_by_name(schema, "metadata");
+            if (metadata == nullptr || !projects(metadata->local_id)) {
+                return false;
+            }
+        }
+    }
+    for (const auto& child_projection : projection.children) {
+        const auto* child = projected_schema_child(schema, child_projection.local_id());
+        if (child != nullptr &&
+            !variant_projection_carries_residuals_impl(*child, child_projection)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool detail::variant_projection_carries_residuals(const ParquetColumnSchema& schema,
+                                                  const format::LocalColumnIndex& projection) {
+    return variant_projection_carries_residuals_impl(schema, projection);
+}
+
+void detail::prune_variant_residual_columns(const ParquetColumnSchema& schema,
+                                            format::LocalColumnIndex* projection) {
+    DORIS_CHECK(projection != nullptr);
+    if (format::is_partial_projection(projection)) {
+        prune_variant_residual_columns_impl(schema, projection);
+    }
 }
 
 size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::RowGroup& row_group,
                                                               const ParquetColumnSchema& schema,
                                                               format::LocalColumnIndex* projection,
+                                                              size_t* residual_projections,
                                                               size_t* full_projections) {
     DORIS_CHECK(projection != nullptr);
     if (!format::is_partial_projection(projection)) {
         return 0;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
-        if (variant_leaf_projection_is_safe_for_row_group(row_group, schema, *projection)) {
+        // The residual null_count is row-group scoped, so the decision is per reader.
+        if (variant_residual_columns_are_prunable_for_row_group(row_group, schema, *projection)) {
+            detail::prune_variant_residual_columns(schema, projection);
             return 1;
         }
-        // The residual null_count is row-group scoped. Restore the complete Variant wrapper for
-        // only this reader so another row group can still keep the typed-leaf projection.
+        if (variant_projection_carries_residuals_impl(schema, *projection)) {
+            // The reader merges the rows stored outside the shredded leaves, so the row group
+            // keeps reading leaves instead of the complete Variant.
+            if (residual_projections != nullptr) {
+                ++*residual_projections;
+            }
+            return 1;
+        }
+        // Nothing proves the residual is empty and the projection cannot read it. Restore the
+        // complete Variant wrapper for only this reader so another row group can still keep its
+        // typed-leaf projection.
         projection->project_all_children = true;
         projection->children.clear();
         if (full_projections != nullptr) {
@@ -180,7 +284,8 @@ size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::Ro
         const auto* child_schema = projected_schema_child(schema, child_projection.local_id());
         DORIS_CHECK(child_schema != nullptr);
         retained += finalize_variant_leaf_projection_for_row_group(
-                row_group, *child_schema, &child_projection, full_projections);
+                row_group, *child_schema, &child_projection, residual_projections,
+                full_projections);
     }
     return retained;
 }
@@ -552,6 +657,40 @@ static Status validate_minmax_aggregate_statistics(const ParquetColumnSchema& co
     }
 }
 
+// REQUIRED only constrains definition levels. Fallible logical conversions such as DATE can
+// still materialize NULL in non-strict mode, before a table-level NOT NULL check.
+static bool parquet_decoding_can_yield_null(const ParquetColumnSchema& column) {
+    if (column.type->is_nullable()) {
+        return true;
+    }
+    if (column.kind != ParquetColumnSchemaKind::PRIMITIVE) {
+        return column.kind == ParquetColumnSchemaKind::VARIANT;
+    }
+    const auto type = column.type->get_primitive_type();
+    const auto& descriptor = column.type_descriptor;
+    switch (descriptor.physical_type) {
+    case tparquet::Type::BOOLEAN:
+        return type != TYPE_BOOLEAN;
+    case tparquet::Type::INT32:
+        return type != TYPE_INT || descriptor.is_unsigned_integer;
+    case tparquet::Type::INT64:
+        return type != TYPE_BIGINT || descriptor.is_unsigned_integer;
+    case tparquet::Type::FLOAT:
+        return type != TYPE_FLOAT;
+    case tparquet::Type::DOUBLE:
+        return type != TYPE_DOUBLE;
+    case tparquet::Type::FIXED_LEN_BYTE_ARRAY:
+        if (type == TYPE_UUID && descriptor.fixed_length == 16) {
+            return false;
+        }
+        [[fallthrough]];
+    case tparquet::Type::BYTE_ARRAY:
+        return !is_string_type(type) && type != TYPE_VARBINARY;
+    default:
+        return true;
+    }
+}
+
 void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_schema,
                                             format::ColumnDefinition* field) const {
     if (column_schema.parquet_field_id >= 0) {
@@ -561,6 +700,10 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
     }
     field->local_id = column_schema.local_id;
     field->name = column_schema.name;
+    field->decoded_nullable =
+            column_schema.type != nullptr
+                    ? std::optional<bool>(parquet_decoding_can_yield_null(column_schema))
+                    : std::nullopt;
     field->type = column_schema.type != nullptr && !column_schema.type->is_nullable()
                           ? make_nullable(column_schema.type)
                           : column_schema.type;
@@ -577,23 +720,24 @@ ParquetReader::ParquetReader(std::shared_ptr<io::FileSystemProperties>& system_p
                              std::unique_ptr<io::FileDescription>& file_description,
                              std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                              std::optional<format::GlobalRowIdContext> global_rowid_context,
-                             bool enable_mapping_timestamp_tz, bool enable_mapping_varbinary,
+                             bool enable_mapping_timestamp_tz,
                              std::optional<std::string> hive_parquet_time_zone,
                              bool preserve_binary_uuid, ParquetProfileCache* profile_cache,
                              std::optional<TFileEncryptionInfo> encryption_info,
                              std::shared_ptr<const FileContext> file_context,
-                             int64_t format_split_id, int64_t format_split_id_end)
+                             int64_t format_split_id, int64_t format_split_id_end,
+                             bool spatial_annotations_as_bytes)
         : FileReader(system_properties, file_description, io_ctx, profile),
           _profile_cache(profile_cache),
           _global_rowid_context(global_rowid_context),
           _enable_mapping_timestamp_tz(enable_mapping_timestamp_tz),
-          _enable_mapping_varbinary(enable_mapping_varbinary),
           _preserve_binary_uuid(preserve_binary_uuid),
           _hive_parquet_time_zone(std::move(hive_parquet_time_zone)),
           _encryption_info(std::move(encryption_info)),
           _file_context(std::move(file_context)),
           _format_split_id(format_split_id),
-          _format_split_id_end(format_split_id_end) {}
+          _format_split_id_end(format_split_id_end),
+          _spatial_annotations_as_bytes(spatial_annotations_as_bytes) {}
 
 ParquetReader::~ParquetReader() {
     _clear_decryption_parameters();
@@ -601,8 +745,16 @@ ParquetReader::~ParquetReader() {
 
 void ParquetReader::_clear_decryption_parameters() {
     if (_encryption_info.has_value()) {
-        ::arrow::util::SecureString::SecureClear(&_encryption_info->key);
+        _wipe_decryption_keys(*_encryption_info);
         _encryption_info.reset();
+    }
+}
+
+void ParquetReader::_wipe_decryption_keys(TFileEncryptionInfo& info) {
+    ::arrow::util::SecureString::SecureClear(&info.key);
+    // The descriptor owns temporary column DEKs as well as the footer DEK.
+    for (auto& [ordinal, key] : info.column_keys) {
+        ::arrow::util::SecureString::SecureClear(&key);
     }
 }
 
@@ -656,8 +808,9 @@ Status ParquetReader::init(RuntimeState* state) {
         SCOPED_TIMER(_parquet_profile.parse_footer_time);
         file_context_status = _state->file_context.open(
                 _tracing_file_reader, _io_ctx.get(), _state->enable_page_cache, *_file_description,
-                _enable_mapping_timestamp_tz, _enable_mapping_varbinary, _preserve_binary_uuid,
-                _encryption_info.has_value() ? &*_encryption_info : nullptr, _file_context);
+                _enable_mapping_timestamp_tz, _preserve_binary_uuid,
+                _encryption_info.has_value() ? &*_encryption_info : nullptr, _file_context,
+                _spatial_annotations_as_bytes);
         // The file context owns a SecureString after opening; discard the temporary wire copy
         // on success and failure, before any scan request can retain it.
         _clear_decryption_parameters();
@@ -815,6 +968,12 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
     return Status::OK();
 }
 
+Status ParquetReader::apply_uuid_types(format::ColumnDefinition* file_column) {
+    auto* schema = _state->file_schema.at(file_column->local_id).get();
+    parquet::apply_uuid_types(file_column, schema);
+    return Status::OK();
+}
+
 std::unique_ptr<format::TableColumnMapper> ParquetReader::create_column_mapper(
         format::TableColumnMapperOptions options) const {
     return std::make_unique<format::ParquetColumnMapper>(std::move(options));
@@ -871,6 +1030,7 @@ Status ParquetReader::open(std::shared_ptr<format::FileScanRequest> request) {
         }
     }
 
+    RETURN_IF_ERROR(apply_output_bindings(request_snapshot->output_bindings, &_state->file_schema));
     apply_request_timestamp_semantics(&_state->file_schema, *request_snapshot);
 
     const auto num_fields = static_cast<int32_t>(_state->file_schema.size());
@@ -1103,6 +1263,56 @@ Status ParquetReader::get_aggregate_result(const format::FileAggregateRequest& r
         }
         const auto& count_projection = request.columns[0].projection;
         const auto& root_schema = projected_root_schema(_state->file_schema, count_projection);
+        std::vector<const ParquetColumnSchema*> date_leaves;
+        if (_state->enable_strict_mode ||
+            remove_nullable(root_schema.type)->get_primitive_type() == TYPE_DATEV2) {
+            const auto collect_dates = [&](auto&& self, const ParquetColumnSchema& schema,
+                                           const format::LocalColumnIndex* projection) -> void {
+                if (schema.kind == ParquetColumnSchemaKind::PRIMITIVE) {
+                    if (remove_nullable(schema.type)->get_primitive_type() == TYPE_DATEV2) {
+                        date_leaves.push_back(&schema);
+                    }
+                    return;
+                }
+                for (const auto& child : schema.children) {
+                    if (format::is_child_projected(projection, child->local_id)) {
+                        self(self, *child,
+                             format::find_child_projection(projection, child->local_id));
+                    }
+                }
+            };
+            collect_dates(collect_dates, root_schema, &count_projection);
+        }
+        const auto& footer = _state->file_context.native_metadata->to_thrift();
+        // Older writers can publish incorrect all-NULL counts. They must not let COUNT
+        // bypass DATE conversion when the same statistics are distrusted by normal reads.
+        const bool null_count_trusted =
+                native::parquet_reader_compat(footer.__isset.created_by ? footer.created_by : "")
+                        .null_count_trusted;
+        for (const auto* date_leaf : date_leaves) {
+            // Definition levels count physical NULLs only. DATE conversion can add logical NULLs
+            // or raise an error, including for nested children in strict mode. Validate every
+            // projected DATE leaf before allowing a levels-only count to bypass conversion.
+            for (const auto& row_group_plan : _state->scan_plan->row_groups) {
+                const auto& group = _state->file_context.native_metadata->to_thrift()
+                                            .row_groups[row_group_plan.row_group_id];
+                const auto& chunk = group.columns[date_leaf->leaf_column_id];
+                if (!chunk.__isset.meta_data || !chunk.meta_data.__isset.statistics) {
+                    return Status::NotSupported("Parquet DATE COUNT requires value validation");
+                }
+                const auto stats = detail::sanitize_native_footer_statistics(
+                        date_leaf->type_descriptor, chunk.meta_data.statistics,
+                        detail::has_supported_type_defined_order(
+                                _state->file_context.native_metadata->to_thrift(),
+                                date_leaf->leaf_column_id));
+                const auto decoded = ParquetStatisticsUtils::TransformColumnStatistics(
+                        *date_leaf, &stats, chunk.meta_data.num_values, _state->timezone,
+                        null_count_trusted);
+                if (!decoded.has_min_max && !(decoded.has_null_count && !decoded.has_not_null)) {
+                    return Status::NotSupported("Parquet DATE COUNT requires value validation");
+                }
+            }
+        }
         // A required primitive COUNT(col) still carries its projection so the unsupported-type
         // validation above cannot be bypassed. Once validated, its definition level proves that
         // every selected row is non-NULL, so preserve the already-computed footer row count and

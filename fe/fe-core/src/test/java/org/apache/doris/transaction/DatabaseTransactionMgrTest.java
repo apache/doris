@@ -17,6 +17,7 @@
 
 package org.apache.doris.transaction;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.CatalogTestUtil;
 import org.apache.doris.catalog.ChangelogConfig;
@@ -25,12 +26,16 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FakeEditLog;
 import org.apache.doris.catalog.FakeEnv;
 import org.apache.doris.catalog.LocalReplica;
+import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.stream.AbstractTableStreamUpdate;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
@@ -47,13 +52,24 @@ import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.insert.streaming.StreamingTaskTxnCommitAttachment;
 import org.apache.doris.job.offset.jdbc.JdbcOffset;
 import org.apache.doris.job.offset.jdbc.JdbcSourceOffsetProvider;
+import org.apache.doris.load.DeleteJob;
+import org.apache.doris.load.routineload.kafka.KafkaRoutineLoadJob;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.mysql.authenticate.TestLogAppender;
+import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.service.ExecuteEnv;
+import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Backend;
 import org.apache.doris.task.PublishVersionTask;
+import org.apache.doris.thrift.TChangelogWriteColumnMapping;
+import org.apache.doris.thrift.TChangelogWriteColumnMappings;
+import org.apache.doris.thrift.TCommitRemoteTxnRequest;
 import org.apache.doris.thrift.TPartitionVersionInfo;
+import org.apache.doris.thrift.TStorageMedium;
+import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.GlobalTransactionMgrTest.SubTransactionInfo;
 import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
@@ -88,6 +104,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class DatabaseTransactionMgrTest {
@@ -261,6 +278,42 @@ public class DatabaseTransactionMgrTest {
         TransactionState transactionState2 = masterDbTransMgr.getTransactionState(txnId2);
         Assertions.assertEquals(txnId2.longValue(), transactionState2.getTransactionId());
         Assertions.assertEquals(TransactionStatus.PREPARE, transactionState2.getTransactionStatus());
+    }
+
+    @Test
+    public void testRemoteCommitChecksRollupCreatedAfterSourceReadSchema() throws Exception {
+        FakeEnv.setEnv(masterEnv);
+        Database db = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+        OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+        Partition partition = table.getPartition(CatalogTestUtil.testPartitionId1);
+        // The sender plans against the base index and never receives the new rollup's tablets.
+        List<TTabletCommitInfo> baseCommits = new ArrayList<>();
+        for (long backend : allBackends) {
+            baseCommits.add(new TTabletCommitInfo(CatalogTestUtil.testTabletId1, backend));
+        }
+        MaterializedIndex rollup = new MaterializedIndex(8123L, MaterializedIndex.IndexState.NORMAL);
+        LocalTablet rollupTablet = new LocalTablet(8124L);
+        rollup.addTablet(rollupTablet, new TabletMeta(db.getId(), table.getId(), partition.getId(),
+                rollup.getId(), CatalogTestUtil.testSchemaHash1, TStorageMedium.HDD, false));
+        for (long backend : allBackends) {
+            rollupTablet.addReplica(new LocalReplica(8200 + backend, backend, Replica.ReplicaState.NORMAL,
+                    partition.getVisibleVersion(), CatalogTestUtil.testSchemaHash1));
+        }
+        partition.createRollupIndex(rollup);
+        long txnId = masterTransMgr.beginTransaction(db.getId(), List.of(table.getId()), "remote_stale_rollup",
+                transactionSource, LoadJobSourceType.BACKEND_STREAMING, Config.stream_load_default_timeout_second);
+        TCommitRemoteTxnRequest request = new TCommitRemoteTxnRequest().setDb(db.getFullName())
+                .setTbl(table.getName()).setTxnId(txnId)
+                .setCommitInfos(baseCommits).setInsertVisibleTimeoutMs(1000);
+        Method commit = FrontendServiceImpl.class.getDeclaredMethod(
+                "commitRemoteTxnImpl", TCommitRemoteTxnRequest.class);
+        commit.setAccessible(true);
+        InvocationTargetException error = Assertions.assertThrows(InvocationTargetException.class,
+                () -> commit.invoke(new FrontendServiceImpl(Mockito.mock(ExecuteEnv.class)), request));
+        Assertions.assertTrue(error.getCause().getMessage().contains("tablet 8124 succ replica num 0"),
+                () -> error.getCause().toString());
+        Assertions.assertEquals(TransactionStatus.PREPARE,
+                masterTransMgr.getTransactionState(db.getId(), txnId).getTransactionStatus());
     }
 
     @Test
@@ -516,6 +569,205 @@ public class DatabaseTransactionMgrTest {
                 "unexpected message: " + e.getMessage());
     }
 
+    private long beginAbortTestTransaction(String label, LoadJobSourceType sourceType, boolean commit)
+            throws UserException {
+        Table table = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1)
+                .getTableOrMetaException(CatalogTestUtil.testTableId1);
+        long txnId = masterTransMgr.beginTransaction(CatalogTestUtil.testDbId1, Lists.newArrayList(table.getId()),
+                label, transactionSource, sourceType, Config.stream_load_default_timeout_second);
+        if (commit) {
+            masterTransMgr.commitTransactionWithoutLock(CatalogTestUtil.testDbId1, Lists.newArrayList(table), txnId,
+                    GlobalTransactionMgrTest.generateTabletCommitInfos(CatalogTestUtil.testTabletId1, allBackends),
+                    null);
+        }
+        return txnId;
+    }
+
+    private static void abortForTest(String mode, long txnId) throws UserException {
+        DatabaseTransactionMgr dbTransMgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        if (mode.equals("2pc")) {
+            dbTransMgr.abortTransaction2PC(txnId);
+        } else {
+            dbTransMgr.abortTransaction(txnId, "abort for test", null);
+        }
+    }
+
+    // Registers a real routine load job as the callback of the transaction, whose beforeAborted() takes the job's
+    // write lock and whose afterAborted() releases it. Records whether afterAborted() ran under the txn monitor.
+    private static KafkaRoutineLoadJob addRoutineLoadJobCallback(TransactionState state,
+            AtomicBoolean afterAbortedHoldsMonitor) throws UserException {
+        KafkaRoutineLoadJob job = Mockito.spy(new KafkaRoutineLoadJob(state.getTransactionId(), "abort_test_job",
+                CatalogTestUtil.testDbId1, CatalogTestUtil.testTableId1, "host:port", "topic", UserIdentity.ADMIN));
+        Mockito.doAnswer(invocation -> {
+            afterAbortedHoldsMonitor.set(Thread.holdsLock(state));
+            return invocation.callRealMethod();
+        }).when(job).afterAborted(Mockito.any(), Mockito.anyBoolean(), Mockito.any());
+        masterTransMgr.getCallbackFactory().addCallback(job);
+        state.setCallbackId(job.getId());
+        return job;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"normal,false", "normal,true", "2pc,false", "2pc,true"})
+    public void testRejectedAbortReleasesRoutineLoadJobLock(String mode, boolean logOutsideLock) throws Exception {
+        boolean originalLogOutsideLock = Config.enable_txn_log_outside_lock;
+        ReentrantReadWriteLock jobLock = null;
+        try {
+            Config.enable_txn_log_outside_lock = logOutsideLock;
+            FakeEnv.setEnv(masterEnv);
+            long txnId = beginAbortTestTransaction("rejected_abort_" + mode + "_" + logOutsideLock,
+                    LoadJobSourceType.ROUTINE_LOAD_TASK, true);
+            TransactionState state = masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1, txnId);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            AtomicBoolean afterAbortedHoldsMonitor = new AtomicBoolean(true);
+            KafkaRoutineLoadJob job = addRoutineLoadJobCallback(state, afterAbortedHoldsMonitor);
+            jobLock = Deencapsulation.getField(job, "lock");
+            Mockito.clearInvocations(masterEnv.getEditLog());
+
+            // A late abort, such as a BE rollback after its commit RPC timed out, is rejected.
+            UserException e = Assertions.assertThrows(UserException.class, () -> abortForTest(mode, txnId));
+            Assertions.assertTrue(e.getMessage().contains("is already COMMITTED, could not abort"), e.getMessage());
+            Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+            Mockito.verifyNoInteractions(masterEnv.getEditLog());
+
+            // The publish thread must still finish the transaction: afterVisible() takes the job's write lock.
+            Map<String, Map<Long, Long>> successTablets = new HashMap<>();
+            setSuccessTablet(successTablets, allBackends, txnId, CatalogTestUtil.testTabletId1,
+                    CatalogTestUtil.testStartVersion + 2);
+            setTransactionFinishPublish(state, allBackends, successTablets);
+            FutureTask<Void> publishTask = new FutureTask<>(() -> {
+                try (FakeEnv threadEnv = new FakeEnv()) {
+                    masterTransMgr.finishTransaction(CatalogTestUtil.testDbId1, txnId, Maps.newHashMap(),
+                            Maps.newHashMap());
+                    return null;
+                }
+            });
+            new Thread(publishTask, "publish-after-rejected-abort").start();
+            Assertions.assertDoesNotThrow(() -> publishTask.get(10, TimeUnit.SECONDS),
+                    "publishing the committed transaction waits for the routine load job lock");
+            Assertions.assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
+
+            Mockito.verify(job).beforeAborted(state);
+            Mockito.verify(job).afterAborted(Mockito.eq(state), Mockito.eq(false), Mockito.any());
+            Assertions.assertFalse(afterAbortedHoldsMonitor.get(), "afterAborted() ran under the transaction monitor");
+            Mockito.verify(job).afterVisible(state, true);
+            Assertions.assertFalse(jobLock.isWriteLocked(), "the routine load job lock is still held");
+        } finally {
+            Config.enable_txn_log_outside_lock = originalLogOutsideLock;
+            // Release a lock leaked on this thread so that a blocked publish thread can exit.
+            while (jobLock != null && jobLock.isWriteLockedByCurrentThread()) {
+                jobLock.writeLock().unlock();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"normal,false,false", "normal,true,false", "2pc,false,false", "2pc,true,false",
+            "normal,false,true", "normal,true,true", "2pc,false,true", "2pc,true,true"})
+    public void testAbortReleasesRoutineLoadJobLock(String mode, boolean logOutsideLock, boolean failEditLog)
+            throws Exception {
+        boolean originalLogOutsideLock = Config.enable_txn_log_outside_lock;
+        ReentrantReadWriteLock jobLock = null;
+        try {
+            Config.enable_txn_log_outside_lock = logOutsideLock;
+            FakeEnv.setEnv(masterEnv);
+            long txnId = beginAbortTestTransaction("abort_" + mode + "_" + logOutsideLock + "_" + failEditLog,
+                    LoadJobSourceType.ROUTINE_LOAD_TASK, false);
+            TransactionState state = masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1, txnId);
+            AtomicBoolean afterAbortedHoldsMonitor = new AtomicBoolean(true);
+            KafkaRoutineLoadJob job = addRoutineLoadJobCallback(state, afterAbortedHoldsMonitor);
+            jobLock = Deencapsulation.getField(job, "lock");
+
+            if (failEditLog) {
+                // What EditLog throws when it has no edit log stream; the abort is already done in memory.
+                Error editLogFailure = new Error("Fatal Error : no editLog stream");
+                Mockito.doThrow(editLogFailure).when(masterEnv.getEditLog())
+                        .logInsertTransactionState(Mockito.any(TransactionState.class));
+                Mockito.doThrow(editLogFailure).when(masterEnv.getEditLog())
+                        .submitEdit(Mockito.anyShort(), Mockito.any());
+                Error thrown = Assertions.assertThrows(Error.class, () -> abortForTest(mode, txnId));
+                Assertions.assertSame(editLogFailure, thrown);
+            } else {
+                abortForTest(mode, txnId);
+            }
+
+            Assertions.assertFalse(jobLock.isWriteLocked(), "the routine load job lock is still held");
+            Assertions.assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus());
+            Mockito.verify(job).beforeAborted(state);
+            // The transaction is aborted in memory before the edit log write, so txnOperated is true either way.
+            Mockito.verify(job).afterAborted(Mockito.eq(state), Mockito.eq(true), Mockito.any());
+            Assertions.assertFalse(afterAbortedHoldsMonitor.get(), "afterAborted() ran under the transaction monitor");
+        } finally {
+            Config.enable_txn_log_outside_lock = originalLogOutsideLock;
+            while (jobLock != null && jobLock.isWriteLockedByCurrentThread()) {
+                jobLock.writeLock().unlock();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"normal", "2pc"})
+    public void testAbortSkipsAfterCallbackWhenBeforeCallbackFails(String mode) throws Exception {
+        FakeEnv.setEnv(masterEnv);
+        long txnId = beginAbortTestTransaction("before_callback_fails_" + mode, LoadJobSourceType.FRONTEND, false);
+        TransactionState state = masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1, txnId);
+        TxnStateChangeCallback callback = Mockito.mock(TxnStateChangeCallback.class);
+        Mockito.when(callback.getId()).thenReturn(txnId);
+        TransactionException beforeFailure = new TransactionException("before callback failed");
+        Mockito.doThrow(beforeFailure).when(callback).beforeAborted(state);
+        masterTransMgr.getCallbackFactory().addCallback(callback);
+        state.setCallbackId(txnId);
+
+        TransactionException thrown = Assertions.assertThrows(TransactionException.class,
+                () -> abortForTest(mode, txnId));
+        Assertions.assertSame(beforeFailure, thrown);
+        Assertions.assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus());
+        Mockito.verify(callback, Mockito.never()).afterAborted(Mockito.any(), Mockito.anyBoolean(), Mockito.any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"normal", "2pc"})
+    public void testRejectedAbortKeepsAbortFailureWhenAfterCallbackFails(String mode) throws Exception {
+        FakeEnv.setEnv(masterEnv);
+        long txnId = beginAbortTestTransaction("after_callback_fails_" + mode, LoadJobSourceType.FRONTEND, true);
+        TransactionState state = masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1, txnId);
+        TxnStateChangeCallback callback = Mockito.mock(TxnStateChangeCallback.class);
+        Mockito.when(callback.getId()).thenReturn(txnId);
+        Mockito.doThrow(new RuntimeException("after callback failed")).when(callback)
+                .afterAborted(Mockito.any(), Mockito.anyBoolean(), Mockito.any());
+        masterTransMgr.getCallbackFactory().addCallback(callback);
+        state.setCallbackId(txnId);
+
+        UserException e = Assertions.assertThrows(UserException.class, () -> abortForTest(mode, txnId));
+        Assertions.assertTrue(e.getMessage().contains("is already COMMITTED, could not abort"), e.getMessage());
+        Assertions.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+        Mockito.verify(callback).afterAborted(Mockito.eq(state), Mockito.eq(false), Mockito.any());
+    }
+
+    @Test
+    public void testRejectedAbortKeepsDeleteJobCallback() throws Exception {
+        FakeEnv.setEnv(masterEnv);
+        TxnStateCallbackFactory callbackFactory = masterTransMgr.getCallbackFactory();
+        // DeleteJob.cancel() aborts the transaction; a committed delete still needs afterVisible() to finish.
+        long committedTxnId = beginAbortTestTransaction("delete_committed", LoadJobSourceType.FRONTEND, true);
+        DeleteJob committedJob = new DeleteJob(committedTxnId, committedTxnId, "delete_committed",
+                Maps.newHashMap(), null);
+        callbackFactory.addCallback(committedJob);
+        masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1, committedTxnId)
+                .setCallbackId(committedJob.getId());
+        Assertions.assertThrows(UserException.class, () -> abortForTest("normal", committedTxnId));
+        Assertions.assertSame(committedJob, callbackFactory.getCallback(committedJob.getId()));
+
+        long preparedTxnId = beginAbortTestTransaction("delete_prepared", LoadJobSourceType.FRONTEND, false);
+        DeleteJob abortedJob = new DeleteJob(preparedTxnId, preparedTxnId, "delete_prepared", Maps.newHashMap(),
+                null);
+        callbackFactory.addCallback(abortedJob);
+        masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1, preparedTxnId)
+                .setCallbackId(abortedJob.getId());
+        abortForTest("normal", preparedTxnId);
+        Assertions.assertNull(callbackFactory.getCallback(abortedJob.getId()));
+    }
+
     @Test
     public void testUpdateCatalogAfterCommittedAdvancesIvmSequencePrefixForNormalCommitAndReplay()
             throws Exception {
@@ -707,7 +959,7 @@ public class DatabaseTransactionMgrTest {
         long subTransactionId3 = transactionState6.getSubTxnIds().get(2);
         TransactionState subTransactionState = masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1,
                 subTransactionId3);
-        Assertions.assertEquals(null, subTransactionState); // finished txn will remove sub txn map
+        Assertions.assertNull(subTransactionState); // Ordinary finished transactions remove sub transaction aliases.
         // test show transaction state command
         /*List<List<String>> singleTranInfos = masterDbTransMgr.getSingleTranInfo(CatalogTestUtil.testDbId1,
                 subTransactionId3);
@@ -761,6 +1013,73 @@ public class DatabaseTransactionMgrTest {
         Assertions.assertEquals(1 + 1, masterDbTransMgr.getFinishedTxnNums());
         Assertions.assertNull(masterDbTransMgr.unprotectedGetTxnIdsByLabel(CatalogTestUtil.testTxnLabel6));
         Assertions.assertNull(masterDbTransMgr.getTransactionState(subTransactionId3));
+    }
+
+    @Test
+    public void testValuesBeginInstallsSnapshotBeforeReturningAndChecksRetries() throws Exception {
+        FakeEnv.setEnv(masterEnv);
+        Database db = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+        OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+        TxnWriteSchemaSnapshot snapshot = TxnWriteSchemaSnapshot.capture(table, false);
+        DatabaseTransactionMgr manager = masterTransMgr.getDatabaseTransactionMgr(db.getId());
+        TUniqueId requestId = new TUniqueId(91, 92);
+        long id = manager.beginTransaction(Collections.singletonList(table.getId()), "values_schema_begin",
+                requestId, transactionSource, LoadJobSourceType.BACKEND_STREAMING, -1, 60, snapshot);
+        TransactionState state = manager.getTransactionState(id);
+        Assertions.assertEquals(snapshot, state.getWriteSchema(id, table.getId()));
+        Assertions.assertEquals(snapshot.getIndexIds(), state.getLoadedTblIndexes().get(table.getId()));
+        Assertions.assertThrows(org.apache.doris.common.DuplicatedRequestException.class,
+                () -> manager.beginTransaction(Collections.singletonList(table.getId()), "values_schema_begin",
+                        requestId, transactionSource, LoadJobSourceType.BACKEND_STREAMING, -1, 60, snapshot));
+        Map<Long, Integer> changed = new HashMap<>(snapshot.getIndexSchemaVersions());
+        changed.replaceAll((index, version) -> version + 1);
+        Assertions.assertThrows(BeginTransactionException.class,
+                () -> manager.beginTransaction(Collections.singletonList(table.getId()), "values_schema_begin",
+                        requestId, transactionSource, LoadJobSourceType.BACKEND_STREAMING, -1, 60,
+                        new TxnWriteSchemaSnapshot(table.getId(), changed, Collections.emptyMap(), false)));
+        Assertions.assertEquals(snapshot, state.getWriteSchema(id, table.getId()));
+    }
+
+    @Test
+    public void testValuesBeginRejectsSchemaMismatchWithoutCreatingTransaction() throws Exception {
+        FakeEnv.setEnv(masterEnv);
+        Database db = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+        OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+        DatabaseTransactionMgr manager = masterTransMgr.getDatabaseTransactionMgr(db.getId());
+        int before = manager.getTransactionNum();
+        Assertions.assertThrows(UserException.class, () -> masterTransMgr.beginTransactionForValues(
+                db.getId(), table.getId(), "values_bad_schema", new TUniqueId(93, 94), transactionSource,
+                LoadJobSourceType.BACKEND_STREAMING, 60, Collections.emptyMap()));
+        Assertions.assertEquals(before, manager.getTransactionNum());
+    }
+
+    @Test
+    public void testMappedVisibleChildAliasSurvivesReplayUntilEviction() throws Exception {
+        DatabaseTransactionMgr dbMgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        TransactionState state = new TransactionState(CatalogTestUtil.testDbId1, Collections.emptyList(),
+                987650, "mapped_visible", null, LoadJobSourceType.FRONTEND, transactionSource, -1, 1000);
+        state.setSubTxnIds(List.of(987650L, 987651L));
+        ChangelogWriteMapping mapping = ChangelogWriteMapping.fromThrift(new TChangelogWriteColumnMappings()
+                .setNeedHistoricalValue(true).setEntries(Collections.singletonList(
+                        new TChangelogWriteColumnMapping().setSourceColumnUniqueId(1).setCurrentColumnUniqueId(2))));
+        state.registerWriteSchema(987651, new TxnWriteSchemaSnapshot(1, Collections.singletonMap(5L, 1),
+                Collections.singletonMap(5L, mapping), false));
+        state.setTransactionStatus(TransactionStatus.VISIBLE);
+        TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(state), TransactionState.class);
+        dbMgr.unprotectUpsertTransactionState(replay, true);
+        Assertions.assertSame(replay, dbMgr.getTransactionState(987651L));
+        Assertions.assertEquals(mapping, dbMgr.getTransactionState(987651L).getChangelogWriteMappings(987651).get(5L));
+        // A tablet report can observe this exact point between parent eviction and alias cleanup.
+        Map<Long, TransactionState> finished = Deencapsulation.getField(dbMgr, "idToFinalStatusTransactionState");
+        finished.remove(987650L);
+        Assertions.assertNull(dbMgr.getTransactionState(987650L));
+        Assertions.assertNull(dbMgr.getTransactionState(987651L));
+        finished.put(987650L, replay);
+        // Replay the current batch-eviction record, which also removes older retained transactions.
+        dbMgr.replayBatchRemoveTransaction(new BatchRemoveTransactionsOperationV2(
+                CatalogTestUtil.testDbId1, -1, replay.getTransactionId()));
+        Assertions.assertNull(dbMgr.getTransactionState(987650L));
+        Assertions.assertNull(dbMgr.getTransactionState(987651L));
     }
 
     @Test
@@ -1023,6 +1342,49 @@ public class DatabaseTransactionMgrTest {
             if (jobLock.isWriteLockedByCurrentThread()) {
                 jobLock.writeLock().unlock();
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPrecommitChangelogSnapshotSurvivesReplay(boolean logOutsideLock) throws Exception {
+        boolean previous = Config.enable_txn_log_outside_lock;
+        try {
+            Config.enable_txn_log_outside_lock = logOutsideLock;
+            FakeEnv.setEnv(masterEnv);
+            Database db = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1);
+            OlapTable table = (OlapTable) db.getTableOrMetaException(CatalogTestUtil.testTableId1);
+            long txnId = masterTransMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()),
+                    "precommit_changelog_snapshot", transactionSource, LoadJobSourceType.FRONTEND,
+                    Config.stream_load_default_timeout_second);
+            ChangelogWriteMapping mapping = ChangelogWriteMapping.fromThrift(new TChangelogWriteColumnMappings()
+                    .setNeedHistoricalValue(true).setEntries(Collections.singletonList(
+                            new TChangelogWriteColumnMapping().setSourceColumnUniqueId(1).setCurrentColumnUniqueId(2))));
+            Map<Long, ChangelogWriteMapping> snapshots = Collections.singletonMap(table.getBaseIndexId(), mapping);
+            TxnWriteSchemaSnapshot snapshot = new TxnWriteSchemaSnapshot(table.getId(),
+                    TxnWriteSchemaSnapshot.schemaVersions(table), snapshots, false);
+            masterTransMgr.registerWriteSchema(db.getId(), txnId, snapshot);
+            masterTransMgr.preCommitTransaction2PC(db, Lists.newArrayList(table), txnId,
+                    GlobalTransactionMgrTest.generateTabletCommitInfos(CatalogTestUtil.testTabletId1, allBackends),
+                    1000, null);
+            TransactionState persisted = fakeEditLog.getTransaction(txnId);
+            Assertions.assertEquals(TransactionStatus.PRECOMMITTED, persisted.getTransactionStatus());
+            TransactionState replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(persisted), TransactionState.class);
+            Assertions.assertEquals(snapshots, replay.getChangelogWriteMappings(txnId));
+            replay.registerWriteSchema(txnId, snapshot);
+            Assertions.assertThrows(IllegalStateException.class, () -> replay.registerWriteSchema(txnId,
+                    new TxnWriteSchemaSnapshot(table.getId(),
+                            Collections.singletonMap(table.getBaseIndexId() + 100, 1),
+                            Collections.singletonMap(table.getBaseIndexId() + 100, mapping), false)));
+            FakeEnv.setEnv(slaveEnv);
+            slaveTransMgr.replayUpsertTransactionState(replay);
+            Database replayDb = slaveEnv.getInternalCatalog().getDbOrMetaException(db.getId());
+            Table replayTable = replayDb.getTableOrMetaException(table.getId());
+            slaveTransMgr.commitTransaction2PC(replayDb, Lists.newArrayList(replayTable), txnId, 1000);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, replay.getTransactionStatus());
+            Assertions.assertEquals(snapshots, replay.getChangelogWriteMappings(txnId));
+        } finally {
+            Config.enable_txn_log_outside_lock = previous;
         }
     }
 

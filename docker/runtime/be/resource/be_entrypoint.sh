@@ -86,24 +86,23 @@ update_conf_from_configmap()
         log_stderr '[info] Empty $CONFIGMAP_MOUNT_PATH env var, skip it!'
         return 0
     fi
-    if ! test -d $CONFIGMAP_MOUNT_PATH ; then
+    if [[ ! -d "${CONFIGMAP_MOUNT_PATH}" ]]; then
         log_stderr "[info] $CONFIGMAP_MOUNT_PATH not exist or not a directory, ignore ..."
         return 0
     fi
-    local tgtconfdir=$DORIS_HOME/conf
-    for conffile in `ls $CONFIGMAP_MOUNT_PATH`
-    do
-        log_stderr "[info] Process conf file $conffile ..."
-        local tgt=$tgtconfdir/$conffile
-        if test -e $tgt ; then
-            # make a backup
-            mv -f $tgt ${tgt}.bak
+    local source target file
+    for source in "${CONFIGMAP_MOUNT_PATH}"/*; do
+        [[ -e "${source}" ]] || continue
+        file=${source##*/}
+        target="${DORIS_HOME}/conf/${file}"
+        if [[ -e "${target}" || -L "${target}" ]]; then
+            mv -fT -- "${target}" "${target}.bak" || return 1
         fi
-        if [[ "$conffile" == "be.conf" ]]; then
-             cp $CONFIGMAP_MOUNT_PATH/$conffile $DORIS_HOME/conf/$file
-             continue
+        if [[ "${file}" == be.conf ]]; then
+            cp -- "${source}" "${target}" && chmod u+w "${target}" || return 1
+        else
+            ln -sfT -- "${source}" "${target}" || return 1
         fi
-        ln -sfT $CONFIGMAP_MOUNT_PATH/$conffile $tgt
     done
 }
 
@@ -114,6 +113,16 @@ mount_kerberos_config()
     fi
 
     KRB5_CONFIG_DIR=$(dirname "$KRB5_CONFIG")
+    # Resolve only the first link: the conf file may already link to a read-only ConfigMap.
+    if [[ -L "$KRB5_CONFIG" ]]; then
+        local config_link
+        config_link=$(readlink "$KRB5_CONFIG")
+        if [[ "$config_link" == /* ]]; then
+            KRB5_CONFIG_DIR=$(dirname "$config_link")
+        else
+            KRB5_CONFIG_DIR="$KRB5_CONFIG_DIR/$(dirname "$config_link")"
+        fi
+    fi
     # If the krb5 directory does not exist, need to create it.
     if [[ ! -d "$KRB5_CONFIG_DIR" ]]; then
         log_stderr "[info] Creating krb5 directory: $KRB5_CONFIG_DIR"
@@ -491,6 +500,28 @@ function post_exit() {
     fi
 }
 
+# be_prestop.sh writes its PID to this file before it stops the BE. The container ends when this
+# script exits, and kubelet then kills a hook that is still running and reports FailedPreStopHook
+# (exit code 137), although the BE stopped gracefully. stop_be.sh notices the exit within 2
+# seconds, so wait for the hook, but not longer than PRESTOP_WAIT_SECONDS.
+wait_for_prestop_hook()
+{
+    local hook_pid deadline
+    hook_pid=$(cat "$DORIS_HOME/bin/prestop.pid" 2>/dev/null)
+    if [[ ! "$hook_pid" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+    deadline=$(($(date +%s) + ${PRESTOP_WAIT_SECONDS:-30}))
+    while kill -0 "$hook_pid" 2>/dev/null; do
+        if [[ $(date +%s) -ge $deadline ]]; then
+            log_stderr "[warn] the preStop hook (pid $hook_pid) is still running, exit anyway."
+            return 0
+        fi
+        sleep 0.2
+    done
+    log_stderr "[info] the preStop hook (pid $hook_pid) has finished."
+}
+
 fe_addrs=$1
 if [[ "x$fe_addrs" == "x" ]]; then
     echo "need fe address as paramter!"
@@ -511,7 +542,7 @@ else
     log_stderr "[info] the host machine not support avx2 instruction set."
 fi
 
-update_conf_from_configmap
+update_conf_from_configmap || exit 1
 add_workloadgroup_config
 add_cpu_limit_config
 mount_kerberos_config
@@ -529,5 +560,11 @@ log_stderr "run start_be.sh"
 ulimit -c unlimited
 # the server will start in the current terminal session, and the log output and console interaction will be printed to that terminal
 $DORIS_HOME/bin/start_be.sh --console
+# Keep the exit code: a failed start (for example a failed startup check) must not end the
+# container with the status of post_exit, which Kubernetes shows as Completed.
+be_exit_code=$?
 log_stderr "run post_exit"
 post_exit
+wait_for_prestop_hook
+log_stderr "[info] start_be.sh exited with code $be_exit_code."
+exit $be_exit_code

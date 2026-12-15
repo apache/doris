@@ -215,8 +215,10 @@ final class FlightSqlQuerySchema {
                 // The zone BE stamps on TIMESTAMPTZ: the one it is sent, see CoordinatorContext.
                 String timezone = TimeUtils.getCanonicalTimeZone(context.getSessionVariable().getTimeZone());
                 for (Slot slot : analyzed.getOutput()) {
-                    fields.add(field(slot.getName(), slot.getDataType().toCatalogDataType(), slot.nullable(),
-                            timezone));
+                    Field field = field(slot.getName(), slot.getDataType().toCatalogDataType(), slot.nullable(),
+                            timezone);
+                    fields.add(context.getSessionVariable().isArrowFlightSqlMapAsList()
+                            ? FlightSqlSchemaHelper.withMapAsList(field) : field);
                 }
             }
             return new Schema(fields);

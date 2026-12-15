@@ -20,8 +20,8 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
-#include <stdint.h>
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -91,6 +91,11 @@ class FileFactory {
     ENABLE_FACTORY_CREATOR(FileFactory);
 
 public:
+    // Resolve resource URIs on file-owned state, canonicalizing default ViewFS paths for libhdfs.
+    // Broker and ambiguous HTTP/unqualified paths retain the configured transport and namespace.
+    static void resolve_file_location(std::string& path, TFileType::type& file_type,
+                                      std::string& fs_name);
+
     static io::FileReaderOptions get_reader_options(const TQueryOptions& option,
                                                     const io::FileDescription& fd);
 
@@ -116,10 +121,8 @@ public:
     static Status create_pipe_reader(const TUniqueId& load_id, io::FileReaderSPtr* file_reader,
                                      RuntimeState* runtime_state, bool need_schema);
 
-    static Result<TFileType::type> convert_storage_type(TStorageBackendType::type type) {
+    static Result<TFileType::type> outfile_file_type(TStorageBackendType::type type) {
         switch (type) {
-        case TStorageBackendType::LOCAL:
-            return TFileType::FILE_LOCAL;
         case TStorageBackendType::S3:
             return TFileType::FILE_S3;
         case TStorageBackendType::AZURE:
@@ -130,7 +133,8 @@ public:
         case TStorageBackendType::JFS:
             return TFileType::FILE_HDFS;
         default:
-            return ResultError(Status::FatalError("not match type to convert, from type:{}", type));
+            return ResultError(
+                    Status::NotSupported("Unsupported storage type for OUTFILE: {}", type));
         }
     }
 

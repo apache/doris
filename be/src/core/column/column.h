@@ -176,10 +176,6 @@ public:
     *         for this column type
     * eg: erase(3, 2) means remove the idx 3 and 4 elements (0-based)
     */
-    virtual void erase(size_t start, size_t length) {
-        throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
-                               "Method erase is not supported for " + get_name());
-    }
 
     /// cut or expand inplace. `this` would be moved, only the return value is avaliable.
     virtual Ptr shrink(size_t length) const final {
@@ -495,6 +491,16 @@ public:
                                   int direction, std::vector<uint8_t>& cmp_res,
                                   uint8_t* __restrict filter) const;
 
+    /**
+     * Sets flags[i] to 0 where row i differs from row i - 1.
+     * @param null_map null map of the outer nullable column, nullptr if none.
+     */
+    virtual void update_equal_flags(EqualFlags& flags,
+                                    const uint8_t* __restrict null_map = nullptr) const {
+        throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
+                               "update_equal_flags for " + get_name());
+    }
+
     /** Returns a permutation that sorts elements of this column,
       *  i.e. perm[i]-th element of source column should be i-th element of sorted column.
       * reverse - true: descending order, false: ascending order.
@@ -635,7 +641,7 @@ public:
     // true if column has null element [begin, end)
     virtual bool has_null(size_t begin, size_t end) const { return false; }
 
-    virtual bool is_exclusive() const { return use_count() == 1; }
+    virtual bool is_exclusive() const { return is_exclusive_self(); }
 
     /// Clear data of column, just like vector clear
     virtual void clear() = 0;

@@ -81,7 +81,7 @@ public class PaimonJniWriterTest {
         thread.setContextClassLoader(testClassLoader);
         try {
             Assertions.assertThrows(Exception.class, () -> writer.open(
-                    "not-a-serialized-table", Collections.emptyMap(), new String[0],
+                    new byte[] {1, 2, 3}, Collections.emptyMap(), new String[0],
                     1L, "test-user", false, false, "UTC", 64L * 1024 * 1024, 1L, 1L));
             Assertions.assertSame(testClassLoader, thread.getContextClassLoader());
         } finally {
@@ -216,10 +216,10 @@ public class PaimonJniWriterTest {
         ioManagerField.setAccessible(true);
         ioManagerField.set(writer, ioManager);
 
-        Assertions.assertDoesNotThrow(writer::close);
+        Assertions.assertDoesNotThrow(() -> writer.close());
         Assertions.assertTrue(channel.getPathFile().exists());
         Assertions.assertEquals(12, currentBytes.get());
-        Assertions.assertDoesNotThrow(writer::close);
+        Assertions.assertDoesNotThrow(() -> writer.close());
         spillWriter.deleteChannel();
         Assertions.assertEquals(0, currentBytes.get());
     }

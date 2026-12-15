@@ -287,6 +287,9 @@ public class MetadataGenerator {
             case PARTITION_VALUES:
                 result = partitionValuesMetadataResult(params);
                 break;
+            case CONNECTOR_TABLE_FUNCTION:
+                result = PluginMetadataTableValuedFunction.fetchRows(params);
+                break;
             default:
                 return errorResult("Metadata table params is not set.");
         }
