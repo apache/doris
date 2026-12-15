@@ -226,6 +226,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         StatementContext statementContext = new StatementContext(explainCtx, null);
         explainCtx.setStatementContext(statementContext);
         statementContext.setConnectContext(explainCtx);
+        statementContext.setMtmvRefreshTargetId(mtmv.getId());
         return explainCtx;
     }
 

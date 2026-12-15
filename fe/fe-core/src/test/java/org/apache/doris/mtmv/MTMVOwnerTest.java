@@ -249,6 +249,15 @@ public class MTMVOwnerTest {
                 Collections.singleton("id"));
         Assertions.assertNotEquals(commentFilterSnap.toSignature(), realMaskSnap.toSignature());
 
+        // Repeated scans of the same table (self-join) with differing policies produce MIXED.
+        MTMVPolicySignature selfJoinDrift = new MTMVPolicySignature();
+        selfJoinDrift.recordTablePolicy(null, "internal", "db1", "t1",
+                Collections.singletonList(RowFilterSpec.restrictive("1", "id > 1")),
+                Collections.emptyMap(), Collections.singleton("id"));
+        selfJoinDrift.recordTablePolicy(null, "internal", "db1", "t1",
+                Collections.emptyList(), Collections.emptyMap(), Collections.emptySet());
+        Assertions.assertEquals(MTMVPolicySignature.MIXED_SIGNATURE, selfJoinDrift.toSignature());
+
         StringBuilder longExpr = new StringBuilder("id IN (");
         for (int i = 0; i < 100; i++) {
             if (i > 0) {
@@ -313,6 +322,7 @@ public class MTMVOwnerTest {
 
         Deencapsulation.setField(mtmv, "materializedPolicySignature", MTMVPolicySignature.NON_REUSABLE_SIGNATURE);
         Assertions.assertFalse(mtmv.canBeCandidate());
+        Assertions.assertFalse(mtmv.isPolicySignatureMatched(MTMVPolicySignature.NON_REUSABLE_SIGNATURE));
 
         // Legacy MTMV JSON without psig/pcol/mpb defaults to empty signature and infers baseline from SUCCESS.
         JsonObject legacyObj = JsonParser.parseString(json).getAsJsonObject();

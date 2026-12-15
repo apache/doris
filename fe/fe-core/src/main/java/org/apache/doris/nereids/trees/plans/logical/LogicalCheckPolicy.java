@@ -61,6 +61,7 @@ import com.google.common.collect.ImmutableList;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -309,6 +310,12 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             }
             statementContext.getOrCreateAppliedDataPolicy().recordTablePolicy(
                     table, ctlName, dbName, tableName, rowPolicies, appliedMasks, policyReferencedCols);
+        } else if (statementContext.getMtmvRefreshTargetId() != -1L || statementContext.isForceRecordTmpPlan()) {
+            // Record empty observations on MTMV refresh/cache paths so self-joins that observe differing
+            // policies across repeated scans of the same table are marked inconsistent (MIXED).
+            statementContext.getOrCreateAppliedDataPolicy().recordTablePolicy(
+                    table, ctlName, dbName, tableName, Collections.emptyList(), Collections.emptyMap(),
+                    Collections.emptySet());
         }
 
         return new RelatedPolicy(
