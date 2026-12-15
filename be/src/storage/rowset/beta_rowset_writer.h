@@ -231,6 +231,7 @@ private:
 protected:
     Status _generate_delete_bitmap(int32_t segment_id);
     // Called only after this segment's flush and load bitmap calculation have succeeded.
+    virtual Status _segcompaction_if_necessary() { return Status::OK(); }
     virtual Status _on_segment_ready(uint32_t segment_id) { return Status::OK(); }
     // `completed_segment_ids`, when requested, is populated from the same statistics snapshot
     // used to build the rowset meta.
@@ -330,7 +331,8 @@ private:
     Status _check_segment_number_limit(size_t segnum) override;
     int64_t _num_seg() const override;
     Status _wait_flying_segcompaction();
-    Status _segcompaction_if_necessary();
+    Status _segcompaction_if_necessary() override;
+    Status _finish_segcompaction(bool allow_cancel);
     Status _segcompaction_rename_last_segments();
     Status _load_noncompacted_segment(segment_v2::SegmentSharedPtr& segment, int32_t segment_id);
     Status _find_longest_consecutive_small_segment(SegCompactionCandidatesSharedPtr& segments);

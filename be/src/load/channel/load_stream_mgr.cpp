@@ -65,8 +65,20 @@ Status LoadStreamMgr::open_load_stream(const POpenLoadStreamRequest* request,
 }
 
 void LoadStreamMgr::clear_load(UniqueId load_id) {
-    std::lock_guard<decltype(_lock)> l(_lock);
-    _load_streams_map.erase(load_id);
+    LoadStreamPtr stream;
+    {
+        std::lock_guard lock(_lock);
+        auto node = _load_streams_map.extract(load_id);
+        if (node.empty()) {
+            return;
+        }
+        stream = std::move(node.mapped());
+        ++_closing_streams;
+    }
+    // A rowset writer can wait for active compaction. Other loads must still be able to open.
+    stream.reset();
+    std::lock_guard lock(_lock);
+    --_closing_streams;
 }
 
 } // namespace doris

@@ -371,11 +371,9 @@ BetaRowsetWriter::~BetaRowsetWriter() {
     if (_calc_delete_bitmap_token != nullptr) {
         _calc_delete_bitmap_token->cancel();
     }
-    /* Note that segcompaction is async and in parallel with load job. So we should handle carefully
-     * when the job is cancelled. Although it is meaningless to continue segcompaction when the job
-     * is cancelled, the objects involved in the job should be preserved during segcompaction to
-     * avoid crashs for memory issues. */
-    WARN_IF_ERROR(_wait_flying_segcompaction(), "segment compaction failed");
+    // Abort queued work before releasing the writer. A running worker still owns a raw
+    // pointer to this writer and must finish before the derived state is destroyed.
+    WARN_IF_ERROR(_finish_segcompaction(true), "segment compaction failed");
 }
 
 void BaseBetaRowsetWriter::cancel_calc_delete_bitmap(const Status& st) {
@@ -580,8 +578,9 @@ Status BetaRowsetWriter::_load_noncompacted_segment(segment_v2::SegmentSharedPtr
 Status BetaRowsetWriter::_find_longest_consecutive_small_segment(
         SegCompactionCandidatesSharedPtr& segments) {
     segments = std::make_shared<SegCompactionCandidates>();
-    // skip last (maybe active) segment
-    int32_t last_segment = _num_ready_segments - 1;
+    // Exclude the active tail only once. With 10 flushes and 9 ready bitmaps,
+    // all segments [0, 9) can be read. A gap at 4 limits the prefix to [0, 4).
+    const int32_t last_segment = std::min(_num_segment - 1, _num_ready_segments.load());
     size_t task_bytes = 0;
     uint32_t task_rows = 0;
     int32_t segid;
@@ -846,8 +845,9 @@ Status BetaRowsetWriter::_segcompaction_if_necessary() {
     }
     // Flushed statistics are visible before bitmap submission. Only the completed prefix
     // protects both the merged candidates and the large/isolated segments renamed by selection.
-    if (status.ok() &&
-        (_num_ready_segments - _segcompacted_point) >= config::segcompaction_batch_size) {
+    const auto batch_size = config::segcompaction_batch_size;
+    if (status.ok() && _num_segment - _segcompacted_point >= batch_size &&
+        _num_ready_segments - _segcompacted_point + 1 >= batch_size) {
         SegCompactionCandidatesSharedPtr segments;
         status = _find_longest_consecutive_small_segment(segments);
         if (LIKELY(status.ok()) && (!segments->empty())) {
@@ -971,6 +971,15 @@ Status BaseBetaRowsetWriter::flush_single_block(const Block* block, int32_t segm
     return _segment_creator.flush_single_block(block, segment_id);
 }
 
+Status BetaRowsetWriter::_finish_segcompaction(bool allow_cancel) {
+    if (allow_cancel && _segcompaction_worker->cancel()) {
+        std::lock_guard lk(_is_doing_segcompaction_lock);
+        _is_doing_segcompaction = false;
+        _segcompacting_cond.notify_all();
+    }
+    return _wait_flying_segcompaction();
+}
+
 Status BetaRowsetWriter::_wait_flying_segcompaction() {
     std::unique_lock<std::mutex> l(_is_doing_segcompaction_lock);
     uint64_t begin_wait = GetCurrentTimeMicros();
@@ -1019,14 +1028,10 @@ Status BetaRowsetWriter::_close_file_writers() {
     // if _segment_start_id is not zero, that means it's a transient rowset writer for
     // MoW partial update, don't need to do segment compaction.
     if (_segment_start_id == 0) {
-        if (_segcompaction_worker->cancel()) {
-            std::lock_guard lk(_is_doing_segcompaction_lock);
-            _is_doing_segcompaction = false;
-            _segcompacting_cond.notify_all();
-        } else {
-            RETURN_NOT_OK_STATUS_WITH_WARN(_wait_flying_segcompaction(),
-                                           "segcompaction failed when build new rowset");
-        }
+        // Use the same bound as build(). A queued merge may be the only way to fit the
+        // remaining segments under the limit, so let it run in that case.
+        const auto unmerged = _num_segment - _segcompacted_point + 1 + _num_segcompacted;
+        RETURN_IF_ERROR(_finish_segcompaction(unmerged <= config::max_segment_num_per_rowset));
         RETURN_NOT_OK_STATUS_WITH_WARN(_segcompaction_rename_last_segments(),
                                        "rename last segments failed when build new rowset");
         // segcompaction worker would do file wrier's close function in compact_segments
@@ -1326,6 +1331,8 @@ Status BetaRowsetWriter::create_segment_writer_for_segcompaction(
     writer_options.enable_unique_key_merge_on_write = _context.enable_unique_key_merge_on_write;
     writer_options.rowset_ctx = &compaction_context;
     writer_options.write_type = DataWriteType::TYPE_COMPACTION;
+    writer_options.defer_load_indexes = _context.write_type == DataWriteType::TYPE_DIRECT &&
+                                        _context.tablet_schema->skip_write_index_on_load();
     writer_options.max_rows_per_segment = _context.max_rows_per_segment;
 
     RETURN_IF_CATCH_EXCEPTION({
@@ -1406,6 +1413,9 @@ Status BaseBetaRowsetWriter::add_segment(uint32_t segment_id, const SegmentStati
     }
 
     if (_context.mow_context != nullptr) {
+        // A new tail can make an already-ready prefix eligible even if this bitmap
+        // takes a long time to run. Its completion will also retry selection.
+        RETURN_IF_ERROR(_segcompaction_if_necessary());
         return _generate_delete_bitmap(segment_id);
     }
     return _on_segment_ready(segment_id);

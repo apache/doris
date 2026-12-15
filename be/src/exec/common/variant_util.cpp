@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -102,6 +103,22 @@
 #include "util/jsonb_utils.h"
 
 namespace doris::variant_util {
+
+std::optional<uint32_t> parse_binary_bucket(std::string_view path, std::string_view marker) {
+    if (!path.starts_with(marker) || !path.substr(marker.size()).starts_with(".b")) {
+        return std::nullopt;
+    }
+    path.remove_prefix(marker.size() + 2);
+    // The writer emits canonical decimal indexes. Keys such as ".backup" or ".b0.x"
+    // are logical paths, even though they share the binary column's prefix.
+    uint32_t bucket = 0;
+    const auto [end, error] = std::from_chars(path.data(), path.data() + path.size(), bucket);
+    if (error != std::errc() || end != path.data() + path.size() ||
+        (path.size() > 1 && path.front() == '0')) {
+        return std::nullopt;
+    }
+    return bucket;
+}
 
 namespace {
 

@@ -86,8 +86,8 @@ void SegcompactionWorker::init_mem_tracker(const RowsetWriterContext& rowset_wri
 
 Status SegcompactionWorker::_get_segcompaction_reader(
         SegCompactionCandidatesSharedPtr segments, const RowsetWriterContext& ctx,
-        TabletSharedPtr tablet, ReadSchemaSPtr read_schema, OlapReaderStatistics& stat,
-        RowSourcesBuffer& row_sources_buf, bool is_key,
+        SegmentMasks& masks, TabletSharedPtr tablet, ReadSchemaSPtr read_schema,
+        OlapReaderStatistics& stat, RowSourcesBuffer& row_sources_buf, bool is_key,
         std::vector<uint32_t>& key_group_cluster_key_idxes,
         std::unique_ptr<VerticalBlockReader>* reader) {
     StorageReadOptions read_options(stat);
@@ -97,7 +97,9 @@ Status SegcompactionWorker::_get_segcompaction_reader(
     read_options.variant_compaction_paths = ctx.variant_compaction_paths;
     read_options.use_page_cache = false;
     read_options.rowset_id = ctx.rowset_id;
-    if (!tablet->tablet_schema()->cluster_key_uids().empty()) {
+    // All vertical groups must filter the same rows. Merge the primary key indexes
+    // once per batch and share the immutable per-segment masks across the readers.
+    if (is_key && !tablet->tablet_schema()->cluster_key_uids().empty()) {
         DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(tablet->tablet_id());
         RETURN_IF_ERROR(tablet->calc_delete_bitmap_between_segments(
                 _writer->_context.tablet_schema, ctx.rowset_id, *segments, delete_bitmap));
@@ -107,9 +109,10 @@ Status SegcompactionWorker::_get_segcompaction_reader(
             if (d->isEmpty()) {
                 continue; // Empty delete bitmap for the segment
             }
-            read_options.delete_bitmap.emplace(seg_ptr->id(), std::move(d));
+            masks.emplace(seg_ptr->id(), std::move(d));
         }
     }
+    read_options.delete_bitmap = masks;
     std::vector<std::unique_ptr<RowwiseIterator>> seg_iterators;
     std::map<uint32_t, uint32_t> segment_rows;
     for (auto& seg_ptr : *segments) {
@@ -140,7 +143,9 @@ Status SegcompactionWorker::_get_segcompaction_reader(
     reader_params.is_key_column_group = is_key;
     reader_params.use_page_cache = false;
     reader_params.key_group_cluster_key_idxes = key_group_cluster_key_idxes;
-    return (*reader)->init(reader_params, nullptr);
+    auto status = (*reader)->init(reader_params, nullptr);
+    TEST_SYNC_POINT_CALLBACK("SegcompactionWorker::reader_initialized", this, &is_key, &status);
+    return status;
 }
 
 Status SegcompactionWorker::_delete_original_segments(uint32_t begin, uint32_t end) {
@@ -291,6 +296,7 @@ Status SegcompactionWorker::_do_compact_segments(SegCompactionCandidatesSharedPt
     KeyBoundsPB key_bounds;
     Merger::Statistics key_merger_stats;
     OlapReaderStatistics key_reader_stats;
+    SegmentMasks masks;
     /* compact group one by one */
     for (auto i = 0; i < column_groups.size(); ++i) {
         VLOG_NOTICE << "row source size: " << row_sources_buf.total_size();
@@ -308,7 +314,7 @@ Status SegcompactionWorker::_do_compact_segments(SegCompactionCandidatesSharedPt
         }
         OlapReaderStatistics reader_stats;
         std::unique_ptr<VerticalBlockReader> reader;
-        auto s = _get_segcompaction_reader(segments, ctx, tablet, schema, reader_stats,
+        auto s = _get_segcompaction_reader(segments, ctx, masks, tablet, schema, reader_stats,
                                            row_sources_buf, is_key, key_group_cluster_key_idxes,
                                            &reader);
         if (UNLIKELY(reader == nullptr || !s.ok())) {
@@ -398,6 +404,11 @@ void SegcompactionWorker::compact_segments(SegCompactionCandidatesSharedPtr segm
         case FETCH_MEMORY_EXCEEDED:
         case SEGCOMPACTION_INIT_READER:
         case SEGCOMPACTION_INIT_WRITER:
+            // Reader init can fail after the key group has already written pages. Drop the
+            // open local writers now so their destructors abort and unlink temporary files.
+            // Closing them in build() would leave an unreferenced file under a live rowset ID.
+            _index_file_writer.reset();
+            _file_writer.reset();
             LOG(WARNING) << "segcompaction failed, try next time:" << status;
             break;
         default:

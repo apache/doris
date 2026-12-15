@@ -54,7 +54,10 @@
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/inverted/clucene/searcher_cache_value.h"
+#include "storage/index/inverted/snii/bkd/bkd_reader.h"
+#include "storage/index/inverted/snii/snii_query_oracle.h"
 #include "storage/iterator/block_reader.h"
+#include "storage/key_coder.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/beta_rowset_writer.h"
@@ -519,7 +522,8 @@ protected:
 
     // Keep the scenario and its assertions together; GTest assertion expansions dominate complexity.
     // NOLINTNEXTLINE(readability-function-cognitive-complexity, readability-function-size)
-    void check_variant_sparse_rewrite(KeysType keys_type, int rows, int stats_limit, int shards) {
+    void check_variant_sparse_rewrite(KeysType keys_type, int rows, int stats_limit, int shards,
+                                      std::string marker_document = {}) {
         test::set_config(config::segcompaction_batch_size, 4);
         test::set_config(config::segcompaction_candidate_max_rows, rows + 1);
 
@@ -545,9 +549,17 @@ protected:
         auto result = RowsetFactory::create_rowset_writer(*l_engine, ctx, false);
         ASSERT_TRUE(result.has_value()) << result.error();
         auto writer = std::move(result).value();
-        auto document = [](int seg, int row) -> std::string {
+        auto document = [&marker_document](int seg, int row) -> std::string {
             if (row == 1 || row == 2) {
                 return "{}"; // Row 2 also has its SQL NULL bit set.
+            }
+            if (!marker_document.empty()) {
+                // This path wins the output's only dense slot but has no dense leaf in
+                // input 1, whose single sparse map must be searched for its value.
+                if (seg == 1 && row != 0) {
+                    return R"({"other":2})";
+                }
+                return marker_document;
             }
             if (row == 0) {
                 // The next segment materializes our sparse path using a different type.
@@ -881,8 +893,9 @@ protected:
         ASSERT_EQ(Status::OK(), beta->_wait_flying_segcompaction());
         EXPECT_EQ(beta->_num_segment, segment_rows.size());
         EXPECT_EQ(beta->_num_ready_segments, blocked_segment);
-        EXPECT_EQ(beta->_segcompacted_point, early_rename ? 3 : 0);
-        EXPECT_EQ(beta->_num_segcompacted, early_rename ? 1 : 0);
+        const bool merged_prefix = early_rename || blocked_segment == 3;
+        EXPECT_EQ(beta->_segcompacted_point, merged_prefix ? 3 : 0);
+        EXPECT_EQ(beta->_num_segcompacted, merged_prefix ? 1 : 0);
         auto source_path =
                 local_segment_path(ctx.tablet_path, ctx.rowset_id.to_string(), blocked_segment);
         EXPECT_TRUE(std::filesystem::exists(source_path));
@@ -1090,12 +1103,17 @@ protected:
         const bool compact = test.global_enabled && test.writer_enabled;
         std::map<int, std::string> expected;
         std::vector<std::string> source_index_cache_keys;
+        std::vector<std::string> old_v1_paths;
         std::vector<std::string> renamed_index_cache_keys;
         // BE_TEST limits the cache to two entries. Pin the seeded entries so
         // absence after rename proves invalidation rather than LRU eviction.
         std::vector<InvertedIndexCacheHandle> pinned_searchers;
         auto segment_path = [&](int seg) {
             return local_segment_path(lTestDir, writer_context.rowset_id.to_string(), seg);
+        };
+        auto index_path = [&](int seg) {
+            return InvertedIndexDescriptor::get_index_file_path_v2(
+                    InvertedIndexDescriptor::get_index_file_path_prefix(segment_path(seg)));
         };
         auto index_cache_key = [&](int seg, int64_t id, const std::string& suffix) {
             return InvertedIndexDescriptor::get_index_file_cache_key(
@@ -1133,6 +1151,9 @@ protected:
                     }
                     if (seg % 2 != 0 || row == 0) {
                         value += fmt::format(R"(,"hot":{})", key + 100);
+                    }
+                    if (test.values_index && key == 1) {
+                        value += R"(,"token":"zebra")";
                     }
                     if (row == 1) {
                         value += R"(,"nested":{"leaf":"value"},"array":[1,null,3])";
@@ -1195,13 +1216,31 @@ protected:
                         EXPECT_TRUE(InvertedIndexSearcherCache::instance()->lookup(
                                 InvertedIndexSearcherCache::CacheKey(key), &handle));
                         source_index_cache_keys.push_back(key);
+                        pinned_searchers.push_back(std::move(handle));
+                        // Segment zero is reused for the output, segment one must disappear.
+                        if (source == 1 && test.index_format == InvertedIndexStorageFormatPB::V1) {
+                            for (const auto& [id, suffix] :
+                                 beta_writer->_idx_files.get_index_ids(source)) {
+                                auto path = InvertedIndexDescriptor::get_index_file_path_v1(
+                                        InvertedIndexDescriptor::get_index_file_path_prefix(
+                                                segment_path(source)),
+                                        id, suffix);
+                                ASSERT_TRUE(std::filesystem::exists(path)) << path;
+                                old_v1_paths.push_back(path);
+                            }
+                            ASSERT_FALSE(old_v1_paths.empty());
+                        }
                     }
                 }
             }
-            if (seg == 3 && compact && test.segment_rows[0] == 12) {
+            if (seg == 3 && compact && test.segment_rows[0] == 12 &&
+                test.compacted_rows != test.segment_rows) {
                 EXPECT_EQ(beta_writer->_segcompacted_point, 3);
                 EXPECT_EQ(beta_writer->_num_segcompacted, 1);
                 expect_cache_absent(source_index_cache_keys);
+                for (const auto& path : old_v1_paths) {
+                    EXPECT_FALSE(std::filesystem::exists(path)) << path;
+                }
             }
             if (test.early_rename && seg == 5) {
                 ASSERT_EQ(beta_writer->_segcompacted_point, 3);
@@ -1211,6 +1250,10 @@ protected:
                 for (int source : {3, 4}) {
                     ASSERT_TRUE(std::filesystem::exists(segment_path(source)));
                     if (!test.with_indexes) {
+                        continue;
+                    }
+                    if (test.index_format == InvertedIndexStorageFormatPB::SNII) {
+                        ASSERT_TRUE(std::filesystem::exists(index_path(source)));
                         continue;
                     }
                     auto& writer = beta_writer->index_file_writers().at(source);
@@ -1257,6 +1300,18 @@ protected:
                     segment_v2::SegmentSharedPtr segment;
                     ASSERT_TRUE(beta_writer->_load_noncompacted_segment(segment, target).ok());
                     EXPECT_EQ(segment->num_rows(), test.segment_rows[target + 2]);
+                    if (test.index_format == InvertedIndexStorageFormatPB::SNII) {
+                        EXPECT_FALSE(std::filesystem::exists(index_path(target + 2)));
+                        ASSERT_TRUE(std::filesystem::exists(index_path(target)));
+                        segment_v2::IndexFileReader moved(
+                                io::global_local_filesystem(),
+                                std::string(InvertedIndexDescriptor::get_index_file_path_prefix(
+                                        segment_path(target))),
+                                test.index_format);
+                        ASSERT_TRUE(moved.init().ok());
+                        auto bkd = moved.open_snii_bkd_index(typed_info.indexes[0].get(), nullptr);
+                        ASSERT_TRUE(bkd.has_value()) << bkd.error();
+                    }
                 }
                 expect_cache_absent(renamed_index_cache_keys);
             }
@@ -1308,6 +1363,22 @@ protected:
                     ASSERT_TRUE(values_reader.has_value()) << values_reader.error();
                     EXPECT_EQ(values_reader.value()->stats().doc_count, segment->num_rows());
                     EXPECT_GT(values_reader.value()->stats().indexed_doc_count, 0);
+                    if (segment->id() == 0) {
+                        // The first three inputs interleave as 0,1,2,10,11,12,...
+                        std::vector<uint32_t> hits;
+                        ASSERT_TRUE(snii::query::term_query(**values_reader, "zebra", &hits).ok());
+                        EXPECT_EQ(hits, std::vector<uint32_t> {1});
+                        int64_t key = 11;
+                        std::string encoded;
+                        get_key_coder(FieldType::OLAP_FIELD_TYPE_BIGINT)
+                                ->full_encode_ascending(&key, &encoded);
+                        roaring::Roaring rows;
+                        ASSERT_TRUE((*searcher)
+                                            ->reader->lookup_many({snii::Slice(encoded)}, &rows)
+                                            .ok());
+                        EXPECT_EQ(rows.cardinality(), 1);
+                        EXPECT_TRUE(rows.contains(4));
+                    }
                 }
                 continue;
             }
@@ -1494,6 +1565,10 @@ TEST_F(SegCompactionTest, VariantMowBitmapBeforeMerge) {
     check_variant_mow_bitmap_lifetime(1, BitmapPause::BEFORE_BUILD);
 }
 
+TEST_F(SegCompactionTest, VariantMowPendingTailDoesNotBlockReadyPrefix) {
+    check_variant_mow_bitmap_lifetime(3, BitmapPause::BEFORE_BUILD);
+}
+
 TEST_F(SegCompactionTest, VariantMowBitmapBeforeLargeRename) {
     check_variant_mow_bitmap_lifetime(4, BitmapPause::BEFORE_BUILD, true);
 }
@@ -1520,6 +1595,49 @@ TEST_F(SegCompactionTest, VariantMowBitmapQueuedShutdown) {
 
 TEST_F(SegCompactionTest, VariantMowBitmapCompletionHandoff) {
     check_variant_mow_bitmap_lifetime(-1, BitmapPause::HANDOFF);
+}
+
+TEST_F(SegCompactionTest, VariantValueReaderFailureDiscardsPartialOutput) {
+    auto* sync = SyncPoint::get_instance();
+    const bool was_enabled = sync->get_enable();
+    std::string partial_path;
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "SegcompactionWorker::reader_initialized",
+            [&](auto&& args) {
+                auto* status = try_any_cast<Status*>(args[2]);
+                if (!*try_any_cast<bool*>(args[1]) && status->ok()) {
+                    auto* worker = try_any_cast<SegcompactionWorker*>(args[0]);
+                    partial_path = worker->get_file_writer()->path().string();
+                    EXPECT_TRUE(std::filesystem::exists(partial_path));
+                    *status =
+                            Status::InternalError("injected value reader failure after key group");
+                }
+            },
+            &guard);
+    sync->enable_processing();
+    Defer cleanup {[&] {
+        if (!was_enabled) {
+            sync->disable_processing();
+        }
+    }};
+    // The first group wrote pages, but all original rows and indexes must remain readable.
+    compact_variant_and_read(
+            {.segment_rows = {12, 12, 12, 12}, .compacted_rows = {12, 12, 12, 12}});
+    ASSERT_FALSE(partial_path.empty());
+    EXPECT_FALSE(std::filesystem::exists(partial_path));
+    EXPECT_FALSE(std::filesystem::exists(InvertedIndexDescriptor::get_index_file_path_v2(
+            InvertedIndexDescriptor::get_index_file_path_prefix(partial_path))));
+}
+
+TEST_F(SegCompactionTest, VariantMarkerLikeKeysRemainLogical) {
+    check_variant_sparse_rewrite(DUP_KEYS, 12, 10000, 1,
+                                 R"({"__DORIS_VARIANT_SPARSE__":{"b0":1}})");
+}
+
+TEST_F(SegCompactionTest, VariantMarkerSubstringDoesNotSelectMapStatistics) {
+    check_variant_sparse_rewrite(DUP_KEYS, 12, 10000, 1,
+                                 R"({"metric__DORIS_VARIANT_SPARSE__backup":3})");
 }
 
 TEST_F(SegCompactionTest, VariantMultipleReadBlocks) {
@@ -1582,6 +1700,13 @@ TEST_F(SegCompactionTest, VariantV3Indexes) {
 TEST_F(SegCompactionTest, VariantSniiValuesIndex) {
     compact_variant_and_read(
             {.index_format = InvertedIndexStorageFormatPB::SNII, .values_index = true});
+}
+
+TEST_F(SegCompactionTest, VariantEarlyRenameSnii) {
+    compact_variant_and_read({.index_format = InvertedIndexStorageFormatPB::SNII,
+                              .early_rename = true,
+                              .segment_rows = {12, 12, 12, 112, 12, 112, 12},
+                              .compacted_rows = {36, 112, 12, 112, 12}});
 }
 
 TEST_F(SegCompactionTest, VariantEarlyRenameV3) {
@@ -2341,6 +2466,34 @@ TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
         status = writer->close_inverted_index(&inverted_index_file_size);
         EXPECT_TRUE(status == Status::OK());
         EXPECT_TRUE(inverted_index_file_size == 0);
+    }
+}
+
+TEST_F(SegCompactionTest, DirectLoadCompactionPreservesIndexDeferral) {
+    for (bool defer : {true, false}) {
+        TabletSchemaPB pb;
+        pb.set_keys_type(KeysType::DUP_KEYS);
+        pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V2);
+        pb.set_skip_write_index_on_load(defer);
+        construct_column(pb.add_column(), pb.add_index(), 10000, "scalar_idx", 0, "INT", "value");
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(pb);
+        RowsetWriterContext load;
+        create_rowset_writer_context(schema, &load);
+        load.write_type = DataWriteType::TYPE_DIRECT;
+        auto res = RowsetFactory::create_rowset_writer(*l_engine, load, false);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        auto rowset_writer = std::move(res).value();
+        auto* beta = static_cast<BetaRowsetWriter*>(rowset_writer.get());
+        auto rewrite = load;
+        rewrite.write_type = DataWriteType::TYPE_COMPACTION;
+        std::unique_ptr<segment_v2::VerticalSegmentWriter> writer;
+        ASSERT_TRUE(beta->create_segment_writer_for_segcompaction(&writer, 0, 1, rewrite).ok());
+        segment_v2::ColumnWriterOptions opts;
+        writer->_init_inverted_indexes(schema->column(0), schema, opts);
+        EXPECT_FALSE(opts.is_direct_load);
+        EXPECT_EQ(opts.need_inverted_index, !defer);
+        EXPECT_EQ(opts.inverted_indexes.empty(), defer);
     }
 }
 

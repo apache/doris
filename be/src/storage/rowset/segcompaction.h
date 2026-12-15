@@ -23,6 +23,7 @@
 #include "common/status.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "storage/index/index_file_writer.h"
+#include "storage/iterators.h"
 #include "storage/merger.h"
 #include "storage/segment/segment.h"
 #include "storage/simple_rowid_conversion.h"
@@ -77,10 +78,12 @@ public:
     void init_mem_tracker(const RowsetWriterContext& rowset_writer_context);
 
 private:
+    using SegmentMasks = decltype(StorageReadOptions::delete_bitmap);
     Status _get_segcompaction_reader(SegCompactionCandidatesSharedPtr segments,
-                                     const RowsetWriterContext& ctx, TabletSharedPtr tablet,
-                                     ReadSchemaSPtr read_schema, OlapReaderStatistics& stat,
-                                     RowSourcesBuffer& row_sources_buf, bool is_key,
+                                     const RowsetWriterContext& ctx, SegmentMasks& masks,
+                                     TabletSharedPtr tablet, ReadSchemaSPtr read_schema,
+                                     OlapReaderStatistics& stat, RowSourcesBuffer& row_sources_buf,
+                                     bool is_key,
                                      std::vector<uint32_t>& key_group_cluster_key_idxes,
                                      std::unique_ptr<VerticalBlockReader>* reader);
     Status _delete_original_segments(uint32_t begin, uint32_t end);

@@ -498,7 +498,10 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
         // Handle sparse column reads in flat-leaf compaction.
         const std::string rel = relative_path.get_path();
         // Case 1: single sparse column path
-        if (rel == SPARSE_COLUMN_PATH &&
+        // A promoted scalar path can be named exactly like a bucket. Its value still
+        // needs a sparse lookup in any input segment that has no dense leaf for it.
+        const bool is_map = target_col.type() == FieldType::OLAP_FIELD_TYPE_MAP;
+        if (is_map && rel == SPARSE_COLUMN_PATH &&
             _binary_column_reader->get_type() == BinaryColumnType::SINGLE_SPARSE) {
             plan->kind = ReadKind::SPARSE_MERGE;
             plan->type = DataTypeFactory::instance().create_data_type(target_col);
@@ -509,11 +512,10 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
             return Status::OK();
         }
         // Case 2: bucketized sparse column path: __DORIS_VARIANT_SPARSE__.b{i}
-        if (rel.rfind(std::string(SPARSE_COLUMN_PATH) + ".b", 0) == 0) {
+        if (auto bucket = variant_util::parse_binary_bucket(rel, SPARSE_COLUMN_PATH);
+            is_map && bucket.has_value()) {
             CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE);
-            // parse bucket index
-            uint32_t bucket_index = static_cast<uint32_t>(
-                    atoi(rel.substr(std::string(SPARSE_COLUMN_PATH).size() + 2).c_str()));
+            uint32_t bucket_index = *bucket;
             const auto& reader = _binary_column_reader->select_reader(bucket_index);
             if (!reader) {
                 return Status::NotFound("bucket sparse column reader not found: {}", rel);
@@ -529,10 +531,11 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
         }
 
         // case 3: doc snapshot column
-        if (rel.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
+        if (auto bucket = variant_util::parse_binary_bucket(rel, DOC_VALUE_COLUMN_PATH);
+            target_col.is_variant_type() && target_col.variant_enable_doc_mode() &&
+            bucket.has_value()) {
             CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_DOC_VALUE);
-            size_t bucket = rel.rfind('b');
-            uint32_t bucket_value = static_cast<uint32_t>(std::stoul(rel.substr(bucket + 1)));
+            uint32_t bucket_value = *bucket;
             plan->kind = ReadKind::DOC_COMPACT;
             plan->type = DataTypeFactory::instance().create_data_type(target_col);
             plan->binary_column_reader = _binary_column_reader->select_reader(bucket_value);
