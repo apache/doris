@@ -75,7 +75,7 @@ export HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL:-4}"
 export START_CLEANUP_ON_FAILURE="${START_CLEANUP_ON_FAILURE:-1}"
 export HIVE_MODE="${HIVE_MODE:-refresh}"
 export HIVE_MODULES="${HIVE_MODULES:-all}"
-HIVE_SHARED_ID="doris-shared"
+HIVE_SHARED_ID="${HIVE_SHARED_ID:-doris-shared}"
 : "${HIVE_BASELINE_VERSION:?HIVE_BASELINE_VERSION must be set in custom_settings.env}"
 : "${HIVE_BASELINE_TARBALL_CACHE:?HIVE_BASELINE_TARBALL_CACHE must be set in custom_settings.env}"
 
@@ -492,8 +492,8 @@ ensure_juicefs_meta_database() {
         fi
 
         pg_candidates=(
-            "hive3-metastore-postgresql"
-            "hive2-metastore-postgresql"
+            "${CONTAINER_UID}hive3-metastore-postgresql"
+            "${CONTAINER_UID}hive2-metastore-postgresql"
             "${CONTAINER_UID}postgres"
             "postgres"
         )
@@ -1144,9 +1144,12 @@ ensure_hive_volumes() {
 
 reset_hive_volumes() {
     local prefix="$1"
-    local suffix
+    local suffix volumes
+    volumes="$(docker_cli volume ls --format '{{.Name}}')" || return 1
     for suffix in "${HIVE_VOLUME_SUFFIXES[@]}"; do
-        docker_cli volume rm -f "${prefix}-${suffix}" >/dev/null 2>&1 || true
+        if grep -Fxq -- "${prefix}-${suffix}" <<<"${volumes}"; then
+            docker_cli volume rm "${prefix}-${suffix}" >/dev/null || return 1
+        fi
     done
 }
 
@@ -1288,11 +1291,6 @@ hive_settings_env_for() {
     echo "${ROOT}/docker-compose/hive/hive-${hive_version#hive}x_settings.env"
 }
 
-hive_metastore_container_for() {
-    local hive_version="$1"
-    echo "${hive_version}-metastore"
-}
-
 ensure_hosts_alias() {
     local alias_name="$1"
     local alias_ip="$2"
@@ -1339,13 +1337,9 @@ hive_compose_cmd() {
 exec_hive_script() {
     local hive_version="$1"
     local script_name="$2"
-    local metastore_container
 
-    metastore_container="$(hive_metastore_container_for "${hive_version}")"
-    # -i: forward SIGINT/SIGTERM into container so Ctrl+C kills the in-container script
-    #     instead of leaving an orphan that keeps mutating state.
     # stdbuf -oL -eL: line-buffer output so progress reaches the host log in real time.
-    docker_cli exec -i \
+    hive_compose_cmd "${hive_version}" exec -T \
         -e HIVE_BOOTSTRAP_GROUPS="${HIVE_BOOTSTRAP_GROUPS}" \
         -e LOAD_PARALLEL="${LOAD_PARALLEL}" \
         -e HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL}" \
@@ -1355,7 +1349,7 @@ exec_hive_script() {
         -e HS_PORT="${HS_PORT}" \
         -e DORIS_HS2_URL="jdbc:hive2://localhost:${HS_PORT}/default" \
         -e HIVE_DEBUG="${HIVE_DEBUG:-0}" \
-        "${metastore_container}" \
+        hive-metastore \
         stdbuf -oL -eL bash --noprofile --norc "/mnt/scripts/${script_name}"
 }
 
@@ -1419,7 +1413,7 @@ start_hive_stack() {
     # fast: keep existing volumes and only restore the baseline when they are empty.
     if [[ "${HIVE_MODE}" == "rebuild" || "${HIVE_MODE}" == "refresh" ]]; then
         render_hive_compose "${hive_version}"
-        hive_compose_cmd "${hive_version}" down || true
+        hive_compose_cmd "${hive_version}" down
         reset_hive_volumes "${volume_prefix}"
     fi
 
