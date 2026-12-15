@@ -1038,7 +1038,8 @@ suite("test_bitmap_function") {
     // AQ== is truncated, CQoL has an unknown type code, !!!! is not base64, abc has a
     // length that is not a multiple of 4. AAAA is a complete empty bitmap followed by
     // extra bytes, so it is a non-NULL empty bitmap. Row 8 is a SET payload whose two
-    // values are equal, which the parser rejects.
+    // values are equal, which the parser rejects. Row 9 is a complete roaring payload
+    // with two containers under key 0; row 10 is the same layout with keys 0 and 1.
     sql """ drop table if exists test_bitmap_from_base64_invalid """
     sql """
         CREATE TABLE test_bitmap_from_base64_invalid (
@@ -1057,7 +1058,9 @@ suite("test_bitmap_function") {
             (5, 'AAAA'),
             (6, 'abc'),
             (7, 'AwAAAAABAAAA'),
-            (8, 'BQIHAAAAAAAAAAcAAAAAAAAA');
+            (8, 'BQIHAAAAAAAAAAcAAAAAAAAA'),
+            (9, 'AjowAAACAAAAAAAAAAAAAAAYAAAAGgAAAAEAAgA='),
+            (10, 'AjowAAACAAAAAAAAAAEAAAAYAAAAGgAAAAEAAgA=');
     """
     qt_sql_bitmap_from_base64_invalid """
         select k,
@@ -1066,6 +1069,23 @@ suite("test_bitmap_function") {
                bitmap_to_string(bitmap_from_base64(v))
         from test_bitmap_from_base64_invalid order by k;
     """
+
+    // Literal arguments reach BE as constant columns, or are folded on BE before planning
+    // when enable_fold_constant_by_be is on. Both must match the table results above.
+    def bitmapFromBase64ConstSql = """
+        select bitmap_from_base64('') is null,
+               bitmap_from_base64('AQ==') is null,
+               bitmap_from_base64('CQoL') is null,
+               bitmap_from_base64('!!!!') is null,
+               bitmap_count(bitmap_from_base64('AAAA')),
+               bitmap_to_string(bitmap_from_base64('AXKHJwM=')),
+               bitmap_from_base64('AjowAAACAAAAAAAAAAAAAAAYAAAAGgAAAAEAAgA=') is null;
+    """
+    sql """ set enable_fold_constant_by_be = false """
+    qt_sql_bitmap_from_base64_const bitmapFromBase64ConstSql
+    sql """ set enable_fold_constant_by_be = true """
+    qt_sql_bitmap_from_base64_const_fold_by_be bitmapFromBase64ConstSql
+    sql """ set enable_fold_constant_by_be = false """
 
     // Every selected row is NULL. A literal NULL would be folded on FE and never reach BE.
     qt_sql_bitmap_from_base64_all_null """

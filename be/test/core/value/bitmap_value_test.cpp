@@ -33,6 +33,8 @@
 #include "testutil/test_config.h"
 #include "util/bitmap_intersect.h"
 #include "util/coding.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -2118,5 +2120,218 @@ TEST(BitmapValueTest, deserialize_with_size_limit) {
             check_round_trip(BitmapValue(bits64));
         }
     }
+}
+
+static void put_fixed16_le(std::string* dst, uint16_t val) {
+    uint8_t buf[sizeof(val)];
+    encode_fixed16_le(buf, val);
+    dst->append(reinterpret_cast<char*>(buf), sizeof(buf));
+}
+
+// The portable roaring layout without run containers: cookie, container count, a
+// (key, cardinality - 1) pair and an offset per container, then each array container.
+static std::string portable_roaring(
+        const std::vector<std::pair<uint16_t, std::vector<uint16_t>>>& containers) {
+    std::string out;
+    put_fixed32_le(&out, roaring::internal::SERIAL_COOKIE_NO_RUNCONTAINER);
+    put_fixed32_le(&out, static_cast<uint32_t>(containers.size()));
+    for (const auto& [key, values] : containers) {
+        put_fixed16_le(&out, key);
+        put_fixed16_le(&out, static_cast<uint16_t>(values.size() - 1));
+    }
+    auto offset = static_cast<uint32_t>(out.size() + sizeof(uint32_t) * containers.size());
+    for (const auto& container : containers) {
+        put_fixed32_le(&out, offset);
+        offset += static_cast<uint32_t>(sizeof(uint16_t) * container.second.size());
+    }
+    for (const auto& container : containers) {
+        for (uint16_t value : container.second) {
+            put_fixed16_le(&out, value);
+        }
+    }
+    return out;
+}
+
+// One run container under key 0: cookie with the container count, the run-container
+// bitmap, (key, cardinality - 1), then the run count and (start, length - 1) pairs. Fewer
+// than four containers carry no offsets.
+static std::string portable_run_roaring(uint32_t cardinality,
+                                        const std::vector<std::pair<uint16_t, uint16_t>>& runs) {
+    std::string out;
+    put_fixed32_le(&out, roaring::internal::SERIAL_COOKIE);
+    out.push_back('\x01');
+    put_fixed16_le(&out, 0);
+    put_fixed16_le(&out, static_cast<uint16_t>(cardinality - 1));
+    put_fixed16_le(&out, static_cast<uint16_t>(runs.size()));
+    for (const auto& [start, length] : runs) {
+        put_fixed16_le(&out, start);
+        put_fixed16_le(&out, length);
+    }
+    return out;
+}
+
+// One bitset container under key 0 whose header claims `cardinality` values while
+// values 0 to bits - 1 are set.
+static std::string portable_bitset_roaring(uint32_t cardinality, uint32_t bits) {
+    std::string out;
+    put_fixed32_le(&out, roaring::internal::SERIAL_COOKIE_NO_RUNCONTAINER);
+    put_fixed32_le(&out, 1);
+    put_fixed16_le(&out, 0);
+    put_fixed16_le(&out, static_cast<uint16_t>(cardinality - 1));
+    put_fixed32_le(&out, static_cast<uint32_t>(out.size() + sizeof(uint32_t)));
+    std::vector<uint64_t> words(1024, 0);
+    for (uint32_t v = 0; v < bits; ++v) {
+        words[v / 64] |= uint64_t(1) << (v % 64);
+    }
+    for (uint64_t word : words) {
+        put_fixed64_le(&out, word);
+    }
+    return out;
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_rejects_inconsistent_roaring) {
+    auto decode = [](const std::string& payload, bool* ok) {
+        BitmapValue decoded;
+        *ok = decoded.deserialize(payload.data(), payload.size());
+        return decoded.to_string();
+    };
+    auto bitmap32 = [](const std::string& portable) {
+        return std::string(1, BitmapTypeCode::BITMAP32) + portable;
+    };
+    auto bitmap64 = [](const std::vector<std::pair<uint32_t, std::string>>& entries) {
+        // The map size is a varint, and a varint below 128 is one byte.
+        std::string out(1, BitmapTypeCode::BITMAP64);
+        out.push_back(static_cast<char>(entries.size()));
+        for (const auto& [key, portable] : entries) {
+            put_fixed32_le(&out, key);
+            out.append(portable);
+        }
+        return out;
+    };
+    bool ok = false;
+
+    // Each rejected payload has every byte the layout asks for, and differs from the
+    // accepted one only in a key or in the order of values.
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {1}}, {1, {2}}})), &ok), "1,65538");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {1}}, {0, {2}}})), &ok), "");
+    EXPECT_FALSE(ok);
+
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {3, 5}}})), &ok), "3,5");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(bitmap32(portable_roaring({{0, {5, 3}}})), &ok), "");
+    EXPECT_FALSE(ok);
+
+    const std::string one = portable_roaring({{0, {1}}});
+    const std::string two = portable_roaring({{0, {2}}});
+    EXPECT_EQ(decode(bitmap64({{0, one}, {1, two}}), &ok), "1,4294967298");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(bitmap64({{0, one}, {0, two}}), &ok), "");
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(decode(bitmap64({{1, one}, {0, two}}), &ok), "");
+    EXPECT_FALSE(ok);
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_checks_run_and_bitset_containers) {
+    auto decode = [](const std::string& portable, bool* ok,
+                     uint8_t type = BitmapTypeCode::BITMAP32) {
+        std::string payload(1, static_cast<char>(type));
+        if (type == BitmapTypeCode::BITMAP32_V2) {
+            payload.push_back('\x02');
+        }
+        payload.append(portable);
+        BitmapValue decoded;
+        *ok = decoded.deserialize(payload.data(), payload.size());
+        return decoded;
+    };
+    bool ok = false;
+
+    EXPECT_EQ(decode(portable_run_roaring(2, {{1, 0}, {3, 0}}), &ok).to_string(), "1,3");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(portable_run_roaring(5, {{1, 4}}), &ok).to_string(), "1,2,3,4,5");
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(decode(portable_run_roaring(65536, {{0, 65535}}), &ok).cardinality(), 65536);
+    EXPECT_TRUE(ok);
+
+    // No runs, overlapping runs, runs out of order, a run past 65535, and runs that touch
+    // instead of being one run, which writers such as CRoaring never emit.
+    for (const auto& runs :
+         std::vector<std::vector<std::pair<uint16_t, uint16_t>>> {{},
+                                                                  {{1, 2}, {3, 0}},
+                                                                  {{5, 0}, {1, 0}},
+                                                                  {{65535, 1}},
+                                                                  {{1, 2}, {4, 1}},
+                                                                  {{65534, 0}, {65535, 0}}}) {
+        EXPECT_TRUE(decode(portable_run_roaring(1, runs), &ok).empty());
+        EXPECT_FALSE(ok);
+    }
+
+    EXPECT_EQ(decode(portable_bitset_roaring(4097, 4097), &ok).cardinality(), 4097);
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(decode(portable_bitset_roaring(4097, 4096), &ok).empty());
+    EXPECT_FALSE(ok);
+
+    // The V2 layout reads the same portable bytes after its tag.
+    const uint8_t v2 = BitmapTypeCode::BITMAP32_V2;
+    EXPECT_EQ(decode(portable_roaring({{0, {1}}, {1, {2}}}), &ok, v2).to_string(), "1,65538");
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(decode(portable_roaring({{0, {1}}, {0, {2}}}), &ok, v2).empty());
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(decode(portable_run_roaring(1, {}), &ok, v2).empty());
+    EXPECT_FALSE(ok);
+}
+
+// The container checks on the bounded path must accept everything BitmapValue writes.
+TEST(BitmapValueTest, deserialize_with_size_limit_accepts_written_containers) {
+    std::vector<uint64_t> bits32;
+    for (uint64_t i = 0; i < 10000; ++i) {
+        bits32.push_back(i);             // a run container after runOptimize
+        bits32.push_back(65536 + 2 * i); // a bitset container
+    }
+    for (uint64_t key = 2; key < 6; ++key) {
+        bits32.push_back(key * 65536 + 7); // array containers, six containers in all
+    }
+    std::vector<uint64_t> bits64 = bits32;
+    for (uint64_t value : bits32) {
+        bits64.push_back(value + (uint64_t(1) << 32));
+    }
+
+    for (int16_t version : {int16_t(1), int16_t(2)}) {
+        test::set_config(config::bitmap_serialize_version, version);
+        for (const auto* bits : {&bits32, &bits64}) {
+            BitmapValue bitmap(*bits);
+            std::string buf(bitmap.getSizeInBytes(), '\0');
+            bitmap.write_to(buf.data());
+            BitmapValue decoded;
+            EXPECT_TRUE(decoded.deserialize(buf.data(), buf.size())) << "version=" << version;
+            EXPECT_EQ(decoded.cardinality(), bits->size());
+            EXPECT_EQ(decoded.to_string(), bitmap.to_string());
+        }
+    }
+}
+
+TEST(BitmapValueTest, deserialize_with_size_limit_reports_allocation_failure) {
+    const std::string payload =
+            std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}});
+    const std::string truncated = payload.substr(0, payload.size() - 1);
+
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read_roaring.alloc_failed");
+    Defer cleanup {
+            [] { DebugPoints::instance()->remove("Roaring64Map.read_roaring.alloc_failed"); }};
+
+    BitmapValue decoded;
+    try {
+        static_cast<void>(decoded.deserialize(payload.data(), payload.size()));
+        ADD_FAILURE() << "a well-formed payload that fails to load must throw";
+    } catch (const Exception& e) {
+        EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+    }
+    EXPECT_TRUE(decoded.empty());
+    // A malformed payload stays a parse failure.
+    EXPECT_FALSE(decoded.deserialize(truncated.data(), truncated.size()));
+    // The unbounded reader, used for stored bitmaps, does not take this path.
+    EXPECT_TRUE(decoded.deserialize(payload.data()));
+    EXPECT_EQ(decoded.to_string(), "1");
 }
 } // namespace doris

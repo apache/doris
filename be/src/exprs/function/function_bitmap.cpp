@@ -1231,6 +1231,13 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
+        if (block.get_by_position(arguments[0]).column->only_null()) {
+            auto& result_column = block.get_by_position(result);
+            result_column.column =
+                    result_column.type->create_column_const(input_rows_count, Field());
+            return Status::OK();
+        }
+
         auto res_null_map = ColumnUInt8::create(input_rows_count, 0);
         auto res_data_column = ColumnBitmap::create();
         auto& null_map = res_null_map->get_data();
@@ -1238,25 +1245,20 @@ public:
 
         const ColumnPtr argument_column =
                 block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
-        if (argument_column->only_null()) {
-            res.resize(input_rows_count);
-            std::fill(null_map.begin(), null_map.end(), 1);
-        } else {
-            const IColumn* nested_column = argument_column.get();
-            const NullMap* input_null_map = nullptr;
-            if (const auto* nullable = check_and_get_column<ColumnNullable>(*argument_column)) {
-                input_null_map = &nullable->get_null_map_data();
-                nested_column = &nullable->get_nested_column();
-            }
-            const auto* str_column = check_and_get_column<ColumnString>(*nested_column);
-            if (str_column == nullptr) {
-                return Status::RuntimeError("Illegal column {} of argument of function {}",
-                                            argument_column->get_name(), get_name());
-            }
-            RETURN_IF_ERROR(BitmapFromBase64::vector(str_column->get_chars(),
-                                                     str_column->get_offsets(), res, null_map,
-                                                     input_rows_count, input_null_map));
+        const IColumn* nested_column = argument_column.get();
+        const NullMap* input_null_map = nullptr;
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(*argument_column)) {
+            input_null_map = &nullable->get_null_map_data();
+            nested_column = &nullable->get_nested_column();
         }
+        const auto* str_column = check_and_get_column<ColumnString>(*nested_column);
+        if (str_column == nullptr) {
+            return Status::RuntimeError("Illegal column {} of argument of function {}",
+                                        argument_column->get_name(), get_name());
+        }
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
+                BitmapFromBase64::vector(str_column->get_chars(), str_column->get_offsets(), res,
+                                         null_map, input_rows_count, input_null_map));
         block.get_by_position(result).column =
                 ColumnNullable::create(std::move(res_data_column), std::move(res_null_map));
         return Status::OK();

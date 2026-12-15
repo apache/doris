@@ -48,6 +48,7 @@
 #include "core/pod_array.h"
 #include "core/pod_array_fwd.h"
 #include "util/coding.h"
+#include "util/debug_points.h"
 namespace doris {
 
 // serialized bitmap := TypeCode(1), Payload
@@ -798,7 +799,9 @@ public:
      * This function is unsafe in the sense that if you provide bad data,
      * many bytes could be read, possibly causing a buffer overflow, unless
      * `max_bytes` is set to the size of `buf`. With `max_bytes` set, a payload
-     * that does not fit throws std::runtime_error instead of reading past it.
+     * that does not fit, or whose keys or containers are inconsistent, throws
+     * std::runtime_error instead of returning a bitmap, and a failure to allocate a
+     * well-formed payload throws Exception(MEM_ALLOC_FAILED).
      */
     static Roaring64Map read(const char* buf, size_t* bytes_read = nullptr,
                              size_t max_bytes = std::numeric_limits<size_t>::max()) {
@@ -807,13 +810,15 @@ public:
         if (max_bytes == 0) [[unlikely]] {
             throw std::runtime_error("empty roaring bitmap buffer");
         }
+        const bool strict = max_bytes != std::numeric_limits<size_t>::max();
 
         bool is_v1 = BitmapTypeCode::BITMAP32 == *buf || BitmapTypeCode::BITMAP64 == *buf;
         bool is_bitmap32 = BitmapTypeCode::BITMAP32 == *buf || BitmapTypeCode::BITMAP32_V2 == *buf;
         bool is_bitmap64 = BitmapTypeCode::BITMAP64 == *buf || BitmapTypeCode::BITMAP64_V2 == *buf;
         if (is_bitmap32) {
             size_t roaring_bytes = 0;
-            roaring::Roaring read = read_roaring(buf + 1, is_v1, &roaring_bytes, max_bytes - 1);
+            roaring::Roaring read =
+                    read_roaring(buf + 1, is_v1, &roaring_bytes, max_bytes - 1, strict);
             if (bytes_read != nullptr) {
                 *bytes_read = 1 + roaring_bytes;
             }
@@ -841,9 +846,14 @@ public:
             // get map key
             uint32_t key = decode_fixed32_le(reinterpret_cast<const uint8_t*>(buf));
             buf += sizeof(uint32_t);
+            // emplaceOrInsert keeps the first of two equal keys, which silently drops values.
+            if (strict && lcv > 0 && key <= result.roarings.rbegin()->first) [[unlikely]] {
+                throw std::runtime_error("roaring64 map keys are not strictly increasing");
+            }
             // read map value Roaring
             size_t roaring_bytes = 0;
-            roaring::Roaring read_var = read_roaring(buf, is_v1, &roaring_bytes, remaining());
+            roaring::Roaring read_var =
+                    read_roaring(buf, is_v1, &roaring_bytes, remaining(), strict);
             // forward buffer past the last Roaring Bitmap
             buf += roaring_bytes;
             result.emplaceOrInsert(key, std::move(read_var));
@@ -1021,8 +1031,30 @@ private:
         return bitmap;
     }
 
+    // CRoaring's validator accepts a run container with no runs, which leaves a key with
+    // no values: the bitmap is empty but reports itself non-empty and a minimum of 0.
+    static void reject_empty_run_containers(const roaring::Roaring& r) {
+        const auto& ra = r.roaring.high_low_container;
+        for (int32_t i = 0; i < ra.size; ++i) {
+            if (ra.typecodes[i] == RUN_CONTAINER_TYPE &&
+                static_cast<const roaring::internal::run_container_t*>(ra.containers[i])->n_runs ==
+                        0) [[unlikely]] {
+                throw std::runtime_error("run container has no runs");
+            }
+        }
+    }
+
+    [[noreturn]] static void throw_roaring_alloc_failed() {
+        throw Exception(ErrorCode::MEM_ALLOC_FAILED, "failed to allocate roaring bitmap");
+    }
+
+    // `strict` is set when the caller bounds the read by the bytes it has. Then a
+    // well-formed payload that fails to load can only be an allocation failure, and a
+    // loaded portable bitmap must pass CRoaring's own consistency check, which the
+    // portable reader does not run.
     static roaring::Roaring read_roaring(const char* buf, bool is_v1, size_t* bytes_read,
-                                         size_t max_bytes = std::numeric_limits<size_t>::max()) {
+                                         size_t max_bytes = std::numeric_limits<size_t>::max(),
+                                         bool strict = false) {
         if (!is_v1) {
             // CRoaring native (v2) layout:
             //   tag=1 (flat array): [ 1(1B) | card(4B) | uint32[card] ]
@@ -1041,19 +1073,49 @@ private:
                     throw std::runtime_error("truncated native roaring bitmap");
                 }
                 *bytes_read = 1 + sizeof(uint32_t) + static_cast<size_t>(card) * sizeof(uint32_t);
-                return roaring::Roaring::read(buf, false);
+                if (!strict) {
+                    return roaring::Roaring::read(buf, false);
+                }
+                // The length is checked, so a null bitmap from CRoaring means allocation failed.
+                try {
+                    return roaring::Roaring::read(buf, false);
+                } catch (const std::runtime_error&) {
+                    throw_roaring_alloc_failed();
+                }
             }
             if (tag != 2) [[unlikely]] {
                 throw std::runtime_error("invalid native roaring serialization tag");
             }
         }
         const char* portable_buf = is_v1 ? buf : buf + 1;
+        const size_t portable_max_bytes = is_v1 ? max_bytes : max_bytes - 1;
+        // CRoaring returns false both for malformed bytes and for a failed allocation.
+        // The size check reads the same layout without allocating, so in strict mode a
+        // failure after it passes is an allocation failure.
+        if (strict && roaring::internal::ra_portable_deserialize_size(
+                              portable_buf, portable_max_bytes) == 0) [[unlikely]] {
+            throw std::runtime_error("malformed portable roaring bitmap");
+        }
         roaring::Roaring r;
         size_t readbytes = 0;
-        if (!roaring::internal::ra_portable_deserialize(&r.roaring.high_low_container, portable_buf,
-                                                        is_v1 ? max_bytes : max_bytes - 1,
-                                                        &readbytes)) {
+        bool simulate_alloc_failure = false;
+        DBUG_EXECUTE_IF("Roaring64Map.read_roaring.alloc_failed",
+                        { simulate_alloc_failure = strict; });
+        if (simulate_alloc_failure ||
+            !roaring::internal::ra_portable_deserialize(&r.roaring.high_low_container, portable_buf,
+                                                        portable_max_bytes, &readbytes)) {
+            if (strict) {
+                throw_roaring_alloc_failed();
+            }
             throw std::runtime_error("failed to deserialize portable roaring bitmap");
+        }
+        if (strict) {
+            reject_empty_run_containers(r);
+            const char* reason = nullptr;
+            if (!roaring::api::roaring_bitmap_internal_validate(&r.roaring, &reason)) [[unlikely]] {
+                throw std::runtime_error(
+                        fmt::format("invalid portable roaring bitmap: {}", reason));
+            }
         }
         *bytes_read = (is_v1 ? 0 : 1) + readbytes;
         return r;
@@ -2535,13 +2597,20 @@ public:
     // Deserialize the first bitmap value from `src`, where `size` is the number of
     // bytes available to the reader. Never reads past `size`. Bytes left after a
     // complete bitmap are ignored. Returns false and leaves an empty bitmap if the
-    // payload is malformed, has an unknown type code, or is truncated.
+    // payload is malformed, has an unknown type code, is truncated, or holds
+    // inconsistent roaring keys or containers. Throws Exception(MEM_ALLOC_FAILED) if
+    // a well-formed payload cannot be allocated.
     bool deserialize(const char* src, size_t size) {
         try {
             if (_deserialize(src, nullptr, size)) {
                 return true;
             }
         } catch (const Exception& e) {
+            // The SET readers report a bad count or a repeated value as INTERNAL_ERROR.
+            if (e.code() != ErrorCode::INTERNAL_ERROR) {
+                reset();
+                throw;
+            }
             VLOG_DEBUG << "Decode bitmap failed, " << e.what();
         }
         reset();
@@ -2608,7 +2677,11 @@ private:
                 _bitmap = std::make_shared<detail::Roaring64Map>(
                         detail::Roaring64Map::read(src, bytes_read, max_bytes));
             } catch (const std::runtime_error& e) {
-                LOG(ERROR) << "Decode roaring bitmap failed, " << e.what();
+                if (max_bytes == std::numeric_limits<size_t>::max()) {
+                    LOG(ERROR) << "Decode roaring bitmap failed, " << e.what();
+                } else {
+                    VLOG_DEBUG << "Decode roaring bitmap failed, " << e.what();
+                }
                 return false;
             }
             break;
@@ -2671,9 +2744,13 @@ private:
             break;
         }
         default:
-            LOG(ERROR) << "BitmapTypeCode invalid, should between: " << BitmapTypeCode::EMPTY
-                       << " and " << BitmapTypeCode::BITMAP64 << " actual is "
-                       << static_cast<int>(*src);
+            if (max_bytes == std::numeric_limits<size_t>::max()) {
+                LOG(ERROR) << "BitmapTypeCode invalid, should between: " << BitmapTypeCode::EMPTY
+                           << " and " << BitmapTypeCode::BITMAP64 << " actual is "
+                           << static_cast<int>(*src);
+            } else {
+                VLOG_DEBUG << "BitmapTypeCode invalid, actual is " << static_cast<int>(*src);
+            }
             return false;
         }
         return true;

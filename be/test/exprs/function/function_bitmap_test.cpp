@@ -43,6 +43,8 @@
 #include "exprs/function_context.h"
 #include "testutil/function_utils.h"
 #include "testutil/test_config.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -365,6 +367,34 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
                             {{bitmap32_base64_1}, &bitmap32_1}};
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
+    {
+        // Complete BITMAP32 payloads whose roaring contents are inconsistent: two
+        // containers with key 0, and one array container holding 5 before 3. With
+        // keys 0 and 1 the same layout decodes to 1 and 65538.
+        BitmapValue distinct_keys({1, 65538});
+        DataSet data_set = {
+                {{std::string("AjowAAACAAAAAAAAAAAAAAAYAAAAGgAAAAEAAgA=")}, Null()},
+                {{std::string("AjowAAABAAAAAAABABAAAAAFAAMA")}, Null()},
+                {{std::string("AjowAAACAAAAAAAAAAEAAAAYAAAAGgAAAAEAAgA=")}, &distinct_keys}};
+        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
+    }
+}
+
+TEST(function_bitmap_test, function_bitmap_from_base64_allocation_failure) {
+    // A well-formed roaring payload that cannot be loaded fails the query instead of
+    // returning NULL for a value that is valid.
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("Roaring64Map.read_roaring.alloc_failed");
+    Defer cleanup {
+            [] { DebugPoints::instance()->remove("Roaring64Map.read_roaring.alloc_failed"); }};
+
+    InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR};
+    BitmapValue distinct_keys({1, 65538});
+    DataSet data_set = {
+            {{std::string("AjowAAACAAAAAAAAAAEAAAAYAAAAGgAAAAEAAgA=")}, &distinct_keys}};
+    Status st = check_function<DataTypeBitMap, true>("bitmap_from_base64", input_types, data_set,
+                                                     -1, -1, true);
+    EXPECT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
 }
 
 TEST(function_bitmap_test, function_bitmap_from_base64_skips_masked_rows) {
@@ -431,6 +461,36 @@ TEST(function_bitmap_test, function_bitmap_from_base64_constant_null) {
     EXPECT_TRUE(result.is_null_at(0));
     EXPECT_TRUE(result.is_null_at(1));
     EXPECT_TRUE(result.is_null_at(2));
+}
+
+TEST(function_bitmap_test, function_bitmap_from_base64_all_null_rows) {
+    // A column whose rows are all NULL, though not a constant, returns one constant NULL
+    // rather than a bitmap per row.
+    auto nested = ColumnString::create();
+    auto input_null_map = ColumnUInt8::create();
+    for (const std::string value : {"AXKHJwM=", "AQ==", ""}) {
+        nested->insert_data(value.data(), value.size());
+        input_null_map->insert_value(1);
+    }
+    auto input_type = make_nullable(std::make_shared<DataTypeString>());
+    auto result_type = make_nullable(std::make_shared<DataTypeBitMap>());
+    Block block({{ColumnNullable::create(std::move(nested), std::move(input_null_map)), input_type,
+                  "input"},
+                 {nullptr, result_type, "result"}});
+
+    auto function = SimpleFunctionFactory::instance().get_function(
+            "bitmap_from_base64", {block.get_by_position(0)}, result_type);
+    ASSERT_NE(function, nullptr);
+    FunctionUtils utils(result_type, {input_type}, false);
+    auto* context = utils.get_fn_ctx();
+    ASSERT_TRUE(function->execute(context, block, {0}, 1, 3).ok());
+
+    const ColumnPtr& column = block.get_by_position(1).column;
+    ASSERT_TRUE(is_column_const(*column));
+    ASSERT_EQ(column->size(), 3);
+    for (size_t i = 0; i < column->size(); ++i) {
+        EXPECT_TRUE(column->is_null_at(i));
+    }
 }
 
 TEST(function_bitmap_test, function_bitmap_and_count) {
