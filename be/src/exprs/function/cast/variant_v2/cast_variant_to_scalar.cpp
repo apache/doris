@@ -45,6 +45,7 @@
 #include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_uuid.h"
+#include "core/data_type_serde/complex_type_deserialize_util.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
 #include "core/value/vdatetime_value.h"
@@ -480,6 +481,25 @@ Status execute_typed_cast(RuntimeState* state, const ColumnPtr& source,
                                           output);
 }
 
+// Old mixed batches accepted ["'2024-02-29'"]. STRING CAST strips one quote pair
+// per element, so blank the redundant inner quotes without moving any token boundaries.
+void unwrap_date_literals(std::string& buffer, StringRef text, size_t depth) {
+    if (text.size < 2 || text.front() != '[' || text.back() != ']') {
+        return; // Leave malformed arrays to the regular STRING CAST.
+    }
+    auto body = text.substring(1, text.size - 2);
+    for (const auto& part :
+         ComplexTypeDeserializeUtil::split_by_delimiter(body, [](char c) { return c == ','; })) {
+        const auto token = part.element.to_string_view();
+        if (depth > 1) {
+            unwrap_date_literals(buffer, part.element.trim_quote(), depth - 1);
+        } else if (token.starts_with("\"'") && token.ends_with("'\"")) {
+            const auto start = token.data() - buffer.data();
+            buffer[start + 1] = buffer[start + token.size() - 2] = ' ';
+        }
+    }
+}
+
 } // namespace
 
 bool is_supported_scalar_source(const DataTypePtr& type) {
@@ -556,16 +576,29 @@ Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> val
                             const DataTypePtr& target, AppendVariantJsonb append_jsonb,
                             ColumnPtr* output) {
     ScalarGroups groups;
-    // Native arrays are already split into elements. For textual date arrays, use the
-    // legacy JSONB reader which handles both JSON quotes and quoted date literals.
-    auto grouping_type = target->get_primitive_type();
-    if (grouping_type == TYPE_ARRAY &&
-        remove_nullable(assert_cast<const DataTypeArray&>(*target).get_nested_type())
-                        ->get_primitive_type() == TYPE_DATEV2) {
-        grouping_type = TYPE_JSONB;
+    size_t depth = 0;
+    const auto* leaf = target.get();
+    while (leaf->get_primitive_type() == TYPE_ARRAY) {
+        const auto& array = assert_cast<const DataTypeArray&>(*leaf);
+        leaf = array.get_nullable_nested_type()->get_nested_type().get();
+        ++depth;
     }
+    const auto leaf_type = leaf->get_primitive_type();
+    const bool date_array =
+            depth > 0 && (is_date_v2_or_datetime_v2(leaf_type) || is_timestamp_ns_type(leaf_type));
     for (size_t row = 0; row < values.size(); ++row) {
-        classify_value<true>(state, groups, row, values[row], grouping_type, false, append_jsonb);
+        // Only text rows reach this callback with an ARRAY target.
+        if (date_array) {
+            const auto text = values[row].get_string();
+            if (text.to_string_view().find("\"'") != std::string::npos) {
+                auto buffer = text.to_string();
+                unwrap_date_literals(buffer, StringRef(buffer), depth);
+                append_string(groups, row, StringRef(buffer));
+                continue;
+            }
+        }
+        classify_value<true>(state, groups, row, values[row], target->get_primitive_type(), false,
+                             append_jsonb);
     }
     return assemble_groups(state, groups, target, values.size(), output, true);
 }
