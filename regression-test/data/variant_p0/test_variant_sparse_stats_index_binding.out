@@ -2,6 +2,13 @@
 -- !search --
 1
 
+-- !multi_match_null --
+0
+
+-- !multi_match_complete --
+1
+2
+
 -- !inherited_search_numeric --
 1
 
