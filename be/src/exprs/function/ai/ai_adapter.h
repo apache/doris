@@ -1659,6 +1659,10 @@ public:
               "content": {
                 "parts": [
                   {
+                    "text": "<thought text>",
+                    "thought": true
+                  },
+                  {
                     "text": "<result JSON string>"
                   }
                 ]
@@ -1674,19 +1678,47 @@ public:
                 !candidates[i]["content"].IsObject() ||
                 !candidates[i]["content"].HasMember("parts") ||
                 !candidates[i]["content"]["parts"].IsArray() ||
-                candidates[i]["content"]["parts"].Empty() ||
-                !candidates[i]["content"]["parts"][0].IsObject() ||
-                !candidates[i]["content"]["parts"][0].HasMember("text") ||
-                !candidates[i]["content"]["parts"][0]["text"].IsString()) {
+                candidates[i]["content"]["parts"].Empty()) {
                 return Status::InternalError("Invalid candidate format in {} response",
                                              _config.provider_type);
             }
 
-            RETURN_IF_ERROR(append_parsed_text_result(
-                    std::string_view(
-                            candidates[i]["content"]["parts"][0]["text"].GetString(),
-                            candidates[i]["content"]["parts"][0]["text"].GetStringLength()),
-                    results, expand_batch));
+            const auto& parts = candidates[i]["content"]["parts"];
+            std::string response_text;
+            bool has_text = false;
+            for (rapidjson::SizeType j = 0; j < parts.Size(); j++) {
+                const auto& part = parts[j];
+                if (!part.IsObject()) {
+                    return Status::InternalError("Invalid candidate format in {} response",
+                                                 _config.provider_type);
+                }
+                if (part.HasMember("thought")) {
+                    if (!part["thought"].IsBool()) {
+                        return Status::InternalError("Invalid candidate format in {} response",
+                                                     _config.provider_type);
+                    }
+                    if (part["thought"].GetBool()) {
+                        continue;
+                    }
+                }
+
+                const auto text = part.FindMember("text");
+                if (text == part.MemberEnd()) {
+                    continue;
+                }
+                if (!text->value.IsString()) {
+                    return Status::InternalError("Invalid candidate format in {} response",
+                                                 _config.provider_type);
+                }
+                has_text = true;
+                response_text.append(text->value.GetString(), text->value.GetStringLength());
+            }
+
+            if (!has_text) {
+                return Status::InternalError("No text part in {} response", _config.provider_type);
+            }
+
+            RETURN_IF_ERROR(append_parsed_text_result(response_text, results, expand_batch));
         }
         return Status::OK();
     }

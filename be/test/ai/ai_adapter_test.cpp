@@ -896,6 +896,70 @@ TEST(AI_ADAPTER_TEST, gemini_adapter_parse_response) {
     ASSERT_EQ(results[0], "gemini result");
 }
 
+TEST(AI_ADAPTER_TEST, gemini_adapter_parse_response_concatenates_text_parts) {
+    GeminiAdapter adapter;
+    std::string resp =
+            R"({"candidates":[{"content":{"parts":[{"text":"[\"north\","},{"text":"\"south\"]"}]}}]})";
+    std::vector<std::string> results;
+    Status st = adapter.parse_response(resp, results, false);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_EQ(results[0], R"(["north","south"])");
+
+    results.clear();
+    st = adapter.parse_response(resp, results);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(results.size(), 2);
+    EXPECT_EQ(results[0], "north");
+    EXPECT_EQ(results[1], "south");
+}
+
+TEST(AI_ADAPTER_TEST, gemini_adapter_parse_response_skips_thought_parts) {
+    GeminiAdapter adapter;
+    std::string resp =
+            R"({"candidates":[{"content":{"parts":[{"text":"reasoning","thought":true},{"text":"final answer"}]}}]})";
+    std::vector<std::string> results;
+    Status st = adapter.parse_response(resp, results);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_EQ(results[0], "final answer");
+}
+
+TEST(AI_ADAPTER_TEST, gemini_adapter_parse_response_skips_non_text_parts) {
+    GeminiAdapter adapter;
+    std::string resp =
+            R"({"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup"}},{"text":"final answer"}]}}]})";
+    std::vector<std::string> results;
+    Status st = adapter.parse_response(resp, results);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_EQ(results[0], "final answer");
+}
+
+TEST(AI_ADAPTER_TEST, gemini_adapter_rejects_response_without_text_parts) {
+    GeminiAdapter adapter;
+    std::string resp =
+            R"({"candidates":[{"content":{"parts":[{"text":"reasoning","thought":true}]}}]})";
+    std::vector<std::string> results;
+    Status st = adapter.parse_response(resp, results);
+    ASSERT_FALSE(st.ok());
+    EXPECT_THAT(st.to_string().c_str(), ::testing::HasSubstr("No text part"));
+}
+
+TEST(AI_ADAPTER_TEST, gemini_adapter_rejects_invalid_thought_and_text_parts) {
+    GeminiAdapter adapter;
+    std::vector<std::string> results;
+    Status st = adapter.parse_response(
+            R"({"candidates":[{"content":{"parts":[{"text":"answer","thought":"true"}]}}]})",
+            results);
+    ASSERT_FALSE(st.ok());
+
+    results.clear();
+    st = adapter.parse_response(R"({"candidates":[{"content":{"parts":[{"text":123}]}}]})",
+                                results);
+    ASSERT_FALSE(st.ok());
+}
+
 TEST(AI_ADAPTER_TEST, anthropic_adapter_request) {
     AnthropicAdapter adapter;
     TAIResource config;
