@@ -21,6 +21,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.MysqlTable;
@@ -40,6 +41,7 @@ import org.apache.doris.common.proc.ProcService;
 import org.apache.doris.common.proc.RemoteIndexSchemaProcDir;
 import org.apache.doris.common.proc.RemoteIndexSchemaProcNode;
 import org.apache.doris.common.proc.TableProcDir;
+import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalTable;
@@ -143,6 +145,14 @@ public class DescribeCommand extends ShowCommand {
         builder.addColumn(new Column("Database", ScalarType.createVarchar(30)));
         builder.addColumn(new Column("Table", ScalarType.createVarchar(30)));
         return builder.build();
+    }
+
+    static List<String> describeJdbcTable(JdbcTable table) {
+        // URLs may carry credentials independently of the password field.
+        return Arrays.asList(PrintableMap.redactProperty(JdbcResource.JDBC_URL, table.getJdbcUrl()),
+                table.getJdbcUser(), PrintableMap.PASSWORD_MASK, table.getDriverClass(),
+                PrintableMap.redactProperty(JdbcResource.DRIVER_URL, table.getDriverUrl()),
+                table.getExternalTableName(), table.getResourceName(), table.getJdbcTypeName());
     }
 
     /**
@@ -400,16 +410,7 @@ public class DescribeCommand extends ShowCommand {
                     rows.add(row);
                 } else if (table.getType() == TableIf.TableType.JDBC) {
                     isOlapTable = false;
-                    JdbcTable jdbcTable = (JdbcTable) table;
-                    List<String> row = Arrays.asList(jdbcTable.getJdbcUrl(),
-                            jdbcTable.getJdbcUser(),
-                            jdbcTable.getJdbcPasswd(),
-                            jdbcTable.getDriverClass(),
-                            jdbcTable.getDriverUrl(),
-                            jdbcTable.getExternalTableName(),
-                            jdbcTable.getResourceName(),
-                            jdbcTable.getJdbcTypeName());
-                    rows.add(row);
+                    rows.add(describeJdbcTable((JdbcTable) table));
                 } else if (table.getType() == TableIf.TableType.MYSQL) {
                     isOlapTable = false;
                     MysqlTable mysqlTable = (MysqlTable) table;

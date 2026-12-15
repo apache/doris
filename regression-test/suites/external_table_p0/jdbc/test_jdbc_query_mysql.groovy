@@ -48,6 +48,36 @@ suite("test_jdbc_query_mysql", "p0,external,mysql,external_docker,external_docke
             );
             """
 
+        // Database CREATE and resource USAGE are independent grants.
+        def db = context.config.getDbNameByFile(context.file)
+        def suffix = UUID.randomUUID().toString().replace("-", "")
+        def reader = "jdbc_reader_${suffix}"
+        def probe = "${db}.jdbc_items_${suffix}"
+        def createJdbc = """CREATE EXTERNAL TABLE ${probe} (k8 INT) ENGINE=JDBC
+                PROPERTIES ("resource"="${jdbcResourceMysql57}", "table"="test1", "table_type"="mysql")"""
+        sql "CREATE USER '${reader}'"
+        try {
+            sql "GRANT CREATE_PRIV, SELECT_PRIV ON ${db}.* TO '${reader}'"
+            connect(reader, "", context.config.jdbcUrl) {
+                test {
+                    sql createJdbc
+                    exception "USAGE denied"
+                }
+            }
+            sql "GRANT USAGE_PRIV ON RESOURCE '${jdbcResourceMysql57}' TO '${reader}'"
+            connect(reader, "", context.config.jdbcUrl) {
+                sql createJdbc
+                def details = sql "DESC ${probe} ALL"
+                assertEquals(1, details.size())
+                assertEquals("*XXX", details[0][0])
+                assertEquals("*XXX", details[0][2])
+                assertEquals(jdbcResourceMysql57, details[0][6])
+            }
+        } finally {
+            sql "DROP TABLE IF EXISTS ${probe}"
+            sql "DROP USER IF EXISTS '${reader}'"
+        }
+
         sql """drop table if exists $jdbcMysql57Table1"""
         sql """
             CREATE EXTERNAL TABLE `$jdbcMysql57Table1` (
