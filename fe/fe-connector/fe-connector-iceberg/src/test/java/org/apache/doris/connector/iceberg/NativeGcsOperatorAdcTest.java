@@ -38,6 +38,7 @@ import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsPrefixOperations;
+import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.iceberg.util.SerializableSupplier;
 import org.apache.iceberg.util.SerializationUtil;
 import org.junit.jupiter.api.Assertions;
@@ -60,6 +61,12 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -69,10 +76,14 @@ class NativeGcsOperatorAdcTest {
     private static final String KEY = Base64.getEncoder().encodeToString(new byte[32]);
 
     private static FileIO delegate(NativeGcsResolvingFileIO io) {
+        return delegate(io, LOCATION);
+    }
+
+    private static FileIO delegate(NativeGcsResolvingFileIO io, String location) {
         try {
             Method method = NativeGcsResolvingFileIO.class.getDeclaredMethod("io", String.class);
             method.setAccessible(true);
-            return (FileIO) method.invoke(io, LOCATION);
+            return (FileIO) method.invoke(io, location);
         } catch (InvocationTargetException invocation) {
             if (invocation.getCause() instanceof RuntimeException failure) {
                 throw failure;
@@ -96,11 +107,16 @@ class NativeGcsOperatorAdcTest {
 
     private static NativeGcsResolvingFileIO resolver(Configuration conf, Map<String, String> properties,
             boolean serialized) {
-        NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO();
-        original.setConf(conf);
         Map<String, String> effective = new HashMap<>(properties);
         effective.putIfAbsent("gcs.user-project", "fixture-billing");
-        original.initialize(effective);
+        return configuredResolver(conf, effective, serialized);
+    }
+
+    private static NativeGcsResolvingFileIO configuredResolver(Configuration conf, Map<String, String> properties,
+            boolean serialized) {
+        NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO();
+        original.setConf(conf);
+        original.initialize(properties);
         if (!serialized) {
             return original;
         }
@@ -360,7 +376,7 @@ class NativeGcsOperatorAdcTest {
         conf.set("fs.gs.proxy.address", "proxy.example.invalid:8080");
         try (NativeGcsResolvingFileIO io = new NativeGcsResolvingFileIO()) {
             io.setConf(conf);
-            io.initialize(Map.of());
+            io.initialize(Map.of(CatalogProperties.CATALOG_IMPL, HadoopCatalog.class.getName()));
             Assertions.assertInstanceOf(HadoopFileIO.class, delegate(io));
         }
     }
@@ -412,8 +428,9 @@ class NativeGcsOperatorAdcTest {
         }
     }
 
-    @Test
-    void sdkReadAndWriteCarryTheCustomerKey() throws Exception {
+    @ParameterizedTest
+    @ValueSource(classes = {JdbcCatalog.class, DorisHiveCatalog.class, HadoopCatalog.class})
+    void sdkReadAndWriteCarryTheCustomerKey(Class<?> catalog) throws Exception {
         AtomicBoolean read = new AtomicBoolean();
         AtomicBoolean write = new AtomicBoolean();
         Storage storage = (Storage) Proxy.newProxyInstance(Storage.class.getClassLoader(),
@@ -453,14 +470,26 @@ class NativeGcsOperatorAdcTest {
                     }
                     throw new UnsupportedOperationException(method.getName());
                 });
-        try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(), Map.of(), false);
+        Map<String, String> options = new HashMap<>();
+        options.put(CatalogProperties.CATALOG_IMPL, catalog.getName());
+        if (catalog == JdbcCatalog.class) {
+            options.put("gcs.user-project", "fixture-billing");
+        } else {
+            options.put("gcs.encryption-key", KEY);
+        }
+        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(), options, false);
+                GCSFileIO sdk = new GCSFileIO(() -> storage)) {
+            sdk.initialize(delegate(io).properties());
+            try (PositionOutputStream output = sdk.newOutputFile(LOCATION).createOrOverwrite()) {
+                output.write(42);
+            }
+        }
+        // A fresh resolver must supply the same key even without the writer's cached delegate.
+        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(), options, true);
                 GCSFileIO sdk = new GCSFileIO(() -> storage)) {
             sdk.initialize(delegate(io).properties());
             try (SeekableInputStream input = sdk.newInputFile(LOCATION, 1).newStream()) {
                 Assertions.assertEquals(-1, input.read());
-            }
-            try (PositionOutputStream output = sdk.newOutputFile(LOCATION).createOrOverwrite()) {
-                output.write(42);
             }
         }
         Assertions.assertTrue(read.get());
@@ -495,7 +524,7 @@ class NativeGcsOperatorAdcTest {
         byte[] replacementBytes = new byte[32];
         Arrays.fill(replacementBytes, (byte) 1);
         String replacement = Base64.getEncoder().encodeToString(replacementBytes);
-        try (NativeGcsResolvingFileIO io = resolver(conf,
+        try (NativeGcsResolvingFileIO io = configuredResolver(conf,
                 Map.of(CatalogProperties.CATALOG_IMPL, HadoopCatalog.class.getName(),
                         "gcs.encryption-key", replacement), false)) {
             IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
@@ -507,7 +536,7 @@ class NativeGcsOperatorAdcTest {
 
     @Test
     void permitsMatchingSdkKeyForHadoopCommit() throws Exception {
-        try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(),
+        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(),
                 Map.of(CatalogProperties.CATALOG_IMPL, HadoopCatalog.class.getName(), "gcs.encryption-key", KEY),
                 false)) {
             Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
@@ -515,15 +544,108 @@ class NativeGcsOperatorAdcTest {
     }
 
     @Test
-    void keepsExplicitSdkKeys() throws Exception {
+    void keepsMatchingExplicitSdkKeys() throws Exception {
         byte[] replacementBytes = new byte[32];
         Arrays.fill(replacementBytes, (byte) 1);
         String replacement = Base64.getEncoder().encodeToString(replacementBytes);
-        try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(),
-                Map.of("gcs.encryption-key", replacement), false)) {
+        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(),
+                Map.of("gcs.encryption-key", replacement, "gcs.decryption-key", replacement), false)) {
             GCPProperties properties = new GCPProperties(delegate(io).properties());
             Assertions.assertEquals(replacement, properties.encryptionKey().orElseThrow());
-            Assertions.assertEquals(KEY, properties.decryptionKey().orElseThrow());
+            Assertions.assertEquals(replacement, properties.decryptionKey().orElseThrow());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = {JdbcCatalog.class, DorisHiveCatalog.class, HadoopCatalog.class})
+    void rejectsUnreadableMetadataBeforeWriting(Class<?> catalog) throws Exception {
+        String option = catalog == HadoopCatalog.class ? "gcs.decryption-key" : "gcs.encryption-key";
+        byte[] replacement = new byte[32];
+        replacement[0] = 1;
+        String key = Base64.getEncoder().encodeToString(replacement);
+        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(),
+                Map.of(CatalogProperties.CATALOG_IMPL, catalog.getName(), option, key), true)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> io.newOutputFile(LOCATION));
+            Assertions.assertTrue(error.getMessage().contains(option));
+            Assertions.assertFalse(error.getMessage().contains(key));
+            Assertions.assertFalse(error.getMessage().contains(KEY));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"DISABLED", "ENABLED"})
+    void rejectsSdkOnlyBillingForHadoopCatalog(String mode) {
+        Configuration conf = configuration();
+        conf.set("fs.gs.requester.pays.mode", mode);
+        try (NativeGcsResolvingFileIO io = configuredResolver(conf,
+                Map.of(CatalogProperties.CATALOG_IMPL, HadoopCatalog.class.getName()), false)) {
+            io.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/",
+                    Map.of("gcs.user-project", "fixture-billing"))));
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> io.ioClass(LOCATION));
+            Assertions.assertTrue(error.getMessage().contains("gcs.user-project"));
+            Assertions.assertTrue(error.getMessage().contains("fs.gs.requester.pays.mode"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"replace", "close", "reconfigure"})
+    void credentialLookupDoesNotBlockOtherPathsOrPublishStaleClients(String operation) throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Configuration slow = new Configuration(configuration()) {
+            @Override
+            public char[] getPassword(String name) {
+                entered.countDown();
+                try {
+                    Assertions.assertTrue(release.await(15, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                return null;
+            }
+        };
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try (NativeGcsResolvingFileIO io = resolver(slow, Map.of(), false)) {
+            // Iceberg normally copies Configuration into a plain map. Keep the blocking provider for this test.
+            io.serializeConfWith(ignored -> () -> slow);
+            String other = "hdfs://fixture/metadata.json";
+            FileIO cached = delegate(io, other);
+            Future<FileIO> loading = workers.submit(() -> delegate(io));
+            try {
+                Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                Assertions.assertSame(cached, workers.submit(() -> delegate(io, other)).get(5, TimeUnit.SECONDS));
+                if ("close".equals(operation)) {
+                    workers.submit(io::close).get(5, TimeUnit.SECONDS);
+                } else if ("reconfigure".equals(operation)) {
+                    Configuration updated = encryptedConfiguration();
+                    workers.submit(() -> io.setConf(updated)).get(5, TimeUnit.SECONDS);
+                } else {
+                    StorageCredential replacement = StorageCredential.create("gs://fixture-bucket/",
+                            Map.of("gcs.oauth2.token", "fixture-token"));
+                    workers.submit(() -> io.setCredentials(List.of(replacement))).get(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                release.countDown();
+            }
+            if ("close".equals(operation)) {
+                ExecutionException error = Assertions.assertThrows(ExecutionException.class,
+                        () -> loading.get(5, TimeUnit.SECONDS));
+                Assertions.assertInstanceOf(IllegalStateException.class, error.getCause());
+            } else {
+                FileIO current = loading.get(5, TimeUnit.SECONDS);
+                if ("reconfigure".equals(operation)) {
+                    Assertions.assertEquals(KEY, current.properties().get("gcs.encryption-key"));
+                } else {
+                    Assertions.assertEquals("fixture-token", current.properties().get("gcs.oauth2.token"));
+                }
+                Assertions.assertSame(current, delegate(io));
+            }
+        } finally {
+            workers.shutdownNow();
+            Assertions.assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 }

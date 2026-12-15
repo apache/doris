@@ -64,6 +64,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
 
     // Clients are bounded by credential prefixes, not file locations, and are rebuilt after serialization.
     private transient Map<String, DelegateFileIO> scopedIos;
+    private transient Map<String, Object> adcLoads;
     private volatile Boolean hadoopGcsConfigured;
     private transient Boolean operatorAdcConfigured;
     private boolean closed;
@@ -88,6 +89,12 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         boolean hasHmacKey = accessKey != null && !accessKey.isBlank();
         if (hasHmacKey || hasHadoopGcsConfiguration()) {
             boolean operatorAdc = !hasHmacKey && usesOperatorAdc();
+            // HadoopCatalog also probes versions and publishes metadata through a separate Hadoop filesystem.
+            if (operatorAdc && effective.get(GCPProperties.GCS_USER_PROJECT) != null && isHadoopCatalog()) {
+                throw new IllegalArgumentException("Cannot use gcs.user-project for Hadoop catalog SDK ADC. "
+                        + "Use fs.gs.requester.pays.mode and fs.gs.requester.pays.project.id "
+                        + "without SDK storage options");
+            }
             for (String key : effective.keySet()) {
                 if (requiresSdkStorage(key)) {
                     // The SDK preserves these data options with the same unimpersonated operator ADC.
@@ -101,6 +108,10 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         }
         // With no configured Hadoop identity, retain the upstream SDK/ADC default.
         return GCS_FILE_IO_IMPL;
+    }
+
+    private boolean isHadoopCatalog() {
+        return HadoopCatalog.class.getName().equals(properties().get(CatalogProperties.CATALOG_IMPL));
     }
 
     private static boolean hasSdkIdentity(Map<String, String> effective) {
@@ -177,6 +188,8 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         // Hadoop configurations can contain thousands of defaults; inspect them once per configuration.
         hadoopGcsConfigured = null;
         operatorAdcConfigured = null;
+        // A delegate may have inherited its endpoint and key from the previous configuration.
+        closeScopedIos();
     }
 
     @Override
@@ -196,6 +209,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     }
 
     private void closeScopedIos() {
+        adcLoads = null;
         if (scopedIos == null) {
             return;
         }
@@ -236,9 +250,9 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         return effective;
     }
 
-    private void preserveOperatorAdcStorage(Map<String, String> effective) {
-        Configuration conf = getConf();
-        // The SDK's user project is a stream option, so it cannot preserve Hadoop billing for list and delete.
+    private static void preserveOperatorAdcStorage(Configuration conf, Map<String, String> effective,
+            boolean hadoopCatalog) {
+        // An SDK user project cannot reproduce Hadoop's bucket-specific billing policies.
         if (!"DISABLED".equals(conf.getTrimmed("fs.gs.requester.pays.mode", "DISABLED"))) {
             throw new IllegalArgumentException("Cannot preserve Hadoop GCS Requester Pays setting in SDK ADC: "
                     + "fs.gs.requester.pays.mode");
@@ -275,7 +289,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         String key = hadoopEncryptionPassword(conf, "key");
         String hash = hadoopEncryptionPassword(conf, "key.hash");
         if (algorithm == null && key == null && hash == null) {
-            validateHadoopCommitKey(effective, null);
+            validateCommitKeys(effective, null, hadoopCatalog);
             return;
         }
         // Hadoop sends all three CSEK fields; the SDK derives algorithm/hash from a 256-bit key.
@@ -286,15 +300,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         if (key == null) {
             throw invalidEncryption("key");
         }
-        byte[] decoded;
-        try {
-            decoded = Base64.getDecoder().decode(key);
-        } catch (IllegalArgumentException invalidKey) {
-            throw invalidEncryption("key");
-        }
-        if (decoded.length != 32) {
-            throw invalidEncryption("key");
-        }
+        byte[] decoded = decodeKey(key, "fs.gs.encryption.key");
         String expectedHash;
         try {
             expectedHash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(decoded));
@@ -304,30 +310,45 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         if (!expectedHash.equals(hash)) {
             throw invalidEncryption("key.hash");
         }
-        validateHadoopCommitKey(effective, decoded);
         effective.putIfAbsent(GCPProperties.GCS_DECRYPTION_KEY, key);
         effective.putIfAbsent(GCPProperties.GCS_ENCRYPTION_KEY, key);
+        validateCommitKeys(effective, decoded, hadoopCatalog);
     }
 
-    private void validateHadoopCommitKey(Map<String, String> effective, byte[] hadoopKey) {
-        String sdkKey = effective.get(GCPProperties.GCS_ENCRYPTION_KEY);
-        if (sdkKey == null || !HadoopCatalog.class.getName().equals(properties().get(CatalogProperties.CATALOG_IMPL))) {
-            return;
-        }
-        // HadoopCatalog publishes temporary metadata through Hadoop rename, which must read the SDK-written object.
-        try {
-            if (Arrays.equals(hadoopKey, Base64.getDecoder().decode(sdkKey))) {
-                return;
+    private static void validateCommitKeys(Map<String, String> effective, byte[] hadoopKey, boolean hadoopCatalog) {
+        // A metastore can publish the new location before FileIO reads the metadata back.
+        byte[] writeKey = sdkKey(effective, GCPProperties.GCS_ENCRYPTION_KEY);
+        byte[] readKey = sdkKey(effective, GCPProperties.GCS_DECRYPTION_KEY);
+        if (hadoopCatalog) {
+            // Hadoop rename must be able to read the temporary object and the SDK must reopen the final one.
+            if (!Arrays.equals(hadoopKey, writeKey) || !Arrays.equals(hadoopKey, readKey)) {
+                throw new IllegalArgumentException("gcs.encryption-key and gcs.decryption-key must match "
+                        + "the Hadoop GCS key for Hadoop catalog metadata commits");
             }
-        } catch (IllegalArgumentException invalidKey) {
-            throw invalidHadoopCommitKey();
+        } else if (writeKey != null && !Arrays.equals(writeKey, readKey)) {
+            throw new IllegalArgumentException("gcs.decryption-key must match gcs.encryption-key for metadata commits");
         }
-        throw invalidHadoopCommitKey();
     }
 
-    private static IllegalArgumentException invalidHadoopCommitKey() {
-        return new IllegalArgumentException("gcs.encryption-key must match the Hadoop GCS key for Hadoop catalog "
-                + "metadata commits");
+    private static byte[] sdkKey(Map<String, String> effective, String option) {
+        String key = effective.get(option);
+        if (key == null) {
+            return null;
+        }
+        return decodeKey(key, option);
+    }
+
+    private static byte[] decodeKey(String key, String option) {
+        byte[] decoded;
+        try {
+            decoded = Base64.getDecoder().decode(key);
+        } catch (IllegalArgumentException invalidKey) {
+            throw new IllegalArgumentException("Cannot preserve Hadoop GCS encryption setting: " + option);
+        }
+        if (decoded.length != 32) {
+            throw new IllegalArgumentException("Cannot preserve Hadoop GCS encryption setting: " + option);
+        }
+        return decoded;
     }
 
     private static String hadoopEncryptionPassword(Configuration conf, String suffix) {
@@ -345,41 +366,78 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     }
 
     @Override
-    synchronized DelegateFileIO io(String location) {
-        if (closed) {
-            throw new IllegalStateException("FileIO is closed");
-        }
-        if (!GCS_FILE_IO_IMPL.equals(implFromLocation(location))) {
-            return super.io(location);
-        }
-        StorageCredential matching = matchingCredential(location);
-        String prefix = matching == null ? "" : matching.prefix();
-        if (scopedIos == null) {
-            scopedIos = new HashMap<>();
-        }
-        return scopedIos.computeIfAbsent(prefix, ignored -> {
-            Map<String, String> effective = effectiveProperties(
-                    matching == null ? Collections.emptyMap() : matching.config());
-            // Once the SDK route is selected, this identifies only a switch from configured Hadoop ADC.
-            if (hasHadoopGcsConfiguration() && !hasSdkIdentity(effective)) {
-                preserveOperatorAdcStorage(effective);
-                if (effective.get(GCPProperties.GCS_USER_PROJECT) != null) {
-                    return new RequesterPaysGcsFileIO(effective);
+    DelegateFileIO io(String location) {
+        while (true) {
+            String prefix;
+            Object load;
+            Map<String, String> effective;
+            Configuration conf;
+            boolean hadoopCatalog;
+            synchronized (this) {
+                if (closed) {
+                    throw new IllegalStateException("FileIO is closed");
+                }
+                if (!GCS_FILE_IO_IMPL.equals(implFromLocation(location))) {
+                    return super.io(location);
+                }
+                StorageCredential matching = matchingCredential(location);
+                prefix = matching == null ? "" : matching.prefix();
+                if (scopedIos == null) {
+                    scopedIos = new HashMap<>();
+                }
+                DelegateFileIO cached = scopedIos.get(prefix);
+                if (cached != null) {
+                    return cached;
+                }
+                effective = effectiveProperties(matching == null ? Collections.emptyMap() : matching.config());
+                if (!hasHadoopGcsConfiguration() || hasSdkIdentity(effective)) {
+                    DelegateFileIO delegate = newSdkDelegate(effective, prefix, matching != null);
+                    scopedIos.put(prefix, delegate);
+                    return delegate;
+                }
+                conf = getConf();
+                hadoopCatalog = isHadoopCatalog();
+                if (adcLoads == null) {
+                    adcLoads = new HashMap<>();
+                }
+                load = adcLoads.computeIfAbsent(prefix, ignored -> new Object());
+            }
+
+            // A remote credential store can stall. Only callers loading this prefix should wait for it.
+            synchronized (load) {
+                synchronized (this) {
+                    if (adcLoads == null || adcLoads.get(prefix) != load) {
+                        continue;
+                    }
+                }
+                preserveOperatorAdcStorage(conf, effective, hadoopCatalog);
+                synchronized (this) {
+                    // Close, reinitialization or credential replacement invalidates the pending load.
+                    if (adcLoads == null || !adcLoads.remove(prefix, load)) {
+                        continue;
+                    }
+                    DelegateFileIO delegate = effective.get(GCPProperties.GCS_USER_PROJECT) != null
+                            ? new RequesterPaysGcsFileIO(effective) : newSdkDelegate(effective, prefix, false);
+                    scopedIos.put(prefix, delegate);
+                    return delegate;
                 }
             }
-            // Match SDK authentication selection: only a non-null endpoint enables refresh.
-            if (matching != null && effective.containsKey(GCPProperties.GCS_OAUTH2_TOKEN)
-                    && effective.get(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT) != null
-                    && Boolean.parseBoolean(effective.getOrDefault(
-                            GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENABLED, "true"))) {
-                // SDK refresh expects one GCS scope and never rebuilds its existing clients after vending more.
-                return new PrefixAwareGcsFileIO(effective, prefix);
-            }
-            // The delegate already has the selected scope merged in. Passing the raw scope again could
-            // overwrite the validated host or schedule an SDK refresh from an expiry without a token.
-            return (DelegateFileIO) CatalogUtil.loadFileIO(GCS_FILE_IO_IMPL, effective, getConf(),
-                    Collections.emptyList());
-        });
+        }
+    }
+
+    private DelegateFileIO newSdkDelegate(Map<String, String> effective, String prefix, boolean scoped) {
+        // Match SDK authentication selection: only a non-null endpoint enables refresh.
+        if (scoped && effective.containsKey(GCPProperties.GCS_OAUTH2_TOKEN)
+                && effective.get(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT) != null
+                && Boolean.parseBoolean(effective.getOrDefault(
+                        GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENABLED, "true"))) {
+            // SDK refresh expects one GCS scope and never rebuilds its existing clients after vending more.
+            return new PrefixAwareGcsFileIO(effective, prefix);
+        }
+        // The delegate already has the selected scope merged in. Passing the raw scope again could
+        // overwrite the validated host or schedule an SDK refresh from an expiry without a token.
+        return (DelegateFileIO) CatalogUtil.loadFileIO(GCS_FILE_IO_IMPL, effective, getConf(),
+                Collections.emptyList());
     }
 
     @Override
