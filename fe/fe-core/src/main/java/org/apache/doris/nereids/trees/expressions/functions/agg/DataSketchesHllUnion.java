@@ -53,10 +53,11 @@ import java.util.stream.Collectors;
  * inputs) or VARBINARY (for VARBINARY inputs), avoiding both implicit casts on VARCHAR inputs and
  * VARCHAR length truncation after merging.
  *
- * <p>Rolling up dense pre-aggregated sketches via {@link DataSketchesHllRollupHandler} preserves
- * {@code lg_max_k} precision bounds and logical sketch equivalence, matching distributed two-phase
- * aggregation (dense merges use the composite estimator rather than HIP and therefore do not
- * guarantee bit-identical compact bytes compared with single-stage execution).
+ * <p>Rolling up dense pre-aggregated sketches via
+ * {@link org.apache.doris.nereids.rules.exploration.mv.rollup.DataSketchesHllRollupHandler}
+ * preserves {@code lg_max_k} precision bounds and logical sketch equivalence, matching distributed
+ * two-phase aggregation (dense merges use the composite estimator rather than HIP and therefore do
+ * not guarantee bit-identical compact bytes compared with single-stage execution).
  *
  * <p>MTMV schema note: async MTMVs reject {@code VARBINARY} columns and narrow a column-0
  * {@code STRING} to {@code VARCHAR(65533)}, so MTMV definitions should use {@code STRING} inputs
