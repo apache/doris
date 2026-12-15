@@ -2046,6 +2046,8 @@ DECLARE_mInt64(compaction_memory_bytes_limit);
 DECLARE_mInt64(compaction_batch_size);
 
 DECLARE_mBool(enable_parquet_page_index);
+// Enable only after all readers support sparse V3 pages; existing files are unaffected.
+DECLARE_mBool(enable_sparse_page_encoding);
 
 // Wheather to ignore not found file in external teble(eg, hive)
 // Default is true, if set to false, the not found file will result in query failure.

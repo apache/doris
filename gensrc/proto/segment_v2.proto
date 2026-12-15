@@ -44,6 +44,7 @@ enum EncodingTypePB {
     FOR_ENCODING = 7; // Frame-Of-Reference
     PLAIN_ENCODING_V2 = 8; // Binary plain with varuint length prefix
     PLAIN_ENCODING_V3 = 9; // Binary plain with contiguous data + contiguous varuint lengths trailer
+    SPARSE_ENCODING = 10; // Per-page sparse layout; payload uses sparse_value_encoding
 }
 
 enum CompressionTypePB {
@@ -77,6 +78,16 @@ message DataPageFooterPB {
     // only for array column
     // Save the offset of next page 
     optional uint64 next_array_item_ordinal = 4;
+    enum SparseLayout {
+        NO_SPARSE_LAYOUT = 0;
+        SPARSE_BOOL = 1; // false is implicit; body contains only true positions
+        SPARSE_NULL = 2; // NULL is implicit; body contains non-NULL values then positions
+    }
+    optional SparseLayout sparse_layout = 5 [default = NO_SPARSE_LAYOUT];
+    // Little-endian trailer: one uint32 cumulative position count at every
+    // 65536-row boundary inside the page, then sorted uint16 offsets within
+    // each block. For <= 65536 rows the directory is empty.
+    optional uint32 sparse_positions_size = 6;
 }
 
 message IndexPageFooterPB {
@@ -237,6 +248,8 @@ message ColumnMetaPB {
     // Variant root only: 0 is the legacy namespace, 1 escapes object-key components.
     optional uint32 variant_path_encoding = 28 [default = 0];
     optional doris.PTypeDesc agg_state_result_type = 29;
+    // Original payload codec for columns with a mix of ordinary and sparse pages.
+    optional EncodingTypePB sparse_value_encoding = 30;
 }
 
 // External column meta entry describing one top-level column's externalized

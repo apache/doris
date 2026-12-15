@@ -122,6 +122,7 @@ struct ColumnWriterOptions {
 
 class EncodingInfo;
 class NullBitmapBuilder;
+class SparsePageBuilder;
 class OrdinalIndexWriter;
 class PageBuilder;
 class BloomFilterIndexWriter;
@@ -295,6 +296,7 @@ private:
     std::unique_ptr<PageBuilder> _page_builder;
 
     std::unique_ptr<NullBitmapBuilder> _null_bitmap_builder;
+    std::unique_ptr<SparsePageBuilder> _sparse_builder;
 
     ColumnWriterOptions _opts;
 
