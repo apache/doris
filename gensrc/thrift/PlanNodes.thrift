@@ -870,6 +870,8 @@ struct TPartitionValuesMetadataParams {
   1: optional string catalog
   2: optional string database
   3: optional string table
+  // In BE scan slot order, aligned with columns_name in the metadata request.
+  4: optional list<Types.TTypeDesc> projected_types
 }
 
 struct TJobsMetadataParams {

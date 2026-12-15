@@ -17,11 +17,15 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.TableSchema;
@@ -65,6 +69,30 @@ public class PaimonReaderOptionsTest {
                 .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
         Assertions.assertEquals("1", emptyThenExplicit.other().options()
                 .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
+    }
+
+    @Test
+    void testHmsAppliesReaderOverridesToMainAndBranchWithoutMutatingThePhysicalTable() throws Exception {
+        String batch = CoreOptions.READ_BATCH_SIZE.key();
+        FileStoreTable physical = newFileStoreTable("events", ImmutableMap.of(batch, "0"));
+        Catalog sdk = Mockito.mock(Catalog.class);
+        NameMapping names = new NameMapping(7L, "db", "events", "remote_db", "remote_events");
+        Mockito.when(sdk.getTable(Identifier.create("remote_db", "remote_events"))).thenReturn(physical);
+        Mockito.when(sdk.getTable(new Identifier("remote_db", "remote_events", "audit", null)))
+                .thenReturn(physical);
+        try (PaimonHmsReadOps ops = new PaimonHmsReadOps(sdk, new ExecutionAuthenticator() { },
+                ImmutableMap.of(PaimonReaderOptions.TABLE_OPTION_PREFIX + batch, "1024"))) {
+            Table main = ops.loadTable(names, null);
+            Table branch = ops.loadTable(names, "audit");
+            Assertions.assertEquals("1024", main.options().get(batch));
+            Assertions.assertEquals("1024", branch.options().get(batch));
+            PaimonReaderOptions.validateEffectiveTable(main);
+            Table alias = PaimonScanParams.applyOptions(main, ImmutableMap.of(batch, "4096"));
+            Assertions.assertEquals("4096", alias.options().get(batch));
+            Assertions.assertEquals("1024", main.options().get(batch));
+            Assertions.assertEquals("0", physical.options().get(batch));
+        }
+        Mockito.verify(sdk).close();
     }
 
     @Test

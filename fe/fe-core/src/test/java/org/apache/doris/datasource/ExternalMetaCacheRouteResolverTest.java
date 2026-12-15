@@ -188,7 +188,7 @@ public class ExternalMetaCacheRouteResolverTest {
         Assert.assertTrue(hmsEngines.contains("hive"));
         Assert.assertTrue(hmsEngines.contains("hudi"));
         Assert.assertTrue(hmsEngines.contains("iceberg"));
-        Assert.assertFalse(hmsEngines.contains("paimon"));
+        Assert.assertTrue(hmsEngines.contains("paimon"));
         Assert.assertFalse(hmsEngines.contains("doris"));
         Assert.assertFalse(hmsEngines.contains("maxcompute"));
         Assert.assertFalse(hmsEngines.contains("default"));
@@ -300,7 +300,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr metaCacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr metaCacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         long catalogId = 14L;
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
         Mockito.when(catalog.getId()).thenReturn(catalogId);
@@ -366,7 +366,8 @@ public class ExternalMetaCacheRouteResolverTest {
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache paimon = new RecordingExternalMetaCache(
-                "paimon", Collections.emptyList(), catalog -> catalog instanceof PaimonExternalCatalog);
+                "paimon", Collections.emptyList(),
+                catalog -> catalog instanceof HMSExternalCatalog || catalog instanceof PaimonExternalCatalog);
         ExternalMetaCacheMgr metaCacheMgr = newManagerWithCaches(hive, hudi, iceberg, paimon);
         long catalogId = 8L;
 
@@ -402,12 +403,12 @@ public class ExternalMetaCacheRouteResolverTest {
         Assert.assertEquals(1, iceberg.invalidatePartitionsCalls);
         Assert.assertEquals(1, iceberg.invalidateCatalogCalls);
 
-        Assert.assertEquals(0, paimon.initCatalogCalls);
-        Assert.assertEquals(0, paimon.invalidateCatalogEntriesCalls);
-        Assert.assertEquals(0, paimon.invalidateDbCalls);
-        Assert.assertEquals(0, paimon.invalidateTableCalls);
-        Assert.assertEquals(0, paimon.invalidatePartitionsCalls);
-        Assert.assertEquals(0, paimon.invalidateCatalogCalls);
+        Assert.assertEquals(1, paimon.initCatalogCalls);
+        Assert.assertEquals(1, paimon.invalidateCatalogEntriesCalls);
+        Assert.assertEquals(1, paimon.invalidateDbCalls);
+        Assert.assertEquals(1, paimon.invalidateTableCalls);
+        Assert.assertEquals(1, paimon.invalidatePartitionsCalls);
+        Assert.assertEquals(1, paimon.invalidateCatalogCalls);
     }
 
     @Test
@@ -478,7 +479,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr metaCacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr metaCacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         ExternalRowCountCache rowCountCache = Mockito.mock(ExternalRowCountCache.class);
         metaCacheMgr.replaceRowCountCacheForTest(rowCountCache);
         long catalogId = 20L;
@@ -564,7 +565,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr metaCacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr metaCacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         metaCacheMgr.replaceRowCountCacheForTest(rowCountCache);
         HMSExternalCatalog catalog = Mockito.spy(
                 new HMSExternalCatalog(catalogId, "hms", null, Collections.emptyMap(), ""));
@@ -602,7 +603,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr cacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr cacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         cacheMgr.replaceRowCountCacheForTest(rowCountCache);
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
         Mockito.when(catalog.getId()).thenReturn(catalogId);
@@ -642,7 +643,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr cacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr cacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         cacheMgr.replaceRowCountCacheForTest(rowCountCache);
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
         mockCurrentCatalog(catalogId, catalog);
@@ -670,7 +671,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr cacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr cacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         cacheMgr.replaceRowCountCacheForTest(rowCountCache);
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
         mockCurrentCatalog(catalogId, catalog);
@@ -727,7 +728,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr cacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr cacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         ExternalRowCountCache rowCountCache = Mockito.mock(ExternalRowCountCache.class);
         cacheMgr.replaceRowCountCacheForTest(rowCountCache);
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
@@ -753,7 +754,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr metaCacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr metaCacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         ExternalRowCountCache rowCountCache = Mockito.mock(ExternalRowCountCache.class);
         metaCacheMgr.replaceRowCountCacheForTest(rowCountCache);
         long catalogId = 28L;
@@ -779,7 +780,7 @@ public class ExternalMetaCacheRouteResolverTest {
                 "hudi", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
         RecordingExternalMetaCache iceberg = new RecordingExternalMetaCache(
                 "iceberg", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
-        ExternalMetaCacheMgr metaCacheMgr = newManagerWithCaches(hive, hudi, iceberg);
+        ExternalMetaCacheMgr metaCacheMgr = newManagerWithHmsCaches(hive, hudi, iceberg);
         ExternalRowCountCache rowCountCache = Mockito.mock(ExternalRowCountCache.class);
         metaCacheMgr.replaceRowCountCacheForTest(rowCountCache);
         long catalogId = 29L;
@@ -844,6 +845,13 @@ public class ExternalMetaCacheRouteResolverTest {
         Mockito.verify(rowCountCache).invalidateDb(catalogId, dbId);
     }
 
+    private ExternalMetaCacheMgr newManagerWithHmsCaches(RecordingExternalMetaCache hive,
+            RecordingExternalMetaCache hudi, RecordingExternalMetaCache iceberg) throws Exception {
+        RecordingExternalMetaCache paimon = new RecordingExternalMetaCache(
+                "paimon", Collections.emptyList(), catalog -> catalog instanceof HMSExternalCatalog);
+        return newManagerWithCaches(hive, hudi, iceberg, paimon);
+    }
+
     @SuppressWarnings("unchecked")
     private ExternalMetaCacheMgr newManagerWithCaches(RecordingExternalMetaCache... caches) throws Exception {
         ExternalMetaCacheMgr metaCacheMgr = new ExternalMetaCacheMgr(true);
@@ -853,7 +861,10 @@ public class ExternalMetaCacheRouteResolverTest {
 
     private void mockCurrentCatalog(long catalogId,
             CatalogIf<? extends DatabaseIf<? extends TableIf>> catalog) {
-        CatalogMgr catalogMgr = new TestingCatalogMgr(catalogId, catalog);
+        CatalogMgr catalogMgr = new CatalogMgr();
+        if (catalog != null) {
+            catalogMgr.getIdToCatalog().put(catalogId, catalog);
+        }
         Env env = new TestingEnv(catalogMgr);
         new MockUp<Env>() {
             @Mock
@@ -861,19 +872,6 @@ public class ExternalMetaCacheRouteResolverTest {
                 return env;
             }
         };
-    }
-
-    private static final class TestingCatalogMgr extends CatalogMgr {
-        private final Map<Long, CatalogIf<? extends DatabaseIf<? extends TableIf>>> catalogs = new HashMap<>();
-
-        private TestingCatalogMgr(long catalogId, CatalogIf<? extends DatabaseIf<? extends TableIf>> catalog) {
-            catalogs.put(catalogId, catalog);
-        }
-
-        @Override
-        public CatalogIf<? extends DatabaseIf<? extends TableIf>> getCatalog(long id) {
-            return catalogs.get(id);
-        }
     }
 
     private static final class TestingEnv extends Env {

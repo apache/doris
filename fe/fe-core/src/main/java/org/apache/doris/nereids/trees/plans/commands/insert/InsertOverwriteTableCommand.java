@@ -142,6 +142,7 @@ public class InsertOverwriteTableCommand extends Command implements NeedAuditEnc
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         TableIf targetTableIf = InsertUtils.getTargetTable(originLogicalQuery, ctx);
+        HMSExternalTable.checkWriteTarget(targetTableIf, "INSERT OVERWRITE");
         //check allow insert overwrite
         if (!allowInsertOverwrite(targetTableIf)) {
             String errMsg = "insert into overwrite only support OLAP and "
@@ -520,6 +521,7 @@ public class InsertOverwriteTableCommand extends Command implements NeedAuditEnc
     @Override
     public Plan getExplainPlan(ConnectContext ctx) {
         TableIf targetTable = InsertUtils.getTargetTable(originLogicalQuery, ctx);
+        HMSExternalTable.checkWriteTarget(targetTable, "INSERT OVERWRITE");
         LogicalPlan planForAnalysis = InsertUtils.pinIcebergWriteSchema(
                 originLogicalQuery, targetTable, branchName, ctx.getStatementContext());
         Optional<CascadesContext> analyzeContext = Optional.of(
