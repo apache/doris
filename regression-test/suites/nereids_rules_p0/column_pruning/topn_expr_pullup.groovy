@@ -66,6 +66,19 @@ suite("topn_expr_pullup") {
     qt_upper_str """ select id, upper(str_col) as name
         from tep_tbl order by id limit 3 """
 
+    // The scan computes length(str_col) once for both predicates. Only int_col can be fetched later.
+    sql "set experimental_enable_virtual_slot_for_cse=true"
+    def virtualQuery = """id, str_col, int_col from tep_tbl
+                          where length(str_col) > 2 and length(str_col) < 10 order by id limit 2"""
+    explain {
+        sql "verbose select ${virtualQuery}"
+        contains("__DORIS_VIRTUAL_COL__")
+        contains("column_idxs_lists: [[5]]")
+    }
+    assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${virtualQuery}"),
+                 sql("select ${virtualQuery}"))
+    sql "set experimental_enable_virtual_slot_for_cse=false"
+
     // =============================================
     // Test 4: Non-PPD — math expr pulled up
     // =============================================
