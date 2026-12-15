@@ -302,6 +302,34 @@ static void create_table_desc(TDescriptorTable& t_desc_table, TTableDescriptor& 
     }
 };
 
+TEST_F(ParquetReaderTest, FooterCacheRequiresFileVersion) {
+    TFileScanRangeParams scan_params;
+    TFileRangeDesc scan_range;
+    cctz::time_zone ctz;
+    TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, ctz);
+    auto read_footer = [&](int64_t mtime, int64_t expected_hits) {
+        SCOPED_TRACE(mtime);
+        io::FileReaderSPtr file;
+        auto st = io::global_local_filesystem()->open_file(
+                "./be/test/exec/test_data/parquet_scanner/test_uuid.parquet", &file);
+        ASSERT_TRUE(st.ok()) << st;
+        scan_range.__set_modification_time(mtime);
+        ParquetReader reader(nullptr, scan_params, scan_range, 1024, &ctz, nullptr, nullptr,
+                             &cache);
+        reader.set_file_reader(file);
+        const FieldDescriptor* schema = nullptr;
+        st = reader.get_file_metadata_schema(&schema);
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_EQ(reader.reader_statistics().file_footer_hit_cache, expected_hits);
+        EXPECT_EQ(reader.reader_statistics().file_footer_read_calls, 1 - expected_hits);
+    };
+    read_footer(0, 0);
+    read_footer(0, 0);
+    read_footer(1, 0);
+    read_footer(1, 1);
+    read_footer(2, 0);
+}
+
 TEST_F(ParquetReaderTest, normal) {
     TDescriptorTable t_desc_table;
     TTableDescriptor t_table_desc;
@@ -402,6 +430,7 @@ TEST_F(ParquetReaderTest, uuid_annotation_preserves_text_across_mapping_flags) {
         TFileScanRangeParams scan_params;
         scan_params.__set_enable_mapping_varbinary(mapping);
         TFileRangeDesc scan_range;
+        scan_range.__set_modification_time(1);
         {
             scan_range.start_offset = 0;
             scan_range.size = 1000;

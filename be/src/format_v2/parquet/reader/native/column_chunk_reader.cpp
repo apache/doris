@@ -2497,19 +2497,24 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
     // The top-level reader clears once and owns the final compact filter. Every fully validated
     // page fragment appends here so page/range boundaries never require intermediate copies.
     *survivor_count = 0;
-    if (_current_encoding != tparquet::Encoding::RLE_DICTIONARY || _page_decoder == nullptr ||
-        !_page_decoder->has_dictionary()) {
+    if (_current_encoding != tparquet::Encoding::RLE_DICTIONARY || _page_decoder == nullptr) {
+        return Status::OK();
+    }
+    // A level-only page uses an empty decoder for skips but still shares the chunk dictionary.
+    // Validate its filter against that dictionary without reading IDs from the previous page.
+    auto* decoder = _empty_value_section ? dictionary_decoder() : _page_decoder;
+    if (decoder == nullptr || !decoder->has_dictionary()) {
         return Status::OK();
     }
     if (UNLIKELY(_remaining_num_values < select_vector.num_values())) {
         return Status::IOError("Decode too many values in current page");
     }
-    if (UNLIKELY(dictionary_filter.size() != _page_decoder->dictionary_size())) {
+    if (UNLIKELY(dictionary_filter.size() != decoder->dictionary_size())) {
         return Status::Corruption("Parquet predicate dictionary has {} entries, expected {}",
-                                  dictionary_filter.size(), _page_decoder->dictionary_size());
+                                  dictionary_filter.size(), decoder->dictionary_size());
     }
 
-    auto& dictionary_decoder = static_cast<BaseDictDecoder&>(*_page_decoder);
+    auto& dict = static_cast<BaseDictDecoder&>(*decoder);
     _nullable_selection_nulls.clear();
     _selected_dictionary_indices.clear();
     const size_t num_values = select_vector.num_values();
@@ -2530,15 +2535,15 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
             const auto selection = select_vector.consume_filtered_non_null_selection();
             _selected_dictionary_indices.resize(num_selected);
             const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
-            RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(
+            RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(
                     selection, _selected_dictionary_indices, row_offset));
         } else {
             // Decode and validate every ID before compacting dense or fragmented selections.
             SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
             _selected_dictionary_indices.resize(num_values);
             const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
-            RETURN_IF_ERROR(dictionary_decoder.decode_dictionary_indices_into(
-                    _selected_dictionary_indices, row_offset));
+            RETURN_IF_ERROR(
+                    dict.decode_dictionary_indices_into(_selected_dictionary_indices, row_offset));
             if (select_vector.has_filter()) {
                 _selected_dictionary_indices.resize(
                         select_vector.compact_non_null_indices(_selected_dictionary_indices));
@@ -2594,7 +2599,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
         } else {
             SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
             _selected_dictionary_indices.resize(selection.selected_values);
-            RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(
+            RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(
                     selection, _selected_dictionary_indices));
         }
         DORIS_CHECK_EQ(_selected_dictionary_indices.size(), selection.selected_values);

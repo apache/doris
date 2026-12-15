@@ -65,7 +65,13 @@ PageReader<IN_COLLECTION, OFFSET_INDEX>::PageReader(io::BufferedStreamReader* re
           _offset_index(offset_index) {
     _next_header_offset = _offset;
     _state = INITIALIZED;
-    _page_cache_key_builder.init(_reader->path(), _reader->mtime());
+    // Path and page offsets can stay identical across same-size file replacements.
+    const auto mtime = _reader->mtime();
+    if (mtime <= 0) {
+        _page_read_ctx.enable_parquet_file_page_cache = false;
+    } else if (_page_read_ctx.enable_parquet_file_page_cache) {
+        _page_cache_key_builder.init(_reader->path(), mtime);
+    }
 
     if constexpr (OFFSET_INDEX) {
         _end_row = _offset_index->page_locations.size() >= 2
@@ -102,8 +108,7 @@ Status PageReader<IN_COLLECTION, OFFSET_INDEX>::parse_page_header() {
     // header + optional v2 levels + uncompressed payload, so we can
     // parse the page header directly from the cached bytes and avoid
     // a file read for the header.
-    if (_page_read_ctx.enable_parquet_file_page_cache && !config::disable_storage_page_cache &&
-        StoragePageCache::instance() != nullptr) {
+    if (page_cache_enabled()) {
         PageCacheHandle handle;
         StoragePageCache::CacheKey key = make_page_cache_key(static_cast<int64_t>(_offset));
         if (StoragePageCache::instance()->lookup(key, &handle, segment_v2::DATA_PAGE)) {
@@ -147,8 +152,6 @@ Status PageReader<IN_COLLECTION, OFFSET_INDEX>::parse_page_header() {
             return Status::OK();
         } else {
             _page_statistics.page_cache_missing_counter += 1;
-            // Clear any existing cache handle on miss to avoid holding stale handle
-            _page_cache_handle = PageCacheHandle();
         }
     }
     // NOTE: page cache lookup for *decompressed* page data is handled in

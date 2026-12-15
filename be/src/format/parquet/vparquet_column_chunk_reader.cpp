@@ -185,8 +185,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
 
     // First, try to reuse a cache handle previously discovered by PageReader
     // (header-only lookup) to avoid a second lookup here.
-    if (_page_read_ctx.enable_parquet_file_page_cache && !config::disable_storage_page_cache &&
-        StoragePageCache::instance() != nullptr) {
+    if (_page_reader->page_cache_enabled()) {
         if (_page_reader->has_page_cache_handle()) {
             const PageCacheHandle& handle = _page_reader->page_cache_handle();
             Slice cached = handle.data();
@@ -264,10 +263,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
                 // Decide whether to cache decompressed payload or compressed payload based on threshold
                 bool cache_payload_decompressed = should_cache_decompressed(header, _metadata);
 
-                if (_page_read_ctx.enable_parquet_file_page_cache &&
-                    !config::disable_storage_page_cache &&
-                    StoragePageCache::instance() != nullptr &&
-                    !_page_reader->header_bytes().empty()) {
+                if (_page_reader->page_cache_enabled() && !_page_reader->header_bytes().empty()) {
                     if (cache_payload_decompressed) {
                         _try_cache_page(level_bytes, _page_data, true);
                     } else {
@@ -280,9 +276,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
             } else {
                 // no compression on this page, use the data directly
                 _page_data = Slice(compressed_data.data, compressed_data.size);
-                if (_page_read_ctx.enable_parquet_file_page_cache &&
-                    !config::disable_storage_page_cache &&
-                    StoragePageCache::instance() != nullptr) {
+                if (_page_reader->page_cache_enabled()) {
                     _try_cache_page(level_bytes, _page_data, true);
                 }
             }
@@ -302,8 +296,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
             // copy page data out
             _page_data = Slice(uncompressed_data.data, uncompressed_data.size);
             // Optionally cache uncompressed data for uncompressed pages
-            if (_page_read_ctx.enable_parquet_file_page_cache &&
-                !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr) {
+            if (_page_reader->page_cache_enabled()) {
                 _try_cache_page(level_bytes, _page_data, true);
             }
         }
@@ -379,8 +372,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
     bool dict_loaded = false;
 
     // Try to load dictionary page from cache
-    if (_page_read_ctx.enable_parquet_file_page_cache && !config::disable_storage_page_cache &&
-        StoragePageCache::instance() != nullptr) {
+    if (_page_reader->page_cache_enabled()) {
         if (_page_reader->has_page_cache_handle()) {
             const PageCacheHandle& handle = _page_reader->page_cache_handle();
             Slice cached = handle.data();
@@ -430,9 +422,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
             // If uncompressed_page_size == 0, should_cache_decompressed will return true
             bool cache_payload_decompressed = should_cache_decompressed(header, _metadata);
 
-            if (_page_read_ctx.enable_parquet_file_page_cache &&
-                !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr &&
-                !_page_reader->header_bytes().empty()) {
+            if (_page_reader->page_cache_enabled() && !_page_reader->header_bytes().empty()) {
                 if (cache_payload_decompressed) {
                     // Cache the decompressed dictionary page
                     // If dict_num == 0, `dict_slice` will be empty
@@ -458,9 +448,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
             memcpy(dict_data.get(), dict_slice.data, dict_slice.size);
 
             // Cache the uncompressed dictionary page
-            if (_page_read_ctx.enable_parquet_file_page_cache &&
-                !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr &&
-                !_page_reader->header_bytes().empty()) {
+            if (_page_reader->page_cache_enabled() && !_page_reader->header_bytes().empty()) {
                 Slice payload(dict_data.get(), uncompressed_size);
                 _try_cache_page({}, payload, true);
             }
