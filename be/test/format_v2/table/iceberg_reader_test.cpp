@@ -10739,6 +10739,125 @@ TIcebergResidualExpr make_int_cmp_residual(TIcebergResidualOp::type op, int32_t 
     return expr;
 }
 
+static void check_residual_values(const std::string& path, FileFormat format,
+                                  TFileScanRangeParams& params,
+                                  const std::vector<ColumnDefinition>& columns, int id_index,
+                                  int field_id, TIcebergResidualOp::type op,
+                                  const std::optional<TIcebergResidualLiteral>& literal,
+                                  const std::vector<int32_t>& expected) {
+    TIcebergResidualNode node;
+    node.__set_op(op);
+    node.__set_field_id(field_id);
+    if (literal) {
+        node.__set_literals({*literal});
+    }
+    TIcebergResidualExpr residual;
+    residual.__set_nodes({node});
+    auto desc = make_iceberg_table_format_desc(path, {}, 3);
+    desc.iceberg_params.__set_residual_expr(residual);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("typed_residual");
+    io::FileReaderStats stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&stats, &cache_stats);
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile, format);
+    auto split = build_split_options(path);
+    split.current_split_format = format;
+    split.current_range.__set_table_format_params(desc);
+    auto status = reader.prepare_split(split);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<int32_t> actual;
+    bool eof = false;
+    while (!eof) {
+        auto block = build_table_block(columns);
+        status = reader.get_block(&block, &eof);
+        ASSERT_TRUE(status.ok()) << status;
+        for (size_t row = 0; row < block.rows(); ++row) {
+            actual.push_back((*block.get_by_position(id_index).column)[row].get<TYPE_INT>());
+        }
+    }
+    EXPECT_EQ(actual, expected);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergResidualTest, MissingOptionalColumnWithoutDefaultIsNull) {
+    test::ScopedTempDirectory directory("iceberg-residual-missing-optional");
+    const auto path = (directory.path() / "data.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(path, "id", {1, 2, 3}, 0));
+    TColumnType type;
+    type.__set_type(TPrimitiveType::INT);
+    auto params = make_local_parquet_scan_params();
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 0),
+                  external_schema_field("extra", 99, {}, std::nullopt, type, false, true)})});
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+    ASSERT_NO_FATAL_FAILURE(check_residual_values(path, FileFormat::PARQUET, params, columns, 0, 99,
+                                                  TIcebergResidualOp::IS_NULL, std::nullopt,
+                                                  {1, 2, 3}));
+    ASSERT_NO_FATAL_FAILURE(check_residual_values(path, FileFormat::PARQUET, params, columns, 0, 99,
+                                                  TIcebergResidualOp::NOT_NULL, std::nullopt, {}));
+}
+
+TEST(IcebergResidualTest, UuidUsesSignedHighAndLowHalves) {
+    test::ScopedTempDirectory directory("iceberg-residual-uuid");
+    std::string zero(16, '\0');
+    auto high = zero;
+    auto low = zero;
+    high[0] = low[8] = '\x80';
+    TIcebergResidualLiteral literal;
+    literal.__set_type(TIcebergResidualLiteralType::UUID);
+    literal.__set_binary_val(zero);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>()),
+            make_table_column(1, "u", std::make_shared<DataTypeUUID>())};
+    for (auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        auto path = (directory.path() / (format == FileFormat::PARQUET ? "u.parquet" : "u.orc"))
+                            .string();
+        ASSERT_NO_FATAL_FAILURE(
+                write_iceberg_uuid_file(path, format, {zero, high, low, std::nullopt}, true));
+        auto params = make_local_scan_params(format);
+        params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+        ASSERT_NO_FATAL_FAILURE(check_residual_values(path, format, params, columns, 0, 1,
+                                                      TIcebergResidualOp::LT, literal, {1, 2, 3}));
+    }
+}
+
+TEST(IcebergResidualTest, MissingTimeDefaultAndFarFutureTimestamp) {
+    test::ScopedTempDirectory directory("iceberg-residual-temporal");
+    const auto data_path = (directory.path() / "data.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(data_path, "id", {0, 1}, 0));
+    TColumnType placeholder;
+    placeholder.__set_type(TPrimitiveType::STRING);
+    auto params = make_local_parquet_scan_params();
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 0),
+                  external_schema_field("tm", 99, {}, "00:00", placeholder, false, true)})});
+    TIcebergResidualLiteral literal;
+    literal.__set_type(TIcebergResidualLiteralType::TIME);
+    literal.__set_long_val(0);
+    ASSERT_NO_FATAL_FAILURE(
+            check_residual_values(data_path, FileFormat::PARQUET, params,
+                                  {make_table_column(0, "id", std::make_shared<DataTypeInt32>())},
+                                  0, 99, TIcebergResidualOp::EQ, literal, {0, 1}));
+
+    const auto ts_path = (directory.path() / "ts.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(
+            write_timestamp_int_parquet_file(ts_path, {0, 1700000000000000LL}, {1, 2}));
+    auto ts_params = make_local_parquet_scan_params();
+    ts_params.__set_enable_mapping_timestamp_tz(true);
+    literal.__set_type(TIcebergResidualLiteralType::TIMESTAMPTZ);
+    literal.__set_long_val(10413792000000000LL); // 2300-01-01 UTC, outside int64 nanoseconds.
+    ASSERT_NO_FATAL_FAILURE(check_residual_values(
+            ts_path, FileFormat::PARQUET, ts_params,
+            {make_table_column(0, "event_time", std::make_shared<DataTypeTimeStampTz>(6)),
+             make_table_column(1, "id", std::make_shared<DataTypeInt32>())},
+            1, 0, TIcebergResidualOp::LT, literal, {1, 2}));
+}
+
 TEST(IcebergResidualTest, FiltersRowsIncludingHiddenUnprojectedColumn) {
     test::ScopedTempDirectory directory("iceberg-residual-hidden");
     const auto data_path = (directory.path() / "data.parquet").string();

@@ -358,7 +358,8 @@ public class IcebergRestScanPlanningTest {
             Assertions.assertNotEquals(tagged, sdk.refs().get("hour").snapshotId());
             TableScan refScan = IcebergServerPlannedReadView.configureScan(view, byRef, historical);
             Assertions.assertEquals("org.apache.iceberg.rest.RESTTableScan", refScan.getClass().getName());
-            Assertions.assertSame(sdk, refScan.table());
+            Assertions.assertSame(sdk.io(), refScan.table().io());
+            Assertions.assertTrue(refScan.table().specs().get(sdk.spec().specId()).schema().sameSchema(historical));
             Assertions.assertEquals(tagged, refScan.snapshot().snapshotId());
             Assertions.assertTrue(refScan.schema().sameSchema(historical));
             Assertions.assertNotNull(refScan.schema().findField("id"));

@@ -57,6 +57,10 @@ import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TIcebergFileDesc;
+import org.apache.doris.thrift.TIcebergResidualExpr;
+import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
@@ -142,6 +146,35 @@ public class PluginDrivenScanNodeBeSplitTest {
         @Override
         public void close() {
             QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
+        }
+    }
+
+    @Test
+    public void mixedRangesRequireAReaderThatUnderstandsFilters() {
+        try (Fixture fixture = new Fixture(new SessionVariable())) {
+            boolean seenFilter = false;
+            for (boolean filtered : List.of(false, true, false)) {
+                ConnectorScanRange range = new ConnectorScanRange() {
+                    @Override
+                    public Map<String, String> getProperties() {
+                        return Collections.emptyMap();
+                    }
+
+                    @Override
+                    public void populateRangeParams(TTableFormatFileDesc table, TFileRangeDesc file) {
+                        file.setFormatType(TFileFormatType.FORMAT_PARQUET);
+                        if (filtered) {
+                            table.setIcebergParams(new TIcebergFileDesc().setResidualExpr(new TIcebergResidualExpr()));
+                        }
+                    }
+                };
+                fixture.node.setScanParams(new TFileRangeDesc(), new PluginDrivenSplit(range));
+                TPlanNode plan = new TPlanNode();
+                fixture.node.toThrift(plan);
+                Assertions.assertEquals(filtered || seenFilter ? TPlanNodeType.FILE_SCAN_NODE_WITH_RANGE_FILTERS
+                        : TPlanNodeType.FILE_SCAN_NODE, plan.getNodeType());
+                seenFilter |= filtered;
+            }
         }
     }
 

@@ -1150,6 +1150,12 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // Synthesized by the reader for DML and never in the schema. Its handle tells the scan provider that a
             // scan produces row IDs (IcebergScanPlanProvider#rejectRowIdScanWithoutPartitionData).
             handles.put(DORIS_ICEBERG_ROWID_COL, new IcebergColumnHandle(DORIS_ICEBERG_ROWID_COL, -1));
+            // Expose the slot so planning can reject REST tasks without file sequence numbers.
+            if (IcebergScanPlanning.requiresServerSideScanPlanning(dataTable)
+                    && getFormatVersion(dataTable) >= ICEBERG_ROW_LINEAGE_MIN_VERSION) {
+                handles.put(ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_COL, new IcebergColumnHandle(
+                        ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_COL, ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID));
+            }
         }
         return handles;
     }
@@ -2867,9 +2873,27 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public boolean supportsNativePartitionPlanning(ConnectorSession session, ConnectorTableHandle handle) {
-        return !((IcebergTableHandle) handle).isSystemTable()
-                && (session == null || !Boolean.parseBoolean(session.getSessionProperties()
-                        .getOrDefault("enable_iceberg_internal_partition_pruning", "false")));
+        IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
+        if (iceHandle.isSystemTable()) {
+            return false;
+        }
+        if (session == null || !Boolean.parseBoolean(session.getSessionProperties()
+                .getOrDefault("enable_iceberg_internal_partition_pruning", "false"))) {
+            return true;
+        }
+        // REST owns pruning. Do not probe the catalog or build a local partitions table here.
+        return IcebergStatementScope.hasReadTable(session, iceHandle.getDbName(), iceHandle.getTableName())
+                && IcebergScanPlanning.requiresServerSideScanPlanning(resolveStatementTable(session, iceHandle));
+    }
+
+    private Table resolveTableForPartitionListing(ConnectorSession session, IcebergTableHandle handle) {
+        Table table = resolveTableForRead(session, handle);
+        if (IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                && table.currentSnapshot() != null && IcebergPartitionUtils.hasPartitionedSpec(table)) {
+            throw new DorisConnectorException("Partition enumeration is not supported for Iceberg REST "
+                    + "server-planned table " + table.name());
+        }
+        return table;
     }
 
     // ========== B-2: partition enumeration (MTMV RANGE view + SHOW PARTITIONS) ==========
@@ -2909,7 +2933,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 if (mvccPartitionViewCache == null || iceHandle.isResolvedEmptySnapshot()) {
                     return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
                 }
-                Table table = resolveTableForRead(session, iceHandle);
+                Table table = resolveTableForPartitionListing(session, iceHandle);
                 // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
                 // cache generation; omitting it can retain a stale derived view for the full cache TTL.
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
@@ -2938,7 +2962,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             return IcebergPartitionUtils.buildResolvedEmptyMvccPartitionView(
                     iceHandle.getResolvedEmptyPartitionStyle());
         }
-        Table table = resolveTableForRead(session, iceHandle);
+        Table table = resolveTableForPartitionListing(session, iceHandle);
         return buildMvccPartitionView(table, iceHandle);
     }
 
@@ -2959,7 +2983,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
         try {
             return executeAuthenticated(() -> {
-                Table table = resolveTableForRead(session, iceHandle);
+                Table table = resolveTableForPartitionListing(session, iceHandle);
                 return IcebergPartitionUtils.listPartitionNames(table,
                         TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()), partitionCache);
             });
@@ -3030,7 +3054,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 if (listPartitionsViewCache == null || filter.isPresent()) {
                     return listPartitionsUncached(session, iceHandle);
                 }
-                Table table = resolveTableForRead(session, iceHandle);
+                Table table = resolveTableForPartitionListing(session, iceHandle);
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
                         iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
                         table.spec().specId());
@@ -3052,7 +3076,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      */
     private List<ConnectorPartitionInfo> listPartitionsUncached(
             ConnectorSession session, IcebergTableHandle iceHandle) {
-        Table table = resolveTableForRead(session, iceHandle);
+        Table table = resolveTableForPartitionListing(session, iceHandle);
         return listPartitions(table, iceHandle);
     }
 
@@ -3316,6 +3340,28 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
             ConnectorTableHandle handle) {
         return ((IcebergTableHandle) handle).withTopnLazyMaterialize(true);
+    }
+
+    @Override
+    public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
+            ConnectorTableHandle handle, List<String> lazyColumns) {
+        if (lazyColumns.stream().anyMatch(ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_COL::equalsIgnoreCase)) {
+            IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
+            if (!iceHandle.isSystemTable()) {
+                checkSequenceNumberRead(loadTable(session, iceHandle));
+            }
+        }
+        return applyTopnLazyMaterialization(session, handle);
+    }
+
+    static void checkSequenceNumberRead(Table table) {
+        // The REST task wire format omits fileSequenceNumber. A file's data sequence number
+        // can differ after rewrites and is not a valid substitute.
+        if (IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                && getFormatVersion(table) >= ICEBERG_ROW_LINEAGE_MIN_VERSION) {
+            throw new DorisConnectorException("Iceberg REST server planning cannot supply "
+                    + ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_COL + ". Use client-side scan planning");
+        }
     }
 
     // ========== Internal helpers ==========

@@ -61,6 +61,14 @@ int compare_non_null_values(const IColumn& lhs, size_t lhs_row, const IColumn& r
         return compare_floating(f64->get_data()[lhs_row],
                                 assert_cast<const ColumnFloat64&>(rhs).get_data()[rhs_row]);
     }
+    if (const auto* uuid = check_and_get_column<ColumnUUID>(lhs)) {
+        // java.util.UUID compares two signed longs, high half first. Flip both sign
+        // bits to obtain the same order with the native unsigned 128-bit carrier.
+        constexpr UUIDValueType sign_bits = (UUIDValueType {1} << 127) | (UUIDValueType {1} << 63);
+        const auto a = uuid->get_data()[lhs_row] ^ sign_bits;
+        const auto b = assert_cast<const ColumnUUID&>(rhs).get_data()[rhs_row] ^ sign_bits;
+        return (a > b) - (a < b);
+    }
     const bool lhs_binary = check_and_get_column<ColumnString>(lhs) != nullptr ||
                             check_and_get_column<ColumnVarbinary>(lhs) != nullptr;
     const bool rhs_binary = check_and_get_column<ColumnString>(rhs) != nullptr ||

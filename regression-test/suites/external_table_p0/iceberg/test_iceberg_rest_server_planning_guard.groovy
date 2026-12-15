@@ -24,7 +24,7 @@ import com.amazonaws.services.s3.model.GetObjectRequest
 import groovy.json.JsonSlurper
 import org.junit.jupiter.api.Assertions
 
-suite("test_iceberg_rest_server_planning_guard", "p0,external") {
+suite("test_iceberg_rest_server_planning_guard", "p0,external,iceberg,external_docker,external_docker_iceberg") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest"))) {
         return
     }
@@ -169,6 +169,42 @@ suite("test_iceberg_rest_server_planning_guard", "p0,external") {
     test {
         sql "SELECT * FROM rest_guard_restricted.rest_guard_db.`populated\$files`"
         exception "Iceberg server-side scan planning is not supported"
+    }
+    // Reuse a historical name for the partition field. The tag still binds a to the data field.
+    String writer = "rest_guard_client.rest_guard_db"
+    String reader = "rest_guard_restricted.rest_guard_db"
+    sql "DROP TABLE IF EXISTS ${writer}.tagged"
+    sql "CREATE TABLE ${writer}.tagged (p INT, a INT) PARTITION BY LIST (p) ()"
+    sql "INSERT INTO ${writer}.tagged VALUES (1,7),(1,9),(2,8)"
+    sql "ALTER TABLE ${writer}.tagged CREATE TAG original"
+    String taggedRead = "SELECT p,a FROM ${reader}.tagged FOR VERSION AS OF 'original' WHERE a=7 ORDER BY p"
+    sql "REFRESH CATALOG rest_guard_restricted"
+    sql "SET enable_sql_cache = false"
+    order_qt_tag_before_rename taggedRead
+    sql "ALTER TABLE ${writer}.tagged RENAME COLUMN a old_a"
+    sql "ALTER TABLE ${writer}.tagged RENAME COLUMN p a"
+    // The cached read view cannot observe schema-only commits from another catalog.
+    order_qt_tag_cached taggedRead
+    sql "DROP TABLE IF EXISTS ${writer}.lineage"
+    sql "CREATE TABLE ${writer}.lineage (id INT) PROPERTIES ('format-version'='3')"
+    sql "INSERT INTO ${writer}.lineage VALUES (1),(2)"
+    sql "REFRESH CATALOG rest_guard_restricted"
+    order_qt_tag_client "SELECT p,a FROM ${writer}.tagged FOR VERSION AS OF 'original' WHERE a=7 ORDER BY p"
+    order_qt_tag_server taggedRead
+    sql "SET enable_iceberg_internal_partition_pruning = true"
+    try {
+        order_qt_partition "SELECT a,old_a FROM ${reader}.tagged WHERE a=1 ORDER BY old_a"
+        explain {
+            sql "SELECT a,old_a FROM ${reader}.tagged WHERE a=1"
+            contains "inputSplitNum=1,"
+        }
+    } finally {
+        sql "SET enable_iceberg_internal_partition_pruning = DEFAULT"
+    }
+    order_qt_lineage "SELECT id,_row_id FROM ${reader}.lineage ORDER BY id"
+    test {
+        sql "SELECT _last_updated_sequence_number FROM ${reader}.lineage"
+        exception "cannot supply _last_updated_sequence_number"
     }
     order_qt_client_after "SELECT * FROM rest_guard_client.rest_guard_db.populated ORDER BY id"
     sql "DROP CATALOG rest_guard_restricted"

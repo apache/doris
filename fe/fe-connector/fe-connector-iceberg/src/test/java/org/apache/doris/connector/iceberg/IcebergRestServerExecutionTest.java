@@ -68,6 +68,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -172,7 +173,7 @@ public class IcebergRestServerExecutionTest {
             PlanTableScanRequest submitted = PlanTableScanRequestParser.fromJson(fixture.lastPlanRequest);
             Assertions.assertEquals(table.currentSnapshot().snapshotId(), submitted.snapshotId());
             Assertions.assertEquals(List.of("name"), submitted.select());
-            Assertions.assertEquals("ref(name=\"id\") > 0", submitted.filter().toString());
+            Assertions.assertEquals("true", submitted.filter().toString());
             // f2 had residual=false and must be pruned; f1 keeps id <= 2 residual.
             Assertions.assertEquals(1, ranges.size());
             IcebergScanRange range = (IcebergScanRange) ranges.get(0);
@@ -283,6 +284,20 @@ public class IcebergRestServerExecutionTest {
     }
 
     @Test
+    public void cancellationDuringPollingClosesThePlanBeforeReturning() throws Exception {
+        try (RestFixture fixture = new RestFixture(PlanMode.ASYNC_AND_BATCHED)) {
+            ConnectorScanContext context = new ConnectorScanContext();
+            fixture.onPoll = context::cancel;
+            IcebergScanPlanProvider provider = fixture.provider(null);
+            ConnectorScanRequest request = ConnectorScanRequest.builder(new IcebergTableHandle("db", "t"), List.of())
+                    .scanContext(context).backendCapabilities(RESIDUAL_CAPS).build();
+            Assertions.assertThrows(CancellationException.class, () -> provider.planScan(null, request));
+            Assertions.assertEquals(1, fixture.cancelPlanRequests.get());
+            Assertions.assertTrue(context.getStorageCredentialOverrides().isEmpty());
+        }
+    }
+
+    @Test
     public void timedOutPlanIsCancelledWithoutReadingManifests() throws Exception {
         try (RestFixture fixture = new RestFixture(PlanMode.TIMEOUT)) {
             Table table = fixture.load();
@@ -294,6 +309,8 @@ public class IcebergRestServerExecutionTest {
                     () -> provider.planScan(null, ConnectorScanRequest.builder(
                             new IcebergTableHandle("db", "t"), List.of()).backendCapabilities(RESIDUAL_CAPS).build()));
             Assertions.assertTrue(failure.getMessage().contains("timeout"), failure.getMessage());
+            Assertions.assertFalse(failure.getMessage().contains("async-1"));
+            Assertions.assertNull(failure.getCause());
             Assertions.assertEquals(1, fixture.fetchPlanRequests.get());
             Assertions.assertEquals(1, fixture.cancelPlanRequests.get());
             Assertions.assertEquals(0, fixture.io(table).reads.get());
@@ -317,6 +334,8 @@ public class IcebergRestServerExecutionTest {
                     ConnectorScanRequest.builder(new IcebergTableHandle("db", "t"), List.of())
                             .coarseSplitSize(64 * mb).backendCapabilities(RESIDUAL_CAPS).build());
             Assertions.assertEquals(3, ranges.size());
+            // REST task workers may deliver files in either order.
+            ranges = ranges.stream().sorted(Comparator.comparingLong(ConnectorScanRange::getStart)).toList();
             Assertions.assertEquals(0L, ranges.get(0).getStart());
             Assertions.assertEquals(32 * mb, ranges.get(0).getLength());
             Assertions.assertTrue(ranges.get(0).supportsBeSplitRefinement());
@@ -363,6 +382,24 @@ public class IcebergRestServerExecutionTest {
     }
 
     @Test
+    public void rejectsAmbiguousRootedV4PathsWithoutManifestProvenance() throws Exception {
+        String plan = """
+                {"status":"completed","file-scan-tasks":[{"data-file":{"content":"data",
+                 "file-path":"/data/part.parquet","file-format":"PARQUET","spec-id":0,
+                 "record-count":4,"file-size-in-bytes":100},"residual-filter":true}]}
+                """;
+        try (RestFixture fixture = new RestFixture(true, PlanMode.custom(plan), table -> {
+            table.updateLocation().setLocation("s3://bucket/db/t").commit();
+            table.updateProperties().set("format-version", "4").commit();
+        })) {
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> fixture.provider(null).planScan(null, ConnectorScanRequest.builder(
+                            new IcebergTableHandle("db", "t"), List.of()).build()));
+            Assertions.assertTrue(error.getMessage().contains("Ambiguous rooted"), error.getMessage());
+        }
+    }
+
+    @Test
     public void branchAndLatestReadCurrentSchemaWhileTagUsesSnapshotSchema() throws Exception {
         PlanMode empty = PlanMode.custom("{\"status\":\"completed\",\"file-scan-tasks\":[]}");
         try (RestFixture fixture = new RestFixture(true, empty, table -> {
@@ -380,6 +417,84 @@ public class IcebergRestServerExecutionTest {
             fixture.assertProjection(handle.withSnapshot(id, null, currentSchema), "new_name", false);
             fixture.assertProjection(handle.withSnapshot(id, "original", oldSchema), "name", true);
             fixture.assertProjection(handle.withSnapshot(id, null, oldSchema), "name", true);
+        }
+    }
+
+    @Test
+    public void historicalFilterStaysLocalAndServerPolicyUsesTheHistoricalFieldId() throws Exception {
+        String plan = """
+                {"status":"completed","file-scan-tasks":[{"data-file":{"content":"data",
+                  "file-path":"s3://bucket/db/t/tagged.parquet","file-format":"PARQUET","spec-id":1,
+                  "partition":[1],"record-count":4,"file-size-in-bytes":100},
+                  "residual-filter":{"type":"eq","term":"name","value":"allowed"}}]}
+                """;
+        try (RestFixture fixture = new RestFixture(true, PlanMode.custom(plan), table -> {
+            table.updateSpec().addField("id").commit();
+            table.newAppend().appendFile(DataFiles.builder(table.spec()).withPartitionPath("id=1")
+                    .withPath("s3://bucket/db/t/tagged.parquet").withRecordCount(4).withFileSizeInBytes(100).build())
+                    .commit();
+            table.updateSchema().renameColumn("name", "old_name").commit();
+            table.updateSchema().renameColumn("id", "name").commit();
+        })) {
+            Table table = fixture.load();
+            IcebergTableHandle handle = new IcebergTableHandle("db", "t").withSnapshot(
+                    table.currentSnapshot().snapshotId(), null, table.currentSnapshot().schemaId());
+            ConnectorType string = ConnectorType.of("STRING");
+            ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("name", string), new ConnectorLiteral(string, "allowed"));
+            List<ConnectorScanRange> ranges = fixture.provider(null).planScan(null,
+                    ConnectorScanRequest.builder(handle, List.of(new IcebergColumnHandle("id", 1)))
+                            .filter(Optional.of(filter)).backendCapabilities(RESIDUAL_CAPS).build());
+            PlanTableScanRequest submitted = PlanTableScanRequestParser.fromJson(fixture.lastPlanRequest);
+            Assertions.assertEquals("true", submitted.filter().toString());
+            Assertions.assertEquals(1, ranges.size());
+            IcebergScanRange range = (IcebergScanRange) ranges.get(0);
+            Assertions.assertEquals(2, range.getResidualExpr().getNodes().get(0).getFieldId());
+        }
+    }
+
+    @Test
+    public void serverTasksValidateEqualityDeleteKeysAgainstTheSelectedSchema() throws Exception {
+        String plan = """
+                {"status":"completed","file-scan-tasks":[
+                  {"data-file":{"content":"data","file-path":"s3://bucket/db/t/a.parquet",
+                    "file-format":"PARQUET","spec-id":0,"record-count":4,"file-size-in-bytes":100},
+                    "delete-file-references":[0],"residual-filter":true}],
+                 "delete-files":[
+                  {"spec-id":0,"content":"equality-deletes","file-path":"s3://bucket/db/t/eq.parquet",
+                    "file-format":"PARQUET","record-count":1,"file-size-in-bytes":50,"equality-ids":[3]}]}
+                """;
+        try (RestFixture fixture = new RestFixture(true, PlanMode.custom(plan), table -> {
+            table.updateSchema().addColumn("ts", Types.TimestampNanoType.withZone()).commit();
+            table.newAppend().appendFile(DataFiles.builder(table.spec())
+                    .withPath("s3://bucket/db/t/a.parquet").withRecordCount(4).withFileSizeInBytes(100).build())
+                    .commit();
+            table.updateSchema().deleteColumn("ts").commit();
+        })) {
+            Table table = fixture.load();
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = table;
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of()), ignored -> ops, null, null, null);
+            IcebergTableHandle handle = new IcebergTableHandle("db", "t");
+            IcebergTableHandle historical = handle.withSnapshot(
+                    table.currentSnapshot().snapshotId(), null, table.currentSnapshot().schemaId());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(historical,
+                    List.of(new IcebergColumnHandle("id", 1))).backendCapabilities(RESIDUAL_CAPS).build();
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(null, request));
+            Assertions.assertTrue(error.getMessage().contains("equality deletes on timestamptz_ns"),
+                    error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("field ID 3"), error.getMessage());
+
+            ConnectorScanRequest latest = ConnectorScanRequest.builder(handle,
+                    List.of(new IcebergColumnHandle("id", 1))).backendCapabilities(RESIDUAL_CAPS).build();
+            DorisConnectorException missing = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(null, latest));
+            Assertions.assertTrue(missing.getMessage().contains("not present in the pinned schema"),
+                    missing.getMessage());
+            Assertions.assertEquals(2, fixture.planRequests.get());
+            Assertions.assertEquals(0, fixture.io(table).reads.get());
         }
     }
 
@@ -411,6 +526,9 @@ public class IcebergRestServerExecutionTest {
             List<ConnectorScanRange> ranges = provider.planScan(null, ConnectorScanRequest.builder(
                     new IcebergTableHandle("db", "t"), List.of()).backendCapabilities(RESIDUAL_CAPS).build());
             Assertions.assertEquals(2, ranges.size());
+            ranges = ranges.stream().sorted(Comparator.comparing(r -> r.getPath().orElseThrow())).toList();
+            Assertions.assertTrue(ranges.get(0).getPath().orElseThrow().endsWith("/a.parquet"));
+            Assertions.assertTrue(ranges.get(1).getPath().orElseThrow().endsWith("/b.parquet"));
             TTableFormatFileDesc first = new TTableFormatFileDesc();
             TTableFormatFileDesc second = new TTableFormatFileDesc();
             ((IcebergScanRange) ranges.get(0)).populateRangeParams(first, new TFileRangeDesc());
@@ -520,6 +638,11 @@ public class IcebergRestServerExecutionTest {
                 Assertions.assertEquals("", overrides.get("AWS_TOKEN"));
                 Assertions.assertFalse(overrides.containsKey(IcebergScanCredentialResolver.REST_SCAN_PLAN_ID_KEY));
             }
+            ConnectorScanRequest cancelled = ConnectorScanRequest.builder(handle, List.of())
+                    .backendCapabilities(RESIDUAL_CAPS).build();
+            cancelled.getScanContext().cancel();
+            Assertions.assertThrows(CancellationException.class, () -> provider.planScan(session, cancelled));
+            Assertions.assertTrue(cancelled.getScanContext().getStorageCredentialOverrides().isEmpty());
             Assertions.assertEquals(1, fixture.planRequests.get(), "self-join should reuse planned tasks once");
             Assertions.assertEquals(0, fixture.io(table).reads.get());
             Map<String, String> metrics = provider.collectScanProfiles(session).get(0).getMetrics();
@@ -545,6 +668,8 @@ public class IcebergRestServerExecutionTest {
                             new IcebergTableHandle("db", "t"), List.of()).build()));
             Assertions.assertTrue(planErr.getMessage().contains("server-side scan planning failed"),
                     planErr.getMessage());
+            Assertions.assertFalse(planErr.getMessage().contains("private-error-text"));
+            Assertions.assertNull(planErr.getCause());
             Assertions.assertEquals(1, fixture.planRequests.get());
 
             // System tables must remain rejected before calling /plan.
@@ -568,7 +693,9 @@ public class IcebergRestServerExecutionTest {
     }
 
     private static final class PlanMode {
-        static final PlanMode FAIL_500 = new PlanMode(500, "", false);
+        static final PlanMode FAIL_500 = new PlanMode(500, """
+                {"error":{"message":"private-error-text","type":"InternalServerError","code":500}}
+                """, false);
         static final PlanMode TIMEOUT = new PlanMode(200, "", true);
         static final PlanMode ASYNC_AND_BATCHED = new PlanMode(200, "", true);
 
@@ -593,6 +720,8 @@ public class IcebergRestServerExecutionTest {
         private final RESTCatalog catalog = new RESTCatalog();
         private final AtomicInteger planRequests = new AtomicInteger();
         private volatile String lastPlanRequest;
+        private volatile Runnable onPoll = () -> {};
+
         private final AtomicInteger fetchPlanRequests = new AtomicInteger();
         private final AtomicInteger fetchTasksRequests = new AtomicInteger();
         private final AtomicInteger cancelPlanRequests = new AtomicInteger();
@@ -654,6 +783,7 @@ public class IcebergRestServerExecutionTest {
                     }
                 } else if (path.equals("/v1/namespaces/db/tables/t/plan/async-1") && "GET".equals(method)) {
                     int attempt = fetchPlanRequests.incrementAndGet();
+                    onPoll.run();
                     if (attempt == 1) {
                         response = "{\"status\":\"submitted\",\"plan-id\":\"async-1\"}"
                                 .getBytes(StandardCharsets.UTF_8);

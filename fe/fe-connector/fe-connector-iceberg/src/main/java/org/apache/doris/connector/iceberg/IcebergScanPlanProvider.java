@@ -454,6 +454,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                         request.getFilter(), session, request.getScanContext()));
             }
             Table table = resolveTable(session, icebergHandle);
+            if (request.getColumns().stream().anyMatch(column -> column instanceof IcebergColumnHandle
+                    && ((IcebergColumnHandle) column).getFieldId()
+                            == IcebergSchemaUtils.ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID)) {
+                IcebergConnectorMetadata.checkSequenceNumberRead(table);
+            }
             // A REST plan can depend on the requested columns. The local manifest cache still
             // shares its enumeration across projections.
             Set<Integer> projection = IcebergScanPlanning.requiresServerSideScanPlanning(table)
@@ -1008,8 +1013,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             if (!projection.isEmpty()) {
                 scan = scan.project(TypeUtil.select(scanSchema, projection));
             }
-            return planServerSideScan(session, table, scan, iceHandle, scanSchema, coarseSplitSize,
-                    scanContext);
+            Expression fileFilter = combineFilter(filter, table, scanSchema, session);
+            return planServerSideScan(session, table, scan, iceHandle, scanSchema, fileFilter,
+                    coarseSplitSize, scanContext);
         }
         // FIX-SCAN-METRICS: attach a per-scan metrics reporter so the iceberg SDK's ScanReport (planning time,
         // data/delete files, scanned vs skipped manifests) is captured into the query profile — restores the
@@ -1134,6 +1140,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             TableScan scan,
             IcebergTableHandle iceHandle,
             Schema scanSchema,
+            Expression fileFilter,
             long coarseSplitSize,
             ConnectorScanContext scanContext) {
         String qualifiedTable = iceHandle.getDbName() + "." + iceHandle.getTableName();
@@ -1147,6 +1154,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Set<String> rewriteScope = iceHandle.getRewriteFileScope();
 
         long startNanos = System.nanoTime();
+        // Use the pinned schema and the returned tasks for conservative file pruning. No manifest
+        // access is needed. Missing metrics keep a file eligible and Doris still evaluates the SQL.
+        Predicate<FileScanTask> mayMatch = serverTaskFilter(scanSchema, fileFilter);
         // Keep only executable tasks. Close both SDK resources even if conversion fails mid-page.
         List<FileScanTask> keptTasks = new ArrayList<>();
         List<TIcebergResidualExpr> keptResiduals = new ArrayList<>();
@@ -1157,6 +1167,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         scanContext.checkCancelled();
         try (CloseableIterable<FileScanTask> iterable = scan.planFiles();
                 CloseableIterator<FileScanTask> iterator = iterable.iterator()) {
+            scanContext.checkCancelled();
             extractedCreds = IcebergScanCredentialResolver.extractAfterPlanning(table, scan);
             while (true) {
                 scanContext.checkCancelled();
@@ -1171,7 +1182,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 IcebergResidualConverter.ConversionResult residualResult =
                         IcebergResidualConverter.convert(task.residual(), scanSchema, qualifiedTable);
-                if (residualResult.isAlwaysFalse()) {
+                if (residualResult.isAlwaysFalse() || !mayMatch.test(task)) {
                     continue;
                 }
                 TIcebergResidualExpr residualExpr = residualResult.getExpr();
@@ -1181,14 +1192,15 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 validateServerEqualityDeleteSchema(task, scanSchema, qualifiedTable);
                 keptTasks.add(task);
                 keptResiduals.add(residualExpr);
-                plannedRawPaths.add(task.file().path().toString());
+                plannedRawPaths.add(serverTaskPath(task.file().path(), formatVersion));
                 if (task.deletes() != null) {
                     for (DeleteFile delete : task.deletes()) {
-                        plannedRawPaths.add(delete.path().toString());
+                        plannedRawPaths.add(serverTaskPath(delete.path(), formatVersion));
                     }
                 }
             }
         } catch (IOException | RuntimeException e) {
+            scanContext.checkCancelled();
             throw wrapServerPlanningFailure(qualifiedTable, e);
         }
         scanContext.checkCancelled();
@@ -1196,9 +1208,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Resolve scan-scoped credentials after planning using the same URI normalizer as BE paths.
         Map<String, String> tableVendedToken = context != null
                 ? extractVendedToken(table, restVendedCredentialsEnabled()) : Collections.emptyMap();
-        UnaryOperator<String> baseNormalizer = newUriNormalizer(table, tableVendedToken);
         Map<String, String> scanRawToken = IcebergScanCredentialResolver.resolveForPaths(
-                extractedCreds, plannedRawPaths, baseNormalizer, qualifiedTable);
+                extractedCreds, plannedRawPaths, token -> newUriNormalizer(table, token), qualifiedTable);
         Map<String, String> effectiveToken = extractedCreds.isScanScoped() ? scanRawToken : tableVendedToken;
         UnaryOperator<String> uriNormalizer = newUriNormalizer(table, effectiveToken);
         Map<String, String> backendCredentialOverrides = Collections.emptyMap();
@@ -1226,6 +1237,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
         PerFileScratch scratch = new PerFileScratch();
         List<ConnectorScanRange> ranges = new ArrayList<>();
+        Table taskTable = scan.table() instanceof IcebergServerPlannedReadView ? scan.table() : table;
         for (int i = 0; i < keptTasks.size(); i++) {
             FileScanTask task = keptTasks.get(i);
             TIcebergResidualExpr residualExpr = keptResiduals.get(i);
@@ -1233,8 +1245,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             long taskCoarseSize = residualExpr == null ? boundedCoarseSize : -1L;
             for (FileScanTask splitTask : splitFileTask(task, targetSplitSize, taskCoarseSize)) {
                 IcebergScanRange range = buildRangeForTask(
-                        splitTask, table, scan.snapshot(), scanSchema, formatVersion, partitioned, orderedPartitionKeys,
-                        zone, uriNormalizer, targetSplitSize, taskCoarseSize, rewriteScope,
+                        splitTask, taskTable, scan.snapshot(), scanSchema, formatVersion, partitioned,
+                        orderedPartitionKeys, zone, uriNormalizer, targetSplitSize, taskCoarseSize, rewriteScope,
                         rewritableDeleteSupply, scratch, scanContext::checkCancelled, residualExpr);
                 if (range != null) {
                     ranges.add(range);
@@ -1249,6 +1261,27 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 ranges.size(), taskCount, extractedCreds.isScanScoped(),
                 nonTrivialResidualCount, qualifiedTable);
         return new PlannedScanResult(ranges, backendCredentialOverrides);
+    }
+
+    private static Predicate<FileScanTask> serverTaskFilter(Schema schema, Expression filter) {
+        if (filter == Expressions.alwaysTrue()) {
+            return task -> true;
+        }
+        InclusiveMetricsEvaluator metrics = new InclusiveMetricsEvaluator(schema, filter, true);
+        Map<Integer, ResidualEvaluator> bySpec = new HashMap<>();
+        return task -> matchesFileFilter(task.file(), metrics, bySpec.computeIfAbsent(task.file().specId(),
+                id -> ResidualEvaluator.of(task.spec(), filter, true)));
+    }
+
+    private static String serverTaskPath(CharSequence location, int formatVersion) {
+        String path = location.toString();
+        // Without the containing manifest a rooted path can be a legacy absolute path or
+        // a v4 table-relative one. Guessing could open a different object.
+        if (formatVersion >= 4 && path.startsWith("/")) {
+            throw new DorisConnectorException("Ambiguous rooted Iceberg v4 REST task path. "
+                    + "Use a scheme-qualified URI or a relative path without a leading slash");
+        }
+        return path;
     }
 
     private static void validateServerEqualityDeleteSchema(
@@ -1309,10 +1342,14 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (failure instanceof DorisConnectorException) {
             return (DorisConnectorException) failure;
         }
-        StringBuilder msg = new StringBuilder("Iceberg REST server-side scan planning failed for table ")
-                .append(tableName);
-        msg.append(": ").append(failure.getMessage() != null ? failure.getMessage() : failure.getClass().getName());
-        return new DorisConnectorException(msg.toString(), failure);
+        // SDK failures can embed a plan ID and arbitrary server text in the message or cause.
+        // RemotePlanTimeoutException is package-private in Iceberg 1.12.
+        String category = failure.getClass().getSimpleName();
+        if ("RemotePlanTimeoutException".equals(category) || failure instanceof java.net.SocketTimeoutException) {
+            category = "timeout";
+        }
+        return new DorisConnectorException("Iceberg REST server-side scan planning failed for table "
+                + tableName + ": " + category);
     }
 
     private static final class PlannedScanResult {
@@ -1325,6 +1362,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
 
         List<ConnectorScanRange> publish(ConnectorScanRequest request) {
+            request.getScanContext().checkCancelled();
             validateReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(), ranges));
             if (!overlay.isEmpty()) {
                 request.getScanContext().setStorageCredentialOverrides(overlay);
@@ -1834,28 +1872,30 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     private TableScan buildScan(Table table, IcebergTableHandle handle, Optional<ConnectorExpression> filter,
             ConnectorSession session) {
         Schema selectedSchema = handle.isSystemTable() ? table.schema() : pinnedSchema(table, handle);
-        TableScan scan;
         if (!handle.isSystemTable() && IcebergScanPlanning.requiresServerSideScanPlanning(table)) {
-            scan = IcebergServerPlannedReadView.configureScan(table, handle, selectedSchema);
-        } else {
-            // Keep the SDK's native Table.newScan implementation unless an actual historical schema needs the
-            // metadata-only snapshot fix; catalog-specific Table wrappers may provide their own scan behavior.
-            scan = !handle.isSystemTable() && !selectedSchema.sameSchema(table.schema())
-                    ? SchemaAwareDataTableScan.newScan(table) : table.newScan();
-            // MVCC / time-travel pin: a tag/branch pins by REF (so a later commit to the ref is honored, legacy
-            // parity), else by snapshot id (legacy createTableScan: useRef when info.getRef()!=null else useSnapshot).
-            if (handle.hasSnapshotPin() && supportsSnapshotSelection(handle)) {
-                if (handle.getRef() != null) {
-                    scan = scan.useRef(handle.getRef());
-                } else {
-                    scan = scan.useSnapshot(handle.getSnapshotId());
-                }
+            // REST serializes predicates by name. A schema-only rename can make the service
+            // prune files by the wrong field even with use-snapshot-schema and a pinned ID.
+            // A cached table cannot detect that race. Keep SQL predicates in Doris and still
+            // execute the server's per-file filters in planServerSideScan.
+            return IcebergServerPlannedReadView.configureScan(table, handle, selectedSchema);
+        }
+        // Keep the SDK's native Table.newScan implementation unless an actual historical schema needs the
+        // metadata-only snapshot fix; catalog-specific Table wrappers may provide their own scan behavior.
+        TableScan scan = !handle.isSystemTable() && !selectedSchema.sameSchema(table.schema())
+                ? SchemaAwareDataTableScan.newScan(table) : table.newScan();
+        // MVCC / time-travel pin: a tag/branch pins by REF (so a later commit to the ref is honored, legacy
+        // parity), else by snapshot id (legacy createTableScan: useRef when info.getRef()!=null else useSnapshot).
+        if (handle.hasSnapshotPin() && supportsSnapshotSelection(handle)) {
+            if (handle.getRef() != null) {
+                scan = scan.useRef(handle.getRef());
+            } else {
+                scan = scan.useSnapshot(handle.getSnapshotId());
             }
-            // A latest MVCC pin may pair the current schema with the preceding snapshot after a schema-only commit.
-            // Preserve that logical schema explicitly so cache metrics use new field IDs and their initial defaults.
-            if (!handle.isSystemTable() && !scan.schema().sameSchema(selectedSchema)) {
-                scan = scan.project(selectedSchema);
-            }
+        }
+        // A latest MVCC pin may pair the current schema with the preceding snapshot after a schema-only commit.
+        // Preserve that logical schema explicitly so cache metrics use new field IDs and their initial defaults.
+        if (!handle.isSystemTable() && !scan.schema().sameSchema(selectedSchema)) {
+            scan = scan.project(selectedSchema);
         }
         if (filter.isPresent()) {
             // Historical predicates must resolve names to the field ids of the generation used for binding;

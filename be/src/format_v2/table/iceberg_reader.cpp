@@ -48,11 +48,13 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_time.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/value/time_value.h"
 #include "core/value/timestamptz_value.h"
+#include "core/value/uuid_value.h"
 #include "core/value/vdatetime_value.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
@@ -2088,8 +2090,10 @@ Status fallback_type_from_literal(const TIcebergResidualLiteral& literal, DataTy
         return Status::OK();
     case TIcebergResidualLiteralType::STRING:
     case TIcebergResidualLiteralType::BINARY:
-    case TIcebergResidualLiteralType::UUID:
         *out_type = std::make_shared<DataTypeString>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::UUID:
+        *out_type = std::make_shared<DataTypeUUID>();
         return Status::OK();
     case TIcebergResidualLiteralType::DATE:
         *out_type = std::make_shared<DataTypeDateV2>();
@@ -2191,8 +2195,13 @@ Status resolve_residual_comparison_type(int32_t field_id, const DataTypePtr& col
         return Status::InvalidArgument(
                 "Iceberg residual STRING literal incompatible with column type {} for field id {}",
                 col_base->get_name(), field_id);
-    case TIcebergResidualLiteralType::BINARY:
     case TIcebergResidualLiteralType::UUID:
+        if (col_prim == TYPE_UUID) {
+            *comparison_type = std::make_shared<DataTypeUUID>();
+            return Status::OK();
+        }
+        [[fallthrough]];
+    case TIcebergResidualLiteralType::BINARY:
         if (col_prim == TYPE_VARBINARY) {
             *comparison_type = std::make_shared<DataTypeVarbinary>();
             return Status::OK();
@@ -2289,7 +2298,8 @@ Status build_datetime_from_micros(int64_t micros, const cctz::time_zone& tz,
         --seconds;
         rem += 1000000;
     }
-    const auto tp = std::chrono::system_clock::time_point(std::chrono::seconds(seconds));
+    // system_clock may use int64 nanoseconds, which overflow outside 1677..2262.
+    const cctz::time_point<cctz::sys_seconds> tp {cctz::sys_seconds(seconds)};
     const cctz::civil_second cs = cctz::convert(tp, tz);
     if (cs.year() < 0 || cs.year() > 9999) {
         return Status::InvalidArgument("Iceberg residual timestamp year {} out of Doris range",
@@ -2367,7 +2377,10 @@ Status append_residual_literal(const TIcebergResidualLiteral& literal,
             return Status::InvalidArgument("Iceberg residual UUID literal must be 16 bytes, got {}",
                                            literal.binary_val.size());
         }
-        if (target_prim == TYPE_VARBINARY) {
+        if (target_prim == TYPE_UUID) {
+            field = Field::create_field<TYPE_UUID>(UUIDValue::from_big_endian(
+                    reinterpret_cast<const uint8_t*>(literal.binary_val.data())));
+        } else if (target_prim == TYPE_VARBINARY) {
             binary_storage->push_back(literal.binary_val);
             field = Field::create_field<TYPE_VARBINARY>(StringView(binary_storage->back()));
         } else {
@@ -2604,8 +2617,7 @@ Status IcebergTableReader::_append_residual_predicate(format::FileScanRequest* r
             return Status::OK();
         }
 
-        const auto& literals =
-                tnode.__isset.literals ? tnode.literals : std::vector<TIcebergResidualLiteral> {};
+        const auto& literals = tnode.literals;
         if (is_comparison_op(tnode.op) && literals.size() != 1) {
             return Status::InvalidArgument(
                     "Iceberg residual comparison op requires exactly 1 literal, got {}",
@@ -2637,10 +2649,23 @@ Status IcebergTableReader::_append_residual_predicate(format::FileScanRequest* r
         RETURN_IF_ERROR(
                 resolve_leaf_column(tnode.field_id, make_nullable(fallback_lit_type), &col_expr));
 
+        // A missing TIME field has a text default in the schema sent by the FE.
+        // Use the same strict conversion as equality deletes before resolving the comparison.
+        if (expected_lit_type == TIcebergResidualLiteralType::TIME &&
+            remove_nullable(col_expr->data_type())->get_primitive_type() == TYPE_STRING) {
+            col_expr = cast_equality_delete_key(std::move(col_expr), fallback_lit_type);
+        }
         DataTypePtr comparison_type;
         RETURN_IF_ERROR(resolve_residual_comparison_type(
                 tnode.field_id, col_expr->data_type(), literals.front(),
                 enable_mapping_timestamp_tz, &comparison_type));
+        if (expected_lit_type == TIcebergResidualLiteralType::UUID &&
+            comparison_type->get_primitive_type() != TYPE_UUID && is_comparison_op(tnode.op) &&
+            tnode.op != TIcebergResidualOp::EQ && tnode.op != TIcebergResidualOp::NOT_EQ) {
+            return Status::NotSupported(
+                    "Iceberg UUID ordering needs a native UUID column for field id {}",
+                    tnode.field_id);
+        }
         const auto col_base = remove_nullable(col_expr->data_type());
         if (!col_base->equals(*comparison_type)) {
             col_expr = cast_equality_delete_key(std::move(col_expr), comparison_type);

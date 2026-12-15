@@ -131,7 +131,7 @@ is absent. Evidence on those rows is related routing/contract coverage, not succ
 | Identity/bucket/truncate/calendar/void partitions | `test_iceberg_transform_partitions.groovy`, `write/test_iceberg_write_v1_void_partition.groovy`, `test_iceberg_partition_evolution_query_write.groovy` | New compound wire and SDK calendar oracles; transform/type/scanner cross-product remains partial. |
 | Metadata tables/auth/projections | `test_iceberg_system_table_projection.groovy`, `test_iceberg_sys_table_auth.groovy` | New unit enumerates every exposed metadata table on a real V3 base and checks absence of data-only hidden columns. |
 | Cache/REFRESH/statistics/count pushdown | `test_iceberg_table_meta_cache.groovy`, `test_iceberg_statistics.groovy`, `test_iceberg_optimize_count.groovy` | Concurrent metadata generation, TTL changes and multi-FE failover require stress execution. |
-| Native/JNI/streaming/Arrow/REST planning | `test_iceberg_rest_server_planning_guard.groovy`, `test_iceberg_arrow_flight_split_source.groovy`, scanner unit tests | REST server scan planning is supported for data-table reads (including restricted credentials with no manifest access) while system tables and writes remain explicitly rejected. |
+| Native/JNI/streaming/Arrow/REST planning | `test_iceberg_rest_server_planning_guard.groovy`, `test_iceberg_rest_server_planning_sts.groovy`, `test_iceberg_arrow_flight_split_source.groovy`, scanner unit tests | Docker REST planning covers data-only access, tags, partition pruning, server row filters and MinIO STS rotation. System tables, writes and unavailable v3 sequence numbers are rejected. |
 | Catalogs/filesystems/credentials | `IcebergAuthenticatedFileIOTest`, `IcebergProcedureOpsKerberosIoTest`, external P2 catalog/storage suites | Recording fakes do not validate live HMS/Glue/DLF/S3 Tables/JDBC/Hadoop, credential vending, HDFS or all object stores. |
 | Cleanup/retry/conflicts/resources | `write/test_iceberg_failed_write_atomicity_retry.groovy`, `IcebergCatalogResourceTrackerTest`, `IcebergConnectorWorkerPoolPinTest` | New begin-failure retry and close-before-begin tests. Unknown commit status, FE restart/replay, cancellation, spill/OOM and outages remain partial. |
 
@@ -151,12 +151,23 @@ includes a short SHA-256 fingerprint. A residual is a per-file filter that must 
 addition to SQL predicates. For example, a server filter `id <= 2` on rows 1 through 4
 returns 1 and 2 for an unfiltered query, and only 2 for `WHERE id > 1`.
 
+- Doris sends the snapshot and projection. SQL predicates stay in Doris. A REST service
+  that resolves filter names against the current schema can drop valid files after a
+  rename, even for a pinned snapshot. FE prunes the returned tasks using their
+  partitions and available file metrics. Selective queries may still transfer more
+  tasks from the server.
 - Data-table reads support top-level scalar comparisons, null checks, IN and boolean
   combinations. All eligible backends must advertise `iceberg-scan-residual` for a
-  nontrivial filter. Unsupported expressions fail the query.
+  nontrivial filter. Filtered scans also use a distinct plan node so that an older
+  backend cannot ignore an optional field after a restart. Unsupported expressions
+  fail the query.
 - Scan credentials must cover the paths of all selected data and delete files with
   one effective configuration. Without them, the table's storage settings apply.
-- Use client mode for writes and metadata tables. Remote signing and distributed
+- The SDK polls and fetches batches synchronously from the caller's perspective.
+  Cancellation releases the plan once the SDK returns control. File tasks are
+  buffered in FE before dispatch.
+- Use client mode for explicit partition enumeration, v3 file sequence numbers,
+  writes and metadata tables. Remote signing and distributed
   retrieval of server tasks are outside this read path.
 
 ## Oracle gaps addressed

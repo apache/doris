@@ -45,13 +45,41 @@ public class IcebergScanCredentialResolverTest {
                 Map.of("s3.endpoint", "http://minio:9000", "s3.session-token", "old-token",
                         IcebergScanCredentialResolver.REST_SCAN_PLAN_ID_KEY, "secret-plan-id"),
                 List.of("s3a://bucket/warehouse/db/t/data/part-0.parquet"),
-                S3A_TO_S3, "db.t");
+                ignored -> S3A_TO_S3, "db.t");
 
         Assertions.assertEquals("scan-ak", resolved.get("s3.access-key-id"));
         Assertions.assertEquals("scan-sk", resolved.get("s3.secret-access-key"));
         Assertions.assertEquals("http://minio:9000", resolved.get("s3.endpoint"));
         Assertions.assertFalse(resolved.containsKey("s3.session-token"));
         Assertions.assertFalse(resolved.containsKey(IcebergScanCredentialResolver.REST_SCAN_PLAN_ID_KEY));
+    }
+
+    @Test
+    public void matchesWithOnlyThePlanEndpointAndSkipsEmptyPlans() {
+        StorageCredential data = StorageCredential.create("s3://bucket/data",
+                Map.of("s3.endpoint", "http://plan", "s3.access-key-id", "new"));
+        StorageCredential other = StorageCredential.create("s3://bucket/other", Map.of("s3.access-key-id", "old"));
+        Map<String, String> resolved = IcebergScanCredentialResolver.resolveForPaths(
+                List.of(data, other), Map.of(), List.of("s3a://bucket/data/f.parquet"), config -> {
+                    Assertions.assertEquals("http://plan", config.get("s3.endpoint"));
+                    return S3A_TO_S3;
+                }, "db.t");
+        Assertions.assertEquals(data.config(), resolved);
+        Assertions.assertTrue(IcebergScanCredentialResolver.resolveForPaths(
+                List.of(data, other), Map.of(), List.of(), ignored -> Assertions.fail(), "db.t").isEmpty());
+    }
+
+    @Test
+    public void planRegionOverridesBothCatalogAliases() {
+        for (String regionKey : List.of("s3.region", "client.region")) {
+            StorageCredential credential = StorageCredential.create("s3://bucket/",
+                    Map.of(regionKey, "eu-west-1", "s3.access-key-id", "scan"));
+            Map<String, String> resolved = IcebergScanCredentialResolver.resolveForPaths(
+                    List.of(credential), Map.of("s3.region", "us-east-1", "client.region", "us-east-2"),
+                    List.of("s3://bucket/data/f"), ignored -> S3A_TO_S3, "db.t");
+            Assertions.assertEquals("eu-west-1", resolved.get("s3.region"));
+            Assertions.assertFalse(resolved.containsKey("client.region"));
+        }
     }
 
     @Test
@@ -63,7 +91,7 @@ public class IcebergScanCredentialResolverTest {
         Map<String, String> resolved = IcebergScanCredentialResolver.resolveForPaths(
                 List.of(dataPrefix, deletePrefix), Map.of(),
                 List.of("s3://bucket/data/f1.parquet", "s3://bucket/deletes/d1.parquet"),
-                S3A_TO_S3, "db.t");
+                ignored -> S3A_TO_S3, "db.t");
 
         Assertions.assertEquals("ak1", resolved.get("s3.access-key-id"));
         Assertions.assertEquals("sk1", resolved.get("s3.secret-access-key"));
@@ -80,24 +108,24 @@ public class IcebergScanCredentialResolverTest {
                 () -> IcebergScanCredentialResolver.resolveForPaths(
                         List.of(c1, c2), Map.of(),
                         List.of("s3://bucket/a/f1.parquet", "s3://bucket/b/f2.parquet"),
-                        S3A_TO_S3, "db.t"));
+                        ignored -> S3A_TO_S3, "db.t"));
 
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> IcebergScanCredentialResolver.resolveForPaths(
                         List.of(c1), Map.of(),
                         List.of("s3://bucket/other/f1.parquet"),
-                        S3A_TO_S3, "db.t"));
+                        ignored -> S3A_TO_S3, "db.t"));
 
         StorageCredential duplicate = StorageCredential.create("s3a://bucket/a", c2.config());
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> IcebergScanCredentialResolver.resolveForPaths(
-                        List.of(c1, duplicate), Map.of(), List.of("s3://bucket/a/file"), S3A_TO_S3, "db.t"));
+                        List.of(c1, duplicate), Map.of(), List.of("s3://bucket/a/file"), ignored -> S3A_TO_S3, "db.t"));
 
         // Prefix boundary check: s3://bucket/a must not match s3://bucket/ab/f1.parquet.
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> IcebergScanCredentialResolver.resolveForPaths(
                         List.of(c1), Map.of(),
                         List.of("s3://bucket/ab/f1.parquet"),
-                        S3A_TO_S3, "db.t"));
+                        ignored -> S3A_TO_S3, "db.t"));
     }
 }
