@@ -132,6 +132,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.ListIterator;
@@ -741,10 +742,12 @@ public class TypeCoercionUtils {
                 ret = new DecimalLiteral(new BigDecimal(value));
             } else if (dataType instanceof DecimalV3Type && FloatChecker.isValidFloat(value)) {
                 ret = new DecimalV3Literal((DecimalV3Type) dataType, new BigDecimal(value));
-            } else if (dataType instanceof CharType) {
-                ret = new VarcharLiteral(value, ((CharType) dataType).getLen());
-            } else if (dataType instanceof VarcharType) {
-                ret = new VarcharLiteral(value, ((VarcharType) dataType).getLen());
+            } else if (dataType instanceof CharType || dataType instanceof VarcharType) {
+                int len = ((CharacterType) dataType).getLen();
+                if (len < 0 || (value.length() <= len
+                        && value.getBytes(StandardCharsets.UTF_8).length <= len)) {
+                    ret = new VarcharLiteral(value, len);
+                }
             } else if (dataType instanceof StringType) {
                 ret = new StringLiteral(value);
             } else if (dataType instanceof TimeStampNsType && DateTimeChecker.isValidDateTime(value)) {
