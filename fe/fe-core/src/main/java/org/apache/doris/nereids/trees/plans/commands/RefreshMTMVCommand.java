@@ -142,6 +142,14 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
             if (internalCtx.isSessionVarOverridden(SessionVariable.QUERY_TIMEOUT)) {
                 ctx.setStatementQueryTimeoutOverrideS(internalCtx.getSessionVariable().getQueryTimeoutS());
             }
+            if (mtmv.hasMaterializedPolicyBaseline()) {
+                MTMVPlanUtil.QueryAnalysisResult analysis = MTMVPlanUtil.getBaseTableFromQuery(
+                        mtmv.getQuerySql(), internalCtx);
+                if (!mtmv.isPolicySignatureMatched(analysis.getPolicySignature())) {
+                    throw new UserException("Owner data policy changed for MV " + mtmv.getName()
+                            + "; cannot perform INCREMENTAL dry run. Use COMPLETE, AUTO, or FALLBACK.");
+                }
+            }
             StatementContext stmtCtx = createDryRunStatementContext(mtmv, internalCtx);
 
             LogicalPlan queryPlan = createIvmIncrRefreshManager().buildQueryPlan(mtmv);
@@ -199,6 +207,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         StatementContext stmtCtx = new StatementContext(
                 internalCtx, new OriginStatement(mtmv.getQuerySql(), 0));
         stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.incrementalDryRun(mtmv, dryRunLimit)));
+        stmtCtx.setMtmvRefreshTargetId(mtmv.getId());
         // Excluded trigger tables must not be validated for changelog / key-type support.
         stmtCtx.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
         // The MV query is parsed before the internal executor is created. SET_VAR hints
