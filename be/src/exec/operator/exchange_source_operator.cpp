@@ -159,7 +159,10 @@ Status ExchangeLocalState::init(RuntimeState* state, LocalStateInfo& info) {
 }
 
 bool ExchangeLocalState::waits_for_runtime_filters() const {
-    return _runtime_filter_consumer_helper && _state->runtime_filter_wait_time_ms() > 0;
+    const auto& p = _parent->cast<ExchangeSourceOperatorX>();
+    // A bucket receiver with no channel returns EOS on its first read.
+    return _runtime_filter_consumer_helper && _state->runtime_filter_wait_time_ms() > 0 &&
+           !p.is_bucket_shuffle_orphan_instance(local_task_idx);
 }
 
 Status ExchangeLocalState::init_runtime_filters(
