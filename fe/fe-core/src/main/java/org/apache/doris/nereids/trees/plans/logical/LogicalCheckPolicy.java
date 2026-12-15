@@ -29,6 +29,7 @@ import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContex
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.PolicyExpressionScope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
@@ -185,6 +186,9 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         String ctlName = catalog.getName();
         String dbName = database.getFullName();
         String tableName = table.getName();
+        // Where an unqualified user function in the policies' text may come from, in every session: the table's
+        // own database, or the global functions alone outside the internal catalog. See FunctionLookupScope.
+        String functionDb = catalog.isInternalCatalog() ? dbName : null;
 
         NereidsParser nereidsParser = new NereidsParser();
         ImmutableList.Builder<NamedExpression> dataMasks
@@ -214,7 +218,7 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
                         = unboundExpr instanceof UnboundAlias ? unboundExpr.child(0) : unboundExpr;
                 Alias alias = new Alias(
                         StatementScopeIdGenerator.newExprId(),
-                        ImmutableList.of(childOfAlias),
+                        ImmutableList.of(new PolicyExpressionScope(childOfAlias, functionDb)),
                         slot.getName(), slot.getQualifier(), false
                 );
                 dataMasks.add(alias);
@@ -238,7 +242,7 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
 
         return new RelatedPolicy(
                 Optional.ofNullable(CollectionUtils.isEmpty(rowPolicies)
-                        ? null : mergeRowPolicy(rowPolicies, nereidsParser)),
+                        ? null : scopeEachConjunct(mergeRowPolicy(rowPolicies, nereidsParser), functionDb)),
                 hasDataMask ? Optional.of(dataMasks.build()) : Optional.empty()
         );
     }
@@ -278,6 +282,23 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             return new RelatedPolicy(Optional.of(ExpressionUtils.or(mvRefreshPredicates.get(table))), Optional.empty());
         }
         return RelatedPolicy.NO_POLICY;
+    }
+
+    /**
+     * The merged row filter with each of its conjuncts in a {@link PolicyExpressionScope}, so that CheckPolicy,
+     * which splits it into conjuncts, gets the same conjuncts it always did, each carrying the scope its functions
+     * are bound in.
+     */
+    private static Expression scopeEachConjunct(Expression merged, String functionDb) {
+        if (merged == null) {
+            return null;
+        }
+        List<Expression> conjuncts = ExpressionUtils.extractConjunction(merged);
+        List<Expression> scoped = new ArrayList<>(conjuncts.size());
+        for (Expression conjunct : conjuncts) {
+            scoped.add(new PolicyExpressionScope(conjunct, functionDb));
+        }
+        return ExpressionUtils.and(scoped);
     }
 
     private Expression mergeRowPolicy(List<RowFilterSpec> policies, NereidsParser nereidsParser) {
