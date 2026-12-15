@@ -143,12 +143,13 @@ TEST(NativeColumnSelectVectorTest, CompactsNonNullDictionaryIdsInInputOrder) {
     std::vector<uint8_t> filter_bytes(count + 2);
     filter_bytes[1] = 1;
     ColumnSelectVector selection;
-    for (const size_t mode : {0, 1, 2}) {
+    for (const size_t mode : {0, 1, 2, 3}) {
         std::vector<uint32_t> ids;
         std::vector<uint32_t> expected;
         for (size_t i = 0; i < count; ++i) {
-            ids.push_back(1000 + i);
-            const bool keep = mode == 1 || (mode == 2 && i % 3 != 1);
+            ids.push_back(static_cast<uint32_t>(1000 + i));
+            const bool keep = mode == 1 || (mode == 2 && i % 3 != 1) ||
+                              (mode == 3 && (i < 16 || i == 34 || i == count - 1));
             filter_bytes[i + 2] = keep ? (i % 2 == 0 ? 1 : 0xff) : 0;
             if (keep) {
                 expected.push_back(ids.back());
