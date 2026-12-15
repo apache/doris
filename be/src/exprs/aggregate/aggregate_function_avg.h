@@ -21,8 +21,8 @@
 #pragma once
 
 #include <glog/logging.h>
-#include <string.h>
 
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -75,6 +75,20 @@ struct AggregateFunctionAvgData {
     UInt64 count = 0;
 
     AggregateFunctionAvgData& operator=(const AggregateFunctionAvgData<T>& src) = default;
+
+    static void write_serialized_slot(AggregateFunctionAvgData& dst, const ResultType& sum_val,
+                                      UInt64 count_val) {
+        static_assert(std::is_trivially_copyable_v<AggregateFunctionAvgData>);
+        // Zero the full fixed-length slot before populating fields so trailing alignment padding
+        // (e.g. 8 bytes after count for 16-byte-aligned ResultType) is never left uninitialized.
+        std::memset(static_cast<void*>(&dst), 0, sizeof(AggregateFunctionAvgData));
+        dst.sum = sum_val;
+        dst.count = count_val;
+    }
+
+    void serialize_to_slot(AggregateFunctionAvgData& dst) const {
+        write_serialized_slot(dst, sum, count);
+    }
 
     template <typename ResultT>
     ResultT result(ResultType multiplier) const {
@@ -258,8 +272,8 @@ public:
         col.resize(num_rows);
         auto* data = col.get_data().data();
         for (size_t i = 0; i != num_rows; ++i) {
-            *reinterpret_cast<Data*>(&data[sizeof(Data) * i]) =
-                    *reinterpret_cast<Data*>(places[i] + offset);
+            this->data(places[i] + offset)
+                    .serialize_to_slot(*reinterpret_cast<Data*>(&data[sizeof(Data) * i]));
         }
     }
 
@@ -295,16 +309,14 @@ public:
             auto& state = *reinterpret_cast<Data*>(&data[sizeof(Data) * i]);
             if constexpr (has_null_map) {
                 if (null_map[i]) {
-                    // Clear both fields when reusing output. NULL with a hidden value
+                    // Clear the full slot when reusing output. NULL with a hidden value
                     // of 7 contributes (sum=0, count=0), not a sample with value zero.
-                    state.sum = {};
-                    state.count = 0;
+                    Data::write_serialized_slot(state, {}, 0);
                     continue;
                 }
             }
             // Without a map, every row contributes one value and needs no NULL check.
-            state.sum = typename Data::ResultType(src_data[i]);
-            state.count = 1;
+            Data::write_serialized_slot(state, typename Data::ResultType(src_data[i]), 1);
         }
     }
 
@@ -365,7 +377,8 @@ public:
         col.set_item_size(sizeof(Data));
         size_t old_size = col.size();
         col.resize(old_size + 1);
-        *(reinterpret_cast<Data*>(col.get_data().data()) + old_size) = this->data(place);
+        this->data(place).serialize_to_slot(
+                *(reinterpret_cast<Data*>(col.get_data().data()) + old_size));
     }
 
     MutableColumnPtr create_serialize_column() const override {

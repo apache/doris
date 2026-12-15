@@ -215,11 +215,12 @@ public:
     void serialize_to_column(const std::vector<AggregateDataPtr>& places, size_t offset,
                              MutableColumnPtr& dst, const size_t num_rows) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
+            static_assert(sizeof(Data) == sizeof(typename Data::FixedBase));
             auto& dst_column = assert_cast<ColumnFixedLengthObject&>(*dst);
             dst_column.resize(num_rows);
             auto* dst_data = reinterpret_cast<Data*>(dst_column.get_data().data());
             for (size_t i = 0; i != num_rows; ++i) {
-                dst_data[i] = this->data(places[i] + offset);
+                this->data(places[i] + offset).serialize_to_slot(dst_data[i]);
             }
         } else {
             Base::serialize_to_column(places, offset, dst, num_rows);
@@ -229,11 +230,12 @@ public:
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
                                            const size_t num_rows, Arena& arena) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
+            static_assert(sizeof(Data) == sizeof(typename Data::FixedBase));
             auto& dst_column = assert_cast<ColumnFixedLengthObject&>(*dst);
             dst_column.resize(num_rows);
             auto* dst_data = reinterpret_cast<Data*>(dst_column.get_data().data());
             for (size_t i = 0; i != num_rows; ++i) {
-                dst_data[i].set(*columns[0], i, arena);
+                Data::serialize_row_to_slot(dst_data[i], *columns[0], i);
             }
         } else {
             Base::streaming_agg_serialize_to_column(columns, dst, num_rows, arena);
@@ -304,10 +306,12 @@ public:
     void serialize_without_key_to_column(ConstAggregateDataPtr __restrict place,
                                          IColumn& to) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
+            static_assert(sizeof(Data) == sizeof(typename Data::FixedBase));
             auto& col = assert_cast<ColumnFixedLengthObject&>(to);
             size_t old_size = col.size();
             col.resize(old_size + 1);
-            *(reinterpret_cast<Data*>(col.get_data().data()) + old_size) = this->data(place);
+            this->data(place).serialize_to_slot(
+                    *(reinterpret_cast<Data*>(col.get_data().data()) + old_size));
         } else {
             Base::serialize_without_key_to_column(place, to);
         }
