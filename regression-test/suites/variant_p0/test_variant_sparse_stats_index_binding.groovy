@@ -64,6 +64,12 @@ suite("test_variant_sparse_stats_index_binding") {
                        WHERE multi_match(CAST(v['a'] AS STRING), body, 'any', 'apple')"""
                 exception "multi_match requires a usable inverted index for every field"
             }
+            // The truncated statistics cannot prove that an unlisted field is absent.
+            test {
+                sql """SELECT id FROM test_variant_sparse_stats_index_binding
+                       WHERE multi_match(CAST(v['missing'] AS STRING), body, 'any', 'apple')"""
+                exception "multi_match requires a usable inverted index for every field"
+            }
             // No field iterator survives the cast, but a NULL query still matches nothing.
             qt_multi_match_null_no_iterator """
                 SELECT COUNT(*) FROM test_variant_sparse_stats_index_binding
@@ -89,6 +95,23 @@ suite("test_variant_sparse_stats_index_binding") {
             qt_multi_match_complete """
                 SELECT id FROM test_variant_sparse_stats_index_binding
                 WHERE multi_match(CAST(v['a'] AS STRING), body, 'any', 'apple') ORDER BY id
+            """
+            qt_multi_match_absent """
+                SELECT COUNT(*) FROM test_variant_sparse_stats_index_binding
+                WHERE multi_match(CAST(v['missing'] AS STRING), 'any', 'apple')
+            """
+            qt_multi_match_absent_with_body """
+                SELECT id FROM test_variant_sparse_stats_index_binding
+                WHERE multi_match(CAST(v['missing'] AS STRING), body, 'any', 'apple') ORDER BY id
+            """
+            // Only the new segment has an index for missing. The older one still contributes body.
+            sql """
+                INSERT INTO test_variant_sparse_stats_index_binding VALUES
+                    (3, parse_to_variant('{"missing":"apple"}'), 'cherry')
+            """
+            qt_multi_match_mixed_segments """
+                SELECT id FROM test_variant_sparse_stats_index_binding
+                WHERE multi_match(CAST(v['missing'] AS STRING), body, 'any', 'apple') ORDER BY id
             """
             sql "TRUNCATE TABLE test_variant_sparse_stats_index_binding"
         }

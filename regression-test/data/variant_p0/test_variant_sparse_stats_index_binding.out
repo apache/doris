@@ -12,6 +12,16 @@
 1
 2
 
+-- !multi_match_absent --
+0
+
+-- !multi_match_absent_with_body --
+2
+
+-- !multi_match_mixed_segments --
+2
+3
+
 -- !inherited_search_numeric --
 1
 
