@@ -51,6 +51,7 @@ public:
     Status init(RuntimeState* state, LocalStateInfo& info) override;
     Status prepare(RuntimeState* state) override;
     TOlapScanNode& olap_scan_node() const;
+    bool coalesce_string_runs() const;
 
     std::string name_suffix() const override {
         if (_parent->nereids_id() == -1) {
@@ -406,6 +407,8 @@ public:
 
 private:
     friend class OlapScanLocalState;
+    friend class PipelineFragmentContext;
+    bool _coalesce_string_runs = false;
     TOlapScanNode _olap_scan_node;
     TQueryCacheParam _cache_param;
     // Shared with the cache source operator of the same fragment so both

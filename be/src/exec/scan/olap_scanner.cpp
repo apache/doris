@@ -38,8 +38,10 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "core/block/block.h"
+#include "core/column/column_const.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/common/uniform_string_key.h"
 #include "exec/common/variant_util.h"
 #include "exec/operator/olap_scan_operator.h"
 #include "exec/scan/scan_node.h"
@@ -806,6 +808,49 @@ doris::TabletStorageType OlapScanner::get_storage_type() {
         return doris::TabletStorageType::STORAGE_TYPE_REMOTE;
     }
     return doris::TabletStorageType::STORAGE_TYPE_REMOTE_AND_LOCAL;
+}
+
+Status OlapScanner::get_block_after_projects(RuntimeState* state, Block* block, bool* eos) {
+    if (!static_cast<OlapScanLocalState*>(_local_state)->coalesce_string_runs() ||
+        _shared_scan_limit != nullptr || _limit >= 0 || _total_rf_num != 0) {
+        return Scanner::get_block_after_projects(state, block, eos);
+    }
+
+    // A recycled constant is not a writable destination for the next read.
+    if (block->columns() == 1 && is_column_const(*block->get_by_position(0).column)) {
+        block->clear();
+    }
+    if (_pending_run_block.rows() != 0) {
+        block->swap(_pending_run_block);
+    } else {
+        RETURN_IF_ERROR(Scanner::get_block_after_projects(state, block, eos));
+    }
+    StringRef key;
+    if (*eos || block->columns() != 1 || block->rows() < 2 ||
+        !uniform_string_key(block->get_by_position(0).column.get(), key)) {
+        return Status::OK();
+    }
+
+    // Bound work per scheduler invocation. Retain the first different block
+    // for the next call, preserving the order and multiplicity of all rows.
+    size_t rows = block->rows();
+    for (int i = 1; i < 16 && !*eos && !_should_stop; ++i) {
+        RETURN_IF_ERROR(Scanner::get_block_after_projects(state, &_pending_run_block, eos));
+        if (_pending_run_block.rows() == 0) {
+            break;
+        }
+        StringRef next;
+        if (!uniform_string_key(_pending_run_block.get_by_position(0).column.get(), next) ||
+            key != next) {
+            *eos = false;
+            break;
+        }
+        rows += _pending_run_block.rows();
+        _pending_run_block.clear_column_data();
+    }
+    auto& column = block->get_by_position(0).column;
+    column = ColumnConst::create(column->cut(0, 1), rows);
+    return Status::OK();
 }
 
 Status OlapScanner::_get_block_impl(RuntimeState* state, Block* block, bool* eof) {

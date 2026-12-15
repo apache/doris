@@ -18,14 +18,13 @@
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
 
 #include <algorithm>
-#include <cstring>
 #include <memory>
 #include <string>
 
 #include "common/status.h"
-#include "core/column/column_nullable.h"
-#include "core/column/column_string.h"
+#include "core/column/column_const.h"
 #include "exec/common/hash_table/hash.h"
+#include "exec/common/uniform_string_key.h"
 #include "exec/operator/operator.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "runtime/runtime_profile.h"
@@ -187,6 +186,15 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
         for (size_t i = 0; i < key_size; ++i) {
             int result_column_id = -1;
             RETURN_IF_ERROR(_probe_expr_ctxs[i]->execute(block, &result_column_id));
+            if (shared_state.use_simple_count && key_size == 1 && block->rows() > 1) {
+                const auto* constant = check_and_get_column<ColumnConst>(
+                        block->get_by_position(result_column_id).column.get());
+                StringRef key;
+                if (constant && uniform_string_key(&constant->get_data_column(), key)) {
+                    key_columns[i] = &constant->get_data_column();
+                    continue;
+                }
+            }
             block->get_by_position(result_column_id).column =
                     block->get_by_position(result_column_id)
                             .column->convert_to_full_column_if_const();
@@ -214,36 +222,6 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     }
 
     return Status::OK();
-}
-
-// Sorted keys often span whole blocks. Check both boundaries and bytes: repeated
-// bytes alone would also match e.g. ["aa", "a", "aaa"].
-static bool uniform_string_key(const IColumn* column, StringRef& key) {
-    if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
-        if (nullable->has_null()) {
-            return false;
-        }
-        column = &nullable->get_nested_column();
-    }
-    const auto* strings = check_and_get_column<ColumnString>(column);
-    if (!strings) {
-        return false;
-    }
-    const auto& offsets = strings->get_offsets();
-    const auto& chars = strings->get_chars();
-    const size_t len = offsets[0];
-    if (len * offsets.size() != chars.size()) {
-        return false;
-    }
-    if (len && memcmp(chars.data(), chars.data() + len, chars.size() - len) != 0) {
-        return false;
-    }
-    uint32_t mismatch = 0;
-    for (size_t i = 0; i < offsets.size(); ++i) {
-        mismatch |= offsets[i] ^ static_cast<uint32_t>((i + 1) * len);
-    }
-    key = strings->get_data_at(0);
-    return mismatch == 0;
 }
 
 void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,

@@ -86,7 +86,7 @@ public:
     }
 
     Status get_block(RuntimeState* state, Block* block, bool* eos);
-    Status get_block_after_projects(RuntimeState* state, Block* block, bool* eos);
+    virtual Status get_block_after_projects(RuntimeState* state, Block* block, bool* eos);
 
     virtual Status close(RuntimeState* state);
 

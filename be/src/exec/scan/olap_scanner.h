@@ -96,6 +96,7 @@ public:
     OlapScanner(ScanLocalStateBase* parent, Params&& params);
 
     Status _prepare_impl() override;
+    Status get_block_after_projects(RuntimeState* state, Block* block, bool* eos) override;
 
     Status _open_impl(RuntimeState* state) override;
 
@@ -114,6 +115,8 @@ protected:
     void _collect_profile_before_close() override;
 
 private:
+    // One block of lookahead when a run ends at a batch boundary.
+    Block _pending_run_block;
     Status _init_tablet_reader_params(
             const std::vector<OlapScanRange*>& key_ranges,
             const phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>>&
