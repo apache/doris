@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalView;
 import org.apache.doris.nereids.CascadesContext;
@@ -104,6 +105,10 @@ public class CheckPrivileges extends ColumnPruning {
     public Plan visitLogicalRelation(LogicalRelation relation, PruneContext context) {
         if (relation instanceof LogicalCatalogRelation) {
             TableIf table = ((LogicalCatalogRelation) relation).getTable();
+            if (table instanceof OlapTableStreamWrapper
+                    && jobContext.getCascadesContext().getStatementContext().isIvmMTMVRewrite()) {
+                table = ((OlapTableStreamWrapper) table).getBaseTable();
+            }
             checkColumnPrivileges(table, computeUsedColumns(relation, context.requiredSlotsIds));
         }
         return super.visitLogicalRelation(relation, context);

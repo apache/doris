@@ -154,6 +154,16 @@ public class CreateMTMVInfo extends CreateTableInfo {
      * analyze create table info
      */
     public void analyze(ConnectContext ctx) throws Exception {
+        if (ctx.getIsTempUser()) {
+            throw new AnalysisException("Temporary user '" + ctx.getQualifiedUser()
+                    + "' cannot create asynchronous materialized view because background refreshes require a "
+                    + "durable user identity");
+        }
+        if (ctx.getAuthenticatedRoles() != null && !ctx.getAuthenticatedRoles().isEmpty()) {
+            throw new AnalysisException("User '" + ctx.getQualifiedUser()
+                    + "' authenticated with session-only integration roles cannot create asynchronous materialized "
+                    + "view because background refreshes cannot restore session-scoped roles");
+        }
         this.owner = ctx.getCurrentUserIdentity();
         // analyze table name
         tableNameInfo.analyze(ctx.getNameSpaceContext());

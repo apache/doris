@@ -377,12 +377,12 @@ public class MTMVTask extends AbstractTask {
         if (LOG.isDebugEnabled()) {
             LOG.debug("mtmv task run, taskId: {}", super.getTaskId());
         }
+        mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
         try {
             MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
         } catch (UserException e) {
             throw new JobException(e.getMessage(), e);
         }
-        mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
         ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
                 MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
         // The planning done on this context (base table resolution, partition calculation) must see
@@ -1049,7 +1049,12 @@ public class MTMVTask extends AbstractTask {
                             this::recordQueryId,
                             createRefreshConsumer(signatureRef));
                     mtmv.validateIvmRefreshStart(mtmvSchemaChangeVersion);
-                    return ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
+                    IvmIncrRefreshResult result = ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
+                    if (ivmConnectContext.getStatementContext() != null
+                            && ivmConnectContext.getStatementContext().isAppliedDataPolicy()) {
+                        appliedDataPolicy = true;
+                    }
+                    return result;
                 } finally {
                     closeExecutionContext(ivmConnectContext);
                 }
@@ -1822,6 +1827,9 @@ public class MTMVTask extends AbstractTask {
             MTMVPlanUtil.executeCommand(mtmvCtx, command, statementContext,
                     getRefreshAuditStmt(refreshMode, refreshPartitionNames),
                     createRefreshConsumer(signatureRef));
+            if (statementContext.isAppliedDataPolicy()) {
+                appliedDataPolicy = true;
+            }
         } finally {
             try {
                 recordQueryId(DebugUtil.printId(mtmvCtx.queryId()));
@@ -1913,6 +1921,20 @@ public class MTMVTask extends AbstractTask {
         // the session's group, which the user never chose for it.
         ComputeGroupBindingUtil.checkComputeGroupBeforeTask(ctx.getCurrentUserIdentity(),
                 declaredComputeGroup.orElse(null));
+    }
+
+    private transient boolean appliedDataPolicy = false;
+
+    public boolean isAppliedDataPolicy() {
+        return appliedDataPolicy;
+    }
+
+    public MTMVTaskRefreshMode getRefreshMode() {
+        return refreshMode;
+    }
+
+    public Set<String> getCompletedPartitions() {
+        return completedPartitions;
     }
 
     private void recordQueryId(String queryId) {

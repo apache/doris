@@ -456,6 +456,8 @@ public class StatementContext implements Closeable {
 
     private boolean isInsert = false;
     private Optional<Map<TableIf, Set<Expression>>> mvRefreshPredicates = Optional.empty();
+    // Whether any row filter or column mask policy was applied during planning.
+    private boolean appliedDataPolicy = false;
 
     // The RAW data-file paths a distributed rewrite_data_files group must scope its scan to.
     // PluginDrivenScanNode reads it and pins it onto the connector scan handle
@@ -2674,6 +2676,14 @@ public class StatementContext implements Closeable {
 
     public void markQueryStatsRecorded() {
         queryStatsRecorded = true;
+    }
+
+    public boolean isAppliedDataPolicy() {
+        return appliedDataPolicy;
+    }
+
+    public void setAppliedDataPolicy(boolean appliedDataPolicy) {
+        this.appliedDataPolicy = appliedDataPolicy;
     }
 
     public Optional<Map<TableIf, Set<Expression>>> getMvRefreshPredicates() {
