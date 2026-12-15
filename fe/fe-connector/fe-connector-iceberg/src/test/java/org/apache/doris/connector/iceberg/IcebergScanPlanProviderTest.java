@@ -3292,13 +3292,12 @@ public class IcebergScanPlanProviderTest {
                     }
                     return invoke(method, delegate, args);
                 });
-        IcebergScanPlanProvider.EqualityKeySchemaHistory history =
-                new IcebergScanPlanProvider.EqualityKeySchemaHistory(table, scanSnapshot);
+        IcebergScanPlanProvider.PerFileScratch scratch = new IcebergScanPlanProvider.PerFileScratch();
 
-        Assertions.assertEquals(recentKey, history.findField(2));
+        Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
         Assertions.assertEquals(0, snapshotLoads.get());
-        Assertions.assertEquals(olderKey, history.findField(3));
-        Assertions.assertEquals(recentKey, history.findField(2));
+        Assertions.assertEquals(olderKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 3));
+        Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
         Assertions.assertEquals(1, snapshotLoads.get());
     }
 

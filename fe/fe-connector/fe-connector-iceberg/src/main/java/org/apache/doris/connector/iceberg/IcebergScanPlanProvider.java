@@ -48,6 +48,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.FluentIterable;
+import com.google.common.collect.Lists;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseTable;
@@ -141,6 +142,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * {@link ConnectorScanPlanProvider} for Iceberg tables, mirroring the paimon connector's
@@ -1187,89 +1189,15 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             return isZonedNanosecond(scanType);
         }
 
-        // A dropped key may still apply. Reuse the lineage already visited for other keys.
-        if (scratch.equalityKeySchemaHistory == null) {
-            scratch.equalityKeySchemaHistory = new EqualityKeySchemaHistory(table, scanSnapshot);
-        }
-        EqualityKeySchemaHistory history = scratch.equalityKeySchemaHistory;
-        NestedField field = history.findField(fieldId);
+        NestedField field = scratch.findHistoricalEqualityKey(table, scanSnapshot, fieldId);
         if (!field.type().isPrimitiveType()) {
             throw new IllegalStateException("Iceberg equality-delete field " + fieldId + " must be primitive");
         }
         Type.PrimitiveType type = field.type().asPrimitiveType();
         return isZonedNanosecond(type)
                 || (isWideningPromotion(type, Types.TimestampNanoType.withZone())
-                && isZonedNanosecond(withRetainedRelaxations(List.of(field), history.retainedSchemas).get(0).type()));
-    }
-
-    /**
-     * Resolve a historical field from the scan lineage first, then from the retained schemas.
-     * An unloaded ancestor can cause a REST catalog to fetch the full snapshot history.
-     */
-    @VisibleForTesting
-    static final class EqualityKeySchemaHistory {
-        private final Table table;
-        private final Map<Integer, Schema> schemasById;
-        private final List<Schema> retainedSchemas;
-        private final List<Schema> visitedSchemas = new ArrayList<>();
-        private final Set<Integer> visitedIds = new HashSet<>();
-        private Snapshot nextSnapshot;
-        private Long nextParentId;
-        private int retainedIndex;
-
-        EqualityKeySchemaHistory(Table table, Snapshot scanSnapshot) {
-            this.table = table;
-            this.schemasById = table.schemas();
-            this.retainedSchemas = metadataSchemaHistory(table);
-            this.nextSnapshot = scanSnapshot;
-            this.retainedIndex = retainedSchemas.size() - 1;
-        }
-
-        NestedField findField(int fieldId) {
-            for (Schema schema : visitedSchemas) {
-                NestedField field = schema.findField(fieldId);
-                if (field != null) {
-                    return field;
-                }
-            }
-            for (Schema schema = nextSchema(); schema != null; schema = nextSchema()) {
-                visitedSchemas.add(schema);
-                NestedField field = schema.findField(fieldId);
-                if (field != null) {
-                    return field;
-                }
-            }
-            throw new IllegalStateException(
-                    "Iceberg equality-delete field " + fieldId + " is absent from schema history");
-        }
-
-        private Schema nextSchema() {
-            while (nextSnapshot != null || nextParentId != null) {
-                Snapshot snapshot = nextSnapshot != null ? nextSnapshot : table.snapshot(nextParentId);
-                nextSnapshot = null;
-                nextParentId = snapshot == null ? null : snapshot.parentId();
-                if (snapshot == null) {
-                    break;
-                }
-                Integer schemaId = snapshot.schemaId();
-                if (schemaId == null || !visitedIds.add(schemaId)) {
-                    continue;
-                }
-                Schema schema = schemasById.get(schemaId);
-                if (schema == null) {
-                    throw new IllegalStateException(
-                            "Iceberg snapshot schema " + schemaId + " is absent from table metadata");
-                }
-                return schema;
-            }
-            while (retainedIndex >= 0) {
-                Schema schema = retainedSchemas.get(retainedIndex--);
-                if (visitedIds.add(schema.schemaId())) {
-                    return schema;
-                }
-            }
-            return null;
-        }
+                && isZonedNanosecond(withRetainedRelaxations(
+                        List.of(field), scratch.retainedEqualitySchemas).get(0).type()));
     }
 
     private static boolean isZonedNanosecond(Type type) {
@@ -2138,11 +2066,15 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * file change and reused across the file's slices, collapsing the per-slice partition-JSON / identity-map /
      * delete-carrier recompute to per-file (PERF-11 / C12); the k ranges then share the same immutable
      * {@code partitionValues} / {@code deleteCarriers} instances (C15a). The eager loop and the streaming
-     * source each own ONE instance, never shared across scans. {@code file == null} = fresh / unused.
+     * source each own one instance. Equality-key type checks and history are reused across files in that scan.
+     * {@code file == null} = fresh / unused.
      */
-    private static final class PerFileScratch {
+    @VisibleForTesting
+    static final class PerFileScratch {
         private final Map<Integer, Boolean> zonedNanosecondEqualityKeys = new HashMap<>();
-        private EqualityKeySchemaHistory equalityKeySchemaHistory;
+        private List<Schema> retainedEqualitySchemas;
+        private Iterator<Schema> remainingEqualitySchemas;
+        private Map<Integer, Schema> visitedEqualitySchemas;
         private DataFile file;
         private Integer partitionSpecId;
         private String partitionDataJson;
@@ -2158,6 +2090,52 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private Long lastUpdatedSequenceNumber;
         private String rawDataPath;
         private String normalizedPath;
+
+        NestedField findHistoricalEqualityKey(Table table, Snapshot scanSnapshot, int fieldId) {
+            if (remainingEqualitySchemas == null) {
+                retainedEqualitySchemas = metadataSchemaHistory(table);
+                remainingEqualitySchemas = historicalSchemas(table, scanSnapshot, retainedEqualitySchemas);
+                visitedEqualitySchemas = new LinkedHashMap<>();
+            }
+            for (Schema schema : visitedEqualitySchemas.values()) {
+                NestedField field = schema.findField(fieldId);
+                if (field != null) {
+                    return field;
+                }
+            }
+            while (remainingEqualitySchemas.hasNext()) {
+                Schema schema = remainingEqualitySchemas.next();
+                if (visitedEqualitySchemas.putIfAbsent(schema.schemaId(), schema) != null) {
+                    continue;
+                }
+                NestedField field = schema.findField(fieldId);
+                if (field != null) {
+                    return field;
+                }
+            }
+            throw new IllegalStateException(
+                    "Iceberg equality-delete field " + fieldId + " is absent from schema history");
+        }
+
+        private static Iterator<Schema> historicalSchemas(
+                Table table, Snapshot scanSnapshot, List<Schema> retainedSchemas) {
+            Map<Integer, Schema> schemasById = table.schemas();
+            // Resolve parents on demand. An unloaded ancestor can trigger a full REST snapshot fetch.
+            Stream<Schema> lineage = Stream.iterate(
+                            scanSnapshot, Objects::nonNull,
+                            snapshot -> snapshot.parentId() == null ? null : table.snapshot(snapshot.parentId()))
+                    .map(Snapshot::schemaId)
+                    .filter(Objects::nonNull)
+                    .map(schemaId -> {
+                        Schema schema = schemasById.get(schemaId);
+                        if (schema == null) {
+                            throw new IllegalStateException(
+                                    "Iceberg snapshot schema " + schemaId + " is absent from table metadata");
+                        }
+                        return schema;
+                    });
+            return Stream.concat(lineage, Lists.reverse(retainedSchemas).stream()).iterator();
+        }
     }
 
     /**
