@@ -17,7 +17,6 @@
 
 package org.apache.doris.mtmv;
 
-import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
@@ -118,7 +117,7 @@ public class MTMVJobManager implements MTMVHookService {
         // The jobId should remain constant, as it serves as the unique identifier when updating the job.
         job.setJobId(mtmv.getId());
         job.setJobName(mtmv.getJobInfo().getJobName());
-        job.setCreateUser(UserIdentity.ADMIN);
+        job.setCreateUser(mtmv.getOwner());
         job.setJobStatus(JobStatus.RUNNING);
         job.setJobConfig(getJobConfig(mtmv));
         job.initParams();

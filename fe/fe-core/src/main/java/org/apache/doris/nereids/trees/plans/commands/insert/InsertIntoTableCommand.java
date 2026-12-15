@@ -22,6 +22,7 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.CloudOlapTableStreamUpdate;
@@ -323,12 +324,19 @@ public class InsertIntoTableCommand extends Command
             TableIf targetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
             DatabaseIf<?> targetDatabase = getTargetDatabase(targetTableIf);
             // check auth
+            ConnectContext currentCtx = ConnectContext.get();
+            boolean isInternalMvRefresh = targetTableIf instanceof MTMV
+                    && currentCtx != null
+                    && currentCtx.getState().isInternal()
+                    && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+            PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
             if (needAuthCheck(targetTableIf) && !Env.getCurrentEnv().getAccessManager()
-                    .checkTblPriv(ConnectContext.get(), targetDatabase.getCatalog().getName(),
+                    .checkTblPriv(currentCtx, targetDatabase.getCatalog().getName(),
                             targetDatabase.getFullName(), targetTableIf.getName(),
-                            PrivPredicate.LOAD)) {
-                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                        ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                            requiredPriv)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
+                        isInternalMvRefresh ? "CREATE" : "LOAD",
+                        currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
                         targetDatabase.getFullName()
                                 + "." + Util.getTempTableDisplayName(targetTableIf.getName()));
             }
@@ -811,12 +819,19 @@ public class InsertIntoTableCommand extends Command
      */
     public TableIf getTable(ConnectContext ctx) throws Exception {
         TableIf targetTableIf = InsertUtils.getTargetTable(originLogicalQuery, ctx);
+        ConnectContext currentCtx = ConnectContext.get();
+        boolean isInternalMvRefresh = targetTableIf instanceof MTMV
+                && currentCtx != null
+                && currentCtx.getState().isInternal()
+                && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+        PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), targetTableIf.getDatabase().getCatalog().getName(),
+                .checkTblPriv(currentCtx, targetTableIf.getDatabase().getCatalog().getName(),
                         targetTableIf.getDatabase().getFullName(), targetTableIf.getName(),
-                        PrivPredicate.LOAD)) {
-            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                        requiredPriv)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
+                    isInternalMvRefresh ? "CREATE" : "LOAD",
+                    currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
                     targetTableIf.getDatabase().getFullName() + "."
                             + Util.getTempTableDisplayName(targetTableIf.getName()));
         }

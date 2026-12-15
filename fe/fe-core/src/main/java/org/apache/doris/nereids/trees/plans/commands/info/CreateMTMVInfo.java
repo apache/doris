@@ -21,6 +21,7 @@ import org.apache.doris.analysis.AllPartitionDesc;
 import org.apache.doris.analysis.ListPartitionDesc;
 import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.RangePartitionDesc;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
@@ -106,6 +107,7 @@ public class CreateMTMVInfo extends CreateTableInfo {
     private MTMVRelation relation;
     private MTMVPartitionInfo mvPartitionInfo;
     private final Map<String, String> sessionVariables;
+    private UserIdentity owner;
     private boolean enableIvm;
     private DataType sequenceDataType = BigIntType.INSTANCE;
     /**
@@ -152,6 +154,7 @@ public class CreateMTMVInfo extends CreateTableInfo {
      * analyze create table info
      */
     public void analyze(ConnectContext ctx) throws Exception {
+        this.owner = ctx.getCurrentUserIdentity();
         // analyze table name
         tableNameInfo.analyze(ctx.getNameSpaceContext());
         if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(tableNameInfo.getCtl())) {
@@ -610,6 +613,10 @@ public class CreateMTMVInfo extends CreateTableInfo {
 
     public Map<String, String> getSessionVariables() {
         return sessionVariables;
+    }
+
+    public UserIdentity getOwner() {
+        return owner;
     }
 
     private static class AnalyzeQueryState {

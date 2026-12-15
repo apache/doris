@@ -81,10 +81,38 @@ public class AlterMTMVPropertyInfo extends AlterMTMVInfo {
             }
         }
         PropertyAnalyzer.rejectVariantEscapeDotsInKeysAlter(properties);
+        boolean changesComputeGroup = properties.containsKey(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP);
+        boolean changesWorkloadGroup = properties.containsKey(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP);
         for (String key : properties.keySet()) {
+            if (PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP.equals(key)
+                    || PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP.equals(key)) {
+                continue;
+            }
             MTMVPropertyUtil.analyzeProperty(key, properties.get(key));
         }
+        if (changesComputeGroup || changesWorkloadGroup) {
+            validateResourcePropertiesForOwner(changesComputeGroup);
+        }
         validateIvmOnlyProperties();
+    }
+
+    private void validateResourcePropertiesForOwner(boolean changesComputeGroup) {
+        MTMV mtmv;
+        try {
+            mtmv = (MTMV) Env.getCurrentInternalCatalog()
+                    .getDbOrDdlException(getMvName().getDb())
+                    .getTableOrMetaException(getMvName().getTbl(), TableIf.TableType.MATERIALIZED_VIEW);
+        } catch (Exception e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        String effectiveCg = properties.containsKey(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP)
+                ? properties.get(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP)
+                : mtmv.getComputeGroup().orElse(null);
+        String effectiveWg = properties.containsKey(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP)
+                ? properties.get(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP)
+                : mtmv.getWorkloadGroup().orElse(null);
+        MTMVPropertyUtil.validateResourceBindingForOwner(
+                mtmv.getOwner(), effectiveCg, effectiveWg, changesComputeGroup);
     }
 
     private void validateIvmOnlyProperties() {
