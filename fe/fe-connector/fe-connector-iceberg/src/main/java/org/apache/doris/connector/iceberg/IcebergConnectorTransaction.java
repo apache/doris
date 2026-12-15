@@ -94,6 +94,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Iceberg connector transaction (ports the legacy
@@ -867,17 +868,20 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         if (transaction == null) {
             throw new DorisConnectorException("no active iceberg transaction to commit");
         }
+        AtomicBoolean publicationStarted = new AtomicBoolean();
         try {
             // Build the SDK operation (manifest scan hits the remote metastore) and flush it, both under the
             // FE-injected auth context (Kerberos UGI), mirroring legacy finish*/commitTransaction.
             context.executeAuthenticated(() -> {
                 buildPendingOperation();
+                publicationStarted.set(true);
                 transaction.commitTransaction();
                 return null;
             });
         } catch (Exception e) {
-            if (writeOperation == WriteOperation.REWRITE) {
-                // Iceberg marks failures for which it is safe to remove this rewrite's output files.
+            // A catalog retry can report a cleanable failure after publishing an earlier request.
+            // Only failures during staging can prove the replacement files were never published.
+            if (writeOperation == WriteOperation.REWRITE && !publicationStarted.get()) {
                 // An unknown commit outcome can include a validation failure as its cause.
                 List<Throwable> causes = ExceptionUtils.getThrowableList(e);
                 if (causes.stream().noneMatch(CommitStateUnknownException.class::isInstance)
