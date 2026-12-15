@@ -72,6 +72,7 @@
 #include "storage/index/index_iterator.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
+#include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 
 namespace doris {
@@ -928,6 +929,48 @@ ColumnPtr VExpr::get_result_from_const(size_t count) const {
     return ColumnConst::create(_constant_col->column_ptr(), count);
 }
 
+static Status validate_multi_match_fields(const VExprSPtrs& children,
+                                          const ColumnsWithTypeAndName& arguments,
+                                          size_t covered_fields, const IndexExecContext& context) {
+    // The last two operands are the match mode and query, never indexed fields.
+    if (arguments.size() != 2 || !children[children.size() - 2]->is_literal() ||
+        !children.back()->is_literal()) {
+        return Status::InvalidArgument("multi_match requires a literal match mode and query");
+    }
+    // Even without iterators, let MULTI_MATCH validate the mode and return an empty
+    // bitmap for a NULL query. It has no row-level fallback.
+    const size_t field_count = children.size() - arguments.size();
+    if (covered_fields == field_count || arguments.back().column->is_null_at(0)) {
+        return Status::OK();
+    }
+
+    // A path absent from an older segment contributes no hits to the union.
+    // A skipped cast on a stored field can still hide matches.
+    for (size_t i = 0; i < field_count; ++i) {
+        const auto& field = children[i];
+        const auto slot = VExpr::expr_without_cast(field);
+        if (!slot->is_slot_ref() || !is_string_type(field->result_type()) ||
+            context.segment() == nullptr) {
+            continue;
+        }
+        const int column_id = assert_cast<const VSlotRef*>(slot.get())->column_id();
+        const auto& column = *context.read_schema()->column(column_id);
+        if (context.get_inverted_index_iterator(column_id) != nullptr ||
+            !column.is_extracted_column()) {
+            continue;
+        }
+        bool absent = false;
+        RETURN_IF_ERROR(context.is_variant_path_absent(
+                column_id, column.path_info_ptr()->copy_pop_front(), &absent));
+        covered_fields += absent;
+    }
+    if (covered_fields != field_count) {
+        return Status::InvalidArgument(
+                "multi_match requires a usable inverted index for every field");
+    }
+    return Status::OK();
+}
+
 Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBasePtr& function,
                                        uint32_t segment_num_rows) {
     if (function->index_result_is_approximate()) {
@@ -1044,19 +1087,8 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
     }
 
     if (_fn.name.function_name == "multi_match") {
-        // The last two operands are the match mode and query, never indexed fields.
-        if (arguments.size() != 2 || !children()[estimated_size - 2]->is_literal() ||
-            !children().back()->is_literal()) {
-            return Status::InvalidArgument("multi_match requires a literal match mode and query");
-        }
-        // A skipped VARIANT cast would make the union miss rows matching only that field.
-        // Even without iterators, let MULTI_MATCH validate the mode and return an empty
-        // bitmap for a NULL query. It has no row-level fallback.
-        if (iterators.size() + arguments.size() != estimated_size &&
-            !arguments.back().column->is_null_at(0)) {
-            return Status::InvalidArgument(
-                    "multi_match requires a usable inverted index for every field");
-        }
+        RETURN_IF_ERROR(validate_multi_match_fields(children(), arguments, iterators.size(),
+                                                    *index_context));
     } else if (iterators.empty()) {
         return Status::OK();
     }
