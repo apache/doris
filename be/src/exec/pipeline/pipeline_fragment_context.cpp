@@ -2264,11 +2264,9 @@ bool PipelineFragmentContext::_close_fragment_instance() {
                                         print_id(_query_id), _fragment_id, st.to_string());
         }
     }
-    // Print profile content in info log is a tempoeray solution for stream load and external_connector.
-    // Since stream load does not have someting like coordinator on FE, so
-    // backend can not report profile to FE, ant its profile can not be shown
-    // in the same way with other query. So we print the profile content to info log.
 
+    // Log stream load and group commit load profiles here because these loads have no FE
+    // coordinator to collect the profiles.
     if (_runtime_state->enable_profile() &&
         (_query_ctx->get_query_source() == QuerySource::STREAM_LOAD ||
          _query_ctx->get_query_source() == QuerySource::GROUP_COMMIT_LOAD)) {

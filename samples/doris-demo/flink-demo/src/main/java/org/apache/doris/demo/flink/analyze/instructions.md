@@ -28,11 +28,19 @@ examples in combination with actual usage scenarios.
 ## Flink Doris Connector (Doris versions before 5.0 only)
 
 `FlinkDorisConnectorAnalyze` uses `DorisSourceFunction` from connector 1.0.3.
-Doris 5.0 removed the BE Thrift scanner that this source uses. For Doris 5.0
-and later, choose a connector that supports Arrow Flight SQL. For DataStream,
-use `DorisSource` with `DorisReadOptions.builder().setUseFlightSql(true)`.
-For Flink SQL, set `'source.use-flight-sql' = 'true'`. Verify that the job
-uses Flight SQL without falling back to Thrift.
+Doris 5.0 removed the BE Thrift scanner that this source uses.
+
+For Doris 5.0 and later, upgrade the sample's Flink 1.12.2 runtime and select
+a matching connector with Arrow Flight SQL support. For example, use Flink
+1.20.x with `org.apache.doris:flink-doris-connector-1.20:26.1.1`.
+Set the port to the FE's `arrow_flight_sql_port` (default `8070`).
+
+- For DataStream, pass `DorisReadOptions.builder().setUseFlightSql(true).setFlightSqlPort(8070).build()`
+  to `DorisSource` using `setDorisReadOptions`.
+- For Flink SQL, set `'source.use-flight-sql' = 'true'` and
+  `'source.flight-sql-port' = '8070'` in the table's `WITH` clause.
+
+Verify that the job uses Flight SQL without falling back to Thrift.
 
 ## Flink JDBC connector
 

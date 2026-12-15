@@ -21,13 +21,17 @@ suite("test_query_plan_scan_validation", "arrow_flight_sql") {
     def db = context.dbName
     sql "DROP TABLE IF EXISTS query_plan_scan_input"
     sql """CREATE TABLE query_plan_scan_input (id INT, encoded STRING)
-           DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+           DUPLICATE KEY(id)
+           PARTITION BY RANGE(id) (
+               PARTITION p1 VALUES LESS THAN ("2"),
+               PARTITION p2 VALUES LESS THAN ("3")
+           )
+           DISTRIBUTED BY HASH(id) BUCKETS 1
            PROPERTIES ("replication_num" = "1")"""
     sql "INSERT INTO query_plan_scan_input VALUES (1, '616263'), (2, '84')"
 
     def select = "SELECT id, encoded FROM ${db}.query_plan_scan_input"
-    def filter = "WHERE id = 1"
-    def query = "${select} ${filter}"
+    def query = "${select} WHERE id = 1"
     def plan = Http.POST(
             "http://${context.config.feHttpAddress}/api/${db}/query_plan_scan_input/_query_plan",
             [sql: query], true, context.config.feHttpUser, context.config.feHttpPassword)
@@ -41,5 +45,8 @@ suite("test_query_plan_scan_validation", "arrow_flight_sql") {
     // sql() also uses Flight when the arrow_flight_sql group is selected.
     def expected = jdbc_sql("${query} ORDER BY id")
     assertEquals(1, expected.size())
-    assertEquals(expected, arrow_flight_sql("${select} TABLET(${tabletId}) ${filter} ORDER BY id"))
+
+    // Omit the predicate so only TABLET can exclude the row in the second partition.
+    assertEquals(2, arrow_flight_sql("${select} ORDER BY id").size())
+    assertEquals(expected, arrow_flight_sql("${select} TABLET(${tabletId}) ORDER BY id"))
 }

@@ -21,10 +21,15 @@ under the License.
 
 > **Doris versions before 5.0 only.** The connector DataFrame, Spark SQL and RDD
 > examples use Spark Doris Connector 1.0.1, which reads through the BE Thrift
-> scanner removed in Doris 5.0. For Doris 5.0 and later, choose compatible
-> Spark and connector versions and set `doris.read.mode=arrow`. Verify that the
-> job uses Arrow Flight SQL without falling back to Thrift. The JDBC reads
-> are independent of this connector.
+> scanner removed in Doris 5.0. The JDBC reads are independent of this connector.
+
+For Doris 5.0 and later, use a compatible Spark runtime and connector.
+For example, with Spark 3.2.x (Scala 2.12) and
+`org.apache.doris:spark-doris-connector-spark-3.2:26.1.0`, set
+`doris.read.mode=arrow` and `doris.read.arrow-flight-sql.port=8070`.
+Replace `8070` with the FE's configured `arrow_flight_sql_port`. If you omit
+the port and discovery fails, this version falls back to Thrift. Verify that
+the job uses Flight SQL before upgrading Doris.
 
 This series of sample codes mainly shows how to use spark and spark doris connector to read data from doris table.
 here give some code examples using java and scala language.
@@ -34,7 +39,8 @@ org.apache.doris.demo.spark.DorisSparkConnectionExampleJava
 org.apache.doris.demo.spark.DorisSparkConnectionExampleScala
 ```
 
-**Note:** Because the Spark doris connector jar file is not in the Maven central repository, you need to compile it separately and add to the classpath of your project. Refer to the compilation and use of Spark doris connector: 
+To build the legacy sample with connector 1.0.1, compile the connector
+separately and add the JAR to your classpath.
 
 [Spark doris connector](https://doris.apache.org/master/zh-CN/extending-doris/spark-doris-connector.html)
 
