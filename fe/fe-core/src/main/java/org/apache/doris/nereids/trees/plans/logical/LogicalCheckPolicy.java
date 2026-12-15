@@ -167,10 +167,35 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         if (!mvRefreshFilter.isPresent()) {
             return userPolicy;
         }
+        if (userPolicy.dataMaskProjects.isPresent()) {
+            rejectMaskedPartitionKey(mvRefreshFilter.get(), userPolicy.dataMaskProjects.get(),
+                    cascadesContext.getConnectContext().getCurrentUserIdentity());
+        }
         Expression combinedFilter = userPolicy.rowPolicyFilter
                 .map(policyFilter -> ExpressionUtils.and(mvRefreshFilter.get(), policyFilter))
                 .orElseGet(mvRefreshFilter::get);
         return new RelatedPolicy(Optional.of(combinedFilter), userPolicy.dataMaskProjects);
+    }
+
+    private static void rejectMaskedPartitionKey(Expression mvRefreshFilter,
+            List<NamedExpression> dataMaskProjects, UserIdentity userIdentity) {
+        Set<String> maskedCols = new LinkedHashSet<>();
+        for (NamedExpression expr : dataMaskProjects) {
+            if (expr instanceof Alias) {
+                maskedCols.add(expr.getName().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (maskedCols.isEmpty()) {
+            return;
+        }
+        Set<Slot> filterSlots = mvRefreshFilter.collect(Slot.class::isInstance);
+        for (Slot slot : filterSlots) {
+            if (maskedCols.contains(slot.getName().toLowerCase(Locale.ROOT))) {
+                throw new AnalysisException("Cannot refresh partitioned materialized view because partition column '"
+                        + slot.getName() + "' has a column mask policy for user '"
+                        + userIdentity.getQualifiedUser() + "'");
+            }
+        }
     }
 
     private RelatedPolicy findUserPolicy(LogicalPlan logicalPlan, TableIf table,
@@ -260,9 +285,14 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             sqlCacheContext.get().setRowFilterPolicy(ctlName, dbName, tableName, rowPolicies);
         }
 
+        boolean hasRowPolicy = !CollectionUtils.isEmpty(rowPolicies);
+        if (hasRowPolicy || hasDataMask) {
+            statementContext.setAppliedDataPolicy(true);
+        }
+
         return new RelatedPolicy(
-                Optional.ofNullable(CollectionUtils.isEmpty(rowPolicies)
-                        ? null : mergeRowPolicy(rowPolicies, nereidsParser)),
+                Optional.ofNullable(hasRowPolicy
+                        ? mergeRowPolicy(rowPolicies, nereidsParser) : null),
                 hasDataMask ? Optional.of(dataMasks.build()) : Optional.empty()
         );
     }

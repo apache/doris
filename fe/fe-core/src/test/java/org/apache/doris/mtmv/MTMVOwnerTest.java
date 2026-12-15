@@ -31,12 +31,19 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.common.JobStatus;
+import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.mtmv.MTMVJob;
+import org.apache.doris.job.extensions.mtmv.MTMVTask;
+import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
+import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mysql.authenticate.ldap.LdapManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -56,6 +63,7 @@ import org.mockito.Mockito;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class MTMVOwnerTest {
 
@@ -152,14 +160,19 @@ public class MTMVOwnerTest {
             adminCtx.setCurrentUserIdentity(UserIdentity.ADMIN);
             adminCtx.setThreadLocalInfo();
 
-            Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_restricted", PrivPredicate.USAGE))
-                    .thenReturn(false);
-            Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_allowed", PrivPredicate.USAGE))
-                    .thenReturn(true);
-
             MTMV mtmv = new MTMV();
             Deencapsulation.setField(mtmv, "owner", alice);
             mtmv.setMvProperties(Maps.newHashMap());
+            ReentrantReadWriteLock mvRwLock = Deencapsulation.getField(mtmv, "mvRwLock");
+
+            Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_restricted", PrivPredicate.USAGE))
+                    .thenAnswer(invocation -> {
+                        // Directory/privilege lookup must not run while holding the MV write lock.
+                        Assertions.assertFalse(mvRwLock.isWriteLockedByCurrentThread());
+                        return false;
+                    });
+            Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_allowed", PrivPredicate.USAGE))
+                    .thenReturn(true);
 
             Map<String, String> deniedProps = Maps.newHashMap();
             deniedProps.put(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP, "wg_restricted");
@@ -205,5 +218,61 @@ public class MTMVOwnerTest {
         TRow rowLegacy = job.getTvfInfo();
         Assertions.assertEquals(UserIdentity.ADMIN.getQualifiedUser(),
                 rowLegacy.getColumnValue().get(MTMVJob.SCHEMA.size() - 1).getStringVal());
+    }
+
+    @Test
+    public void testMaterializedWithPolicyDisablesRewriteCandidateAndPersists() {
+        MTMV mtmv = new MTMV();
+        mtmv.setId(1L);
+        mtmv.setMvPartitionInfo(new MTMVPartitionInfo());
+        mtmv.setRefreshSnapshot(new MTMVRefreshSnapshot());
+        mtmv.setBaseIndexId(1L);
+        mtmv.setIndexMeta(1L, "mv1", Lists.newArrayList(new Column("k1", PrimitiveType.INT, true)),
+                0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        mtmv.setPartitionInfo(new SinglePartitionInfo());
+        MTMVStatus status = new MTMVStatus(MTMVRefreshState.SUCCESS);
+        status.setState(MTMVState.NORMAL);
+        mtmv.setStatus(status);
+
+        Assertions.assertTrue(mtmv.canBeCandidate());
+
+        Deencapsulation.setField(mtmv, "materializedWithPolicy", true);
+        Assertions.assertFalse(mtmv.canBeCandidate());
+        Assertions.assertTrue(mtmv.isMaterializedWithPolicy());
+
+        String json = GsonUtils.GSON.toJson(mtmv);
+        MTMV restored = GsonUtils.GSON.fromJson(json, MTMV.class);
+        Assertions.assertTrue(restored.isMaterializedWithPolicy());
+        Assertions.assertFalse(restored.canBeCandidate());
+
+        JsonObject legacyObj = JsonParser.parseString(json).getAsJsonObject();
+        legacyObj.remove("mwp");
+        MTMV legacy = GsonUtils.GSON.fromJson(legacyObj, MTMV.class);
+        Assertions.assertFalse(legacy.isMaterializedWithPolicy());
+        Assertions.assertTrue(legacy.canBeCandidate());
+    }
+
+    @Test
+    public void testDroppedOwnerCapturesSchemaVersionBeforeFailing() {
+        UserIdentity dropped = UserIdentity.createAnalyzedUserIdentWithIp("dropped_user", "%");
+        Auth originalAuth = Env.getCurrentEnv().getAuth();
+        Auth mockAuth = Mockito.mock(Auth.class);
+        Mockito.when(mockAuth.doesUserExist(dropped)).thenReturn(false);
+        Mockito.when(mockAuth.isLdapAuthEnabled()).thenReturn(false);
+        Deencapsulation.setField(Env.getCurrentEnv(), "auth", mockAuth);
+        try {
+            MTMV mtmv = new MTMV();
+            mtmv.setId(10L);
+            Deencapsulation.setField(mtmv, "owner", dropped);
+            Deencapsulation.setField(mtmv, "schemaChangeVersion", 7L);
+
+            MTMVTaskContext taskContext = MTMVTaskContext.of(
+                    MTMVTaskTriggerMode.MANUAL, Lists.newArrayList(), RefreshMode.COMPLETE, false, null);
+            MTMVTask task = new MTMVTask(mtmv, null, taskContext);
+            Assertions.assertThrows(JobException.class, task::run);
+            Assertions.assertEquals(7L, task.getMtmvSchemaChangeVersion());
+        } finally {
+            Deencapsulation.setField(Env.getCurrentEnv(), "auth", originalAuth);
+        }
     }
 }

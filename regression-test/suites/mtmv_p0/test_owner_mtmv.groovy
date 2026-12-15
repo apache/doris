@@ -18,16 +18,21 @@
 suite("test_owner_mtmv") {
     String dbName = context.config.getDbNameByFile(context.file)
     String baseTbl = "t_owner_mtmv_base"
+    String partBaseTbl = "t_owner_mtmv_part_base"
     String mvName = "mv_owner_mtmv_basic"
     String rpMvName = "mv_owner_mtmv_row_policy"
+    String partRpMvName = "mv_owner_mtmv_part_rp"
     String ownerUser = "u_mtmv_owner_basic"
     String rpOwnerUser = "u_mtmv_owner_rp"
     String pwd = "Password123!"
 
     sql """drop materialized view if exists ${mvName};"""
     sql """drop materialized view if exists ${rpMvName};"""
+    sql """drop materialized view if exists ${partRpMvName};"""
     sql """drop table if exists ${baseTbl};"""
+    sql """drop table if exists ${partBaseTbl};"""
     sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
+    sql """drop row policy if exists rp_mtmv_owner_part on ${dbName}.${partBaseTbl} for ${rpOwnerUser};"""
     sql """drop user if exists '${ownerUser}'@'%';"""
     sql """drop user if exists '${rpOwnerUser}'@'%';"""
 
@@ -155,12 +160,59 @@ suite("test_owner_mtmv") {
     sql """SET enable_materialized_view_rewrite = true;"""
     order_qt_root_base_data "SELECT id, val FROM ${baseTbl}"
 
+    // Dropping the row policy without rebuilding must still not expose stale filtered MV rows to rewrite.
+    sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
+    order_qt_root_base_after_drop_rp "SELECT id, val FROM ${baseTbl}"
+
+    // After a complete refresh without any policy, the MV contains all rows again.
+    sql """REFRESH MATERIALIZED VIEW ${rpMvName} COMPLETE;"""
+    waitingMTMVTaskFinished(rpJobName)
+    order_qt_rp_mv_after_rebuild "SELECT id, val FROM ${rpMvName}"
+
     // 6. Admin altering workload_group validates USAGE against the MV owner, not admin.
     test {
         sql """ALTER MATERIALIZED VIEW ${rpMvName} SET ("workload_group" = "wg_owner_no_priv_test");"""
         exception "Access denied"
     }
 
+    // 7. Partitioned MV + row policy exercises both partition predicate and owner row filter together.
+    sql """
+        CREATE TABLE ${partBaseTbl} (
+            dt DATE,
+            id INT,
+            val VARCHAR(32)
+        )
+        PARTITION BY RANGE(dt) (
+            PARTITION p1 VALUES [("2024-01-01"), ("2024-01-02")),
+            PARTITION p2 VALUES [("2024-01-02"), ("2024-01-03"))
+        )
+        DISTRIBUTED BY HASH(id) BUCKETS 2
+        PROPERTIES ("replication_num" = "1");
+    """
+    sql """INSERT INTO ${partBaseTbl} VALUES ('2024-01-01', 1, 'a'), ('2024-01-01', 2, 'b'), ('2024-01-02', 1, 'c'), ('2024-01-02', 3, 'd');"""
+    sql """GRANT SELECT_PRIV ON ${dbName}.${partBaseTbl} TO '${rpOwnerUser}'@'%';"""
+    sql """GRANT CREATE_PRIV, SELECT_PRIV ON ${dbName}.${partRpMvName} TO '${rpOwnerUser}'@'%';"""
+    sql """
+        CREATE ROW POLICY rp_mtmv_owner_part ON ${dbName}.${partBaseTbl}
+        AS RESTRICTIVE TO ${rpOwnerUser} USING (id > 1);
+    """
+
+    connect(rpOwnerUser, pwd, context.config.jdbcUrl) {
+        sql """use ${dbName};"""
+        sql """
+            CREATE MATERIALIZED VIEW ${partRpMvName}
+            BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
+            PARTITION BY (dt)
+            DISTRIBUTED BY HASH(id) BUCKETS 2
+            PROPERTIES ("replication_num" = "1")
+            AS SELECT dt, id, val FROM ${partBaseTbl};
+        """
+    }
+    def partRpJobName = getJobName(dbName, partRpMvName)
+    waitingMTMVTaskFinished(partRpJobName)
+    order_qt_part_rp_mv_data "SELECT dt, id, val FROM ${partRpMvName}"
+
     sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
+    sql """drop row policy if exists rp_mtmv_owner_part on ${dbName}.${partBaseTbl} for ${rpOwnerUser};"""
     sql """drop user if exists '${rpOwnerUser}'@'%';"""
 }
