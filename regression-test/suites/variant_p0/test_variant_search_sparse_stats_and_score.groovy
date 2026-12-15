@@ -46,6 +46,15 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     assertEquals([[1]], sql("""SELECT id FROM ${tbl} WHERE SEARCH('mixedRoot.label_Key:hit')"""))
     assertEquals([[2],[3]], sql("""SELECT id FROM ${tbl} WHERE SEARCH('NOT mixedRoot.label_Key:hit') ORDER BY id"""))
 
+    def checkLabelUnavailable = { ->
+        ["mixedRoot.label_Key:hit", "NOT mixedRoot.label_Key:hit"].each { dsl ->
+            test {
+                sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
+                exception "SEARCH index unavailable for Variant field 'mixedRoot.label_Key'"
+            }
+        }
+    }
+
     // A visible materialized descendant keeps its parent out of the absent-path shortcut.
     sql "TRUNCATE TABLE ${tbl}"
     sql """INSERT INTO ${tbl} VALUES
@@ -55,12 +64,7 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     assertEquals([['{"leaf":"hit"}']], sql("""
         SELECT CAST(mixedRoot['label_Key'] AS STRING) FROM ${tbl} WHERE id = 5
     """))
-    ["mixedRoot.label_Key:hit", "NOT mixedRoot.label_Key:hit"].each { dsl ->
-        test {
-            sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
-            exception "SEARCH index unavailable for Variant field 'mixedRoot.label_Key'"
-        }
-    }
+    checkLabelUnavailable()
 
     // A slash descendant hidden by unrelated stats still prevents the template shortcut.
     sql "TRUNCATE TABLE ${tbl}"
@@ -71,12 +75,7 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     assertEquals([['{"leaf/slash":"hit"}']], sql("""
         SELECT CAST(mixedRoot['label_Key'] AS STRING) FROM ${tbl} WHERE id = 5
     """))
-    ["mixedRoot.label_Key:hit", "NOT mixedRoot.label_Key:hit"].each { dsl ->
-        test {
-            sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
-            exception "SEARCH index unavailable for Variant field 'mixedRoot.label_Key'"
-        }
-    }
+    checkLabelUnavailable()
 
     // JSON keys are case-sensitive even when the SQL parent name changes case.
     assertEquals([], sql("""SELECT id FROM ${tbl} WHERE SEARCH('MIXEDROOT.label_key:hit')"""))
@@ -114,30 +113,35 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     sql """INSERT INTO ${tbl} VALUES
         (9, parse_to_variant('${largeKeys}')),
         (10, parse_to_variant('{"hot":1,"label_Key":{"leaf/slash":"hit"}}'))"""
-    ["mixedRoot.label_Key:hit", "NOT mixedRoot.label_Key:hit"].each { dsl ->
-        test {
-            sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
-            exception "SEARCH index unavailable for Variant field 'mixedRoot.label_Key'"
-        }
-    }
+    checkLabelUnavailable()
+
+    // Fill statistics before the slash key, then force plain pages after its dictionary entry.
+    sql "TRUNCATE TABLE ${tbl}"
+    sql """INSERT INTO ${tbl} VALUES
+        (11, parse_to_variant('{"hot":1,"aaa_noise":1}')),
+        (12, parse_to_variant('{"hot":1,"label_Key":{"leaf/slash":"hit"}}')),
+        (13, parse_to_variant('${largeKeys}'))"""
+    checkLabelUnavailable()
 
     // Pin both keys for the inherited parent index even when dynamic paths remain sparse.
-    def plain = "${tbl}_plain"
-    sql "DROP TABLE IF EXISTS ${plain}"
-    sql """CREATE TABLE ${plain} (
-        id INT NOT NULL, mixedRoot VARIANT<'string_*':TEXT,
-            PROPERTIES("variant_max_subcolumns_count"="2", "variant_doc_materialization_min_rows"="0")>,
-        `mixedroot.string_Key` INT,
-        INDEX idx(mixedRoot) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
-    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-    PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3")"""
-    sql """INSERT INTO ${plain} (id, mixedRoot) VALUES
-        (1, parse_to_variant('{"string_Key":"hit","string_key":"other"}')),
-        (2, parse_to_variant('{"string_Key":"other","string_key":"hit"}'))"""
-    ["mixedRoot.string_Key": 1, "MIXEDROOT.string_key": 2].each { field, id ->
-        def rows = sql("""SELECT id, score() AS s FROM ${plain}
-            WHERE SEARCH('${field}:hit') ORDER BY s DESC LIMIT 2""")
-        assertEquals([id], rows.collect { it[0] })
-        assertTrue(rows[0][1].toDouble() > 0)
+    ["'string_*':TEXT,", ""].each { template ->
+        def plain = "${tbl}_plain"
+        sql "DROP TABLE IF EXISTS ${plain}"
+        sql """CREATE TABLE ${plain} (
+            id INT NOT NULL, mixedRoot VARIANT<${template}
+                PROPERTIES("variant_max_subcolumns_count"="2", "variant_doc_materialization_min_rows"="0")>,
+            `mixedroot.string_Key` INT,
+            INDEX idx(mixedRoot) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3")"""
+        sql """INSERT INTO ${plain} (id, mixedRoot) VALUES
+            (1, parse_to_variant('{"string_Key":"hit","string_key":"other"}')),
+            (2, parse_to_variant('{"string_Key":"other","string_key":"hit"}'))"""
+        ["mixedRoot.string_Key": 1, "MIXEDROOT.string_key": 2].each { field, id ->
+            def rows = sql("""SELECT id, score() AS s FROM ${plain}
+                WHERE SEARCH('${field}:hit') ORDER BY s DESC LIMIT 2""")
+            assertEquals([id], rows.collect { it[0] })
+            assertTrue(rows[0][1].toDouble() > 0)
+        }
     }
 }

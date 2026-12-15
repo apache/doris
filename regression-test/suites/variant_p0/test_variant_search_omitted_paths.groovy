@@ -33,13 +33,24 @@ suite("test_variant_search_omitted_paths", "p0") {
             (1, parse_to_variant('{"hot":1,"b":1,"c":2,"label_Key":{"${leaf}":"hit"}}')),
             (2, parse_to_variant('{"hot":1}'))"""
 
-        ["v.label_Key:hit", "NOT v.label_Key:hit"].each { dsl ->
-            test {
-                sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}')"""
-                exception "SEARCH index unavailable for Variant field 'v.label_Key'"
+        def checkUnavailable = { ->
+            ["v.label_Key:hit", "NOT v.label_Key:hit"].each { dsl ->
+                test {
+                    sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}')"""
+                    exception "SEARCH index unavailable for Variant field 'v.label_Key'"
+                }
             }
         }
+        checkUnavailable()
         // An unrelated missing field can still use the absence proof.
         qt_missing """SELECT id FROM ${tbl} WHERE SEARCH('NOT v.label_missing:hit') ORDER BY id"""
+
+        // SipHash64(path) % 2 is 1 for both aaa_noise and label_Key.leaf/slash3.
+        // Only the first is recorded, so the reader must check physical keys in bucket 1.
+        sql "TRUNCATE TABLE ${tbl}"
+        sql """INSERT INTO ${tbl} VALUES
+            (3, parse_to_variant('{"hot":1,"aaa_noise":1}')),
+            (4, parse_to_variant('{"hot":1,"label_Key":{"leaf/slash3":"hit"}}'))"""
+        checkUnavailable()
     }
 }
