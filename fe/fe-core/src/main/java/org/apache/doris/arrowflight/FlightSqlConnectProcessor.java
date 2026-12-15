@@ -28,7 +28,6 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.Types;
@@ -67,7 +66,7 @@ import java.util.concurrent.TimeoutException;
 public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(FlightSqlConnectProcessor.class);
     private Schema arrowSchema;
-    private List<Literal> parameters;
+    private FlightSqlQuerySchema.ExecutionBinding binding;
 
     public FlightSqlConnectProcessor(ConnectContext context) {
         super(context);
@@ -105,12 +104,12 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         super.handleQuery(query);
     }
 
-    void handleQuery(String query, List<Literal> parameters) throws ConnectionException {
-        this.parameters = parameters;
+    void handleQuery(String query, FlightSqlQuerySchema.ExecutionBinding binding) throws ConnectionException {
+        this.binding = binding;
         try {
             handleQuery(query);
         } finally {
-            this.parameters = null;
+            this.binding = null;
         }
     }
 
@@ -118,7 +117,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
     protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
             SessionVariable sessionVariable) throws ConnectionException {
         List<StatementBase> statements = super.parseWithFallback(originStmt, convertedStmt, sessionVariable);
-        if (parameters == null || statements == null) {
+        if (binding == null || statements == null) {
             return statements;
         }
         try {
@@ -127,7 +126,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
                 throw new IllegalArgumentException("Parameters require a single query statement");
             }
             // The parser allocates new placeholder identifiers for each execution.
-            FlightSqlParameters.bind(((LogicalPlanAdapter) statements.get(0)).getStatementContext(), parameters);
+            binding.bind((LogicalPlanAdapter) statements.get(0));
             return statements;
         } catch (RuntimeException e) {
             for (StatementBase statement : statements) {

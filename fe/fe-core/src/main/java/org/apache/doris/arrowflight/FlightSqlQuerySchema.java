@@ -36,6 +36,8 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -267,14 +269,7 @@ final class FlightSqlQuerySchema {
                 // The zone BE stamps on TIMESTAMPTZ: the one it is sent, see CoordinatorContext.
                 String timezone = TimeUtils.getCanonicalTimeZone(context.getSessionVariable().getTimeZone());
                 if (preparing && parameterCount > 0) {
-                    // Apply explicit cast constraints before the type of the other comparison operand.
-                    statementContext.getIdToComparisonSlot().forEach((id, slot) ->
-                            parameterTypes.putIfAbsent(id, slot.getDataType()));
-                    for (int i = 0; i < parameterCount; i++) {
-                        DataType type = parameterTypes.getOrDefault(placeholders.get(i).getPlaceholderId(),
-                                NullType.INSTANCE);
-                        parameterFields.add(parameterField(String.valueOf(i), type, timezone));
-                    }
+                    parameterFields = parameterFields(statementContext, parameterTypes, timezone);
                 }
                 try {
                     checkPrivileges(analyzed, cascades.getCurrentJobContext());
@@ -468,8 +463,60 @@ final class FlightSqlQuerySchema {
         }
     }
 
+    private static List<Field> parameterFields(StatementContext statement, Map<PlaceholderId, DataType> types,
+            String timezone) {
+        // An explicit cast takes precedence over the type of the other comparison operand.
+        statement.getIdToComparisonSlot().forEach((id, slot) -> types.putIfAbsent(id, slot.getDataType()));
+        List<Field> fields = new ArrayList<>();
+        for (Placeholder placeholder : statement.getPlaceholders()) {
+            DataType type = types.getOrDefault(placeholder.getPlaceholderId(), NullType.INSTANCE);
+            fields.add(parameterField(String.valueOf(fields.size()), type, timezone));
+        }
+        return fields;
+    }
+
+    static final class ExecutionBinding implements PlannerHook {
+        private final List<Literal> parameters;
+        private final Schema expected;
+        private Map<PlaceholderId, DataType> casts;
+        private boolean changed;
+
+        ExecutionBinding(List<Literal> parameters, Schema expected) {
+            this.parameters = parameters;
+            this.expected = expected;
+        }
+
+        void bind(LogicalPlanAdapter statement) {
+            StatementContext context = statement.getStatementContext();
+            FlightSqlParameters.bind(context, parameters);
+            casts = FlightSqlParameters.inferCastTypes(statement.getLogicalPlan());
+            context.addPlannerHook(this);
+        }
+
+        @Override
+        public void afterAnalyze(NereidsPlanner planner) {
+            // DDL can commit after the metadata checks. Use the slots resolved by this very plan,
+            // before coercion or folding can hide a changed predicate type behind unchanged output.
+            StatementContext context = planner.getStatementContext();
+            String zone = TimeUtils.getCanonicalTimeZone(
+                    context.getConnectContext().getSessionVariable().getTimeZone());
+            if (!expected.getFields().equals(parameterFields(context, new HashMap<>(casts), zone))) {
+                changed = true;
+                throw new AnalysisException("Prepared statement parameter schema changed; prepare again");
+            }
+        }
+
+        boolean schemaChanged() {
+            return changed;
+        }
+    }
+
     private static Field parameterField(String name, DataType type, String timezone) {
         try {
+            // The packed Int32 result representation is not a valid IPv4 comparison operand.
+            if (type.isIPv4Type()) {
+                return Field.nullable(name, new ArrowType.Utf8());
+            }
             Field field = field(name, type.toCatalogDataType(), true, timezone);
             if (FlightSqlParameters.supportsParameterType(field.getType())) {
                 return field;

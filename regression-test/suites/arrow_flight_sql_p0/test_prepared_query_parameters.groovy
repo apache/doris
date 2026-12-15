@@ -25,6 +25,7 @@ import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.flight.Location
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.flight.sql.FlightSqlClient
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.BigIntVector
+import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.Decimal256Vector
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.Float8Vector
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.IntVector
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.TimeStampMicroTZVector
@@ -96,7 +97,8 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
                 }
             }
         }
-        ["number IN (?, ?)": [2L, 5L], "number BETWEEN ? AND ?": [2L, 3L, 4L, 5L]].each {
+        ["number IN (?, ?)": [2L, 5L], "number BETWEEN ? AND ?": [2L, 3L, 4L, 5L],
+         "? IN (number, ?)": [2L], "? BETWEEN number AND ?": [0L, 1L, 2L]].each {
                 predicate, expected ->
             connection.prepareStatement('SELECT number FROM numbers("number"="10") WHERE '
                     + predicate + ' ORDER BY number').withCloseable { statement ->
@@ -109,6 +111,27 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
                     }
                     assertEquals(expected, rows)
                 }
+            }
+        }
+        ["? IN (number, number)", "? BETWEEN number AND number"].each { predicate ->
+            connection.prepareStatement('SELECT number FROM numbers("number"="10") WHERE '
+                    + predicate + ' ORDER BY number').withCloseable { statement ->
+                assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1))
+                statement.setLong(1, 3L)
+                statement.executeQuery().withCloseable { result ->
+                    assertTrue(result.next())
+                    assertEquals(3L, result.getLong(1))
+                    assertTrue(!result.next())
+                }
+            }
+        }
+        connection.prepareStatement("SELECT CAST(ip AS STRING) FROM "
+                + "(SELECT CAST('192.0.2.1' AS IPV4) AS ip) t WHERE ip = ?").withCloseable { statement ->
+            statement.setString(1, "192.0.2.1")
+            statement.executeQuery().withCloseable { result ->
+                assertTrue(result.next())
+                assertEquals("192.0.2.1", result.getString(1))
+                assertTrue(!result.next())
             }
         }
         connection.prepareStatement("SELECT label FROM ${context.dbName}.flight_prepared_parameter_rows "
@@ -265,6 +288,25 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
                     }
                 } finally {
                     prepared.close(options)
+                }
+                def decimalSetting = fetch(client.execute("SHOW VARIABLES LIKE 'enable_decimal256'", options))[0][1]
+                try {
+                    fetch(client.execute("SET enable_decimal256=true", options))
+                    prepared = client.prepare("SELECT CAST(CAST(? AS DECIMALV3(40,4)) AS STRING)", options)
+                    try {
+                        VectorSchemaRoot.create(prepared.getParameterSchema(), allocator).withCloseable { root ->
+                            assertTrue(root.getVector(0) instanceof Decimal256Vector)
+                            def value = new BigDecimal("123456789012345678901234567890123456.1234")
+                            root.getVector(0).setSafe(0, value)
+                            root.setRowCount(1)
+                            prepared.setParameters(root)
+                            assertEquals([[value.toPlainString()]], fetch(prepared.execute(options)))
+                        }
+                    } finally {
+                        prepared.close(options)
+                    }
+                } finally {
+                    fetch(client.execute("SET enable_decimal256=${decimalSetting}".toString(), options))
                 }
                 def originalZone = fetch(client.execute("SHOW VARIABLES LIKE 'time_zone'", options))[0][1]
                 try {

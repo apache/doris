@@ -78,6 +78,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /** Converts one parameter row into detached values consumed by Nereids placeholder analysis. */
 final class FlightSqlParameters {
@@ -123,6 +125,7 @@ final class FlightSqlParameters {
             case TIMESTAMPMICROTZ:
             case TIMESTAMPNANOTZ:
             case DECIMAL:
+            case DECIMAL256:
                 return true;
             default:
                 return false;
@@ -140,8 +143,8 @@ final class FlightSqlParameters {
         }
     }
 
-    static List<Literal> read(FlightStream stream, int parameterCount) {
-        List<Literal> parameters = null;
+    static List<Supplier<Literal>> read(FlightStream stream, int parameterCount) {
+        List<Supplier<Literal>> parameters = null;
         FlightRuntimeException failure = null;
         while (stream.next()) {
             // Consume the upload even after validation fails so clients can receive the final gRPC status.
@@ -160,7 +163,7 @@ final class FlightSqlParameters {
                     throw CallStatus.UNIMPLEMENTED.withDescription("Only one parameter row per binding is supported")
                             .toRuntimeException();
                 }
-                parameters = convert(root);
+                parameters = detach(root);
             } catch (FlightRuntimeException e) {
                 failure = e;
             } catch (RuntimeException e) {
@@ -180,26 +183,47 @@ final class FlightSqlParameters {
     }
 
     static List<Literal> convert(VectorSchemaRoot root) {
+        return materialize(detach(root));
+    }
+
+    static List<Literal> materialize(List<Supplier<Literal>> values) {
+        return values.stream().map(Supplier::get).collect(Collectors.toList());
+    }
+
+    private static List<Supplier<Literal>> detach(VectorSchemaRoot root) {
         if (root.getFieldVectors().size() > MAX_PARAMETERS) {
             throw invalid("Too many query parameters (maximum 1024)");
         }
         long bytes = 0;
-        List<Literal> parameters = new ArrayList<>();
+        List<Supplier<Literal>> parameters = new ArrayList<>();
         for (FieldVector vector : root.getFieldVectors()) {
+            if (vector.getField().getDictionary() != null) {
+                throw CallStatus.UNIMPLEMENTED.withDescription("Dictionary encoded parameters are not supported")
+                        .toRuntimeException();
+            }
             bytes += vector.getBufferSize();
             if (bytes > MAX_PARAMETER_BYTES) {
                 throw invalid("Query parameters exceed the 1 MiB binding limit");
             }
-            parameters.add(literal(vector));
+            if (vector.getMinorType() == Types.MinorType.DECIMAL
+                    || vector.getMinorType() == Types.MinorType.DECIMAL256) {
+                // Copy before advancing the stream. Both decimal constructors need the owning session's
+                // enable_decimal256, which is only installed when we regain the command lock.
+                ArrowType.Decimal decimal = (ArrowType.Decimal) vector.getField().getType();
+                BigDecimal value = (BigDecimal) vector.getObject(0);
+                parameters.add(() -> {
+                    DecimalV3Type type = DecimalV3Type.createDecimalV3Type(decimal.getPrecision(), decimal.getScale());
+                    return value == null ? new NullLiteral(type) : new DecimalV3Literal(type, value);
+                });
+            } else {
+                Literal value = literal(vector);
+                parameters.add(() -> value);
+            }
         }
         return parameters;
     }
 
     private static Literal literal(FieldVector vector) {
-        if (vector.getField().getDictionary() != null) {
-            throw CallStatus.UNIMPLEMENTED.withDescription("Dictionary encoded parameters are not supported")
-                    .toRuntimeException();
-        }
         DataType type;
         switch (vector.getMinorType()) {
             case NULL:
@@ -253,13 +277,6 @@ final class FlightSqlParameters {
                             ? TimeStampNsType.INSTANCE : DateTimeV2Type.of(6);
                 }
                 break;
-            case DECIMAL:
-                ArrowType.Decimal decimal = (ArrowType.Decimal) vector.getField().getType();
-                if (decimal.getScale() < 0 || decimal.getScale() > decimal.getPrecision()) {
-                    throw invalid("Unsupported decimal parameter scale");
-                }
-                type = DecimalV3Type.createDecimalV3Type(decimal.getPrecision(), decimal.getScale());
-                break;
             default:
                 throw CallStatus.UNIMPLEMENTED.withDescription(
                         "Unsupported query parameter type: " + vector.getField().getType()).toRuntimeException();
@@ -289,10 +306,9 @@ final class FlightSqlParameters {
                 } catch (CharacterCodingException e) {
                     throw invalid("String parameter is not valid UTF-8");
                 }
-            case DECIMAL: return new DecimalV3Literal((DecimalV3Type) type, (BigDecimal) value);
             case DATEDAY:
                 LocalDate date = LocalDate.ofEpochDay(((DateDayVector) vector).get(0));
-                checkYear(date.getYear());
+                checkDate(date);
                 return new DateV2Literal(date.getYear(), date.getMonthValue(), date.getDayOfMonth());
             default:
                 long timestamp = ((TimeStampVector) vector).get(0);
@@ -321,7 +337,7 @@ final class FlightSqlParameters {
                 }
                 LocalDateTime time = LocalDateTime.ofEpochSecond(
                         Math.floorDiv(timestamp, units), (int) nanos, ZoneOffset.UTC);
-                checkYear(time.getYear());
+                checkDate(time.toLocalDate());
                 if (type == TimeStampNsType.INSTANCE) {
                     return TimeStampNsLiteral.fromJavaDateType(time);
                 }
@@ -338,8 +354,12 @@ final class FlightSqlParameters {
         }
     }
 
-    private static void checkYear(int year) {
-        if (year < 0 || year > 9999) {
+    private static void checkDate(LocalDate date) {
+        // java.time treats year zero as a leap year. The Doris literal parser does not.
+        if (date.getYear() == 0 && DateV2Literal.parseDateLiteral(date.toString(), true).isError()) {
+            throw invalid("Invalid Doris calendar date: " + date);
+        }
+        if (date.getYear() < 0 || date.getYear() > 9999) {
             throw invalid("Date parameter is outside the supported year range 0000..9999");
         }
     }

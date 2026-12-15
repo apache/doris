@@ -24,6 +24,7 @@ import org.apache.doris.arrowflight.FlightSqlQuerySchema.UndiscoverableSchemaExc
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedUpload;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.UploadDeadline;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.results.FlightSqlResultCacheEntry;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
@@ -126,6 +127,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * Implementation of Arrow Flight SQL service
@@ -269,7 +271,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     }
 
     private ExecutedQuery executeQueryStatement(String peerIdentity, ConnectContext connectContext, String query,
-            FlightDescriptor descriptor, List<Literal> parameters) {
+            FlightDescriptor descriptor, FlightSqlQuerySchema.ExecutionBinding binding) {
         // Until this request begins, the session's endpoints are those of the previous request, whose
         // results a client may still be pulling.
         boolean begun = false;
@@ -283,10 +285,10 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             FlightProtocolAdapter.of(connectContext).beginRequest();
             begun = true;
             try (FlightSqlConnectProcessor flightSQLConnectProcessor = new FlightSqlConnectProcessor(connectContext)) {
-                if (parameters == null) {
+                if (binding == null) {
                     flightSQLConnectProcessor.handleQuery(query);
                 } else {
-                    flightSQLConnectProcessor.handleQuery(query, parameters);
+                    flightSQLConnectProcessor.handleQuery(query, binding);
                 }
                 if (connectContext.getState().getStateType() == MysqlStateType.ERR) {
                     throw new RuntimeException("after executeQueryStatement handleQuery");
@@ -464,8 +466,17 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             return executeQueryStatement(peerIdentity, connectContext, prepared.getSql(), descriptor).info;
         }
         Schema schema = checkPreparedSchema(connectContext, preparedStatementId, prepared);
-        ExecutedQuery executed = executeQueryStatement(
-                peerIdentity, connectContext, prepared.getSql(), descriptor, parameters);
+        FlightSqlQuerySchema.ExecutionBinding binding = parameters == null ? null
+                : new FlightSqlQuerySchema.ExecutionBinding(parameters, prepared.getParameterSchema());
+        ExecutedQuery executed;
+        try {
+            executed = executeQueryStatement(peerIdentity, connectContext, prepared.getSql(), descriptor, binding);
+        } catch (FlightRuntimeException e) {
+            if (binding != null && binding.schemaChanged()) {
+                throw schemaChanged(connectContext, preparedStatementId);
+            }
+            throw e;
+        }
         // Another session's DDL can change the result after reanalysis but before execution
         // acquires table locks. Reject the actual schema before publishing a DoGet ticket.
         boolean matches = schema == null || (executed.resultFromLocal
@@ -729,61 +740,61 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     public Runnable acceptPutPreparedStatementQuery(CommandPreparedStatementQuery command, CallContext context,
             FlightStream flightStream, StreamListener<PutResult> ackStream) {
         return () -> {
-            PreparedUpload upload = null;
-            boolean admitted = false;
             try {
                 String id = preparedStatementId(context, command.getPreparedStatementHandle());
                 ConnectContext connection = flightSessionsManager.getConnectContext(context.peerIdentity());
                 FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connection);
-                // Flight workers also serve other sessions. Bound how many may wait in parameter reads.
-                admitted = preparedUploadSlots.tryAcquire();
-                if (!admitted) {
+                UploadDeadline deadline = adapter.new UploadDeadline(
+                        TimeUnit.SECONDS.toNanos(PREPARED_UPLOAD_TIMEOUT_SECONDS), context::isCancelled);
+                if (!preparedUploadSlots.tryAcquire()) {
                     throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Too many active parameter uploads")
                             .toRuntimeException();
                 }
-                upload = adapter.callCommand(connection, () -> adapter.openPreparedUpload(
-                        id, preparedQuery(connection, id)));
-                bindPreparedStatement(connection, adapter, id, upload, flightStream);
-                ackStream.onCompleted();
+                try (PreparedUpload upload = deadline.call(connection,
+                        () -> adapter.openPreparedUpload(id, preparedQuery(connection, id)))) {
+                    bindPreparedStatement(connection, adapter, id, upload, flightStream, deadline);
+                } finally {
+                    preparedUploadSlots.release();
+                }
             } catch (FlightRuntimeException e) {
                 ackStream.onError(e);
+                return;
             } catch (Exception e) {
                 ackStream.onError(CallStatus.INVALID_ARGUMENT.withDescription("Cannot bind query parameters: "
                         + e.getMessage()).withCause(e).toRuntimeException());
-            } finally {
-                if (upload != null) {
-                    upload.close();
-                }
-                if (admitted) {
-                    preparedUploadSlots.release();
-                }
+                return;
             }
+            // A client can rebind as soon as it sees the status. Arrow owns stream cleanup on both paths.
+            ackStream.onCompleted();
         };
     }
 
     private void bindPreparedStatement(ConnectContext connection, FlightProtocolAdapter adapter, String id,
-            PreparedUpload upload, FlightStream stream) {
-        // Reading DoPut may block on the client. Hold the session lock only while touching session state.
+            PreparedUpload upload, FlightStream stream, UploadDeadline deadline) {
+        // Only the read needs an interrupt. Both lock acquisitions use the same remaining budget.
+        long readNanos = deadline.remainingNanos();
         upload.startReading();
-        ScheduledFuture<?> deadline = PREPARED_UPLOAD_DEADLINES.schedule(upload::timeOut,
-                PREPARED_UPLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        List<Literal> parameters;
+        ScheduledFuture<?> timer = PREPARED_UPLOAD_DEADLINES.schedule(upload::timeOut, readNanos, TimeUnit.NANOSECONDS);
+        List<Supplier<Literal>> values;
         try {
-            parameters = FlightSqlParameters.read(stream, upload.parameterCount());
+            values = FlightSqlParameters.read(stream, upload.parameterCount());
         } finally {
-            deadline.cancel(false);
+            timer.cancel(false);
             upload.finishReading();
         }
         if (upload.parameterCount() == 0) {
+            deadline.remainingNanos();
             return;
         }
-        adapter.runCommand(connection, () -> {
+        deadline.call(connection, () -> {
             PreparedQuery prepared = upload.prepared();
             adapter.requireCurrentBinding(id, prepared, upload.version());
             preparedQuery(connection, id);
+            List<Literal> parameters = FlightSqlParameters.materialize(values);
             checkPrepareMetadata(connection, id, prepared);
             Schema schema = analyzeSchema(connection, prepared.getSql(), parameters);
-            adapter.completePreparedBinding(id, prepared, upload.version(), parameters, schema);
+            adapter.completePreparedBinding(id, prepared, upload.version(), parameters, schema, deadline);
+            return null;
         });
     }
 

@@ -859,7 +859,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                     ExpressionRewriteContext context, Expression left, Expression right) {
         if (ConnectContext.get() != null
                 && (ConnectContext.get().getCommand() == MysqlCommand.COM_STMT_EXECUTE
-                || isFlightPrepare(context))) {
+                || isFlightParameterAnalysis(context))) {
             // Used to replace expression in ShortCircuit plan
             if (cp.right() instanceof Placeholder && left instanceof SlotReference) {
                 PlaceholderId id = ((Placeholder) cp.right()).getPlaceholderId();
@@ -871,10 +871,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         }
     }
 
-    private boolean isFlightPrepare(ExpressionRewriteContext context) {
+    private boolean isFlightParameterAnalysis(ExpressionRewriteContext context) {
         return context != null && ConnectContext.get() != null
                 && ConnectContext.get().getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL
-                && context.cascadesContext.getStatementContext().isPrepareStage();
+                && !context.cascadesContext.getStatementContext().getPlaceholders().isEmpty();
     }
 
     private void registerFlightPredicateOperand(Expression operand, Expression compared,
@@ -958,14 +958,36 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         return whenClause.withChildren(TypeCoercionUtils.castIfNotSameType(operand, BooleanType.INSTANCE), result);
     }
 
+    private void registerFlightPredicateTypes(Expression predicate, List<Expression> resolved,
+            ExpressionRewriteContext context) {
+        Expression compared = resolved.get(0);
+        if (predicate.child(0) instanceof Placeholder) {
+            // Use only known columns. A value bound to another marker must not change the
+            // inferred type between Prepare and execution, nor should the order of mixed columns.
+            compared = null;
+            for (int i = 1; i < resolved.size(); i++) {
+                Expression peer = resolved.get(i);
+                if (predicate.child(i) instanceof Placeholder || peer.getDataType().isNullType()) {
+                    continue;
+                }
+                if (!(peer instanceof SlotReference)
+                        || (compared != null && !compared.getDataType().equals(peer.getDataType()))) {
+                    return;
+                }
+                compared = peer;
+            }
+        }
+        for (Expression operand : predicate.children()) {
+            registerFlightPredicateOperand(operand, compared, context);
+        }
+    }
+
     @Override
     public Expression visitInPredicate(InPredicate inPredicate, ExpressionRewriteContext context) {
         List<Expression> rewrittenChildren = inPredicate.children().stream()
                 .map(e -> e.accept(this, context)).collect(Collectors.toList());
-        if (isFlightPrepare(context)) {
-            for (int i = 1; i < rewrittenChildren.size(); i++) {
-                registerFlightPredicateOperand(inPredicate.child(i), rewrittenChildren.get(0), context);
-            }
+        if (isFlightParameterAnalysis(context)) {
+            registerFlightPredicateTypes(inPredicate, rewrittenChildren, context);
         }
         InPredicate newInPredicate = inPredicate.withChildren(rewrittenChildren);
         return TypeCoercionUtils.processInPredicate(newInPredicate);
@@ -976,9 +998,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         Expression compareExpr = between.getCompareExpr().accept(this, context);
         Expression lowerBound = between.getLowerBound().accept(this, context);
         Expression upperBound = between.getUpperBound().accept(this, context);
-        if (isFlightPrepare(context)) {
-            registerFlightPredicateOperand(between.getLowerBound(), compareExpr, context);
-            registerFlightPredicateOperand(between.getUpperBound(), compareExpr, context);
+        if (isFlightParameterAnalysis(context)) {
+            registerFlightPredicateTypes(between, List.of(compareExpr, lowerBound, upperBound), context);
         }
         if (lowerBound.equals(upperBound)) {
             // rewrite `x between a and a` to `x = a`

@@ -57,6 +57,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * The Arrow Flight SQL side of a session: the bearer token it is known by, the cache of results
@@ -445,8 +446,14 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         }
     }
 
+    @VisibleForTesting
     public void completePreparedBinding(String id, PreparedQuery prepared, long version,
             List<Literal> parameters, Schema schema) {
+        completePreparedBinding(id, prepared, version, parameters, schema, null);
+    }
+
+    public void completePreparedBinding(String id, PreparedQuery prepared, long version,
+            List<Literal> parameters, Schema schema, UploadDeadline deadline) {
         long bytes = parameters.size() * 128L;
         for (Literal parameter : parameters) {
             if (parameter.getValue() instanceof String) {
@@ -460,6 +467,10 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             if (retainedBytes > MAX_PREPARED_PARAMETER_BYTES) {
                 throw CallStatus.RESOURCE_EXHAUSTED.withDescription(
                         "Prepared query parameters exceed the 16 MiB session limit").toRuntimeException();
+            }
+            // Analysis can consume the remaining budget. Never publish a timed-out row.
+            if (deadline != null) {
+                deadline.remainingNanos();
             }
             prepared.parameters = ImmutableList.copyOf(parameters);
             prepared.parameterBytes = bytes;
@@ -651,7 +662,47 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         }
     }
 
-    /** A session upload owns its admission until the DoPut acknowledgement closes the stream. */
+    /** One monotonic budget for both command waits, the stream read and publishing a binding. */
+    public final class UploadDeadline {
+        private final long endNanos;
+        private final BooleanSupplier cancelled;
+
+        public UploadDeadline(long timeoutNanos, BooleanSupplier cancelled) {
+            this.endNanos = System.nanoTime() + timeoutNanos;
+            this.cancelled = cancelled;
+        }
+
+        public long remainingNanos() {
+            if (closed || cancelled.getAsBoolean()) {
+                throw CallStatus.CANCELLED.withDescription("Prepared parameter upload cancelled").toRuntimeException();
+            }
+            long remaining = endNanos - System.nanoTime();
+            if (remaining <= 0) {
+                throw CallStatus.TIMED_OUT.withDescription("Prepared parameter upload timed out").toRuntimeException();
+            }
+            return remaining;
+        }
+
+        public <T> T call(ConnectContext ctx, SessionCommand<T, RuntimeException> command) {
+            // CloseSession does not acquire the command lock. Observe cancellation even if a long
+            // query still owns it, without interrupting that query or a planner running on this worker.
+            try {
+                while (!commandLock.tryLock(Math.min(remainingNanos(), TimeUnit.MILLISECONDS.toNanos(100)),
+                        TimeUnit.NANOSECONDS)) {
+                    // Recheck the remaining budget and cancellation on each wait.
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw CallStatus.CANCELLED.withCause(e).toRuntimeException();
+            }
+            return callLocked(ctx, () -> {
+                remainingNanos();
+                return command.call();
+            });
+        }
+    }
+
+    /** Release session admission before the terminal DoPut callback lets the client retry. */
     public final class PreparedUpload implements AutoCloseable {
         private final PreparedQuery prepared;
         private final long version;
@@ -810,6 +861,10 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     /** {@link #runCommand} for a command that returns a value. */
     public <T, E extends Exception> T callCommand(ConnectContext ctx, SessionCommand<T, E> command) throws E {
         acquireCommandLock(ctx);
+        return callLocked(ctx, command);
+    }
+
+    private <T, E extends Exception> T callLocked(ConnectContext ctx, SessionCommand<T, E> command) throws E {
         ConnectContext previous = ConnectContext.get();
         try {
             if (closed) {
