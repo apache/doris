@@ -59,6 +59,7 @@ import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPartitionState;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
+import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mtmv.MTMVRefreshContext;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
@@ -319,6 +320,9 @@ public class MTMVTask extends AbstractTask {
     // that name then describes a partition that is gone; the id is how that is told apart from a partition
     // this task rebuilt itself, whose rows are there and whose state is still the one it started with.
     private transient Map<String, Long> capturedPartitionIds = Maps.newHashMap();
+    private transient boolean hasAppliedPolicyObservation = false;
+    private transient String appliedPolicySignature = "";
+    private transient Map<BaseTableInfo, Set<String>> appliedPolicyColumns = Collections.emptyMap();
     // How many partitions this refresh rebuilt because the criterion demanded it, which a strict
     // INCREMENTAL request reports so that "the request was incremental but the work was not" is visible.
     @SerializedName("irp")
@@ -430,7 +434,8 @@ public class MTMVTask extends AbstractTask {
             mtmv.alignPartitionStates();
             // Decided after the sync and the alignment, because the escalation it can take reads the
             // partition states and only then is the partition set they describe final.
-            List<RefreshAttemptType> attempts = buildAttempts(request, queryAnalysis.containsOneRowRelation());
+            List<RefreshAttemptType> attempts = buildAttempts(
+                    request, queryAnalysis.containsOneRowRelation(), queryAnalysis.getPolicySignature());
             MTMVRefreshContext refreshContext = buildRefreshContext(tableIfs);
             boolean disablePartitionRefresh = false;
             failureStage = IvmRefreshFailureStage.EXECUTION_FAILED.name();
@@ -601,8 +606,26 @@ public class MTMVTask extends AbstractTask {
                 Lists.newArrayList(), false);
     }
 
-    private List<RefreshAttemptType> buildAttempts(RefreshRequest request, boolean containsOneRowRelation)
+    private List<RefreshAttemptType> buildAttempts(
+            RefreshRequest request, boolean containsOneRowRelation, String currentPolicySignature)
             throws JobException {
+        if (mtmv.getStatus().getRefreshState() != MTMVRefreshState.INIT
+                && !mtmv.isPolicySignatureMatched(currentPolicySignature)) {
+            boolean canEscalateToComplete = request.refreshMode == RefreshMode.COMPLETE
+                    || request.refreshMode == RefreshMode.AUTO
+                    || (!request.explicitPartitions && request.allowFallback);
+            if (!canEscalateToComplete) {
+                throw new JobException("Owner data policy changed for MV " + mtmv.getName()
+                        + "; cannot perform " + request.refreshMode
+                        + " refresh. Use COMPLETE, AUTO, or FALLBACK.");
+            }
+            if (mtmv.isIvm() && request.refreshMode != RefreshMode.COMPLETE) {
+                fallingBack = givingUpTheIncrementalAttemptIsAFallback();
+            }
+            LOG.info("Owner data policy changed for mv={}, taskId={}; escalating to COMPLETE refresh.",
+                    mtmv.getName(), getTaskId());
+            return Lists.newArrayList(RefreshAttemptType.COMPLETE);
+        }
         // A schema-level invalidation is not a set of dirty partitions: it means every partition, including
         // the ones partition sync has not created yet, and no per-partition requirement can express that.
         // IVM only -- a non-IVM MV reaches the same effect through its cleared snapshot, which its own
@@ -1050,10 +1073,7 @@ public class MTMVTask extends AbstractTask {
                             createRefreshConsumer(signatureRef));
                     mtmv.validateIvmRefreshStart(mtmvSchemaChangeVersion);
                     IvmIncrRefreshResult result = ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
-                    if (ivmConnectContext.getStatementContext() != null
-                            && ivmConnectContext.getStatementContext().isAppliedDataPolicy()) {
-                        appliedDataPolicy = true;
-                    }
+                    recordAppliedPolicy(ivmConnectContext.getStatementContext());
                     return result;
                 } finally {
                     closeExecutionContext(ivmConnectContext);
@@ -1827,9 +1847,7 @@ public class MTMVTask extends AbstractTask {
             MTMVPlanUtil.executeCommand(mtmvCtx, command, statementContext,
                     getRefreshAuditStmt(refreshMode, refreshPartitionNames),
                     createRefreshConsumer(signatureRef));
-            if (statementContext.isAppliedDataPolicy()) {
-                appliedDataPolicy = true;
-            }
+            recordAppliedPolicy(statementContext);
         } finally {
             try {
                 recordQueryId(DebugUtil.printId(mtmvCtx.queryId()));
@@ -1923,10 +1941,31 @@ public class MTMVTask extends AbstractTask {
                 declaredComputeGroup.orElse(null));
     }
 
-    private transient boolean appliedDataPolicy = false;
+    private void recordAppliedPolicy(StatementContext statementContext) {
+        String sig = statementContext == null ? "" : statementContext.getAppliedDataPolicySignature();
+        MTMVPolicySignature snapshot = statementContext == null ? null : statementContext.getAppliedDataPolicy();
+        Map<BaseTableInfo, Set<String>> cols = snapshot == null
+                ? Collections.emptyMap() : snapshot.getReferencedColumns();
+        if (!hasAppliedPolicyObservation) {
+            hasAppliedPolicyObservation = true;
+            appliedPolicySignature = sig;
+            appliedPolicyColumns = cols;
+        } else if (!Objects.equals(appliedPolicySignature, sig)) {
+            appliedPolicySignature = MTMVPolicySignature.MIXED_SIGNATURE;
+            appliedPolicyColumns = Collections.emptyMap();
+        }
+    }
 
-    public boolean isAppliedDataPolicy() {
-        return appliedDataPolicy;
+    public boolean hasAppliedPolicyObservation() {
+        return hasAppliedPolicyObservation;
+    }
+
+    public String getAppliedPolicySignature() {
+        return appliedPolicySignature;
+    }
+
+    public Map<BaseTableInfo, Set<String>> getAppliedPolicyColumns() {
+        return appliedPolicyColumns;
     }
 
     public MTMVTaskRefreshMode getRefreshMode() {

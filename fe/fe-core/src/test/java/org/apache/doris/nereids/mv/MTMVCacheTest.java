@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.mv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVPlanUtil;
@@ -167,7 +168,8 @@ public class MTMVCacheTest extends SqlTestBase {
                 for (LocalDate date : ImmutableList.of(LocalDate.of(2026, 9, 9), LocalDate.of(2026, 9, 10))) {
                     ConnectContext cacheContext = Mockito.spy(MTMVPlanUtil.createBasicMvContext(connectContext,
                             MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
-                            connectContext.getSessionVariable().getAffectQueryResultInPlanVariables()));
+                            connectContext.getSessionVariable().getAffectQueryResultInPlanVariables(),
+                            UserIdentity.ADMIN));
                     cacheContext.getSessionVariable().setTimeZone("UTC");
                     Mockito.doReturn(date.atStartOfDay(ZoneOffset.UTC).toInstant())
                             .when(cacheContext).getStartTimeInstant();
@@ -210,7 +212,8 @@ public class MTMVCacheTest extends SqlTestBase {
                 }
                 ConnectContext cacheContext = MTMVPlanUtil.createBasicMvContext(connectContext,
                         MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
-                        connectContext.getSessionVariable().getAffectQueryResultInPlanVariables());
+                        connectContext.getSessionVariable().getAffectQueryResultInPlanVariables(),
+                        UserIdentity.ADMIN);
                 cacheContext.setThreadLocalInfo();
                 MTMVCache cache = MTMVCache.from(definitionSql, cacheContext, false, true, connectContext, false);
                 LogicalFilter<? extends Plan> filter = cache.getOriginalFinalPlan()
