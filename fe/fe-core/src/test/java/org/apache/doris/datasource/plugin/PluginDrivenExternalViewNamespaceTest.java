@@ -42,21 +42,20 @@ import java.util.Map;
 public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
     private static final String CATALOG = "internal";
     private static final String STORE = "view_store";
-    private static final String SOURCE = "mapped_source";
-    private static final String REMOTE_SOURCE = "physical_source";
+    private static final String SOURCE = "physical_source";
     private static final List<Column> SCHEMA = ImmutableList.of(new Column("x", Type.INT));
 
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabase(STORE);
-        createDatabase(REMOTE_SOURCE);
+        createDatabase(SOURCE);
         createFunction("CREATE ALIAS FUNCTION " + STORE + ".view_namespace_fn(INT) WITH PARAMETER(n) AS ABS(n)");
     }
 
     @Test
     public void savedRelationDatabaseDoesNotChangeFunctionLookup() {
         plan(new ConnectorViewDefinition("SELECT view_namespace_fn(CAST(-1 AS INT)) AS x", "doris",
-                Collections.emptyList(), REMOTE_SOURCE), REMOTE_SOURCE).analyze();
+                Collections.emptyList(), SOURCE), SOURCE).analyze();
     }
 
     @Test
@@ -64,53 +63,37 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
         for (String body : ImmutableList.of("SELECT x FROM t",
                 "WITH c AS (SELECT x FROM t) SELECT x FROM c", "SELECT x FROM (SELECT x FROM t) s")) {
             Plan plan = plan(new ConnectorViewDefinition(body, "spark", Collections.emptyList(),
-                    REMOTE_SOURCE), REMOTE_SOURCE).analyze().getPlan();
-            Assertions.assertEquals(REMOTE_SOURCE, remoteDatabase(plan));
+                    SOURCE), SOURCE).analyze().getPlan();
+            Assertions.assertEquals(SOURCE, remoteDatabase(plan));
         }
     }
 
     @Test
-    public void repeatedBareReferencesMapTheDatabaseOnlyOnce() {
-        String query = "SELECT x FROM " + CATALOG + "." + STORE + ".v";
-        PlanChecker checker = plan(new ConnectorViewDefinition("SELECT x FROM t UNION ALL SELECT x FROM t",
-                "spark", List.of(), REMOTE_SOURCE), REMOTE_SOURCE, query + " UNION ALL " + query);
-        TableIf view = checker.getCascadesContext().getStatementContext().getTables().get(List.of(CATALOG, STORE, "v"));
-        checker.analyze();
-        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) view.getDatabase().getCatalog();
-        Mockito.verify(catalog).localDatabaseNameForView(REMOTE_SOURCE);
-    }
-
-    @Test
-    public void qualifiedReferenceSkipsTheSavedDatabase() {
+    public void qualifiedReferenceKeepsItsExplicitDatabase() {
         PlanChecker checker = plan(new ConnectorViewDefinition("SELECT x FROM view_store.t", "spark",
-                List.of(), REMOTE_SOURCE), REMOTE_SOURCE);
+                List.of(), SOURCE), SOURCE);
         Plan result = checker.analyze().getPlan();
         Assertions.assertEquals(STORE, remoteDatabase(result));
-        TableIf view = checker.getCascadesContext().getStatementContext().getTables().get(List.of(CATALOG, STORE, "v"));
-        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) view.getDatabase().getCatalog();
-        Mockito.verify(catalog, Mockito.never()).localDatabaseNameForView(Mockito.anyString());
     }
 
     @Test
     public void nestedViewCollectsAndBindsTheSameSource() {
         PlanChecker checker = plan(new ConnectorViewDefinition("SELECT x FROM t", "spark", List.of(),
-                REMOTE_SOURCE), REMOTE_SOURCE);
+                SOURCE), SOURCE);
         StatementContext statement = checker.getCascadesContext().getStatementContext();
         TableIf source = statement.getTables().get(List.of(CATALOG, SOURCE, "t"));
         Mockito.doReturn(true).when(source).supportsExternalMetadataPreload();
         statement.enterExternalView("outer");
         checker.getCascadesContext().newTableCollector(false).collect();
         Assertions.assertTrue(statement.getExternalTablePreloadInfo(source.getId()).isPresent());
-        Assertions.assertEquals(REMOTE_SOURCE, remoteDatabase(checker.analyze().getPlan()));
-        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) source.getDatabase().getCatalog();
-        Mockito.verify(catalog).localDatabaseNameForView(REMOTE_SOURCE);
+        Assertions.assertEquals(SOURCE, remoteDatabase(checker.analyze().getPlan()));
     }
 
     @Test
     public void nestedStoredViewUsesItsOwnDatabaseAndRestoresTheOuterDefault() {
         PlanChecker checker = plan(new ConnectorViewDefinition(
-                "SELECT x FROM view_store.inner_v UNION ALL SELECT x FROM t", "spark", List.of(), REMOTE_SOURCE),
-                REMOTE_SOURCE);
+                "SELECT x FROM view_store.inner_v UNION ALL SELECT x FROM t", "spark", List.of(), SOURCE),
+                SOURCE);
         Map<List<String>, TableIf> tables = checker.getCascadesContext().getStatementContext().getTables();
         PluginDrivenExternalDatabase store = (PluginDrivenExternalDatabase) tables.get(List.of(CATALOG, STORE, "v"))
                 .getDatabase();
@@ -122,14 +105,14 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
         tables.put(List.of(CATALOG, STORE, "inner_v"), inner);
 
         List<LogicalFileScan> scans = checker.analyze().getPlan().collectToList(LogicalFileScan.class::isInstance);
-        Assertions.assertEquals(List.of(STORE, REMOTE_SOURCE), scans.stream()
+        Assertions.assertEquals(List.of(STORE, SOURCE), scans.stream()
                 .map(scan -> ((PluginDrivenExternalDatabase) scan.getTable().getDatabase()).getRemoteName()).toList());
     }
 
     @Test
     public void absentDatabaseUsesTheOwningDatabase() {
         Plan plan = plan(new ConnectorViewDefinition("SELECT x FROM t", "hive", Collections.emptyList()),
-                REMOTE_SOURCE).analyze().getPlan();
+                SOURCE).analyze().getPlan();
         Assertions.assertEquals(STORE, remoteDatabase(plan));
     }
 
@@ -137,37 +120,32 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
     public void cachedTableMustBelongToTheExactSavedDatabase() {
         AnalysisException e = Assertions.assertThrows(AnalysisException.class,
                 () -> plan(new ConnectorViewDefinition("SELECT x FROM t", "spark", Collections.emptyList(),
-                        REMOTE_SOURCE), "other_physical_db").analyze());
-        Assertions.assertTrue(e.getMessage().contains("physical database '" + REMOTE_SOURCE + "'"));
+                        SOURCE), "other_physical_db").analyze());
+        Assertions.assertTrue(e.getMessage().contains("physical database '" + SOURCE + "'"));
     }
 
     @Test
     public void onlyReferencesUsingTheDefaultRequireItsAvailability() {
         AnalysisException e = Assertions.assertThrows(AnalysisException.class,
                 () -> plan(new ConnectorViewDefinition("SELECT x FROM t", "spark", Collections.emptyList(),
-                        ""), REMOTE_SOURCE).analyze());
+                        ""), SOURCE).analyze());
         Assertions.assertTrue(e.getMessage().contains("does not resolve to a default database"));
         plan(new ConnectorViewDefinition("SELECT x FROM " + CATALOG + "." + SOURCE + ".t", "spark",
-                Collections.emptyList(), ""), REMOTE_SOURCE).analyze();
+                Collections.emptyList(), ""), SOURCE).analyze();
         plan(new ConnectorViewDefinition("WITH c AS (SELECT 1 AS x) SELECT x FROM c", "spark",
-                Collections.emptyList(), ""), REMOTE_SOURCE).analyze();
+                Collections.emptyList(), ""), SOURCE).analyze();
     }
 
     private PlanChecker plan(ConnectorViewDefinition definition, String actualRemoteSource) {
-        return plan(definition, actualRemoteSource, "SELECT x FROM " + CATALOG + "." + STORE + ".v");
-    }
-
-    private PlanChecker plan(ConnectorViewDefinition definition, String actualRemoteSource, String query) {
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
         Mockito.when(catalog.getName()).thenReturn(CATALOG);
-        Mockito.when(catalog.localDatabaseNameForView(REMOTE_SOURCE)).thenReturn(SOURCE);
         PluginDrivenExternalDatabase store = new PluginDrivenExternalDatabase(catalog, 10001L, STORE, STORE);
         PluginDrivenExternalDatabase source = new PluginDrivenExternalDatabase(catalog, 10002L, SOURCE, actualRemoteSource);
         PluginDrivenMvccExternalTable view = relation(10003L, "v", catalog, store);
         Mockito.doReturn(true).when(view).isView();
         Mockito.doReturn(ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, STORE, "v", definition))
                 .when(view).getViewMetadata();
-        PlanChecker checker = PlanChecker.from(connectContext).parse(query);
+        PlanChecker checker = PlanChecker.from(connectContext).parse("SELECT x FROM " + CATALOG + "." + STORE + ".v");
         Map<List<String>, TableIf> tables = checker.getCascadesContext().getStatementContext().getTables();
         tables.put(ImmutableList.of(CATALOG, STORE, "v"), view);
         tables.put(ImmutableList.of(CATALOG, STORE, "t"), relation(10004L, "t", catalog, store));

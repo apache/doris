@@ -44,7 +44,6 @@ import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundTVFTableSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
-import org.apache.doris.nereids.analyzer.ViewDefaultDatabase;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.parser.SqlDialectHelper;
@@ -430,8 +429,8 @@ public class CollectRelation implements AnalysisRuleFactory {
         }
         StatementContext statement = parentContext.getStatementContext();
         NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
-        Function<List<String>, List<String>> previousQualifier = statement.exchangeExternalViewQualifier(
-                ViewDefaultDatabase.forView(statement, table, definition));
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeStoredViewQualifier(
+                table, definition);
         try {
             ctx.changeDefaultCatalog(table.getCatalog().getName());
             ctx.setDatabase(table.getDatabase().getFullName());

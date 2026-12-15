@@ -67,7 +67,6 @@ import org.apache.doris.nereids.analyzer.Unbound;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
-import org.apache.doris.nereids.analyzer.ViewDefaultDatabase;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.hint.LeadingHint;
@@ -1196,8 +1195,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         String convertedSql = SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable());
         // Only bare table names use the saved database. Functions still resolve in the owning database.
         StatementContext statement = cascadesContext.getStatementContext();
-        Function<List<String>, List<String>> previousQualifier = statement.exchangeExternalViewQualifier(
-                ViewDefaultDatabase.forView(statement, table, definition));
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeStoredViewQualifier(
+                table, definition);
         // change catalog and db to external catalog and db,
         // so that we can parse and analyze the view sql in external context.
         try {

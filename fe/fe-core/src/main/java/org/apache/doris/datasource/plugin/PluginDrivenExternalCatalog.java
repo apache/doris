@@ -1641,14 +1641,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
-    /** Map a stored view's remote database using the statement's connector metadata. */
-    public String localDatabaseNameForView(String remoteName) {
-        makeSureInitialized();
-        ConnectorSession session = buildConnectorSession();
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
-        return canonicalLocalDatabaseName(remoteName, metadata.fromRemoteDatabaseName(session, remoteName));
-    }
-
     /**
      * Builds a {@link ConnectorSession} from the current thread's {@link ConnectContext}.
      */

@@ -1513,10 +1513,7 @@ public abstract class ExternalCatalog
      * {@link #getFilteredDatabaseNames()}.
      */
     protected final String canonicalLocalDatabaseNameFromRemote(String remoteDbName) {
-        return canonicalLocalDatabaseName(remoteDbName, fromRemoteDatabaseName(remoteDbName));
-    }
-
-    protected final String canonicalLocalDatabaseName(String remoteDbName, String localDbName) {
+        String localDbName = fromRemoteDatabaseName(remoteDbName);
         int mode = getLowerCaseDatabaseNames();
         if (mode == 1) {
             return localDbName.toLowerCase(Locale.ROOT);

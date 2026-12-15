@@ -38,9 +38,11 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.connector.converter.NereidsToConnectorExpressionConverter;
@@ -60,7 +62,6 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
-import org.apache.doris.nereids.analyzer.ViewDefaultDatabase;
 import org.apache.doris.nereids.cost.CostWeight;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
@@ -620,6 +621,37 @@ public class StatementContext implements Closeable {
         return previous;
     }
 
+    /** Stored SQL only overrides the database for bare relations. Keep normal catalog lookup and function scope. */
+    public Function<List<String>, List<String>> exchangeStoredViewQualifier(
+            ExternalTable view, ConnectorViewDefinition definition) {
+        return exchangeExternalViewQualifier(definition.getDefaultDatabase()
+                .map(db -> new StoredViewQualifier(connectContext, view.getCatalog(), db)).orElse(null));
+    }
+
+    private record StoredViewQualifier(ConnectContext context, ExternalCatalog catalog, String database)
+            implements Function<List<String>, List<String>> {
+        @Override
+        public List<String> apply(List<String> name) {
+            if (name.size() != 1) {
+                return RelationUtil.getQualifierName(context, name);
+            }
+            if (database.isEmpty()) {
+                throw new AnalysisException("Saved view namespace in catalog '" + catalog.getName()
+                        + "' does not resolve to a default database");
+            }
+            return List.of(catalog.getName(), database, name.get(0));
+        }
+
+        // A case-insensitive lookup or a statement cache hit must still select the saved physical database.
+        private void checkTable(TableIf table) {
+            if (!(table instanceof ExternalTable external) || external.getCatalog() != catalog
+                    || !database.equals(external.getRemoteDbName())) {
+                throw new AnalysisException("Saved view namespace in catalog '" + catalog.getName()
+                        + "' does not resolve to its physical database '" + database + "'");
+            }
+        }
+    }
+
     /** Whether analysis is inside the body of an external view that is being expanded or collected. */
     public boolean inExternalViewExpansion() {
         return !activeExternalViews.isEmpty();
@@ -627,7 +659,7 @@ public class StatementContext implements Closeable {
 
     /** Only dialect-mode views change function lookup and allow multi-level names. */
     public boolean inExternalViewScope() {
-        return externalViewQualifier != null && !(externalViewQualifier instanceof ViewDefaultDatabase);
+        return externalViewQualifier != null && !(externalViewQualifier instanceof StoredViewQualifier);
     }
 
     /** Resolves a relation against the active view scope, when present. */
@@ -1077,9 +1109,9 @@ public class StatementContext implements Closeable {
         TableIf table = tables.computeIfAbsent(
                 tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
         if (tableFrom == TableFrom.QUERY) {
-            if (externalViewQualifier instanceof ViewDefaultDatabase database
+            if (externalViewQualifier instanceof StoredViewQualifier qualifier
                     && unboundRelation.isPresent() && unboundRelation.get().getNameParts().size() == 1) {
-                database.checkTable(table);
+                qualifier.checkTable(table);
             }
             requireCollectedBeforeLocks(tableQualifier, table);
         }
