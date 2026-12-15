@@ -224,6 +224,7 @@ Status AnalyticSinkLocalState::close(RuntimeState* state, Status exec_status) {
 
     _destroy_agg_status();
     _fn_place_ptr = nullptr;
+    _frame_arena.clear(/*delete_head=*/true);
     _result_window_columns.clear();
     _agg_input_columns.clear();
     _partition_by_columns.clear();
@@ -434,14 +435,13 @@ void AnalyticSinkLocalState::_execute_for_function(int64_t partition_start, int6
             _agg_functions[i]->execute_function_with_incremental(
                     partition_start, partition_end, frame_start, frame_end,
                     _fn_place_ptr + _offsets_of_aggregate_states[i], agg_columns.data(),
-                    _shared_state->agg_arena_pool, false, false, false, &_use_null_result[i],
+                    _frame_arena, false, false, false, &_use_null_result[i],
                     &_could_use_previous_result[i]);
         } else {
             _agg_functions[i]->add_range_single_place(
                     partition_start, partition_end, frame_start, frame_end,
                     _fn_place_ptr + _offsets_of_aggregate_states[i], agg_columns.data(),
-                    _shared_state->agg_arena_pool, &(_use_null_result[i]),
-                    &_could_use_previous_result[i]);
+                    _frame_arena, &(_use_null_result[i]), &_could_use_previous_result[i]);
         }
     }
 }
@@ -798,11 +798,10 @@ void AnalyticSinkLocalState::_update_spill_aggregate_states(
         for (const auto& column : agg_columns[i]) {
             columns.push_back(column.get());
         }
-        _agg_functions[i]->add_range_single_place(0, start + length, start, start + length,
-                                                  _fn_place_ptr + _offsets_of_aggregate_states[i],
-                                                  columns.data(), _shared_state->agg_arena_pool,
-                                                  &_use_null_result[i],
-                                                  &_could_use_previous_result[i]);
+        _agg_functions[i]->add_range_single_place(
+                0, start + length, start, start + length,
+                _fn_place_ptr + _offsets_of_aggregate_states[i], columns.data(), _frame_arena,
+                &_use_null_result[i], &_could_use_previous_result[i]);
     }
 }
 
@@ -1626,6 +1625,9 @@ void AnalyticSinkLocalState::_reset_agg_status() {
     for (size_t i = 0; i < _agg_functions_size; ++i) {
         _agg_functions[i]->reset(_fn_place_ptr + _offsets_of_aggregate_states[i]);
     }
+    // All references into the frame have been dropped. Keeping the last chunk
+    // would start the next frame at the previous frame's largest allocation.
+    _frame_arena.clear(/*delete_head=*/true);
 }
 
 void AnalyticSinkLocalState::_create_agg_status() {

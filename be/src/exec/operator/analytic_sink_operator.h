@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "core/arena.h"
 #include "core/custom_allocator.h"
 #include "exec/operator/analytic_spill.h"
 #include "exec/operator/operator.h"
@@ -170,6 +171,9 @@ private:
     size_t _agg_functions_size = 0;
     bool _agg_functions_created = false;
     AggregateDataPtr _fn_place_ptr = nullptr;
+    // All functions in this sink reset together. Their frame allocations can be
+    // recycled independently of the aggregate states at _fn_place_ptr.
+    Arena _frame_arena;
     std::vector<AggFnEvaluator*> _agg_functions;
     std::vector<size_t> _offsets_of_aggregate_states;
     std::vector<bool> _result_column_nullable_flags;
