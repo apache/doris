@@ -1060,7 +1060,7 @@ start_kafka() {
 prepare_hive_data() {
     local groups=()
     if (( RUN_HIVE2 )); then groups+=("$(hive_bootstrap_groups_for hive2)"); fi
-    if (( RUN_HIVE3 )); then groups+=("$(hive_bootstrap_groups_for hive3)"); fi
+    if (( RUN_HIVE3 )) && ! hive_prebake_enabled hive3; then groups+=("$(hive_bootstrap_groups_for hive3)"); fi
     HIVE_BOOTSTRAP_GROUPS="$(bootstrap_merge_groups "${groups[@]}")" \
         bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-data.sh"
 }
@@ -1210,6 +1210,7 @@ render_hive_compose() {
         . "${ROOT}/docker-compose/iceberg/iceberg.env"
         printf '%s' "${MINIO_API_PORT}"
     )}"
+    export JFS_BUCKET_DIR="${JFS_BUCKET_DIR:-/tmp/jfs-bucket}"
     export PAIMON_HMS_MINIO_ENDPOINT="http://${IP_HOST}:${paimon_minio_port}"
 
     envsubst <"${compose_tpl}" >"${compose_file}"
@@ -1228,6 +1229,7 @@ exec_hive_script() {
 
     # stdbuf -oL -eL: line-buffer output so progress reaches the host log in real time.
     hive_compose_cmd "${hive_version}" exec -T \
+        -e HIVE_PREBAKE_BUILD="${HIVE_PREBAKE_BUILD:-0}" \
         -e HIVE_BOOTSTRAP_GROUPS="${HIVE_BOOTSTRAP_GROUPS}" \
         -e LOAD_PARALLEL="${LOAD_PARALLEL}" \
         -e HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL}" \
@@ -1250,11 +1252,11 @@ maybe_refresh_hive_data() {
         return 0
     fi
 
-    if [[ "${HIVE_MODE}" == "rebuild" || "${baseline_restore_result}" == "missing" ]]; then
+    if [[ "${baseline_restore_result}" == "missing" ]]; then
         local _t_baseline
         _t_baseline=$(date +%s)
         echo "[$(date '+%H:%M:%S')] [${hive_version}] init-hive-baseline begin"
-        exec_hive_script "${hive_version}" init-hive-baseline.sh
+        exec_hive_script "${hive_version}" init-hive-baseline.sh || return $?
         echo "[$(date '+%H:%M:%S')] [${hive_version}] init-hive-baseline done took=$(( $(date +%s) - _t_baseline ))s"
     fi
 
@@ -1262,9 +1264,73 @@ maybe_refresh_hive_data() {
         local _t_modules
         _t_modules=$(date +%s)
         echo "[$(date '+%H:%M:%S')] [${hive_version}] refresh-hive-modules begin (mode=${HIVE_MODE} modules=${HIVE_MODULES})"
-        exec_hive_script "${hive_version}" refresh-hive-modules.sh
+        exec_hive_script "${hive_version}" refresh-hive-modules.sh || return $?
         echo "[$(date '+%H:%M:%S')] [${hive_version}] refresh-hive-modules done took=$(( $(date +%s) - _t_modules ))s"
     fi
+}
+
+hive_prebake_enabled() {
+    [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 && $STOP == 0 && $NEED_LOAD_DATA == 1 &&
+       $HIVE_MODULES == all && ( $HIVE_MODE == refresh || $HIVE_MODE == rebuild ) && $1 == hive3 ]]
+}
+
+fresh_hive_volumes() {
+    local version=$1 prefix=$2
+    hive_compose_cmd "$version" down || return 70
+    reset_hive_volumes "$prefix" || return 70
+    ensure_hive_volumes "$prefix" || return 70
+}
+
+# Keep the entire verification inside the attempt. A failed business query
+# invalidates the same four volumes as a failed archive or Compose startup.
+start_checked_hive() {
+    local version=$1 source=$2
+    time_prebake_step up_s hive_compose_cmd "$version" up --build --remove-orphans -d --wait || return $?
+    if [[ $source != snapshot ]]; then
+        maybe_refresh_hive_data "$version" "$source" || return $?
+    fi
+    time_prebake_step verify_s bash "$ROOT/docker-compose/hive/scripts/verify-fixture.sh" "$version" --mode restore
+}
+
+try_hive_snapshot() {
+    local version=$1 candidate=$2
+    time_prebake_step restore_s bash "$ROOT/docker-compose/hive/prebake.sh" restore "$version" "$candidate" || return $?
+    start_checked_hive "$version" snapshot
+}
+
+start_prebaked_hive() {
+    local version=$1 prefix=$2 status candidate=${HIVE3_PREBAKE_CANDIDATE:-}
+    fresh_hive_volumes "$version" "$prefix" || return 70
+    if try_hive_snapshot "$version" "$candidate"; then
+        summary_result=hit
+        summary_reason=ok
+        echo "Hive prebake hit component=$version"
+        prebake_summary
+        return 0
+    else
+        status=$?
+    fi
+    if (( status == 70 || status >= 128 )); then return "$status"; fi
+    summary_result=fallback
+    summary_reason="snapshot_$status"
+    echo "[$version] snapshot failed (exit $status), resetting all four volumes"
+    fresh_hive_volumes "$version" "$prefix" || return 70
+    bash "$ROOT/docker-compose/hive/scripts/prepare-hive-data.sh" || return $?
+    maybe_restore_baseline_to_volumes "$prefix" "$version" || return $?
+    if [[ $HIVE_BASELINE_RESTORE_RESULT == restored ]]; then
+        if start_checked_hive "$version" restored; then
+            prebake_summary
+            return 0
+        else
+            status=$?
+        fi
+        if (( status == 70 || status >= 128 )); then return "$status"; fi
+        summary_reason="baseline_$status"
+        echo "[$version] baseline failed (exit $status), rebuilding from empty volumes"
+        fresh_hive_volumes "$version" "$prefix" || return 70
+    fi
+    start_checked_hive "$version" missing || return $?
+    prebake_summary
 }
 
 start_hive_stack() {
@@ -1298,7 +1364,15 @@ start_hive_stack() {
     # backing host IP to change across restarts. Stopping needs no DNS setup.
     require_rootless_host_network
     ensure_hosts_alias "${HIVE_HOST_ALIAS}" "${IP_HOST}"
+    start_prebake_summary "$hive_version"
     HIVE_RUNTIME_DIR=$(bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version")
+
+    if hive_prebake_enabled "$hive_version"; then
+        summary_fp=$(bash "$ROOT/docker-compose/hive/prebake.sh" fingerprint "$hive_version") || summary_fp=""
+        render_hive_compose "$hive_version"
+        start_prebaked_hive "$hive_version" "$volume_prefix"
+        return
+    fi
 
     # refresh/rebuild: tear down the stack and clear volumes first.
     # fast: keep existing volumes and only restore the baseline when they are empty.
@@ -1325,7 +1399,7 @@ start_hive_stack() {
     else
         local _t_up
         _t_up=$(date +%s)
-        hive_compose_cmd "${hive_version}" up --build --remove-orphans -d --wait
+        time_prebake_step up_s hive_compose_cmd "${hive_version}" up --build --remove-orphans -d --wait
         echo "[$(date '+%H:%M:%S')] [${hive_version}] compose up done took=$(( $(date +%s) - _t_up ))s"
     fi
 
@@ -1333,6 +1407,7 @@ start_hive_stack() {
     _t_data=$(date +%s)
     maybe_refresh_hive_data "${hive_version}" "${baseline_restore_result}"
     echo "[$(date '+%H:%M:%S')] [${hive_version}] data refresh done took=$(( $(date +%s) - _t_data ))s"
+    prebake_summary
 }
 
 reset_iceberg_stack() {
@@ -1931,7 +2006,8 @@ if [[ "${RUN_RANGER}" -eq 1 ]]; then
     launch_component "ranger" "${LOG_ROOT}/start_ranger.log" start_ranger
 fi
 if (( RUN_HIVE2 || RUN_HIVE3 )); then
-    if (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]]; then
+    if (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]] &&
+        { (( RUN_HIVE2 )) || ! hive_prebake_enabled hive3; }; then
         # Prepare the union once while unrelated components start. Start the
         # Hive jobs only after extraction succeeds, so neither reads partial data.
         launch_component hive-prepare "${LOG_ROOT}/start_hive_prepare.log" prepare_hive_data

@@ -18,7 +18,7 @@
 
 services:
   namenode:
-    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8@sha256:51ad9293ec52083c5003ef0aaab00c3dd7d6335ddf495cc1257f97a272cab4c0
     restart: always
     hostname: ${HIVE_HOST_ALIAS}
     environment:
@@ -41,7 +41,7 @@ services:
     network_mode: "host"
 
   datanode:
-    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8@sha256:ddf6e9ad55af4f73d2ccb6da31d9e3331ffb94d5f046126db4f40aa348d484bf
     restart: always
     hostname: ${HIVE_HOST_ALIAS}
     env_file:
@@ -63,7 +63,7 @@ services:
     network_mode: "host"
 
   hive-server:
-    image: doristhirdpartydocker/hive:3.1.2-postgresql-metastore
+    image: doristhirdpartydocker/hive:3.1.2-postgresql-metastore@sha256:09bc1a600353b31625dd8746b79ceac9ea34f38c1921d6662c00d50074f06f96
     restart: always
     hostname: ${HIVE_HOST_ALIAS}
     env_file:
@@ -97,7 +97,7 @@ services:
 
 
   hive-metastore:
-    image: doristhirdpartydocker/hive:3.1.2-postgresql-metastore
+    image: doristhirdpartydocker/hive:3.1.2-postgresql-metastore@sha256:09bc1a600353b31625dd8746b79ceac9ea34f38c1921d6662c00d50074f06f96
     hostname: ${HIVE_HOST_ALIAS}
     env_file:
       - ./hadoop-hive-3x.env
@@ -114,7 +114,8 @@ services:
       - ./scripts:/mnt/scripts
       - ${HIVE_RUNTIME_DIR}:/mnt/hive-auxlib:ro
       - ${HIVE_VOLUME_PREFIX}-state:/mnt/state
-      - /tmp/jfs-bucket:/tmp/jfs-bucket
+      - ./fixture-archives.manifest:/mnt/fixture-archives.manifest:ro
+      - ${JFS_BUCKET_DIR}:/tmp/jfs-bucket
     depends_on:
       hive-metastore-postgresql:
         condition: service_healthy
@@ -126,7 +127,7 @@ services:
     network_mode: "host"
 
   hive-metastore-postgresql:
-    image: bde2020/hive-metastore-postgresql:3.1.0
+    image: bde2020/hive-metastore-postgresql:3.1.0@sha256:fc41a55fe7f6ed76ef05ca0b35d236bb53b80b8b5897ed346aa2178ada0e1f5f
     container_name: ${CONTAINER_UID}hive3-metastore-postgresql
     ports:
       - "${PG_PORT}:5432"
