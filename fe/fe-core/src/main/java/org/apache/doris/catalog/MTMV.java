@@ -236,11 +236,12 @@ public class MTMV extends OlapTable {
     public boolean isPolicySignatureMatched(String currentPolicySignature) {
         readMvLock();
         try {
-            if (MTMVPolicySignature.isMixed(materializedPolicySignature)) {
+            String normalizedCurrent = MTMVPolicySignature.normalizeSignature(currentPolicySignature);
+            if (MTMVPolicySignature.isRewriteDisallowed(materializedPolicySignature)
+                    || MTMVPolicySignature.isRewriteDisallowed(normalizedCurrent)) {
                 return false;
             }
-            return materializedPolicySignature.equals(
-                    MTMVPolicySignature.normalizeSignature(currentPolicySignature));
+            return materializedPolicySignature.equals(normalizedCurrent);
         } finally {
             readMvUnlock();
         }
@@ -258,29 +259,18 @@ public class MTMV extends OlapTable {
             this.materializedPolicyColumns = null;
             this.hasMaterializedPolicyBaseline = true;
             invalidateRewriteCache();
+            // Journal via existing ALTER_PROPERTY with an empty property map so older FEs replay
+            // it as a safe no-op rather than decoding an unknown MTMVAlterOpType enum as null.
             AlterMTMV alterMTMV = new AlterMTMV(
                     new TableNameInfo(getQualifiedDbName(), getName()),
-                    MTMVAlterOpType.ALTER_POLICY_SIGNATURE);
+                    MTMVAlterOpType.ALTER_PROPERTY);
+            alterMTMV.setMvProperties(Collections.emptyMap());
             alterMTMV.setMaterializedPolicySignature(this.materializedPolicySignature);
             editLogItem = submitAlterLog(alterMTMV);
         } finally {
             writeMvUnlock();
         }
         editLogItem.await();
-    }
-
-    public void replayPolicySignature(AlterMTMV alterMTMV) {
-        writeMvLock();
-        try {
-            if (alterMTMV.getMaterializedPolicySignature() != null) {
-                this.materializedPolicySignature = alterMTMV.getMaterializedPolicySignature();
-                this.materializedPolicyColumns = copyPolicyColumns(alterMTMV.getMaterializedPolicyColumns());
-                this.hasMaterializedPolicyBaseline = true;
-                invalidateRewriteCache();
-            }
-        } finally {
-            writeMvUnlock();
-        }
     }
 
     public boolean policyReferencesAnyColumn(BaseTableInfo baseTableInfo, Set<String> changedColumns) {
@@ -592,7 +582,7 @@ public class MTMV extends OlapTable {
             boolean publishCache = false;
             String activePolicySignature = this.materializedPolicySignature;
             if (task.getStatus() == TaskStatus.SUCCESS) {
-                if (!isReplay) {
+                if (!isReplay && task.hasAppliedPolicyObservation()) {
                     boolean fullRewriteBaseline = task.getRefreshMode() == MTMVTaskRefreshMode.COMPLETE
                             && (mvPartitionInfo.getPartitionType() == MTMVPartitionType.SELF_MANAGE
                             || (task.getCompletedPartitions() != null
@@ -607,7 +597,7 @@ public class MTMV extends OlapTable {
                         this.materializedPolicySignature = taskPolicySig;
                         this.materializedPolicyColumns = MTMVPolicySignature.isRewriteDisallowed(taskPolicySig)
                                 ? null : copyPolicyColumns(task.getAppliedPolicyColumns());
-                    } else if (task.hasAppliedPolicyObservation()) {
+                    } else {
                         if (MTMVPolicySignature.isMixed(activePolicySignature)
                                 || MTMVPolicySignature.isMixed(taskPolicySig)
                                 || !Objects.equals(activePolicySignature, taskPolicySig)) {
@@ -799,6 +789,12 @@ public class MTMV extends OlapTable {
             // result for them buys nothing. A change that leaves the maintained set alone owes nothing
             // either.
             if (isReplay) {
+                if (alterMTMV.getMaterializedPolicySignature() != null) {
+                    this.materializedPolicySignature = alterMTMV.getMaterializedPolicySignature();
+                    this.materializedPolicyColumns = copyPolicyColumns(alterMTMV.getMaterializedPolicyColumns());
+                    this.hasMaterializedPolicyBaseline = true;
+                    invalidateRewriteCache();
+                }
                 // The property change itself is applied above. Nothing else on this path has to run for a
                 // replay: the state, the version and the snapshot a whole-MV invalidation moves come back
                 // from the status record that precedes this one, through MTMV#alterStatus, and this
