@@ -47,6 +47,8 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/common.h"
 #include "storage/segment/segment.h"
+#include "storage/segment/segment_prefetcher.h"
+#include "storage/segment/variant/binary_column_extract_iterator.h"
 #include "storage/segment/variant/binary_column_reader.h"
 #include "util/json/path_in_data.h"
 
@@ -1104,6 +1106,41 @@ TEST_F(ConstantColumnIteratorTest, NullStructConstantSupportsPrunedFieldDestinat
     ASSERT_EQ(2, nullable_struct->size());
     EXPECT_TRUE(nullable_struct->is_null_at(0));
     EXPECT_TRUE(nullable_struct->is_null_at(1));
+}
+
+TEST_F(ConstantColumnIteratorTest, SharedSparseBucketForwardsPrefetchOnce) {
+    struct TrackingIterator : ConstantColumnIterator {
+        TrackingIterator() : ConstantColumnIterator(Field {}) {}
+        int initialized = 0;
+        int collected = 0;
+        Status init_prefetcher(const SegmentPrefetchParams&) override {
+            ++initialized;
+            return Status::OK();
+        }
+        void collect_prefetchers(std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>&,
+                                 PrefetcherInitMethod method) override {
+            EXPECT_EQ(PrefetcherInitMethod::FROM_ROWIDS, method);
+            ++collected;
+        }
+    };
+    std::vector<ColumnIteratorUPtr> buckets;
+    auto inner = std::make_unique<TrackingIterator>();
+    auto* tracker = inner.get();
+    buckets.push_back(std::move(inner));
+    auto cache = std::make_shared<BinaryColumnCache>(
+            std::make_unique<CombineMultipleBinaryColumnIterator>(std::move(buckets)), nullptr);
+    OlapReaderStatistics stats;
+    StorageReadOptions opts(stats);
+    BinaryColumnExtractIterator first("a", cache, &opts);
+    BinaryColumnExtractIterator second("b", cache, &opts);
+    SegmentPrefetchParams params {{4, 1024}, opts};
+    ASSERT_TRUE(first.init_prefetcher(params).ok());
+    ASSERT_TRUE(second.init_prefetcher(params).ok());
+    std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>> prefetchers;
+    first.collect_prefetchers(prefetchers, PrefetcherInitMethod::FROM_ROWIDS);
+    second.collect_prefetchers(prefetchers, PrefetcherInitMethod::FROM_ROWIDS);
+    EXPECT_EQ(1, tracker->initialized);
+    EXPECT_EQ(1, tracker->collected);
 }
 
 TEST_F(ConstantColumnIteratorTest, LegacySparseBucketRestoresByteOrderForBothReadModes) {

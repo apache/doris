@@ -141,6 +141,20 @@ suite("test_variant_sparse_stats_index_binding") {
             """)
         }
 
+        if (tag == "template") {
+            // The recorded child makes index type inference return VARIANT, but
+            // the direct field_pattern index still contains only the scalar leaf.
+            sql "TRUNCATE TABLE test_variant_sparse_stats_index_binding"
+            sql """INSERT INTO test_variant_sparse_stats_index_binding (id, v) VALUES
+                (1, parse_to_variant('{"a":5}')), (2, parse_to_variant('{"a":6}')),
+                (3, parse_to_variant('{"a":{"child":30}}')), (4, parse_to_variant('{"c":40}'))"""
+            sql "SET enable_inverted_index_query = true"
+            qt_recorded_child_null """SELECT id FROM test_variant_sparse_stats_index_binding
+                WHERE v['a'] IS NULL ORDER BY id"""
+            qt_recorded_child_not_null """SELECT id FROM test_variant_sparse_stats_index_binding
+                WHERE v['a'] IS NOT NULL ORDER BY id"""
+        }
+
         if (tag == "inherited") {
             // 8192 BIGINT values fill one 64 KiB page. The next eight rows have only
             // a.child, so the second page of a is all NULL even though the subtree is present.
