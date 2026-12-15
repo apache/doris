@@ -413,6 +413,11 @@ class ExportTestHelper {
         return "s3://${bucket}/${prefix}"
     }
 
+    String pathStyleUri(String prefix) {
+        String base = endpoint.contains("://") ? endpoint : "https://${endpoint}"
+        return "${base.replaceAll('/+$', '')}/${bucket}/${prefix}"
+    }
+
     List<String> keys(String prefix) {
         if (azure != null) {
             return azure.listBlobs(new ListBlobsOptions().setPrefix(prefix), Duration.ofMinutes(1)).collect { it.name }

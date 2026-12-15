@@ -15,12 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.ExportTestHelper
+
 suite("test_export_single_file_url", "p0") {
-    String ak = getS3AK()
-    String sk = getS3SK()
-    String endpoint = getS3Endpoint()
-    String region = getS3Region()
-    String bucket = getS3BucketName()
+    def helper = new ExportTestHelper(delegate)
 
     def waitForExport = { label ->
         for (int retry = 0; retry < 120; ++retry) {
@@ -54,28 +52,32 @@ suite("test_export_single_file_url", "p0") {
     ]
     cases.each { format, compression, suffix ->
         def label = "single_file_${UUID.randomUUID().toString().replace('-', '')}"
-        def prefix = "s3://${bucket}/export/test_export_single_file_url/${label}/part_"
-        sql """EXPORT TABLE test_export_single_file_url TO "${prefix}"
-               PROPERTIES("label" = "${label}", "format" = "${format}",
-                          "compress_type" = "${compression}", "parallelism" = "1")
-               WITH S3("s3.endpoint" = "${endpoint}", "s3.region" = "${region}",
-                       "s3.access_key" = "${ak}", "s3.secret_key" = "${sk}",
-                       "provider" = "${getS3Provider()}")"""
-        def infos = waitForExport(label)
-        def info = infos[0]
-        // The rest of the name is the fragment ID and zero-based file number.
-        def filename = info.url.substring(prefix.length())
-        order_qt_url_metadata """SELECT '${format}', '${compression}',
-                ${infos.size()}, '${info.fileNumber}', ${info.url.contains("*")},
-                ${info.url.startsWith(prefix)}, ${info.url.endsWith("_0.${suffix}")},
-                ${filename ==~ /[0-9a-f]+-[0-9a-f]+_0\..+/}"""
-        def readCompression = format.startsWith("csv")
-                ? '"compress_type" = "' + compression + '",' : ""
-        order_qt_read_file """SELECT '${format}', '${compression}', COUNT(*) FROM S3(
-                "uri" = "${info.url}", "format" = "${format}",
-                ${readCompression}
-                "s3.endpoint" = "${endpoint}", "s3.region" = "${region}",
-                "s3.access_key" = "${ak}", "s3.secret_key" = "${sk}",
-                "provider" = "${getS3Provider()}")"""
+        def directory = "regression/test_export_single_file_url/${label}/"
+        def prefix = helper.uri(directory + "part_")
+        // An HTTP destination must round-trip through the resolved s3:// URL with the
+        // same endpoint settings, including when use_path_style is unset.
+        def destination = compression == "plain" ? helper.pathStyleUri(directory + "part_") : prefix
+        try {
+            sql """EXPORT TABLE test_export_single_file_url TO "${destination}"
+                   PROPERTIES("label" = "${label}", "format" = "${format}",
+                              "compress_type" = "${compression}", "parallelism" = "1")
+                   WITH S3(${helper.storageProperties()})"""
+            def infos = waitForExport(label)
+            def info = infos[0]
+            // The rest of the name is the fragment ID and zero-based file number.
+            def filename = info.url.substring(prefix.length())
+            order_qt_url_metadata """SELECT '${format}', '${compression}',
+                    ${infos.size()}, '${info.fileNumber}', ${info.url.contains("*")},
+                    ${info.url.startsWith(prefix)}, ${info.url.endsWith("_0.${suffix}")},
+                    ${filename ==~ /[0-9a-f]+-[0-9a-f]+_0\..+/}"""
+            def readCompression = format.startsWith("csv")
+                    ? '"compress_type" = "' + compression + '",' : ""
+            order_qt_read_file """SELECT '${format}', '${compression}', COUNT(*) FROM S3(
+                    "uri" = "${info.url}", "format" = "${format}",
+                    ${readCompression}
+                    ${helper.storageProperties()})"""
+        } finally {
+            helper.deleteFiles(directory)
+        }
     }
 }

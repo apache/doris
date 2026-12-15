@@ -60,6 +60,7 @@ struct ResultFileOptions {
     // Zero-pad the per-file index in the output file name to this many digits.
     // 0 means no padding, preserving the historical name format.
     int file_name_padding = 0;
+    bool return_single_file_url = false;
 
     ResultFileOptions(const TResultFileSinkOptions& t_opt) {
         file_path = t_opt.file_path;
@@ -71,6 +72,8 @@ struct ResultFileOptions {
         // Deprecated compatibility path. New FE should already have cleared this flag.
         delete_existing_files =
                 t_opt.__isset.delete_existing_files ? t_opt.delete_existing_files : false;
+        return_single_file_url =
+                t_opt.__isset.return_single_file_url && t_opt.return_single_file_url;
         file_suffix = t_opt.file_suffix;
         with_bom = t_opt.with_bom;
         if (t_opt.__isset.file_name_padding) {

@@ -101,8 +101,8 @@ TEST_F(MysqlResultBlockBufferTest, MetadataBatchesStaySeparate) {
             {"aa", "bbb"}, {"cccc", "ddddd"}, {"eeeeee"}};
     const std::vector<std::map<std::string, std::string>> infos = {
             {{"SingleFileURL", "s3://bucket/first.csv"}, {"TotalRows", "2"}},
-            {{"SingleFileURL", "s3://bucket/second.csv"}, {"TotalRows", "3"}},
-            {{"SingleFileURL", "s3://bucket/third.csv"}, {"TotalRows", "4"}}};
+            {{"URL", "s3://bucket/second_*"}, {"TotalRows", "3"}},
+            {{"URL", "s3://bucket/third_*"}, {"TotalRows", "4"}}};
     const size_t batch_bytes[] = {5, 9, 6};
     const size_t first_queued[] = {2, 2, 3};
     const size_t second_queued[] = {0, 2, 2};

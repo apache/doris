@@ -118,7 +118,13 @@ void VFileResultWriter::_init_profile(RuntimeProfile* parent_profile) {
 Status VFileResultWriter::_create_next_file_writer() {
     auto file_name = _get_next_file_name();
     RETURN_IF_ERROR(_create_file_writer(file_name));
-    _file_name = std::move(file_name);
+    // For https://host/bucket/key the object writer has resolved the actual bucket
+    // and key. Reusing the HTTP URL could make S3() treat the host as the bucket.
+    if (_storage_type == TStorageBackendType::S3) {
+        _file_name = _file_writer_impl->path().native();
+    } else {
+        _file_name = std::move(file_name);
+    }
     return Status::OK();
 }
 
@@ -328,7 +334,7 @@ Status VFileResultWriter::_send_result() {
             std::make_pair("TotalRows", std::to_string(_written_rows_counter->value())));
     attach_infos.insert(std::make_pair("FileSize", std::to_string(_written_data_bytes->value())));
     attach_infos.insert(std::make_pair("URL", file_url));
-    if (_file_idx == 1) {
+    if (_file_opts->return_single_file_url && _file_idx == 1) {
         // SHOW EXPORT needs the actual file name, including padding and the compression suffix.
         // The MySQL URL remains a wildcard even when there is only one file.
         attach_infos.emplace("SingleFileURL", _file_name);

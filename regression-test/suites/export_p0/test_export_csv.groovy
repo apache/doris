@@ -67,16 +67,18 @@ suite("test_export_csv", "p0") {
     logger.info("insert result: " + insert_res.toString())
     qt_select_export1 """ SELECT * FROM ${table_export_name} t ORDER BY user_id; """
 
-    def waiting_export = { export_label ->
+    def waiting_export = { export_label, directory, suffix ->
         while (true) {
             def res = sql """ show export where label = "${export_label}" """
             logger.info("export state: " + res[0][2])
             if (res[0][2] == "FINISHED") {
-                parseJson(res[0][11]).flatten().each { info ->
+                def infos = parseJson(res[0][11]).flatten()
+                assertFalse(infos.isEmpty())
+                infos.each { info ->
                     assertEquals("1", info.fileNumber)
-                    assertTrue(info.url.startsWith(helper.uri(outfile_path_prefix + "/")))
+                    assertTrue(info.url.startsWith(helper.uri(directory + "/")))
                     assertFalse(info.url.contains("*"))
-                    assertTrue(info.url.endsWith("_0.csv") || info.url.endsWith("_0.csv.gz"))
+                    assertTrue(info.url.endsWith("_0.${suffix}"))
                 }
                 break;
             } else if (res[0][2] == "CANCELLED") {
@@ -101,7 +103,7 @@ suite("test_export_csv", "p0") {
                 "column_separator"=","
             ) WITH S3 (${helper.storageProperties()});
         """
-        waiting_export.call(label)
+        waiting_export.call(label, outFilePath, "csv")
         
     } finally {
         helper.deleteFiles("${outFilePath}/")
@@ -122,7 +124,7 @@ suite("test_export_csv", "p0") {
                 "line_delimiter" = "cc"
             ) WITH S3 (${helper.storageProperties()});
         """
-        waiting_export.call(label)
+        waiting_export.call(label, outFilePath, "csv")
         
     } finally {
         helper.deleteFiles("${outFilePath}/")
@@ -143,7 +145,7 @@ suite("test_export_csv", "p0") {
                 "line_delimiter" = "cc"
             ) WITH S3 (${helper.storageProperties()});
         """
-        waiting_export.call(label)
+        waiting_export.call(label, outFilePath, "csv")
         
     } finally {
         helper.deleteFiles("${outFilePath}/")
@@ -164,7 +166,7 @@ suite("test_export_csv", "p0") {
                 "line_delimiter" = "cc"
             ) WITH S3 (${helper.storageProperties()});
         """
-        waiting_export.call(label)
+        waiting_export.call(label, outFilePath, "csv")
         
     } finally {
         helper.deleteFiles("${outFilePath}/")
@@ -184,7 +186,7 @@ suite("test_export_csv", "p0") {
                 "compress_type"="gz"
             ) WITH S3 (${helper.storageProperties()});
         """
-        waiting_export.call(label)
+        waiting_export.call(label, outFilePath, "csv.gz")
         
     } finally {
         helper.deleteFiles("${outFilePath}/")

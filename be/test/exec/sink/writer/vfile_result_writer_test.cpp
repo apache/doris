@@ -42,6 +42,7 @@ namespace doris {
 class VFileResultWriterTest : public testing::Test {
 protected:
     void SetUp() override {
+        _options.return_single_file_url = true;
         _options.file_path = _directory + "/part_";
         _options.file_format = TFileFormatType::FORMAT_CSV_PLAIN;
         _fragment_id.__set_hi(0x123456789abcdef);
@@ -199,6 +200,22 @@ TEST_F(VFileResultWriterTest, SingleFileUrlPreservesPadding) {
         check_created_file(_options.file_path + print_id(_fragment_id) + "_" + index +
                            ".custom.csv.gz");
     }
+}
+
+TEST_F(VFileResultWriterTest, OutfileOmitsLongSuffixFromResult) {
+    RuntimeProfile profile {"VFileResultWriterTest"};
+    _options.return_single_file_url = false;
+    _options.file_path = "s3://bucket/part_";
+    _options.file_suffix = std::string(600, 'x');
+    auto writer = make_writer(TStorageBackendType::S3);
+    writer->_state = &_state;
+    writer->_init_profile(&profile);
+    writer->_file_name = writer->_get_next_file_name();
+    ASSERT_GT(writer->_file_name.size(), 512);
+    ASSERT_TRUE(writer->_send_result().ok());
+    const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
+    EXPECT_EQ(0, batch.attached_infos.count("SingleFileURL"));
+    EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
 }
 
 TEST_F(VFileResultWriterTest, ZeroAndMultipleFilesKeepWildcard) {

@@ -73,6 +73,10 @@ public class ResultFileSink extends DataSink {
         }
     }
 
+    public void setReturnSingleFileUrl(boolean returnSingleFileUrl) {
+        fileSinkOptions.setReturnSingleFileUrl(returnSingleFileUrl);
+    }
+
     public String getBrokerName() {
         return brokerName;
     }
