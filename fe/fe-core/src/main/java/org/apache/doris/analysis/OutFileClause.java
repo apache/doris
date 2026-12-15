@@ -306,7 +306,7 @@ public class OutFileClause {
                         sb.append(",");
                     }
                     StructField field = structType.getFields().get(i);
-                    sb.append(field.getName())
+                    sb.append(quoteOrcFieldName(field.getName()))
                             .append(":")
                             .append(dorisTypeToOrcTypeMap(field.getType()));
                 }
@@ -341,10 +341,16 @@ public class OutFileClause {
         return orcType;
     }
 
+    private static String quoteOrcFieldName(String name) {
+        // The ORC parser must see one field name even when a label contains type delimiters.
+        return "`" + name.replace("`", "``") + "`";
+    }
+
     private String serializeOrcSchema() {
         StringBuilder sb = new StringBuilder();
         sb.append("struct<");
-        this.orcSchemas.forEach(pair -> sb.append(pair.first + ":" + pair.second + ","));
+        this.orcSchemas.forEach(pair ->
+                sb.append(quoteOrcFieldName(pair.first)).append(":").append(pair.second).append(","));
         if (!this.orcSchemas.isEmpty()) {
             return sb.substring(0, sb.length() - 1) + ">";
         } else {

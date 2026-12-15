@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Map;
 
 class OutFileClauseFileTest {
     @Test
@@ -46,6 +47,27 @@ class OutFileClauseFileTest {
                 Assertions.assertEquals("OUTFILE does not support FILE", error.getDetailMessage(), format);
             }
         }
+    }
+
+    @Test
+    void orcPreservesFieldNamesAtEachLevel() throws Exception {
+        OutFileClause clause = new OutFileClause("hdfs://nn/export/fields_", "orc",
+                Collections.singletonMap("hadoop.username", "doris"));
+        StructType nested = new StructType(new ArrayList<>(Arrays.asList(
+                new StructField("unit:price", Type.INT), new StructField("item`code", Type.STRING))));
+        clause.analyze(Arrays.asList(new SlotRef(Type.INT, true), new SlotRef(nested, true)),
+                Arrays.asList("id", "order, details`"), true);
+        Assertions.assertEquals("struct<`id`:int,`order, details```:struct<`unit:price`:int,`item``code`:string>>",
+                clause.toSinkOptions().getOrcSchema());
+    }
+
+    @Test
+    void orcQuotesExplicitSchemaNames() throws Exception {
+        OutFileClause clause = new OutFileClause("hdfs://nn/export/schema_", "orc",
+                Map.of("hadoop.username", "doris", "schema", "order:total,int"));
+        clause.analyze(Collections.singletonList(new SlotRef(Type.INT, true)),
+                Collections.singletonList("amount"), true);
+        Assertions.assertEquals("struct<`order:total`:int>", clause.toSinkOptions().getOrcSchema());
     }
 
     @Test
