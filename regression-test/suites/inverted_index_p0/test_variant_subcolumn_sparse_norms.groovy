@@ -27,6 +27,9 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
         return
     }
 
+    // The same queries run again after compaction without a change to the visible version.
+    sql """ set enable_sql_cache = false """
+    sql """ set enable_query_cache = false """
     sql """ set enable_match_without_inverted_index = false """
     sql """ set debug_variant_enable_typed_paths_to_sparse = false """
     sql """ set debug_variant_enable_doc_mode = false """
@@ -111,9 +114,7 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
     def backendIdToIp = [:]
     def backendIdToHttpPort = [:]
     getBackendIpHttpPort(backendIdToIp, backendIdToHttpPort)
-    // For every index suffix, whether its files include a name ending with `extension`, over all
-    // segments of the table.
-    def filesBySuffixOf = { tableName, extension ->
+    def rowsetsOf = { tableName ->
         def tablet = sql_return_maparray("show tablets from ${tableName}")[0]
         def (code, out, err) = http_client("GET", String.format(
                 "http://%s:%s/api/show_nested_index_file?tablet_id=%s",
@@ -121,8 +122,13 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
                 tablet.TabletId))
         logger.info("show_nested_index_file of ${tableName} code=${code}, out=${out}, err=${err}")
         assertEquals(0, code)
+        return parseJson(out.trim()).rowsets
+    }
+    // For every index suffix, whether its files include a name ending with `extension`, over all
+    // segments of the table.
+    def filesBySuffixOf = { rowsets, extension ->
         def found = [:]
-        for (def rowset in parseJson(out.trim()).rowsets) {
+        for (def rowset in rowsets) {
             for (def segment in rowset.segments) {
                 for (def index in segment.indices) {
                     def hasFile = index.files.any { file -> file.name.endsWith(extension) }
@@ -157,8 +163,9 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
             insertSecondBatch("test_variant_sparse_norms_sparse")
             sql " sync "
 
-            def nrs = filesBySuffixOf("test_variant_sparse_norms_sparse", ".nrs")
-            def nrm = filesBySuffixOf("test_variant_sparse_norms_sparse", ".nrm")
+            def sparseRowsets = rowsetsOf("test_variant_sparse_norms_sparse")
+            def nrs = filesBySuffixOf(sparseRowsets, ".nrs")
+            def nrm = filesBySuffixOf(sparseRowsets, ".nrm")
             logger.info("sparse table: .nrs by suffix ${nrs}, .nrm by suffix ${nrm}")
             assertTrue(anyVariantPath(nrs))
             assertFalse(anyVariantPath(nrm))
@@ -180,11 +187,31 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
             insertSecondBatch("test_variant_sparse_norms_mixed")
         }
         sql " sync "
-        assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mixed", ".nrs")))
-        assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mixed", ".nrm")))
+        // The API lists visible rowsets in version order. Skip the initial empty rowset.
+        def inputs = rowsetsOf("test_variant_sparse_norms_mixed").findAll { !it.segments.isEmpty() }
+        assertEquals(2, inputs.size())
+        def firstNrm = filesBySuffixOf([inputs[0]], ".nrm")
+        def secondNrs = filesBySuffixOf([inputs[1]], ".nrs")
+        assertTrue(anyVariantPath(firstNrm))
+        assertTrue(anyVariantPath(secondNrs))
         order_qt_mixed_s_note """ ${scoreQueries("test_variant_sparse_norms_mixed")[0]} """
         order_qt_mixed_o_text """ ${scoreQueries("test_variant_sparse_norms_mixed")[2]} """
         assertEquals(denseScores, scoresOf("test_variant_sparse_norms_mixed"))
+
+        // Sparse writing is off again. Linking the original segments would keep the .nrs files.
+        trigger_and_wait_compaction("test_variant_sparse_norms_mixed", "full", 120)
+        def output = rowsetsOf("test_variant_sparse_norms_mixed")
+        assertEquals(1, output.size())
+        assertFalse(inputs*.rowset_id.contains(output[0].rowset_id))
+        assertEquals(1, output[0].segments.size())
+        def rebuiltNrm = filesBySuffixOf(output, ".nrm")
+        assertEquals(firstNrm.keySet() + secondNrs.keySet(), rebuiltNrm.keySet())
+        rebuiltNrm.each { suffix, found -> assertTrue(found, "Missing .nrm for index suffix '${suffix}'") }
+        assertFalse(filesBySuffixOf(output, ".nrs").containsValue(true))
+
+        def compactedScores = scoresOf("test_variant_sparse_norms_mixed")
+        logger.info("Full compaction ${inputs*.rowset_id} -> ${output[0].rowset_id}, scores ${compactedScores}")
+        assertEquals(denseScores, compactedScores)
 
         // A merge-on-write table with deleted rows: the statistics subtract the norm lengths of the
         // hidden rows, which read the norms of single rows.
@@ -236,7 +263,8 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
             insertSecondBatch("test_variant_sparse_norms_mow_sparse")
             sql "delete from test_variant_sparse_norms_mow_sparse where id in (3, 9)"
             sql " sync "
-            assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mow_sparse", ".nrs")))
+            def mowRowsets = rowsetsOf("test_variant_sparse_norms_mow_sparse")
+            assertTrue(anyVariantPath(filesBySuffixOf(mowRowsets, ".nrs")))
             order_qt_mow_sparse_s_note """ ${scoreQueries("test_variant_sparse_norms_mow_sparse")[0]} """
             order_qt_mow_sparse_o_text """ ${scoreQueries("test_variant_sparse_norms_mow_sparse")[2]} """
             assertEquals(mowDenseScores, scoresOf("test_variant_sparse_norms_mow_sparse"))

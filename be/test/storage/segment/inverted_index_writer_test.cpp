@@ -71,7 +71,9 @@
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/faststring.h"
+#include "util/json/path_in_data.h"
 #include "util/slice.h"
+#include "util/uid_util.h"
 
 using namespace lucene::index;
 using doris::segment_v2::IndexFileWriter;
@@ -2549,6 +2551,56 @@ void check_sparse_norms_layout(InvertedIndexWriterTest* fixture, int32_t max_buf
 }
 
 } // namespace
+
+TEST_F(InvertedIndexWriterTest, DelayedArrayFieldsUseWriterNormsSnapshot) {
+    test::set_config(config::inverted_index_skip_norms_for_variant, false);
+    test::set_config(config::inverted_index_sparse_norms_for_variant, false);
+
+    auto column = string_array_tablet_column();
+    column.set_unique_id(-1);
+    column.set_parent_unique_id(1);
+    column.set_name("v.s_host");
+    column.set_path_info(PathInData(column.name()));
+    auto index = make_norms_index_meta(column.suffix_path());
+
+    auto write_array = [&](NormsLayoutView* view) {
+        const auto rowset = UniqueId::gen_uid().to_string();
+        const std::string prefix {InvertedIndexDescriptor::get_index_file_path_prefix(
+                local_segment_path(kTestDir, rowset, 0))};
+        auto fs = io::global_local_filesystem();
+        io::FileWriterPtr file;
+        ASSERT_TRUE(fs->create_file(InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file)
+                            .ok());
+        IndexFileWriter file_writer(fs, prefix, rowset, 0, InvertedIndexStorageFormatPB::V3,
+                                    std::move(file));
+        std::unique_ptr<IndexColumnWriter> writer;
+        ASSERT_TRUE(IndexColumnWriter::create(&column, &writer, &file_writer, &index).ok());
+
+        // ARRAY creates its fields on the first add. Only the second writer starts with sparse on.
+        test::set_config(config::inverted_index_sparse_norms_for_variant, true);
+        const Slice values[] = {Slice("red fox"), Slice("jumps"), Slice("blue moon")};
+        const uint64_t offsets[] = {0, 2, 2, 3};
+        ASSERT_TRUE(writer->add_array_values(sizeof(Slice),
+                                             reinterpret_cast<const uint8_t*>(values), nullptr,
+                                             offsets, 3)
+                            .ok());
+        ASSERT_TRUE(writer->finish().ok());
+        ASSERT_TRUE(file_writer.begin_close().ok());
+        ASSERT_TRUE(file_writer.finish_close().ok());
+
+        ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(this, rowset, column.suffix_path(), view));
+        EXPECT_TRUE(view->has_norms);
+        EXPECT_EQ(view->token_count, 5U);
+        // Two array items contribute three tokens, the empty array gets the default norm.
+        EXPECT_EQ(view->copied_norms, (std::vector<uint8_t> {3, 1, 2}));
+        EXPECT_EQ(view->cached_norms, view->copied_norms);
+    };
+    NormsLayoutView dense;
+    NormsLayoutView sparse;
+    ASSERT_NO_FATAL_FAILURE(write_array(&dense));
+    ASSERT_NO_FATAL_FAILURE(write_array(&sparse));
+    expect_norms_files(dense, sparse);
+}
 
 // A variant path index under storage format V3 keeps its norms in the sparse .nrs file while
 // inverted_index_sparse_norms_for_variant is on. A reader must decode the same norm bytes and the
