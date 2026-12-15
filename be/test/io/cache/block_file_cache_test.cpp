@@ -3961,10 +3961,11 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_ignores_block_recreated_at_sa
         EXPECT_TRUE(cache._deleting_blocks.empty());
     }
 
-    // The same offset is read again and cached by a new block before the next GC round.
+    // The same offset is read again before the next GC round. A lookup adds the new block EMPTY;
+    // add_cell() refuses a DOWNLOADED block while the old block's removal is still pending.
     {
         std::lock_guard<std::mutex> cache_lock(cache._mutex);
-        auto* cell = cache.add_cell(key, context, 0, block_size, io::FileBlock::State::DOWNLOADED,
+        auto* cell = cache.add_cell(key, context, 0, block_size, io::FileBlock::State::EMPTY,
                                     cache_lock);
         ASSERT_NE(cell, nullptr);
         EXPECT_FALSE(cell->file_block->is_deleting());
@@ -6275,7 +6276,15 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
         };
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // The monitor thread corrects the config on its first round, which a loaded machine may not
+    // schedule within a fixed short sleep: wait for the correction instead. It sets enter, then
+    // exit, so wait for the exit value.
+    for (int i = 0; i < 10000; i++) {
+        if (config::file_cache_exit_disk_resource_limit_mode_percent == 80) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 88);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 80);
     if (fs::exists(cache_base_path)) {
