@@ -18,8 +18,11 @@
 package org.apache.doris.service;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.test.TestExternalCatalog;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectPoolMgr;
@@ -29,6 +32,8 @@ import org.apache.doris.thrift.TFetchSchemaTableDataResult;
 import org.apache.doris.thrift.TGetDbsParams;
 import org.apache.doris.thrift.TGetTablesParams;
 import org.apache.doris.thrift.TListPrivilegesResult;
+import org.apache.doris.thrift.TMetadataTableRequestParams;
+import org.apache.doris.thrift.TMetadataType;
 import org.apache.doris.thrift.TSchemaScanNode;
 import org.apache.doris.thrift.TSchemaTableName;
 import org.apache.doris.thrift.TSchemaTableRequestParams;
@@ -44,6 +49,7 @@ import org.mockito.Mockito;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -81,6 +87,23 @@ public class NarrowedMetadataRpcTest extends TestWithFeService {
         createRole("ops_d");
         grantPriv("GRANT ADMIN_PRIV ON *.*.* TO ROLE 'ops_d';");
         grantRole("GRANT 'tenant_d','ops_d' TO 'dave'@'%'");
+        // an external catalog dave sees only through the ADMIN-bearing role
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            createCatalog("create catalog meta_fn_ctl properties('type' = 'test', 'catalog_provider.class'"
+                    + " = 'org.apache.doris.service.NarrowedMetadataRpcTest$NoTablesCatalogProvider')");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+        }
+    }
+
+    /** The provider of the external catalog above: a catalog with no database. */
+    public static class NoTablesCatalogProvider implements TestExternalCatalog.TestCatalogProvider {
+        @Override
+        public Map<String, Map<String, List<Column>>> getMetadata() {
+            return Collections.emptyMap();
+        }
     }
 
     /** The caller as the request names it: the identity struct, or the deprecated user/user_ip pair. */
@@ -228,6 +251,46 @@ public class NarrowedMetadataRpcTest extends TestWithFeService {
     private TSchemaScanNode schemaScanNode() throws Exception {
         Planner planner = getSQLPlanner("EXPLAIN SELECT * FROM information_schema.tables");
         return planner.getScanNodes().get(0).treeToThrift().getNodes().get(0).getSchemaScanNode();
+    }
+
+    /** A metadata table function request (catalogs()) for dave's catalog names, with the role subset if any. */
+    private static TFetchSchemaTableDataRequest catalogsOfDave(Set<String> currentRoles) {
+        TMetadataTableRequestParams params = new TMetadataTableRequestParams();
+        params.setMetadataType(TMetadataType.CATALOGS);
+        params.setColumnsName(Lists.newArrayList("CatalogName"));
+        params.setCurrentUserIdent(UserIdentity.createAnalyzedUserIdentWithIp("dave", "%").toThrift());
+        if (currentRoles != null) {
+            params.setCurrentRoles(currentRoles);
+        }
+        TFetchSchemaTableDataRequest request = new TFetchSchemaTableDataRequest();
+        request.setSchemaTableName(TSchemaTableName.METADATA_TABLE);
+        request.setMetadaTableParams(params);
+        return request;
+    }
+
+    /** The catalog names a catalogs() answer lists. */
+    private static Set<String> catalogNames(TFetchSchemaTableDataResult result) {
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
+        Set<String> names = Sets.newHashSet();
+        result.getDataBatch().forEach(row -> names.add(row.getColumnValue().get(0).getStringVal()));
+        return names;
+    }
+
+    /**
+     * The metadata table function leg: a request of a metadata table function (here catalogs()) that names a
+     * role subset is answered under that subset. dave sees the external catalog through the ADMIN-bearing
+     * role; narrowed to the tenant role he does not, and the narrowing does not stick to the handler thread.
+     * MetadataScanNodeTest pins the plan side: the scan names the subset the request carries.
+     */
+    @Test
+    public void testMetadataTableFunctionRequestNarrowsPrivilegeChecks() throws Exception {
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        Assertions.assertTrue(catalogNames(impl.fetchSchemaTableData(catalogsOfDave(null)))
+                .contains("meta_fn_ctl"));
+        Assertions.assertFalse(catalogNames(impl.fetchSchemaTableData(catalogsOfDave(Sets.newHashSet("tenant_d"))))
+                .contains("meta_fn_ctl"));
+        Assertions.assertTrue(catalogNames(impl.fetchSchemaTableData(catalogsOfDave(null)))
+                .contains("meta_fn_ctl"));
     }
 
     @Test

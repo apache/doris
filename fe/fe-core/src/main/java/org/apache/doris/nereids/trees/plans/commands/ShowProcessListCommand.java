@@ -88,9 +88,10 @@ public class ShowProcessListCommand extends ShowCommand {
             // request names. An FE of an older build ignores the field and lists every user's session
             // with its SQL, so a session-narrowed (SU) session's fan-out fails closed while the FE set
             // runs mixed builds, as the information_schema scans that leave this FE do.
-            if (ctx.isSessionRoleNarrowed() && !Env.getCurrentEnv().aliveFrontendsRunSameBuild()) {
+            // The gate asks about every FE the fan-out below sends the request to, alive or not.
+            if (ctx.isSessionRoleNarrowed() && !fanOutRunsSameBuild(Env.getCurrentEnv())) {
                 throw new UserException("SHOW PROCESSLIST of a session-narrowed (SU) session is answered by every "
-                        + "alive FE, and one runs a different FE build than this FE and could not apply the "
+                        + "other FE, and one is not known to run this FE's build and could not apply the "
                         + "narrowing. Retry once the rolling upgrade completes, or with "
                         + "fetch_all_fe_for_system_table = false.");
             }
@@ -133,6 +134,21 @@ public class ShowProcessListCommand extends ShowCommand {
         }
 
         return new ShowResultSet(getMetaData(), rowSet);
+    }
+
+    /**
+     * Whether every FE the fan-out sends the request to is known to run this FE's build: each FE
+     * {@link FrontendsProcNode#getFrontendWithRpcPort} lists, alive or not, asked of
+     * {@link Env#frontendRunsSameBuild}, which counts an FE that is not alive as a different build.
+     */
+    @VisibleForTesting
+    public static boolean fanOutRunsSameBuild(Env env) {
+        for (Pair<String, Integer> fe : FrontendsProcNode.getFrontendWithRpcPort(env, false)) {
+            if (!env.frontendRunsSameBuild(fe.key(), fe.value())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

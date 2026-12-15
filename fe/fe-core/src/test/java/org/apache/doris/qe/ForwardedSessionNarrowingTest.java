@@ -22,12 +22,16 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthorizationException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.proc.FrontendsProcNode;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.trees.plans.commands.ShowProcessListCommand;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Frontend;
@@ -41,6 +45,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.Map;
 
 /**
  * A session-narrowed (SU) session forwarding a statement to the master: the origin FE carries the
@@ -349,5 +354,36 @@ public class ForwardedSessionNarrowingTest extends TestWithFeService {
         Assertions.assertTrue(fe.isAlive());
         Assertions.assertEquals(build, fe.getVersion());
         Assertions.assertEquals(9020, fe.getRpcPort());
+    }
+
+    /**
+     * The SHOW PROCESSLIST fan-out of a narrowed session is gated on every FE it sends the request to, not
+     * only on the alive ones: an FE whose last heartbeat failed keeps its RPC port, is still sent the
+     * request, and counts as a different build.
+     */
+    @Test
+    public void testProcessListFanOutGateAsksAboutEveryFeTheRequestReaches() {
+        Env env = Env.getCurrentEnv();
+        Assertions.assertTrue(ShowProcessListCommand.fanOutRunsSameBuild(env));
+        boolean aliveFrontendsBefore = env.aliveFrontendsRunSameBuild();
+        Frontend stale = new Frontend(FrontendNodeType.FOLLOWER, "fe_stale_probe", "203.0.113.7", 9010);
+        Assertions.assertTrue(stale.handleHbResponse(new FrontendHbResponse("fe_stale_probe", 9030, 9020, 0, 7L,
+                System.currentTimeMillis(), "an-older-build", 0L, Collections.emptyList(), 1L, ""), true));
+        stale.handleHbResponse(new FrontendHbResponse("fe_stale_probe", "heartbeat failed"), true);
+        Assertions.assertFalse(stale.isAlive());
+        Assertions.assertEquals(9020, stale.getRpcPort());
+        Map<String, Frontend> frontends = Deencapsulation.getField(env, "frontends");
+        frontends.put(stale.getNodeName(), stale);
+        try {
+            // the FE that is not alive leaves the answer about the alive FEs as it was, and the fan-out
+            // still sends it the request
+            Assertions.assertEquals(aliveFrontendsBefore, env.aliveFrontendsRunSameBuild());
+            Assertions.assertTrue(FrontendsProcNode.getFrontendWithRpcPort(env, false)
+                    .contains(Pair.of("203.0.113.7", 9020)));
+            Assertions.assertFalse(ShowProcessListCommand.fanOutRunsSameBuild(env));
+        } finally {
+            frontends.remove(stale.getNodeName());
+        }
+        Assertions.assertTrue(ShowProcessListCommand.fanOutRunsSameBuild(env));
     }
 }
