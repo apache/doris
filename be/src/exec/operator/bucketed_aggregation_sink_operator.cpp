@@ -18,10 +18,13 @@
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string>
 
 #include "common/status.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "exec/common/hash_table/hash.h"
 #include "exec/operator/operator.h"
 #include "exprs/vectorized_agg_fn.h"
@@ -57,6 +60,7 @@ Status BucketedAggSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& 
     _partition_timer = ADD_TIMER(Base::custom_profile(), "PartitionTime");
     _hash_table_input_counter =
             ADD_COUNTER(Base::custom_profile(), "HashTableInputCount", TUnit::UNIT);
+    _uniform_key_rows = ADD_COUNTER(custom_profile(), "UniformStringKeyRows", TUnit::UNIT);
     _memory_usage_arena = ADD_COUNTER(custom_profile(), "MemoryUsageArena", TUnit::BYTES);
 
     return Status::OK();
@@ -212,6 +216,36 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     return Status::OK();
 }
 
+// Sorted keys often span whole blocks. Check both boundaries and bytes: repeated
+// bytes alone would also match e.g. ["aa", "a", "aaa"].
+static bool uniform_string_key(const IColumn* column, StringRef& key) {
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+        if (nullable->has_null()) {
+            return false;
+        }
+        column = &nullable->get_nested_column();
+    }
+    const auto* strings = check_and_get_column<ColumnString>(column);
+    if (!strings) {
+        return false;
+    }
+    const auto& offsets = strings->get_offsets();
+    const auto& chars = strings->get_chars();
+    const size_t len = offsets[0];
+    if (len * offsets.size() != chars.size()) {
+        return false;
+    }
+    if (len && memcmp(chars.data(), chars.data() + len, chars.size() - len) != 0) {
+        return false;
+    }
+    uint32_t mismatch = 0;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        mismatch |= offsets[i] ^ static_cast<uint32_t>((i + 1) * len);
+    }
+    key = strings->get_data_at(0);
+    return mismatch == 0;
+}
+
 void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                                                          ColumnRawPtrs& key_columns,
                                                          uint32_t num_rows) {
@@ -227,11 +261,6 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                           using HashMethodType = std::decay_t<decltype(agg_method)>;
                           using AggState = typename HashMethodType::State;
                           AggState state(key_columns);
-
-                          {
-                              SCOPED_TIMER(_hash_table_compute_timer);
-                              agg_method.init_serialized_keys(key_columns, num_rows);
-                          }
 
                           const bool use_simple_count = Base::_shared_state->use_simple_count;
 
@@ -265,6 +294,30 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                                   }
                               }
                           };
+
+                          if constexpr (std::is_same_v<typename HashMethodType::Key, StringRef>) {
+                              StringRef key;
+                              if (use_simple_count && key_columns.size() == 1 && num_rows > 1 &&
+                                  uniform_string_key(key_columns[0], key)) {
+                                  const auto hash = agg_method.hash_table->hash(key);
+                                  const auto bucket =
+                                          BucketedAggSharedState::bucket_index(hash, _num_buckets);
+                                  auto& method = std::get<HashMethodType>(
+                                          _bucket_agg_data[bucket]->method_variant);
+                                  auto* mapped =
+                                          state.lazy_emplace_key(*method.hash_table, 0, key, hash,
+                                                                 creator, creator_for_null_key);
+                                  reinterpret_cast<UInt64&>(*mapped) += num_rows;
+                                  COUNTER_UPDATE(_uniform_key_rows, num_rows);
+                                  COUNTER_UPDATE(_hash_table_input_counter, num_rows);
+                                  return;
+                              }
+                          }
+
+                          {
+                              SCOPED_TIMER(_hash_table_compute_timer);
+                              agg_method.init_serialized_keys(key_columns, num_rows);
+                          }
 
                           {
                               SCOPED_TIMER(_hash_table_emplace_timer);
