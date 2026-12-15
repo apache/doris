@@ -4569,6 +4569,7 @@ TEST(TvfCachePolicyTest, AdmissionIsScopedToTheStorageAndRange) {
 }
 
 TEST_F(NewParquetReaderTest, TvfCacheBypassesWarmPagesAndFooter) {
+    write_parquet_file(_file_path, 2);
     TQueryOptions options;
     options.__set_enable_parquet_file_page_cache(true);
     RuntimeState state {options, TQueryGlobals()};
@@ -4595,6 +4596,14 @@ TEST_F(NewParquetReaderTest, TvfCacheBypassesWarmPagesAndFooter) {
         format::parquet::ParquetReader reader(properties, file, nullptr, &profile, std::nullopt,
                                               false, false);
         ASSERT_TRUE(reader.init(&state).ok());
+        // A known version permits sibling splits to share this parent's freshly read footer.
+        std::vector<format::PhysicalFileSplit> children;
+        bool was_split = false;
+        ASSERT_TRUE(reader.build_physical_splits(&children, &was_split).ok());
+        ASSERT_TRUE(was_split);
+        ASSERT_EQ(children.size(), 3);
+        ASSERT_NE(children.front().file_context, nullptr);
+        EXPECT_EQ(children.front().file_context, children.back().file_context);
         std::vector<format::ColumnDefinition> schema;
         ASSERT_TRUE(reader.get_schema(&schema).ok());
         auto request = std::make_shared<format::FileScanRequest>();

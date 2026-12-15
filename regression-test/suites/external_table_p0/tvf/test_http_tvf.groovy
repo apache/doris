@@ -254,16 +254,26 @@ suite("test_http_tvf", "p2") {
     def previous = settings.collectEntries { name, value -> [(name): sql("SELECT @@${name}")[0][0]] }
     try {
         settings.each { name, value -> sql "SET ${name} = ${value}" }
-        // Exercise ordinary HTTP range reads with both shared caches requested.
+        // Parquet timestamp semantics force V2. ORC can still select the legacy scanner.
         for (boolean v2 : [false, true]) {
             sql "SET enable_file_scanner_v2 = ${v2}"
             String token = "http_tvf_cache_${UUID.randomUUID().toString().replace('-', '')}"
+            String path = v2 ? "external_table_p0/tvf/t.parquet" : "external_table_p0/tvf/test_data/condition_cache_seek.orc"
+            String format = v2 ? "parquet" : "orc"
             def result = sql """SELECT '${token}', sum(id) FROM http(
-                        "uri" = "${httpUrl("external_table_p0/tvf/t.parquet")}", "format" = "parquet")"""
+                        "uri" = "${httpUrl(path)}", "format" = "${format}")"""
             assertNotNull(result[0][1])
-            String profile = new ProfileAction(context).getProfileBySql(token,
-                    ["PageReadCount", "PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount"])
-            assertTrue((profile =~ /PageReadCount:\s*[1-9]/).find())
+            def counters = ["UseScannerV2"]
+            if (v2) {
+                counters.addAll(["PageReadCount", "PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount"])
+            }
+            String profile = new ProfileAction(context).getProfileBySql(token, counters)
+            assertTrue((profile =~ /UseScannerV2:\s*${v2}\b/).find())
+            if (v2) {
+                assertTrue((profile =~ /PageReadCount:\s*[1-9]/).find())
+            } else {
+                assertEquals(20001L, result[0][1] as long)
+            }
             for (String counter : ["PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount",
                                    "FileFooterHitCache", "BytesScannedFromCache", "BytesWriteIntoCache"]) {
                 assertFalse((profile =~ /\b${counter}:\s*[1-9]/).find(), "Unexpected ${counter} for v2=${v2}")

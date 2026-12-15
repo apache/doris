@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_s3_tvf_cache", "p0,external,external_docker") {
+suite("test_s3_tvf_cache", "p0,external,external_docker,hive,external_docker_hive") {
     String source = """s3(
             "uri" = "s3://${getS3BucketName()}/regression/datalake/pipeline_data/data_page_v2_gzip.parquet",
             "s3.endpoint" = "${getS3Endpoint()}",
@@ -25,32 +25,57 @@ suite("test_s3_tvf_cache", "p0,external,external_docker") {
             "s3.access_key" = "${getS3AK()}",
             "s3.secret_key" = "${getS3SK()}",
             "format" = "parquet")"""
-    def settings = [enable_file_scanner_v2: true, enable_file_cache: true,
-                    enable_parquet_file_page_cache: true, enable_sql_cache: false,
+    def settings = [enable_file_scanner_v2: true, enable_file_cache: true, disable_file_cache: false,
+                    enable_parquet_file_page_cache: true, enable_sql_cache: false, enable_hive_sql_cache: false,
                     enable_query_cache: false, enable_profile: true, profile_level: 2]
     def previous = settings.collectEntries { name, value -> [(name): sql("SELECT @@${name}")[0][0]] }
     try {
         settings.each { name, value -> sql "SET ${name} = ${value}" }
+        // An idle or disabled block cache would also report zero TVF hits and writes.
+        boolean checkBlocks = context.config.otherConfigs.get("enableHiveTest")?.equalsIgnoreCase("true")
+        if (checkBlocks) {
+            String catalog = "tvf_block_control_${UUID.randomUUID().toString().replace('-', '')}"
+            String host = context.config.otherConfigs.get("externalEnvIp")
+            String port = context.config.otherConfigs.get(hivePrefix + "HmsPort")
+            sql """CREATE CATALOG ${catalog} PROPERTIES (
+                   'type'='hms', 'hive.metastore.uris'='thrift://${host}:${port}', 'hadoop.username'='hive')"""
+            try {
+                // Keep the page cache from satisfying the control read above the block cache.
+                sql "SET enable_parquet_file_page_cache = false"
+                String token = "block_control_${UUID.randomUUID().toString().replace('-', '')}"
+                def rows = sql """SELECT '${token}', sum(l_orderkey)
+                                  FROM ${catalog}.`default`.parquet_partition_table
+                                  WHERE nation = 'cn' AND city = 'beijing'"""
+                assertNotNull(rows[0][1])
+                String control = new ProfileAction(context).getProfileBySql(token, ["UseScannerV2"])
+                assertTrue((control =~ /\bBytes(ScannedFromCache|WriteIntoCache):\s*[1-9]/).find(),
+                        "The Hive control did not read or populate the block cache")
+            } finally {
+                sql "DROP CATALOG IF EXISTS ${catalog}"
+                sql "SET enable_parquet_file_page_cache = true"
+            }
+        }
+
+        // Parquet timestamp semantics force V2. The ORC seek suite exercises legacy S3 reads.
         def expected = null
-        for (boolean v2 : [false, true]) {
-            sql "SET enable_file_scanner_v2 = ${v2}"
-            for (int pass = 0; pass < 2; pass++) {
-                String token = "s3_tvf_cache_${UUID.randomUUID().toString().replace('-', '')}"
-                // Read a column on every pass so metadata-only COUNT(*) cannot mask cache activity.
-                def result = sql "SELECT '${token}', sum(col_int) FROM ${source}"
-                assertNotNull(result[0][1])
-                if (expected == null) {
-                    expected = result[0][1]
-                }
-                assertEquals(expected, result[0][1])
-                String profile = new ProfileAction(context).getProfileBySql(token,
-                        ["PageReadCount", "PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount"])
-                assertTrue((profile =~ /PageReadCount:\s*[1-9]/).find())
-                // File cache counters are absent when the backend has no file cache configured.
-                for (String counter : ["PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount",
-                                       "FileFooterHitCache", "BytesScannedFromCache", "BytesWriteIntoCache"]) {
-                    assertFalse((profile =~ /\b${counter}:\s*[1-9]/).find(), "Unexpected ${counter} for v2=${v2}")
-                }
+        for (int pass = 0; pass < 2; pass++) {
+            String token = "s3_tvf_cache_${UUID.randomUUID().toString().replace('-', '')}"
+            def result = sql "SELECT '${token}', sum(col_int) FROM ${source}"
+            assertNotNull(result[0][1])
+            if (expected == null) {
+                expected = result[0][1]
+            }
+            assertEquals(expected, result[0][1])
+            String profile = new ProfileAction(context).getProfileBySql(token,
+                    ["UseScannerV2", "PageReadCount", "PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount"])
+            assertTrue((profile =~ /UseScannerV2:\s*true\b/).find())
+            assertTrue((profile =~ /PageReadCount:\s*[1-9]/).find())
+            def counters = ["PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount", "FileFooterHitCache"]
+            if (checkBlocks) {
+                counters.addAll(["BytesScannedFromCache", "BytesWriteIntoCache"])
+            }
+            for (String counter : counters) {
+                assertFalse((profile =~ /\b${counter}:\s*[1-9]/).find(), "Unexpected ${counter} for S3 TVF")
             }
         }
     } finally {

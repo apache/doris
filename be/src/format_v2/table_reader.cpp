@@ -1430,6 +1430,11 @@ std::optional<uint64_t> TableReader::_condition_cache_localized_digest(
         _current_file_description == std::nullopt || _data_reader.reader == nullptr) {
         return std::nullopt;
     }
+    // A cached false granule could hide matching rows from another TVF source. Decline
+    // the digest before lookup so neither serial readers nor split children publish a bitmap.
+    if (_current_file_description->bypass_shared_cache) {
+        return std::nullopt;
+    }
     // Condition cache is populated by file readers after evaluating file-local row-level
     // conjuncts. Metadata pruning can skip row groups/pages, but it does not produce a per-row
     // survivor bitmap that can safely populate the cache.

@@ -4257,6 +4257,63 @@ TEST(TableReaderTest, ConditionCacheSeparatesLocalizedPredicatesAndScannerSeeds)
     scan(false, 19, true);
 }
 
+TEST(TableReaderTest, TvfCacheSkipsConditionCacheLookupAndPublication) {
+    ScopedConditionCacheForTest cache;
+    std::vector<ColumnDefinition> schema {
+            make_file_column(0, "id", std::make_shared<DataTypeInt32>())};
+    std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+    set_name_identifiers(&columns);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto scan = [&](TFileType::type storage, FileFormat format, bool tvf, bool expect_hit) {
+        auto fake = std::make_shared<FakeFileReaderState>();
+        fake->total_rows = ConditionCacheContext::GRANULE_SIZE;
+        TFileScanRangeParams params;
+        params.__set_file_type(storage);
+        FakeTableReader reader(schema, fake);
+        ASSERT_TRUE(reader.init({.projected_columns = columns,
+                                 .conjuncts = {prepared_conjunct(
+                                         &state, table_int32_greater_than_expr(0, 0, 0))},
+                                 .format = format,
+                                 .scan_params = &params,
+                                 .io_ctx = nullptr,
+                                 .runtime_state = &state,
+                                 .scanner_profile = nullptr,
+                                 .condition_cache_digest = 7})
+                            .ok());
+        SplitReadOptions split;
+        split.current_range.__set_path(format == FileFormat::ORC ? "input.orc" : "input.parquet");
+        split.current_range.__set_file_size(4096);
+        split.current_range.__set_modification_time(storage == TFileType::FILE_HTTP ? 0 : 17);
+        if (tvf) {
+            TTableFormatFileDesc desc;
+            desc.__set_table_format_type("tvf");
+            split.current_range.__set_table_format_params(desc);
+        }
+        ASSERT_TRUE(reader.prepare_split(split).ok());
+        Block block = build_table_block(columns);
+        bool eos = false;
+        ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+        EXPECT_EQ(reader.condition_cache_hit_count(), expect_hit ? 1 : 0);
+        if (tvf) {
+            EXPECT_EQ(fake->condition_cache_ctx, nullptr);
+        } else {
+            ASSERT_NE(fake->condition_cache_ctx, nullptr);
+            EXPECT_EQ(fake->condition_cache_ctx->is_hit, expect_hit);
+        }
+        ASSERT_TRUE(reader.close().ok());
+    };
+    for (auto storage : {TFileType::FILE_HTTP, TFileType::FILE_S3}) {
+        for (auto format : {FileFormat::ORC, FileFormat::PARQUET}) {
+            // The first catalog read must miss after a TVF. Only the next catalog read may hit.
+            scan(storage, format, true, false);
+            scan(storage, format, false, false);
+            scan(storage, format, true, false);
+            scan(storage, format, false, true);
+        }
+    }
+}
+
 TEST(TableReaderTest, ConditionCacheHashesLocalPredicatesOnceAndRejectsZeroDigest) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> schema {

@@ -272,9 +272,6 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
 
 std::string build_page_cache_file_key(const io::FileReader& file_reader,
                                       const io::FileDescription& file_description) {
-    if (file_description.bypass_shared_cache) {
-        return {};
-    }
     return detail::build_native_file_cache_key(
             file_description.fs_name, file_reader.path().native(), file_description.mtime,
             file_reader.mtime(), file_description.file_size,
@@ -332,9 +329,15 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     // identical HDFS paths from different nameservices, while an unknown mutable version bypasses
     // both caches rather than reusing an overwritten file of the same size.
     auto* meta_cache = ExecEnv::GetInstance()->file_meta_cache();
-    auto meta_cache_key = build_page_cache_file_key(*native_file, file_description);
-    const bool has_stable_meta_cache_identity = !meta_cache_key.empty();
-    if (has_stable_meta_cache_identity) {
+    auto page_cache_file_key = build_page_cache_file_key(*native_file, file_description);
+    // A versioned TVF can share its footer among sibling row groups in this scan even
+    // though the same path may refer to a different endpoint in a later query.
+    const bool has_stable_identity = !page_cache_file_key.empty();
+    if (file_description.bypass_shared_cache) {
+        page_cache_file_key.clear();
+    }
+    auto meta_cache_key = page_cache_file_key;
+    if (!meta_cache_key.empty()) {
         // The discriminator prevents a v1 metadata value from being cast as the v2-owned type;
         // schema mapping flags participate because they change the cached native schema tree.
         meta_cache_key.append("\0v2", 3);
@@ -360,8 +363,8 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
         auto loaded = std::make_shared<ParquetSharedFileContext>();
         loaded->adaptive_scan_context = std::make_shared<ParquetAdaptiveContext>();
         loaded->file_identity = file_identity;
-        loaded->has_stable_identity = has_stable_meta_cache_identity;
-        if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled() &&
+        loaded->has_stable_identity = has_stable_identity;
+        if (!meta_cache_key.empty() && meta_cache != nullptr && meta_cache->enabled() &&
             meta_cache->lookup(meta_cache_key, &loaded->metadata_cache_handle)) {
             loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
             ++native_footer_cache_hits;
@@ -377,7 +380,7 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                                          native_file->path().native()));
             }
             ++native_footer_read_calls;
-            if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled()) {
+            if (!meta_cache_key.empty() && meta_cache != nullptr && meta_cache->enabled()) {
                 meta_cache->insert(meta_cache_key, loaded->metadata_owner.release(),
                                    &loaded->metadata_cache_handle);
                 loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
@@ -405,10 +408,9 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     native_metadata = shared_file_context->metadata;
     DORIS_CHECK(native_metadata != nullptr);
 
-    auto page_cache_file_key = build_page_cache_file_key(*native_file, file_description);
     native_page_cache_enabled = enable_page_cache && !page_cache_file_key.empty();
     // Native page readers use the FileDescription-derived immutable identity directly.
-    native_page_cache_file_key = page_cache_file_key;
+    native_page_cache_file_key = std::move(page_cache_file_key);
     return Status::OK();
 }
 
