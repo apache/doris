@@ -1825,8 +1825,15 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         return Status::OK();
     }
     _current_task = std::make_unique<ScanTask>();
-    _current_task->data_file =
-            create_file_description(options.current_range, _system_properties->system_type);
+    // Schema-only readers can prepare a split without initializing a filesystem. Preserve
+    // the range's storage type in that case so remote TVFs still bypass shared caches.
+    auto system_type = TFileType::FILE_LOCAL;
+    if (_system_properties != nullptr) {
+        system_type = _system_properties->system_type;
+    } else if (options.current_range.__isset.file_type) {
+        system_type = options.current_range.file_type;
+    }
+    _current_task->data_file = create_file_description(options.current_range, system_type);
     _current_task->file_context = options.file_context;
     _current_task->format_split_id = options.format_split_id;
     _current_task->format_split_id_end = options.format_split_id_end;
