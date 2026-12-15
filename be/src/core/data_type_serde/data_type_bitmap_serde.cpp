@@ -84,13 +84,10 @@ Status DataTypeBitMapSerDe::write_column_to_pb(const IColumn& column, PValues& r
     auto& data_column = assert_cast<const ColumnBitmap&>(column);
     auto row_count = cast_set<int>(end - start);
     result.mutable_bytes_value()->Reserve(row_count);
-    std::string memory_buffer;
     for (auto row = start; row < end; ++row) {
+        std::string memory_buffer;
         data_column.get_element(row).write(memory_buffer);
-        result.add_bytes_value(memory_buffer.data(), memory_buffer.size());
-        if (memory_buffer.capacity() > (1U << 20)) {
-            std::string().swap(memory_buffer);
-        }
+        result.add_bytes_value(memory_buffer);
     }
     return Status::OK();
 }
@@ -122,18 +119,15 @@ Status DataTypeBitMapSerDe::write_column_to_arrow(const IColumn& column, const N
                                                   int64_t end, const cctz::time_zone& ctz) const {
     const auto& col = assert_cast<const ColumnBitmap&>(column);
     auto& builder = assert_cast<arrow::BinaryBuilder&>(*array_builder);
-    std::string memory_buffer;
     for (size_t string_i = start; string_i < end; ++string_i) {
         if (null_map && (*null_map)[string_i]) {
             RETURN_IF_ERROR(checkArrowStatus(builder.AppendNull(), column, *array_builder));
         } else {
+            std::string memory_buffer;
             col.get_element(string_i).write(memory_buffer);
             RETURN_IF_ERROR(checkArrowStatus(
                     builder.Append(memory_buffer.data(), static_cast<int>(memory_buffer.size())),
                     column, *array_builder));
-            if (memory_buffer.capacity() > (1U << 20)) {
-                std::string().swap(memory_buffer);
-            }
         }
     }
     return Status::OK();

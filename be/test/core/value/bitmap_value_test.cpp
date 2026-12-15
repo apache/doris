@@ -2332,6 +2332,26 @@ TEST(BitmapValueTest, write_matches_copy_optimize) {
         verify_bitmap(bm, false);
     }
 
+    // 33 containers without runs (2 spaced IDs/container): exercises the +1B fixed-12347 header bound.
+    {
+        BitmapValue bm;
+        for (uint32_t c = 0; c < 33; ++c) {
+            const uint64_t base = static_cast<uint64_t>(c) << 16;
+            bm.add(base + 1);
+            bm.add(base + 3);
+        }
+        EXPECT_EQ(BitmapValue::BITMAP, bm._type);
+        config::bitmap_serialize_version = 1;
+        const size_t bound = bm.getSizeInBytes();
+        EXPECT_EQ(bound, 406U);
+        std::string buf(bound + 16, '\xaa');
+        const size_t written = bm.write_to(buf.data());
+        EXPECT_EQ(written, 406U);
+        EXPECT_LE(written, bound);
+        EXPECT_EQ(std::string_view(buf.data() + written, 16), std::string(16, '\xaa'));
+        verify_bitmap(bm, false);
+    }
+
     // Inefficient Run -> Array after removals (51 runs -> 51-element array).
     {
         BitmapValue bm;

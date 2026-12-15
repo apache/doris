@@ -1288,20 +1288,22 @@ TEST_F(PageFormatTest, BitmapWireVersion2RoundTripsThroughSegmentPages) {
         bitmap64_bm.add((uint64_t {5} << 32) + i);
     }
 
-    std::string probe;
-    flat_bm.write(probe);
-    ASSERT_GE(probe.size(), 2);
-    EXPECT_EQ(static_cast<unsigned char>(probe[0]), BitmapTypeCode::BITMAP32_V2);
-    EXPECT_EQ(probe[1], 1);
+    std::string flat_bytes;
+    flat_bm.write(flat_bytes);
+    ASSERT_GE(flat_bytes.size(), 2);
+    EXPECT_EQ(static_cast<unsigned char>(flat_bytes[0]), BitmapTypeCode::BITMAP32_V2);
+    EXPECT_EQ(flat_bytes[1], 1);
 
-    portable_bm.write(probe);
-    ASSERT_GE(probe.size(), 2);
-    EXPECT_EQ(static_cast<unsigned char>(probe[0]), BitmapTypeCode::BITMAP32_V2);
-    EXPECT_EQ(probe[1], 2);
+    std::string portable_bytes;
+    portable_bm.write(portable_bytes);
+    ASSERT_GE(portable_bytes.size(), 2);
+    EXPECT_EQ(static_cast<unsigned char>(portable_bytes[0]), BitmapTypeCode::BITMAP32_V2);
+    EXPECT_EQ(portable_bytes[1], 2);
 
-    bitmap64_bm.write(probe);
-    ASSERT_GE(probe.size(), 1);
-    EXPECT_EQ(static_cast<unsigned char>(probe[0]), BitmapTypeCode::BITMAP64_V2);
+    std::string bitmap64_bytes;
+    bitmap64_bm.write(bitmap64_bytes);
+    ASSERT_GE(bitmap64_bytes.size(), 1);
+    EXPECT_EQ(static_cast<unsigned char>(bitmap64_bytes[0]), BitmapTypeCode::BITMAP64_V2);
 
     auto bitmaps = ColumnBitmap::create();
     const BitmapValue single_bm(uint64_t {42});
@@ -1319,6 +1321,15 @@ TEST_F(PageFormatTest, BitmapWireVersion2RoundTripsThroughSegmentPages) {
         auto written = write_column(page_case, input.value(), path);
         ASSERT_TRUE(written.has_value()) << written.error();
         EXPECT_GE(written.value().data_pages.size(), 2U);
+        const auto contains_payload = [&](const std::string& payload) {
+            return std::any_of(written.value().data_pages.begin(), written.value().data_pages.end(),
+                               [&](const std::string& page) {
+                                   return page.find(payload) != std::string::npos;
+                               });
+        };
+        EXPECT_TRUE(contains_payload(flat_bytes));
+        EXPECT_TRUE(contains_payload(portable_bytes));
+        EXPECT_TRUE(contains_payload(bitmap64_bytes));
         const auto read_back =
                 verify_read_back(input.value(), written.value(), path, *input.value().data.column);
         EXPECT_TRUE(read_back.ok()) << read_back;
