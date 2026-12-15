@@ -1323,7 +1323,11 @@ Status VariantCompactionUtil::build_extended_compaction_schema(
         }
         VLOG_DEBUG << "column " << column->name() << " unique id " << column->unique_id();
 
-        if (skip_roots.contains(column->unique_id())) {
+        // REPLACE_IF_NOT_NULL must pick one whole value. Aggregating extracted paths
+        // independently would merge {"a":1} and {"b":2} into {"a":1,"b":2} for the same key.
+        if (skip_roots.contains(column->unique_id()) ||
+            column->aggregation() ==
+                    FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE_IF_NOT_NULL) {
             // Rebuild this root from the normal visible value; its writer chooses the layout.
             continue;
         }

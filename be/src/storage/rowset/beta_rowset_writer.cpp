@@ -826,8 +826,10 @@ Status BetaRowsetWriter::_rename_compacted_indices(int64_t begin, int64_t end, u
 
 Status BetaRowsetWriter::_segcompaction_if_necessary() {
     Status status = Status::OK();
-    // if not doing segcompaction, just check segment number
-    if (!config::enable_segcompaction || !_context.enable_segcompaction) {
+    // Vertical compaction picks one row per key for all value groups. With a sequence map,
+    // v can win in one segment and w in another, so the mapping-aware reader needs both rows.
+    if (!config::enable_segcompaction || !_context.enable_segcompaction ||
+        _context.tablet_schema->has_seq_map()) {
         return _check_segment_number_limit(_num_segment);
     }
     // leave _is_doing_segcompaction as the last condition

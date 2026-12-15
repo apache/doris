@@ -54,6 +54,7 @@
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/inverted/clucene/searcher_cache_value.h"
+#include "storage/iterator/block_reader.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/beta_rowset_writer.h"
@@ -65,7 +66,9 @@
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/base_tablet.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/tablet/tablet_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/test_config.h"
@@ -357,6 +360,33 @@ protected:
         return tablet_schema;
     }
 
+    // Column IDs start at 1. Each sequence column follows the value it controls (s1 -> v, s2 -> w).
+    TabletSchemaSPtr create_variant_sequence_map_schema() {
+        auto schema = create_variant_tablet_schema(true);
+        TabletSchemaPB pb;
+        schema->to_schema_pb(&pb);
+        pb.set_keys_type(UNIQUE_KEYS);
+        pb.mutable_column(1)->set_aggregation("REPLACE");
+        for (const auto* name : {"s1", "w", "s2"}) {
+            auto* column = pb.add_column();
+            column->set_unique_id(pb.column_size());
+            column->set_name(name);
+            column->set_type("INT");
+            column->set_length(4);
+            column->set_is_key(false);
+            column->set_is_nullable(false);
+            column->set_aggregation("REPLACE");
+        }
+        pb.set_next_column_unique_id(pb.column_size() + 1);
+        for (int seq_uid : {3, 5}) {
+            auto* group = pb.mutable_seq_map()->add_cg();
+            group->set_sequence_column(seq_uid);
+            group->add_columns_in_group(seq_uid - 1);
+        }
+        schema->init_from_pb(pb);
+        return schema;
+    }
+
     // `wait_for_segcompaction` lets the async worker finish before the next flush:
     // BetaRowsetWriter::_close_file_writers cancels a task that has not started yet, which would
     // leave a rowset uncompacted for timing reasons rather than for the reason under test.
@@ -399,6 +429,55 @@ protected:
             }
         }
         ASSERT_EQ(Status::OK(), rowset_writer->build(*rowset));
+    }
+
+    static Status flush_variant_segment(RowsetWriter& writer, Block& block) {
+        auto id = DORIS_TRY(writer.allocate_segment_id());
+        int64_t bytes = 0;
+        RETURN_IF_ERROR(writer.flush_memtable(&block, id, &bytes));
+        return static_cast<BetaRowsetWriter&>(writer)._wait_flying_segcompaction();
+    }
+
+    static void expect_variant_json(const std::string& value, const std::string& expected) {
+        rapidjson::Document actual_doc;
+        rapidjson::Document expected_doc;
+        actual_doc.Parse(value.c_str());
+        expected_doc.Parse(expected.c_str());
+        ASSERT_FALSE(actual_doc.HasParseError()) << value;
+        ASSERT_FALSE(expected_doc.HasParseError());
+        EXPECT_TRUE(actual_doc == expected_doc) << value;
+    }
+
+    static void check_sequence_map_winners(const RowsetWriterContext& ctx,
+                                           const RowsetSharedPtr& rowset) {
+        RowsetReaderSharedPtr rs_reader;
+        ASSERT_EQ(Status::OK(), rowset->create_reader(&rs_reader));
+        TabletReadSource source;
+        source.rs_splits.emplace_back(std::move(rs_reader));
+        source.fill_delete_predicates();
+        TabletReader::ReaderParams params;
+        params.tablet = ctx.tablet;
+        params.tablet_schema = ctx.tablet_schema;
+        params.version = Version(0, rowset->end_version());
+        params.set_read_source(std::move(source));
+        params.read_schema = std::make_shared<ReadSchema>(ctx.tablet_schema->columns());
+        BlockReader reader;
+        ASSERT_EQ(Status::OK(), reader.init(params));
+        bool eof = false;
+        auto block = params.read_schema->create_read_block();
+        ASSERT_EQ(Status::OK(), reader.next_block_with_aggregation(&block, &eof));
+        ASSERT_EQ(1, block.rows());
+        while (!eof) {
+            auto next = params.read_schema->create_read_block();
+            ASSERT_EQ(Status::OK(), reader.next_block_with_aggregation(&next, &eof));
+            ASSERT_EQ(0, next.rows());
+        }
+        EXPECT_EQ(1, block.get_by_position(0).column->get_int(0));
+        const auto& value = block.get_by_position(1);
+        expect_variant_json(value.type->to_string(*value.column, 0), R"({"a":1})");
+        EXPECT_EQ(10, block.get_by_position(2).column->get_int(0));
+        EXPECT_EQ(200, block.get_by_position(3).column->get_int(0));
+        EXPECT_EQ(10, block.get_by_position(4).column->get_int(0));
     }
 
     // (c1, stringified value) for every row, ordered by c1.
@@ -1318,6 +1397,97 @@ DORIS_TEST_SUITE_CONFIG(SegCompactionTest) {
 
 TEST_F(SegCompactionTest, VariantThenRead) {
     compact_variant_and_read({});
+}
+
+TEST_F(SegCompactionTest, VariantReplaceIfNotNull) {
+    test::set_config(config::segcompaction_batch_size, 3);
+    auto schema = create_variant_tablet_schema(true);
+    TabletSchemaPB pb;
+    schema->to_schema_pb(&pb);
+    pb.set_keys_type(AGG_KEYS);
+    pb.mutable_column(1)->set_aggregation("REPLACE_IF_NOT_NULL");
+    schema->init_from_pb(pb);
+
+    RowsetWriterContext ctx;
+    create_rowset_writer_context(schema, &ctx);
+    ctx.write_type = DataWriteType::TYPE_DIRECT;
+    auto result = RowsetFactory::create_rowset_writer(*l_engine, ctx, false);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    auto writer = std::move(result).value();
+    auto flush = [&](int32_t first_key, const std::vector<std::string>& documents,
+                     bool last_is_null) {
+        auto block = schema->create_storage_block();
+        {
+            auto guard = block.mutate_columns_scoped();
+            auto& columns = guard.mutable_columns();
+            auto& keys = assert_cast<ColumnInt32&>(*columns[0]);
+            auto& values = assert_cast<ColumnNullable&>(*columns[1]);
+            for (size_t i = 0; i < documents.size(); ++i) {
+                keys.insert_value(first_key++);
+            }
+            VariantUtil::insert_json_rows(assert_cast<ColumnVariantV2&>(values.get_nested_column()),
+                                          documents);
+            values.get_null_map_data().resize_fill(documents.size(), 0);
+            values.get_null_map_data().back() = last_is_null;
+        }
+        return flush_variant_segment(*writer, block);
+    };
+
+    // Key 1 replaces the entire document. Key 2 keeps the old value across a SQL NULL.
+    ASSERT_EQ(Status::OK(), flush(1, {R"({"a":1})", R"({"a":3})"}, false));
+    ASSERT_EQ(Status::OK(), flush(1, {R"({"b":2})", "{}"}, true));
+    // The selector leaves the newest segment out of the compaction batch.
+    ASSERT_EQ(Status::OK(), flush(3, {R"({"a":4})"}, false));
+
+    RowsetSharedPtr rowset;
+    ASSERT_EQ(Status::OK(), writer->build(rowset));
+    ASSERT_EQ(2, rowset->num_segments());
+    std::vector<std::pair<int32_t, std::string>> rows;
+    ASSERT_NO_FATAL_FAILURE(read_all_rows(rowset, schema, &rows));
+    const std::vector<std::string> expected = {R"({"b":2})", R"({"a":3})", R"({"a":4})"};
+    ASSERT_EQ(expected.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(static_cast<int32_t>(i + 1), rows[i].first);
+        expect_variant_json(rows[i].second, expected[i]);
+    }
+}
+
+TEST_F(SegCompactionTest, VariantSequenceMapKeepsIndependentWinners) {
+    test::set_config(config::segcompaction_batch_size, 3);
+    auto schema = create_variant_sequence_map_schema();
+    ASSERT_TRUE(schema->has_seq_map());
+    RowsetWriterContext ctx;
+    create_rowset_writer_context(schema, &ctx);
+    ctx.write_type = DataWriteType::TYPE_DIRECT;
+    ctx.segments_overlap = OVERLAPPING;
+    auto result = RowsetFactory::create_rowset_writer(*l_engine, ctx, false);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    auto writer = std::move(result).value();
+    auto flush = [&](const std::string& v, int s1, int w, int s2) {
+        auto block = schema->create_storage_block();
+        {
+            auto guard = block.mutate_columns_scoped();
+            auto& columns = guard.mutable_columns();
+            assert_cast<ColumnInt32&>(*columns[0]).insert_value(1);
+            auto& values = assert_cast<ColumnNullable&>(*columns[1]);
+            VariantUtil::insert_json_rows(assert_cast<ColumnVariantV2&>(values.get_nested_column()),
+                                          {v});
+            values.get_null_map_data().push_back(0);
+            assert_cast<ColumnInt32&>(*columns[2]).insert_value(s1);
+            assert_cast<ColumnInt32&>(*columns[3]).insert_value(w);
+            assert_cast<ColumnInt32&>(*columns[4]).insert_value(s2);
+        }
+        return flush_variant_segment(*writer, block);
+    };
+    // The first two segments would be compacted together. Neither row wins both groups.
+    ASSERT_EQ(Status::OK(), flush(R"({"a":1})", 10, 100, 1));
+    ASSERT_EQ(Status::OK(), flush(R"({"a":2})", 1, 200, 10));
+    ASSERT_EQ(Status::OK(), flush(R"({"a":3})", 0, 300, 0));
+    RowsetSharedPtr rowset;
+    ASSERT_EQ(Status::OK(), writer->build(rowset));
+    ASSERT_EQ(3, rowset->num_segments());
+
+    check_sequence_map_winners(ctx, rowset);
 }
 
 TEST_F(SegCompactionTest, VariantMowBitmapBeforeMerge) {
