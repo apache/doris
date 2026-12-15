@@ -588,6 +588,14 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
     }
 
     @Test
+    public void testStreamingCountReducesBeforeFragmentExchange() throws Exception {
+        setupLocalShuffleSession(null);
+        assertPlanShape(
+                "select k2, count(*) from test.t1 group by k2",
+                anyTree(agg(localExchange(PT, olapScan("t1")))));
+    }
+
+    @Test
     public void testStreamingAggHashShuffleUsesGroupingExprs() throws Exception {
         // Regression for: FE-planned LE(LOCAL_HASH) under a streaming partial agg used
         // the child's table distribution (e.g. `k1`) instead of the grouping keys
@@ -604,9 +612,8 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
         // exchange (and thus a two-phase aggregation): the streaming partial agg lives
         // in the lower fragment, with an FE-inserted LE(LOCAL_HASH) below it.  The fix
         // makes that LE carry [k2] (the grouping key) rather than [k1] (the child
-        // table distribution).  The pooling scan is serial, so the streaming agg keeps
-        // that LE even with enable_local_exchange_before_streaming_agg=false.
-        setupLocalShuffleSession(null);
+        // table distribution). Explicitly request the hash exchange to check its key.
+        setupLocalShuffleSession(sv -> sv.enableLocalExchangeBeforeStreamingAgg = true);
         assertPlanShape(
                 "select k2, count(*) from test.t1 group by k2",
                 anyTree(
