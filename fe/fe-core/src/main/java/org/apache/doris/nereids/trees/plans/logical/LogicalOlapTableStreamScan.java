@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.plans.PreAggStatus;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.ScoreRangeInfo;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
 
@@ -57,7 +58,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -98,7 +98,8 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
                                       List<String> hints, Map<Pair<Long, String>, Slot> cacheSlotWithSlotName,
                                       Optional<List<Slot>> cachedOutput, Optional<TableSample> tableSample,
                                       boolean directMvScan,
-                                      Map<String, Set<List<String>>> colToSubPathsMap, List<Long> specifiedTabletIds,
+                                      Map<String, Map<List<String>, DataType>> colToSubPathsMap,
+                                      List<Long> specifiedTabletIds,
                                       Collection<Slot> operativeSlots, List<NamedExpression> virtualColumns,
                                       List<OrderKey> scoreOrderKeys, Optional<Long> scoreLimit,
                                       Optional<ScoreRangeInfo> scoreRangeInfo,
@@ -188,11 +189,15 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
             });
             slots.add(slot);
             if (colToSubPathsMap.containsKey(key.getValue())) {
-                for (List<String> subPath : colToSubPathsMap.get(key.getValue())) {
+                for (Map.Entry<List<String>, DataType> subPathEntry
+                        : colToSubPathsMap.get(key.getValue()).entrySet()) {
+                    List<String> subPath = subPathEntry.getKey();
                     if (!subPath.isEmpty()) {
-                        SlotReference slotReference = SlotReference.fromColumn(
-                                exprIdGenerator.getNextId(), table, baseSchema.get(i), qualified()
-                        ).withSubPath(subPath);
+                        SlotReference base = SlotReference.fromColumn(
+                                exprIdGenerator.getNextId(), table, baseSchema.get(i), qualified());
+                        SlotReference slotReference = subPathEntry.getValue() != null
+                                ? base.withSubPath(subPath, subPathEntry.getValue())
+                                : base.withSubPath(subPath);
                         slots.add(slotReference);
                         subPathToSlotMap.computeIfAbsent(slot, k -> Maps.newHashMap())
                                 .put(subPath, slotReference);
@@ -388,7 +393,8 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
      * constructor
      */
     @Override
-    public LogicalOlapTableStreamScan withColToSubPathsMap(Map<String, Set<List<String>>> colToSubPathsMap) {
+    public LogicalOlapTableStreamScan withColToSubPathsMap(
+            Map<String, Map<List<String>, DataType>> colToSubPathsMap) {
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
                         Optional.empty(), Optional.empty(),

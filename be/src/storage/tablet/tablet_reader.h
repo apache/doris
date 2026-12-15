@@ -148,9 +148,6 @@ public:
 
         std::vector<std::shared_ptr<ColumnPredicate>> predicates;
         std::vector<RowsetMetaSharedPtr> delete_predicates;
-        // slots that cast may be eliminated in storage layer
-        std::map<std::string, DataTypePtr> target_cast_type_for_variants;
-
         std::map<int32_t, TColumnAccessPaths> all_access_paths;
         std::map<int32_t, TColumnAccessPaths> predicate_access_paths;
 

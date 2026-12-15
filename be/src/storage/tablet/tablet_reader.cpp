@@ -240,7 +240,6 @@ Status TabletReader::_init_params(const ReaderParams& read_params) {
                                             _tablet->tablet_id(), CHANGELOG_TSO_COL);
     }
     _reader_context.runtime_state = read_params.runtime_state;
-    _reader_context.target_cast_type_for_variants = read_params.target_cast_type_for_variants;
 
     Status res = _init_delete_condition(read_params);
     if (!res.ok()) {

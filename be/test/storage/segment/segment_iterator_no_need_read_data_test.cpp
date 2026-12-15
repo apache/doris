@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "common/object_pool.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_variant.h"
 #include "exec/common/variant_util.h"
 #include "gtest/gtest.h"
+#include "runtime/descriptor_helper.h"
+#include "runtime/descriptors.h"
 #include "storage/segment/mock/mock_segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/tablet/tablet_schema.h"
@@ -42,10 +45,30 @@ TEST(SegmentIteratorNoNeedReadDataTest, extracted_variant_count_on_index) {
     auto tablet_schema = std::make_shared<TabletSchema>();
     tablet_schema->init_from_pb(schema_pb);
 
-    const PathInData path("data", std::vector<std::string> {"items", "content"});
-    TabletColumn subcol = variant_util::get_column_by_type(
-            make_nullable(std::make_shared<DataTypeVariant>(3)), path.get_path(),
-            variant_util::ExtraInfo {.parent_unique_id = 1, .path_info = path});
+    TSlotDescriptor slot = TSlotDescriptorBuilder()
+                                   .type(TYPE_INT)
+                                   .nullable(true)
+                                   .column_name("data.items.content")
+                                   .column_pos(0)
+                                   .build();
+    slot.__set_col_unique_id(1);
+    slot.__set_column_paths({"items", "content"});
+    TDescriptorTableBuilder thrift_desc_builder;
+    TTupleDescriptorBuilder().add_slot(slot).build(&thrift_desc_builder);
+    ObjectPool object_pool;
+    DescriptorTbl* descriptor_table = nullptr;
+    ASSERT_TRUE(
+            DescriptorTbl::create(&object_pool, thrift_desc_builder.desc_tbl(), &descriptor_table)
+                    .ok());
+    const SlotDescriptor* slot_descriptor = descriptor_table->get_slot_descriptor(0);
+    ASSERT_NE(slot_descriptor, nullptr);
+
+    TabletColumn subcol = TabletColumn::create_materialized_variant_column(
+            tablet_schema->column_by_uid(1), *slot_descriptor);
+    EXPECT_EQ(subcol.type(), FieldType::OLAP_FIELD_TYPE_INT);
+    EXPECT_TRUE(subcol.is_nullable());
+    EXPECT_EQ(subcol.get_vec_type()->get_primitive_type(), TYPE_INT);
+    EXPECT_EQ(subcol.variant_max_subcolumns_count(), 3);
     tablet_schema->append_column(subcol, TabletSchema::ColumnType::VARIANT);
 
     const ColumnId subcol_cid = tablet_schema->field_index(*subcol.path_info_ptr());

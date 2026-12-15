@@ -41,7 +41,6 @@ import org.apache.doris.nereids.types.NestedColumnPrunable;
 import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
-import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableList;
@@ -159,6 +158,11 @@ public class NestedColumnPruning implements CustomRewriter {
         return false;
     }
 
+    private static boolean isVariantOrSubPathSlot(Slot slot) {
+        return slot.getDataType().isVariantType()
+                || (slot instanceof SlotReference && ((SlotReference) slot).hasSubColPath());
+    }
+
     private static boolean containsVariant(Plan plan) {
         AtomicBoolean hasVariant = new AtomicBoolean(false);
         plan.foreachUp(node -> {
@@ -169,7 +173,7 @@ public class NestedColumnPruning implements CustomRewriter {
             for (Expression expression : current.getExpressions()) {
                 if (expression.getDataType().isVariantType()
                         || expression.getInputSlots().stream()
-                                .anyMatch(slot -> slot.getDataType().isVariantType())) {
+                                .anyMatch(NestedColumnPruning::isVariantOrSubPathSlot)) {
                     hasVariant.set(true);
                     return;
                 }
@@ -232,7 +236,7 @@ public class NestedColumnPruning implements CustomRewriter {
         for (Entry<Slot, List<CollectAccessPathResult>> kv : slotToAccessPaths.entrySet()) {
             Slot slot = kv.getKey();
             List<CollectAccessPathResult> collectAccessPathResults = kv.getValue();
-            if (slot.getDataType() instanceof VariantType) {
+            if (isVariantOrSubPathSlot(slot)) {
                 variantSlots.put(slot, slot.getDataType());
                 for (CollectAccessPathResult collectAccessPathResult : collectAccessPathResults) {
                     List<String> path = collectAccessPathResult.getPath();

@@ -54,12 +54,14 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/string_ref.h"
 #include "core/typeid_cast.h"
 #include "core/types.h"
+#include "exec/common/variant_util.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
 #include "exprs/vexpr.h"
@@ -124,6 +126,43 @@
 namespace doris {
 using namespace ErrorCode;
 namespace segment_v2 {
+
+namespace {
+
+// Walks one column's page zone maps and keeps the pages `judge` does not rule out. Rows below
+// `min_rowid` are never kept. Column predicates and pushed-down expressions both come through
+// here; they differ only in what `judge` does with a zone map.
+// Leaves `row_ranges` untouched when the column has no zone map, so callers seed it with the
+// rows they would read otherwise. `judge` gets each decoded zone map as an rvalue, so a consumer
+// that keeps it can take it without copying the bounds.
+template <typename Judge>
+Status prune_pages_by_zone_map(ColumnIterator* column_iterator, rowid_t min_rowid, Judge&& judge,
+                               RowRanges* row_ranges) {
+    DORIS_CHECK(column_iterator != nullptr && row_ranges != nullptr);
+    size_t num_zones = 0;
+    RETURN_IF_ERROR(column_iterator->get_page_zone_map_count(&num_zones));
+    if (num_zones == 0) {
+        return Status::OK();
+    }
+
+    RowRanges kept;
+    for (size_t i = 0; i < num_zones; ++i) {
+        RowRange page_range;
+        ZoneMap zone_map;
+        RETURN_IF_ERROR(column_iterator->get_page_zone_map(i, &page_range, &zone_map));
+        if (!page_range.is_valid() || page_range.to() <= min_rowid) {
+            continue;
+        }
+        if (judge(std::move(zone_map)) == ZoneMapFilterResult::kNoMatch) {
+            continue;
+        }
+        kept.add(RowRange(std::max<int64_t>(page_range.from(), min_rowid), page_range.to()));
+    }
+    *row_ranges = std::move(kept);
+    return Status::OK();
+}
+
+} // namespace
 
 class ScopedColumnIteratorReadPhase {
 public:
@@ -412,10 +451,6 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     _col_predicates.clear();
 
     for (const auto& predicate : opts.column_predicates) {
-        if (!_segment->can_apply_predicate_safely(predicate->column_id(), *_schema,
-                                                  _opts.target_cast_type_for_variants, _opts)) {
-            continue;
-        }
         _col_predicates.emplace_back(predicate);
         if (auto shared = std::dynamic_pointer_cast<SharedPredicate>(predicate)) {
             const auto version = shared->version();
@@ -449,7 +484,12 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     auto storage_format = _segment->_tablet_schema->get_inverted_index_storage_format();
     for (size_t i = 0; i < _schema->num_read_columns(); ++i) {
         const TabletColumn* col = _schema->column(i);
-        auto storage_type = _segment->get_data_type_of(*col, _schema->data_type(i), _opts);
+        // This must be what the segment actually stores, not what the ReadSchema asks for.
+        // _lazy_init() compares against it to tell whether the column is read through
+        // CastColumnIterator, which produces a canonical column that cannot be allocated as a
+        // dictionary-encoded predicate column.
+        DataTypePtr storage_type = _segment->get_data_type_of(*col, _schema->data_type(i), _opts);
+        DORIS_CHECK(storage_type != nullptr);
         // Currently, when writing a lucene index, the field of the document is column_name, and the column name is
         // bound to the index field. Since version 1.2, the data file storage has been changed from column_name to
         // column_unique_id, allowing the column name to be changed. Due to current limitations, previous inverted
@@ -476,6 +516,7 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
             _variant_sparse_column_cache.emplace(uid, std::make_unique<PathToBinaryColumnCache>());
         }
     }
+    _index_storage_name_and_type = _storage_name_and_type;
 
     RETURN_IF_ERROR(init_iterators());
 
@@ -606,8 +647,12 @@ Status SegmentIterator::_lazy_init(Block* block) {
     for (size_t i = 0; i < _schema->num_read_columns(); i++) {
         if (_column_states[i].has_predicate()) {
             RETURN_IF_CATCH_EXCEPTION(
+                    // The iterator always materializes the ReadSchema type. It just cannot always
+                    // materialize it dictionary encoded: reading through CastColumnIterator
+                    // produces a canonical column, and ColumnDictionary rejects insert_range_from.
                     _current_columns[i] = ReadSchema::get_predicate_column_ptr(
-                            _storage_name_and_type[i].second, _opts.io_ctx.reader_type));
+                            _schema->data_type(i), _opts.io_ctx.reader_type,
+                            _schema->data_type(i)->equals(*_storage_name_and_type[i].second)));
             _current_columns[i]->set_rowset_segment_id({_segment->rowset_id(), _segment->id()});
             _current_columns[i]->reserve(nrows_reserve_limit);
         }
@@ -830,6 +875,7 @@ Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_ra
     if (key_schema == nullptr) {
         return Status::OK();
     }
+
     if (!_seek_schema) {
         _seek_schema = std::make_unique<ReadSchema>(*key_schema);
     } else {
@@ -1301,13 +1347,13 @@ Status SegmentIterator::_update_topn_runtime_filter_ranges() {
         }
         const auto snapshot = filter.predicate->snapshot();
         DCHECK(snapshot.predicate != nullptr);
-        AndBlockColumnPredicate predicate;
-        predicate.add_column_predicate(
-                SingleColumnBlockPredicate::create_unique(snapshot.predicate));
         RowRanges ranges = RowRanges::create_single(num_rows());
-        RETURN_IF_ERROR(
-                _column_iterators[filter.predicate->column_id()]->get_row_ranges_by_zone_map(
-                        &predicate, nullptr, &ranges));
+        RETURN_IF_ERROR(prune_pages_by_zone_map(
+                _column_iterators[filter.predicate->column_id()].get(), 0,
+                [&](const ZoneMap& zone_map) {
+                    return snapshot.predicate->evaluate_zonemap_filter(zone_map);
+                },
+                &ranges));
         remaining &= RowRanges::ranges_to_roaring(ranges);
         filter.applied_version = snapshot.version;
         filter.last_update_rows = _topn_rows_read;
@@ -1339,8 +1385,8 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
         if (_opts.io_ctx.reader_type == ReaderType::READER_QUERY) {
             RowRanges dict_row_ranges = RowRanges::create_single(num_rows());
             for (auto cid : cids) {
-                if (!_segment->can_apply_predicate_safely(
-                            cid, *_schema, _opts.target_cast_type_for_variants, _opts)) {
+                if (!_segment->can_apply_predicate_safely(cid, *_schema, _opts,
+                                                          _storage_name_and_type[cid].second)) {
                     continue;
                 }
                 DCHECK(_opts.col_id_to_predicates.count(cid) > 0);
@@ -1370,8 +1416,8 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
         RowRanges bf_row_ranges = RowRanges::create_single(num_rows());
         for (auto& cid : cids) {
             DCHECK(_opts.col_id_to_predicates.count(cid) > 0);
-            if (!_segment->can_apply_predicate_safely(cid, *_schema,
-                                                      _opts.target_cast_type_for_variants, _opts)) {
+            if (!_segment->can_apply_predicate_safely(cid, *_schema, _opts,
+                                                      _storage_name_and_type[cid].second)) {
                 continue;
             }
             // get row ranges by bf index of this column,
@@ -1392,22 +1438,37 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
         // second filter data by zone map
         for (const auto& cid : cids) {
             DCHECK(_opts.col_id_to_predicates.count(cid) > 0);
-            if (!_segment->can_apply_predicate_safely(cid, *_schema,
-                                                      _opts.target_cast_type_for_variants, _opts)) {
-                continue;
-            }
-            // do not check zonemap if predicate does not support zonemap
-            if (!_opts.col_id_to_predicates.at(cid)->support_zonemap()) {
+            // A query side the zone map cannot read (LIKE, bloom filter) answers kMayMatch, but a
+            // delete condition on the same column can still prove a whole page deleted.
+            if (!_opts.col_id_to_predicates.at(cid)->support_zonemap() &&
+                _opts.del_predicates_for_zone_map.count(cid) == 0) {
                 VLOG_DEBUG << "skip zonemap for column " << cid;
                 continue;
             }
             // get row ranges by zone map of this column,
             RowRanges column_row_ranges = RowRanges::create_single(num_rows());
-            RETURN_IF_ERROR(_column_iterators[cid]->get_row_ranges_by_zone_map(
-                    _opts.col_id_to_predicates.at(cid).get(),
-                    _opts.del_predicates_for_zone_map.count(cid) > 0
-                            ? &(_opts.del_predicates_for_zone_map.at(cid))
-                            : nullptr,
+            const auto* col_predicates = _opts.col_id_to_predicates.at(cid).get();
+            const auto* delete_predicates = _opts.del_predicates_for_zone_map.count(cid) > 0
+                                                    ? &(_opts.del_predicates_for_zone_map.at(cid))
+                                                    : nullptr;
+            RETURN_IF_ERROR(prune_pages_by_zone_map(
+                    _column_iterators[cid].get(), 0,
+                    [&](const ZoneMap& zone_map) {
+                        const auto result = col_predicates->evaluate_zonemap_filter(zone_map);
+                        if (result == ZoneMapFilterResult::kNoMatch ||
+                            delete_predicates == nullptr) {
+                            return result;
+                        }
+                        for (const auto& del_pred : *delete_predicates) {
+                            // A delete condition keeps the rows it does not match. Keeping no
+                            // row means the whole page is deleted, so skip it.
+                            if (del_pred->evaluate_zonemap_filter(zone_map) ==
+                                ZoneMapFilterResult::kNoMatch) {
+                                return ZoneMapFilterResult::kNoMatch;
+                            }
+                        }
+                        return result;
+                    },
                     &column_row_ranges));
             // intersect different columns's row ranges to get final row ranges by zone map
             RowRanges::ranges_intersection(zone_map_row_ranges, column_row_ranges,
@@ -1417,11 +1478,6 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
         pre_size = condition_row_ranges->count();
         RowRanges::ranges_intersection(*condition_row_ranges, zone_map_row_ranges,
                                        condition_row_ranges);
-
-        size_t pre_size2 = condition_row_ranges->count();
-        RowRanges::ranges_intersection(*condition_row_ranges, zone_map_row_ranges,
-                                       condition_row_ranges);
-        _opts.stats->rows_stats_rp_filtered += (pre_size2 - condition_row_ranges->count());
         _opts.stats->rows_stats_filtered += (pre_size - condition_row_ranges->count());
     }
 
@@ -1911,7 +1967,7 @@ Status SegmentIterator::_apply_inverted_index_on_column_predicate(
         bool need_remaining_after_evaluate = _column_has_fulltext_index(pred->column_id()) &&
                                              PredicateTypeTraits::is_equal_or_list(pred->type());
         Status res =
-                pred->evaluate(_storage_name_and_type[pred->column_id()],
+                pred->evaluate(_index_name_and_type(pred->column_id()),
                                _index_iterators[pred->column_id()].get(), num_rows(), &_row_bitmap);
         if (!res.ok()) {
             if (_downgrade_without_index(res, need_remaining_after_evaluate)) {
@@ -2021,6 +2077,13 @@ Status SegmentIterator::_apply_inverted_index() {
     std::vector<std::shared_ptr<ColumnPredicate>> remaining_predicates;
 
     for (auto pred : _col_predicates) {
+        if (!_segment->can_apply_predicate_safely(pred->column_id(), *_schema, _opts,
+                                                  _index_name_and_type(pred->column_id()).second)) {
+            // The predicate's requested type cannot be interpreted directly by this physical index
+            // encoding. Keep it for row-level evaluation on the materialized requested-type column.
+            remaining_predicates.emplace_back(pred);
+            continue;
+        }
         bool continue_apply = true;
         RETURN_IF_ERROR(_apply_inverted_index_on_column_predicate(pred, remaining_predicates,
                                                                   &continue_apply));
@@ -2174,9 +2237,8 @@ Status SegmentIterator::_init_index_iterators() {
     for (ColumnId cid = 0; cid < _schema->num_read_columns(); ++cid) {
         // Use segment’s own index_meta, for compatibility with future indexing needs to default to lowercase.
         if (_index_iterators[cid] == nullptr) {
-            // Scan-time Variant path placeholders in the read schema retain the Variant storage
-            // type. Use their parent unique id and path to locate the extracted column's
-            // inverted-index metadata.
+            // A materialized Variant sub-column may have a narrowed scalar or VARIANT type. Its
+            // parent uid and path locate the corresponding physical inverted-index metadata.
             const auto& column = *_schema->column(cid);
             std::vector<const TabletIndex*> inverted_indexs;
             // Keep shared_ptr alive to prevent use-after-free when accessing raw pointers
@@ -2246,12 +2308,40 @@ Status SegmentIterator::_init_index_iterators() {
             }
             if (_index_iterators[cid] != nullptr) {
                 _index_iterators[cid]->set_context(_index_query_context);
+                if (column.is_extracted_column() &&
+                    _index_storage_name_and_type[cid].second != nullptr &&
+                    remove_nullable(_index_storage_name_and_type[cid].second)
+                                    ->get_primitive_type() == PrimitiveType::TYPE_VARIANT) {
+                    TabletSchema::SubColumnInfo sub_column_info;
+                    const std::string relative_path =
+                            column.path_info_ptr()->copy_pop_front().get_path();
+                    if (variant_util::generate_sub_column_info(*_segment->_tablet_schema,
+                                                               column.parent_unique_id(),
+                                                               relative_path, &sub_column_info)) {
+                        DataTypePtr leaf_index_type = sub_column_info.column.get_vec_type();
+                        const PrimitiveType leaf_primitive =
+                                remove_nullable(leaf_index_type)->get_primitive_type();
+                        // When a predefined path also has shredded object children in the same
+                        // segment, the data path reads VARIANT (HIERARCHICAL) while the physical
+                        // index was built on the predefined typed leaf subcolumn. Object rows cast
+                        // to NULL for arrays and non-string scalars, matching the leaf index;
+                        // string/jsonb casts serialize objects to text, so keep row evaluation.
+                        if (!is_string_type(leaf_primitive) && leaf_primitive != TYPE_JSONB &&
+                            leaf_primitive != TYPE_VARIANT) {
+                            _index_storage_name_and_type[cid].second = std::move(leaf_index_type);
+                        }
+                    }
+                }
             }
         }
     }
 
     // Ann index iterators
     for (ColumnId cid = 0; cid < _schema->num_read_columns(); ++cid) {
+        if (!_segment->can_apply_predicate_safely(cid, *_schema, _opts,
+                                                  _index_name_and_type(cid).second)) {
+            continue;
+        }
         if (_index_iterators[cid] == nullptr) {
             const auto& column = *_schema->column(cid);
             const auto* index_meta = _segment->_tablet_schema->ann_index(column);
@@ -2557,12 +2647,9 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
 
 bool SegmentIterator::_can_evaluated_by_vectorized(std::shared_ptr<ColumnPredicate> predicate) {
     auto cid = predicate->column_id();
+    // A predicate only reaches the storage layer for a scalar slot type (see
+    // init_slot_value_range), so this is never a VARIANT column.
     FieldType field_type = _schema->column(cid)->type();
-    if (field_type == FieldType::OLAP_FIELD_TYPE_VARIANT) {
-        // Use variant cast dst type
-        field_type = _opts.target_cast_type_for_variants[_schema->column(cid)->name()]
-                             ->get_storage_field_type();
-    }
     switch (predicate->type()) {
     case PredicateType::EQ:
     case PredicateType::NE:
@@ -2639,8 +2726,6 @@ Status SegmentIterator::_init_current_block(Block* block,
             continue;
         }
 
-        const auto& file_column_type = _storage_name_and_type[i].second;
-        const auto& expected_type = _schema->data_type(i);
         if (_column_states[i].has_predicate()) {
             if (current_columns[i].get() == nullptr) {
                 return Status::InternalError("SegmentIterator meet invalid column, id={}, name={}",
@@ -2650,24 +2735,10 @@ Status SegmentIterator::_init_current_block(Block* block,
             continue;
         }
 
-        if (!file_column_type->equals(*expected_type)) {
-            // The column iterator writes a different type from the read-schema type, so
-            // materialize into an intermediate column and convert it after reading.
-            VLOG_DEBUG << fmt::format(
-                    "Recreate column with expected type {}, materialization type {}, col_name {}, "
-                    "col_path {}",
-                    block->get_by_position(i).type->get_name(), file_column_type->get_name(),
-                    column_desc->name(),
-                    column_desc->path_info_ptr() == nullptr
-                            ? ""
-                            : column_desc->path_info_ptr()->get_path());
-            // TODO reuse
-            current_columns[i] = file_column_type->create_column();
-            current_columns[i]->reserve(nrows_read_limit);
-        } else {
-            current_columns[i] = std::move(*block->get_by_position(i).column).mutate();
-            current_columns[i]->reserve(nrows_read_limit);
-        }
+        // Every non-predicate iterator materializes the ReadSchema type, so it can write directly
+        // into the output block column.
+        current_columns[i] = std::move(*block->get_by_position(i).column).mutate();
+        current_columns[i]->reserve(nrows_read_limit);
     }
 
     for (const auto& entry : _virtual_column_exprs) {
@@ -2682,7 +2753,6 @@ Status SegmentIterator::_init_current_block(Block* block,
 Status SegmentIterator::_output_columns_to_block(Block* block) {
     SCOPED_RAW_TIMER(&_opts.stats->output_col_ns);
     VLOG_DEBUG << fmt::format("Output columns, ordinals: [{}]", fmt::join(_output_ordinals, ","));
-    RETURN_IF_ERROR(_convert_to_expected_type(_output_ordinals));
     for (auto cid : _output_ordinals) {
         DCHECK_LT(cid, _schema->num_block_columns());
         bool column_in_block_is_nothing =
@@ -3170,36 +3240,6 @@ Status SegmentIterator::next_batch(Block* block) {
     return status;
 }
 
-Status SegmentIterator::_convert_column_to_expected_type(ColumnId column_id) {
-    if (!_current_columns[column_id] || _column_states[column_id].has_predicate()) {
-        return Status::OK();
-    }
-    const TabletColumn* column_desc = _schema->column(column_id);
-    const auto& expected_type = _schema->data_type(column_id);
-    const auto& file_column_type = _storage_name_and_type[column_id].second;
-    if (!file_column_type->equals(*expected_type)) {
-        ColumnPtr expected;
-        ColumnPtr original = _current_columns[column_id]->assert_mutable()->get_ptr();
-        RETURN_IF_ERROR(variant_util::cast_column({original, file_column_type, ""}, expected_type,
-                                                  &expected));
-        _current_columns[column_id] = expected->assert_mutable();
-        VLOG_DEBUG << fmt::format("Convert {} from materialization type {} to {}, num_rows {}",
-                                  column_desc->path_info_ptr() == nullptr
-                                          ? ""
-                                          : column_desc->path_info_ptr()->get_path(),
-                                  file_column_type->get_name(), expected_type->get_name(),
-                                  _current_columns[column_id]->size());
-    }
-    return Status::OK();
-}
-
-Status SegmentIterator::_convert_to_expected_type(const std::vector<ColumnId>& ordinals) {
-    for (ColumnId ordinal : ordinals) {
-        RETURN_IF_ERROR(_convert_column_to_expected_type(ordinal));
-    }
-    return Status::OK();
-}
-
 Status SegmentIterator::copy_column_data_by_selector(IColumn* input_col_ptr,
                                                      MutableColumnPtr& output_col,
                                                      uint16_t* sel_rowid_idx, uint16_t select_size,
@@ -3375,7 +3415,6 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
 }
 
 Status SegmentIterator::_process_columns(const std::vector<ColumnId>& ordinals, Block* block) {
-    RETURN_IF_ERROR(_convert_to_expected_type(ordinals));
     for (auto cid : ordinals) {
         DCHECK_LT(cid, _schema->num_block_columns());
         block->replace_by_position(cid, std::move(_current_columns[cid]));
@@ -3433,10 +3472,6 @@ Status SegmentIterator::_check_output_block(Block* block) {
 
 Status SegmentIterator::_process_eof(Block* block) {
     DCHECK_EQ(block->columns(), _schema->num_block_columns());
-    // Convert all current Block columns to the exact read-schema types.
-    for (ColumnId column_id = 0; column_id < _schema->num_block_columns(); ++column_id) {
-        RETURN_IF_ERROR(_convert_column_to_expected_type(column_id));
-    }
     for (size_t i = 0; i < block->columns(); i++) {
         if (!_column_states[i].has_predicate()) {
             block->replace_by_position(i, std::move(_current_columns[i]));
@@ -3640,9 +3675,12 @@ Status SegmentIterator::_construct_compound_expr_context() {
             .io_ctx = _opts.io_ctx,
             .file_read_ahead = _opts.file_read_ahead,
     };
+    const auto& index_storage_types = _index_storage_name_and_type.empty()
+                                              ? _storage_name_and_type
+                                              : _index_storage_name_and_type;
     auto inverted_index_context = std::make_shared<IndexExecContext>(
-            _index_iterators, _storage_name_and_type, _common_expr_index_exec_status,
-            _score_runtime, _segment.get(), iter_opts, _schema);
+            _index_iterators, index_storage_types, _common_expr_index_exec_status, _score_runtime,
+            _segment.get(), iter_opts, _schema);
     inverted_index_context->set_index_query_context(_index_query_context);
     for (const auto& expr_ctx : _opts.common_expr_ctxs_push_down) {
         VExprContextSPtr context;
@@ -3686,21 +3724,13 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
         return Status::OK();
     }
 
-    ColumnIteratorOptions iter_opts {
-            .use_page_cache = _opts.use_page_cache,
-            .file_reader = _file_reader.get(),
-            .stats = _opts.stats,
-            .io_ctx = _opts.io_ctx,
-            .file_read_ahead = _opts.file_read_ahead,
-    };
     for (const auto& [slot_index, slot_conjuncts] : ctxs_by_slot) {
         DORIS_CHECK_LT(cast_set<size_t>(slot_index), _schema->num_block_columns());
         const auto cid = cast_set<ColumnId>(slot_index);
-        if (!_segment->can_apply_predicate_safely(cid, *_schema,
-                                                  _opts.target_cast_type_for_variants, _opts)) {
+        const auto* tablet_column = _schema->column(cid);
+        if (tablet_column == nullptr) {
             continue;
         }
-        const auto* tablet_column = _schema->column(cid);
         std::shared_ptr<ColumnReader> reader;
         Status st = _segment->get_column_reader_for_pruning(*tablet_column, _opts, &reader);
         if (st.is<ErrorCode::NOT_FOUND>()) {
@@ -3713,38 +3743,34 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
         if (!reader->has_zone_map()) {
             continue;
         }
-        const std::vector<ZoneMapPB>* page_zone_maps = nullptr;
-        RETURN_IF_ERROR(reader->get_page_zone_maps(iter_opts, &page_zone_maps));
-        if (page_zone_maps == nullptr || page_zone_maps->empty()) {
+        const DataTypePtr& target_type = _schema->data_type(cid);
+        if (target_type == nullptr) {
             continue;
         }
-        auto data_type = _segment->get_data_type_of(*tablet_column, _schema->data_type(cid), _opts);
 
-        RowRanges column_ranges;
         ZoneMapEvalStats page_stats;
-        for (uint32_t page_index = 0; page_index < page_zone_maps->size(); ++page_index) {
-            RowRange page_range;
-            RETURN_IF_ERROR(reader->get_row_range_for_page(page_index, iter_opts, &page_range));
-            if (!page_range.is_valid() || page_range.to() <= min_rowid) {
-                continue;
-            }
-            ZoneMapEvalContext ctx;
-            ZoneMapEvalContext::SlotZoneMap slot_zone_map;
-            slot_zone_map.data_type = data_type;
-            ZoneMap zone_map;
-            RETURN_IF_ERROR(
-                    ZoneMap::from_proto((*page_zone_maps)[page_index], data_type, zone_map));
-            slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(zone_map));
-            ctx.slots.emplace(slot_index, std::move(slot_zone_map));
-            const auto result = VExprContext::evaluate_zonemap_filter(slot_conjuncts, ctx);
-            page_stats.merge_page_eval_stats(ctx.stats);
-            if (result != ZoneMapFilterResult::kNoMatch) {
-                column_ranges.add(
-                        RowRange(std::max<int64_t>(page_range.from(), min_rowid), page_range.to()));
-            } else {
-                ++_opts.stats->expr_zonemap_filtered_pages;
-            }
-        }
+        // One page proving a conjunct always true says nothing about the other pages, so nothing
+        // can be dropped here. Reused across pages so the walk does not allocate per page.
+        std::vector<bool> ignored_always_true;
+        RowRanges column_ranges = RowRanges::create_single(num_rows());
+        RETURN_IF_ERROR(prune_pages_by_zone_map(
+                _column_iterators[cid].get(), min_rowid,
+                [&](ZoneMap&& zone_map) {
+                    ZoneMapEvalContext ctx;
+                    ctx.prune_only = true;
+                    ZoneMapEvalContext::SlotZoneMap slot_zone_map;
+                    slot_zone_map.data_type = target_type;
+                    slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(zone_map));
+                    ctx.slots.emplace(slot_index, std::move(slot_zone_map));
+                    const auto result = VExprContext::evaluate_zonemap_filter(slot_conjuncts, ctx,
+                                                                              &ignored_always_true);
+                    page_stats.merge_page_eval_stats(ctx.stats);
+                    if (result == ZoneMapFilterResult::kNoMatch) {
+                        ++_opts.stats->expr_zonemap_filtered_pages;
+                    }
+                    return result;
+                },
+                &column_ranges));
         page_stats.accumulate_to(_opts.stats);
         RowRanges::ranges_intersection(*row_ranges, column_ranges, row_ranges);
         if (row_ranges->is_empty()) {

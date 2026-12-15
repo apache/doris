@@ -223,7 +223,6 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     }
     _read_options.runtime_state = _read_context->runtime_state;
     _read_options.output_columns = _read_context->output_columns;
-    _read_options.target_cast_type_for_variants = _read_context->target_cast_type_for_variants;
 
     if (_read_context->condition_cache_digest) {
         for (const auto& key_range : _read_options.key_ranges) {

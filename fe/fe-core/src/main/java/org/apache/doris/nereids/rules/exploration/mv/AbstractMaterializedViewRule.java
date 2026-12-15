@@ -434,8 +434,8 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
                 // maybe virtual slot reference added automatically
                 materializationContext.recordFailReason(queryStructInfo,
                         "RewrittenPlan output logical properties is different with target group",
-                        () -> String.format("materialized view rule normalizeExpressions, output size between "
-                                        + "origin and rewritten plan is different, rewritten output is %s, "
+                        () -> String.format("materialized view rule normalizeExpressions, output size or data type "
+                                        + "between origin and rewritten plan is different, rewritten output is %s, "
                                         + "origin output is %s",
                                 rewrittenPlanOutput, queryPlan.getOutput()));
                 continue;

@@ -85,7 +85,6 @@ std::string describe_filter_stats(const IndexReadResult& result) {
         << " filtered_segments=" << result.stats.filtered_segment_number
         << " rows_inverted_index_filtered=" << result.stats.rows_inverted_index_filtered
         << " rows_stats_filtered=" << result.stats.rows_stats_filtered
-        << " rows_stats_rp_filtered=" << result.stats.rows_stats_rp_filtered
         << " rows_bf_filtered=" << result.stats.rows_bf_filtered
         << " segment_dict_filtered=" << result.stats.segment_dict_filtered
         << " rows_conditions_filtered=" << result.stats.rows_conditions_filtered;
@@ -1326,7 +1325,6 @@ Result<IndexReadResult> IndexStorageTestFixture::read_rowsets(
                             .ok());
         context.predicates = &predicates;
         context.stats = &result.stats;
-        context.target_cast_type_for_variants = options.target_cast_type_for_variants;
         context.all_access_paths = options.all_access_paths;
         context.predicate_access_paths = options.predicate_access_paths;
         context.common_expr_ctxs_push_down = options.common_expr_ctxs_push_down;

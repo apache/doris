@@ -40,6 +40,7 @@
 #include "core/block/block.h"
 #include "core/block/column_numbers.h"
 #include "core/block/column_with_type_and_name.h"
+#include "core/data_type/data_type_nullable.h"
 #include "exprs/function/match.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/vexpr_context.h"
@@ -172,6 +173,17 @@ Status VMatchPredicate::open(RuntimeState* state, VExprContext* context,
 void VMatchPredicate::close(VExprContext* context, FunctionContext::FunctionStateScope scope) {
     VExpr::close_function_context(context, scope, _function);
     VExpr::close(context, scope);
+}
+
+bool VMatchPredicate::can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
+                                                          const VSlotRef& slot_ref) const {
+    if (VExpr::can_evaluate_inverted_index_on_slot(storage_type, slot_ref)) {
+        return true;
+    }
+    // Root VARIANT columns have a dedicated values inverted index; subpaths do not.
+    return !slot_ref.has_subpath() &&
+           remove_nullable(storage_type)->get_primitive_type() == TYPE_VARIANT &&
+           remove_nullable(slot_ref.data_type())->get_primitive_type() == TYPE_VARIANT;
 }
 
 Status VMatchPredicate::evaluate_inverted_index(VExprContext* context, uint32_t segment_num_rows) {

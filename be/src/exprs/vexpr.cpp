@@ -40,6 +40,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_relation.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/string_ref.h"
@@ -77,6 +78,36 @@ namespace doris {
 
 class RowDescriptor;
 class RuntimeState;
+
+bool VExpr::can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
+                                                const VSlotRef& slot_ref) const {
+    DORIS_CHECK(storage_type != nullptr);
+    const DataTypePtr slot_type = slot_ref.data_type();
+    DORIS_CHECK(slot_type != nullptr);
+    const auto non_nullable_storage_type = remove_nullable(storage_type);
+    const auto storage_primitive_type = non_nullable_storage_type->get_primitive_type();
+
+    // A VARIANT value can be reconstructed from several physical sources; it is not a scalar
+    // inverted-index encoding that can be queried directly.
+    if (storage_primitive_type == TYPE_VARIANT) {
+        return false;
+    }
+    if (is_complex_type(storage_primitive_type)) {
+        if (storage_primitive_type != TYPE_ARRAY) {
+            return false;
+        }
+        const auto storage_element_type =
+                remove_nullable(assert_cast<const DataTypeArray*>(non_nullable_storage_type.get())
+                                        ->get_nested_type());
+        if (storage_element_type->get_primitive_type() == TYPE_VARIANT) {
+            return false;
+        }
+    }
+    // The index stores encoded values, so it stays valid exactly while the encoded values do:
+    // identical value types (CHAR/VARCHAR/STRING share one encoding and compare equal), with at
+    // most a widened nullable wrapper.
+    return classify_type_relation(storage_type, slot_type) <= TypeRelation::kNullableWidened;
+}
 
 ZoneMapFilterResult VExpr::evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const {
     return unsupported_zonemap_filter(ctx);
@@ -949,77 +980,25 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
     std::vector<IndexFieldNameAndTypePair> data_type_with_names;
     std::vector<int> column_ids;
     ColumnsWithTypeAndName arguments;
-    VExprSPtrs children_exprs;
 
     // Reserve space to avoid multiple reallocations
     const size_t estimated_size = get_num_children();
     iterators.reserve(estimated_size);
     data_type_with_names.reserve(estimated_size);
     column_ids.reserve(estimated_size);
-    children_exprs.reserve(estimated_size);
 
     auto index_context = context->get_index_context();
 
-    // if child is cast expr, we need to ensure target data type is the same with storage data type.
-    // or they are all string type
-    // and if data type is array, we need to get the nested data type to ensure that.
     for (const auto& child : children()) {
-        if (child->node_type() == TExprNodeType::CAST_EXPR) {
-            auto* cast_expr = assert_cast<VCastExpr*>(child.get());
-            DCHECK_EQ(cast_expr->get_num_children(), 1);
-            if (cast_expr->get_child(0)->is_slot_ref()) {
-                auto* column_slot_ref = assert_cast<VSlotRef*>(cast_expr->get_child(0).get());
-                auto column_id = column_slot_ref->column_id();
-                const auto* storage_name_type =
-                        context->get_index_context()->get_storage_name_and_type(column_id);
-                auto storage_type = remove_nullable(storage_name_type->second);
-                auto target_type = remove_nullable(cast_expr->get_target_type());
-                auto origin_primitive_type = storage_type->get_primitive_type();
-                auto target_primitive_type = target_type->get_primitive_type();
-                if (is_complex_type(storage_type->get_primitive_type())) {
-                    if (storage_type->get_primitive_type() == TYPE_ARRAY &&
-                        target_type->get_primitive_type() == TYPE_ARRAY) {
-                        auto nested_storage_type =
-                                (assert_cast<const DataTypeArray*>(storage_type.get()))
-                                        ->get_nested_type();
-                        origin_primitive_type = nested_storage_type->get_primitive_type();
-                        auto nested_target_type =
-                                (assert_cast<const DataTypeArray*>(target_type.get()))
-                                        ->get_nested_type();
-                        target_primitive_type = nested_target_type->get_primitive_type();
-                    } else {
-                        continue;
-                    }
-                }
-                if (origin_primitive_type != TYPE_VARIANT &&
-                    (storage_type->equals(*target_type) ||
-                     (is_string_type(target_primitive_type) &&
-                      is_string_type(origin_primitive_type)))) {
-                    children_exprs.emplace_back(expr_without_cast(child));
-                }
-            } else {
-                return Status::OK(); // for example: cast("abc") as ipv4 case
-            }
-        } else {
-            children_exprs.emplace_back(child);
-        }
-    }
-
-    if (children_exprs.empty()) {
-        return Status::OK(); // Early exit if no children to process
-    }
-
-    for (const auto& child : children_exprs) {
         if (child->is_slot_ref()) {
             auto* column_slot_ref = assert_cast<VSlotRef*>(child.get());
             auto column_id = column_slot_ref->column_id();
-            auto* iter = context->get_index_context()->get_inverted_index_iterator(column_id);
+            auto* iter = index_context->get_inverted_index_iterator(column_id);
             //column does not have inverted index
             if (iter == nullptr) {
                 continue;
             }
-            const auto* storage_name_type =
-                    context->get_index_context()->get_storage_name_and_type(column_id);
+            const auto* storage_name_type = index_context->get_storage_name_and_type(column_id);
             if (storage_name_type == nullptr) {
                 auto err_msg = fmt::format(
                         "storage_name_type cannot be found for column {} while in {} "
@@ -1027,6 +1006,12 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
                         column_id, expr_name());
                 LOG(ERROR) << err_msg;
                 return Status::InternalError(err_msg);
+            }
+            // A direct SlotRef already carries the FE-requested type. The expression decides
+            // whether this Segment's physical inverted index can serve it: by default the
+            // encodings must match; subclasses widen this for semantics-preserving cases.
+            if (!can_evaluate_inverted_index_on_slot(storage_name_type->second, *column_slot_ref)) {
+                return Status::OK();
             }
             iterators.emplace_back(iter);
             data_type_with_names.emplace_back(*storage_name_type);

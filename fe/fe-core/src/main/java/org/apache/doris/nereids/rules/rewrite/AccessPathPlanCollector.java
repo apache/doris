@@ -81,6 +81,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     private boolean shouldCollectAccessPath(Slot slot) {
         return slot.getDataType() instanceof NestedColumnPrunable
                 || slot.getDataType().isVariantType()
+                || (slot instanceof SlotReference && ((SlotReference) slot).hasSubColPath())
                 || slot.getDataType().isStringLikeType()
                 || slot.nullable();
     }

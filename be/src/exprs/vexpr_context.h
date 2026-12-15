@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -198,7 +199,8 @@ private:
     // A reference to a vector of unique pointers to index iterators.
     const std::vector<std::unique_ptr<segment_v2::IndexIterator>>& _index_iterators;
 
-    // A reference to a vector of storage name and type pairs related to schema.
+    // A reference to the current Segment's physical field names and types. The types describe the
+    // inner storage iterators, before any CastColumnIterator materializes the requested Slot type.
     const std::vector<IndexFieldNameAndTypePair>& _storage_name_and_type;
 
     // A map of expressions to their corresponding inverted index result bitmaps.
@@ -307,8 +309,14 @@ public:
     }
     const VExpr* approx_index_result_consumer() const { return _approx_index_result_consumer; }
 
+    // Conjuncts are ANDed, so one that matches nothing rules the zone out and the zone matches
+    // everything only when all of them do. `always_true` is resized to `conjuncts` and marks the
+    // ones the zone map proves true for every row, so the caller can drop them. Callers that
+    // cannot drop anything, such as a per-page walk where other pages still need the conjunct,
+    // pass a scratch vector and ignore it.
     [[nodiscard]] static ZoneMapFilterResult evaluate_zonemap_filter(
-            const VExprContextSPtrs& conjuncts, const ZoneMapEvalContext& ctx);
+            const VExprContextSPtrs& conjuncts, const ZoneMapEvalContext& ctx,
+            std::vector<bool>* always_true);
     [[nodiscard]] static ZoneMapFilterResult evaluate_dictionary_filter(
             const VExprContextSPtrs& conjuncts, const DictionaryEvalContext& ctx);
     [[nodiscard]] static ZoneMapFilterResult evaluate_bloom_filter(

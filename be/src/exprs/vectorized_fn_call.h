@@ -72,6 +72,8 @@ public:
                                const DataTypePtr& data_type, int column_id,
                                uint8_t* matches) const override;
     Status evaluate_inverted_index(VExprContext* context, uint32_t segment_num_rows) override;
+    bool can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
+                                             const VSlotRef& slot_ref) const override;
     ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override;
     bool can_evaluate_zonemap_filter() const override;
     ZoneMapFilterResult evaluate_dictionary_filter(const DictionaryEvalContext& ctx) const override;

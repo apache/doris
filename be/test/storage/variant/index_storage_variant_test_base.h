@@ -25,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/value/jsonb_value.h"
 #include "storage/predicate/predicate_creator.h"
@@ -39,10 +38,6 @@ inline std::shared_ptr<ColumnPredicate> string_equals(int32_t column_id, std::st
     return create_comparison_predicate<PredicateType::EQ>(
             column_id, std::move(column_name), std::make_shared<DataTypeString>(),
             Field::create_field<TYPE_STRING>(std::move(value)), false);
-}
-
-inline DataTypePtr nullable_string_target_type() {
-    return make_nullable(std::make_shared<DataTypeString>());
 }
 
 inline std::optional<std::string> canonical_variant_value(const std::optional<std::string>& value) {

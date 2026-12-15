@@ -64,6 +64,7 @@ class HybridSetBase;
 class ObjectPool;
 class RowDescriptor;
 class RuntimeState;
+class VSlotRef;
 class ZoneMapEvalContext;
 
 namespace segment_v2 {
@@ -249,6 +250,12 @@ public:
     virtual Status evaluate_inverted_index(VExprContext* context, uint32_t segment_num_rows) {
         return Status::OK();
     }
+
+    // Whether this expression can evaluate through the Segment's physical inverted index on
+    // `slot_ref`. The base rule requires the slot's requested type to match the physical index
+    // encoding; subclasses may widen it for provably semantics-preserving cases.
+    virtual bool can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
+                                                     const VSlotRef& slot_ref) const;
 
     virtual ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const;
     virtual bool can_evaluate_zonemap_filter() const { return false; }

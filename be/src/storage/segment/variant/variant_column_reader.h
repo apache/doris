@@ -199,7 +199,8 @@ public:
 
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* col,
                         const StorageReadOptions* opt, ColumnReaderCache* column_reader_cache,
-                        PathToBinaryColumnCache* binary_column_cache_ptr = nullptr);
+                        PathToBinaryColumnCache* binary_column_cache_ptr = nullptr,
+                        std::shared_ptr<ColumnReader>* leaf_column_reader = nullptr);
 
     virtual const SubcolumnColumnMetaInfo::Node* get_subcolumn_meta_by_path(
             const PathInData& relative_path) const;

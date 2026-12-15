@@ -440,6 +440,10 @@ public class MaterializedViewUtils {
         // normalize nullable
         List<NamedExpression> normalizeProjects = new ArrayList<>();
         for (int i = 0; i < originPlan.getOutput().size(); i++) {
+            if (!rewrittenPlan.getOutput().get(i).getDataType()
+                    .equals(originPlan.getOutput().get(i).getDataType())) {
+                return null;
+            }
             normalizeProjects.add(normalizeExpression(originPlan.getOutput().get(i),
                     rewrittenPlan.getOutput().get(i), false));
         }
@@ -450,6 +454,21 @@ public class MaterializedViewUtils {
      * Normalize expression such as nullable property and output slot id when plan is on the top of tree
      */
     public static Plan normalizeSinkExpressions(Plan rewrittenPlan, Plan originPlan) {
+        List<Slot> rewrittenOutput = rewrittenPlan.getOutput();
+        List<Slot> originOutput = originPlan.getOutput();
+        if (rewrittenOutput.size() != originOutput.size()) {
+            return null;
+        }
+        for (int i = 0; i < rewrittenOutput.size(); i++) {
+            // A materialized-view replacement must preserve the requested output type. In
+            // particular, a narrowed Variant sub-path may be a scalar Slot while the selected MV
+            // stores that expression as VARIANT. Accepting that replacement would pass a
+            // ColumnVariant to a scalar sink. Let the original plan read the narrowed sub-path so
+            // Segment can apply CastColumnIterator at the physical read boundary.
+            if (!rewrittenOutput.get(i).getDataType().equals(originOutput.get(i).getDataType())) {
+                return null;
+            }
+        }
         return rewrittenPlan.accept(new DefaultPlanRewriter<Void>() {
             @Override
             public Plan visitLogicalSink(LogicalSink<? extends Plan> rewrittenPlan, Void context) {

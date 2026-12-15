@@ -54,6 +54,7 @@ namespace doris {
 class Block;
 class PathInData;
 class IDataType;
+class SlotDescriptor;
 
 struct OlapTableIndexSchema;
 class TColumn;
@@ -126,6 +127,12 @@ public:
                _type == FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE ||
                _type == FieldType::OLAP_FIELD_TYPE_AGG_STATE;
     }
+    // Build the materialized variant sub-column for a query slot that indexes into the `root` variant
+    // column. It is read as the slot's storage type -- a concrete type when the FE narrowed this
+    // sub-column, otherwise VARIANT -- while the variant layout attributes (max subcolumns, doc mode,
+    // sparse/nested settings) come from `root`, since a narrowed slot no longer carries them.
+    static TabletColumn create_materialized_variant_column(const TabletColumn& root,
+                                                           const SlotDescriptor& slot);
     bool has_default_value() const { return _has_default_value; }
     std::string default_value() const { return _default_value; }
     bool has_default_value_expr() const { return _has_default_value_expr; }
@@ -460,6 +467,7 @@ public:
     int32_t field_index(const std::string& field_name) const;
     int32_t field_index(const PathInData& path) const;
     int32_t field_index(int32_t col_unique_id) const;
+    int32_t field_index(const SlotDescriptor& slot) const;
     const TabletColumn& column(size_t ordinal) const;
     Result<const TabletColumn*> column(const std::string& field_name) const;
     Status have_column(const std::string& field_name) const;

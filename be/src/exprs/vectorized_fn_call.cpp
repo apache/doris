@@ -383,6 +383,22 @@ Status VectorizedFnCall::evaluate_inverted_index(VExprContext* context, uint32_t
     return _evaluate_inverted_index(context, _function, segment_num_rows);
 }
 
+bool VectorizedFnCall::can_evaluate_inverted_index_on_slot(const DataTypePtr& storage_type,
+                                                           const VSlotRef& slot_ref) const {
+    if (VExpr::can_evaluate_inverted_index_on_slot(storage_type, slot_ref)) {
+        return true;
+    }
+    if (!slot_ref.has_subpath() ||
+        (_function_name != "is_null_pred" && _function_name != "is_not_null_pred")) {
+        return false;
+    }
+    // NULL predicates only consume the physical index's NULL bitmap, which a VARIANT Slot
+    // reproduces exactly: reconstructing the variant value involves no lossy cast. A narrowed
+    // scalar subpath can gain NULLs when CastColumnIterator rejects an out-of-range value, so
+    // its logical NULL set is not necessarily the physical bitmap.
+    return remove_nullable(slot_ref.data_type())->get_primitive_type() == TYPE_VARIANT;
+}
+
 ZoneMapFilterResult VectorizedFnCall::evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const {
     return _function->evaluate_zonemap_filter(ctx, _children);
 }

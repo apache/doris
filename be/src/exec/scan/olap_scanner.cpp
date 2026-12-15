@@ -92,7 +92,6 @@ OlapScanner::OlapScanner(ScanLocalStateBase* parent, OlapScanner::Params&& param
                                  .end_key {},
                                  .predicates {},
                                  .delete_predicates {},
-                                 .target_cast_type_for_variants {},
                                  .all_access_paths {},
                                  .predicate_access_paths {},
                                  .rs_splits {},
@@ -434,9 +433,6 @@ Status OlapScanner::_init_tablet_reader_params(
     _tablet_reader_params.score_runtime = _score_runtime;
     _tablet_reader_params.output_columns = ((OlapScanLocalState*)_local_state)->_output_column_ids;
     _tablet_reader_params.ann_topn_runtime = _ann_topn_runtime;
-    for (const auto& ele : ((OlapScanLocalState*)_local_state)->_cast_types_for_variants) {
-        _tablet_reader_params.target_cast_type_for_variants[ele.first] = ele.second;
-    };
     for (const auto& predicates : slot_to_predicates) {
         for (const auto& predicate : predicates.second) {
             _tablet_reader_params.predicates.push_back(predicate->clone(predicate->column_id()));
@@ -596,21 +592,29 @@ Status OlapScanner::_init_variant_columns() {
     // materialized paths may already exist in the copied tablet schema; missing paths are added
     // below as transient read-schema columns.
     for (auto* slot : _output_tuple_desc->slots()) {
-        if (slot->type()->get_primitive_type() != PrimitiveType::TYPE_VARIANT) {
+        // Only a sub-path needs a column materialized for it. An ordinary column is already in
+        // the schema, and so is a variant root -- init_from_pb gives the root a path equal to
+        // its own name, so it is registered and would be found here anyway.
+        if (slot->column_paths().empty()) {
             continue;
         }
-        // Materialized paths are absent from the persisted frontend schema. Build their transient
-        // read-schema entries from the slot type.
-        const PathInData path(tablet_schema->column_by_uid(slot->col_unique_id()).name_lower_case(),
-                              slot->column_paths());
-        // Keep transient paths nullable so an absent path preserves the existing NULL result.
-        TabletColumn subcol = variant_util::get_column_by_type(
-                make_nullable(slot->type()), path.get_path(),
-                variant_util::ExtraInfo {.parent_unique_id = slot->col_unique_id(),
-                                         .path_info = path});
-        const int32_t column_index = tablet_schema->field_index(path);
-        if (column_index < 0) {
-            tablet_schema->append_column(subcol, TabletSchema::ColumnType::VARIANT);
+        const TabletColumn& root = tablet_schema->column_by_uid(slot->col_unique_id());
+        TabletColumn subcolumn = TabletColumn::create_materialized_variant_column(root, *slot);
+        const int32_t index = tablet_schema->field_index(*subcolumn.path_info_ptr());
+        if (index < 0) {
+            tablet_schema->append_column(subcolumn, TabletSchema::ColumnType::VARIANT);
+            continue;
+        }
+        // One materialized column serves every slot that reads this path, so the planner must
+        // give them one type. VariantSubPathPruning keeps a sub path as VARIANT when its uses
+        // disagree, which is what makes this hold; a mismatch here is a planner bug.
+        const DataTypePtr materialized_type = tablet_schema->column(index).get_vec_type();
+        if (!materialized_type->equals(*slot->type())) {
+            return Status::InternalError(
+                    "conflicting types for variant sub-path {}: already materialized as {}, but "
+                    "slot {} requests {}",
+                    subcolumn.path_info_ptr()->get_path(), materialized_type->get_name(),
+                    slot->col_name(), slot->type()->get_name());
         }
     }
     variant_util::inherit_column_attributes(tablet_schema);
@@ -628,17 +632,8 @@ Status OlapScanner::_init_read_schema() {
     read_columns.reserve(_output_tuple_desc->slots().size());
     expected_types.reserve(_output_tuple_desc->slots().size());
     for (uint32_t ordinal = 0; auto* slot : _output_tuple_desc->slots()) {
-        // variant column using path to index a column
-        int32_t index = 0;
         auto& tablet_schema = _tablet_reader_params.tablet_schema;
-        if (slot->type()->get_primitive_type() == PrimitiveType::TYPE_VARIANT) {
-            index = tablet_schema->field_index(PathInData(
-                    tablet_schema->column_by_uid(slot->col_unique_id()).name_lower_case(),
-                    slot->column_paths()));
-        } else {
-            index = slot->col_unique_id() >= 0 ? tablet_schema->field_index(slot->col_unique_id())
-                                               : tablet_schema->field_index(slot->col_name());
-        }
+        int32_t index = tablet_schema->field_index(*slot);
 
         if (index < 0) {
             return Status::InternalError(

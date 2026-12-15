@@ -116,11 +116,13 @@ public:
 
     ordinal_t get_current_ordinal() const override { return _inner->get_current_ordinal(); }
 
-    Status get_row_ranges_by_zone_map(
-            const AndBlockColumnPredicate* col_predicates,
-            const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
-            RowRanges* row_ranges) override {
-        return _inner->get_row_ranges_by_zone_map(col_predicates, delete_predicates, row_ranges);
+    Status get_page_zone_map_count(size_t* count) override {
+        return _inner->get_page_zone_map_count(count);
+    }
+
+    Status get_page_zone_map(size_t page_index, RowRange* rows,
+                             segment_v2::ZoneMap* zone_map) override {
+        return _inner->get_page_zone_map(page_index, rows, zone_map);
     }
 
     Status get_row_ranges_by_bloom_filter(const AndBlockColumnPredicate* col_predicates,
@@ -1179,11 +1181,14 @@ Status VariantColumnReader::new_iterator(ColumnIteratorUPtr* iterator,
                                          const TabletColumn* target_col,
                                          const StorageReadOptions* opt,
                                          ColumnReaderCache* column_reader_cache,
-                                         PathToBinaryColumnCache* binary_column_cache_ptr) {
+                                         PathToBinaryColumnCache* binary_column_cache_ptr,
+                                         std::shared_ptr<ColumnReader>* leaf_column_reader) {
     ReadPlan plan;
     RETURN_IF_ERROR(_build_read_plan(&plan, *target_col, opt, column_reader_cache,
                                      binary_column_cache_ptr));
-    // Caller of this overload does not need the storage type; only iterator is used.
+    if (leaf_column_reader != nullptr) {
+        *leaf_column_reader = plan.kind == ReadKind::LEAF ? plan.leaf_column_reader : nullptr;
+    }
     RETURN_IF_ERROR(_create_iterator_from_plan(iterator, plan, *target_col, opt,
                                                column_reader_cache, binary_column_cache_ptr));
     const bool needs_reader_owner = plan.needs_root_merge ||

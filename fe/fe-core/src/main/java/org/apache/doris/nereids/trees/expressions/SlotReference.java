@@ -324,6 +324,17 @@ public class SlotReference extends Slot {
                 subPath, indexInSqlString);
     }
 
+    /**
+     * Like {@link #withSubPath(List)}, but also narrows the slot's data type to {@code dataType}.
+     * Used by variant sub-path pruning when every use of a sub-column agrees on a single concrete
+     * type, so the pushed-down sub-column slot reads that type directly instead of VARIANT.
+     */
+    public SlotReference withSubPath(List<String> subPath, DataType dataType) {
+        return new SlotReference(exprId, name, dataType, !subPath.isEmpty() || nullable, qualifier,
+                originalTable, originalColumn, oneLevelTable, oneLevelColumn,
+                subPath, indexInSqlString);
+    }
+
     @Override
     public Slot withIndexInSql(Pair<Integer, Integer> index) {
         return new SlotReference(exprId, name, dataType, nullable, qualifier,

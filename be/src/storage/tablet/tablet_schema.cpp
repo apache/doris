@@ -41,11 +41,14 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exec/common/hex.h"
+#include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_state_union.h"
+#include "runtime/descriptors.h"
 #include "storage/index/index_writer.h" // IndexColumnWriter::check_support_*_index
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
@@ -602,6 +605,17 @@ std::string TabletColumn::debug_string() const {
             _variant.sparse_hash_shard_count, _variant.enable_doc_mode,
             _variant.doc_materialization_min_rows, _variant.doc_hash_shard_count,
             _variant.enable_nested_group);
+}
+
+TabletColumn TabletColumn::create_materialized_variant_column(const TabletColumn& root,
+                                                              const SlotDescriptor& slot) {
+    DCHECK_EQ(root.unique_id(), slot.col_unique_id());
+    PathInData path(root.name_lower_case(), slot.column_paths());
+    TabletColumn subcol = variant_util::get_column_by_type(
+            slot.type(), path.get_path(),
+            {.unique_id = -1, .parent_unique_id = root.unique_id(), .path_info = path});
+    subcol._variant = root._variant;
+    return subcol;
 }
 
 void TabletColumn::to_schema_pb(ColumnPB* column) const {
@@ -1551,6 +1565,15 @@ int32_t TabletSchema::field_index(const PathInData& path) const {
 int32_t TabletSchema::field_index(int32_t col_unique_id) const {
     const auto& found = _field_uniqueid_to_index.find(col_unique_id);
     return (found == _field_uniqueid_to_index.end()) ? -1 : found->second;
+}
+
+int32_t TabletSchema::field_index(const SlotDescriptor& slot) const {
+    if (!slot.column_paths().empty()) {
+        const TabletColumn& root = column_by_uid(slot.col_unique_id());
+        return field_index(PathInData(root.name_lower_case(), slot.column_paths()));
+    }
+    return slot.col_unique_id() >= 0 ? field_index(slot.col_unique_id())
+                                     : field_index(slot.col_name());
 }
 
 const std::vector<TabletColumnPtr>& TabletSchema::columns() const {

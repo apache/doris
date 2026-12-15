@@ -24,12 +24,14 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.ExpressionTrait;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
@@ -49,6 +51,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPartitionTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
@@ -57,8 +60,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
@@ -122,8 +128,125 @@ public class VariantSubPathPruning implements CustomRewriter {
             }
             return plan;
         } else {
+            computeNarrowTypes(plan, context);
             return plan.accept(VariantSubPathReplacer.INSTANCE, context);
         }
+    }
+
+    // Determine, for each (root slot, sub path) that pruning will push down, whether some use of it casts
+    // to a supported concrete type and no use casts it to a conflicting one. If so, record that type in
+    // context.narrowTypes so the pushed-down sub-column slot reads that type directly instead of
+    // VARIANT. Conservative: a bare use or a conflicting cast type leaves the sub path as VARIANT.
+    private static void computeNarrowTypes(Plan plan, Context context) {
+        // UNION and CTE propagate hidden sub-path slots across different ExprIds. Until their
+        // verdicts can be merged as one equivalence class, narrowing any branch independently can
+        // make set-operation children disagree on type or re-type a bare CTE consumer expression.
+        if (context.hasCrossPlanTypeBoundary || SessionVariable.enableStrictCast()) {
+            return;
+        }
+        Map<Pair<SlotReference, List<String>>, DataType> candidate = Maps.newHashMap();
+        Set<Pair<SlotReference, List<String>>> conflicted = Sets.newHashSet();
+        collectNarrowVerdicts(plan, context, candidate, conflicted);
+        for (Map.Entry<Pair<SlotReference, List<String>>, DataType> entry : candidate.entrySet()) {
+            if (!conflicted.contains(entry.getKey())) {
+                context.narrowTypes.put(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    private static void collectNarrowVerdicts(Plan plan, Context context,
+            Map<Pair<SlotReference, List<String>>, DataType> candidate,
+            Set<Pair<SlotReference, List<String>>> conflicted) {
+        for (Expression expr : plan.getExpressions()) {
+            analyzeNarrowExpr(expr, null, false, context, candidate, conflicted);
+        }
+        for (Plan child : plan.children()) {
+            collectNarrowVerdicts(child, context, candidate, conflicted);
+        }
+    }
+
+    // Walk an expression tree. castType carries the target type when the direct parent is a Cast to a
+    // narrowable type. blocked is set once the sub path is consumed by a Cast to a non-narrowable
+    // type, whose semantics need the VARIANT value and so forbid narrowing. When a collectable
+    // element_at chain is reached, record a verdict for its (root slot, sub path): a conflict when
+    // blocked, else castType when wrapped by a narrowable cast, otherwise bare.
+    private static void analyzeNarrowExpr(Expression expr, DataType castType, boolean blocked,
+            Context context,
+            Map<Pair<SlotReference, List<String>>, DataType> candidate,
+            Set<Pair<SlotReference, List<String>>> conflicted) {
+        if (expr instanceof ElementAt) {
+            // Use the collector's resolved pair instead of extracting it again. The collector has
+            // already followed projections such as `v AS x`, so all uses of x['a'] and v['a']
+            // contribute to the same verdict keyed by the scan's root slot.
+            Pair<SlotReference, List<String>> pair = context.elementAtToSubPathMap.get(expr);
+            if (pair != null) {
+                if (blocked) {
+                    conflicted.add(pair);
+                    candidate.remove(pair);
+                } else {
+                    recordNarrowVerdict(pair, castType, candidate, conflicted);
+                }
+                return;
+            }
+        }
+        DataType childCastType = null;
+        boolean childBlocked = blocked;
+        if (expr instanceof TryCast) {
+            // The storage iterator performs an ordinary batch CAST. It cannot reproduce TRY_CAST's
+            // per-row error-to-NULL semantics, so keep the Variant child and the TryCast expression.
+            childBlocked = true;
+        } else if (expr instanceof Cast) {
+            if (isNarrowableType(expr.getDataType())) {
+                // Normalize string-family targets, including ARRAY elements, to unbounded STRING. The
+                // materialized TabletColumn carries only the string field type; an outer bounded-string
+                // cast remains residual because its target no longer equals the normalized Slot type.
+                childCastType = TypeCoercionUtils.replaceCharacterToString(expr.getDataType());
+                // A narrowable cast absorbs the variant value into this target type, so it clears any block
+                // inherited from a non-narrowable cast above it (e.g. cast(cast(v['a'] as string) as json)).
+                childBlocked = false;
+            } else {
+                // Cast to a non-narrowable type consumes the sub path as VARIANT; narrowing it to a
+                // concrete type would change this cast's meaning, so forbid narrowing below it.
+                childBlocked = true;
+            }
+        }
+        for (Expression child : expr.children()) {
+            analyzeNarrowExpr(child, childCastType, childBlocked, context, candidate, conflicted);
+        }
+    }
+
+    private static void recordNarrowVerdict(Pair<SlotReference, List<String>> pair, DataType castType,
+            Map<Pair<SlotReference, List<String>>, DataType> candidate,
+            Set<Pair<SlotReference, List<String>>> conflicted) {
+        if (conflicted.contains(pair)) {
+            return;
+        }
+        if (castType == null) {
+            // A bare use must keep its VARIANT type and value. Narrowing a shared sub-path slot because
+            // another use casts it would silently re-type the bare expression and could turn values that
+            // fail that cast into NULL.
+            conflicted.add(pair);
+            candidate.remove(pair);
+            return;
+        }
+        DataType existing = candidate.get(pair);
+        if (existing == null) {
+            candidate.put(pair, castType);
+        } else if (!existing.equals(castType)) {
+            conflicted.add(pair);
+            candidate.remove(pair);
+        }
+    }
+
+    private static boolean isNarrowableType(DataType type) {
+        if (type instanceof ArrayType) {
+            return isNarrowableType(((ArrayType) type).getItemType());
+        }
+        // Keep this aligned with variant_util::get_column_by_type(), which materializes the query
+        // SlotDescriptor as a TabletColumn. Other complex and special-purpose types keep VARIANT and
+        // their residual Cast expression.
+        return type.isNumericType() || type.isBooleanType() || type.isStringLikeType()
+                || type.isDateLikeType() || type.isIPType();
     }
 
     private static class Context {
@@ -137,6 +260,16 @@ public class VariantSubPathPruning implements CustomRewriter {
         // record sub path need from slot.  for example, element_at(c1, 'a') as c2 + element_at(c2, 'b')
         // will put c1 -> [['a'], ['a', 'b']] to this map
         private final Map<SlotReference, Set<List<String>>> slotToSubPathsMap = Maps.newHashMap();
+
+        // For each (root variant slot, sub path), the single concrete type that every use of
+        // that sub path agreed on, so the pushed-down sub-column slot can be narrowed from VARIANT to
+        // it. Absent when the sub path is used bare (as VARIANT) or with conflicting cast types.
+        // Populated by computeNarrowTypes.
+        private final Map<Pair<SlotReference, List<String>>, DataType> narrowTypes = Maps.newHashMap();
+
+        // UNION/CTE copy hidden sub-path slots between plan nodes with different ExprIds. Typed
+        // narrowing is disabled for the whole rewrite when either boundary is present.
+        private boolean hasCrossPlanTypeBoundary = false;
 
         // we need to record elementAt to consumer slot, and generate right slot when do consumer slot replace
         private final Map<ElementAt, SlotReference> elementAtToCteConsumer = Maps.newHashMap();
@@ -228,6 +361,7 @@ public class VariantSubPathPruning implements CustomRewriter {
                 putElementAtToSubPath(entry.getKey(), entry.getValue(), null);
             }
         }
+
     }
 
     private static class VariantSubPathReplacer extends DefaultPlanRewriter<Context> {
@@ -237,13 +371,21 @@ public class VariantSubPathPruning implements CustomRewriter {
         @Override
         public Plan visitLogicalOlapScan(LogicalOlapScan olapScan, Context context) {
             List<Slot> outputs = olapScan.getOutput();
-            Map<String, Set<List<String>>> colToSubPaths = Maps.newHashMap();
+            Map<String, Map<List<String>, DataType>> colToSubPaths = Maps.newHashMap();
             for (Slot slot : outputs) {
                 if (slot.getDataType() instanceof VariantType
                         && context.slotToSubPathsMap.containsKey((SlotReference) slot)) {
                     Set<List<String>> subPaths = context.slotToSubPathsMap.get(slot);
                     if (((SlotReference) slot).getOriginalColumn().isPresent()) {
-                        colToSubPaths.put(((SlotReference) slot).getOriginalColumn().get().getName(), subPaths);
+                        Map<List<String>, DataType> subPathToType = Maps.newHashMap();
+                        for (List<String> subPath : subPaths) {
+                            // A null value means the sub path is not narrowable and keeps the
+                            // pushed-down sub-column slot as VARIANT.
+                            subPathToType.put(subPath,
+                                    context.narrowTypes.get(Pair.of((SlotReference) slot, subPath)));
+                        }
+                        colToSubPaths.put(((SlotReference) slot).getOriginalColumn().get().getName(),
+                                subPathToType);
                     }
                 }
             }
@@ -383,17 +525,28 @@ public class VariantSubPathPruning implements CustomRewriter {
         @Override
         public Plan visitLogicalProject(LogicalProject<? extends Plan> project, Context context) {
             project = (LogicalProject<? extends Plan>) this.visit(project, context);
+            // Re-bind stale SlotReferences (that flow a narrowed sub-path slot through this project,
+            // e.g. the projection above an order by / join) to the child's actual output slots, which
+            // carry the propagated narrowed type. SlotReference equality is exprId-only, so a
+            // stale VARIANT-typed reference matches the child's narrowed output slot and is substituted.
+            Map<Expression, Expression> childOutput = Maps.newHashMap();
+            for (Slot slot : project.child().getOutput()) {
+                childOutput.put(slot, slot);
+            }
             ImmutableList.Builder<NamedExpression> newProjections
                     = ImmutableList.builderWithExpectedSize(project.getProjects().size());
             for (NamedExpression projection : project.getProjects()) {
                 boolean addOthers = projection.getDataType().isVariantType();
                 if (projection instanceof SlotReference) {
-                    newProjections.add(projection);
+                    // A bare slot projection of a narrowed sub-path still carries the analyze-time
+                    // VARIANT type; re-type the reference to the narrowed type.
+                    newProjections.add((NamedExpression) ExpressionUtils.replace(projection, childOutput));
                 } else {
                     Expression child = ((Alias) projection).child();
                     NamedExpression newProjection;
                     if (child instanceof SlotReference) {
-                        newProjection = projection;
+                        newProjection = (NamedExpression) projection.withChildren(
+                                ExpressionUtils.replace(child, childOutput));
                     } else if (child instanceof ElementAt) {
                         if (context.elementAtToSlotMap.containsKey(child)) {
                             newProjection = (NamedExpression) projection
@@ -432,6 +585,23 @@ public class VariantSubPathPruning implements CustomRewriter {
                 }
             }
             return project.withProjects(newProjections.build());
+        }
+
+        @Override
+        public Plan visitLogicalSink(LogicalSink<? extends Plan> sink, Context context) {
+            sink = (LogicalSink<? extends Plan>) this.visit(sink, context);
+            // The sink's output exprs were bound at analysis time to sub-paths that pruning has now
+            // narrowed to a concrete type; those references still carry the VARIANT type. Re-bind them to
+            // the child's actual output slots (exprId-equal, correctly typed) so the output column type
+            // matches the narrowed data.
+            Map<Expression, Expression> childOutput = Maps.newHashMap();
+            for (Slot slot : sink.child().getOutput()) {
+                childOutput.put(slot, slot);
+            }
+            List<NamedExpression> newOutputExprs = sink.getOutputExprs().stream()
+                    .map(e -> (NamedExpression) ExpressionUtils.replace(e, childOutput))
+                    .collect(ImmutableList.toImmutableList());
+            return sink.withOutputExprs(newOutputExprs);
         }
 
         @Override
@@ -694,12 +864,14 @@ public class VariantSubPathPruning implements CustomRewriter {
         @Override
         public Void visitLogicalCTEAnchor(LogicalCTEAnchor<? extends Plan, ? extends Plan> cteAnchor,
                 Context context) {
+            context.hasCrossPlanTypeBoundary = true;
             cteAnchor.right().accept(this, context);
             return cteAnchor.left().accept(this, context);
         }
 
         @Override
         public Void visitLogicalCTEConsumer(LogicalCTEConsumer cteConsumer, Context context) {
+            context.hasCrossPlanTypeBoundary = true;
             for (Map.Entry<Slot, Slot> consumerToProducer : cteConsumer.getConsumerToProducerOutputMap().entrySet()) {
                 Slot consumer = consumerToProducer.getKey();
                 if (!(consumer.getDataType() instanceof VariantType)) {
@@ -727,6 +899,7 @@ public class VariantSubPathPruning implements CustomRewriter {
 
         @Override
         public Void visitLogicalUnion(LogicalUnion union, Context context) {
+            context.hasCrossPlanTypeBoundary = true;
             if (union.getQualifier() == Qualifier.DISTINCT) {
                 return super.visitLogicalUnion(union, context);
             }

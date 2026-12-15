@@ -122,7 +122,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     @Override
     public Void visitSlotReference(SlotReference slotReference, CollectorContext context) {
         DataType dataType = slotReference.getDataType();
-        if (dataType instanceof VariantType
+        if ((dataType instanceof VariantType || slotReference.hasSubColPath())
                 && (slotReference.hasSubColPath() || !context.accessPathBuilder.isEmpty())) {
             List<String> path = new ArrayList<>();
             path.add(slotReference.getName());
@@ -136,6 +136,12 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 // NULL/OFFSET component and read the referenced variant path as ordinary data.
                 builderPath = new ArrayList<>(builderPath.subList(0, builderPath.size() - 1));
                 pathType = ColumnAccessPathType.DATA;
+            }
+            if (slotReference.hasSubColPath() && !(dataType instanceof VariantType)) {
+                // A narrowed Variant sub-column slot already addresses its leaf Variant path;
+                // suffixes collected above it (such as array "*") index into the narrowed value
+                // rather than deeper Variant object keys.
+                builderPath = ImmutableList.of();
             }
             path.addAll(builderPath);
             int slotId = slotReference.getExprId().asInt();

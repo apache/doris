@@ -211,14 +211,18 @@ public:
     Status seek_to_ordinal(ordinal_t ord) override { return Status::OK(); }
     ordinal_t get_current_ordinal() const override { return 0; }
 
-    Status get_row_ranges_by_zone_map(
-            const AndBlockColumnPredicate* col_predicates,
-            const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
-            RowRanges* row_ranges) override {
+    Status get_page_zone_map_count(size_t* count) override {
         if (_zone_map_reads != nullptr) {
             ++*_zone_map_reads;
         }
-        *row_ranges = _row_ranges;
+        *count = _row_ranges.range_size();
+        return Status::OK();
+    }
+
+    Status get_page_zone_map(size_t page_index, RowRange* rows,
+                             segment_v2::ZoneMap* zone_map) override {
+        *rows = _row_ranges.get_range(page_index);
+        zone_map->pass_all = true;
         return Status::OK();
     }
 
@@ -338,6 +342,10 @@ protected:
         _iter->_index_query_context->stats = &_stats;
         _iter->_column_states.resize(_read_schema->num_read_columns());
         _iter->_storage_name_and_type.resize(_read_schema->num_read_columns());
+        for (size_t i = 0; i < _read_schema->num_read_columns(); ++i) {
+            _iter->_storage_name_and_type[i] =
+                    std::make_pair(_read_schema->column(i)->name(), _read_schema->data_type(i));
+        }
 
         _expr = std::make_shared<CapturingExpr>(_iter.get());
         _iter->_common_expr_ctxs_push_down = {make_capturing_ctx(_expr)};

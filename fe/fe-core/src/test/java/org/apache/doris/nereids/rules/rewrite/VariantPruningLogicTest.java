@@ -19,9 +19,12 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.MatchPredicate;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -29,6 +32,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
@@ -105,18 +109,14 @@ public class VariantPruningLogicTest extends TestWithFeService {
     public void testVariantArraySubscriptUsesPrunedSubPath() throws Exception {
         String sql = "select cast(v['items']['type'] as array<string>)[1] from variant_tbl";
         String explain = getSQLPlanOrErrorMsg(sql, true);
-        Assertions.assertTrue(explain.contains("final projections: element_at(CAST(v AS array<text>), 1)"),
-                explain);
+        Assertions.assertTrue(explain.contains("final projections: element_at(v, 1)"), explain);
+        Assertions.assertFalse(explain.contains("CAST(v AS array<text>)"), explain);
         Assertions.assertTrue(explain.contains("subColPath=[items, type]"),
                 explain);
         Assertions.assertFalse(explain.contains("element_at(CAST(element_at(element_at("),
                 explain);
-        assertVariantSubColumnSlots(
-                sql,
-                ImmutableList.of(
-                        ImmutableList.of("items", "type")
-                )
-        );
+        Assertions.assertEquals(new ArrayType(Type.STRING),
+                findSubColumnSlot(sql, "items", "type").getType());
     }
 
     @Test
@@ -297,6 +297,82 @@ public class VariantPruningLogicTest extends TestWithFeService {
         Assertions.assertEquals(ImmutableList.of("trace_id"), leftSlot.getDesc().getSubColLables());
     }
 
+    @Test
+    public void testVariantSubPathScalarType() throws Exception {
+        Assertions.assertEquals(Type.INT,
+                findSubColumnSlot("select cast(v['a'] as int) from variant_tbl", "a").getType());
+        Assertions.assertTrue(findSubColumnSlot(
+                "select v['a'], cast(v['a'] as int) from variant_tbl", "a").getType().isVariantType());
+
+        String narrowedPredicate = "select id from variant_tbl where cast(v['a'] as int) > 1";
+        Assertions.assertEquals(Type.INT, findSubColumnSlot(narrowedPredicate, "a").getType());
+        Assertions.assertFalse(scanConjunctsContainNodeType(narrowedPredicate, TExprNodeType.CAST_EXPR));
+
+        String residualPredicate = "select id from variant_tbl "
+                + "where cast(v['a'] as int) > 1 and v['a'] is not null";
+        Assertions.assertTrue(findSubColumnSlot(residualPredicate, "a").getType().isVariantType());
+        Assertions.assertTrue(scanConjunctsContainNodeType(residualPredicate, TExprNodeType.CAST_EXPR));
+    }
+
+    @Test
+    public void testVariantSubPathArrayType() throws Exception {
+        String sql = "select id from variant_tbl "
+                + "where array_contains(cast(v['tags'] as array<string>), 'x')";
+        Assertions.assertEquals(new ArrayType(Type.STRING), findSubColumnSlot(sql, "tags").getType());
+        Assertions.assertFalse(scanConjunctsContainNodeType(sql, TExprNodeType.CAST_EXPR));
+
+        String boundedStringSql = "select id from variant_tbl "
+                + "where array_contains(cast(v['tags'] as array<varchar(10)>), 'x')";
+        Assertions.assertEquals(new ArrayType(Type.STRING),
+                findSubColumnSlot(boundedStringSql, "tags").getType());
+        Assertions.assertTrue(getSQLPlanOrErrorMsg(boundedStringSql, true)
+                .contains("CAST(v AS array<varchar(10)>)"));
+        Assertions.assertFalse(scanConjunctsContainNodeType(boundedStringSql, TExprNodeType.CAST_EXPR));
+
+        String conflictingSql = "select cast(v['tags'] as array<int>), "
+                + "cast(v['tags'] as array<string>) from variant_tbl";
+        Assertions.assertTrue(findSubColumnSlot(conflictingSql, "tags").getType().isVariantType());
+
+        String decimalSql = "select cast(v['prices'] as array<decimalv3(10, 2)>) from variant_tbl";
+        Assertions.assertEquals(new ArrayType(ScalarType.createDecimalV3Type(10, 2)),
+                findSubColumnSlot(decimalSql, "prices").getType());
+        Assertions.assertFalse(getSQLPlanOrErrorMsg(decimalSql, true)
+                .contains("CAST(v AS array<decimal"));
+    }
+
+    @Test
+    public void testVariantSubPathScalarTypePreservesTryAndStrictCast() throws Exception {
+        String tryCastPredicate = "select id from variant_tbl where try_cast(v['a'] as int) > 1";
+        Assertions.assertTrue(findSubColumnSlot(tryCastPredicate, "a").getType().isVariantType());
+        Assertions.assertTrue(scanConjunctsContainNodeType(tryCastPredicate, TExprNodeType.TRY_CAST_EXPR));
+
+        boolean previousStrictCast = connectContext.getSessionVariable().enableStrictCast;
+        try {
+            connectContext.getSessionVariable().enableStrictCast = true;
+            String strictCastPredicate = "select id from variant_tbl where cast(v['a'] as int) > 1";
+            Assertions.assertTrue(findSubColumnSlot(strictCastPredicate, "a").getType().isVariantType());
+            Assertions.assertTrue(scanConjunctsContainNodeType(strictCastPredicate, TExprNodeType.CAST_EXPR));
+        } finally {
+            connectContext.getSessionVariable().enableStrictCast = previousStrictCast;
+        }
+    }
+
+    @Test
+    public void testVariantSubPathScalarTypeAcrossUnionAndCte() throws Exception {
+        String unionSql = "select cast(x['a'] as int) from ("
+                + "select v as x from variant_tbl where cast(v['a'] as int) > 0 "
+                + "union all select msg as x from variant_msg_tbl) u";
+        assertAllSubColumnSlotsHaveType(unionSql, Type.VARIANT, "a");
+
+        String cteSql = "with c as (select id, v from variant_tbl where cast(v['a'] as int) > 0) "
+                + "select c1.v['a'] from c c1 join c c2 on c1.id = c2.id";
+        assertAllSubColumnSlotsHaveType(cteSql, Type.VARIANT, "a");
+
+        String aliasSql = "select x['a'] from (select v as x from variant_tbl "
+                + "where cast(v['a'] as int) > 0 limit 10) t";
+        assertAllSubColumnSlotsHaveType(aliasSql, Type.VARIANT, "a");
+    }
+
     private Pair<PhysicalPlan, List<SlotDescriptor>> collectVariantSlots(String sql) throws Exception {
         NereidsPlanner planner = plan(sql);
         List<SlotDescriptor> variantSlots = new ArrayList<>();
@@ -305,7 +381,9 @@ public class VariantPruningLogicTest extends TestWithFeService {
             List<SlotDescriptor> slots = olapScanNode.getTupleDesc().getSlots();
             for (SlotDescriptor slot : slots) {
                 Type type = slot.getType();
-                if (type.isVariantType()) {
+                if (type.isVariantType()
+                        || (slot.getColumn() != null && slot.getColumn().getType().isVariantType())
+                        || (slot.getSubColLables() != null && !slot.getSubColLables().isEmpty())) {
                     variantSlots.add(slot);
                 }
             }
@@ -323,6 +401,48 @@ public class VariantPruningLogicTest extends TestWithFeService {
             olapScanNodes.addAll(fragment.getPlanRoot().collectInCurrentFragment(OlapScanNode.class::isInstance));
         }
         return olapScanNodes;
+    }
+
+    private SlotDescriptor findSubColumnSlot(String sql, String... subPath) throws Exception {
+        List<SlotDescriptor> matchingSlots = new ArrayList<>();
+        List<String> expectedSubPath = ImmutableList.copyOf(subPath);
+        for (OlapScanNode olapScanNode : collectOlapScanNodes(sql)) {
+            for (SlotDescriptor slot : olapScanNode.getTupleDesc().getSlots()) {
+                if (expectedSubPath.equals(slot.getSubColLables())) {
+                    matchingSlots.add(slot);
+                }
+            }
+        }
+        Assertions.assertEquals(1, matchingSlots.size(), matchingSlots.toString());
+        return matchingSlots.get(0);
+    }
+
+    private boolean scanConjunctsContainNodeType(String sql, TExprNodeType nodeType) throws Exception {
+        return collectOlapScanNodes(sql).stream()
+                .flatMap(scan -> scan.getConjuncts().stream())
+                .flatMap(expr -> ExprToThriftVisitor.treeToThrift(expr).getNodes().stream())
+                .anyMatch(node -> node.node_type == nodeType);
+    }
+
+    private void assertAllSubColumnSlotsHaveType(String sql, Type expectedType, String... subPath)
+            throws Exception {
+        List<SlotDescriptor> matchingSlots = new ArrayList<>();
+        List<String> expectedSubPath = ImmutableList.copyOf(subPath);
+        for (OlapScanNode olapScanNode : collectOlapScanNodes(sql)) {
+            for (SlotDescriptor slot : olapScanNode.getTupleDesc().getSlots()) {
+                if (expectedSubPath.equals(slot.getSubColLables())) {
+                    matchingSlots.add(slot);
+                }
+            }
+        }
+        Assertions.assertFalse(matchingSlots.isEmpty(), sql);
+        for (SlotDescriptor slot : matchingSlots) {
+            if (expectedType.isVariantType()) {
+                Assertions.assertTrue(slot.getType().isVariantType(), slot.toString());
+            } else {
+                Assertions.assertEquals(expectedType, slot.getType(), slot.toString());
+            }
+        }
     }
 
     private NereidsPlanner plan(String sql) throws Exception {

@@ -330,11 +330,13 @@ Status ReadSchema::_init_sequence_map(const TabletSchema& tablet_schema) {
 }
 
 IColumn::MutablePtr ReadSchema::get_predicate_column_ptr(const DataTypePtr& data_type,
-                                                         const ReaderType reader_type) {
+                                                         const ReaderType reader_type,
+                                                         bool allow_low_cardinality) {
     // Low-cardinality dictionary optimization substitutes a ColumnDictI32 for the
     // canonical string column during query reads. Every other case just materializes
     // the data type's own canonical column (which already wraps nullable for us).
-    if (config::enable_low_cardinality_optimize && reader_type == ReaderType::READER_QUERY &&
+    if (allow_low_cardinality && config::enable_low_cardinality_optimize &&
+        reader_type == ReaderType::READER_QUERY &&
         is_string_type(data_type->get_primitive_type())) {
         IColumn::MutablePtr ptr = doris::ColumnDictI32::create();
         if (data_type->is_nullable()) {

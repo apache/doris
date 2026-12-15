@@ -39,7 +39,6 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"
-#include "exec/common/variant_util.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vexpr_fwd.h"
 #include "io/fs/file_reader_writer_fwd.h"
@@ -232,23 +231,11 @@ private:
             if (ordinal >= _schema->num_block_columns()) {
                 continue;
             }
-            const auto& file_column_type = _storage_name_and_type[ordinal].second;
-            if (!file_column_type->equals(*block->get_by_position(ordinal).type)) {
-                // Do additional cast
-                MutableColumnPtr tmp = file_column_type->create_column();
-                RETURN_IF_ERROR(copy_column_data_by_selector(_current_columns[ordinal].get(), tmp,
-                                                             sel_rowid_idx, select_size,
-                                                             _opts.block_row_max));
-                RETURN_IF_ERROR(variant_util::cast_column({tmp->get_ptr(), file_column_type, ""},
-                                                          block->get_by_position(ordinal).type,
-                                                          &block->get_by_position(ordinal).column));
-            } else {
-                MutableColumnPtr output_column =
-                        block->get_by_position(ordinal).column->assert_mutable();
-                RETURN_IF_ERROR(copy_column_data_by_selector(_current_columns[ordinal].get(),
-                                                             output_column, sel_rowid_idx,
-                                                             select_size, _opts.block_row_max));
-            }
+            MutableColumnPtr output_column =
+                    block->get_by_position(ordinal).column->assert_mutable();
+            RETURN_IF_ERROR(copy_column_data_by_selector(_current_columns[ordinal].get(),
+                                                         output_column, sel_rowid_idx, select_size,
+                                                         _opts.block_row_max));
         }
         return Status::OK();
     }
@@ -291,9 +278,6 @@ private:
         }
         return 0;
     }
-
-    Status _convert_column_to_expected_type(ColumnId column_id);
-    Status _convert_to_expected_type(const std::vector<ColumnId>& ordinals);
 
     bool _no_need_read_key_data(ColumnId cid, MutableColumnPtr& column, size_t nrows_read);
     // Side-effect-free eligibility half of _no_need_read_key_data (no column
@@ -368,8 +352,18 @@ private:
     std::shared_ptr<Segment> _segment;
     // read schema from scanner
     ReadSchemaSPtr _schema;
-    // Inverted-index field name and storage/materialization type for each ReadSchema column.
+    // Current Segment's physical field name/type for each ReadSchema column. The type is captured
+    // before a CastColumnIterator converts the materialized column to the ReadSchema-requested type.
     std::vector<IndexFieldNameAndTypePair> _storage_name_and_type;
+    // Physical field name/type of each column's inverted/ANN index. Matches _storage_name_and_type
+    // except when a predefined non-string Variant subpath is read via HIERARCHICAL while its index
+    // was built on the predefined typed leaf subcolumn.
+    std::vector<IndexFieldNameAndTypePair> _index_storage_name_and_type;
+
+    const IndexFieldNameAndTypePair& _index_name_and_type(ColumnId cid) const {
+        return cid < _index_storage_name_and_type.size() ? _index_storage_name_and_type[cid]
+                                                         : _storage_name_and_type[cid];
+    }
     // vector idx -> column iterarator
     std::vector<std::unique_ptr<ColumnIterator>> _column_iterators;
     std::vector<std::unique_ptr<IndexIterator>> _index_iterators;

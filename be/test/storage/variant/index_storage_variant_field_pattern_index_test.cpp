@@ -25,7 +25,6 @@
 
 #include "common/config.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
-#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/value/vdatetime_value.h"
@@ -82,18 +81,6 @@ void expect_optional_page_zone_map_filter_stats(const IndexReadResult& result,
     if (result.stats.raw_rows_read < total_rows) {
         EXPECT_GT(result.stats.rows_stats_filtered, 0);
     }
-}
-
-DataTypePtr nullable_target_type(const DataTypePtr& type) {
-    return make_nullable(type);
-}
-
-DataTypePtr nullable_int32_target_type() {
-    return make_nullable(std::make_shared<DataTypeInt32>());
-}
-
-DataTypePtr nullable_int64_target_type() {
-    return make_nullable(std::make_shared<DataTypeInt64>());
 }
 
 void disable_bkd_skip_for_filter_stats_assertions(IndexReadOptions* read_options) {
@@ -266,7 +253,6 @@ void IndexStorageVariantFieldPatternIndexTest::run_typed_int_field_pattern_index
 
     IndexReadOptions read_options;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(int_equals(path_column_id, path_column.name(), 42));
 
     auto before_compaction = read_rowsets(readable_rowsets.value(), read_options);
@@ -276,8 +262,6 @@ void IndexStorageVariantFieldPatternIndexTest::run_typed_int_field_pattern_index
 
     IndexReadOptions range_read_options;
     range_read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    range_read_options.target_cast_type_for_variants[path_column.name()] =
-            nullable_int32_target_type();
     range_read_options.predicates.push_back(int_greater(path_column_id, path_column.name(), 10));
 
     auto range_before_compaction = read_rowsets(readable_rowsets.value(), range_read_options);
@@ -359,8 +343,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest, BigIntDoubleAndBoolFieldPattern
 
         IndexReadOptions read_options;
         read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-        read_options.target_cast_type_for_variants[path_column.name()] =
-                nullable_target_type(data_type);
         disable_bkd_skip_for_filter_stats_assertions(&read_options);
         read_options.predicates.push_back(
                 typed_equals(path_column_id, path_column.name(), data_type, value));
@@ -414,8 +396,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest, DateAndDateTimeFieldPatternInde
 
         IndexReadOptions read_options;
         read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-        read_options.target_cast_type_for_variants[path_column.name()] =
-                nullable_target_type(data_type);
         disable_bkd_skip_for_filter_stats_assertions(&read_options);
         read_options.predicates.push_back(
                 typed_equals(path_column_id, path_column.name(), data_type, value));
@@ -455,7 +435,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest, TypedVariantPathSegmentZoneMapP
     IndexReadOptions read_options;
     read_options.enable_inverted_index_query = false;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(int_greater(path_column_id, path_column.name(), 50));
 
     auto read_result = read_rowsets(readable_rowsets.value(), read_options);
@@ -506,7 +485,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest, TypedVariantPathPageZoneMapPrun
     IndexReadOptions read_options;
     read_options.enable_inverted_index_query = false;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(
             int_greater(path_column_id, path_column.name(), kPagePruneThreshold));
 
@@ -551,56 +529,12 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest,
     IndexReadOptions read_options;
     read_options.enable_inverted_index_query = false;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(int_equals(path_column_id, path_column.name(), 42));
 
     auto read_result = read_rowsets(readable_rowsets.value(), read_options);
     ASSERT_TRUE(read_result.has_value()) << read_result.error();
     EXPECT_EQ(read_result->rows_read, 2);
     expect_index_filter_stats(read_result.value(), 0);
-    expect_index_filter_stats(read_result.value(), 0);
-}
-
-TEST_F(IndexStorageVariantFieldPatternIndexTest,
-       TargetCastTypeMismatchDoesNotDisableExtractedPathZoneMapPruning) {
-    const auto index_case =
-            IndexStorageCaseBuilder("variant_unsafe_target_cast_zone_map_reverse_case")
-                    .tablet_id(110047)
-                    .variant_column(typed_pattern_variant_column())
-                    .rowset(0,
-                            IndexDataSourceSpec::inline_variant(
-                                    {R"({"int_1": 1})", R"({"int_1": 2})", R"({"int_1": 100})",
-                                     R"({"int_1": 101})"},
-                                    0),
-                            2)
-                    .build();
-    ASSERT_TRUE(create_tablet(index_case.tablet_options).ok());
-    auto rowsets = write_rowsets(index_case.rowsets);
-    ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
-
-    auto readable_rowsets = rowsets_with_variant_extended_schema(rowsets.value());
-    ASSERT_TRUE(readable_rowsets.has_value()) << readable_rowsets.error();
-    const int32_t path_column_id = column_id_by_path("v.int_1");
-    ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
-    const auto& path_column = tablet_schema()->column(path_column_id);
-
-    IndexReadOptions read_options;
-    read_options.enable_inverted_index_query = false;
-    read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    // Keep nullability aligned with Variant typed paths so this case checks the stored
-    // physical type mismatch, not a nullable/non-nullable wrapper mismatch.
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int64_target_type();
-    read_options.predicates.push_back(int_greater(path_column_id, path_column.name(), 50));
-
-    auto read_result = read_rowsets(readable_rowsets.value(), read_options);
-    ASSERT_TRUE(read_result.has_value()) << read_result.error();
-    // The production guard only uses target-cast mismatches to reject storage predicates for
-    // Variant-typed columns. This test reads an already extracted typed path, so the synthetic
-    // target-cast mismatch does not disable segment ZoneMap pruning.
-    EXPECT_EQ(read_result->rows_read, 2);
-    expect_raw_rows_read(read_result.value(), 2);
-    expect_segment_pruned(read_result.value(), 1);
-    expect_zone_map_filtered(read_result.value(), 2);
     expect_index_filter_stats(read_result.value(), 0);
 }
 
@@ -632,7 +566,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest,
     IndexReadOptions read_options;
     read_options.enable_inverted_index_query = false;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(int_greater(path_column_id, path_column.name(), 50));
 
     auto read_result = read_rowsets(readable_rowsets.value(), read_options);
@@ -684,7 +617,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest,
     IndexReadOptions read_options;
     read_options.enable_inverted_index_query = false;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(
             int_greater(path_column_id, path_column.name(), kPagePruneThreshold));
 
@@ -735,9 +667,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest, VariantTypedPathBloomFilterFilt
     IndexReadOptions read_options;
     read_options.enable_inverted_index_query = false;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    // Variant extracted paths are nullable in the extended schema. Keep the target cast nullable so
-    // can_apply_predicate_safely allows this case to exercise the BloomFilter reader.
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(
             int_equals(path_column_id, path_column.name(), kMissingValueInsideSegmentZoneMap));
 
@@ -779,7 +708,6 @@ TEST_F(IndexStorageVariantFieldPatternIndexTest,
     IndexReadOptions read_options;
     read_options.enable_inverted_index_query = false;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int32_target_type();
     read_options.predicates.push_back(int_equals(path_column_id, path_column.name(), 999));
 
     auto read_result = read_rowsets(readable_rowsets.value(), read_options);
