@@ -28,8 +28,10 @@
 #include <cassert>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "core/assert_cast.h"
@@ -38,6 +40,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/field.h"
 #include "core/string_ref.h"
+#include "exec/common/join_utils.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/operator.h"
@@ -116,6 +119,7 @@ public:
         bool is_broadcast_join {false};
         bool null_safe_equal {false};
         bool has_other_join_conjuncts {false};
+        std::optional<uint32_t> expected_direct_mapping_range {};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -259,6 +263,21 @@ public:
         st = sink_operator->sink(_helper.runtime_state.get(), &empty_block, true);
         ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
+        if (join_params.expected_direct_mapping_range) {
+            auto& method = sink_local_state->_shared_state->hash_table_variant_vector.front()
+                                   ->method_variant;
+            std::visit(
+                    [&](auto& ctx) {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(ctx)>, std::monostate>) {
+                            FAIL() << "Expected a built hash table";
+                        } else {
+                            EXPECT_EQ(ctx.direct_mapping_range(),
+                                      *join_params.expected_direct_mapping_range);
+                        }
+                    },
+                    method);
+        }
+
         st = sink_operator->close(_helper.runtime_state.get(), st);
         ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
 
@@ -345,6 +364,53 @@ TEST_F(HashJoinProbeOperatorTest, InnerJoin) {
     check_column_values(
             *sorted_block.get_by_position(3).column,
             {Field::create_field<TYPE_STRING>("c"), Field::create_field<TYPE_STRING>("d")});
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingIgnoresHiddenBuildKey) {
+    // Counting the zero under NULL would force a fallback to an ordinary hash table.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>(
+            {100000000, 0, 100000005}, {0, 1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_nullable_block<DataTypeInt32>(
+            {100000005, 0, 100000000}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 7}, {TPrimitiveType::INT},
+                                     {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(0).column, 0, 100000005);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsNullSafeMatch) {
+    // The hidden zero would enlarge the range from 3 to 8,000,003. NULL still matches NULL.
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({8000000, 8000001, 0}, {0, 0, 1})};
+    std::vector<Block> probe = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 8000001}, {0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.null_safe_equal = true, .expected_direct_mapping_range = 3},
+                                     {TPrimitiveType::INT}, {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(1).column, {Field()});
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingSkipsAllNullBuild) {
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>({42}, {1})};
+    std::vector<Block> probe = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({42, 0}, {0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.null_safe_equal = true, .expected_direct_mapping_range = 0},
+                                     {TPrimitiveType::INT}, {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(1).column, {Field()});
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingIncludesRealZero) {
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>({0, 5}, {0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 7}, {TPrimitiveType::INT},
+                                     {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 0);
 }
 
 TEST_F(HashJoinProbeOperatorTest, InnerJoinEmptyBuildSide) {

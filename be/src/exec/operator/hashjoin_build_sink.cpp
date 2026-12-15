@@ -31,6 +31,7 @@
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "util/pretty_printer.h"
+#include "util/simd/bits.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -629,7 +630,12 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
     // Get the key column that needs to be built
     RETURN_IF_ERROR(_extract_join_column(block, null_map_val, raw_ptrs, _build_col_ids));
 
-    RETURN_IF_ERROR(_hash_table_init(state, raw_ptrs));
+    // The first row is a placeholder. Check the remaining rows once, before choosing the
+    // hash table, so a nullable key with no actual NULLs still uses the unmasked range scan.
+    const auto* null_map = null_map_val ? &null_map_val->get_data() : nullptr;
+    const bool has_null_key = null_map && simd::contain_one(null_map->data() + 1, rows - 1);
+    _shared_state->_has_null_in_build_side = has_null_key;
+    RETURN_IF_ERROR(_hash_table_init(raw_ptrs, has_null_key ? null_map->data() : nullptr));
 
     Status st = std::visit(
             Overload {[&](std::monostate& arg, auto join_op) -> Status {
@@ -641,8 +647,7 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
                           ProcessHashTableBuild<HashTableCtxType> hash_table_build_process(
                                   rows, raw_ptrs, this, state->batch_size(), state);
                           auto st = hash_table_build_process.template run<JoinOpType::value>(
-                                  arg, null_map_val ? &null_map_val->get_data() : nullptr,
-                                  &_shared_state->_has_null_in_build_side,
+                                  arg, null_map, has_null_key,
                                   p._short_circuit_for_null_in_build_side,
                                   p._have_other_join_conjunct);
                           COUNTER_SET(_memory_used_counter,
@@ -673,8 +678,8 @@ void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
     }
 }
 
-Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
-                                                     const ColumnRawPtrs& raw_ptrs) {
+Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_ptrs,
+                                                     const uint8_t* null_map) {
     auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
     std::vector<DataTypePtr> data_types;
     for (size_t i = 0; i < _build_expr_ctxs.size(); ++i) {
@@ -725,8 +730,11 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
     for (auto& variant_ptr : variant_ptrs) {
         RETURN_IF_ERROR(init_hash_method<JoinDataVariants>(variant_ptr.get(), data_types, true));
     }
-    std::visit([&](auto&& arg) { try_convert_to_direct_mapping(&arg, raw_ptrs, variant_ptrs); },
-               variant_ptrs[0]->method_variant);
+    std::visit(
+            [&](auto&& arg) {
+                try_convert_to_direct_mapping(&arg, raw_ptrs, null_map, variant_ptrs);
+            },
+            variant_ptrs[0]->method_variant);
     return Status::OK();
 }
 
