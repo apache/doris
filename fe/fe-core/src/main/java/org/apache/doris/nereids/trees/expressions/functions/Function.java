@@ -47,6 +47,10 @@ public abstract class Function extends Expression {
         return !children.isEmpty() && children.get(0) instanceof Lambda;
     }
 
+    public boolean supportsShortCircuitQuery() {
+        return true;
+    }
+
     public final String getName() {
         return name;
     }

@@ -28,9 +28,11 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -113,7 +115,9 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
             }
         }
         // set short circuit flag and modify nothing to the plan
-        if (olapTable.getBaseSchemaKeyColumns().size() <= colNames.size()) {
+        if (olapTable.getBaseSchemaKeyColumns().size() <= colNames.size()
+                && !root.anyMatch(plan -> ExpressionUtils.deepAnyMatch(((Plan) plan).getExpressions(),
+                        expr -> expr instanceof Function && !((Function) expr).supportsShortCircuitQuery()))) {
             statementContext.setShortCircuitQuery(true);
         }
         return root;

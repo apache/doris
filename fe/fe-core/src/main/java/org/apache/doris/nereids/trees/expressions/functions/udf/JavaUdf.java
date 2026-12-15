@@ -31,9 +31,12 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Udf;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -59,6 +62,7 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
     private final String closeFn;
     private final String checkSum;
     private final boolean isStaticLoad;
+    private final boolean useAiResource;
     private final long expirationTime;
 
     /**
@@ -68,7 +72,8 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
             FunctionSignature signature,
             NullableMode nullableMode, FunctionVolatility volatility, VolatileIdentity volatileIdentity,
             String objectFile, String symbol, String prepareFn, String closeFn,
-            String checkSum, boolean isStaticLoad, long expirationTime, Expression... args) {
+            String checkSum, boolean isStaticLoad, long expirationTime, boolean useAiResource,
+            Expression... args) {
         super(name, args);
         this.dbName = dbName;
         this.functionId = functionId;
@@ -83,7 +88,25 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
         this.closeFn = closeFn;
         this.checkSum = checkSum;
         this.isStaticLoad = isStaticLoad;
+        this.useAiResource = useAiResource;
         this.expirationTime = expirationTime;
+    }
+
+    @Override
+    public void checkLegalityAfterRewrite() {
+        if (useAiResource) {
+            Expression name = ExpressionUtils.foldConstantArgument(getArgument(0));
+            if (!(name instanceof StringLikeLiteral) || ((StringLikeLiteral) name).getStringValue().isEmpty()) {
+                throw new AnalysisException("Resource name must be a non-empty constant string");
+            }
+            AIFunction.validateAndRegisterResource(((StringLikeLiteral) name).getStringValue());
+        }
+    }
+
+    // PointQueryExecutor opens output expressions without the QueryContext that supplies AI resources.
+    @Override
+    public boolean supportsShortCircuitQuery() {
+        return !useAiResource;
     }
 
     @Override
@@ -124,7 +147,7 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
         Preconditions.checkArgument(children.size() == this.children.size());
         return new JavaUdf(getName(), functionId, dbName, binaryType, signature, nullableMode,
                 volatility, volatileIdentity,
-                objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
+                objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime, useAiResource,
                 children.toArray(new Expression[0]));
     }
 
@@ -138,7 +161,7 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
         Preconditions.checkState(isVolatile(), "Only volatile Java UDF can ignore unique id");
         return new JavaUdf(getName(), functionId, dbName, binaryType, signature, nullableMode,
                 volatility, volatileIdentity.withIgnoreUniqueId(ignoreUniqueId),
-                objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
+                objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime, useAiResource,
                 children.toArray(new Expression[0]));
     }
 
@@ -150,7 +173,7 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
         }
         return new JavaUdf(getName(), functionId, dbName, binaryType, signature, nullableMode,
                 volatility, VolatileIdentity.newVolatileIdentity(),
-                objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime,
+                objectFile, symbol, prepareFn, closeFn, checkSum, isStaticLoad, expirationTime, useAiResource,
                 children.toArray(new Expression[0]));
     }
 
@@ -193,7 +216,7 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
                 scalar.getSymbolName(),
                 scalar.getPrepareFnSymbol(),
                 scalar.getCloseFnSymbol(),
-                scalar.getChecksum(), scalar.isStaticLoad(), scalar.getExpirationTime(),
+                scalar.getChecksum(), scalar.isStaticLoad(), scalar.getExpirationTime(), scalar.usesAiResource(),
                 arguments);
 
         JavaUdfBuilder builder = new JavaUdfBuilder(udf);
@@ -223,6 +246,7 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
             expr.setChecksum(checkSum);
             expr.setId(functionId);
             expr.setStaticLoad(isStaticLoad);
+            expr.setUseAiResource(useAiResource);
             expr.setExpirationTime(expirationTime);
             expr.setVolatility(volatility);
             return expr;

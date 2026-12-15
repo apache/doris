@@ -2232,6 +2232,37 @@ TEST(ColumnMapperLocalizeFiltersTest, VisibleLocalFilterAddsPredicateColumnAndCo
     EXPECT_TRUE(localized_slot->data_type()->equals(*int_type));
 }
 
+TEST(ColumnMapperLocalizeFiltersTest, AiJavaUdfPredicateStaysAboveFileReader) {
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper.create_mapping({name_col("text", str())}, {}, {name_col("text", str(), 7)})
+                        .ok());
+
+    TFunction fn;
+    fn.name.__set_function_name("ai_classify");
+    fn.__set_binary_type(TFunctionBinaryType::JAVA_UDF);
+    fn.__set_use_ai_resource(true);
+    fn.__set_arg_types({str()->to_thrift(), str()->to_thrift()});
+    fn.__set_ret_type(str()->to_thrift());
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    node.__set_type(fn.ret_type);
+    node.__set_fn(fn);
+    node.__set_num_children(2);
+    node.__set_is_nullable(false);
+    auto udf = VectorizedFnCall::create_shared(node);
+    udf->add_child(literal(str(), Field::create_field<TYPE_STRING>("resource")));
+    udf->add_child(table_slot(11, 0, str(), "text"));
+    auto predicate = executable_binary_predicate(
+            TExprOpcode::EQ, udf, literal(str(), Field::create_field<TYPE_STRING>("positive")));
+    TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
+                        .global_indices = {GlobalIndex(0)}};
+
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.localize_filters({filter}, &request).ok());
+    ASSERT_TRUE(mapper.filter_entries().at(GlobalIndex(0)).is_local());
+    EXPECT_TRUE(request.conjuncts.empty());
+}
+
 // DORIS-29685: an ID-less Parquet file is matched by positional ids, so a struct root can be
 // mapped while its children stay unmatched. Final materialization then substitutes NULL for those
 // children, which means the physical slot no longer carries the table value: a whole-root predicate

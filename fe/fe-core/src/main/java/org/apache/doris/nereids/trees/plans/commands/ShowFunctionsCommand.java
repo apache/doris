@@ -290,6 +290,9 @@ public class ShowFunctionsCommand extends ShowCommand {
         if (function.isStaticLoad()) {
             properties.put("STATIC_LOAD", String.valueOf(function.isStaticLoad()));
         }
+        if (function.usesAiResource()) {
+            properties.put("USE_AI_RESOURCE", "true");
+        }
         if (!Strings.isNullOrEmpty(function.getRuntimeVersion())) {
             properties.put("RUNTIME_VERSION", function.getRuntimeVersion());
         }

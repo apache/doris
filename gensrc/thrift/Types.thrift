@@ -450,6 +450,7 @@ struct TFunction {
   17: optional TDictFunction dict_function
   18: optional string runtime_version
   19: optional string function_code
+  20: optional bool use_ai_resource = false
 
   // New FE sends true for Python functions; absent fields preserve the legacy DATETIME mapping.
   // Keep this field id reserved after removing the compatibility option.
@@ -514,6 +515,11 @@ struct TJdbcExecutorCtorParams {
   18: optional bool is_tvf
 }
 
+// Per-executor inputs to the user-defined prepare method.
+struct TJavaUdfPrepareParams {
+  1: optional map<string, string> ai_resource
+}
+
 struct TJavaUdfExecutorCtorParams {
   1: optional TFunction fn
 
@@ -559,6 +565,7 @@ struct TJavaUdfExecutorCtorParams {
 
   // used for array type of nested string column offset when output
   15: optional i64 output_array_string_offsets_ptr
+  16: optional TJavaUdfPrepareParams prepare_params
 }
 
 enum TLoadJobState {

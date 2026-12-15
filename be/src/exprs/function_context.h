@@ -29,7 +29,9 @@
 namespace doris {
 
 class ConstantExprResult;
+class Status;
 class TDictFunction;
+class TJavaUdfExecutorCtorParams;
 struct StringRef;
 class RuntimeState;
 
@@ -159,6 +161,8 @@ public:
     // constant. This function can be used to obtain user-specified constants in a UDF's
     // Init() or Close() functions.
     doris::ConstantExprResult* get_constant_col(int arg_idx) const;
+
+    Status set_udf_prepare_params(TJavaUdfExecutorCtorParams& params) const;
 
     // Creates a StringRef, which memory is available when this function context is used next time
     StringRef create_temp_string_val(int64_t len);

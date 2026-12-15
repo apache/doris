@@ -74,6 +74,9 @@ public class FunctionToSqlConverter {
         }
 
         if (fn.getBinaryType() == Function.BinaryType.JAVA_UDF) {
+            if (fn.usesAiResource()) {
+                sb.append(",\n  \"USE_AI_RESOURCE\"=\"true\"");
+            }
             sb.append(",\n  \"FILE\"=")
                     .append("\"" + (fn.getLocation() == null ? "" : fn.getLocation().toString()) + "\"");
             boolean isReturnNull = fn.getNullableMode() == NullableMode.ALWAYS_NULLABLE;
