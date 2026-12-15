@@ -43,12 +43,22 @@
 
 namespace doris::segment_v2::variant_writer_helpers {
 
-bool can_defer_subcolumn(const TabletSchema& schema, const TabletColumn& column) {
+bool can_defer_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column) {
+    return (is_scalar_type(column.type()) || column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY) &&
+           can_prune_empty_subcolumn(ctx, column);
+}
+
+bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column) {
     if (!column.is_extracted_column() || !column.is_nullable() || column.is_nested_subcolumn() ||
-        (!is_scalar_type(column.type()) && column.type() != FieldType::OLAP_FIELD_TYPE_ARRAY)) {
+        ctx == nullptr || !ctx->variant_compaction_paths) {
         return false;
     }
-    const auto& parent = schema.column_by_uid(column.parent_unique_id());
+    const auto& paths = *ctx->variant_compaction_paths;
+    const auto it = paths.find(column.parent_unique_id());
+    if (it == paths.end() || it->second.may_have_capped_sparse_stats) {
+        return false;
+    }
+    const auto& parent = ctx->tablet_schema->column_by_uid(column.parent_unique_id());
     return !parent.variant_enable_doc_mode() && !parent.variant_enable_nested_group();
 }
 

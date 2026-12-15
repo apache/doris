@@ -379,7 +379,7 @@ Status VerticalSegmentWriter::_create_writers(const TabletSchemaSPtr& tablet_sch
         // SEARCH needs the empty leaf when sparse statistics cannot prove absence.
         // BM25 also counts its NULL documents, even when no term matches.
         if (_opts.write_type == DataWriteType::TYPE_COMPACTION &&
-            variant_writer_helpers::can_defer_subcolumn(*tablet_schema, column) &&
+            variant_writer_helpers::can_defer_subcolumn(_opts.rowset_ctx, column) &&
             column_inverted_indexes(*tablet_schema, column, _opts.rowset_ctx).empty()) {
             // Reserve the statistics slot now. The first non-NULL batch opens the writer.
             ColumnWriterOptions opts;
