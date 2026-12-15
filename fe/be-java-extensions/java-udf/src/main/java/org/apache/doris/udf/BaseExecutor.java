@@ -20,12 +20,12 @@ package org.apache.doris.udf;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.classloader.ScannerLoader;
+import org.apache.doris.common.classloader.ThreadClassLoaderContext;
 import org.apache.doris.common.exception.InternalException;
 import org.apache.doris.common.exception.UdfRuntimeException;
 import org.apache.doris.common.jni.utils.JavaUdfDataType;
 import org.apache.doris.common.jni.utils.JavaUdfStructType;
 import org.apache.doris.common.jni.utils.UdfClassCache;
-import org.apache.doris.common.jni.utils.UdfUtils;
 import org.apache.doris.common.jni.vec.ColumnValueConverter;
 import org.apache.doris.common.jni.vec.VectorTable;
 import org.apache.doris.thrift.TFunction;
@@ -40,7 +40,9 @@ import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.net.MalformedURLException;
 import java.net.URLClassLoader;
 import java.time.LocalDate;
@@ -103,6 +105,7 @@ public abstract class BaseExecutor {
 
     protected void init(TJavaUdfExecutorCtorParams request, String jarPath,
             Type funcRetType, Type... parameterTypes) throws UdfRuntimeException {
+        boolean initialized = false;
         try {
             isStaticLoad = request.getFn().isSetIsStaticLoad() && request.getFn().is_static_load;
             long expirationTime = 360L; // default is 6 hours
@@ -112,21 +115,48 @@ public abstract class BaseExecutor {
             objCache = getClassCache(jarPath, request.getFn().getSignature(), request.getFn().getId(),
                     expirationTime, funcRetType, parameterTypes);
             Constructor<?> ctor = objCache.udfClass.getConstructor();
-            udf = ctor.newInstance();
+            try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(udfClassLoader())) {
+                udf = ctor.newInstance();
+            }
+            initialized = true;
         } catch (MalformedURLException e) {
             throw new UdfRuntimeException("Unable to load jar.", e);
         } catch (SecurityException e) {
             throw new UdfRuntimeException("Unable to load function.", e);
         } catch (ClassNotFoundException e) {
-            throw new UdfRuntimeException("Unable to find class.", e);
+            throw new UdfRuntimeException("Unable to find class for Java UDF [" + className + "]: "
+                    + e.getMessage(), e);
+        } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
+            throw new UdfRuntimeException("Unable to load or initialize Java UDF [" + className + "]: " + e, e);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getTargetException();
+            throw new UdfRuntimeException("Unable to construct Java UDF [" + className + "]: " + cause, cause);
         } catch (NoSuchMethodException e) {
             throw new UdfRuntimeException(
                     "Unable to find constructor with no arguments.", e);
         } catch (IllegalArgumentException e) {
             throw new UdfRuntimeException(
-                    "Unable to call UDF constructor with no arguments.", e);
+                    "Unable to initialize Java UDF [" + className + "]: " + e.getMessage(), e);
         } catch (Exception e) {
             throw new UdfRuntimeException("Unable to call create UDF instance.", e);
+        } finally {
+            // A rejected constructor never returns an executor to JNI for normal close().
+            if (!initialized) {
+                closeOnInitializationFailure();
+            }
+        }
+    }
+
+    protected final void closeOnInitializationFailure() {
+        // Published static caches and preinstalled directories have shared ownership.
+        // Only the failed executor's per-JAR loader can be closed here.
+        if (!isStaticLoad && classLoader != null) {
+            try {
+                classLoader.close();
+            } catch (IOException e) {
+                LOG.warn("Failed to close Java UDF loader after initialization failure", e);
+            }
+            classLoader = null;
         }
     }
 
@@ -141,7 +171,7 @@ public abstract class BaseExecutor {
             if (cache != null) {
                 // Reuse the cached classLoader to ensure dependent classes can be loaded.
                 // NOTE: cache.classLoader may be null when the UDF was originally loaded via
-                // the system class loader (jarPath empty / custom_lib UDF); see
+                // the shared preinstalled UDF loader (jarPath empty); see
                 // UdfClassCache#classLoader. A null value here is a valid cached state and
                 // must NOT trigger a rebuild — only an actual cache miss does.
                 classLoader = cache.classLoader;
@@ -150,34 +180,45 @@ public abstract class BaseExecutor {
         if (cache == null) {
             ClassLoader loader;
             if (Strings.isNullOrEmpty(jarPath)) {
-                // if jarPath is empty, which means the UDF jar is located in custom_lib
-                // and already be loaded when BE start.
-                // so here we use system class loader to load UDF class.
-                loader = ClassLoader.getSystemClassLoader();
+                // Operator-preinstalled archives share a trusted loader owned by the BE JVM.
+                loader = UserFunctionLoaders.preinstalled();
             } else {
-                ClassLoader parent = getClass().getClassLoader();
-                classLoader = UdfUtils.getClassLoader(jarPath, parent);
+                classLoader = UserFunctionLoaders.forJar(jarPath);
                 loader = classLoader;
             }
             cache = new UdfClassCache();
             cache.allMethods = new HashMap<>();
-            cache.udfClass = Class.forName(className, true, loader);
-            cache.methodAccess = MethodAccess.get(cache.udfClass);
             cache.classLoader = classLoader;
-            checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
-            if (isStaticLoad) {
-                UdfClassCache effective = ScannerLoader.cacheClassLoader(
-                        functionSignature, functionId, cache, expirationTime);
-                if (effective != cache) {
-                    // Another thread won the publish race. Our locally-built cache (and its
-                    // URLClassLoader) was already closed inside cacheClassLoader(); switch to
-                    // the published one so we share its live classLoader.
-                    cache = effective;
-                    classLoader = cache.classLoader;
+            boolean initialized = false;
+            try {
+                try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(loader)) {
+                    cache.udfClass = Class.forName(className, true, loader);
+                }
+                cache.methodAccess = MethodAccess.get(cache.udfClass);
+                checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
+                if (isStaticLoad) {
+                    UdfClassCache effective = ScannerLoader.cacheClassLoader(
+                            functionSignature, functionId, cache, expirationTime);
+                    if (effective != cache) {
+                        // ScannerLoader closed the losing cache; retain the published winner.
+                        cache = effective;
+                        classLoader = cache.classLoader;
+                    }
+                }
+                initialized = true;
+            } finally {
+                // Static initializer AssertionError also leaves an unpublished loader owned here.
+                if (!initialized) {
+                    cache.close();
+                    classLoader = null;
                 }
             }
         }
         return cache;
+    }
+
+    protected final ClassLoader udfClassLoader() {
+        return objCache.udfClass.getClassLoader();
     }
 
     protected abstract void checkAndCacheUdfClass(UdfClassCache cache, Type funcRetType, Type... parameterTypes)

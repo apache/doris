@@ -35,6 +35,7 @@
 #include "core/field.h"
 #include "core/string_ref.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "exec/connector/jni_connector.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "runtime/user_function_cache.h"
@@ -43,15 +44,15 @@
 namespace doris {
 #include "common/compile_check_begin.h"
 
-const char* UDAF_EXECUTOR_CLASS = "org/apache/doris/udf/UdafExecutor";
-const char* UDAF_EXECUTOR_CTOR_SIGNATURE = "([B)V";
-const char* UDAF_EXECUTOR_CLOSE_SIGNATURE = "()V";
-const char* UDAF_EXECUTOR_DESTROY_SIGNATURE = "()V";
-const char* UDAF_EXECUTOR_ADD_SIGNATURE = "(ZIIJILjava/util/Map;)V";
-const char* UDAF_EXECUTOR_SERIALIZE_SIGNATURE = "(J)[B";
-const char* UDAF_EXECUTOR_MERGE_SIGNATURE = "(J[B)V";
-const char* UDAF_EXECUTOR_GET_SIGNATURE = "(JLjava/util/Map;)J";
-const char* UDAF_EXECUTOR_RESET_SIGNATURE = "(J)V";
+inline constexpr const char* UDAF_EXECUTOR_CLASS = "org/apache/doris/udf/UdafExecutor";
+inline constexpr const char* UDAF_EXECUTOR_CTOR_SIGNATURE = "([B)V";
+inline constexpr const char* UDAF_EXECUTOR_CLOSE_SIGNATURE = "()V";
+inline constexpr const char* UDAF_EXECUTOR_DESTROY_SIGNATURE = "()V";
+inline constexpr const char* UDAF_EXECUTOR_ADD_SIGNATURE = "(ZIIJILjava/util/Map;)V";
+inline constexpr const char* UDAF_EXECUTOR_SERIALIZE_SIGNATURE = "(J)[B";
+inline constexpr const char* UDAF_EXECUTOR_MERGE_SIGNATURE = "(J[B)V";
+inline constexpr const char* UDAF_EXECUTOR_GET_SIGNATURE = "(JLjava/util/Map;)J";
+inline constexpr const char* UDAF_EXECUTOR_RESET_SIGNATURE = "(J)V";
 // Calling Java method about those signature means: "(argument-types)return-type"
 // https://www.iitk.ac.in/esc101/05Aug/tutorial/native1.1/implementing/method.html
 
@@ -287,14 +288,17 @@ public:
     void create(AggregateDataPtr __restrict place) const override {
         new (place) Data(argument_types.size());
         if (_first_created) {
-            Status status = this->data(place).init_udaf(_fn, _local_location);
-            _first_created = false;
-            _exec_place = place;
+            Status status =
+                    SYNC_POINT_HOOK_RETURN_VALUE(this->data(place).init_udaf(_fn, _local_location),
+                                                 "AggregateJavaUdaf::init_udaf");
             if (UNLIKELY(!status.ok())) {
-                static_cast<void>(this->data(place).destroy());
+                // A rejected Java constructor has no executor for destroy() to call.
+                // Release acquired JNI references, but leave the aggregate ready to initialize.
                 this->data(place).~Data();
                 throw doris::Exception(ErrorCode::INTERNAL_ERROR, status.to_string());
             }
+            _first_created = false;
+            _exec_place = place;
         }
     }
 
