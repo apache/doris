@@ -19,6 +19,8 @@ package org.apache.doris.nereids.trees.expressions.functions;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.TryCast;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.TimeStampTzType;
@@ -46,9 +48,15 @@ import java.util.List;
  * <p>A string column can hold zoned and zone-less rows together, so the overload alone does not suit
  * every row: the DATETIME string parser rejects zone offsets that the TIMESTAMPTZ one accepts, such as
  * {@code -14:21}. A call whose overload moves away from TIMESTAMPTZ therefore converts each string
- * argument through TIMESTAMPTZ, the cast it got before the move, and then to DATETIMEV2, which reads
- * the instant back in the session time zone. The rows TIMESTAMPTZ parses are still parsed, and a
- * zone-less row keeps its wall-clock time.
+ * argument through TIMESTAMPTZ, the cast it got before the move, and then to DATETIMEV2 with a try
+ * cast, which reads the instant back in the session time zone. The rows TIMESTAMPTZ parses are still
+ * parsed, and a zone-less row keeps its wall-clock time.
+ *
+ * <p>A valid instant near year 0000 or 9999 can have no session-local time in the DATETIMEV2 years,
+ * such as {@code 9999-12-31 23:00:00+00:00} under {@code +08:00}. The try cast reads it as NULL in
+ * either cast mode, and the converted call is wrapped as {@code coalesce(converted, before)}, where
+ * {@code before} is the TIMESTAMPTZ call it was before the move. Such a row keeps the result it had,
+ * so every input that computed before the move still computes.
  */
 public interface SearchSignatureForDateDiff extends ExplicitlyCastableSignature {
 
@@ -73,11 +81,20 @@ public interface SearchSignatureForDateDiff extends ExplicitlyCastableSignature 
                         ExplicitlyCastableSignature.super.searchSignature(withTimeStampTzLast(signatures)))) {
             return (Expression) this;
         }
-        // the converted arguments are no longer strings, so preparing the result again changes nothing
-        return withChildren(argument -> argument.getDataType().isStringLikeType()
-                ? TypeCoercionUtils.castIfNotSameType(
-                        TypeCoercionUtils.castIfNotSameType(argument, TimeStampTzType.MAX), DateTimeV2Type.MAX)
+        // neither call has a string argument left, so preparing either one again changes nothing
+        Expression wallClock = withChildren(argument -> argument.getDataType().isStringLikeType()
+                ? new TryCast(asTimeStampTz(argument), DateTimeV2Type.MAX)
                 : argument);
+        Expression instant = withChildren(argument -> argument.getDataType().isStringLikeType()
+                ? asTimeStampTz(argument)
+                : argument);
+        return new Coalesce(TypeCoercionUtils.processBoundFunction((BoundFunction) wallClock),
+                TypeCoercionUtils.processBoundFunction((BoundFunction) instant));
+    }
+
+    /** the cast a string argument got before the overload moved */
+    static Expression asTimeStampTz(Expression argument) {
+        return TypeCoercionUtils.castIfNotSameType(argument, TimeStampTzType.MAX);
     }
 
     /** whether the call has a string-typed argument and no string literal to inspect */

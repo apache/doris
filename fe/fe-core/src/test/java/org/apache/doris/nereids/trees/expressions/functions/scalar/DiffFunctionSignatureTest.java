@@ -21,6 +21,7 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.ComputeSignature;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -216,28 +217,45 @@ public class DiffFunctionSignatureTest {
      * Binding DATETIMEV2 alone would hand the slot to the DATETIME string parser, which rejects zone
      * offsets the TIMESTAMPTZ parser accepts, such as {@code -14:21}. A call whose overload moved from
      * TIMESTAMPTZ to DATETIMEV2 therefore converts each string argument through TIMESTAMPTZ(6), the
-     * cast it got before the overload moved, and reads the instant back as DATETIMEV2(6).
+     * cast it got before the overload moved, and reads the instant back as DATETIMEV2(6) with a try
+     * cast. A valid instant whose session-local time is outside the DATETIMEV2 years reads back as
+     * NULL, so the call is wrapped in {@code coalesce} with the TIMESTAMPTZ call it was before the
+     * overload moved, and the inputs that computed before still compute.
      */
     @Test
-    public void testVarcharSlotsAreConvertedThroughTimeStampTz() {
+    public void testVarcharSlotsAreConvertedWithATimeStampTzFallback() {
         SlotReference left = SlotReference.of("a", VarcharType.SYSTEM_DEFAULT);
         SlotReference right = SlotReference.of("b", VarcharType.SYSTEM_DEFAULT);
         for (NamedDiffConstructor c : DIFF_CONSTRUCTORS) {
-            Expression coerced = TypeCoercionUtils.processBoundFunction(
-                    (BoundFunction) c.constructor.apply(left, right));
-            Assertions.assertEquals(throughTimeStampTz(left), coerced.child(0),
-                    c.name + ": varchar arg0 should be cast to TIMESTAMPTZ(6) and then to DATETIMEV2(6)");
-            Assertions.assertEquals(throughTimeStampTz(right), coerced.child(1),
-                    c.name + ": varchar arg1 should be cast to TIMESTAMPTZ(6) and then to DATETIMEV2(6)");
-            FunctionSignature signature = ((ComputeSignature) coerced).getSignature();
-            Assertions.assertInstanceOf(DateTimeV2Type.class, signature.getArgType(0),
-                    c.name + ": the converted call should still bind DateTimeV2Type on arg0");
-            Assertions.assertInstanceOf(DateTimeV2Type.class, signature.getArgType(1),
-                    c.name + ": the converted call should still bind DateTimeV2Type on arg1");
+            Expression call = (Expression) c.constructor.apply(left, right);
+            Expression coerced = TypeCoercionUtils.processBoundFunction((BoundFunction) call);
+            Assertions.assertInstanceOf(Coalesce.class, coerced,
+                    c.name + ": the converted call should be wrapped in coalesce");
+            Assertions.assertEquals(2, coerced.arity(), c.name + ": wall-clock call, then the fallback");
+
+            Expression wallClock = coerced.child(0);
+            Assertions.assertEquals(call.getClass(), wallClock.getClass(), c.name);
+            Assertions.assertEquals(ImmutableList.of(throughTimeStampTz(left), throughTimeStampTz(right)),
+                    wallClock.children(),
+                    c.name + ": each varchar arg should be cast to TIMESTAMPTZ(6), then try-cast to DATETIMEV2(6)");
+            assertBindsArgs(DateTimeV2Type.class, wallClock, c.name + ": the wall-clock call");
+
+            Expression fallback = coerced.child(1);
+            Assertions.assertEquals(call.getClass(), fallback.getClass(), c.name);
+            Assertions.assertEquals(ImmutableList.of(asTimeStampTz(left), asTimeStampTz(right)),
+                    fallback.children(),
+                    c.name + ": the fallback should cast each varchar arg to TIMESTAMPTZ(6), as before the move");
+            assertBindsArgs(TimeStampTzType.class, fallback, c.name + ": the fallback");
+            Assertions.assertEquals(fallback.getDataType(), coerced.getDataType(),
+                    c.name + ": the call should keep the return type of the TIMESTAMPTZ call");
 
             // The analyzer prepares a function more than once, so a converted call comes back unchanged.
             Assertions.assertSame(coerced, coerced.prepareBeforeTypeCoercion(),
                     c.name + ": a converted call should not be converted again");
+            Assertions.assertSame(wallClock, wallClock.prepareBeforeTypeCoercion(),
+                    c.name + ": the wall-clock call should not be converted again");
+            Assertions.assertSame(fallback, fallback.prepareBeforeTypeCoercion(),
+                    c.name + ": the fallback should not be converted again");
             Assertions.assertEquals(coerced, TypeCoercionUtils.processBoundFunction((BoundFunction) coerced),
                     c.name + ": a converted call should be coerced to itself");
         }
@@ -287,17 +305,37 @@ public class DiffFunctionSignatureTest {
         String sql = "select hours_diff(a, b)"
                 + " from (select '1800-01-01 01:00:00-14:21' as a, '1800-01-01 00:00:00-14:21' as b) t";
         Plan plan = PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(sql).getPlan();
-        List<Expression> calls = new ArrayList<>();
-        plan.foreach(node -> {
-            for (Expression expression : ((Plan) node).getExpressions()) {
-                calls.addAll(expression.collectToList(HoursDiff.class::isInstance));
-            }
-        });
-        Assertions.assertEquals(1, calls.size(), sql);
-        for (Expression argument : calls.get(0).children()) {
-            List<Expression> slots = argument.collectToList(SlotReference.class::isInstance);
-            Assertions.assertEquals(1, slots.size(), argument.toSql());
-            Assertions.assertEquals(throughTimeStampTz(slots.get(0)), argument, sql);
+        List<Expression> converted = collect(plan, Coalesce.class);
+        Assertions.assertEquals(1, converted.size(), sql);
+        Expression wallClock = converted.get(0).child(0);
+        Expression fallback = converted.get(0).child(1);
+        Assertions.assertInstanceOf(HoursDiff.class, wallClock, sql);
+        Assertions.assertInstanceOf(HoursDiff.class, fallback, sql);
+        for (int i = 0; i < 2; i++) {
+            List<Expression> slots = wallClock.child(i).collectToList(SlotReference.class::isInstance);
+            Assertions.assertEquals(1, slots.size(), wallClock.child(i).toSql());
+            Assertions.assertEquals(throughTimeStampTz(slots.get(0)), wallClock.child(i), sql);
+            Assertions.assertEquals(asTimeStampTz(slots.get(0)), fallback.child(i), sql);
+        }
+    }
+
+    /**
+     * Valid UTC instants whose session-local time is outside the DATETIMEV2 years, near 9999 under a
+     * positive offset and near 0000 under a negative one, computed through TIMESTAMPTZ before the
+     * overload moved. Their wall-clock call has no value to compute, so the call keeps its fallback,
+     * which folds to the result computed before, in either cast mode. The FE leaves that local
+     * conversion to the BE, whose try cast gives NULL for it. A zone-less value beside such an instant
+     * falls back with it and is read as an instant, as before.
+     */
+    @Test
+    public void testInstantsWithoutASessionLocalTimeKeepTheirTimeStampTzResult() {
+        for (boolean strict : new boolean[] {false, true}) {
+            assertFallsBackTo("1", "+08:00", strict, "hours_diff",
+                    "9999-12-31 23:00:00+00:00", "9999-12-31 22:00:00+00:00");
+            assertFallsBackTo("1", "-08:00", strict, "hours_diff",
+                    "0000-01-01 01:00:00+00:00", "0000-01-01 00:00:00+00:00");
+            assertFallsBackTo("24", "+08:00", strict, "hours_diff",
+                    "9999-12-31 23:00:00+00:00", "9999-12-31 07:00:00");
         }
     }
 
@@ -334,8 +372,45 @@ public class DiffFunctionSignatureTest {
                 sql + " under time_zone " + timeZone);
     }
 
+    private static void assertFallsBackTo(String expected, String timeZone, boolean strict, String function,
+            String left, String right) {
+        String sql = "select " + function + "(a, b) from (select '" + left + "' as a, '" + right + "' as b) t";
+        String where = sql + " under time_zone " + timeZone + ", enable_strict_cast " + strict;
+        ConnectContext connectContext = MemoTestUtils.createConnectContext();
+        connectContext.getSessionVariable().setTimeZone(timeZone);
+        connectContext.getSessionVariable().enableStrictCast = strict;
+        Plan plan = PlanChecker.from(connectContext).analyze(sql).rewrite().getPlan();
+        List<Expression> converted = collect(plan, Coalesce.class);
+        Assertions.assertEquals(1, converted.size(), where + ": the call should keep its TIMESTAMPTZ fallback");
+        Expression fallback = converted.get(0).child(1);
+        Assertions.assertInstanceOf(Literal.class, fallback, where + ": the fallback should fold");
+        Assertions.assertEquals(expected, ((Literal) fallback).getStringValue(), where);
+        Assertions.assertFalse(converted.get(0).child(0).collectToList(TryCast.class::isInstance).isEmpty(),
+                where + ": the session-local value should be left to the try cast");
+    }
+
+    private static List<Expression> collect(Plan plan, Class<? extends Expression> type) {
+        List<Expression> found = new ArrayList<>();
+        plan.foreach(node -> {
+            for (Expression expression : ((Plan) node).getExpressions()) {
+                found.addAll(expression.collectToList(type::isInstance));
+            }
+        });
+        return found;
+    }
+
+    private static void assertBindsArgs(Class<?> argType, Expression call, String message) {
+        FunctionSignature signature = ((ComputeSignature) call).getSignature();
+        Assertions.assertInstanceOf(argType, signature.getArgType(0), message + " should bind arg0");
+        Assertions.assertInstanceOf(argType, signature.getArgType(1), message + " should bind arg1");
+    }
+
+    private static Expression asTimeStampTz(Expression argument) {
+        return new Cast(argument, TimeStampTzType.of(6));
+    }
+
     private static Expression throughTimeStampTz(Expression argument) {
-        return new Cast(new Cast(argument, TimeStampTzType.of(6)), DateTimeV2Type.of(6));
+        return new TryCast(asTimeStampTz(argument), DateTimeV2Type.of(6));
     }
 
     private static final class NamedDiffConstructor {
