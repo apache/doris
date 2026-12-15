@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.NameSpaceContext;
@@ -164,7 +165,8 @@ public class ExternalCatalogNamespaceFailureTest extends TestWithFeService {
     @Test
     public void testHealthyMvContextCopiesNamespaceAndBecomesCurrent() {
         NameSpaceContext saved = connectContext.getNameSpaceContext();
-        ConnectContext mv = MTMVPlanUtil.createBasicMvContext(connectContext, List.of(), Map.of());
+        ConnectContext mv = MTMVPlanUtil.createBasicMvContext(
+                connectContext, List.of(), Map.of(), UserIdentity.ADMIN);
         Assertions.assertNotSame(connectContext, mv);
         Assertions.assertSame(mv, ConnectContext.get());
         Assertions.assertEquals(saved.getDefaultCatalog(), mv.getDefaultCatalog());
@@ -180,7 +182,7 @@ public class ExternalCatalogNamespaceFailureTest extends TestWithFeService {
         }
         previousCatalog.makeUnavailable();
         Assertions.assertThrows(RuntimeException.class,
-                () -> MTMVPlanUtil.createBasicMvContext(connectContext, List.of(), Map.of()));
+                () -> MTMVPlanUtil.createBasicMvContext(connectContext, List.of(), Map.of(), UserIdentity.ADMIN));
         Assertions.assertSame(noPreviousContext ? null : connectContext, ConnectContext.get());
     }
 

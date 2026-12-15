@@ -21,6 +21,7 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVAlterOpType;
 import org.apache.doris.mtmv.MTMVPartitionState;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
@@ -71,9 +72,13 @@ public class AlterMTMV implements Writable {
     // existed carries the whole map, and an absent member reads as false, which is the replacing behavior.
     @SerializedName("mps")
     private boolean mergePartitionStates;
-    // Whether the materialized rows recorded by this task were filtered or masked by owner data policies.
-    @SerializedName("mwp")
-    private Boolean materializedWithPolicy;
+    // Canonical signature of owner data policies applied when materializing rows recorded by this task.
+    // Empty string means no policies; "MIXED" means partitions were materialized under different policies.
+    @SerializedName("psig")
+    private String materializedPolicySignature;
+    // Base-table columns referenced by the applied owner data policies (empty when no policies or MIXED).
+    @SerializedName("pcol")
+    private Map<BaseTableInfo, Set<String>> materializedPolicyColumns;
 
     public AlterMTMV(TableNameInfo mvName, MTMVRefreshInfo refreshInfo, MTMVAlterOpType opType) {
         this.mvName = Objects.requireNonNull(mvName, "require mvName object");
@@ -189,12 +194,20 @@ public class AlterMTMV implements Writable {
                 : Sets.newLinkedHashSet(removedSnapshotPartitions);
     }
 
-    public Boolean getMaterializedWithPolicy() {
-        return materializedWithPolicy;
+    public String getMaterializedPolicySignature() {
+        return materializedPolicySignature;
     }
 
-    public void setMaterializedWithPolicy(Boolean materializedWithPolicy) {
-        this.materializedWithPolicy = materializedWithPolicy;
+    public void setMaterializedPolicySignature(String materializedPolicySignature) {
+        this.materializedPolicySignature = materializedPolicySignature;
+    }
+
+    public Map<BaseTableInfo, Set<String>> getMaterializedPolicyColumns() {
+        return materializedPolicyColumns;
+    }
+
+    public void setMaterializedPolicyColumns(Map<BaseTableInfo, Set<String>> materializedPolicyColumns) {
+        this.materializedPolicyColumns = materializedPolicyColumns;
     }
 
     @Override

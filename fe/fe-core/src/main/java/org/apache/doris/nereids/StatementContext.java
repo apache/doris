@@ -56,6 +56,7 @@ import org.apache.doris.datasource.plugin.PluginDrivenSchemaCacheValue;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCache;
+import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -454,8 +455,8 @@ public class StatementContext implements Closeable {
 
     private boolean isInsert = false;
     private Optional<Map<TableIf, Set<Expression>>> mvRefreshPredicates = Optional.empty();
-    // Whether any row filter or column mask policy was applied during planning.
-    private boolean appliedDataPolicy = false;
+    // Canonical row-filter and column-mask policies applied during planning, lazily allocated.
+    private MTMVPolicySignature appliedDataPolicy;
 
     // The RAW data-file paths a distributed rewrite_data_files group must scope its scan to.
     // PluginDrivenScanNode reads it and pins it onto the connector scan handle
@@ -2649,12 +2650,19 @@ public class StatementContext implements Closeable {
         queryStatsRecorded = true;
     }
 
-    public boolean isAppliedDataPolicy() {
+    public MTMVPolicySignature getAppliedDataPolicy() {
         return appliedDataPolicy;
     }
 
-    public void setAppliedDataPolicy(boolean appliedDataPolicy) {
-        this.appliedDataPolicy = appliedDataPolicy;
+    public MTMVPolicySignature getOrCreateAppliedDataPolicy() {
+        if (appliedDataPolicy == null) {
+            appliedDataPolicy = new MTMVPolicySignature();
+        }
+        return appliedDataPolicy;
+    }
+
+    public String getAppliedDataPolicySignature() {
+        return appliedDataPolicy == null ? "" : appliedDataPolicy.toSignature();
     }
 
     public Optional<Map<TableIf, Set<Expression>>> getMvRefreshPredicates() {
