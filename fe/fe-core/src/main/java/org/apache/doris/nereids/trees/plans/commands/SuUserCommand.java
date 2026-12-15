@@ -55,6 +55,8 @@ import java.util.Set;
  * <ul>
  * <li>Allowed only for accounts holding {@code PROXY_PRIV} (or {@code ADMIN_PRIV}, which implies
  *     it); a session that does not switch keeps the switching account's own grants.</li>
+ * <li>Built-in source only: the narrowing is applied by the built-in privilege model, so SU is refused
+ *     while {@code access_controller_type} installs any other source for the instance.</li>
  * <li>Narrowing only: every requested role must already be GRANTED to the target user. The session
  *     then holds exactly the listed roles: the grants of those roles and the row policies bound to
  *     those roles. A grant or a row policy bound to a role outside the list does not apply. A row
@@ -89,6 +91,13 @@ public class SuUserCommand extends Command implements NoForward {
             // the access-denied error code (1227) like every sibling privilege gate; the token is what
             // clients and the regression suite match
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "PROXY_PRIV");
+        }
+        // the role narrowing is applied by the built-in privilege model: under any other source governing
+        // the instance's checks the switch is refused
+        if (!Env.getCurrentEnv().getAccessManager().isInstanceScopeBuiltIn()) {
+            throw new AnalysisException("SU requires the built-in authorization source"
+                    + " (access_controller_type = default): the role narrowing is applied by the built-in"
+                    + " privilege model only");
         }
 
         userIdentity.analyze();

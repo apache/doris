@@ -1117,6 +1117,15 @@ public class AccessControllerManager {
         return systemScopeController() == candidate;
     }
 
+    /**
+     * Whether the source governing instance scope - the one {@code access_controller_type} installs - is the
+     * built-in privilege model. SU asks this before it switches a session: the role narrowing it installs is
+     * applied by the built-in model.
+     */
+    public boolean isInstanceScopeBuiltIn() {
+        return systemScopeController() instanceof InternalAuthorizationPlugin;
+    }
+
     // ==== Global ====
     public boolean checkGlobalPriv(ConnectContext ctx, PrivPredicate wanted) {
         return decide(ctx.getCurrentUserIdentity(), AuthorizedResource.global(),

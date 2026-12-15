@@ -20,7 +20,9 @@ package org.apache.doris.mysql.privilege;
 import org.apache.doris.analysis.CompoundPredicate.Operator;
 import org.apache.doris.analysis.PassVar;
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.authorization.AccessAction;
 import org.apache.doris.authorization.AccessContext;
+import org.apache.doris.authorization.AccessDeniedException;
 import org.apache.doris.authorization.AccessRequirement;
 import org.apache.doris.authorization.AccessRequirements;
 import org.apache.doris.authorization.AuthorizedResource;
@@ -60,6 +62,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -1026,6 +1029,65 @@ public class SuUserNarrowingTest extends TestWithFeService {
             new SuUserCommand(new UserIdentity(target, "%"), Lists.newArrayList(roles), null).run(ctx, null);
             Assertions.assertTrue(ctx.isSessionRoleNarrowed());
             return getSQLPlanOrErrorMsg(ctx, "EXPLAIN SELECT * FROM test.su_rows_t", false);
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    /**
+     * SU is refused while the instance's checks are decided by a source other than the built-in model, the
+     * one that applies the narrowing. The PROXY_PRIV gate is still asked of that source first and decided by
+     * it as before: a source that refuses it gives the PROXY_PRIV refusal, a source that grants it gives the
+     * refusal of the switch. Under the built-in model the same switch goes through.
+     */
+    @Test
+    public void testSuIsRefusedUnderAnotherInstanceSource() throws Exception {
+        addUser("src_person", true);
+        createRole("src_role");
+        grantRole("GRANT 'src_role' TO 'src_person'@'%'");
+        ConnectContext ctx = proxySession("src_svc");
+        AccessControllerManager manager = Env.getCurrentEnv().getAccessManager();
+        AuthorizationPlugin builtIn = Deencapsulation.getField(manager, "defaultAccessController");
+        AtomicReference<AccessRequirement> asked = new AtomicReference<>();
+        AtomicBoolean grants = new AtomicBoolean(false);
+        AuthorizationPlugin stub = new AuthorizationPlugin() {
+            @Override
+            public String name() {
+                return "stub_instance_source";
+            }
+
+            @Override
+            public void checkPrivilege(AuthorizedSubject subject, AuthorizedResource resource,
+                    AccessRequirement requirement, AccessContext context) throws AccessDeniedException {
+                asked.set(requirement);
+                if (!grants.get()) {
+                    throw AccessDeniedException.of(subject, resource, requirement, name());
+                }
+            }
+        };
+        SuUserCommand su = new SuUserCommand(new UserIdentity("src_person", "%"),
+                Collections.singletonList("src_role"), null);
+        Deencapsulation.setField(manager, "defaultAccessController", stub);
+        try {
+            Assertions.assertFalse(manager.isInstanceScopeBuiltIn());
+            // the source refuses the gate: the PROXY_PRIV refusal, decided by that source as before
+            AnalysisException gate = Assertions.assertThrows(AnalysisException.class, () -> su.run(ctx, null));
+            Assertions.assertTrue(gate.getMessage().contains("PROXY_PRIV"), gate.getMessage());
+            Assertions.assertTrue(asked.get().getActions().contains(AccessAction.PROXY), asked.get().toString());
+            // the source grants the gate: the switch itself is refused, and the session is left as it was
+            grants.set(true);
+            AnalysisException refused = Assertions.assertThrows(AnalysisException.class, () -> su.run(ctx, null));
+            Assertions.assertTrue(refused.getMessage().contains("built-in authorization source"),
+                    refused.getMessage());
+            Assertions.assertNull(ctx.getAuthenticatedIdentity());
+            Assertions.assertFalse(ctx.isSessionRoleNarrowed());
+        } finally {
+            Deencapsulation.setField(manager, "defaultAccessController", builtIn);
+        }
+        try {
+            Assertions.assertTrue(manager.isInstanceScopeBuiltIn());
+            su.run(ctx, null);
+            Assertions.assertTrue(ctx.isSessionRoleNarrowed());
         } finally {
             connectContext.setThreadLocalInfo();
         }
