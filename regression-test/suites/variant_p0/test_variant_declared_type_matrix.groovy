@@ -70,6 +70,7 @@ suite("test_variant_declared_type_matrix", "p0,nonConcurrent") {
     }
     def table = "variant_declared_type_matrix"
     def layouts = debugPointsEnabled ? [false, true] : [false]
+    def denseArrayRows
     layouts.each { sparse ->
         sql "DROP TABLE IF EXISTS ${table}"
         if (debugPointsEnabled) {
@@ -111,14 +112,17 @@ suite("test_variant_declared_type_matrix", "p0,nonConcurrent") {
                         row.getAsJsonArray(array).collect(canonical), "ARRAY<${label}>".toString())
             }
         }
-        // Quoted date literals must work with or without native arrays in the same batch.
+        // Mixed batches used to accept an extra pair of quotes in either order.
         sql """
             INSERT INTO ${table} VALUES
                 (5, parse_to_variant(json_object(
-                    'a_day', '["''2024-02-29''"]',
+                    'a_day', '["''20240229''",''"2024-03-01"'']',
                     'a_dt', '["''2024-02-29 12:34:56.123456''"]',
-                    'a_ns', '["''2024-02-29 12:34:56.123456789''"]'))),
-                (6, parse_to_variant('{"a_day":[null],"a_dt":[null],"a_ns":[null]}'))
+                    'a_ns', '["''2024-02-29 12:34:56.123456789''"]',
+                    'a_ip4', '["''127.0.0.1''"]',
+                    'a_ip6', '[''"::1"'']',
+                    'a_uid', '["''550e8400-e29b-41d4-a716-446655440000''"]'))),
+                (6, parse_to_variant('{"a_day":[null],"a_dt":[null],"a_ns":[null],"a_ip4":[null],"a_ip6":[null],"a_uid":[null]}'))
         """
         sql """
             INSERT INTO ${table} VALUES
@@ -126,9 +130,17 @@ suite("test_variant_declared_type_matrix", "p0,nonConcurrent") {
                 (8, parse_to_variant(json_object('a_day', '[,"2024-02-29"]'))),
                 (9, parse_to_variant(json_object('a_day', '["''2024-02-29''","bad","2024-03-01" ]')))
         """
-        quickRunTest("text_date_array_${sparse}", """
-            SELECT id, v['a_day'], v['a_dt'], v['a_ns'] FROM ${table} WHERE id >= 5 ORDER BY id
-        """)
+        def arrayQuery = """
+            SELECT id, v['a_day'], v['a_dt'], v['a_ns'], v['a_ip4'], v['a_ip6'], v['a_uid']
+            FROM ${table} WHERE id >= 5 ORDER BY id
+        """
+        // The optional sparse pass must not change the generated golden file.
+        if (sparse) {
+            assertEquals(denseArrayRows, sql(arrayQuery))
+        } else {
+            qt_text_arrays arrayQuery
+            denseArrayRows = sql(arrayQuery)
+        }
         sql "DROP TABLE ${table}"
     }
 }
