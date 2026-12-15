@@ -628,8 +628,9 @@ public class SuUserNarrowingTest extends TestWithFeService {
     /**
      * The authorization-SPI role bridge (what a ranger-hive or third-party source is told when it asks
      * who holds which roles) resolves through the same choke point as the built-in checks: a narrowed
-     * session's override, and the narrowing a BE->FE RPC carries, reach role-bound policies of every
-     * source; the per-user default role and the synthetic baseline never do.
+     * session's override, and the narrowing a BE->FE RPC carries, are what it answers when it is asked
+     * about the narrowed identity (a check of that session is not put to such a source at all); the
+     * per-user default role and the synthetic baseline never are.
      */
     @Test
     public void testAuthorizationSpiRoleBridgeIsNarrowed() throws Exception {
@@ -671,7 +672,8 @@ public class SuUserNarrowingTest extends TestWithFeService {
     /**
      * What an authorization plugin is told a session's roles are. For an ordinary session: the account's
      * stored roles and the session roles its login was granted, never a role it holds only through LDAP.
-     * For a session-narrowed (SU) session: the narrowed roles the target holds through its stored grants,
+     * For a session-narrowed (SU) session: a check routed to the plugin is refused without asking it, and the
+     * role bridge, asked directly, answers the narrowed roles the target holds through its stored grants,
      * none of the switcher's session roles and no LDAP-only role, although the built-in checks count a
      * narrowed LDAP role. Reverting the switch gives the switcher back its own answer.
      */
@@ -728,8 +730,13 @@ public class SuUserNarrowingTest extends TestWithFeService {
             // the built-in checks count the narrowed LDAP role
             Assertions.assertEquals(Sets.newHashSet("plug_a", "plug_ldap"),
                     auth.getRoleNamesByUserWithLdap(person, false));
-            Assertions.assertTrue(manager.decide(person, AuthorizedResource.global(), AccessRequirements.SELECT));
-            Assertions.assertEquals(Collections.singleton("plug_a"), told.get());
+            // the plugin is not the built-in model: a check of the narrowed session is refused without
+            // asking it, and the role bridge, asked directly, answers the narrowed stored roles
+            told.set(null);
+            Assertions.assertFalse(manager.decide(person, AuthorizedResource.global(), AccessRequirements.SELECT));
+            Assertions.assertNull(told.get());
+            Assertions.assertEquals(Collections.singleton("plug_a"),
+                    engine.rolesOf(AccessTranslation.subjectOf(person)));
 
             ctx.revertSessionNarrowing();
             Assertions.assertTrue(manager.decide(ident("plug_svc"), AuthorizedResource.global(),

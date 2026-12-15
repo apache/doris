@@ -504,6 +504,14 @@ public class Auth implements Writable {
     }
 
     /**
+     * Whether an SU narrowing is in force for this identity on this thread, as {@link #narrowingOf} finds it:
+     * the routing in {@link AccessControllerManager} refuses such a check at any source but the built-in model.
+     */
+    static boolean isSessionNarrowed(UserIdentity userIdentity) {
+        return narrowingOf(userIdentity) != null;
+    }
+
+    /**
      * PLACEMENT widening: in an SU-narrowed session, the effective identity's own granted roles
      * that the override left out (its default role, where direct grants live, plus explicit and
      * LDAP roles). Placement is not data authority: the narrowed session runs in the person's
