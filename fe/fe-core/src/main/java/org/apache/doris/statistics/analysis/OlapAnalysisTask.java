@@ -419,7 +419,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
             return;
         }
         Set<Long> expiredPartition = Sets.newHashSet();
-        String columnCondition = "AND col_id = " + StatisticsUtil.quote(col.getName());
+        String columnCondition = "AND col_id = " + StatisticsUtil.quote(StatisticsUtil.escapeSQL(col.getName()));
         for (long partId : columnStats.partitionUpdateRows.keySet()) {
             Partition partition = table.getPartition(partId);
             if (partition == null) {

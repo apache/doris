@@ -48,7 +48,7 @@ public class HistogramCacheLoader extends BasicAsyncCacheLoader<StatisticsCacheK
         Map<String, String> params = new HashMap<>();
         params.put("tblId", String.valueOf(key.tableId));
         params.put("idxId", String.valueOf(key.idxId));
-        params.put("colId", String.valueOf(key.colName));
+        params.put("colId", StatisticsUtil.escapeSQL(String.valueOf(key.colName)));
 
         List<ResultRow> histogramResult =
                 StatisticsUtil.execStatisticQuery(new StringSubstitutor(params)

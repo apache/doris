@@ -280,12 +280,12 @@ public class StatisticsCleaner extends MasterDaemon {
         }
     }
 
-    private void doDelete(String colName, List<String> pred, String tblName) {
+    void doDelete(String colName, List<String> pred, String tblName) {
         String deleteTemplate = "DELETE FROM " + tblName + " WHERE ${left} IN (${right})";
         if (CollectionUtils.isEmpty(pred)) {
             return;
         }
-        String right = pred.stream().map(s -> "'" + s + "'").collect(Collectors.joining(","));
+        String right = pred.stream().map(s -> "'" + StatisticsUtil.escapeSQL(s) + "'").collect(Collectors.joining(","));
         Map<String, String> params = new HashMap<>();
         params.put("left", colName);
         params.put("right", right);

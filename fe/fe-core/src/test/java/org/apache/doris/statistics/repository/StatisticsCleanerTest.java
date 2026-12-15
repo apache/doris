@@ -27,6 +27,7 @@ import org.apache.doris.persist.TableStatsDeletionLog;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.statistics.repository.StatisticsCleaner.ExpiredStats;
+import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -134,5 +135,28 @@ class StatisticsCleanerTest {
             Mockito.verify(analysisManager, Mockito.never()).removeTableStats(Mockito.anyLong());
             Mockito.verify(editLog, Mockito.never()).logDeleteTableStats(Mockito.any(TableStatsDeletionLog.class));
         }
+    }
+
+    @Test
+    void testDoDeleteEscapesStringLiterals() {
+        StatisticsCleaner cleaner = new StatisticsCleaner();
+        String injectedId = "20--1-x') OR ('1'='1";
+        List<String> executedSqls = new ArrayList<>();
+        try (MockedStatic<StatisticsUtil> mockedUtil = Mockito.mockStatic(StatisticsUtil.class,
+                Mockito.CALLS_REAL_METHODS)) {
+            mockedUtil.when(() -> StatisticsUtil.execUpdate(ArgumentMatchers.anyString()))
+                    .thenAnswer(invocation -> {
+                        executedSqls.add(invocation.getArgument(0));
+                        return null;
+                    });
+
+            cleaner.doDelete("id", ImmutableList.of(injectedId), "__internal_schema.column_statistics");
+        }
+
+        Assertions.assertEquals(1, executedSqls.size());
+        Assertions.assertEquals(
+                "DELETE FROM __internal_schema.column_statistics WHERE id IN ('"
+                        + StatisticsUtil.escapeSQL(injectedId) + "')",
+                executedSqls.get(0));
     }
 }
