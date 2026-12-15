@@ -342,6 +342,13 @@ struct TExprNode {
   // Force this CAST to fail on invalid input regardless of the query-level strict-cast setting.
   43: optional bool is_strict_cast
   44: optional TUUIDLiteral uuid_literal
+
+  // Set by the planner on a filter conjunct's root node when the predicate is safe to
+  // evaluate on a column's dictionary (deterministic, NULL-insensitive, single dict
+  // column). Lets ORC/Parquet scans run a heavy string predicate once per distinct value.
+  // Authoritative determinism/nullability check lives in the FE; when unset (older FE),
+  // BE falls back to a conservative allowlist.
+  45: optional bool can_dict_filter
 }
 
 // A flattened representation of a tree of Expr nodes, obtained by depth-first
