@@ -189,13 +189,29 @@ TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedV
     EXPECT_EQ(result(function, destination.place), 0);
 }
 
+TEST(AggregateFunctionUniqVariantTest, GroupedStateOnlyStoresTheSet) {
+    AggregateFunctionUniqVariant function({std::make_shared<DataTypeVariantV2>()});
+    EXPECT_EQ(function.size_of_data(), sizeof(AggregateFunctionUniqVariantData::Set));
+}
+
+TEST(AggregateFunctionUniqVariantTest, WideWindowKeyCapacity) {
+    Arena pooled;
+    AggregateFunctionUniqVariantWindowData state;
+    auto& keys = state.key_arena(pooled, 600 * 1024);
+    for (int row = 0; row < 120; ++row) {
+        keys.alloc(600 * 1024);
+        pooled.alloc(600 * 1024);
+    }
+    EXPECT_LE(keys.size(), pooled.size());
+}
+
 TEST(AggregateFunctionUniqVariantTest, WindowKeyCapacityAcrossDistinctStates) {
     // Scale the three 70 MiB key sets down by 16 while preserving the doubling boundary.
     Arena pooled;
     size_t capacity = 0;
     for (int i = 0; i < 3; ++i) {
-        AggregateFunctionUniqVariantData state(true);
-        auto& keys = state.key_arena(pooled);
+        AggregateFunctionUniqVariantWindowData state;
+        auto& keys = state.key_arena(pooled, 2048);
         for (int row = 0; row < 2240; ++row) {
             keys.alloc(2048);
             pooled.alloc(2048);
@@ -212,8 +228,9 @@ TEST(AggregateFunctionUniqVariantTest, WindowResetReclaimsCanonicalKeys) {
             {.is_window_function = true, .column_names = {}});
     ASSERT_NE(function, nullptr);
     AggregateState state(*function);
-    const auto& data = *reinterpret_cast<const AggregateFunctionUniqVariantData*>(state.place);
-    ASSERT_NE(data.window_arena, nullptr);
+    ASSERT_EQ(function->size_of_data(), sizeof(AggregateFunctionUniqVariantWindowData));
+    const auto& data =
+            *reinterpret_cast<const AggregateFunctionUniqVariantWindowData*>(state.place);
     const size_t initial_usage = state.arena.used_size();
     auto encoded = encoded_values();
     auto typed = typed_int_values();
@@ -225,11 +242,44 @@ TEST(AggregateFunctionUniqVariantTest, WindowResetReclaimsCanonicalKeys) {
             add_column(*function, state, *typed);
             EXPECT_EQ(result(*function, state.place), 3);
         }
-        EXPECT_GT(data.window_arena->used_size(), 0);
+        EXPECT_GT(data.keys.used_size(), 0);
         function->reset(state.place);
-        EXPECT_EQ(data.window_arena->used_size(), 0);
+        EXPECT_EQ(data.keys.used_size(), 0);
         EXPECT_EQ(result(*function, state.place), 0);
     }
+    EXPECT_EQ(state.arena.used_size(), initial_usage);
+}
+
+TEST(AggregateFunctionUniqVariantTest, WindowResetReclaimsMixedKeySizes) {
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {std::make_shared<DataTypeVariantV2>()},
+            std::make_shared<DataTypeInt64>(), false, BeExecVersionManager::get_newest_version(),
+            {.is_window_function = true, .column_names = {}});
+    ASSERT_NE(function, nullptr);
+    AggregateState state(*function);
+    ASSERT_EQ(function->size_of_data(), sizeof(AggregateFunctionUniqVariantWindowData));
+    const auto& data =
+            *reinterpret_cast<const AggregateFunctionUniqVariantWindowData*>(state.place);
+    const size_t initial_usage = state.arena.used_size();
+    auto typed = typed_int_values();
+    VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = 1});
+    auto row = builder.begin_row();
+    const std::string value(600 * 1024, 'x');
+    row.add_string(StringRef(value.data(), value.size()));
+    row.finish();
+    auto block = builder.finish_batch();
+    auto wide = ColumnVariantV2::create();
+    wide->insert_encoded_batch(block);
+    add_column(*function, state, *wide);
+    const size_t used = data.wide_keys.used_size();
+    EXPECT_GT(used, 0);
+    add_column(*function, state, *wide);
+    EXPECT_EQ(data.wide_keys.used_size(), used);
+    add_column(*function, state, *typed);
+    EXPECT_EQ(result(*function, state.place), 4);
+    function->reset(state.place);
+    EXPECT_EQ(data.wide_keys.size(), 0);
+    EXPECT_EQ(data.keys.used_size(), 0);
     EXPECT_EQ(state.arena.used_size(), initial_usage);
 }
 
