@@ -704,6 +704,101 @@ std::vector<uint8_t> serialize_page(tparquet::PageHeader header,
     return bytes;
 }
 
+TEST(ParquetV2NativeDecoderTest, LargeDictionaryInt32Projection) {
+    constexpr size_t page_rows = 4099;
+    std::vector<uint8_t> raw(65536 * sizeof(int32_t));
+    auto typed = ColumnInt32::create();
+    for (uint32_t i = 0; i < 65536; ++i) {
+        encode_fixed32_le(raw.data() + i * 4, i + 90);
+        typed->insert_value(static_cast<int32_t>(i + 90));
+    }
+    // Parquet bit width 16, followed by a literal run of 513 groups of eight.
+    std::vector<uint8_t> data {16, 0x83, 0x08};
+    for (uint32_t i = 0; i < 513 * 8; ++i) {
+        const uint32_t id = (i * 131 + 65535) % 65536;
+        data.push_back(static_cast<uint8_t>(id));
+        data.push_back(static_cast<uint8_t>(id >> 8));
+    }
+    for (unsigned cutoff : {0u, 1u, 20u, 25u, 30u, 100u}) {
+        tparquet::DictionaryPageHeader dictionary;
+        dictionary.__set_num_values(65536);
+        dictionary.__set_encoding(tparquet::Encoding::PLAIN);
+        tparquet::PageHeader dictionary_header;
+        dictionary_header.__set_type(tparquet::PageType::DICTIONARY_PAGE);
+        dictionary_header.__set_compressed_page_size(65536 * sizeof(int32_t));
+        dictionary_header.__set_uncompressed_page_size(65536 * sizeof(int32_t));
+        dictionary_header.__set_dictionary_page_header(dictionary);
+        const auto dictionary_page = serialize_page(dictionary_header, raw);
+        std::vector<uint8_t> bytes {0};
+        bytes.insert(bytes.end(), dictionary_page.begin(), dictionary_page.end());
+        const auto data_offset = bytes.size();
+        tparquet::DataPageHeader data_page;
+        data_page.__set_num_values(cast_set<int32_t>(page_rows));
+        data_page.__set_encoding(tparquet::Encoding::RLE_DICTIONARY);
+        data_page.__set_definition_level_encoding(tparquet::Encoding::RLE);
+        data_page.__set_repetition_level_encoding(tparquet::Encoding::RLE);
+        tparquet::PageHeader data_header;
+        data_header.__set_type(tparquet::PageType::DATA_PAGE);
+        data_header.__set_compressed_page_size(cast_set<int32_t>(data.size()));
+        data_header.__set_uncompressed_page_size(cast_set<int32_t>(data.size()));
+        data_header.__set_data_page_header(data_page);
+        const auto page = serialize_page(data_header, data);
+        bytes.insert(bytes.end(), page.begin(), page.end());
+
+        tparquet::ColumnChunk chunk;
+        chunk.meta_data.__set_type(tparquet::Type::INT32);
+        chunk.meta_data.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
+        chunk.meta_data.__set_num_values(page_rows);
+        chunk.meta_data.__set_total_compressed_size(bytes.size() - 1);
+        chunk.meta_data.__set_dictionary_page_offset(1);
+        chunk.meta_data.__set_data_page_offset(data_offset);
+        chunk.meta_data.__set_encodings(
+                {tparquet::Encoding::PLAIN, tparquet::Encoding::RLE_DICTIONARY});
+        NativeFieldSchema field;
+        field.physical_type = tparquet::Type::INT32;
+        field.data_type = std::make_shared<DataTypeInt32>();
+        field.parquet_schema.__set_type(tparquet::Type::INT32);
+        field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+        auto file = std::make_shared<NativeDecoderMemoryFileReader>(std::move(bytes));
+        const auto ranges = RowRanges::create_single(0, page_rows);
+        ScalarColumnReader<false, false> reader(ranges, page_rows, chunk, nullptr, nullptr,
+                                                nullptr);
+        ASSERT_TRUE(
+                reader.init(file, &field, file->size(), nullptr, "", ParquetReaderCompat {}, true)
+                        .ok());
+        auto output = ColumnInt32::create();
+        IColumn::Filter result;
+
+        IColumn::Filter flags;
+        flags.resize(65536);
+        for (size_t i = 0; i < flags.size(); ++i) {
+            flags[i] = i % 100 < cutoff ? 255 : 0;
+        }
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(nullptr, page_rows, false).ok());
+        size_t survivors = 0, rows = 0;
+        bool eof = false, direct = false, used = false;
+        auto status = reader.read_dictionary_filter(flags, filter, page_rows, typed.get(),
+                                                    output.get(), nullptr, &result, &survivors,
+                                                    &rows, &eof, &direct, &used);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_TRUE(used && direct);
+        ASSERT_EQ(rows, page_rows);
+        ASSERT_EQ(result.size(), page_rows);
+        size_t k = 0;
+        for (size_t i = 0; i < rows; i++) {
+            const auto id = (i * 131 + 65535) % 65536;
+            ASSERT_EQ(result[i], flags[id] != 0);
+            if (flags[id]) {
+                ASSERT_LT(k, output->size());
+                EXPECT_EQ(output->get_data()[k++], id + 90);
+            }
+        }
+        ASSERT_EQ(k, survivors);
+        ASSERT_EQ(k, output->size());
+    }
+}
+
 std::shared_ptr<NativeDecoderMemoryFileReader> make_test_dictionary_chunk(
         std::initializer_list<std::vector<uint8_t>> pages, size_t page_rows,
         tparquet::ColumnChunk* chunk) {
