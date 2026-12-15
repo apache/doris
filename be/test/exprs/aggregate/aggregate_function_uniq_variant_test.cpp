@@ -163,6 +163,7 @@ TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedV
     EXPECT_EQ(result(function, destination.place), 5);
 
     const size_t used_after_unique_values = destination.arena.used_size();
+    EXPECT_GT(used_after_unique_values, function.size_of_data());
     const IColumn* columns[] = {encoded.get()};
     function.add(destination.place, columns, 0, destination.arena);
     EXPECT_EQ(destination.arena.used_size(), used_after_unique_values);
@@ -186,6 +187,34 @@ TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedV
 
     function.reset(destination.place);
     EXPECT_EQ(result(function, destination.place), 0);
+}
+
+TEST(AggregateFunctionUniqVariantTest, WindowResetReclaimsCanonicalKeys) {
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {std::make_shared<DataTypeVariantV2>()},
+            std::make_shared<DataTypeInt64>(), false, BeExecVersionManager::get_newest_version(),
+            {.is_window_function = true, .column_names = {}});
+    ASSERT_NE(function, nullptr);
+    AggregateState state(*function);
+    const auto& data = *reinterpret_cast<const AggregateFunctionUniqVariantData*>(state.place);
+    ASSERT_NE(data.window_arena, nullptr);
+    const size_t initial_usage = state.arena.used_size();
+    auto encoded = encoded_values();
+    auto typed = typed_int_values();
+    for (int frame = 0; frame < 64; ++frame) {
+        if (frame % 2 == 0) {
+            add_column(*function, state, *encoded);
+            EXPECT_EQ(result(*function, state.place), 5);
+        } else {
+            add_column(*function, state, *typed);
+            EXPECT_EQ(result(*function, state.place), 3);
+        }
+        EXPECT_GT(data.window_arena->used_size(), 0);
+        function->reset(state.place);
+        EXPECT_EQ(data.window_arena->used_size(), 0);
+        EXPECT_EQ(result(*function, state.place), 0);
+    }
+    EXPECT_EQ(state.arena.used_size(), initial_usage);
 }
 
 TEST(AggregateFunctionUniqVariantTest, SerializedStateOwnsOnlyCanonicalKeys) {
