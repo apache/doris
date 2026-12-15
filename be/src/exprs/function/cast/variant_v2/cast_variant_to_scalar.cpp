@@ -481,21 +481,24 @@ Status execute_typed_cast(RuntimeState* state, const ColumnPtr& source,
                                           output);
 }
 
-// Old mixed batches accepted ["'2024-02-29'"]. STRING CAST strips one quote pair
-// per element, so blank the redundant inner quotes without moving any token boundaries.
-void unwrap_date_literals(std::string& buffer, StringRef text, size_t depth) {
+// Older mixed batches accepted ["'20240229'"] and ['"20240229"']. Keep one
+// quote pair around the exact payload, as compact dates cannot contain padding.
+void unwrap_array_literals(std::string& buffer, StringRef text, size_t depth) {
     if (text.size < 2 || text.front() != '[' || text.back() != ']') {
         return; // Leave malformed arrays to the regular STRING CAST.
     }
     auto body = text.substring(1, text.size - 2);
     for (const auto& part :
          ComplexTypeDeserializeUtil::split_by_delimiter(body, [](char c) { return c == ','; })) {
-        const auto token = part.element.to_string_view();
+        const auto inner = part.element.trim_quote();
         if (depth > 1) {
-            unwrap_date_literals(buffer, part.element.trim_quote(), depth - 1);
-        } else if (token.starts_with("\"'") && token.ends_with("'\"")) {
-            const auto start = token.data() - buffer.data();
-            buffer[start + 1] = buffer[start + token.size() - 2] = ' ';
+            unwrap_array_literals(buffer, inner, depth - 1);
+        } else if (inner.trim_quote().size < inner.size && inner.front() != part.element.front()) {
+            // Move the original delimiters inward to keep embedded commas quoted.
+            const auto first = part.element.data - buffer.data();
+            const auto last = first + part.element.size - 1;
+            buffer[first + 1] = buffer[last - 1] = part.element.front();
+            buffer[first] = buffer[last] = ' ';
         }
     }
 }
@@ -584,15 +587,17 @@ Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> val
         ++depth;
     }
     const auto leaf_type = leaf->get_primitive_type();
-    const bool date_array =
-            depth > 0 && (is_date_v2_or_datetime_v2(leaf_type) || is_timestamp_ns_type(leaf_type));
+    const bool unwrap_literals =
+            depth > 0 && (is_date_v2_or_datetime_v2(leaf_type) || is_timestamp_ns_type(leaf_type) ||
+                          is_ip(leaf_type) || leaf_type == TYPE_UUID);
     for (size_t row = 0; row < values.size(); ++row) {
         // Only text rows reach this callback with an ARRAY target.
-        if (date_array) {
+        if (unwrap_literals) {
             const auto text = values[row].get_string();
+            // Both quote orders contain this pair, at opposite ends of the token.
             if (text.to_string_view().find("\"'") != std::string::npos) {
                 auto buffer = text.to_string();
-                unwrap_date_literals(buffer, StringRef(buffer), depth);
+                unwrap_array_literals(buffer, StringRef(buffer), depth);
                 append_string(groups, row, StringRef(buffer));
                 continue;
             }
