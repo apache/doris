@@ -186,6 +186,25 @@ void compare_round_columns(const char* zone, const char* name,
 
 } // namespace
 
+TEST(TimestampTzFloorTest, QuarterWithShiftedOrigin) {
+    const auto january = make_timestamptz(2024, 1, 1, 0, 0, 0, 0);
+    const auto february = make_timestamptz(2024, 2, 1, 0, 0, 0, 0);
+    const auto april = make_timestamptz(2024, 4, 1, 0, 0, 0, 0);
+    const auto may = make_timestamptz(2024, 5, 1, 0, 0, 0, 0);
+    const TestCase cases[] = {
+            {"UTC", "quarter_floor", 1, april, february, february},
+            {"UTC", "quarter_ceil", 1, april, february, may},
+            {"UTC", "quarter_floor", 1, february, april, january},
+            {"UTC", "quarter_ceil", 1, february, april, april},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.function);
+        for (int constants = 0; constants < 4; ++constants) {
+            ASSERT_NO_FATAL_FAILURE(check_round(c, constants, 2));
+        }
+    }
+}
+
 TEST(TimestampTzFloorTest, SelectNearestGapBoundary) {
     const TestCase cases[] = {
             {.zone = "Australia/Lord_Howe",

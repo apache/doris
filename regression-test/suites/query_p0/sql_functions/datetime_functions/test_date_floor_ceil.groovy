@@ -238,6 +238,20 @@ suite("test_date_floor_ceil") {
     qt_three_param_90 """ select quarter_floor('2023-06-30 23:59:59', 2, '2022-01-01 00:00:00'); """
     qt_three_param_91 """ select quarter_ceil('2023-07-01 00:00:01', 2, '2022-01-01 00:00:00'); """
 
+    // A quarter spans three months even when the first boundary is in February.
+    def shiftedDates = """
+        FROM (SELECT months_add(cast('2023-01-01 12:00:00' AS DATETIME), number) AS dt
+              FROM numbers("number" = "24")) dates
+        ORDER BY dt
+    """
+    check_sqls_result_equal("""
+        SELECT dt, quarter_floor(dt, 1, '2024-02-01'), quarter_ceil(dt, 1, '2024-02-01')
+        ${shiftedDates}
+    """, """
+        SELECT dt, month_floor(dt, 3, '2024-02-01'), month_ceil(dt, 3, '2024-02-01')
+        ${shiftedDates}
+    """)
+
     qt_second_ceil_ms_test_1"""SELECT SECOND_CEIL('2001-01-01 12:00:00.000001');"""
     qt_second_ceil_ms_test_2"""SELECT SECOND_CEIL('2001-01-01 12:00:00.000001', 20);"""
     qt_second_ceil_ms_test_3"""SELECT SECOND_CEIL('2001-01-01 12:00:00.000001', '1970-01-01');"""
