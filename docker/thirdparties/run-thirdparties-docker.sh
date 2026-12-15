@@ -1371,8 +1371,10 @@ start_hive_stack() {
     start_prebake_summary "$hive_version"
     HIVE_RUNTIME_DIR=$(bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version")
 
+    if [[ -f "$ROOT/docker-compose/hive/prebake.py" ]]; then
+        summary_fp=$(python3 "$ROOT/docker-compose/hive/prebake.py" fingerprint "$hive_version" 2>/dev/null) || summary_fp=""
+    fi
     if hive_prebake_enabled; then
-        summary_fp=$(bash "$ROOT/docker-compose/hive/prebake.sh" fingerprint "$hive_version") || summary_fp=""
         render_hive_compose "$hive_version"
         start_prebaked_hive "$hive_version" "$volume_prefix"
         return

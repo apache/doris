@@ -54,7 +54,7 @@ def lines(path):
             if line.strip() and not line.lstrip().startswith("#")]
 
 
-def inputs(version):
+def inputs(version, *, exporting=False):
     # A packaged runner has no .git directory. Use the same closed set of
     # source paths there and check membership against the index on export.
     n = version[-1]
@@ -76,6 +76,15 @@ def inputs(version):
             relative = path.relative_to(ROOT / "scripts")
             if relative.as_posix() not in excluded and relative.with_name("run.sh").as_posix() not in excluded:
                 names.add(name)
+    # The build agent may unpack the Git source bundle without its index.
+    # In a checkout an additional, untracked HQL file is never an input.
+    checkout = any((p / ".git").exists() for p in (ROOT.parents[1], ROOT.parents[3]))
+    if exporting or checkout or os.environ.get("GIT_DIR"):
+        tracked = set(git("ls-files", "-z", "--", ".").decode().split("\0"))
+        if exporting:
+            require(names | {ARCHIVES} <= tracked, "untracked snapshot inputs or missing Git index")
+        elif "prebake.py" in tracked:
+            names.intersection_update(tracked)
     archives = []
     for entry in lines(ARCHIVES):
         obj, digest = entry.split()
@@ -117,10 +126,8 @@ def identity(version):
 
 
 def clean(version):
-    files, _ = inputs(version)
-    tracked = set(git("ls-files", "-z", "--", ".").decode().split("\0"))
+    files, _ = inputs(version, exporting=True)
     selected = set(files) | {ARCHIVES}
-    require(selected <= tracked, "untracked snapshot inputs or missing Git index")
     require(not git("diff", "--name-only", "HEAD", "--", *sorted(selected)), "commit Hive inputs before export")
     return git("rev-parse", "HEAD").decode().strip()
 

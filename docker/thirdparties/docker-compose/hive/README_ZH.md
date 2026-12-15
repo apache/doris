@@ -146,6 +146,39 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3 --stop
 ```
 
+### 启用 Hive 预制快照
+
+设置 `THIRD_PARTY_PREBAKE_ENABLED=1` 后，完整加载数据且 `--hive-modules all` 时，`rebuild` 和 `refresh` 都优先按精确指纹恢复。需要强制从零构建时，设置 `THIRD_PARTY_PREBAKE_ENABLED=0` 并使用 `--hive-mode rebuild`。下方启动模式表描述默认关闭预制快照时的行为。停止、`fast`、`--no-load-data` 和模块子集均不拉取快照。
+
+| 变量 | 用途 |
+|---|---|
+| `THIRD_PARTY_PREBAKE_REGISTRY` | 镜像仓库主机名，可带端口，不带 URL 协议头 |
+| `THIRD_PARTY_PREBAKE_NAMESPACE` | 统一命名空间，其下分别使用 `hive2`、`hive3` 和 `iceberg` 仓库 |
+| `HIVE2_PREBAKE_IMAGE_REPO`、`HIVE3_PREBAKE_IMAGE_REPO`、`ICEBERG_PREBAKE_IMAGE_REPO` | 组件级配置优先于命名空间。仅 Iceberg 兼容旧变量 `THIRD_PARTY_PREBAKE_IMAGE_REPO` 作为最后一级回退。 |
+| `THIRD_PARTY_PREBAKE_USER`、`THIRD_PARTY_PREBAKE_PASSWORD` | 可信任务可成对注入，显式登录使用临时 Docker 配置。消费端建议只授予拉取权限。 |
+| `THIRD_PARTY_PREBAKE_LOGIN_TIMEOUT`、`THIRD_PARTY_PREBAKE_PULL_TIMEOUT`、`THIRD_PARTY_PREBAKE_PUSH_TIMEOUT` | 超时秒数必须是正整数，默认分别为 60、900 和 3600 |
+
+制包端要求输入文件已提交、`CONTAINER_UID` 独立、使用 Linux amd64 rootless Docker，并在仓库开启标签不可覆盖。导出会重置所选版本的四个卷，从零构建并检查 HS2、HDFS 和模块摘要，审计 Metastore 持久化地址，确认 PostgreSQL 正常关闭。数据镜像仅包含 `manifest.json` 和 `snapshot.tar.gz`，没有服务入口。
+
+```bash
+fixture=docker/thirdparties/docker-compose/hive
+launcher=docker/thirdparties/run-thirdparties-docker.sh
+fp=$(bash "$fixture/prebake.sh" fingerprint hive3)
+bash "$fixture/prebake.sh" export hive3
+# 将导出结果中的完整 repository@sha256:... 赋给 CANDIDATE
+export THIRD_PARTY_PREBAKE_ENABLED=1
+HIVE3_PREBAKE_CANDIDATE="${CANDIDATE:?}" bash "$launcher" -c hive3 --hive-mode rebuild --hive-modules all
+grep -F 'PREBAKE_SUMMARY component=hive3 result=hit ' docker/thirdparties/logs/start_hive3.log
+bash "$fixture/prebake.sh" verify hive3 --mode restore
+# 先验证冷拉命中，再写入脏数据并重新恢复，确认已清理后才提升标签
+bash "$fixture/prebake.sh" promote hive3 "$CANDIDATE" "$fp"
+bash "$launcher" -c hive2,hive3 --hive-mode rebuild --hive-modules all
+```
+
+Hive2 使用 `hive2` 和 `HIVE2_PREBAKE_CANDIDATE`。直接消费正式指纹标签时，不设置两套候选变量。命中后优先通过 `type=image` 只读挂载数据镜像。旧版引擎自动使用 `docker cp`，需要为归档副本预留空间。消费端检查清单、摘要、四卷、PG 属主、HDFS 身份、模块状态及代表性查询，只准备运行时 JAR。快照模块摘要根据所选源文件和锁定的数据包摘要计算，消费端没有原始解压数据也可复核。
+
+两个版本独立回退，每个版本依次尝试已校验的 OSS baseline 和冷建。清理失败或恢复被中断时终止启动。在 `docker/thirdparties/logs/start_hive{2,3}.log` 中检查 `PREBAKE_SUMMARY`，回退后启动成功仍算未命中。离线用例入口为 `bash docker/thirdparties/test/hive-prebake-test.sh`。
+
 ### 启动模式（`--hive-mode`）
 
 | 模式 | 行为 | 适用场景 |

@@ -146,6 +146,39 @@ After uploading both versioned archives, update `HIVE_BASELINE_VERSION` in `cust
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3 --stop
 ```
 
+### Opt-in Hive snapshots
+
+Set `THIRD_PARTY_PREBAKE_ENABLED=1` for full data loads. Both `--hive-mode rebuild` and `refresh` first try the exact fingerprint when `--hive-modules all` is selected. To explicitly build from scratch, set `THIRD_PARTY_PREBAKE_ENABLED=0` and use `--hive-mode rebuild`. The table below describes that default, disabled configuration. Stop, fast, no-load and module subsets never pull snapshots.
+
+| Setting | Purpose |
+|---|---|
+| `THIRD_PARTY_PREBAKE_REGISTRY` | Registry host with optional port, without URL scheme |
+| `THIRD_PARTY_PREBAKE_NAMESPACE` | Shared namespace containing `hive2`, `hive3` and `iceberg` repositories |
+| `HIVE2_PREBAKE_IMAGE_REPO`, `HIVE3_PREBAKE_IMAGE_REPO`, `ICEBERG_PREBAKE_IMAGE_REPO` | Per-component overrides take precedence over the namespace. Only Iceberg accepts `THIRD_PARTY_PREBAKE_IMAGE_REPO` as a last resort. |
+| `THIRD_PARTY_PREBAKE_USER`, `THIRD_PARTY_PREBAKE_PASSWORD` | Optional pair supplied by a trusted job. Explicit login uses a temporary Docker configuration. Use pull-only access on consumers. |
+| `THIRD_PARTY_PREBAKE_LOGIN_TIMEOUT`, `THIRD_PARTY_PREBAKE_PULL_TIMEOUT`, `THIRD_PARTY_PREBAKE_PUSH_TIMEOUT` | Positive timeout in seconds, defaulting to 60, 900 and 3600 respectively |
+
+The producer requires a clean set of committed fixture inputs, a unique `CONTAINER_UID`, rootless Linux amd64 Docker and a registry enforcing immutable tags. Export resets the selected four volumes. It runs a real rebuild, checks HS2, HDFS and module hashes, audits persisted metastore addresses and checks PostgreSQL shutdown. The data-only image contains `manifest.json` and `snapshot.tar.gz`. It has no service entrypoint.
+
+```bash
+fixture=docker/thirdparties/docker-compose/hive
+launcher=docker/thirdparties/run-thirdparties-docker.sh
+fp=$(bash "$fixture/prebake.sh" fingerprint hive3)
+bash "$fixture/prebake.sh" export hive3
+# Set CANDIDATE to the exact repository@sha256:... from the export output.
+export THIRD_PARTY_PREBAKE_ENABLED=1
+HIVE3_PREBAKE_CANDIDATE="${CANDIDATE:?}" bash "$launcher" -c hive3 --hive-mode rebuild --hive-modules all
+grep -F 'PREBAKE_SUMMARY component=hive3 result=hit ' docker/thirdparties/logs/start_hive3.log
+bash "$fixture/prebake.sh" verify hive3 --mode restore
+# Promote only after a fresh pull and a second restore have removed test writes.
+bash "$fixture/prebake.sh" promote hive3 "$CANDIDATE" "$fp"
+bash "$launcher" -c hive2,hive3 --hive-mode rebuild --hive-modules all
+```
+
+Use `hive2` and `HIVE2_PREBAKE_CANDIDATE` for Hive 2. Leave both candidate variables unset to consume promoted tags. A hit mounts the carrier read-only with `type=image`, or copies it with `docker cp` on older engines. Keep space for the archive copy on that path. The consumer checks the manifest, SHA-256, four volumes, PostgreSQL ownership, HDFS identity, module state and representative queries. It prepares only runtime JARs. Snapshot module hashes use selected source files and pinned digests so the same checks work without extracted data.
+
+Each version can independently fall back to its verified OSS baseline and then to a cold build. A failed cleanup or interrupted restore aborts startup. Look for `PREBAKE_SUMMARY` in `docker/thirdparties/logs/start_hive{2,3}.log`. A successful fallback is still a cache miss. Run `bash docker/thirdparties/test/hive-prebake-test.sh` for offline checks.
+
 ### Startup Modes (`--hive-mode`)
 
 | Mode | Behavior | When to use |
