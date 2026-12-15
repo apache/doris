@@ -137,4 +137,32 @@ TEST(NativeColumnSelectVectorTest, ReusesSelectionForAnEmptyFilteredSlice) {
     EXPECT_EQ(selection.get_next_run<true>(&type), 0);
 }
 
+TEST(NativeColumnSelectVectorTest, CompactsNonNullDictionaryIdsInInputOrder) {
+    constexpr size_t count = 69;
+    const std::vector<uint16_t> null_runs {count};
+    std::vector<uint8_t> filter_bytes(count + 2);
+    filter_bytes[1] = 1;
+    ColumnSelectVector selection;
+    for (const size_t mode : {0, 1, 2}) {
+        std::vector<uint32_t> ids;
+        std::vector<uint32_t> expected;
+        for (size_t i = 0; i < count; ++i) {
+            ids.push_back(1000 + i);
+            const bool keep = mode == 1 || (mode == 2 && i % 3 != 1);
+            filter_bytes[i + 2] = keep ? (i % 2 == 0 ? 1 : 0xff) : 0;
+            if (keep) {
+                expected.push_back(ids.back());
+            }
+        }
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(filter_bytes.data(), filter_bytes.size(), false).ok());
+        ASSERT_TRUE(selection.init(null_runs, count, nullptr, &filter, 2).ok());
+        const size_t kept = selection.compact_non_null_indices(ids);
+        ids.resize(kept);
+        EXPECT_EQ(ids, expected);
+        ColumnSelectVector::DataReadType type;
+        EXPECT_EQ(selection.get_next_run<true>(&type), 0);
+    }
+}
+
 } // namespace doris::format::parquet::native

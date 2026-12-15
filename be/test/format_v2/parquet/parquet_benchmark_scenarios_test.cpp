@@ -20,7 +20,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <map>
 #include <set>
 #include <string>
@@ -165,6 +164,26 @@ TEST(ParquetBenchmarkScenariosTest, SelectionMatrixCoversIdentityAndSuccessiveCo
                            scenario.selectivity_percent == selectivity &&
                            scenario.pattern == pattern;
                 })) << "missing selection compaction shape";
+            }
+        }
+    }
+}
+
+TEST(ParquetBenchmarkScenariosTest, NonNullRangesCoverClusteredAndFragmentedMasks) {
+    const auto scenarios = non_null_range_scenarios();
+    ASSERT_EQ(scenarios.size(), 20);
+    for (const int selectivity : {5, 25, 50, 90, 99}) {
+        for (const auto pattern : {Pattern::CLUSTERED, Pattern::ALTERNATING}) {
+            for (const auto implementation :
+                 {NonNullRangeImplementation::SCALAR, NonNullRangeImplementation::PRODUCTION}) {
+                EXPECT_EQ(std::ranges::count_if(
+                                  scenarios,
+                                  [&](const auto& scenario) {
+                                      return scenario.selectivity_percent == selectivity &&
+                                             scenario.pattern == pattern &&
+                                             scenario.implementation == implementation;
+                                  }),
+                          1);
             }
         }
     }
