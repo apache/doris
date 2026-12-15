@@ -116,18 +116,23 @@ Status decode_region_ref(const doris::snii::SniiRegionRefPB& input, RegionRef* o
     return Status::OK();
 }
 
+// A region an index may lack (norms, the gram summary): absent decodes to the empty region.
+Status decode_optional_region_ref(bool present, const doris::snii::SniiRegionRefPB& input,
+                                  RegionRef* out) {
+    if (!present) {
+        *out = {};
+        return Status::OK();
+    }
+    return decode_region_ref(input, out);
+}
+
 // An index has dense norms, sparse norms or none. Norms encode BM25 document lengths in one byte
 // and require positions for term frequencies.
 Status decode_norms_refs(const doris::snii::SniiSectionRefsPB& refs, IndexConfig index_config,
                          SectionRefs* out) {
-    out->norms = {};
-    out->sparse_norms = {};
-    if (refs.has_norms()) {
-        RETURN_IF_ERROR(decode_region_ref(refs.norms(), &out->norms));
-    }
-    if (refs.has_sparse_norms()) {
-        RETURN_IF_ERROR(decode_region_ref(refs.sparse_norms(), &out->sparse_norms));
-    }
+    RETURN_IF_ERROR(decode_optional_region_ref(refs.has_norms(), refs.norms(), &out->norms));
+    RETURN_IF_ERROR(decode_optional_region_ref(refs.has_sparse_norms(), refs.sparse_norms(),
+                                               &out->sparse_norms));
     const bool dense_norms = out->norms.length != 0;
     const bool sparse_norms = out->sparse_norms.length != 0;
     if (dense_norms && sparse_norms) {
@@ -168,6 +173,9 @@ Status decode_core_pb(const doris::snii::SniiCoreMetadataPB& input, CoreMetadata
     RETURN_IF_ERROR(decode_norms_refs(refs, out->index_config, &out->section_refs));
     RETURN_IF_ERROR(decode_region_ref(refs.null_bitmap(), &out->section_refs.null_bitmap));
     RETURN_IF_ERROR(decode_region_ref(refs.bsbf(), &out->section_refs.bsbf));
+    RETURN_IF_ERROR(decode_optional_region_ref(refs.has_dict_gram_summary(),
+                                               refs.dict_gram_summary(),
+                                               &out->section_refs.dict_gram_summary));
 
     // Tombstones for the removed CommonGrams feature. Fields 4/5 identify segments written with
     // a CommonGrams analyzer (gram terms, escaped keys, or mixed posting policies). Their term
@@ -234,6 +242,11 @@ Status encode_core_metadata(const CoreMetadata& metadata, ByteSink* out) {
     // Field 6 is written only for sparse norms, so every other index keeps its bytes.
     if (metadata.section_refs.sparse_norms.length != 0) {
         encode_region_ref(metadata.section_refs.sparse_norms, refs->mutable_sparse_norms());
+    }
+    // Field 7 is omitted when there is no gram summary, so an index without one keeps its bytes.
+    if (metadata.section_refs.dict_gram_summary.length != 0) {
+        encode_region_ref(metadata.section_refs.dict_gram_summary,
+                          refs->mutable_dict_gram_summary());
     }
     if (metadata.gram_scheme.has_value()) {
         core_metadata_detail::encode_gram_scheme(*metadata.gram_scheme, core.mutable_gram_scheme());

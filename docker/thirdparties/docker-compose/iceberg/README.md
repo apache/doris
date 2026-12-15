@@ -255,3 +255,12 @@ whereas `l2_distance_approximate` returns L2. `metric='dot'` returns the negativ
 inner product so smaller `_distance` is better. The Paimon `filter` argument is
 a Doris SQL scalar predicate over the table columns; it rejects subqueries,
 aggregates and window functions. Lance uses its native filter dialect.
+
+### Canonical UUID fixture
+
+Using `scripts/lance_fixture_requirements.txt`, run
+`python scripts/lance_build_uuid.py scripts/preinstalled_data/lance_uuid` to
+regenerate the committed fixtures in a clean output directory. The MinIO setup
+mirrors that directory into `warehouse/lance_uuid` before `test_lance_uuid`. The
+generator independently reopens both canonical and metadata-only Arrow inputs
+and verifies scalar/list/struct/map UUIDs, NULLs, and ordinary fixed16 controls.

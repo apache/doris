@@ -53,11 +53,14 @@
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
+#include "storage/index/inverted/common/norm_length_sums.h"
 #include "storage/index/inverted/common/string_helper.h"
 #include "storage/index/inverted/query/spi/fake_index_source.h"
 #include "storage/index/inverted/reader/predicate_collector.h"
 #include "storage/index/inverted/snii/format/phrase_bigram.h"
 #include "storage/index/inverted/snii/query/bm25_scorer.h"
+#include "storage/index/inverted/snii/reader/snii_index_source.h"
+#include "storage/index/inverted/snii/searcher_cache_value.h"
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/index/inverted/snii/stats/snii_stats_provider.h"
@@ -72,6 +75,7 @@
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
+#include "util/time.h"
 
 namespace doris {
 
@@ -1255,6 +1259,22 @@ TEST(CollectionStatisticsHiddenRowsTest, CountListedDocsScansFarDocsWithoutWalki
     EXPECT_EQ(listed, 0);
 }
 
+namespace {
+
+// Reads `nulls` as a segment's NULL rows, counting the reads.
+collection_statistics_detail::ReadNullDocs read_nulls(const roaring::Roaring& nulls,
+                                                      int* reads = nullptr) {
+    return [nulls, reads](std::shared_ptr<const roaring::Roaring>* out) {
+        if (reads != nullptr) {
+            ++*reads;
+        }
+        *out = std::make_shared<roaring::Roaring>(nulls);
+        return Status::OK();
+    };
+}
+
+} // namespace
+
 TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsSumsNormsOfReturnedRows) {
     index_query::testing::FakeIndexSource source;
     source.set_doc_count(4);
@@ -1263,17 +1283,19 @@ TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsSumsNormsOfReturnedRow
     ASSERT_TRUE(sum_non_null_norm_lengths(source, {}, &non_null_length_sum).ok());
     EXPECT_EQ(non_null_length_sum, 17);
     const roaring::Roaring no_nulls;
+    segment_v2::NormLengthSums sums;
     index_query::IndexScoringStats stats {
             .doc_count = 4, .token_count = 1000, .has_positions = true, .has_norms = true};
     const std::vector<uint32_t> hidden {1, 3};
-    ASSERT_TRUE(exclude_hidden_docs(source, hidden, no_nulls, non_null_length_sum, &stats).ok());
+    ASSERT_TRUE(
+            exclude_hidden_docs(source, L"f", hidden, read_nulls(no_nulls), &sums, &stats).ok());
     EXPECT_EQ(stats.doc_count, 2);
     EXPECT_EQ(stats.token_count, 5);
 
     // With nothing hidden the token count still comes from the norms, as on a replica that
     // compacted the hidden rows away.
     stats = {.doc_count = 4, .token_count = 1000, .has_positions = true, .has_norms = true};
-    ASSERT_TRUE(exclude_hidden_docs(source, {}, no_nulls, non_null_length_sum, &stats).ok());
+    ASSERT_TRUE(exclude_hidden_docs(source, L"f", {}, read_nulls(no_nulls), &sums, &stats).ok());
     EXPECT_EQ(stats.doc_count, 4);
     EXPECT_EQ(stats.token_count, 17);
 }
@@ -1286,9 +1308,16 @@ TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsWithoutNormsCountsOneT
     const std::vector<uint32_t> hidden {0, 4};
     roaring::Roaring nulls;
     nulls.add(1);
-    ASSERT_TRUE(exclude_hidden_docs(source, hidden, nulls, 0, &stats).ok());
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    ASSERT_TRUE(
+            exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls, &null_reads), &sums, &stats)
+                    .ok());
     EXPECT_EQ(stats.doc_count, 3);
     EXPECT_EQ(stats.token_count, 3);
+    // Without norms neither NULL rows nor norms are read.
+    EXPECT_EQ(null_reads, 0);
+    EXPECT_TRUE(source.norm_reads.empty());
 }
 
 TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsRejectsRowBeyondIndex) {
@@ -1298,7 +1327,9 @@ TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsRejectsRowBeyondIndex)
     index_query::IndexScoringStats stats {
             .doc_count = 2, .token_count = 2, .has_positions = true, .has_norms = true};
     const std::vector<uint32_t> hidden {2};
-    Status status = exclude_hidden_docs(source, hidden, roaring::Roaring {}, 2, &stats);
+    segment_v2::NormLengthSums sums;
+    Status status = exclude_hidden_docs(source, L"f", hidden, read_nulls(roaring::Roaring {}),
+                                        &sums, &stats);
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << status;
     const std::vector<uint32_t> nulls {2};
     uint64_t non_null_length_sum = 0;
@@ -1319,17 +1350,133 @@ TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsLeavesOutLengthsOfNull
     roaring::Roaring nulls;
     nulls.addMany(null_doc_ids.size(), null_doc_ids.data());
 
+    segment_v2::NormLengthSums sums;
     index_query::IndexScoringStats stats {
             .doc_count = 5, .token_count = 1000, .has_positions = true, .has_norms = true};
-    ASSERT_TRUE(exclude_hidden_docs(source, {}, nulls, non_null_length_sum, &stats).ok());
+    ASSERT_TRUE(exclude_hidden_docs(source, L"f", {}, read_nulls(nulls), &sums, &stats).ok());
     EXPECT_EQ(stats.doc_count, 5);
     EXPECT_EQ(stats.token_count, 15);
 
     stats = {.doc_count = 5, .token_count = 1000, .has_positions = true, .has_norms = true};
     const std::vector<uint32_t> hidden {1, 2};
-    ASSERT_TRUE(exclude_hidden_docs(source, hidden, nulls, non_null_length_sum, &stats).ok());
+    ASSERT_TRUE(exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls), &sums, &stats).ok());
     EXPECT_EQ(stats.doc_count, 3);
     EXPECT_EQ(stats.token_count, 10);
+}
+
+// The sums are kept with the index: a later query with the same hidden rows reads neither the
+// norms nor the NULL rows, and one with other hidden rows reads the NULL rows once and only the
+// norms of its hidden rows.
+TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitive-complexity) --
+     ExcludeHiddenDocsKeepsSumsWithTheIndex) { // GoogleTest assertions inflate the metric.
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(6);
+    source.norms = {{0, 3}, {1, 5}, {2, 1}, {3, 7}, {4, 2}, {5, 4}};
+    roaring::Roaring nulls;
+    nulls.add(2);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    auto collect = [&](std::span<const uint32_t> hidden) {
+        index_query::IndexScoringStats stats {
+                .doc_count = 6, .token_count = 1000, .has_positions = true, .has_norms = true};
+        EXPECT_TRUE(exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls, &null_reads), &sums,
+                                        &stats)
+                            .ok());
+        return std::make_pair(stats.doc_count, stats.token_count);
+    };
+
+    // Rows 1 and 2 hidden, 2 NULL: 3 + 7 + 2 + 4 tokens remain.
+    const std::vector<uint32_t> hidden {1, 2};
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
+    EXPECT_EQ(null_reads, 1);
+    // The whole segment's norms, that of the NULL row, then that of the hidden non-NULL row 1.
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 1, 1}));
+
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
+    EXPECT_EQ(null_reads, 1);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    const std::vector<uint32_t> other_hidden {0, 5};
+    EXPECT_EQ(collect(other_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 2);
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 1, 1, 2}));
+
+    // Nothing hidden needs only the kept non-NULL sum.
+    EXPECT_EQ(collect({}), std::make_pair(uint64_t {6}, uint64_t {21}));
+    EXPECT_EQ(null_reads, 2);
+    EXPECT_EQ(source.norm_reads.size(), 4);
+}
+
+// Sets of hidden rows that differ only in NULL rows, as at versions between which loads overwrote
+// only NULL rows, count the same norms: a set not seen yet reads the NULL rows but no norms.
+TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitive-complexity) --
+     ExcludeHiddenDocsReusesSumAcrossNullOnlyChanges) { // GoogleTest assertions inflate the metric.
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(6);
+    source.norms = {{0, 3}, {1, 5}, {2, 1}, {3, 7}, {4, 2}, {5, 4}};
+    roaring::Roaring nulls;
+    nulls.add(2);
+    nulls.add(4);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    auto collect = [&](std::span<const uint32_t> hidden) {
+        index_query::IndexScoringStats stats {
+                .doc_count = 6, .token_count = 1000, .has_positions = true, .has_norms = true};
+        EXPECT_TRUE(exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls, &null_reads), &sums,
+                                        &stats)
+                            .ok());
+        return std::make_pair(stats.doc_count, stats.token_count);
+    };
+
+    // Rows 1 and 2 hidden, 2 and 4 NULL: 3 + 7 + 4 tokens remain.
+    const std::vector<uint32_t> hidden {1, 2};
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 1);
+    // The whole segment's norms, those of the NULL rows, then that of the hidden non-NULL row 1.
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 2, 1}));
+
+    // NULL row 4 hidden instead of 2, then both: the hidden non-NULL row is still 1.
+    const std::vector<uint32_t> other_null_hidden {1, 4};
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 2);
+    const std::vector<uint32_t> both_nulls_hidden {1, 2, 4};
+    EXPECT_EQ(collect(both_nulls_hidden), std::make_pair(uint64_t {3}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    // A set seen before reads neither NULL rows nor norms.
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    // Only NULL rows hidden: no hidden row counts, and no norms are read.
+    const std::vector<uint32_t> only_nulls_hidden {2, 4};
+    EXPECT_EQ(collect(only_nulls_hidden), std::make_pair(uint64_t {4}, uint64_t {19}));
+    EXPECT_EQ(null_reads, 4);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+}
+
+// Norms of selected rows are decoded a bounded batch at a time, however many rows are selected.
+TEST(CollectionStatisticsHiddenRowsTest, SumNormLengthsOfDecodesBoundedBatches) {
+    index_query::testing::FakeIndexSource source;
+    constexpr uint32_t kDocs = 10000;
+    source.set_doc_count(kDocs);
+    std::vector<uint32_t> docs;
+    uint64_t expected = 0;
+    for (uint32_t doc = 0; doc < kDocs; doc += 1) {
+        source.norms[doc] = 1 + doc % 3;
+        docs.push_back(doc);
+        expected += 1 + doc % 3;
+    }
+    uint64_t sum = 0;
+    ASSERT_TRUE(source.sum_norm_lengths_of(docs, &sum).ok());
+    EXPECT_EQ(sum, expected);
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {4096, 4096, 1808}));
+
+    source.norm_reads.clear();
+    ASSERT_TRUE(source.sum_norm_lengths(&sum).ok());
+    EXPECT_EQ(sum, expected);
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {4096, 4096, 1808}));
 }
 
 TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenTermDocsTakesHiddenHoldersOnly) {
@@ -1558,6 +1705,39 @@ TEST_F(CollectionStatisticsTest, SniiScoringLookupUsesCallerIoContext) {
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_GT(collect_stats.inverted_index_range_read_count,
               open_stats.inverted_index_range_read_count);
+}
+
+// The SNII reader the statistics cache keeps only the bytes it reads, not the file reader that
+// opened it, whose directory lists every logical index of the segment: with that file reader freed,
+// the cached reader still reads its norms and terms.
+TEST_F(CollectionStatisticsTest, SniiCachedReaderOutlivesItsFileReader) {
+    snii::snii_test::ScopedEnv force_nonresident_dict("SNII_DICT_RESIDENT_MAX", "0");
+    auto tablet_schema = create_snii_schema();
+    const std::string segment_path = test_dir_ + "/snii_cached_reader_0.dat";
+    ASSERT_TRUE(write_snii_scoring_segment(segment_path).ok());
+
+    const std::string index_path_prefix {
+            segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(segment_path)};
+    auto file_reader = std::make_shared<segment_v2::IndexFileReader>(
+            io::global_local_filesystem(), index_path_prefix, InvertedIndexStorageFormatPB::SNII);
+    ASSERT_TRUE(file_reader->init(config::inverted_index_read_buffer_size, nullptr).ok());
+    const auto index_metas = tablet_schema->inverted_indexs(1);
+    ASSERT_EQ(index_metas.size(), 1);
+    auto opened = file_reader->open_snii_index(index_metas.front(), nullptr);
+    ASSERT_TRUE(opened.has_value()) << opened.error();
+    segment_v2::SniiLogicalReaderCacheValue cache_value(std::move(opened.value()), 1, UnixMillis(),
+                                                        file_reader->snii_io_reader_shared());
+    const std::weak_ptr<segment_v2::IndexFileReader> opening_reader = file_reader;
+    file_reader.reset();
+    ASSERT_TRUE(opening_reader.expired());
+
+    ::doris::snii::reader::SniiIndexSource source(*cache_value.reader);
+    uint64_t norm_lengths = 0;
+    ASSERT_TRUE(source.sum_norm_lengths(&norm_lengths).ok());
+    EXPECT_EQ(norm_lengths, 3);
+    uint64_t alpha_docs = 0;
+    ASSERT_TRUE(source.doc_freq("alpha", &alpha_docs).ok());
+    EXPECT_EQ(alpha_docs, 2);
 }
 
 TEST_F(CollectionStatisticsTest, SniiStatsProviderUsesPhysicalTokenCount) {

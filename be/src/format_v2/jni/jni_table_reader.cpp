@@ -31,7 +31,7 @@
 namespace doris::format {
 
 Status JniTableReader::init(TableReadOptions&& options) {
-    RETURN_IF_ERROR(TableReader::init(std::move(options)));
+    RETURN_IF_ERROR(TableReaderRuntime::init(std::move(options)));
     {
         // Base and derived scopes must not overlap on the same counter: RuntimeProfile timers add
         // deltas, so nested use would double-count instead of extending lifecycle coverage.
@@ -54,7 +54,7 @@ Status JniTableReader::prepare_split(const SplitReadOptions& options) {
         _current_range = options.current_range;
         RETURN_IF_ERROR(validate_scan_range(options.current_range));
     }
-    RETURN_IF_ERROR(TableReader::prepare_split(options));
+    RETURN_IF_ERROR(TableReaderRuntime::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     if (current_split_pruned()) {
@@ -65,7 +65,7 @@ Status JniTableReader::prepare_split(const SplitReadOptions& options) {
     if (_is_table_level_count_active()) {
         return Status::OK();
     }
-    // JNI readers do not go through TableReader::open_reader(), where native readers prepare
+    // JNI readers do not go through native NativeTableReader::open_reader(), where native readers prepare
     // file-local filters. Prepare the fresh per-split snapshot before it filters JNI blocks.
     RowDescriptor row_desc;
     for (const auto& conjunct : _conjuncts) {
@@ -88,15 +88,15 @@ Status JniTableReader::refresh_conjuncts(
         SCOPED_TIMER(_profile.file_reader_refresh_timer);
         RowDescriptor row_desc;
         for (const auto& conjunct : conjuncts) {
-            // JNI readers bypass TableReader::open_reader(), so a late predicate would otherwise
+            // JNI readers bypass native NativeTableReader::open_reader(), so a late predicate would otherwise
             // replace the active snapshot without initializing its executable function state.
             RETURN_IF_ERROR(conjunct->prepare(_runtime_state, row_desc));
             RETURN_IF_ERROR(conjunct->open(_runtime_state));
         }
     }
-    return TableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
-                                          all_runtime_filters_applied,
-                                          std::move(predicate_snapshot));
+    return TableReaderRuntime::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
+                                                 all_runtime_filters_applied,
+                                                 std::move(predicate_snapshot));
 }
 
 Status JniTableReader::get_block(Block* output_block, bool* eos) {
@@ -119,7 +119,7 @@ Status JniTableReader::get_block(Block* output_block, bool* eos) {
 
     while (true) {
         // JNI readers can loop internally when conjuncts filter every Java batch. Mirror the base
-        // TableReader cancellation contract so a cancelled query does not drain the whole split.
+        // NativeTableReader cancellation contract so a cancelled query does not drain the whole split.
         if (_io_ctx != nullptr && _io_ctx->should_stop) {
             _eof = true;
             RETURN_IF_ERROR(_close_jni_scanner());
@@ -154,7 +154,7 @@ Status JniTableReader::abort_split() {
         SCOPED_TIMER(_profile.close_timer);
         RETURN_IF_ERROR(_close_jni_scanner());
     }
-    return TableReader::abort_split();
+    return TableReaderRuntime::abort_split();
 }
 
 Status JniTableReader::_get_next_jni_block(size_t* rows, bool* eof) {
@@ -396,7 +396,7 @@ Status JniTableReader::close() {
         SCOPED_TIMER(_profile.close_timer);
         close_status = _close_jni_scanner();
     }
-    auto table_status = TableReader::close();
+    auto table_status = TableReaderRuntime::close();
     if (close_status.ok() && !table_status.ok()) {
         close_status = std::move(table_status);
     }
@@ -499,11 +499,11 @@ void JniTableReader::set_batch_size(size_t batch_size) {
         // Constructor-frozen readers must open with the stable query batch size; a transient
         // adaptive probe would otherwise remain their physical batch size for the whole split.
         if (_runtime_state != nullptr) {
-            TableReader::set_batch_size(_runtime_state->batch_size());
+            TableReaderRuntime::set_batch_size(_runtime_state->batch_size());
             return;
         }
     }
-    TableReader::set_batch_size(batch_size);
+    TableReaderRuntime::set_batch_size(batch_size);
     if (!_scanner_opened) {
         return;
     }

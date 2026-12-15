@@ -1491,6 +1491,34 @@ TEST(ParquetEncryptionTest, IndexAuthenticationBindsModuleRowGroupColumnAndFile)
     ASSERT_TRUE(other_file.close().ok());
 }
 
+// Both loaders must reject incomplete authenticated maps before they can prune rows.
+TEST(ParquetEncryptionTest, EncryptedIndexesRejectUncoveredDataSuffix) {
+    const auto bytes = encrypted_file();
+    auto info = parameters();
+    for (bool offset_only : {false, true}) {
+        SCOPED_TRACE(offset_only);
+        auto file = std::make_shared<EncryptionMemoryReader>(bytes);
+        ParquetFileContext context;
+        io::FileDescription description;
+        ASSERT_TRUE(context.open(file, nullptr, false, description, false, false, &info).ok());
+        auto metadata = context.native_metadata->to_thrift();
+        auto& chunk = metadata.row_groups[0].columns[0].meta_data;
+        // An index ending before its owning chunk can omit a data page. Its authenticated
+        // ordinals cannot authorize pruning, even when every listed location is in bounds.
+        chunk.__set_total_compressed_size(chunk.total_compressed_size + 1);
+        auto invalid_metadata = std::make_unique<NativeParquetMetadata>(
+                std::move(metadata), 0, context.native_metadata->encryption());
+        context.native_metadata = invalid_metadata.get();
+        std::unordered_map<int, NativeParquetPageIndex> pages;
+        std::unordered_map<int, tparquet::OffsetIndex> offsets;
+        const auto status = offset_only ? context.load_native_offset_indexes(0, {0}, &offsets)
+                                        : context.load_native_page_indexes(0, {0}, &pages);
+        EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+        EXPECT_NE(status.to_string().find("[INVALID_INDEX]"), std::string::npos) << status;
+        ASSERT_TRUE(context.close().ok());
+    }
+}
+
 TEST(ParquetEncryptionTest, EncryptedIndexRangesRejectInvalidOffsetsBeforeIo) {
     auto bytes = encrypted_file();
     auto info = parameters();
