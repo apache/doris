@@ -116,16 +116,18 @@ public class ConnectorRewriteGroupTaskTest {
         Mockito.when(table.getName()).thenReturn("events");
         Mockito.when(catalog.getName()).thenReturn("catalog");
 
+        AtomicBoolean readPrepared = new AtomicBoolean();
         AtomicBoolean callbackRan = new AtomicBoolean();
         AtomicBoolean scopeClosed = new AtomicBoolean();
         ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
         ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
                 Mockito.mock(ConnectorTransaction.class), table, new ConnectContext(),
-                Optional.empty(), () -> { }, null);
+                Optional.empty(), () -> readPrepared.set(true), null);
         ConnectContext previous = ConnectContext.get();
         try (MockedConstruction<RewriteTableCommand> commands = Mockito.mockConstruction(RewriteTableCommand.class,
                 (command, construction) -> Mockito.when(command.initPlan(Mockito.any(), Mockito.any()))
                         .thenAnswer(invocation -> {
+                            Assertions.assertTrue(readPrepared.get());
                             ConnectContext context = invocation.getArgument(0);
                             context.getStatementContext().getOrCreateConnectorStatementScope().computeIfAbsent(
                                     "fixture", () -> (AutoCloseable) () -> scopeClosed.set(true));
