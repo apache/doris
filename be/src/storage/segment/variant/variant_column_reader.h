@@ -422,7 +422,9 @@ private:
                                        ColumnReaderCache* column_reader_cache,
                                        std::optional<uint32_t> bucket_index = std::nullopt);
 
-    static Result<BinaryColumnCacheSPtr> _get_binary_column_cache(
+    void _ensure_sparse_order(ColumnIteratorUPtr* iter) const;
+
+    Result<BinaryColumnCacheSPtr> _get_binary_column_cache(
             PathToBinaryColumnCache* binary_column_cache_ptr, const std::string& path,
             std::shared_ptr<ColumnReader> binary_column_reader);
 

@@ -17,8 +17,12 @@
 
 #include "storage/segment/variant/binary_column_reader.h"
 
+#include <algorithm>
+#include <numeric>
+
 #include "core/assert_cast.h"
 #include "core/column/column_map.h"
+#include "core/column/variant_column_utils.h"
 #include "core/string_ref.h"
 #include "core/value/variant/variant_assembler.h"
 #include "exec/common/variant_util.h"
@@ -219,8 +223,39 @@ Status CombineMultipleBinaryColumnIterator::seek_to_ordinal(ordinal_t ord_idx) {
     return Status::OK();
 }
 
+// Before #70001 sparse rows could be in path-component order (a.c before a-d).
+// A multi-bucket merge already sorts by full path. For one legacy bucket, only
+// allocate a permutation if an appended row is actually out of order.
+static void restore_sparse_order(ColumnMap& map, size_t first_row) {
+    const auto& paths = assert_cast<const ColumnString&>(map.get_keys());
+    IColumn::Permutation order;
+    for (size_t row = first_row; row < map.size(); ++row) {
+        const size_t begin = map.offset_at(row);
+        const size_t end = map.offset_at(row + 1);
+        if (is_variant_sparse_row_sorted(paths, begin, end)) {
+            continue;
+        }
+        if (order.empty()) {
+            order.resize(paths.size());
+            std::iota(order.begin(), order.end(), size_t {0});
+        }
+        std::sort(order.begin() + begin, order.begin() + end,
+                  [&](size_t a, size_t b) { return paths.get_data_at(a) < paths.get_data_at(b); });
+    }
+    if (!order.empty()) {
+        map.get_keys_ptr() = paths.permute(order, 0);
+        map.get_values_ptr() = map.get_values().permute(order, 0);
+    }
+}
+
 Status CombineMultipleBinaryColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst,
                                                        bool* has_null) {
+    if (_iters.size() == 1) {
+        const size_t first_row = dst->size();
+        RETURN_IF_ERROR(_iters.front()->next_batch(n, dst, has_null));
+        restore_sparse_order(assert_cast<ColumnMap&>(*dst), first_row);
+        return Status::OK();
+    }
     // Read each bucket into temp maps.
     _binary_column_data.clear();
     _binary_column_data.reserve(_iters.size());
@@ -236,6 +271,12 @@ Status CombineMultipleBinaryColumnIterator::next_batch(size_t* n, MutableColumnP
 Status CombineMultipleBinaryColumnIterator::read_by_rowids(const rowid_t* rowids,
                                                            const size_t count,
                                                            MutableColumnPtr& dst) {
+    if (_iters.size() == 1) {
+        const size_t first_row = dst->size();
+        RETURN_IF_ERROR(_iters.front()->read_by_rowids(rowids, count, dst));
+        restore_sparse_order(assert_cast<ColumnMap&>(*dst), first_row);
+        return Status::OK();
+    }
     _binary_column_data.clear();
     _binary_column_data.reserve(_iters.size());
     for (auto& it : _iters) {

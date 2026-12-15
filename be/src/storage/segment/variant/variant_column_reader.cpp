@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
+#include "core/typeid_cast.h"
 #include "exec/common/variant_util.h"
 #include "io/fs/file_reader.h"
 #include "runtime/descriptors.h"
@@ -354,6 +355,7 @@ Status VariantColumnReader::_create_hierarchical_reader(
         } else {
             RETURN_IF_ERROR(_binary_column_reader->new_binary_column_iterator(&iter));
         }
+        _ensure_sparse_order(&iter);
         sparse_iter = std::make_unique<SubstreamIterator>(
                 variant_util::create_variant_binary_column(), std::move(iter), nullptr);
     }
@@ -492,12 +494,27 @@ Status VariantColumnReader::_new_default_iter_with_same_nested(
     return Status::OK();
 }
 
+void VariantColumnReader::_ensure_sparse_order(ColumnIteratorUPtr* iter) const {
+    // Tables predating the writer fix have no serialize type and load as V1.
+    // V2 tables were introduced after writers started sorting full path bytes.
+    const auto type = _binary_column_reader->get_type();
+    if ((type == BinaryColumnType::SINGLE_SPARSE || type == BinaryColumnType::MULTIPLE_SPARSE) &&
+        _tablet_schema->column_by_uid(_root_unique_id).variant_serialize_type() ==
+                VariantSerializeTypePB::VARIANT_SERIALIZE_V1 &&
+        typeid_cast<CombineMultipleBinaryColumnIterator*>(iter->get()) == nullptr) {
+        std::vector<ColumnIteratorUPtr> bucket;
+        bucket.push_back(std::move(*iter));
+        *iter = std::make_unique<CombineMultipleBinaryColumnIterator>(std::move(bucket));
+    }
+}
+
 Result<BinaryColumnCacheSPtr> VariantColumnReader::_get_binary_column_cache(
         PathToBinaryColumnCache* binary_column_cache_ptr, const std::string& path,
         std::shared_ptr<ColumnReader> binary_column_reader) {
     if (!binary_column_cache_ptr || !binary_column_cache_ptr->contains(path)) {
         ColumnIteratorUPtr inner_iter;
         RETURN_IF_ERROR_RESULT(binary_column_reader->new_iterator(&inner_iter, nullptr));
+        _ensure_sparse_order(&inner_iter);
         MutableColumnPtr binary_column = variant_util::create_variant_binary_column();
         auto binary_column_cache = std::make_shared<BinaryColumnCache>(std::move(inner_iter),
                                                                        std::move(binary_column));
