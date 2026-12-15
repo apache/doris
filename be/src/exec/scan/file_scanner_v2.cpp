@@ -863,7 +863,9 @@ FileScannerV2::IgnoredSplitStatus FileScannerV2::_observe_split_status(const Sta
             status,
             can_ignore_not_found_file(_current_range,
                                       config::ignore_not_found_file_in_external_table),
-            _should_stop || _io_ctx->should_stop);
+            // Only EOF can be an interrupted read. A missing file need not read the
+            // IOContext flag while another thread is stopping the scan.
+            status.is<ErrorCode::END_OF_FILE>() && (_should_stop || _io_ctx->should_stop));
     _observe_not_found(status, ignored == IgnoredSplitStatus::NOT_FOUND);
     return ignored;
 }
@@ -875,8 +877,8 @@ void FileScannerV2::_observe_not_found(const Status& status, bool ignored) const
         // that object; the data-file range is only scan context, not necessarily the missing file.
         LOG(WARNING) << "FileScanner file not found: query_id=" << print_id(_state->query_id())
                      << " scan_range_path=" << _current_range.path
-                     << " error=" << status.to_string()
-                     << " ignored=" << (ignored ? "true" : "false");
+                     << " ignored=" << (ignored ? "true" : "false")
+                     << " error=" << status.to_string_no_stack();
     }
 }
 

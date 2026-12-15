@@ -1496,6 +1496,7 @@ struct ExpectedScanObservation {
     int skipped = 0;
     int empty = 0;
     bool eof = false;
+    bool same_path = false;
 };
 
 void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::string& prefix,
@@ -1520,10 +1521,11 @@ void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::
               std::to_string(std::stoull(before) + expected.warnings));
     std::vector<std::string> expected_messages;
     for (int i = 0; i < expected.warnings; ++i) {
-        expected_messages.push_back("FileScanner file not found: query_id=" +
-                                    print_id(state.query_id()) + " scan_range_path=" + prefix +
-                                    std::to_string(i) + " error=" + expected_status.to_string() +
-                                    " ignored=" + (expected.skipped ? "true" : "false"));
+        expected_messages.push_back(
+                "FileScanner file not found: query_id=" + print_id(state.query_id()) +
+                " scan_range_path=" + prefix + std::to_string(expected.same_path ? 0 : i) +
+                " ignored=" + (expected.skipped ? "true" : "false") +
+                " error=" + expected_status.to_string_no_stack());
     }
     EXPECT_EQ(warnings.messages(), expected_messages);
 }
@@ -1573,7 +1575,7 @@ void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
         auto range = range_template;
         range.__set_file_size(1024);
         range.__set_size(1024);
-        range.__set_path(prefix + std::to_string(i));
+        range.__set_path(prefix + std::to_string(expected.same_path ? 0 : i));
         split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(std::move(range));
     }
     FileScannerV2 scanner(&state, &profile, std::move(reader));
@@ -1732,8 +1734,8 @@ protected:
         if (missing) {
             expected_messages.push_back(
                     "FileScanner file not found: query_id=" + print_id(state.query_id()) +
-                    " scan_range_path=" + range.path + " error=" + expected_status.to_string() +
-                    " ignored=false");
+                    " scan_range_path=" + range.path +
+                    " ignored=false error=" + expected_status.to_string_no_stack());
         }
         EXPECT_EQ(warnings.messages(), expected_messages);
         EXPECT_TRUE(scanner.close(&state).ok());
@@ -1800,6 +1802,11 @@ TEST_P(FileScannerMissingFileTest, ReportsMissingFilesWithEffectivePolicy) {
         check_scan(format, "hive", false, missing, 1, {.warnings = 1});
         check_scan(format, "iceberg", true, missing, 1, {.warnings = 1});
     }
+}
+
+TEST_P(FileScannerMissingFileTest, ReportsEachMissingSplitOfTheSameFile) {
+    check_scan(TFileFormatType::FORMAT_PARQUET, "hive", true, Status::NotFound("missing file"), 2,
+               {.warnings = 2, .skipped = 2, .eof = true, .same_path = true});
 }
 
 TEST_P(FileScannerMissingFileTest, ReportsOnlyNotFoundStatus) {
