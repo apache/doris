@@ -26,6 +26,7 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TokenMasker;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryState;
@@ -432,7 +433,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             preparedParameterBytes -= prepared.parameterBytes;
             prepared.parameterBytes = 0;
             prepared.parameters = null;
-            prepared.boundSchema = null;
+            prepared.boundMetadata = null;
             return ++prepared.bindingVersion;
         }
     }
@@ -448,12 +449,12 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
 
     @VisibleForTesting
     public void completePreparedBinding(String id, PreparedQuery prepared, long version,
-            List<Literal> parameters, Schema schema) {
-        completePreparedBinding(id, prepared, version, parameters, schema, null);
+            List<Literal> parameters, QueryMetadata metadata) {
+        completePreparedBinding(id, prepared, version, parameters, metadata, null);
     }
 
     public void completePreparedBinding(String id, PreparedQuery prepared, long version,
-            List<Literal> parameters, Schema schema, UploadDeadline deadline) {
+            List<Literal> parameters, QueryMetadata metadata, UploadDeadline deadline) {
         long bytes = parameters.size() * 128L;
         for (Literal parameter : parameters) {
             if (parameter.getValue() instanceof String) {
@@ -475,7 +476,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             prepared.parameters = ImmutableList.copyOf(parameters);
             prepared.parameterBytes = bytes;
             preparedParameterBytes = retainedBytes;
-            prepared.boundSchema = schema;
+            prepared.boundMetadata = metadata;
         }
     }
 
@@ -769,6 +770,19 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         }
     }
 
+    /** Different SQL types can share one Arrow encoding, for example STRING and IPv4. */
+    public record ParameterMetadata(Schema schema, List<DataType> types) {
+        public static final ParameterMetadata EMPTY = new ParameterMetadata(new Schema(List.of()), List.of());
+
+        public ParameterMetadata {
+            types = List.copyOf(types);
+        }
+    }
+
+    /** A null result means only execution can tell the output schema. Input metadata is still available. */
+    public record QueryMetadata(Schema result, ParameterMetadata inputs) {
+    }
+
     /**
      * A prepared statement of the session: its SQL, the namespace it was prepared in, and the result
      * schema advertised by Prepare. Parameterized queries also track the schema analyzed with
@@ -776,19 +790,17 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
      */
     public static final class PreparedQuery {
         private final String sql;
-        private final Schema schema;
-        private final Schema parameterSchema;
+        private final QueryMetadata metadata;
         private String catalog;
         private String database;
         private List<Literal> parameters;
-        private Schema boundSchema;
+        private QueryMetadata boundMetadata;
         private long bindingVersion;
         private long parameterBytes;
 
-        public PreparedQuery(String sql, Schema schema, Schema parameterSchema, String catalog, String database) {
+        public PreparedQuery(String sql, QueryMetadata metadata, String catalog, String database) {
             this.sql = sql;
-            this.schema = schema;
-            this.parameterSchema = parameterSchema;
+            this.metadata = metadata;
             this.catalog = catalog;
             this.database = database;
         }
@@ -797,20 +809,24 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             return sql;
         }
 
+        public QueryMetadata getMetadata() {
+            return metadata;
+        }
+
         public Schema getSchema() {
-            return schema;
+            return metadata.result();
         }
 
         public Schema getParameterSchema() {
-            return parameterSchema;
+            return metadata.inputs().schema();
         }
 
         public List<Literal> getParameters() {
             return parameters;
         }
 
-        public Schema getBoundSchema() {
-            return boundSchema;
+        public QueryMetadata getBoundMetadata() {
+            return boundMetadata;
         }
 
         // Unqualified names in the SQL resolve against the session's namespace, so the schema holds

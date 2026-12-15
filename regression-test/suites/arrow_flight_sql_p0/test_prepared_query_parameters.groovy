@@ -134,6 +134,35 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
                 assertTrue(!result.next())
             }
         }
+        connection.prepareStatement("WITH c AS (SELECT CAST(? AS BIGINT) AS n) SELECT n FROM c")
+                .withCloseable { statement ->
+            assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1))
+            statement.setLong(1, 42L)
+            statement.executeQuery().withCloseable { result ->
+                assertTrue(result.next())
+                assertEquals(42L, result.getLong(1))
+                assertTrue(!result.next())
+            }
+        }
+        connection.prepareStatement("SELECT CAST(CAST(? AS TIME(6)) AS STRING)").withCloseable { statement ->
+            statement.setString(1, "00:00:00.123456")
+            statement.executeQuery().withCloseable { result ->
+                assertTrue(result.next())
+                assertEquals("00:00:00.123456", result.getString(1))
+                assertTrue(!result.next())
+            }
+        }
+        connection.prepareStatement('SELECT 1 AS v FROM numbers("number"="1") WHERE ? IN '
+                + "(SELECT id FROM ${context.dbName}.flight_prepared_parameter_rows)").withCloseable { statement ->
+            assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1))
+            [2L, 5L].each { value ->
+                statement.setLong(1, value)
+                statement.executeQuery().withCloseable { result ->
+                    assertEquals(value == 2L, result.next())
+                    assertTrue(!result.next())
+                }
+            }
+        }
         connection.prepareStatement("SELECT label FROM ${context.dbName}.flight_prepared_parameter_rows "
                 + "WHERE id >= ? AND id < ? ORDER BY id")
                 .withCloseable { statement ->
@@ -307,6 +336,22 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
                     }
                 } finally {
                     fetch(client.execute("SET enable_decimal256=${decimalSetting}".toString(), options))
+                }
+                // The second parameter gets its type from the first only after binding.
+                prepared = client.prepare("SELECT 1 AS v FROM (SELECT ? AS x) t WHERE x = ?", options)
+                try {
+                    VectorSchemaRoot.of(new BigIntVector("x", allocator),
+                            new BigIntVector("y", allocator)).withCloseable { root ->
+                        prepared.setParameters(root)
+                        [[7L, 7L, [["1"]]], [7L, 8L, []], [9L, 9L, [["1"]]]].each { values ->
+                            root.getVector(0).setSafe(0, values[0])
+                            root.getVector(1).setSafe(0, values[1])
+                            root.setRowCount(1)
+                            assertEquals(values[2], fetch(prepared.execute(options)))
+                        }
+                    }
+                } finally {
+                    prepared.close(options)
                 }
                 def originalZone = fetch(client.execute("SHOW VARIABLES LIKE 'time_zone'", options))[0][1]
                 try {

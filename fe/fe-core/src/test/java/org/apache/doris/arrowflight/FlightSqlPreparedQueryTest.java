@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.TimeStampNsType;
@@ -364,6 +365,76 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
     }
 
     @Test
+    public void castTypesIncludeCteDefinitionsInMarkerOrder() throws Exception {
+        String query = "WITH c AS (SELECT CAST(? AS BIGINT) AS n) SELECT n, CAST(? AS STRING) AS s FROM c";
+        try (FlightSqlClient.PreparedStatement statement = sqlClient.prepare(query)) {
+            List<Field> fields = statement.getParameterSchema().getFields();
+            Assertions.assertEquals(new ArrowType.Int(64, true), fields.get(0).getType());
+            Assertions.assertEquals(new ArrowType.Utf8(), fields.get(1).getType());
+        }
+    }
+
+    @Test
+    public void timeInputUsesTextWithoutChangingTheResultType() throws Exception {
+        String query = "SELECT CAST(? AS TIME(6)) AS t";
+        try (FlightSqlClient.PreparedStatement statement = sqlClient.prepare(query);
+                VectorSchemaRoot root = VectorSchemaRoot.create(statement.getParameterSchema(), allocator)) {
+            Assertions.assertEquals(new ArrowType.Utf8(), root.getVector(0).getField().getType());
+            ((VarCharVector) root.getVector(0)).setSafe(0, "00:00:00.123456".getBytes(StandardCharsets.UTF_8));
+            root.setRowCount(1);
+            CommandPreparedStatementQuery command = prepare(query);
+            bind(command, root);
+            Assertions.assertEquals(statement.getResultSetSchema(), schema(command));
+            Assertions.assertTrue(schema(command).getFields().get(0).getType() instanceof ArrowType.FloatingPoint);
+        }
+    }
+
+    @Test
+    public void sameArrowEncodingDoesNotMaskViewTypeChange() throws Exception {
+        createDatabase("flight_native_input");
+        String view = "flight_native_input.addresses";
+        String query = "SELECT 1 AS v FROM " + view + " WHERE x < ?";
+        createView("CREATE VIEW " + view + " AS SELECT CAST('10.0.0.1' AS STRING) AS x");
+        CommandPreparedStatementQuery command = prepare(query);
+        Schema advertised = flightContext.getPreparedQuery(id(command)).getParameterSchema();
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(advertised, allocator)) {
+            ((VarCharVector) root.getVector(0)).setSafe(0, "2.0.0.1".getBytes(StandardCharsets.UTF_8));
+            root.setRowCount(1);
+            bind(command, root);
+        }
+        dropView("DROP VIEW " + view);
+        createView("CREATE VIEW " + view + " AS SELECT CAST('10.0.0.1' AS IPV4) AS x");
+        try (FlightSqlClient.PreparedStatement fresh = sqlClient.prepare(query)) {
+            Assertions.assertEquals(advertised, fresh.getParameterSchema());
+        }
+        FlightRuntimeException failure = Assertions.assertThrows(FlightRuntimeException.class, () -> schema(command));
+        Assertions.assertEquals(FlightStatusCode.NOT_FOUND, failure.status().code());
+        Assertions.assertNull(flightContext.getPreparedQuery(id(command)));
+    }
+
+    @Test
+    public void inSubqueryTracksItsOutputTypeAcrossDdl() throws Exception {
+        createDatabase("flight_subquery_input");
+        String view = "flight_subquery_input.numbers_view";
+        createView("CREATE VIEW " + view + " AS SELECT CAST(9007199254740992 AS BIGINT) AS x");
+        String query = "SELECT 1 AS v FROM numbers(\"number\"=\"1\") WHERE ? IN (SELECT x FROM " + view + ")";
+        CommandPreparedStatementQuery command = prepare(query);
+        Schema inputs = flightContext.getPreparedQuery(id(command)).getParameterSchema();
+        Assertions.assertEquals(new ArrowType.Int(64, true), inputs.getFields().get(0).getType());
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(inputs, allocator)) {
+            ((BigIntVector) root.getVector(0)).setSafe(0, 9007199254740993L);
+            root.setRowCount(1);
+            bind(command, root);
+        }
+        dropView("DROP VIEW " + view);
+        createView("CREATE VIEW " + view + " AS SELECT CAST(9007199254740992 AS DOUBLE) AS x");
+        FlightRuntimeException failure = Assertions.assertThrows(FlightRuntimeException.class,
+                () -> client.getInfo(FlightDescriptor.command(Any.pack(command).toByteArray())));
+        Assertions.assertEquals(FlightStatusCode.NOT_FOUND, failure.status().code());
+        Assertions.assertNull(flightContext.getPreparedQuery(id(command)));
+    }
+
+    @Test
     public void executionRejectsDdlAfterRevalidation() throws Exception {
         createDatabase("flight_parameter_race");
         String view = "flight_parameter_race.binding_input";
@@ -375,6 +446,26 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             root.setRowCount(1);
             bind(command, root);
         }
+        assertExecutionRejectsChange(view, sql, command, "CAST(9007199254740992 AS DOUBLE)");
+    }
+
+    @Test
+    public void executionRejectsNativeTypeChangeWithIdenticalArrowFields() throws Exception {
+        createDatabase("flight_native_race");
+        String view = "flight_native_race.addresses";
+        createView("CREATE VIEW " + view + " AS SELECT CAST('10.0.0.1' AS STRING) AS x");
+        String sql = "SELECT 1 AS v FROM " + view + " WHERE x < ?";
+        CommandPreparedStatementQuery command = prepare(sql);
+        try (VectorSchemaRoot root = VectorSchemaRoot.of(new VarCharVector("x", allocator))) {
+            ((VarCharVector) root.getVector(0)).setSafe(0, "2.0.0.1".getBytes(StandardCharsets.UTF_8));
+            root.setRowCount(1);
+            bind(command, root);
+        }
+        assertExecutionRejectsChange(view, sql, command, "CAST('10.0.0.1' AS IPV4)");
+    }
+
+    private void assertExecutionRejectsChange(String view, String sql, CommandPreparedStatementQuery command,
+            String replacement) throws Exception {
         CountDownLatch validated = new CountDownLatch(1);
         CountDownLatch changed = new CountDownLatch(1);
         ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -388,7 +479,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                         FlightSqlQuerySchema.class, Mockito.CALLS_REAL_METHODS)) {
                     schemas.when(() -> FlightSqlQuerySchema.analyze(flightContext, sql, values))
                             .thenAnswer(call -> {
-                                Schema checked = (Schema) call.callRealMethod();
+                                Object checked = call.callRealMethod();
                                 validated.countDown();
                                 Assertions.assertTrue(changed.await(10, TimeUnit.SECONDS));
                                 return checked;
@@ -401,7 +492,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             });
             Assertions.assertTrue(validated.await(10, TimeUnit.SECONDS));
             dropView("DROP VIEW " + view);
-            createView("CREATE VIEW " + view + " AS SELECT CAST(9007199254740992 AS DOUBLE) AS x");
+            createView("CREATE VIEW " + view + " AS SELECT " + replacement + " AS x");
             changed.countDown();
             Assertions.assertEquals(FlightStatusCode.NOT_FOUND, result.get(15, TimeUnit.SECONDS));
             Assertions.assertNull(flightContext.getPreparedQuery(id(command)));
@@ -553,7 +644,7 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                 java.lang.reflect.Field bindings = FlightSqlConnectProcessor.class.getDeclaredField("binding");
                 bindings.setAccessible(true);
                 bindings.set(processor, new FlightSqlQuerySchema.ExecutionBinding(parameters,
-                        flightContext.getPreparedQuery(id(command)).getParameterSchema()));
+                        flightContext.getPreparedQuery(id(command)).getBoundMetadata().inputs()));
                 List<StatementBase> statements = processor.parseWithFallback(query, query,
                         flightContext.getSessionVariable());
                 StatementContext statement = ((LogicalPlanAdapter) statements.get(0))
@@ -1049,8 +1140,11 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
     }
 
     private static PreparedQuery registerBinding(FlightProtocolAdapter protocol, String id) {
-        PreparedQuery prepared = new PreparedQuery("SELECT CAST(? AS BIGINT)", null,
-                new Schema(List.of(Field.nullable("0", new ArrowType.Int(64, true)))), "internal", "test");
+        Schema inputs = new Schema(List.of(Field.nullable("0", new ArrowType.Int(64, true))));
+        FlightProtocolAdapter.ParameterMetadata metadata = new FlightProtocolAdapter.ParameterMetadata(
+                inputs, List.of(BigIntType.INSTANCE));
+        PreparedQuery prepared = new PreparedQuery("SELECT CAST(? AS BIGINT)",
+                new FlightProtocolAdapter.QueryMetadata(null, metadata), "internal", "test");
         protocol.addPreparedQuery(id, prepared);
         return prepared;
     }

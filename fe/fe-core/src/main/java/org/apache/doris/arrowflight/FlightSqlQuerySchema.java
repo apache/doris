@@ -19,6 +19,8 @@ package org.apache.doris.arrowflight;
 
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.arrow.DorisArrowTypeMapping;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.ParameterMetadata;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.QueryMetadata;
 import org.apache.doris.catalog.AggStateType;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
@@ -30,7 +32,6 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.mysql.MysqlCommand;
@@ -134,23 +135,18 @@ final class FlightSqlQuerySchema {
      * which makes the context the thread's own), and puts back everything of the session it borrows.
      */
     static Schema analyze(ConnectContext context, String query) throws Exception {
-        Pair<Schema, Schema> schemas = prepare(context, query);
-        if (!schemas.second.getFields().isEmpty()) {
+        QueryMetadata schemas = prepare(context, query);
+        if (!schemas.inputs().types().isEmpty()) {
             throw new UndiscoverableSchemaException("Discover parameterized queries through Prepare");
         }
-        return schemas.first;
+        return schemas.result();
     }
 
-    static Schema analyze(ConnectContext context, String query, List<Literal> parameters) throws Exception {
-        return parameters == null ? analyze(context, query) : analyze(context, query, parameters, false).first;
+    static QueryMetadata prepare(ConnectContext context, String query) throws Exception {
+        return analyze(context, query, null);
     }
 
-    static Pair<Schema, Schema> prepare(ConnectContext context, String query) throws Exception {
-        return analyze(context, query, null, true);
-    }
-
-    private static Pair<Schema, Schema> analyze(ConnectContext context, String query,
-            List<Literal> parameters, boolean preparing) throws Exception {
+    static QueryMetadata analyze(ConnectContext context, String query, List<Literal> parameters) throws Exception {
         StatementContext previousStatement = context.getStatementContext();
         SessionVariable previousSession = context.getSessionVariable();
         QueryState previousState = context.getState();
@@ -209,15 +205,15 @@ final class FlightSqlQuerySchema {
                 throw CallStatus.INVALID_ARGUMENT.withDescription("Too many query parameters (maximum 1024)")
                         .toRuntimeException();
             }
-            Map<PlaceholderId, DataType> parameterTypes = new HashMap<>();
+            Map<PlaceholderId, DataType> parameterTypes = Collections.emptyMap();
             if (parameterCount > 0) {
                 if (plan instanceof Command) {
                     throw CallStatus.INVALID_ARGUMENT.withDescription("Parameters require a query statement")
                             .toRuntimeException();
                 }
-                if (preparing) {
+                parameterTypes = FlightSqlParameters.inferCastTypes(plan);
+                if (parameters == null) {
                     statementContext.setPrepareStage(true);
-                    parameterTypes.putAll(FlightSqlParameters.inferCastTypes(plan));
                     for (Placeholder placeholder : placeholders) {
                         PlaceholderId id = placeholder.getPlaceholderId();
                         // Prepare knows some types before it knows any values, including whether they are NULL.
@@ -230,7 +226,7 @@ final class FlightSqlQuerySchema {
                 FlightSqlParameters.bind(statementContext, parameters);
             }
             List<Field> fields = new ArrayList<>();
-            List<Field> parameterFields = new ArrayList<>();
+            ParameterMetadata inputs = ParameterMetadata.EMPTY;
             if (plan instanceof Command) {
                 resolveNamespace(context, plan, scopedDatabases);
                 ResultSetMetaData metadata = commandMetadata(context, (Command) plan);
@@ -268,8 +264,8 @@ final class FlightSqlQuerySchema {
                 Plan analyzed = cascades.getRewritePlan();
                 // The zone BE stamps on TIMESTAMPTZ: the one it is sent, see CoordinatorContext.
                 String timezone = TimeUtils.getCanonicalTimeZone(context.getSessionVariable().getTimeZone());
-                if (preparing && parameterCount > 0) {
-                    parameterFields = parameterFields(statementContext, parameterTypes, timezone);
+                if (parameterCount > 0) {
+                    inputs = parameterMetadata(statementContext, parameterTypes, timezone);
                 }
                 try {
                     checkPrivileges(analyzed, cascades.getCurrentJobContext());
@@ -280,14 +276,14 @@ final class FlightSqlQuerySchema {
                                 ? FlightSqlSchemaHelper.withMapAsList(field) : field);
                     }
                 } catch (UndiscoverableSchemaException e) {
-                    if (parameterFields.isEmpty()) {
+                    if (parameterCount == 0) {
                         throw e;
                     }
                     // The result of SELECT ? can depend on the uploaded Arrow type.
-                    return Pair.of(null, new Schema(parameterFields));
+                    return new QueryMetadata(null, inputs);
                 }
             }
-            return Pair.of(new Schema(fields), new Schema(parameterFields));
+            return new QueryMetadata(new Schema(fields), inputs);
         } finally {
             try {
                 List<AutoCloseable> resources = new ArrayList<>();
@@ -463,25 +459,28 @@ final class FlightSqlQuerySchema {
         }
     }
 
-    private static List<Field> parameterFields(StatementContext statement, Map<PlaceholderId, DataType> types,
-            String timezone) {
-        // An explicit cast takes precedence over the type of the other comparison operand.
-        statement.getIdToComparisonSlot().forEach((id, slot) -> types.putIfAbsent(id, slot.getDataType()));
+    private static ParameterMetadata parameterMetadata(StatementContext statement,
+            Map<PlaceholderId, DataType> casts, String timezone) {
         List<Field> fields = new ArrayList<>();
+        List<DataType> types = new ArrayList<>();
         for (Placeholder placeholder : statement.getPlaceholders()) {
-            DataType type = types.getOrDefault(placeholder.getPlaceholderId(), NullType.INSTANCE);
+            // Keep native constraints in marker order. Fresh parses allocate fresh placeholder IDs.
+            PlaceholderId id = placeholder.getPlaceholderId();
+            Slot slot = statement.getIdToComparisonSlot().get(id);
+            DataType type = casts.getOrDefault(id, slot == null ? NullType.INSTANCE : slot.getDataType());
             fields.add(parameterField(String.valueOf(fields.size()), type, timezone));
+            types.add(type);
         }
-        return fields;
+        return new ParameterMetadata(new Schema(fields), types);
     }
 
     static final class ExecutionBinding implements PlannerHook {
         private final List<Literal> parameters;
-        private final Schema expected;
+        private final ParameterMetadata expected;
         private Map<PlaceholderId, DataType> casts;
         private boolean changed;
 
-        ExecutionBinding(List<Literal> parameters, Schema expected) {
+        ExecutionBinding(List<Literal> parameters, ParameterMetadata expected) {
             this.parameters = parameters;
             this.expected = expected;
         }
@@ -500,7 +499,7 @@ final class FlightSqlQuerySchema {
             StatementContext context = planner.getStatementContext();
             String zone = TimeUtils.getCanonicalTimeZone(
                     context.getConnectContext().getSessionVariable().getTimeZone());
-            if (!expected.getFields().equals(parameterFields(context, new HashMap<>(casts), zone))) {
+            if (!expected.equals(parameterMetadata(context, casts, zone))) {
                 changed = true;
                 throw new AnalysisException("Prepared statement parameter schema changed; prepare again");
             }
@@ -513,8 +512,9 @@ final class FlightSqlQuerySchema {
 
     private static Field parameterField(String name, DataType type, String timezone) {
         try {
-            // The packed Int32 result representation is not a valid IPv4 comparison operand.
-            if (type.isIPv4Type()) {
+            // Result encodings are ambiguous as SQL inputs. Packed IPv4 is an integer and TIME
+            // is a microsecond count, while SQL casts a numeric TIME operand as HHMMSS.
+            if (type.isIPv4Type() || type.isTimeType()) {
                 return Field.nullable(name, new ArrowType.Utf8());
             }
             Field field = field(name, type.toCatalogDataType(), true, timezone);

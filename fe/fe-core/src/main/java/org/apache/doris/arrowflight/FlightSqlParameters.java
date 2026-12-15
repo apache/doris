@@ -38,6 +38,7 @@ import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
@@ -91,17 +92,26 @@ final class FlightSqlParameters {
 
     static Map<PlaceholderId, DataType> inferCastTypes(Plan plan) {
         Map<PlaceholderId, DataType> types = new HashMap<>();
+        collectCastTypes(plan, types);
+        return types;
+    }
+
+    private static void collectCastTypes(Plan plan, Map<PlaceholderId, DataType> types) {
         plan.foreach(node -> {
+            // LogicalCTE keeps its definitions outside children(). Other extra plans may
+            // already be reachable through the subquery expressions below.
+            if (node instanceof LogicalCTE<?>) {
+                ((LogicalCTE<?>) node).getAliasQueries().forEach(cte -> collectCastTypes(cte, types));
+            }
             ((Plan) node).getExpressions().forEach(expression -> expression.foreach(child -> {
                 if (child instanceof Cast && ((Cast) child).child() instanceof Placeholder) {
                     // Only the innermost explicit cast constrains the value supplied for this placeholder.
                     types.put(((Placeholder) ((Cast) child).child()).getPlaceholderId(), ((Cast) child).getDataType());
                 } else if (child instanceof SubqueryExpr) {
-                    types.putAll(inferCastTypes(((SubqueryExpr) child).getQueryPlan()));
+                    collectCastTypes(((SubqueryExpr) child).getQueryPlan(), types);
                 }
             }));
         });
-        return types;
     }
 
     static boolean supportsParameterType(ArrowType type) {

@@ -22,15 +22,16 @@ package org.apache.doris.arrowflight;
 
 import org.apache.doris.arrowflight.FlightSqlQuerySchema.UndiscoverableSchemaException;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.ParameterMetadata;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedUpload;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.QueryMetadata;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.UploadDeadline;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.results.FlightSqlResultCacheEntry;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.IncrWindowNotReadyException;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.Version;
@@ -466,8 +467,9 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             return executeQueryStatement(peerIdentity, connectContext, prepared.getSql(), descriptor).info;
         }
         Schema schema = checkPreparedSchema(connectContext, preparedStatementId, prepared);
+        // A derived slot can acquire its type from another parameter only after DoPut.
         FlightSqlQuerySchema.ExecutionBinding binding = parameters == null ? null
-                : new FlightSqlQuerySchema.ExecutionBinding(parameters, prepared.getParameterSchema());
+                : new FlightSqlQuerySchema.ExecutionBinding(parameters, prepared.getBoundMetadata().inputs());
         ExecutedQuery executed;
         try {
             executed = executeQueryStatement(peerIdentity, connectContext, prepared.getSql(), descriptor, binding);
@@ -569,20 +571,19 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         }
         // A predicate column can change its input type without changing any projected result column.
         checkPrepareMetadata(connectContext, preparedStatementId, prepared);
-        Schema schema = analyzeSchema(connectContext, prepared.getSql(), prepared.getParameters());
-        if (!Objects.equals(prepared.getBoundSchema(), schema)) {
+        QueryMetadata bound = analyzeBinding(connectContext, prepared.getSql(), prepared.getParameters());
+        if (!bound.equals(prepared.getBoundMetadata())) {
             throw schemaChanged(connectContext, preparedStatementId);
         }
-        return schema;
+        return bound.result();
     }
 
     private static Schema checkPrepareMetadata(ConnectContext context, String id, PreparedQuery prepared) {
-        Pair<Schema, Schema> schemas = prepareSchemas(context, prepared.getSql());
-        if (!Objects.equals(prepared.getSchema(), schemas.first)
-                || !prepared.getParameterSchema().equals(schemas.second)) {
+        QueryMetadata schemas = prepareSchemas(context, prepared.getSql());
+        if (!prepared.getMetadata().equals(schemas)) {
             throw schemaChanged(context, id);
         }
-        return schemas.first;
+        return schemas.result();
     }
 
     private static FlightRuntimeException schemaChanged(ConnectContext context, String id) {
@@ -591,11 +592,11 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                 .toRuntimeException();
     }
 
-    private static Pair<Schema, Schema> prepareSchemas(ConnectContext context, String query) {
+    private static QueryMetadata prepareSchemas(ConnectContext context, String query) {
         try {
             return FlightSqlQuerySchema.prepare(context, query);
         } catch (UndiscoverableSchemaException e) {
-            return Pair.of(null, new Schema(Collections.emptyList()));
+            return new QueryMetadata(null, ParameterMetadata.EMPTY);
         } catch (FlightRuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -604,18 +605,20 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     }
 
     private static Schema discoverSchema(ConnectContext context, String query) {
-        return analyzeSchema(context, query, null);
+        try {
+            return FlightSqlQuerySchema.analyze(context, query);
+        } catch (UndiscoverableSchemaException e) {
+            throw CallStatus.UNIMPLEMENTED.withDescription(e.getMessage()).withCause(e).toRuntimeException();
+        } catch (FlightRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw invalidSchema(e);
+        }
     }
 
-    private static Schema analyzeSchema(ConnectContext context, String query, List<Literal> parameters) {
+    private static QueryMetadata analyzeBinding(ConnectContext context, String query, List<Literal> parameters) {
         try {
             return FlightSqlQuerySchema.analyze(context, query, parameters);
-        } catch (UndiscoverableSchemaException e) {
-            if (parameters != null) {
-                // The binding is valid even when the result, such as an untyped NULL column, needs execution.
-                return null;
-            }
-            throw CallStatus.UNIMPLEMENTED.withDescription(e.getMessage()).withCause(e).toRuntimeException();
         } catch (FlightRuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -677,13 +680,13 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             // before registering a handle so that a statement that cannot run leaves none behind. A
             // statement whose schema only running it can tell keeps the placeholder: the Arrow Flight
             // SQL JDBC driver prepares every statement and does not fall back when Prepare refuses one.
-            Pair<Schema, Schema> schemas = prepareSchemas(connectContext, query);
-            Schema schema = schemas.first;
+            QueryMetadata schemas = prepareSchemas(connectContext, query);
+            Schema schema = schemas.result();
             final ByteString handle = ByteString.copyFromUtf8(peerIdentity + ":" + preparedStatementId);
             Result result = new Result(Any.pack(buildCreatePreparedStatementResult(handle,
-                    schemas.second, schema == null ? PLACEHOLDER_DATASET_SCHEMA : schema))
+                    schemas.inputs().schema(), schema == null ? PLACEHOLDER_DATASET_SCHEMA : schema))
                     .toByteArray());
-            connectContext.addPreparedQuery(preparedStatementId, new PreparedQuery(query, schema, schemas.second,
+            connectContext.addPreparedQuery(preparedStatementId, new PreparedQuery(query, schemas,
                     connectContext.getDefaultCatalog(), connectContext.getDatabase()));
             listener.onNext(result);
         } catch (final Throwable e) {
@@ -792,8 +795,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             preparedQuery(connection, id);
             List<Literal> parameters = FlightSqlParameters.materialize(values);
             checkPrepareMetadata(connection, id, prepared);
-            Schema schema = analyzeSchema(connection, prepared.getSql(), parameters);
-            adapter.completePreparedBinding(id, prepared, upload.version(), parameters, schema, deadline);
+            QueryMetadata bound = analyzeBinding(connection, prepared.getSql(), parameters);
+            adapter.completePreparedBinding(id, prepared, upload.version(), parameters, bound, deadline);
             return null;
         });
     }

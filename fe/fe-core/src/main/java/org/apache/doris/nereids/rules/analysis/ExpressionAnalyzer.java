@@ -1031,7 +1031,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitInSubquery(InSubquery inSubquery, ExpressionRewriteContext context) {
-        // analyze subquery
+        // Analysis replaces a marker with its literal. Keep the original operand so Flight
+        // can track the subquery column before comparison coercion widens its type.
+        Expression operand = inSubquery.getCompareExpr();
         inSubquery = (InSubquery) super.visitInSubquery(inSubquery, context);
 
         // compareExpr already analyze when invoke super.visitInSubquery
@@ -1045,6 +1047,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 newCompareExpr = new Cast(newCompareExpr, BigIntType.INSTANCE);
             }
         } else {
+            if (isFlightParameterAnalysis(context)) {
+                registerFlightPredicateOperand(operand, inSubquery.getQueryPlan().getOutput().get(0), context);
+            }
             ComparisonPredicate afterTypeCoercion = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
                     new EqualTo(newCompareExpr, inSubquery.getSubqueryOutput()));
             newCompareExpr = afterTypeCoercion.left();
