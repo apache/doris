@@ -195,6 +195,38 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
     }
 
     @Test
+    public void testDeferredArrayOnNullableJoinSide() throws Exception {
+        createTable("create table tm_join_left(id int, fk int) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        createTable("create table tm_join_right(id int, arr array<int> not null) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String inner = "select l.id, r.arr from tm_join_left l left join tm_join_right r "
+                + "on l.fk = r.id order by l.id limit 17 offset 1";
+        int originalThreshold = connectContext.getSessionVariable().topNLazyMaterializationThreshold;
+        try {
+            connectContext.getSessionVariable().topNLazyMaterializationThreshold = 47;
+            for (String sql : ImmutableList.of(inner, "select * from (" + inner + ") q order by id desc limit 48")) {
+                PlanChecker checker = PlanChecker.from(connectContext).analyze(sql).rewrite().implement();
+                PhysicalPlan plan = new PlanPostProcessors(checker.getCascadesContext())
+                        .process(checker.getPhysicalPlan());
+                Assertions.assertEquals(ImmutableList.of(1), lazyColumnIndexes(plan), plan.treeString());
+                PlanTranslatorContext context = new PlanTranslatorContext(checker.getCascadesContext());
+                PlanFragment fragment = new PhysicalPlanTranslator(context).translatePlan(plan);
+                List<MaterializationNode> nodes = Lists.newArrayList();
+                fragment.getPlanRoot().collect(MaterializationNode.class, nodes);
+                Assertions.assertEquals(1, nodes.size(), plan.treeString());
+                TupleDescriptor tuple = context.getTupleDesc(nodes.get(0).getTupleIds().get(0));
+                SlotDescriptor arr = tuple.getSlots().stream()
+                        .filter(slot -> "arr".equals(slot.getColumn().getName()))
+                        .findFirst().orElseThrow(() -> new AssertionError("missing deferred array"));
+                Assertions.assertTrue(arr.isNullable(), plan.treeString());
+            }
+        } finally {
+            connectContext.getSessionVariable().topNLazyMaterializationThreshold = originalThreshold;
+        }
+    }
+
+    @Test
     public void testNestedTopNMaterializesAtOutermostEligibleLimit() throws Exception {
         this.createTable("create table tm_nested_limit(id int, s int, rank_value int, v varchar(32)) "
                 + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");

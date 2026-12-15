@@ -168,9 +168,9 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                             || MaterializeProbeVisitor.isExternalSearch(candidate.relation));
             if (source.isPresent()) {
                 SlotReference baseSlot = source.get().baseSlot;
-                if (source.get().baseSlot.hasSubColPath()
-                        || source.get().baseSlot.getAllAccessPaths().isPresent()) {
-                    slot = baseSlot.withExprId(slot.getExprId());
+                if (baseSlot.hasSubColPath() || baseSlot.getAllAccessPaths().isPresent()) {
+                    // An outer join can make a NOT NULL scan column nullable before the fetch.
+                    slot = baseSlot.withExprId(slot.getExprId()).withNullable(slot.nullable());
                 }
                 materializeMap.put(slot, source.get());
             } else {
