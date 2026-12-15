@@ -189,6 +189,22 @@ TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedV
     EXPECT_EQ(result(function, destination.place), 0);
 }
 
+TEST(AggregateFunctionUniqVariantTest, WindowKeyCapacityAcrossDistinctStates) {
+    // Scale the three 70 MiB key sets down by 16 while preserving the doubling boundary.
+    Arena pooled;
+    size_t capacity = 0;
+    for (int i = 0; i < 3; ++i) {
+        AggregateFunctionUniqVariantData state(true);
+        auto& keys = state.key_arena(pooled);
+        for (int row = 0; row < 2240; ++row) {
+            keys.alloc(2048);
+            pooled.alloc(2048);
+        }
+        capacity += keys.size();
+    }
+    EXPECT_LE(capacity, pooled.size());
+}
+
 TEST(AggregateFunctionUniqVariantTest, WindowResetReclaimsCanonicalKeys) {
     auto function = AggregateFunctionSimpleFactory::instance().get(
             "multi_distinct_count", {std::make_shared<DataTypeVariantV2>()},
