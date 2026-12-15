@@ -687,9 +687,9 @@ bool VariantColumnReader::_has_prefix_path_unlocked(const PathInData& relative_p
     if (_ext_meta_reader && _ext_meta_reader->available()) {
         bool has = false;
         // Pass strict prefix `p.` to avoid false positives like `a.b` matching `a.bc`.
-        if (_ext_meta_reader->has_prefix(dot_prefix, &has, stats, io_ctx).ok() && has) {
-            return true;
-        }
+        // A failed lookup cannot rule out descendants. The hierarchical reader loads
+        // the full metadata and propagates any persistent read error.
+        return !_ext_meta_reader->has_prefix(dot_prefix, &has, stats, io_ctx).ok() || has;
     }
 
     return false;
@@ -929,7 +929,6 @@ Status VariantColumnReader::_try_build_external_leaf_plan(ReadPlan* plan, int32_
     std::shared_ptr<ColumnReader> leaf_column_reader;
     Status st = column_reader_cache->get_path_column_reader(
             col_uid, relative_path, &leaf_column_reader, stats, nullptr, io_ctx);
-    DCHECK(!_has_prefix_path_unlocked(relative_path, stats, io_ctx));
     if (st.ok()) {
         plan->kind = ReadKind::LEAF;
         plan->type = leaf_column_reader->get_vec_data_type();
