@@ -115,8 +115,10 @@ struct StreamingAggOperatorTest : public testing::Test {
         DataTypes inputs {input};
         inputs.insert(inputs.end(), keys.begin(), keys.end());
         child_op->_mock_row_desc = std::make_unique<MockRowDescriptor>(inputs, &pool);
-        op->_aggregate_evaluators.push_back(
-                create_agg_fn(pool, "sum", {input}, result, input->is_nullable()));
+        // V1 encodes NULL inside a string and does not support serializing adjacent runs.
+        op->_aggregate_evaluators.push_back(create_agg_fn(
+                pool, "sum", {input}, result, input->is_nullable(), /*is_window_function=*/false,
+                /*enable_aggregate_function_null_v2=*/true));
         op->_pool = &pool;
         op->_needs_finalize = false;
 
@@ -153,6 +155,8 @@ TEST_F(StreamingAggOperatorTest, AdjacentDecimalSumRunsCountAllBypassedInput) {
         auto input = make_nullable(decimal);
         auto result = std::make_shared<DataTypeDecimal128>(38, 2);
         ASSERT_TRUE(open_sum(input, result, {std::make_shared<DataTypeInt64>()}).ok());
+        ASSERT_TRUE(local_state->_aggregate_evaluators.front()
+                            ->supports_streaming_agg_run_serialization());
         local_state->should_not_do_pre_agg = bypass;
         auto sums = ColumnDecimal64::create(0, decimal->get_scale());
         auto nulls = ColumnUInt8::create();
