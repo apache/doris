@@ -76,6 +76,26 @@ public class ComputeGroupBindingUtil {
         if (StringUtils.isEmpty(computeGroup)) {
             return;
         }
+        if (!Config.isCloudMode()) {
+            throw new UserException(ERR_NON_CLOUD);
+        }
+        if (RESERVED_DEFAULT.equalsIgnoreCase(computeGroup)) {
+            throw new UserException("'" + RESERVED_DEFAULT + "' is a reserved value for property 'compute_group'"
+                    + " and can not be used as a compute group name here.");
+        }
+        if (ctx == null) {
+            throw new UserException("Can not validate property 'compute_group' without a connect context.");
+        }
+        validateDeclaredComputeGroup(ctx.getCurrentUserIdentity(), computeGroup);
+    }
+
+    /**
+     * Validates a user declared compute group name against the specified {@code owner} identity.
+     */
+    public static void validateDeclaredComputeGroup(UserIdentity owner, String computeGroup) throws UserException {
+        if (StringUtils.isEmpty(computeGroup)) {
+            return;
+        }
 
         if (!Config.isCloudMode()) {
             throw new UserException(ERR_NON_CLOUD);
@@ -86,14 +106,14 @@ public class ComputeGroupBindingUtil {
                     + " and can not be used as a compute group name here.");
         }
 
-        if (ctx == null) {
-            throw new UserException("Can not validate property 'compute_group' without a connect context.");
+        if (owner == null) {
+            throw new UserException("Can not validate property 'compute_group' without a user identity.");
         }
 
         // Same two checks, and the same order, as `USE @<compute group>`.
-        if (!Env.getCurrentEnv().getAccessManager().checkCloudPriv(ctx.getCurrentUserIdentity(),
+        if (!Env.getCurrentEnv().getAccessManager().checkCloudPriv(owner,
                 computeGroup, PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER)) {
-            throw new UserException("USAGE denied to user '" + ctx.getQualifiedUser()
+            throw new UserException("USAGE denied to user '" + owner.getQualifiedUser()
                     + "' for compute group '" + computeGroup + "'");
         }
 
