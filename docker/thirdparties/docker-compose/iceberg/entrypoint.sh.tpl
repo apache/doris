@@ -53,6 +53,8 @@ load_fixture_sql() {
     find "/mnt/scripts/create_preinstalled_scripts/${dataset}" -name '*.sql' \
         | sort | sed 's|^|source |; s|$|;|' > "${dataset}_total.sql"
     spark-sql --master "spark://${SPARK_MASTER_HOST}:7077" \
+        --conf spark.cores.max=8 \
+        --conf spark.executor.cores=4 \
         --conf "spark.sql.extensions=${extension}" -f "${dataset}_total.sql"
     echo "Loaded ${dataset} fixture SQL in $(( $(date +%s) - start_time )) seconds"
 }
@@ -64,6 +66,8 @@ if [ "${ICEBERG_PREBAKE_RESTORED:-0}" != "1" ]; then
 
     spark-sql \
       --master "spark://${SPARK_MASTER_HOST}:7077" \
+      --conf spark.cores.max=8 \
+      --conf spark.executor.cores=4 \
       --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \
       -e "CREATE DATABASE IF NOT EXISTS demo.default"
 else
