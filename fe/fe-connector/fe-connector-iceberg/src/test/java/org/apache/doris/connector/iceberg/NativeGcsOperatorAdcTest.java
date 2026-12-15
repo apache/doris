@@ -17,20 +17,28 @@
 
 package org.apache.doris.connector.iceberg;
 
+import com.google.cloud.NoCredentials;
+import com.google.cloud.PageImpl;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.WriteChannel;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageOptions;
+import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.alias.CredentialProvider;
 import org.apache.hadoop.security.alias.CredentialProviderFactory;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.gcp.GCPProperties;
 import org.apache.iceberg.gcp.gcs.GCSFileIO;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.NativeGcsResolvingFileIO;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.StorageCredential;
+import org.apache.iceberg.io.SupportsPrefixOperations;
+import org.apache.iceberg.util.SerializableSupplier;
 import org.apache.iceberg.util.SerializationUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -38,10 +46,13 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -50,6 +61,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 class NativeGcsOperatorAdcTest {
     private static final String LOCATION = "gs://fixture-bucket/private/metadata.json";
@@ -203,6 +215,104 @@ class NativeGcsOperatorAdcTest {
         try (NativeGcsResolvingFileIO io = resolver(conf,
                 Map.of("gcs.service.host", host, "gcs.oauth2.token", "fixture-token"), false)) {
             Assertions.assertEquals(host, delegate(io).properties().get("gcs.service.host"));
+        }
+    }
+
+    @Test
+    void tokenlessAdcScopeDoesNotReachTheSdkRefreshScheduler() throws ReflectiveOperationException {
+        try (NativeGcsResolvingFileIO io = resolver(configuration(),
+                Map.of("gcs.oauth2.refresh-credentials-enabled", "false"), false)) {
+            io.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/private/",
+                    Map.of("gcs.oauth2.token-expires-at", "0"))));
+            GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
+            Field credentials = GCSFileIO.class.getDeclaredField("storageCredentials");
+            credentials.setAccessible(true);
+            Assertions.assertTrue(((List<?>) credentials.get(sdk)).isEmpty());
+        }
+    }
+
+    @Test
+    void requesterPaysBillsMetadataListingsAndDeletes() throws ReflectiveOperationException {
+        AtomicBoolean listed = new AtomicBoolean();
+        AtomicBoolean deleted = new AtomicBoolean();
+        Storage storage = (Storage) Proxy.newProxyInstance(Storage.class.getClassLoader(),
+                new Class<?>[] {Storage.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("list")) {
+                        Assertions.assertTrue(Arrays.asList((Storage.BlobListOption[]) args[1])
+                                .contains(Storage.BlobListOption.userProject("fixture-billing")));
+                        listed.set(true);
+                        return new PageImpl<>(null, null, List.of());
+                    }
+                    if (method.getName().equals("get")) {
+                        Assertions.assertTrue(Arrays.asList((Storage.BlobGetOption[]) args[1])
+                                .contains(Storage.BlobGetOption.userProject("fixture-billing")));
+                        return null;
+                    }
+                    if (method.getName().equals("delete")) {
+                        Assertions.assertTrue(Arrays.asList((Storage.BlobSourceOption[]) args[1])
+                                .contains(Storage.BlobSourceOption.userProject("fixture-billing")));
+                        deleted.set(true);
+                        return true;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of(), false)) {
+            GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
+            Field supplier = GCSFileIO.class.getDeclaredField("storageSupplier");
+            supplier.setAccessible(true);
+            supplier.set(sdk, (SerializableSupplier<Storage>) () -> storage);
+            Assertions.assertAll(
+                    () -> ((SupportsPrefixOperations) sdk).listPrefix(LOCATION).iterator().hasNext(),
+                    () -> sdk.deleteFile(LOCATION),
+                    () -> Assertions.assertFalse(io.newInputFile(LOCATION).exists()),
+                    () -> Assertions.assertFalse(io.newOutputFile(LOCATION).toInputFile().exists()));
+        }
+        Assertions.assertTrue(listed.get());
+        Assertions.assertTrue(deleted.get());
+    }
+
+    @Test
+    void requesterPaysBillsBulkDeletes() throws Exception {
+        AtomicReference<String> request = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                request.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                byte[] response = ("--batch_response\r\n"
+                        + "Content-Type: application/http\r\n"
+                        + "Content-ID: <response-1>\r\n\r\n"
+                        + "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+                        + "--batch_response--\r\n").getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "multipart/mixed; boundary=batch_response");
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        server.start();
+        try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of(), false)) {
+            GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
+            Storage storage = StorageOptions.newBuilder().setCredentials(NoCredentials.getInstance())
+                    .setProjectId("fixture-project").setHost("http://127.0.0.1:" + server.getAddress().getPort())
+                    .build().getService();
+            Field supplier = GCSFileIO.class.getDeclaredField("storageSupplier");
+            supplier.setAccessible(true);
+            supplier.set(sdk, (SerializableSupplier<Storage>) () -> storage);
+            io.deleteFiles(List.of(LOCATION));
+            Assertions.assertNotNull(request.get());
+            Assertions.assertTrue(request.get().contains("userProject=fixture-billing"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void rejectsImplicitSdkSwitchWithHadoopAuditHeaders() {
+        Configuration conf = configuration();
+        conf.set("fs.gs.storage.http.headers.X-Goog-Custom-Audit-Job", "fixture-audit-value");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+            Assertions.assertTrue(error.getMessage().contains("fs.gs.storage.http.headers"));
+            Assertions.assertFalse(error.getMessage().contains("fixture-audit-value"));
         }
     }
 
@@ -375,6 +485,32 @@ class NativeGcsOperatorAdcTest {
         conf.unset(key);
         try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
             Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsSdkKeyThatHadoopCannotUseForCommit(boolean hadoopEncrypted) throws Exception {
+        Configuration conf = hadoopEncrypted ? encryptedConfiguration() : configuration();
+        byte[] replacementBytes = new byte[32];
+        Arrays.fill(replacementBytes, (byte) 1);
+        String replacement = Base64.getEncoder().encodeToString(replacementBytes);
+        try (NativeGcsResolvingFileIO io = resolver(conf,
+                Map.of(CatalogProperties.CATALOG_IMPL, HadoopCatalog.class.getName(),
+                        "gcs.encryption-key", replacement), false)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> delegate(io));
+            Assertions.assertTrue(error.getMessage().contains("gcs.encryption-key"));
+            Assertions.assertFalse(error.getMessage().contains(replacement));
+        }
+    }
+
+    @Test
+    void permitsMatchingSdkKeyForHadoopCommit() throws Exception {
+        try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(),
+                Map.of(CatalogProperties.CATALOG_IMPL, HadoopCatalog.class.getName(), "gcs.encryption-key", KEY),
+                false)) {
+            Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
         }
     }
 
