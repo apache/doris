@@ -64,6 +64,16 @@ suite("test_variant_sparse_stats_index_binding") {
                        WHERE multi_match(CAST(v['a'] AS STRING), body, 'any', 'apple')"""
                 exception "multi_match requires a usable inverted index for every field"
             }
+            // No field iterator survives the cast, but a NULL query still matches nothing.
+            qt_multi_match_null_no_iterator """
+                SELECT COUNT(*) FROM test_variant_sparse_stats_index_binding
+                WHERE multi_match(CAST(v['a'] AS STRING), 'any', NULL)
+            """
+            test {
+                sql """SELECT id FROM test_variant_sparse_stats_index_binding
+                       WHERE multi_match(CAST(v['a'] AS STRING), 'invalid', NULL)"""
+                exception "parameter query type incorrect for function multi_match"
+            }
             qt_multi_match_null """
                 SELECT COUNT(*) FROM test_variant_sparse_stats_index_binding
                 WHERE multi_match(CAST(v['a'] AS STRING), body, 'any', NULL)

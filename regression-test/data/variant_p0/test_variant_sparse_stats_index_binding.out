@@ -2,6 +2,9 @@
 -- !search --
 1
 
+-- !multi_match_null_no_iterator --
+0
+
 -- !multi_match_null --
 0
 
