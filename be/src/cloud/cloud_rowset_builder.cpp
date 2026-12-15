@@ -24,7 +24,6 @@
 #include "cloud/cloud_tablet.h"
 #include "cloud/cloud_tablet_mgr.h"
 #include "cpp/sync_point.h"
-#include "io/fs/file_system.h"
 #include "storage/storage_policy.h"
 
 namespace doris {
@@ -141,13 +140,6 @@ CloudTablet* CloudRowsetBuilder::cloud_tablet() {
 
 const RowsetMetaSharedPtr& CloudRowsetBuilder::rowset_meta() {
     return _rowset_writer->rowset_meta();
-}
-
-bool CloudRowsetBuilder::uses_object_storage() const {
-    if (_rowset_writer == nullptr) {
-        return false;
-    }
-    return _rowset_writer->context().fs()->type() == io::FileSystemType::OBJECT_STORAGE;
 }
 
 Status CloudRowsetBuilder::set_txn_related_info() {

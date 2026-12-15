@@ -81,6 +81,8 @@ public:
         int32_t doc_hash_shard_count = 64;
 
         bool enable_nested_group = false;
+
+        VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     };
 
     TabletColumn();
@@ -236,6 +238,12 @@ public:
     }
 
     bool variant_is_v2() const { return _variant_is_v2; }
+    // FE executes every statement on a VARIANT column of serialize type V2 as V2, and so does BE. Compaction
+    // of a NestedGroup streams it through ColumnVariant, so it keeps ColumnVariant inside BE.
+    bool executes_as_variant_v2() const {
+        return _variant.serialize_type == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+               !_variant.enable_nested_group;
+    }
     void set_variant_is_v2(bool is_v2) { _variant_is_v2 = is_v2; }
 
     PatternTypePB pattern_type() const { return _pattern_type; }
@@ -286,6 +294,10 @@ public:
     bool variant_enable_nested_group() const { return _variant.enable_nested_group; }
 
     void set_variant_enable_nested_group(bool val) { _variant.enable_nested_group = val; }
+
+    VariantSerializeTypePB variant_serialize_type() const { return _variant.serialize_type; }
+
+    void set_variant_serialize_type(VariantSerializeTypePB val) { _variant.serialize_type = val; }
 
     bool is_decimal() const { return _is_decimal; }
 

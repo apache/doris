@@ -521,6 +521,18 @@ public class Config extends ConfigBase {
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_https = false;
 
+    @ConfField(description = "SNI Host check of the FE https connector, which rejects a request whose Host does not "
+            + "match the server certificate with 400 Invalid SNI. Only takes effect when enable_https is true. "
+            + "default: keep the connector's existing policy (Jetty enables the check; a custom "
+            + "HttpServerTlsProvider may set its own). true/false: explicitly enable/disable it. Setting false "
+            + "applies to every https route, including requests that send SNI. It only lets the server accept "
+            + "a Host that is not in the certificate, such as https://127.0.0.1:8050/metrics from a local "
+            + "metrics agent; a client that verifies the endpoint still needs a matching certificate SAN "
+            + "(an IP SAN for an IP URL). Prefer letting a local client use the certificate's DNS name resolved "
+            + "to the local address, which works with the check enabled.",
+            options = {"default", "true", "false"}, callback = OptionsConfHandler.class)
+    public static String https_sni_host_check = "default";
+
     @ConfField(description = {"Jetty 的 acceptor 线程数。Jetty 的线程架构模型很简单，分为三个线程池：acceptor、selector 和 worker。"
             + "acceptor 负责接受新的连接，然后交给 selector 处理 HTTP 报文协议的解包，最后由 worker 处理请求。"
             + "前两个线程池采用非阻塞模型，并且一个线程可以处理很多 socket 的读写，所以线程池的数量少。"
@@ -807,11 +819,6 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true, description = {"Stream Load 是否默认打开 memtable 前移",
             "Whether to enable memtable on sink node by default in stream load"})
     public static boolean stream_load_default_memtable_on_sink_node = false;
-
-    @ConfField(mutable = true, masterOnly = true, description = {
-            "Whether to enable forwarding group commit stream load to follower nodes."
-                    + " If true, stream load with group commit mode will be forwarded to a follower FE round robin."})
-    public static boolean enable_forward_group_commit_stream_load_to_follower = false;
 
     @ConfField(mutable = true, masterOnly = true, description = {"Load 的最大超时时间，单位是秒。",
             "Maximal timeout for load job, in seconds."})
@@ -1402,6 +1409,12 @@ public class Config extends ConfigBase {
      * If set to true, metric collector will be run as a daemon timer to collect metrics at fix interval
      */
     @ConfField public static boolean enable_metric_calculator = true;
+
+    @ConfField(description = "Comma-separated Kafka property names blocked on CREATE and ALTER ROUTINE LOAD, "
+            + "without the property. prefix. An explicit nonempty list replaces the defaults.")
+    public static String[] routine_load_kafka_property_blacklist = {
+            "sasl.kerberos.kinit.cmd", "sasl.kerberos.keytab", "plugin.library.paths", "ssl.engine.location"
+    };
 
     /**
      * the max routine load job num, including NEED_SCHEDULED, RUNNING, PAUSE
@@ -2199,6 +2212,16 @@ public class Config extends ConfigBase {
                     + "the value should be greater than 0, if it is <=0, default is 10."})
     public static int job_insert_task_consumer_thread_num = 10;
 
+    @ConfField(masterOnly = true, description = "The number of threads used to run streaming job control tasks. "
+            + "These threads are separate from insert execution and streaming data execution. "
+            + "If the value is <=0, the default is 10.")
+    public static int job_streaming_task_consumer_thread_num = 10;
+
+    @ConfField(masterOnly = true, description = "The size of the streaming job control task waiting queue. "
+            + "If the size is <=0, 1024 will be used. If the size is not a power of two, "
+            + "the nearest power of two will be automatically selected.")
+    public static int streaming_task_queue_size = 1024;
+
     @ConfField(masterOnly = true, description = {"用于执行 MTMV 任务的线程数，值应该大于 0，否则默认为 10",
             "The number of threads used to consume MTMV tasks, "
                     + "the value should be greater than 0, if it is <=0, default is 10."})
@@ -2330,9 +2353,11 @@ public class Config extends ConfigBase {
      * Max data version of backends serialize block.
      */
     public static final int TIMESTAMP_NS_MIN_BE_EXEC_VERSION = 14;
+    // Older backends serialize map_agg_v2 keys with the legacy padded frame format.
+    public static final int MAP_AGG_V2_EXACT_FRAME_MIN_BE_EXEC_VERSION = 17;
 
     @ConfField(mutable = false)
-    public static int max_be_exec_version = TIMESTAMP_NS_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = MAP_AGG_V2_EXACT_FRAME_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.

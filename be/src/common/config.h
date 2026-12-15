@@ -357,6 +357,9 @@ DECLARE_mInt32(download_low_speed_time);
 DECLARE_mBool(enable_batch_download);
 // whether to enable stream load forward endpoint for cloud group commit
 DECLARE_mBool(enable_group_commit_streamload_be_forward);
+DECLARE_mString(group_commit_stream_load_plan_mode);
+enum class GroupCommitPlanMode { ROUND_ROBIN, NON_MASTER_ROUND_ROBIN, MASTER };
+GroupCommitPlanMode get_group_commit_stream_load_plan_mode();
 // whether to check md5sum when download
 DECLARE_mBool(enable_download_md5sum_check);
 // download binlog meta timeout
@@ -1860,6 +1863,9 @@ DECLARE_mInt32(thrift_client_open_num_tries);
 // Default HTTP scheme used by S3Client when the endpoint has no scheme.
 DECLARE_String(s3_client_http_scheme);
 
+// Allow the AWS SDK HTTP transport to automatically follow redirects for BE S3 clients.
+DECLARE_Bool(s3_client_follow_redirects);
+
 DECLARE_mBool(ignore_schema_change_check);
 
 /** Only use in fuzzy test **/
@@ -2023,13 +2029,10 @@ DECLARE_Int32(omp_threads_limit);
 DECLARE_Int32(ann_index_build_threads_per_task);
 // The capacity of segment partial column cache, used to cache column readers for each segment.
 DECLARE_mInt32(max_segment_partial_column_cache_size);
-// Cache for ANN index IVF on-disk list data.
-// Default "70%" means 70% of total physical memory.
-DECLARE_String(ann_index_ivf_list_cache_limit);
-// Stale sweep time for ANN index IVF list cache in seconds.
-DECLARE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec);
 // Minimum segment rows required to persist an ANN index.
 DECLARE_mInt64(ann_index_build_min_segment_rows);
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DECLARE_mInt32(ann_index_ivf_max_nlist);
 DECLARE_mBool(enable_ann_index_empty_array);
 
 DECLARE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction);

@@ -128,8 +128,8 @@ CachedRemoteFileReader::CachedRemoteFileReader(FileReaderSPtr remote_file_reader
           _tablet_id(opts.is_doris_table ? opts.tablet_id : 0),
           _storage_resource_id(opts.storage_resource_id),
           _remote_file_reader(std::move(remote_file_reader)),
-          // HDFS destroys its handle after read errors. Even a successful cache fallback would
-          // leave size() and later required misses unusable, so never issue optional HDFS reads.
+          // A failed HDFS read leaves its reader unable to read again, so a failed optional read
+          // would make later required reads fail too. Never issue optional reads on HDFS.
           _io_adaptor_supports_fallback(dynamic_cast<HdfsFileReader*>(_remote_file_reader.get()) ==
                                         nullptr) {
     DCHECK(!_is_doris_table || _tablet_id > 0);

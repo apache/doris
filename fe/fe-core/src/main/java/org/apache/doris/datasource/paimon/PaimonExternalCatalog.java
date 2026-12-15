@@ -403,11 +403,7 @@ public class PaimonExternalCatalog extends ExternalCatalog {
     }
 
     private Table copyWithCatalogTableOptions(Table table) {
-        Map<String, String> tableOptions = paimonProperties.getTableOptionsForCopy();
-        // This handle is relation-neutral. Runtime validation and CPU-local capping belong
-        // to the final relation copy, where relation options can override physical values.
-        return tableOptions.isEmpty() ? table : PaimonScanParams.copyWithHistoricalSchema(
-                table, PaimonScanParams.withCatalogOptions(tableOptions, tableOptions));
+        return PaimonReaderOptions.copyWithCatalogOptions(table, paimonProperties.getTableOptionsForCopy());
     }
 
     private RuntimeException tableLoadException(NameMapping nameMapping, String queryType, Exception e) {

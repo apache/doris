@@ -73,6 +73,7 @@
 #include "storage/segment/page_io.h"
 #include "storage/segment/page_pointer.h"
 #include "storage/segment/segment_loader.h"
+#include "storage/segment/variant/variant_desc_fingerprint.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
 #include "storage/tablet/base_tablet.h"
 #include "storage/tablet/tablet_schema.h"
@@ -1532,6 +1533,10 @@ Status VerticalSegmentWriter::_write_primary_key_index() {
 
 Status VerticalSegmentWriter::_write_footer() {
     _footer.set_num_rows(_row_count);
+
+    // Capture the column layout before V3 moves the column metadata outside the footer.
+    _variant_desc_fingerprint =
+            variant_util::build_segment_desc_fingerprint(_footer, *_tablet_schema);
 
     // Decide whether to externalize ColumnMetaPB by tablet default, and stamp footer version
 
