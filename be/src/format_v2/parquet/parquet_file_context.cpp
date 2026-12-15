@@ -826,10 +826,7 @@ bool ParquetFileContext::set_native_random_access_ranges(
         const std::vector<ParquetPageCacheRange>& ranges, size_t avg_io_size,
         RuntimeProfile* profile, int64_t merge_read_slice_size) {
     DORIS_CHECK(native_file != nullptr);
-    // A local column stream can read straight into its own buffer. Merging it first
-    // copies the same page through both the merge cache and the column buffer.
-    if (is_local_file() ||
-        !detail::should_use_merge_range_reader(
+    if (!detail::should_use_merge_range_reader(
                 ranges, avg_io_size,
                 typeid_cast<io::InMemoryFileReader*>(native_file.get()) != nullptr)) {
         native_row_group_file = native_file;
@@ -844,6 +841,24 @@ bool ParquetFileContext::set_native_random_access_ranges(
                                    cast_set<size_t>(range.end_offset()));
     }
     std::ranges::sort(native_ranges, {}, &io::PrefetchRange::start_offset);
+    if (is_local_file()) {
+        const size_t slice_size = merge_read_slice_size < 0
+                                          ? io::MergeRangeFileReader::READ_SLICE_SIZE
+                                          : cast_set<size_t>(merge_read_slice_size);
+        const size_t group_limit =
+                static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
+        // Use the shared buffer only when it can replace several adjacent physical reads
+        // with one slice. Otherwise local streams can read directly into their own buffers.
+        if (native_ranges.size() < 2 ||
+            native_ranges.back().end_offset - native_ranges.front().start_offset >
+                    std::min(slice_size, group_limit) ||
+            std::ranges::adjacent_find(native_ranges, [](const auto& left, const auto& right) {
+                return left.end_offset != right.start_offset;
+            }) != native_ranges.end()) {
+            native_row_group_file = native_file;
+            return false;
+        }
+    }
     native_row_group_file = std::make_shared<io::MergeRangeFileReader>(
             profile, native_file, native_ranges, merge_read_slice_size);
     return true;

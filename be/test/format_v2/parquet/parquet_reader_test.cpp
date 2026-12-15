@@ -26,6 +26,7 @@
 #include <parquet/column_page.h>
 #include <parquet/page_index.h>
 
+#include <any>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -64,6 +65,7 @@
 #include "core/field.h"
 #include "core/string_buffer.hpp"
 #include "core/value/variant/variant_scalar.h"
+#include "cpp/sync_point.h"
 #include "exprs/vcompound_pred.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -75,6 +77,7 @@
 #include "format_v2/file_scan_context.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
+#include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/reader/column_reader.h"
 #include "format_v2/schema_projection.h"
@@ -85,7 +88,6 @@
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
-#include "runtime/memory/cache_manager.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "storage/cache/page_cache.h"
@@ -4037,6 +4039,21 @@ TEST_F(NewParquetReaderTest, ReadsVariantPredicateLeafBeforeDeferredRootOutput) 
 
 TEST_F(NewParquetReaderTest, ReadsStructPredicateChildBeforeDeferredRootOutput) {
     write_struct_filter_parquet_file(_file_path);
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    size_t read_ahead_budget = 0;
+    sync->set_call_back(
+            "ParquetReader::local_read_ahead_budget",
+            [&](auto&& args) {
+                const auto* budget =
+                        std::any_cast<format::parquet::ParquetLocalReadAhead*>(args.front());
+                if (budget != nullptr) {
+                    read_ahead_budget = budget->remaining;
+                }
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable([&] { sync->disable_processing(); });
     RuntimeProfile profile("struct_predicate_child_deferred_root");
     auto reader = create_reader(0, -1, &profile);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -4089,6 +4106,7 @@ TEST_F(NewParquetReaderTest, ReadsStructPredicateChildBeforeDeferredRootOutput) 
         }
     }
     EXPECT_EQ(total_rows, 2);
+    EXPECT_GT(read_ahead_budget, 0);
     EXPECT_EQ(names, (std::vector<std::string> {"ten", "eleven"}));
     ASSERT_NE(profile.get_counter("FilteredRowsByLazyRead"), nullptr);
     EXPECT_GT(profile.get_counter("FilteredRowsByLazyRead")->value(), 0);
@@ -5337,21 +5355,13 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
         enum class CacheMode { COLD, WARM, ALLOCATION_REJECTED };
         for (auto mode : {CacheMode::COLD, CacheMode::WARM, CacheMode::ALLOCATION_REJECTED}) {
             SCOPED_TRACE(static_cast<int>(mode));
-            auto* env = ExecEnv::GetInstance();
-            auto* original_cache = env->get_storage_page_cache();
-            auto* original_cache_manager = env->get_cache_manager();
-            std::unique_ptr<CacheManager> cache_manager;
-            Defer restore_cache_manager([&] { env->set_cache_manager(original_cache_manager); });
-            std::optional<StoragePageCache> cache;
             const bool warm = mode == CacheMode::WARM;
-            const bool can_cache = mode == CacheMode::COLD || warm;
+            const bool can_cache = mode != CacheMode::ALLOCATION_REJECTED;
             if (!can_cache) {
-                cache_manager.reset(CacheManager::create_global_instance());
-                env->set_cache_manager(cache_manager.get());
-                cache.emplace(1024 * 1024, 0, 0, StoragePageCache::kDefaultNumShards);
-                env->set_storage_page_cache(&*cache);
+                const auto cold_path = _file_path + ".cold";
+                ASSERT_TRUE(std::filesystem::copy_file(_file_path, cold_path));
+                _file_path = cold_path;
             }
-            Defer restore_cache([&] { env->set_storage_page_cache(original_cache); });
             RuntimeProfile profile("snappy_data_page_cache");
             auto reader = create_reader(0, -1, &profile, false, nullptr, std::nullopt, true);
             TQueryOptions options;
@@ -5376,9 +5386,17 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
                     memory.disable_wait_gc();
                 }
             });
-            if (mode == CacheMode::ALLOCATION_REJECTED) {
-                // Deny only the cache copy and make the query's original GC wait observable.
-                cache->mem_tracker(segment_v2::DATA_PAGE)->set_limit(1);
+            auto cache_tracker = ExecEnv::GetInstance()->get_storage_page_cache()->mem_tracker(
+                    segment_v2::DATA_PAGE);
+            const int64_t old_limit = cache_tracker->limit();
+            Defer restore_cache_limit([&] {
+                if (!can_cache) {
+                    cache_tracker->set_limit(old_limit);
+                }
+            });
+            if (!can_cache) {
+                // Use a cold key on the runner's cache so its metric hooks stay registered.
+                cache_tracker->set_limit(1);
                 memory.enable_wait_gc();
             }
 

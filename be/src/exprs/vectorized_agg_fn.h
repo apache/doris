@@ -127,6 +127,9 @@ public:
     }
     // Whether the inline UInt64 count path can replace this aggregate function.
     bool is_simple_count() const;
+    bool supports_streaming_agg_run_serialization() const {
+        return _function->supports_streaming_agg_run_serialization();
+    }
     void merge(AggregateDataPtr place, ConstAggregateDataPtr rhs, Arena& arena) const {
         _function->merge(place, rhs, arena);
     }

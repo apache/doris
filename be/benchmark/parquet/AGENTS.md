@@ -14,7 +14,9 @@ The benchmark binary registers the following Parquet benchmark families:
 - `ParquetReader`: local-file benchmarks that call the format V2 Parquet reader directly.
 - `FileScannerExpr`: expression lifecycle benchmarks for split-local clone, prepare, and open.
 - `benchmark_compaction/DictionaryIds*`: dictionary ID compaction with synthetic ranges or in-place selection.
-- `raw_min_max_short_spans`: fixed-width comparison binding once per batch or once per span.
+- `raw_min_max_short_spans`: isolated fixed-width comparison binding once per batch or once per
+  span. The batch control holds one operand on the stack and excludes the reader's binding vector,
+  page decoding, and dispatch.
 
 The relevant files are:
 

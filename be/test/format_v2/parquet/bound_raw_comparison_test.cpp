@@ -93,6 +93,13 @@ TEST(BoundRawComparisonTest, ReusesReversedComparisonOverShortSpans) {
     EXPECT_TRUE(execute_raw_fixed_comparison(*bound, nullptr, 0, sizeof(int32_t), nullptr).ok());
 }
 
+TEST(BoundRawComparisonTest, FunctionNameAloneDoesNotEnableRawComparison) {
+    const auto type = std::make_shared<DataTypeInt32>();
+    const auto expr = create_int32_raw_comparison(2, "ge", TExprOpcode::INVALID_OPCODE, 7);
+    EXPECT_FALSE(expr->can_execute_on_raw_fixed_values(type, 2));
+    EXPECT_FALSE(format::parquet::native::bind_raw_fixed_comparison(*expr, type, 2));
+}
+
 TEST(BoundRawComparisonTest, RuntimeFilterBindingChecksLocalColumnAndNullSemantics) {
     const auto type = std::make_shared<DataTypeInt32>();
     auto expr = create_int32_raw_comparison(2, "ge", TExprOpcode::GE, -3);

@@ -21,6 +21,7 @@
 #include <barrier>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -190,6 +191,62 @@ TEST(RuntimeInt32SetTest, FallsBackWhenBitmapExceedsQueryLimit) {
     tracker->set_limit(128 * 1024);
     EXPECT_EQ(probe(set, values, matches), expected);
     EXPECT_FALSE(set._bitmap.words);
+}
+
+TEST(RuntimeInt32SetTest, LeavesHeadroomForProjectedInt32Batch) {
+    RuntimeInt32Set set(false);
+    std::array<int32_t, 4096> values;
+    std::array<uint8_t, 4096> matches;
+    for (size_t i = 0; i < values.size() / 2; ++i) {
+        const auto key = static_cast<int32_t>(i * 512);
+        set.insert(&key);
+        values[i] = values[i + values.size() / 2] = key;
+    }
+    matches.fill(1);
+
+    // The 131,016-byte bitmap fits, but the 32 KiB padded output would no longer fit.
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-output-headroom", 144 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore_alloc_check {[&] { --enable_thread_catch_bad_alloc; }};
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_FALSE(set._bitmap.words);
+    PaddedPODArray<int32_t> output;
+    EXPECT_NO_THROW(output.resize(values.size()));
+}
+
+TEST(RuntimeInt32SetTest, ConcurrentFiltersShareOneQueryBitmapBudget) {
+    RuntimeInt32Set first_set(false);
+    RuntimeInt32Set second_set(false);
+    std::array<int32_t, 4096> values;
+    std::array<uint8_t, 4096> matches;
+    for (size_t i = 0; i < values.size() / 2; ++i) {
+        const auto key = static_cast<int32_t>(i * 512);
+        first_set.insert(&key);
+        second_set.insert(&key);
+        values[i] = values[i + values.size() / 2] = key;
+    }
+    matches.fill(1);
+
+    // The shared limiter has room for one bitmap and its output, but only one index.
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-shared-output", 160 * 1024);
+    std::barrier start(2);
+    auto run_probe = [&](RuntimeInt32Set& set) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        start.arrive_and_wait();
+        EXPECT_EQ(probe(set, values, matches), matches);
+    };
+    std::jthread first(run_probe, std::ref(first_set));
+    std::jthread second(run_probe, std::ref(second_set));
+    first.join();
+    second.join();
+    EXPECT_NE(static_cast<bool>(first_set._bitmap.words),
+              static_cast<bool>(second_set._bitmap.words));
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+    EXPECT_EQ(tracker->consumption(), 131016);
 }
 
 TEST(RuntimeInt32SetTest, OptionalBitmapPreservesGcWaitAfterPressure) {

@@ -404,16 +404,14 @@ Status VectorizedFnCall::execute_column_impl(VExprContext* context, const Block*
 
 bool VectorizedFnCall::can_execute_on_raw_fixed_values(const DataTypePtr& data_type,
                                                        int column_id) const {
-    return extract_raw_fixed_comparison(_function_name, _children, data_type, column_id)
-            .has_value();
+    return extract_raw_fixed_comparison(*this, data_type, column_id).has_value();
 }
 
 Status VectorizedFnCall::execute_on_raw_fixed_values(const uint8_t* values, size_t num_values,
                                                      size_t value_width,
                                                      const DataTypePtr& data_type, int column_id,
                                                      uint8_t* matches) const {
-    const auto comparison =
-            extract_raw_fixed_comparison(_function_name, _children, data_type, column_id);
+    const auto comparison = extract_raw_fixed_comparison(*this, data_type, column_id);
     if (!comparison.has_value()) {
         return Status::NotSupported("Expression {} cannot evaluate raw fixed-width values",
                                     expr_name());
@@ -424,7 +422,8 @@ Status VectorizedFnCall::execute_on_raw_fixed_values(const uint8_t* values, size
 bool VectorizedFnCall::can_execute_on_raw_binary_values(const DataTypePtr& data_type,
                                                         int column_id) const {
     if (data_type == nullptr || !is_string_type(remove_nullable(data_type)->get_primitive_type()) ||
-        !raw_comparison_op(_function_name, false).has_value()) {
+        _fn.binary_type != TFunctionBinaryType::BUILTIN ||
+        !raw_comparison_op(op(), false).has_value()) {
         return false;
     }
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
@@ -444,13 +443,14 @@ Status VectorizedFnCall::execute_on_raw_binary_values(const StringRef* values, s
     DORIS_CHECK(matches != nullptr || num_values == 0);
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
     DORIS_CHECK(slot_literal.has_value());
-    const auto op = raw_comparison_op(_function_name, slot_literal->literal_on_left);
-    DORIS_CHECK(op.has_value());
+    const auto comparison_op = raw_comparison_op(op(), slot_literal->literal_on_left);
+    DORIS_CHECK(comparison_op.has_value());
     const auto& literal = slot_literal->literal.get<TYPE_STRING>();
     const StringRef literal_ref(literal.data(), literal.size());
     for (size_t row = 0; row < num_values; ++row) {
         matches[row] &=
-                raw_string_comparison_matches(values[row].compare(literal_ref), *op) ? 1 : 0;
+                raw_string_comparison_matches(values[row].compare(literal_ref), *comparison_op) ? 1
+                                                                                                : 0;
     }
     return Status::OK();
 }

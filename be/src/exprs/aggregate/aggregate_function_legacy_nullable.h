@@ -61,6 +61,9 @@ public:
         _function->set_ai_statistics(std::move(statistics));
     }
     bool is_blockable() const override { return _function->is_blockable(); }
+    bool supports_streaming_agg_run_serialization() const override {
+        return _function->supports_streaming_agg_run_serialization();
+    }
     // The byte format does not change how a window can spill its partition.
     // For example, a version-19 nullable SUM still supports PARTITION_REDUCE.
     WindowSpillStrategy window_spill_strategy() const override {

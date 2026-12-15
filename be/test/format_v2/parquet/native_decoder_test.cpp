@@ -705,7 +705,9 @@ std::vector<uint8_t> serialize_page(tparquet::PageHeader header,
     return bytes;
 }
 
-Status read_rejected_dictionary_id(const std::vector<uint8_t>& data, bool read_prefix) {
+Status read_test_dictionary_ids(const std::vector<uint8_t>& data, std::span<const uint8_t> mask,
+                                bool read_prefix = false, size_t* selected_capacity = nullptr) {
+    const size_t page_rows = mask.size() + (read_prefix ? 2 : 0);
     tparquet::DictionaryPageHeader dictionary;
     dictionary.__set_num_values(1);
     dictionary.__set_encoding(tparquet::Encoding::PLAIN);
@@ -720,7 +722,7 @@ Status read_rejected_dictionary_id(const std::vector<uint8_t>& data, bool read_p
     bytes.insert(bytes.end(), dictionary_page.begin(), dictionary_page.end());
     const auto data_offset = bytes.size();
     tparquet::DataPageHeader data_page;
-    data_page.__set_num_values(4);
+    data_page.__set_num_values(cast_set<int32_t>(page_rows));
     data_page.__set_encoding(tparquet::Encoding::RLE_DICTIONARY);
     data_page.__set_definition_level_encoding(tparquet::Encoding::RLE);
     data_page.__set_repetition_level_encoding(tparquet::Encoding::RLE);
@@ -735,7 +737,7 @@ Status read_rejected_dictionary_id(const std::vector<uint8_t>& data, bool read_p
     tparquet::ColumnChunk chunk;
     chunk.meta_data.__set_type(tparquet::Type::INT32);
     chunk.meta_data.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
-    chunk.meta_data.__set_num_values(4);
+    chunk.meta_data.__set_num_values(page_rows);
     chunk.meta_data.__set_total_compressed_size(bytes.size() - 1);
     chunk.meta_data.__set_dictionary_page_offset(1);
     chunk.meta_data.__set_data_page_offset(data_offset);
@@ -747,8 +749,8 @@ Status read_rejected_dictionary_id(const std::vector<uint8_t>& data, bool read_p
     field.parquet_schema.__set_type(tparquet::Type::INT32);
     field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
     auto file = std::make_shared<NativeDecoderMemoryFileReader>(std::move(bytes));
-    const auto ranges = RowRanges::create_single(0, 4);
-    ScalarColumnReader<false, false> reader(ranges, 4, chunk, nullptr, nullptr, nullptr);
+    const auto ranges = RowRanges::create_single(0, page_rows);
+    ScalarColumnReader<false, false> reader(ranges, page_rows, chunk, nullptr, nullptr, nullptr);
     ColumnReaderOptions options;
     options.max_buf_size = file->size();
     RETURN_IF_ERROR(reader.init(file, &field, options));
@@ -771,23 +773,39 @@ Status read_rejected_dictionary_id(const std::vector<uint8_t>& data, bool read_p
     };
     if (read_prefix) {
         RETURN_IF_ERROR(read(std::array<uint8_t, 2> {1, 1}));
-        return read(std::array<uint8_t, 2> {1, 0});
     }
-    return read(std::array<uint8_t, 4> {1, 0, 1, 1});
+    RETURN_IF_ERROR(read(mask));
+    if (selected_capacity != nullptr) {
+        *selected_capacity = reader._chunk_reader->_selected_dictionary_indices.capacity();
+    }
+    return Status::OK();
 }
 
 TEST(ParquetV2NativeDecoderTest, DictionaryFilterRejectsInvalidIdOnDiscardedRow) {
     // Four one-value RLE runs with bit width 2. The invalid ID is on the discarded row.
-    const auto status = read_rejected_dictionary_id({2, 2, 0, 2, 3, 2, 0, 2, 0}, false);
+    const auto status = read_test_dictionary_ids({2, 2, 0, 2, 3, 2, 0, 2, 0},
+                                                 std::array<uint8_t, 4> {1, 0, 1, 1});
     EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
     EXPECT_NE(status.to_string().find("dictionary index 3 at row 1"), std::string::npos) << status;
 }
 
 TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsPartialDecodePosition) {
     // The page declares four IDs but has three, so the second read starts at row two and reads one.
-    const auto status = read_rejected_dictionary_id({2, 6, 0}, true);
+    const auto status = read_test_dictionary_ids({2, 6, 0}, std::array<uint8_t, 2> {1, 0}, true);
     EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
     EXPECT_NE(status.to_string().find("at row 2: 1 of 2"), std::string::npos) << status;
+}
+
+TEST(ParquetV2NativeDecoderTest, SparseDictionaryFilterKeepsOnlySelectedIds) {
+    // RLE stream with 65,535 zero IDs and the bit width of one. The mask retains a single run.
+    const std::vector<uint8_t> ids {1, 0xfe, 0xff, 0x07, 0};
+    std::vector<uint8_t> mask(65535, 0);
+    std::fill_n(mask.begin() + 4096, 64, 1);
+    size_t capacity = 0;
+    const auto status = read_test_dictionary_ids(ids, mask, false, &capacity);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_GE(capacity, 64);
+    EXPECT_LT(capacity, 4096);
 }
 
 TEST(ParquetV2NativeDecoderTest, BooleanDictionaryAcrossPagesAndPlainFallback) {

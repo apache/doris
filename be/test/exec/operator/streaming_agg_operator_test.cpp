@@ -24,6 +24,7 @@
 #include <string>
 #include <utility>
 
+#include "common/exception.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_bitmap.h"
@@ -203,11 +204,51 @@ TEST_F(StreamingAggOperatorTest, AdjacentDecimalSumRunsCountAllBypassedInput) {
     }
 }
 
+TEST_F(StreamingAggOperatorTest, DecimalSumRejectsHighCardinalityTailBeforeAllocatingRuns) {
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    size_t selector_allocations = 0;
+    sync->set_call_back(
+            "StreamingAggLocalState::allocate_bigint_runs", [&](auto&&) { ++selector_allocations; },
+            &guard);
+    sync->enable_processing();
+    Defer disable([&] { sync->disable_processing(); });
+
+    const auto decimal = std::make_shared<DataTypeDecimal64>(10, 2);
+    const auto result = std::make_shared<DataTypeDecimal128>(38, 2);
+    const auto integer = std::make_shared<DataTypeInt64>();
+    ASSERT_TRUE(open_sum(decimal, result, {integer}).ok());
+    local_state->should_not_do_pre_agg = true;
+    auto sums = ColumnDecimal64::create(0, decimal->get_scale());
+    auto keys = ColumnInt64::create();
+    for (int64_t row = 0; row < 256; ++row) {
+        sums->get_data().push_back(Decimal64(row));
+        keys->get_data().push_back(row < 64 ? 0 : row);
+    }
+    Block block {{{std::move(sums), decimal, "value"}, {std::move(keys), integer, "key"}}};
+    ASSERT_TRUE(op->push(state.get(), &block, false).ok());
+    EXPECT_EQ(selector_allocations, 0);
+    EXPECT_EQ(local_state->_pre_aggregated_block->rows(), 256);
+    EXPECT_EQ(local_state->_bypassed_input_rows, 256);
+    EXPECT_TRUE(local_state->close(state.get()).ok());
+}
+
 TEST_F(StreamingAggOperatorTest, CompactByteKeyGroupsAtCardinalityBoundary) {
     using Results = std::map<std::pair<std::string, std::string>, std::string>;
     auto* sync = SyncPoint::get_instance();
     SyncPoint::CallbackGuard guard;
+    SyncPoint::CallbackGuard reject_guard;
     size_t compact_batches = 0;
+    bool reject_allocation = false;
+    sync->set_call_back(
+            "StreamingAggLocalState::allocate_compact_string_ids",
+            [&](auto&&) {
+                if (reject_allocation) {
+                    throw Exception(ErrorCode::MEM_ALLOC_FAILED,
+                                    "Injected row ID allocation failure");
+                }
+            },
+            &reject_guard);
     sync->set_call_back(
             "StreamingAggLocalState::compact_string_keys", [&](auto&&) { ++compact_batches; },
             &guard);
@@ -215,7 +256,10 @@ TEST_F(StreamingAggOperatorTest, CompactByteKeyGroupsAtCardinalityBoundary) {
     Defer disable([&] { sync->disable_processing(); });
     for (const size_t groups : {16, 17}) {
         Results ordinary;
-        for (const size_t batch_size : {128, 256}) {
+        for (const auto [batch_size, reject] :
+             {std::pair<size_t, bool> {128, false}, {256, false}, {256, true}}) {
+            SCOPED_TRACE(reject);
+            reject_allocation = reject;
             SetUp();
             compact_batches = 0;
             const auto integer = std::make_shared<DataTypeInt64>();
@@ -238,7 +282,7 @@ TEST_F(StreamingAggOperatorTest, CompactByteKeyGroupsAtCardinalityBoundary) {
                               {std::move(right), string, "right"}}};
                 ASSERT_TRUE(op->push(state.get(), &block, false).ok());
             }
-            EXPECT_EQ(compact_batches, batch_size == 256 && groups == 16 ? 1 : 0);
+            EXPECT_EQ(compact_batches, batch_size == 256 && groups == 16 && !reject ? 1 : 0);
 
             Block out;
             bool eos = false;

@@ -1067,9 +1067,7 @@ std::optional<RawFixedComparisonOperands> bind_raw_fixed_comparison(const VExpr&
     if (comparison == nullptr || typeid(*comparison) != typeid(VectorizedFnCall)) {
         return std::nullopt;
     }
-    const auto& function = static_cast<const VectorizedFnCall&>(*comparison);
-    return extract_raw_fixed_comparison(function.function_name(), function.children(), data_type,
-                                        column_id);
+    return extract_raw_fixed_comparison(*comparison, data_type, column_id);
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
@@ -2483,11 +2481,19 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                 num_values - num_nulls);
     }
     if (num_nulls == 0) {
-        // Even skipped dictionary IDs must be validated. Decode them in one batch, then
-        // compact the same buffer in row order without constructing short decode ranges.
         if (num_selected == 0) {
             RETURN_IF_ERROR(_page_decoder->skip_values(num_values));
+        } else if (num_selected <= num_values / 16) {
+            // A short survivor run should not require a full-page ID allocation. The range
+            // decoder still validates the IDs in the skipped gaps.
+            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+            const auto selection = select_vector.consume_filtered_non_null_selection();
+            _selected_dictionary_indices.resize(num_selected);
+            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
+            RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(
+                    selection, _selected_dictionary_indices, row_offset));
         } else {
+            // Decode and validate every ID before compacting dense or fragmented selections.
             SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
             _selected_dictionary_indices.resize(num_values);
             const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;

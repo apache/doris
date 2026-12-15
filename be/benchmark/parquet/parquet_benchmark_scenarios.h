@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <set>
@@ -38,8 +37,6 @@ enum class Encoding {
 enum class ValueType { INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY };
 enum class Pattern { CLUSTERED, ALTERNATING };
 
-inline constexpr std::array NON_NULL_RANGE_SELECTIVITIES {5, 25, 50, 90, 99};
-inline constexpr std::array NON_NULL_RANGE_PATTERNS {Pattern::CLUSTERED, Pattern::ALTERNATING};
 enum class Projection { PREDICATE_ONLY, PREDICATE_PROJECTED };
 enum class SelectionOperation { RESIZE_IDENTITY, ROW_FILTER, CASCADE_FILTER };
 enum class ReaderOperation {
@@ -106,6 +103,14 @@ struct SelectionScenario {
     SelectionOperation operation;
     int selectivity_percent;
     Pattern pattern;
+};
+
+enum class NonNullRangeImplementation { SCALAR, PRODUCTION };
+
+struct NonNullRangeScenario {
+    int selectivity_percent;
+    Pattern pattern;
+    NonNullRangeImplementation implementation;
 };
 
 struct NullableSelectionScenario {
@@ -198,6 +203,19 @@ inline std::vector<SelectionScenario> selection_scenarios() {
         for (const int selectivity : {0, 1, 10, 50, 90, 100}) {
             for (const auto pattern : {Pattern::CLUSTERED, Pattern::ALTERNATING}) {
                 scenarios.push_back({operation, selectivity, pattern});
+            }
+        }
+    }
+    return scenarios;
+}
+
+inline std::vector<NonNullRangeScenario> non_null_range_scenarios() {
+    std::vector<NonNullRangeScenario> scenarios;
+    for (const int selectivity : {5, 25, 50, 90, 99}) {
+        for (const auto pattern : {Pattern::CLUSTERED, Pattern::ALTERNATING}) {
+            for (const auto implementation :
+                 {NonNullRangeImplementation::SCALAR, NonNullRangeImplementation::PRODUCTION}) {
+                scenarios.push_back({selectivity, pattern, implementation});
             }
         }
     }
