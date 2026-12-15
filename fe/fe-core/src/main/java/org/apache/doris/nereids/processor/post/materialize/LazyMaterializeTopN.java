@@ -38,6 +38,7 @@ import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
@@ -147,20 +148,18 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         Map<Slot, MaterializeSource> materializeMap = new HashMap<>();
         List<Slot> materializedSlots = new ArrayList<>();
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
-        collectProjectExprInputSlots(topN.child(), requiredMaterializedSlots);
+        collectProjectAndScanInputs(topN.child(), requiredMaterializedSlots);
         collectRequiredAliasSources(topN, requiredMaterializedSlots);
 
         /*
-         * requiredMaterializedSlots only records slots consumed by Project/final-projection expressions inside the
-         * TopN subtree. Other mandatory slots, such as TopN order keys or Filter predicates, are rejected by
-         * MaterializeProbeVisitor while tracing each output slot from TopN down to the source relation:
+         * Only dependencies of this TopN and its subtree require early materialization. The global
+         * operative slots also include inputs of expressions already pulled above the TopN.
+         * MaterializeProbeVisitor traces each output slot down to the source relation:
          *
          *   Project(b) -> TopN(order by id) -> Filter(a > 0) -> Scan(id, a, b, c)
          *
          * For id, the probe stops at TopN because id is in TopN.getInputSlots(); for a, it stops at Filter because
          * a is in Filter.getInputSlots(). Both return Optional.empty() and are appended to materializedSlots below.
-         * Therefore an empty requiredMaterializedSlots set does not mean every scan column can be delayed; it only
-         * means no extra Project/final-projection input must be forced materialized by this local safety check.
          *
          * The probe only protects the slots the operators reference directly, so the columns those slots read
          * through identity aliases are protected by collectRequiredAliasSources above.
@@ -292,18 +291,12 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         return requiredOutputSlots;
     }
 
-    private void collectProjectExprInputSlots(Plan plan, Set<Slot> requiredMaterializedSlots) {
+    private void collectProjectAndScanInputs(Plan plan, Set<Slot> requiredMaterializedSlots) {
         if (plan instanceof PhysicalProject) {
             PhysicalProject<?> project = (PhysicalProject<?>) plan;
             for (NamedExpression projectExpr : project.getProjects()) {
-                if (projectExpr instanceof SlotReference) {
-                    continue;
-                }
-                if (projectExpr instanceof Alias && ((Alias) projectExpr).child() instanceof SlotReference) {
-                    SlotReference childSlot = (SlotReference) ((Alias) projectExpr).child();
-                    if (!childSlot.getOriginalColumn().isPresent()) {
-                        requiredMaterializedSlots.addAll(project.getInputSlots());
-                    }
+                if (projectExpr instanceof SlotReference
+                        || projectExpr instanceof Alias && projectExpr.child(0) instanceof SlotReference) {
                     continue;
                 }
                 requiredMaterializedSlots.addAll(projectExpr.getInputSlots());
@@ -325,15 +318,17 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                     }
                 }
             }
-            for (Slot slot : plan.getOutput()) {
-                if (slot instanceof SlotReference && !((SlotReference) slot).getOriginalColumn().isPresent()) {
-                    requiredMaterializedSlots.addAll(plan.getOutputSet());
-                    break;
+            if (plan instanceof PhysicalOlapScan) {
+                // A virtual expression is evaluated inside the scan and is absent from its getExpressions().
+                // Keep both its result and its inputs, including references to other virtual columns.
+                for (NamedExpression column : ((PhysicalOlapScan) plan).getVirtualColumns()) {
+                    requiredMaterializedSlots.add(column.toSlot());
+                    requiredMaterializedSlots.addAll(column.getInputSlots());
                 }
             }
         }
         for (Plan child : plan.children()) {
-            collectProjectExprInputSlots(child, requiredMaterializedSlots);
+            collectProjectAndScanInputs(child, requiredMaterializedSlots);
         }
     }
 
@@ -375,7 +370,7 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
      * </pre>
      *
      * where probing the outer output {@code y} resolves to {@code body}. Project expressions are handled by
-     * {@link #collectProjectExprInputSlots}, which knows that a transparent {@code Alias(Slot)} output may
+     * {@link #collectProjectAndScanInputs}, which knows that a transparent {@code Alias(Slot)} output may
      * still be fetched lazily.
      *
      * <p>A set operation is a boundary: {@link MaterializeProbeVisitor} never reports a lazy source for a
@@ -411,7 +406,7 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                 }
             }
         } else if (!(plan instanceof PhysicalProject)) {
-            // Project expressions are covered by collectProjectExprInputSlots, which keeps the input of a
+            // Project expressions are covered by collectProjectAndScanInputs, which keeps the input of a
             // transparent Alias(Slot) lazy because that alias output may still be fetched later.
             consumedSlots.addAll(plan.getInputSlots());
         }
