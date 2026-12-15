@@ -442,14 +442,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     throw new DorisConnectorException("Cannot get schema for view '" + dbName + "." + viewName + "'");
                 }
                 List<ConnectorColumn> columns = parseSchema(schema);
-                // A name saved by a different writer catalog may not identify a Doris catalog.
-                // Apply the saved namespace only when it belongs to this catalog.
-                String savedCatalog = viewVersion.defaultCatalog();
-                String defaultDatabase = savedCatalog == null || savedCatalog.equals(context.getCatalogName())
-                        ? IcebergNamespaces.toDatabaseName(Arrays.asList(viewVersion.defaultNamespace().levels()),
-                                catalogProps.getExternalCatalogName()).orElse("")
-                        : null;
-                return new ConnectorViewDefinition(sqlViewRepresentation.sql(), dialect, columns, defaultDatabase);
+                return new ConnectorViewDefinition(sqlViewRepresentation.sql(), dialect, columns,
+                        savedViewDatabase(viewVersion));
             });
         } catch (Exception e) {
             if (ExceptionUtils.getThrowableList(e).stream().anyMatch(NoSuchViewException.class::isInstance)) {
@@ -459,11 +453,25 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
     }
 
+    private String savedViewDatabase(ViewVersion version) {
+        String savedCatalog = version.defaultCatalog();
+        if (savedCatalog != null && !savedCatalog.equals(context.getCatalogName())) {
+            return null;
+        }
+        List<String> levels = Arrays.asList(version.defaultNamespace().levels());
+        int dbLevels = levels.size() - (catalogProps.getExternalCatalogName().isPresent() ? 1 : 0);
+        if (dbLevels <= 0) {
+            return "";
+        }
+        // A literal dot, whitespace or a different catalog root must not redirect the lookup.
+        String database = String.join(".", levels.subList(0, dbLevels));
+        return levels.equals(catalogOps.viewNamespace(database)) ? database : "";
+    }
+
     private static SQLViewRepresentation selectViewSql(ViewVersion version, String preferredDialect) {
         SQLViewRepresentation firstSql = null;
         for (ViewRepresentation representation : version.representations()) {
-            if (representation instanceof SQLViewRepresentation) {
-                SQLViewRepresentation sql = (SQLViewRepresentation) representation;
+            if (representation instanceof SQLViewRepresentation sql) {
                 if (sql.dialect().equalsIgnoreCase(preferredDialect)) {
                     return sql;
                 }

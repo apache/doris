@@ -768,28 +768,35 @@ public class IcebergConnectorMetadataTest {
 
     @Test
     public void getViewDefinitionMapsTheSavedDatabaseInItsOwningCatalog() {
-        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        FakeIcebergViewCatalog catalog = new FakeIcebergViewCatalog();
         IcebergCatalogProperties properties = IcebergCatalogProperties.of(
                 Collections.singletonMap(IcebergCatalogProperties.EXTERNAL_CATALOG_NAME, "root"));
+        IcebergCatalogOps ops = new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(
+                catalog, true, true, true, properties.getExternalCatalogName());
         IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops, properties,
                 new RecordingConnectorContext());
+        TableIdentifier view = TableIdentifier.of("store", "root", "v");
         ViewVersion version = viewVersionWith("doris", "doris", "SELECT id FROM t");
-        for (Namespace namespace : Arrays.asList(Namespace.of("source", "root"),
-                Namespace.of("source", "other_root"), Namespace.of("source.db", "root"), Namespace.empty())) {
-            ops.view = viewWithMetadata(ImmutableViewVersion.builder().from(version)
-                    .defaultNamespace(namespace).build(), idNameSchema());
+        Map<Namespace, String> cases = Map.of(
+                Namespace.of("source", "root"), "source",
+                Namespace.of("source", "db", "root"), "source.db",
+                Namespace.of("source", "other_root"), "",
+                Namespace.of("source.db", "root"), "",
+                Namespace.empty(), "");
+        cases.forEach((namespace, expected) -> {
+            catalog.loadableViews.put(view, viewWithMetadata(ImmutableViewVersion.builder().from(version)
+                    .defaultNamespace(namespace).build(), idNameSchema()));
             ConnectorViewDefinition definition = metadata.getViewDefinition(null, "store", "v");
-            Assertions.assertEquals(Optional.of(namespace.equals(Namespace.of("source", "root")) ? "source" : ""),
-                    definition.getDefaultDatabase());
+            Assertions.assertEquals(Optional.of(expected), definition.getDefaultDatabase(), namespace.toString());
             Assertions.assertEquals("SELECT id FROM t", definition.getSql());
-        }
+        });
         ViewVersion sameCatalog = ImmutableViewVersion.builder().from(version)
                 .defaultCatalog("test").defaultNamespace(Namespace.of("source", "root")).build();
-        ops.view = viewWithMetadata(sameCatalog, idNameSchema());
+        catalog.loadableViews.put(view, viewWithMetadata(sameCatalog, idNameSchema()));
         Assertions.assertEquals(Optional.of("source"), metadata.getViewDefinition(null, "store", "v")
                 .getDefaultDatabase());
-        ops.view = viewWithMetadata(ImmutableViewVersion.builder().from(sameCatalog)
-                .defaultCatalog("writer_catalog").build(), idNameSchema());
+        catalog.loadableViews.put(view, viewWithMetadata(ImmutableViewVersion.builder().from(sameCatalog)
+                .defaultCatalog("writer_catalog").build(), idNameSchema()));
         Assertions.assertEquals(Optional.empty(), metadata.getViewDefinition(null, "store", "v").getDefaultDatabase());
     }
 
