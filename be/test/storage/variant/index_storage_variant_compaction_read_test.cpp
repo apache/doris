@@ -506,6 +506,43 @@ TEST_F(IndexStorageVariantCompactionReadTest, PruneEmptyExtractedPathsAfterMowMe
               canonical_variant_values({R"({"live":1})", R"({"live":2})"}));
 }
 
+TEST_F(IndexStorageVariantCompactionReadTest, KeepEmptyTypedLeafWhenSparseStatisticsAreCapped) {
+    IndexTabletOptions options;
+    options.tablet_id = 120303;
+    options.enable_unique_key_merge_on_write = true;
+    VariantColumnSpec variant;
+    variant.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    variant.max_subcolumns_count = 0;
+    variant.max_sparse_column_statistics_size = 1;
+    variant.sparse_hash_shard_count = 4;
+    VariantPathSpec typed;
+    typed.path = "label";
+    variant.predefined_paths = {typed};
+    options.variant_columns = {variant};
+    ASSERT_TRUE(create_tablet(options).ok());
+    tablet_schema()->_cluster_key_uids = {1};
+    tablet()->tablet_meta()->set_tablet_state(TabletState::TABLET_RUNNING);
+
+    IndexRowsetSpec spec;
+    spec.batches.push_back(
+            IndexBatch::single_variant({R"({"label":"old"})", R"({"cold":1})", R"({"cold":2})"}));
+    auto source = write_rowset(spec);
+    ASSERT_TRUE(source.has_value()) << source.error();
+    tablet()->tablet_meta()->delete_bitmap().add(
+            {(*source)->rowset_id(), (*source)->segment(0).id(), 0}, 0);
+
+    FullCompaction compaction(*storage_engine(), tablet());
+    compaction._input_rowsets = {*source};
+    ASSERT_TRUE(compaction.build_basic_info().ok());
+    ASSERT_TRUE(compaction.merge_input_rowsets().ok());
+    auto output = probe_rowset(compaction._output_rowset);
+    ASSERT_TRUE(output.has_value()) << output.error();
+    EXPECT_EQ(output->num_rows, 2);
+    // The only remaining key fills the statistics budget. Without this leaf, reading
+    // label would have to search every sparse bucket to return two NULLs.
+    EXPECT_TRUE(has_variant_layout(*output, 2, "label"));
+}
+
 TEST_F(IndexStorageVariantCompactionReadTest, MowClusterKeyNativeValuesMergeRemovesDeletedRows) {
     IndexTabletOptions options;
     options.tablet_id = 120301;
