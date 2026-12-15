@@ -48,6 +48,7 @@ import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -65,6 +66,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapFromStr
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MurmurHash3128;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UuidNumeric;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -1094,6 +1096,58 @@ class IvmNormalizeUniqKeysMTMVTest {
         List<NamedExpression> outputs = ImmutableList.of(distinctCount);
         LogicalAggregate<Plan> agg = new LogicalAggregate<>(
                 ImmutableList.of(), outputs, true, java.util.Optional.empty(), scan);
+
+        assertIvmException(IvmFailureReason.AGG_UNSUPPORTED,
+                () -> new IvmNormalizeUniqKeysMTMV().normalize(agg, newJobContextForRoot(agg, true)));
+    }
+
+    @Test
+    void testCountDistinctWithNonNegativeFilterBecomesBitmapUnionCount() {
+        Slot idSlot = scan.getOutput().get(0);
+        LogicalFilter<Plan> filter = new LogicalFilter<>(
+                ImmutableSet.of(new GreaterThanEqual(idSlot, new IntegerLiteral(0))), scan);
+        Alias distinctCount = new Alias(new Count(true, idSlot), "cnt_distinct");
+        ExprId outputExprId = distinctCount.getExprId();
+        List<NamedExpression> outputs = ImmutableList.of(distinctCount);
+        LogicalAggregate<Plan> agg = new LogicalAggregate<>(
+                ImmutableList.of(), outputs, true, java.util.Optional.empty(), filter);
+
+        JobContext jobContext = newJobContextForRoot(agg, true);
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(agg, jobContext);
+
+        Assertions.assertInstanceOf(LogicalProject.class, result);
+        Assertions.assertEquals(outputExprId,
+                projectOutput((LogicalProject<?>) result, "cnt_distinct").getExprId());
+        IvmAggMeta aggMeta = jobContext.getCascadesContext().getIvmRewriteResult().get().getAggMeta();
+        Assertions.assertEquals(1, aggMeta.getAggTargets().size());
+        IvmAggTarget target = aggMeta.getAggTargets().get(0);
+        Assertions.assertEquals(IvmAggFunctionKind.BITMAP_UNION_COUNT, target.getFunctionKind());
+        Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.BITMAP_UNION));
+        Assertions.assertEquals(1, target.getExprArgs().size());
+        Assertions.assertInstanceOf(ToBitmap.class, target.getExprArgs().get(0));
+    }
+
+    @Test
+    void testCountDistinctWithoutNonNegativeFilterStillThrows() {
+        Slot idSlot = scan.getOutput().get(0);
+        Alias distinctCount = new Alias(new Count(true, idSlot), "cnt_distinct");
+        List<NamedExpression> outputs = ImmutableList.of(distinctCount);
+        LogicalAggregate<Plan> agg = new LogicalAggregate<>(
+                ImmutableList.of(), outputs, true, java.util.Optional.empty(), scan);
+
+        assertIvmException(IvmFailureReason.AGG_UNSUPPORTED,
+                () -> new IvmNormalizeUniqKeysMTMV().normalize(agg, newJobContextForRoot(agg, true)));
+    }
+
+    @Test
+    void testCountDistinctWithNegativeLowerBoundStillThrows() {
+        Slot idSlot = scan.getOutput().get(0);
+        LogicalFilter<Plan> filter = new LogicalFilter<>(
+                ImmutableSet.of(new GreaterThanEqual(idSlot, new IntegerLiteral(-1))), scan);
+        Alias distinctCount = new Alias(new Count(true, idSlot), "cnt_distinct");
+        List<NamedExpression> outputs = ImmutableList.of(distinctCount);
+        LogicalAggregate<Plan> agg = new LogicalAggregate<>(
+                ImmutableList.of(), outputs, true, java.util.Optional.empty(), filter);
 
         assertIvmException(IvmFailureReason.AGG_UNSUPPORTED,
                 () -> new IvmNormalizeUniqKeysMTMV().normalize(agg, newJobContextForRoot(agg, true)));
