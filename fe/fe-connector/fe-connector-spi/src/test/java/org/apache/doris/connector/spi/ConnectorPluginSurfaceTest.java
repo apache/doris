@@ -99,6 +99,12 @@ public class ConnectorPluginSurfaceTest {
         Assertions.assertEquals("51.0", version.getProperty("api.version"));
     }
 
+    @Test
+    public void connectorViewDefinitionKeepsBothPublicConstructors() throws NoSuchMethodException {
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class);
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class, String.class);
+    }
+
     /** Root entry points plus provider/handle types returned to connector plugins. */
     private static final List<Class<?>> FROZEN_TYPES = Arrays.asList(
             ConnectorTaskScheduler.class,

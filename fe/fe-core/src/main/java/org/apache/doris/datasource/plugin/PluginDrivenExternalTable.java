@@ -958,8 +958,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
     /**
      * Whether the connector serves this catalog's views through {@link ConnectorMetadata#getViewMetadata}
      * ({@link ConnectorCapability#SUPPORTS_VIEW_METADATA}). Without it a view is its single stored definition
-     * ({@code getViewDefinition}), analyzed in the catalog and database holding the view; outside an external view
-     * expansion every read asks the connector, the original contract (see {@link #getViewMetadata()}).
+     * ({@code getViewDefinition}), which may supply a default database for bare table names. Outside an external
+     * view expansion every read asks the connector (see {@link #getViewMetadata()}).
      * Within a statement the first answer for the catalog holds, so that every phase of planning takes the same path.
      */
     public boolean usesViewMetadata() {

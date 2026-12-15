@@ -87,6 +87,7 @@
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
@@ -3179,6 +3180,73 @@ private:
     io::FileReaderSPtr _reader;
 };
 
+TEST_F(ParquetScanTest, LocalRangesReadDirectlyAndKeepTracing) {
+    write_int_pair_parquet_file(_file_path, 2);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    for (const bool traced : {false, true}) {
+        io::FileReaderStats stats;
+        format::parquet::ParquetFileContext context;
+        context.native_file =
+                traced ? std::make_shared<io::TracingFileReader>(local, &stats) : local;
+        EXPECT_FALSE(context.set_native_random_access_ranges({{0, 8}}, 4, nullptr, 64 << 10));
+        ASSERT_EQ(context.native_data_file(), context.native_file);
+        std::array<char, 4> magic;
+        size_t bytes = 0;
+        ASSERT_TRUE(context.native_data_file()
+                            ->read_at(0, Slice(magic.data(), magic.size()), &bytes)
+                            .ok());
+        ASSERT_EQ(bytes, magic.size());
+        EXPECT_EQ(std::string(magic.data(), bytes), "PAR1");
+        EXPECT_EQ(stats.read_calls, traced ? 1 : 0);
+        EXPECT_EQ(stats.read_bytes, traced ? 4 : 0);
+        context.reset_random_access_ranges();
+        EXPECT_EQ(context.native_data_file(), context.native_file);
+        EXPECT_FALSE(local->closed());
+    }
+}
+
+TEST_F(ParquetScanTest, AdjacentLocalRangesShareOnePhysicalRead) {
+    write_int_pair_parquet_file(_file_path, 2);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    io::FileReaderStats stats;
+    RuntimeProfile profile("local_range_read");
+    format::parquet::ParquetFileContext context;
+    context.native_file = std::make_shared<io::TracingFileReader>(local, &stats);
+    ASSERT_TRUE(context.set_native_random_access_ranges({{0, 4}, {4, 4}}, 4, &profile, 64 << 10));
+
+    std::array<char, 4> values;
+    for (const size_t offset : {0, 4}) {
+        size_t bytes = 0;
+        ASSERT_TRUE(context.native_data_file()
+                            ->read_at(offset, Slice(values.data(), values.size()), &bytes)
+                            .ok());
+        EXPECT_EQ(bytes, values.size());
+    }
+    EXPECT_EQ(stats.read_calls, 1);
+    EXPECT_EQ(stats.read_bytes, 8);
+}
+
+TEST_F(ParquetScanTest, SmallNonlocalRangesStillMergeWithAndWithoutTracing) {
+    write_int_pair_parquet_file(_file_path, 2);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    io::FileReaderSPtr remote = std::make_shared<CountingParquetRemoteReader>(local);
+    for (const bool traced : {false, true}) {
+        io::FileReaderStats stats;
+        RuntimeProfile profile("range_read");
+        format::parquet::ParquetFileContext context;
+        context.native_file =
+                traced ? std::make_shared<io::TracingFileReader>(remote, &stats) : remote;
+        EXPECT_TRUE(
+                context.set_native_random_access_ranges({{0, 4}, {4, 4}}, 4, &profile, 64 << 10));
+        EXPECT_NE(context.native_data_file(), context.native_file);
+        context.reset_random_access_ranges();
+        EXPECT_EQ(context.native_data_file(), context.native_file);
+    }
+}
+
 TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
     using namespace format::parquet;
     // Use multiple cache blocks so an eager chunk read cannot hide inside one demand read.
@@ -4796,33 +4864,38 @@ TEST_F(ParquetScanTest, ProjectedStringDictionaryRangeGathersOnlySurvivors) {
 
 TEST_F(ParquetScanTest, StringDictionaryRangeNormalizesLiteralOnLeft) {
     write_dictionary_string_pair_parquet_file(_file_path);
-    RuntimeProfile profile("profile");
-    auto reader = create_reader(0, -1, &profile);
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    ASSERT_TRUE(reader->init(&state).ok());
+    for (const auto opcode : {TExprOpcode::LT, TExprOpcode::INVALID_OPCODE}) {
+        RuntimeProfile profile("profile");
+        auto reader = create_reader(0, -1, &profile);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::ColumnDefinition> schema;
-    ASSERT_TRUE(reader->get_schema(&schema).ok());
-    auto request = std::make_shared<format::FileScanRequest>();
-    format::FileScanRequestBuilder request_builder(request.get());
-    ASSERT_TRUE(request_builder.add_predicate_column(format::LocalColumnId(0)).ok());
-    ASSERT_TRUE(request_builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
-    auto conjunct = create_string_function_conjunct(0, "lt", TExprOpcode::LT, "bravo", true);
-    ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
-    ASSERT_TRUE(conjunct->open(&state).ok());
-    request->conjuncts.push_back(conjunct);
-    ASSERT_TRUE(reader->open(request).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        format::FileScanRequestBuilder request_builder(request.get());
+        ASSERT_TRUE(request_builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        ASSERT_TRUE(request_builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
+        auto conjunct = create_string_function_conjunct(0, "lt", opcode, "bravo", true);
+        EXPECT_EQ(conjunct->root()->can_execute_on_raw_binary_values(schema[0].type, 0),
+                  opcode == TExprOpcode::LT);
+        ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+        ASSERT_TRUE(conjunct->open(&state).ok());
+        request->conjuncts.push_back(conjunct);
+        ASSERT_TRUE(reader->open(request).ok());
 
-    Block block = build_file_block(schema);
-    size_t rows = 0;
-    bool eof = false;
-    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
-    ASSERT_EQ(rows, 2);
-    const auto& text = string_data_column(*block.get_by_position(0).column);
-    EXPECT_EQ(text.get_data_at(0).to_string_view(), "charlie");
-    EXPECT_EQ(text.get_data_at(1).to_string_view(), "delta");
-    EXPECT_EQ(counter_value(profile, "DictFilterStringCompareColumns"), 1);
-    conjunct->close();
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        ASSERT_EQ(rows, 2);
+        const auto& text = string_data_column(*block.get_by_position(0).column);
+        EXPECT_EQ(text.get_data_at(0).to_string_view(), "charlie");
+        EXPECT_EQ(text.get_data_at(1).to_string_view(), "delta");
+        EXPECT_EQ(counter_value(profile, "DictFilterStringCompareColumns"),
+                  opcode == TExprOpcode::LT ? 1 : 0);
+        conjunct->close();
+    }
 }
 
 TEST_F(ParquetScanTest, ProjectedPlainComparisonUsesPhysicalFilterAndProjectPath) {

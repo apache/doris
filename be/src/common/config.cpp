@@ -448,7 +448,9 @@ DEFINE_mBool(disable_storage_row_cache, "true");
 // Parquet page cache: threshold ratio for caching decompressed vs compressed pages
 // If uncompressed_size / compressed_size <= threshold, cache decompressed;
 // otherwise cache compressed if enable_parquet_cache_compressed_pages = true
-DEFINE_Double(parquet_page_cache_decompress_threshold, "1.5");
+// Keep reusable decompressed pages across scans. StoragePageCache charges the full
+// decompressed payload against its existing byte budget.
+DEFINE_Double(parquet_page_cache_decompress_threshold, "32.0");
 // Parquet page cache: whether to enable caching compressed pages (when ratio exceeds threshold)
 DEFINE_Bool(enable_parquet_cache_compressed_pages, "false");
 // whether to disable pk page cache feature in storage

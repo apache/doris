@@ -116,16 +116,14 @@ Status JsonbSerializeUtil::jsonb_to_block(
     return Status::OK();
 }
 
-Status JsonbSerializeUtil::jsonb_to_columns(
+Result<size_t> JsonbSerializeUtil::append_present_columns(
         const DataTypeSerDeSPtrs& serdes, const char* data, size_t size,
         const std::unordered_map<uint32_t, uint32_t>& col_id_to_idx, MutableColumns& dst_columns,
-        const std::vector<std::string>& default_values,
         const std::unordered_set<int>& include_cids) {
     const JsonbDocument* pdoc = nullptr;
-    RETURN_IF_ERROR(JsonbDocument::checkAndCreateDocument(data, size, &pdoc));
+    RETURN_IF_ERROR_RESULT(JsonbDocument::checkAndCreateDocument(data, size, &pdoc));
     const JsonbDocument& doc = *pdoc;
     DCHECK(!dst_columns.empty());
-    size_t num_rows = dst_columns[0]->size();
     size_t filled_columns = 0;
     for (auto it = doc->begin(); it != doc->end(); ++it) {
         auto col_it = col_id_to_idx.find(it->getKeyId());
@@ -136,6 +134,18 @@ Status JsonbSerializeUtil::jsonb_to_columns(
             ++filled_columns;
         }
     }
+    return filled_columns;
+}
+
+Status JsonbSerializeUtil::jsonb_to_columns(
+        const DataTypeSerDeSPtrs& serdes, const char* data, size_t size,
+        const std::unordered_map<uint32_t, uint32_t>& col_id_to_idx, MutableColumns& dst_columns,
+        const std::vector<std::string>& default_values,
+        const std::unordered_set<int>& include_cids) {
+    DCHECK(!dst_columns.empty());
+    size_t num_rows = dst_columns[0]->size();
+    auto filled_columns = DORIS_TRY(
+            append_present_columns(serdes, data, size, col_id_to_idx, dst_columns, include_cids));
     if (filled_columns >= dst_columns.size()) {
         return Status::OK();
     }
