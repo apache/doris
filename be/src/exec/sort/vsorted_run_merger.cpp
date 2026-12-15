@@ -17,6 +17,7 @@
 
 #include "exec/sort/vsorted_run_merger.h"
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -176,7 +177,12 @@ Status VSortedRunMerger::get_next(Block* output_block, bool* eos) {
         _indexs.reserve(_batch_size);
         _block_addrs.reserve(_batch_size);
 
+        // A cursor can refill its block before this output batch is complete.
+        RuntimeFilterBitmap common_filters {~uint64_t {0}};
         auto do_insert = [&]() {
+            if (!_indexs.empty()) {
+                m_block.set_applied_runtime_filters(common_filters);
+            }
             _column_addrs.resize(_indexs.size());
             for (size_t i = 0; i < num_columns; ++i) {
                 for (size_t j = 0; j < _indexs.size(); j++) {
@@ -199,7 +205,9 @@ Status VSortedRunMerger::get_next(Block* output_block, bool* eos) {
                 _offset--;
             } else {
                 _indexs.emplace_back(current->pos);
-                _block_addrs.emplace_back(current->block_ptr());
+                auto* input = current->block_ptr();
+                common_filters &= input->applied_runtime_filters();
+                _block_addrs.emplace_back(input);
                 ++merged_rows;
             }
 

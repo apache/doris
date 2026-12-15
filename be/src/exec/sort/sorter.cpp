@@ -136,6 +136,7 @@ void MergeSorterState::_merge_sort_read_impl(int batch_size, doris::Block* block
 
     /// Take rows from queue in right order and push to 'merged'.
     size_t merged_rows = 0;
+    RuntimeFilterBitmap common_filters {~uint64_t {0}};
     // process single element queue on merge_sort_read()
     while (_queue.is_valid() && merged_rows < batch_size) {
         auto [current, current_rows] = _queue.current();
@@ -146,6 +147,7 @@ void MergeSorterState::_merge_sort_read_impl(int batch_size, doris::Block* block
         current_rows -= step;
 
         if (current_rows) {
+            common_filters &= current->impl->block->applied_runtime_filters();
             for (size_t i = 0; i < num_columns; ++i) {
                 merged_columns[i]->insert_range_from(*current->impl->columns[i],
                                                      current->impl->pos + step, current_rows);
@@ -161,6 +163,9 @@ void MergeSorterState::_merge_sort_read_impl(int batch_size, doris::Block* block
     }
 
     *eos = merged_rows == 0;
+    if (merged_rows != 0) {
+        m_block.set_applied_runtime_filters(common_filters);
+    }
 }
 
 Status Sorter::merge_sort_read_for_spill(RuntimeState* state, doris::Block* block, int batch_size,
@@ -177,6 +182,7 @@ Status Sorter::partial_sort(Block& src_block, Block& dest_block, bool reversed) 
         sort_block(src_block, dest_block, _sort_description, _hybrid_sorter, limit);
     }
 
+    dest_block.set_applied_runtime_filters(src_block.applied_runtime_filters());
     src_block.clear_column_data(num_cols);
     return Status::OK();
 }
@@ -285,7 +291,12 @@ Status FullSorter::append_block(Block* block) {
 
     {
         SCOPED_TIMER(_merge_block_timer);
-        const auto& data = _state->unsorted_block()->get_columns_with_type_and_name();
+        auto& unsorted = *_state->unsorted_block();
+        auto filters = block->applied_runtime_filters();
+        if (!unsorted.empty()) {
+            filters &= unsorted.applied_runtime_filters();
+        }
+        const auto& data = unsorted.get_columns_with_type_and_name();
         const auto& arrival_data = block->get_columns_with_type_and_name();
         auto sz = block->rows();
         for (int i = 0; i < data.size(); ++i) {
@@ -301,6 +312,7 @@ Status FullSorter::append_block(Block* block) {
                 data[i].column->assert_mutable()->insert_range_from(*arrival_data[i].column, 0, sz);
             }
         }
+        unsorted.set_applied_runtime_filters(filters);
         block->clear_column_data();
     }
     return Status::OK();

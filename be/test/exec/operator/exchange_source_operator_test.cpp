@@ -27,6 +27,7 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/mock_operator.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
@@ -34,6 +35,7 @@
 #include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
+#include "exec/sort/sorter.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_slot_ref.h"
@@ -231,9 +233,10 @@ protected:
         return expr;
     }
 
-    void init_op(bool merging = false, int offset = 0, int limit = -1, bool projection = false,
-                 bool remote = false, TRuntimeFilterType::type filter_type = TRuntimeFilterType::IN,
-                 int filter_id = 0) {
+    void prepare_op(int num_senders, bool merging, bool remote, int offset = 0, int limit = -1,
+                    bool projection = false,
+                    TRuntimeFilterType::type filter_type = TRuntimeFilterType::IN,
+                    int filter_id = 0) {
         auto key_expr = slot_expr(9);
         key_expr.nodes[0].__set_is_nullable(_tbl._slot_desc_map[9]->type()->is_nullable());
         _desc = TRuntimeFilterDescBuilder(filter_id, key_expr)
@@ -263,9 +266,33 @@ protected:
             tnode.__set_projections({slot_expr(7)});
         }
         auto* state = _runtime_states[0].get();
-        _op = std::make_unique<ExchangeSourceOperatorX>(&_pool, tnode, -1, _tbl, 1);
+        _op = std::make_unique<ExchangeSourceOperatorX>(&_pool, tnode, -1, _tbl, num_senders);
         ASSERT_TRUE(_op->init(tnode, state).ok());
         ASSERT_TRUE(_op->prepare(state).ok());
+    }
+
+    void init_stream_receiver(int task_idx) {
+        auto* state = _runtime_states[0].get();
+        auto* env = state->exec_env();
+        auto* previous = env->vstream_mgr();
+        env->set_stream_mgr(&_stream_mgr);
+        Defer restore_mgr([&] { env->set_stream_mgr(previous); });
+        LocalStateInfo info {.parent_profile = &_profile,
+                             .scan_ranges = {},
+                             .shared_state = nullptr,
+                             .shared_state_map = {},
+                             .task_idx = task_idx};
+        state->resize_op_id_to_local_state(-2);
+        ASSERT_TRUE(_op->setup_local_state(state, info).ok());
+        _local_state = &_op->get_local_state(state);
+    }
+
+    void init_op(bool merging = false, int offset = 0, int limit = -1, bool projection = false,
+                 bool remote = false, TRuntimeFilterType::type filter_type = TRuntimeFilterType::IN,
+                 int filter_id = 0) {
+        ASSERT_NO_FATAL_FAILURE(
+                prepare_op(1, merging, remote, offset, limit, projection, filter_type, filter_id));
+        auto* state = _runtime_states[0].get();
         auto local_state = std::make_unique<MockExchangeSourceLocalState>(state, _op.get());
         _local_state = local_state.get();
         _recvr = std::make_shared<MOCKVDataStreamRecvr>(state, _counter.get(), &_profile, 1,
@@ -303,6 +330,7 @@ protected:
         _recvr->set_eos(eos);
     }
 
+    VDataStreamMgr _stream_mgr;
     ObjectPool _pool;
     std::shared_ptr<PipelineFragmentContext> _context;
     TRuntimeFilterDesc _desc;
@@ -611,6 +639,70 @@ TEST_P(ExchangeRuntimeFilterTypeTest, SkipsBlocksWithMatchingBitByDefault) {
     auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
     ASSERT_NE(skipped, nullptr);
     EXPECT_EQ(skipped->value(), 3);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, FullSortAndMergingExchangeKeepCommonFilters) {
+    auto* state = _runtime_states[0].get();
+    state->_query_options.__set_batch_size(6);
+    ASSERT_NO_FATAL_FAILURE(prepare_op(2, true, true));
+    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
+    ASSERT_NO_FATAL_FAILURE(publish_filter({1, 2, 3, 4, 5, 6, 7}));
+    ASSERT_TRUE(_local_state->open(state).ok());
+
+    auto sorter = FullSorter::create_unique(
+            _local_state->ordering_expr_ctxs, -1, 0, &_pool, _op->_is_asc_order, _op->_nulls_first,
+            _op->operator_row_desc_before_projection(), state, nullptr);
+    sorter->init_profile(&_profile);
+    // Two inputs form one run. A second, overlapping run forces a local merge.
+    auto first = ColumnHelper::create_block<DataTypeInt64>({50, 10}, {5, 1});
+    first.set_applied_runtime_filters({0b1111});
+    auto second = ColumnHelper::create_block<DataTypeInt64>({30}, {3});
+    second.set_applied_runtime_filters({0b11101});
+    ASSERT_TRUE(sorter->append_block(&first).ok());
+    ASSERT_TRUE(sorter->append_block(&second).ok());
+    ASSERT_TRUE(sorter->do_sort().ok());
+    auto third = ColumnHelper::create_block<DataTypeInt64>({40, 20}, {4, 2});
+    third.set_applied_runtime_filters({0b1011});
+    ASSERT_TRUE(sorter->append_block(&third).ok());
+    ASSERT_TRUE(sorter->prepare_for_read(false).ok());
+    Block sorted;
+    bool eos = false;
+    ASSERT_TRUE(sorter->get_next(state, &sorted, &eos).ok());
+    ASSERT_EQ(sorted.rows(), 5);
+    EXPECT_EQ(sorted.applied_runtime_filters().bits, 0b1001);
+
+    auto& receiver = _local_state->stream_recvr;
+    auto other = ColumnHelper::create_block<DataTypeInt64>({60}, {6});
+    other.set_applied_runtime_filters({0b0101});
+    receiver->add_block(&sorted, 0, true);
+    receiver->add_block(&other, 1, true);
+    // The next batch also includes a row sent before RF0 arrived.
+    auto marked = ColumnHelper::create_block<DataTypeInt64>({70}, {7});
+    marked.set_applied_runtime_filters({1});
+    auto unmarked = ColumnHelper::create_block<DataTypeInt64>({80}, {8});
+    receiver->add_block(&marked, 0, true);
+    receiver->add_block(&unmarked, 1, true);
+    receiver->remove_sender(0, 0, Status::OK());
+    receiver->remove_sender(1, 1, Status::OK());
+
+    Block output;
+    // The first call creates the receiver's merger.
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    ASSERT_FALSE(eos);
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    ASSERT_EQ(output.rows(), 6);
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_EQ(output.get_by_position(1).column->get_int(i), i + 1);
+    }
+    EXPECT_EQ(output.applied_runtime_filters().bits, 1);
+    output.clear_column_data();
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_EQ(output.get_by_position(1).column->get_int(0), 7);
+    ASSERT_TRUE(_local_state->close(state).ok());
+    auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
+    ASSERT_NE(skipped, nullptr);
+    EXPECT_EQ(skipped->value(), 6);
 }
 
 TEST_F(ExchangeRuntimeFilterTest, BitForFilterZeroDoesNotSkipFilterOne) {
