@@ -17,7 +17,9 @@
 
 #include "exec/operator/hashjoin_build_sink.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <variant>
@@ -25,6 +27,7 @@
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "exec/common/asof_grouping.h"
 #include "exec/common/hash_table/hash_map_util.h"
@@ -32,6 +35,7 @@
 #include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
+#include "exprs/vslot_ref.h"
 #include "util/pretty_printer.h"
 #include "util/uid_util.h"
 
@@ -42,6 +46,40 @@ bool hash_table_built(const HashJoinSharedState* shared_state) {
     DORIS_CHECK(!shared_state->hash_table_variant_vector.empty());
     return !std::holds_alternative<std::monostate>(
             shared_state->hash_table_variant_vector.front()->method_variant);
+}
+
+// Match the unsigned key representation used by primary_to_direct_mapping.
+// Including NULL payloads can only widen the estimated range.
+size_t asof_key_range(const IColumn& column, size_t first_row) {
+    const auto* key = &column;
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(key)) {
+        key = &nullable->get_nested_column();
+    }
+    auto range = [first_row](const auto& keys) {
+        using Key = std::make_unsigned_t<typename std::decay_t<decltype(keys)>::value_type>;
+        Key lo = std::numeric_limits<Key>::max();
+        Key hi = 0;
+        for (size_t i = first_row; i < keys.size(); ++i) {
+            const auto value = static_cast<Key>(keys[i]);
+            lo = std::min(lo, value);
+            hi = std::max(hi, value);
+        }
+        // Cap before adding one: a BIGINT column can span all of uint64_t.
+        return std::min<size_t>(hi - lo, std::numeric_limits<uint32_t>::max()) + 1;
+    };
+    if (const auto* col = check_and_get_column<ColumnInt32>(key)) {
+        return range(col->get_data());
+    }
+    if (const auto* col = check_and_get_column<ColumnInt64>(key)) {
+        return range(col->get_data());
+    }
+    if (check_and_get_column<ColumnInt16>(key)) {
+        return 1U << 16;
+    }
+    if (check_and_get_column<ColumnInt8>(key)) {
+        return 1U << 8;
+    }
+    return std::numeric_limits<size_t>::max();
 }
 } // namespace
 
@@ -144,6 +182,41 @@ Status HashJoinBuildSinkLocalState::terminate(RuntimeState* state) {
     return JoinBuildSinkLocalState::terminate(state);
 }
 
+size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
+                                                             std::span<const int> key_ids) const {
+    DCHECK(is_asof_join(_join_op));
+    // Recovered blocks contain input slots only. A computed key is not available
+    // until the inner sink evaluates it, so allow one group per row in that case.
+    // Only the materialized build block starts with a mock row.
+    const size_t first_row = key_ids.empty() ? 0 : 1;
+    const IColumn* key = nullptr;
+    if (block.rows() > first_row && _build_expr_ctxs.size() == 1) {
+        const auto& expr = _build_expr_ctxs.front()->root();
+        if (!key_ids.empty()) {
+            key = block.get_column_by_position(key_ids.front()).get();
+        } else if (expr->is_slot_ref()) {
+            const auto* slot = assert_cast<const VSlotRef*>(expr.get());
+            key = block.get_column_by_position(slot->column_id()).get();
+        }
+    }
+
+    // The hash method is chosen only after EOS. Avoid budgeting one group per
+    // row for a compact integer key (e.g. 100M rows in a few thousand regions).
+    size_t max_groups = rows;
+    bool dense = false;
+    if (key) {
+        const auto range = asof_key_range(*key, first_row);
+        if (range < rows) {
+            // Include the NULL group and allow one new key per pending row.
+            max_groups = std::min(rows, rows - block.rows() + range + 1);
+            dense = use_dense_asof_grouping(block.rows(), range + 1);
+        }
+    }
+    const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
+    return type == TYPE_DATEV2 ? estimate_asof_index_bytes<uint32_t>(rows, max_groups, dense)
+                               : estimate_asof_index_bytes<uint64_t>(rows, max_groups, dense);
+}
+
 size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) {
     if (!_should_build_hash_table) {
         return 0;
@@ -172,9 +245,13 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
         const auto bucket_size = hash_join_table_calc_bucket_size(rows);
 
         size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
-
         auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
+        if (is_asof_join(p._join_op)) {
+            size_to_reserve +=
+                    p.get_asof_reserve_mem_size(_build_side_mutable_block, rows, _build_col_ids);
+        } else {
+            size_to_reserve += rows * sizeof(uint32_t); // JoinHashTable::next
+        }
         if (p._join_op == TJoinOp::FULL_OUTER_JOIN || p._join_op == TJoinOp::RIGHT_OUTER_JOIN ||
             p._join_op == TJoinOp::RIGHT_ANTI_JOIN || p._join_op == TJoinOp::RIGHT_SEMI_JOIN) {
             size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited

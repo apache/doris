@@ -23,12 +23,14 @@
 
 #include "common/config.h"
 #include "core/block/block.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/partitioned_hash_join_sink_operator.h"
 #include "exec/operator/partitioned_hash_join_test_helper.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "exec/spill/spill_file_manager.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/runtime_profile.h"
@@ -1138,6 +1140,38 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, get_reserve_mem_size) {
     local_state->_child_eos = true;
     ASSERT_EQ(probe_operator->get_reserve_mem_size(_helper.runtime_state.get()),
               _helper.runtime_state->minimum_operator_memory_required_bytes());
+}
+
+TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartition) {
+    auto* state = _helper.runtime_state.get();
+    auto node = _helper.create_test_plan_node();
+    node.hash_join_node.join_op = TJoinOp::ASOF_LEFT_OUTER_JOIN;
+    auto probe = std::make_shared<PartitionedHashJoinProbeOperatorX>(_helper.obj_pool.get(), node,
+                                                                     0, state->desc_tbl());
+    probe->_partition_count = 1;
+    auto sink = std::make_shared<HashJoinBuildSinkOperatorX>(_helper.obj_pool.get(), 0, 0, node,
+                                                             state->desc_tbl());
+    sink->_build_expr_ctxs.push_back(std::make_shared<VExprContext>(
+            VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "region")));
+    sink->_asof_build_side_expr = std::make_shared<VExprContext>(
+            VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "time"));
+    probe->_inner_sink_operator = sink;
+    std::shared_ptr<MockPartitionedHashJoinSharedState> shared;
+    auto* local = _helper.create_probe_local_state(state, probe.get(), shared);
+    local->_child_eos = true;
+    local->_current_partition = JoinSpillPartitionInfo(nullptr, nullptr, 0);
+    constexpr size_t rows = 1U << 18;
+    auto block = ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(rows, 42));
+    local->_recovered_build_block = MutableBlock::create_unique(std::move(block));
+    const auto baseline = state->minimum_operator_memory_required_bytes();
+    const auto overhead = baseline + local->_recovered_build_block->allocated_bytes() +
+                          hash_join_table_calc_bucket_size(rows) * sizeof(uint32_t);
+    const auto reserved = probe->get_reserve_mem_size(state);
+    EXPECT_GE(reserved, overhead + rows * 28);
+    // A single repeated key must not reserve a group object for every row.
+    EXPECT_LT(reserved, overhead + rows * sizeof(AsofIndexGroup<uint64_t>));
+    local->_current_partition.build_finished = true;
+    EXPECT_EQ(probe->get_reserve_mem_size(state), baseline);
 }
 
 TEST_F(PartitionedHashJoinProbeOperatorTest, RecoverBuildBlocksFromDiskEmpty) {
