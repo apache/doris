@@ -140,7 +140,7 @@ class StatisticsCleanerTest {
     @Test
     void testDoDeleteEscapesStringLiterals() {
         StatisticsCleaner cleaner = new StatisticsCleaner();
-        String injectedId = "20--1-x') OR ('1'='1";
+        String injectedId = "20--1-x') OR ('1'='1${left}";
         List<String> executedSqls = new ArrayList<>();
         try (MockedStatic<StatisticsUtil> mockedUtil = Mockito.mockStatic(StatisticsUtil.class,
                 Mockito.CALLS_REAL_METHODS)) {

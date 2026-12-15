@@ -39,7 +39,6 @@ import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
-import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -242,7 +241,7 @@ public class StatisticsRepository {
         params.put("partitionCondition", partitionCondition);
         try {
             StatisticsUtil.execUpdate(
-                new StringSubstitutor(params).replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
+                    StatisticsUtil.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
@@ -254,14 +253,14 @@ public class StatisticsRepository {
         Map<String, String> params = new HashMap<>();
         String columnCondition = "";
         String partitionCondition = "";
-        if (colNames != null && !colNames.isEmpty()) {
+        if (colNames != null) {
             StringJoiner inPredicate = new StringJoiner(",");
             for (String colName : colNames) {
                 inPredicate.add("'" + StatisticsUtil.escapeSQL(colName) + "'");
             }
             columnCondition = String.format("AND %s IN (%s)", "col_id", inPredicate);
         }
-        if (partNames != null && !partNames.isEmpty()) {
+        if (partNames != null) {
             StringJoiner inPredicate = new StringJoiner(",");
             for (String partName : partNames) {
                 inPredicate.add("'" + StatisticsUtil.escapeSQL(partName) + "'");
@@ -269,8 +268,7 @@ public class StatisticsRepository {
             partitionCondition = String.format("AND %s IN (%s)", "part_name", inPredicate);
         }
         executeDropStatisticsByColumnAndPartitionSql(
-                columnCondition, partitionCondition, ctlId, dbId, tblId, params,
-                partNames == null || partNames.isEmpty());
+                columnCondition, partitionCondition, ctlId, dbId, tblId, params, partNames == null);
 
     }
 
@@ -283,10 +281,10 @@ public class StatisticsRepository {
         try {
             if (tableLevel) {
                 StatisticsUtil.execUpdate(
-                    new StringSubstitutor(params).replace(DELETE_TABLE_STATISTICS_BY_COLUMN_TEMPLATE));
+                        StatisticsUtil.replaceSqlTemplate(DELETE_TABLE_STATISTICS_BY_COLUMN_TEMPLATE, params));
             }
             StatisticsUtil.execUpdate(
-                new StringSubstitutor(params).replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
+                    StatisticsUtil.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
@@ -300,9 +298,9 @@ public class StatisticsRepository {
         params.put("partitionCondition", "");
         try {
             StatisticsUtil.execUpdate(
-                new StringSubstitutor(params).replace(DELETE_TABLE_STATISTICS_ALL_COLUMN_TEMPLATE));
+                    StatisticsUtil.replaceSqlTemplate(DELETE_TABLE_STATISTICS_ALL_COLUMN_TEMPLATE, params));
             StatisticsUtil.execUpdate(
-                new StringSubstitutor(params).replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
+                    StatisticsUtil.replaceSqlTemplate(DELETE_PARTITION_STATISTICS_TEMPLATE, params));
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
@@ -420,7 +418,7 @@ public class StatisticsRepository {
         params.put("limit", String.valueOf(limit));
         params.put("offset", String.valueOf(offset));
         String template = isTableStats ? FETCH_TABLE_STATS_FULL_NAME : FETCH_PARTITION_STATS_FULL_NAME;
-        return StatisticsUtil.execStatisticQuery(new StringSubstitutor(params).replace(template));
+        return StatisticsUtil.execStatisticQuery(StatisticsUtil.replaceSqlTemplate(template, params));
     }
 
     public static List<ResultRow> loadColStats(long ctlId, long dbId, long tableId, long idxId, String colName) {
@@ -428,8 +426,8 @@ public class StatisticsRepository {
         String id = constructId(tableId, idxId, colName);
         params.put("id", StatisticsUtil.escapeSQL(id));
         generateCtlDbIdParams(ctlId, dbId, params);
-        return StatisticsUtil.execStatisticQuery(new StringSubstitutor(params)
-                .replace(FETCH_COLUMN_STATISTIC_TEMPLATE));
+        return StatisticsUtil.execStatisticQuery(
+                StatisticsUtil.replaceSqlTemplate(FETCH_COLUMN_STATISTIC_TEMPLATE, params));
     }
 
     public static List<ResultRow> loadPartitionColumnStats(long ctlId, long dbId, long tableId, long idxId,
@@ -440,8 +438,8 @@ public class StatisticsRepository {
         params.put("indexId", String.valueOf(idxId));
         params.put("partName", partName);
         params.put("columnId", StatisticsUtil.escapeSQL(colName));
-        return StatisticsUtil.execStatisticQuery(new StringSubstitutor(params)
-            .replace(FETCH_PARTITION_STATISTIC_TEMPLATE));
+        return StatisticsUtil.execStatisticQuery(
+                StatisticsUtil.replaceSqlTemplate(FETCH_PARTITION_STATISTIC_TEMPLATE, params));
     }
 
     private static void generateCtlDbIdParams(long ctdId, long dbId, Map<String, String> params) {

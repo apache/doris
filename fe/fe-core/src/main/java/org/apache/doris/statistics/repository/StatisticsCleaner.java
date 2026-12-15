@@ -37,7 +37,6 @@ import org.apache.doris.statistics.util.StatisticsUtil;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -289,7 +288,7 @@ public class StatisticsCleaner extends MasterDaemon {
         Map<String, String> params = new HashMap<>();
         params.put("left", colName);
         params.put("right", right);
-        String sql = new StringSubstitutor(params).replace(deleteTemplate);
+        String sql = StatisticsUtil.replaceSqlTemplate(deleteTemplate, params);
         try {
             StatisticsUtil.execUpdate(sql);
         } catch (Exception e) {

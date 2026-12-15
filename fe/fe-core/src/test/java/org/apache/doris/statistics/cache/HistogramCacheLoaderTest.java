@@ -33,7 +33,7 @@ class HistogramCacheLoaderTest {
 
     @Test
     void testDoLoadEscapesColumnName() {
-        String injectedCol = "x') OR ('1'='1";
+        String injectedCol = "x') OR ('1'='1${tblId}";
         StatisticsCacheKey key = new StatisticsCacheKey(0L, 10L, 20L, -1L, injectedCol);
         HistogramCacheLoader loader = new HistogramCacheLoader();
 
