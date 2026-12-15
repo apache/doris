@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "common/thread_safety_annotations.h"
 #include "exec/operator/join_build_sink_operator.h"
 #include "exec/operator/operator.h"
@@ -123,6 +125,9 @@ public:
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
+
+    size_t get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
+                                     std::span<const int> key_ids = {}) const;
 
     [[nodiscard]] size_t get_memory_usage(RuntimeState* state) const;
 

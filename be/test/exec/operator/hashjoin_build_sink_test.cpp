@@ -27,6 +27,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <memory>
 #include <string>
 #include <variant>
@@ -35,12 +36,14 @@
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_helper.h"
@@ -113,6 +116,50 @@ public:
 private:
     const std::string _name = "asof_key";
 };
+
+TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAtBuildEos) {
+    auto* state = _helper.runtime_state.get();
+    const size_t rows = state->batch_size();
+    const size_t heads = hash_join_table_calc_bucket_size(rows) * sizeof(uint32_t);
+    for (const auto op :
+         {TJoinOp::INNER_JOIN, TJoinOp::ASOF_LEFT_INNER_JOIN, TJoinOp::ASOF_LEFT_OUTER_JOIN}) {
+        auto node = _helper.create_test_plan_node(op, {TPrimitiveType::INT}, {false}, {false});
+        auto [probe, sink] = _helper.create_operators(node);
+        auto shared = HashJoinSharedState::create_shared();
+        HashJoinBuildSinkLocalState local(sink.get(), state);
+        local._shared_state = shared.get();
+        EXPECT_EQ(local.get_reserve_mem_size(state, false), 0);
+        if (op == TJoinOp::INNER_JOIN) {
+            EXPECT_EQ(local.get_reserve_mem_size(state, true), heads + rows * sizeof(uint32_t));
+            continue;
+        }
+        auto time_expr =
+                std::make_shared<MockAsofBuildExpr>(std::make_shared<DataTypeDateTimeV2>());
+        sink->_asof_build_side_expr = std::make_shared<VExprContext>(time_expr);
+        EXPECT_GE(local.get_reserve_mem_size(state, true), heads + rows * 28);
+        local._should_build_hash_table = false;
+        EXPECT_EQ(local.get_reserve_mem_size(state, true), 0);
+    }
+}
+
+TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexSkipsOnlyTheMockRow) {
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN, {TPrimitiveType::INT},
+                                              {false}, {false});
+    auto [probe, sink] = _helper.create_operators(node);
+    sink->_build_expr_ctxs.push_back(std::make_shared<VExprContext>(
+            VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "region")));
+    sink->_asof_build_side_expr = std::make_shared<VExprContext>(
+            VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "time"));
+    constexpr size_t rows = 1U << 18;
+    std::vector<int32_t> keys(rows, 1000000000);
+    keys[0] = 0;
+    MutableBlock block(ColumnHelper::create_block<DataTypeInt32>(keys));
+    const auto materialized = sink->get_asof_reserve_mem_size(block, rows, std::array {0});
+    EXPECT_GE(materialized, rows * 28);
+    EXPECT_LT(materialized, rows * sizeof(AsofIndexGroup<uint64_t>));
+    // For a recovered partition, the zero is a real key and widens the range.
+    EXPECT_GT(sink->get_asof_reserve_mem_size(block, rows), materialized);
+}
 
 TEST_F(HashJoinBuildSinkTest, MaterializeAsofKeyWithoutEvaluatingMockRow) {
     for (const auto join_op : {TJoinOp::ASOF_LEFT_INNER_JOIN, TJoinOp::ASOF_LEFT_OUTER_JOIN}) {

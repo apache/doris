@@ -156,6 +156,27 @@ TEST(AsofDenseGroupingTest, EligibilityLimits) {
     EXPECT_FALSE(use_dense_asof_grouping(limit, limit + 1));
 }
 
+TEST(AsofIndexReservationTest, EntriesCoexistWithBothSearchArrays) {
+    constexpr size_t rows = 1U << 18;
+    using Group = AsofIndexGroup<uint64_t>;
+    EXPECT_EQ(estimate_asof_index_bytes<uint64_t>(0, 0, false), 0);
+    EXPECT_EQ(estimate_asof_index_bytes<uint64_t>(rows, 1, true),
+              sizeof(Group) + rows * (sizeof(Group::Entry) + sizeof(uint64_t) + sizeof(uint32_t)));
+    EXPECT_EQ(estimate_asof_index_bytes<uint32_t>(rows, 1, true),
+              sizeof(AsofIndexGroup<uint32_t>) +
+                      rows * (sizeof(AsofIndexGroup<uint32_t>::Entry) + 2 * sizeof(uint32_t)));
+}
+
+TEST(AsofIndexReservationTest, HashedGroupsGrowPastCapacity) {
+    // Appending a ninth key can leave both the eight- and sixteen-group
+    // buffers live while the group objects move to the larger allocation.
+    using Group = AsofIndexGroup<int64_t>;
+    const auto bytes = estimate_asof_index_bytes<int64_t>(9, 9, false);
+    EXPECT_GE(bytes, 24 * sizeof(Group) + 16 * 2 * sizeof(uint32_t) + 8 * sizeof(Group::Entry));
+    EXPECT_GT(bytes, estimate_asof_index_bytes<int64_t>(9, 1, false));
+    EXPECT_GT(estimate_asof_index_bytes<int64_t>(200000000, 1, true), UINT32_MAX);
+}
+
 TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) {
     // Pad to the counting threshold with NULL equality keys. Bucket 6 is
     // reserved for NULL, and 0 is the out-of-range probe bucket.

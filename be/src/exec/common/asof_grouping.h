@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -26,11 +28,35 @@
 
 namespace doris {
 
-inline bool use_dense_asof_grouping(size_t rows, uint32_t bucket_size) {
+inline bool use_dense_asof_grouping(size_t rows, size_t bucket_size) {
     // Amortize the counting pass and keep the bucket heads within 1 MiB.
     constexpr uint32_t MAX_BUCKETS = 1U << 18;
     constexpr size_t MIN_ROWS = 1U << 18;
     return rows >= MIN_ROWS && bucket_size <= MAX_BUCKETS;
+}
+
+// Reserve before insertion, when neither the number of distinct keys nor their
+// distribution is known. The retained size after finalize misses both peaks.
+template <typename IntType>
+size_t estimate_asof_index_bytes(size_t rows, size_t max_groups, bool dense) {
+    using Group = AsofIndexGroup<IntType>;
+    if (rows == 0) {
+        return 0;
+    }
+    // A hashed group also has a representative row and a link to the next group.
+    // Allow for vector doubling and the old group array during reallocation.
+    const size_t slots = std::bit_ceil(max_groups);
+    const size_t groups = slots * (sizeof(Group) + (dense ? 0 : 2 * sizeof(uint32_t)));
+    const size_t entries = rows * sizeof(typename Group::Entry);
+    const size_t search = rows * (sizeof(IntType) + sizeof(uint32_t));
+
+    // A growing entry vector can temporarily hold both its old and new storage.
+    // Only one vector grows at a time. Finalization instead keeps entries alive
+    // while allocating the time and row ID arrays (28 bytes/row for one dense
+    // DATETIMEV2 group). The bucket numbers are released before that phase.
+    const size_t growth = std::max(dense ? 0 : entries, slots / 2 * sizeof(Group));
+    const size_t grouping = rows * sizeof(uint32_t) + growth;
+    return groups + (dense ? entries : 2 * entries) + std::max(grouping, search);
 }
 
 // Skip the mock build row at 0. Bucket bucket_size holds NULL keys and the
