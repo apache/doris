@@ -72,6 +72,8 @@ public:
 
     void recycle_cached_data_on_drop(const std::vector<RowsetSharedPtr>& rowsets);
 
+    void vacuum_dropped_rowsets(const CountDownLatch& stop_latch);
+
     void vacuum_stale_rowsets(const CountDownLatch& stop_latch);
 
     // Return weak ptr of all cached tablets.
@@ -116,8 +118,6 @@ public:
     void put_tablet_for_UT(std::shared_ptr<CloudTablet> tablet);
 
 private:
-    void _vacuum_dropped_rowsets(const CountDownLatch& stop_latch);
-
     CloudStorageEngine& _engine;
 
     // Keep just the busy rowsets alive across tablet eviction. Duplicate DROP

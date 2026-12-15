@@ -177,7 +177,7 @@ void CloudTabletMgrTest::check_drop_caches(bool reload) {
     drop_tablet_callback(_engine, request);
     ASSERT_EQ(mgr.get_tablet_if_cached(id), nullptr);
     CountDownLatch stop_latch(1);
-    mgr.vacuum_stale_rowsets(stop_latch);
+    mgr.vacuum_dropped_rowsets(stop_latch);
     expect_drop_cache_entries(meta->rowset_id(), true);
 
     RowsetSharedPtr replacement;
@@ -185,7 +185,10 @@ void CloudTabletMgrTest::check_drop_caches(bool reload) {
         ASSERT_TRUE(load_drop_rowset(meta, replacement).ok());
     }
     reader.reset();
+    // A stale-only sweep must leave DROP cleanup to the separate background pass.
     mgr.vacuum_stale_rowsets(stop_latch);
+    expect_drop_cache_entries(meta->rowset_id(), true);
+    mgr.vacuum_dropped_rowsets(stop_latch);
     EXPECT_TRUE(old.expired());
     if (reload) {
         expect_drop_cache_entries(meta->rowset_id(), true);
