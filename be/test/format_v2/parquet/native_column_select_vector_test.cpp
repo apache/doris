@@ -15,8 +15,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -135,6 +137,70 @@ TEST(NativeColumnSelectVectorTest, ReusesSelectionForAnEmptyFilteredSlice) {
     EXPECT_EQ(selection.num_filtered(), 0);
     ColumnSelectVector::DataReadType type;
     EXPECT_EQ(selection.get_next_run<true>(&type), 0);
+}
+
+TEST(NativeColumnSelectVectorTest, PreservesNullBitsAcrossUnalignedFilterRuns) {
+    using namespace column_select_vector_test;
+    const std::vector<uint16_t> runs {31, 32, 33, 65, 16};
+    std::vector<uint8_t> bytes {1, 0};
+    std::vector<ReadType> expected;
+    NullMap expected_nulls {0};
+    bool is_null = false;
+    for (const auto length : runs) {
+        for (size_t i = 0; i < length; ++i) {
+            const bool keep = i % 3 != 1;
+            const uint8_t keep_byte = i % 2 == 0 ? 0x80 : 2;
+            bytes.push_back(keep ? keep_byte : 0);
+            if (keep) {
+                expected_nulls.push_back(is_null);
+                expected.push_back(is_null ? ColumnSelectVector::NULL_DATA
+                                           : ColumnSelectVector::CONTENT);
+            } else {
+                expected.push_back(is_null ? ColumnSelectVector::FILTERED_NULL
+                                           : ColumnSelectVector::FILTERED_CONTENT);
+            }
+        }
+        is_null = !is_null;
+    }
+    FilterMap filter;
+    ASSERT_TRUE(filter.init(bytes.data(), bytes.size(), false).ok());
+    ColumnSelectVector selection;
+    NullMap nulls {0};
+    ASSERT_TRUE(selection.init(runs, expected.size(), &nulls, &filter, filter_offset).ok());
+    EXPECT_EQ(selection.num_nulls(), 97);
+    EXPECT_EQ(selection.num_filtered(), expected.size() - (expected_nulls.size() - 1));
+    EXPECT_EQ(nulls, expected_nulls);
+    check_read_types(selection, expected);
+}
+
+TEST(NativeColumnSelectVectorTest, CompactsOverlappingGroupsWithinTheInputSpan) {
+    // 15 IDs always take the scalar path. On AVX-512F hosts 49 IDs cover overlapping
+    // full stores, an empty group and a scalar tail. Guard both ends of the unaligned span.
+    constexpr uint16_t sizes[] = {15, 16, 17, 49};
+    for (const uint16_t count : sizes) {
+        SCOPED_TRACE(count);
+        constexpr uint32_t guard = 0xdeadbeef;
+        std::vector<uint32_t> storage(count + 2, guard);
+        auto ids = std::span(storage).subspan(1, count);
+        std::vector<uint8_t> mask(count);
+        std::vector<uint32_t> expected;
+        for (size_t i = 0; i < count; ++i) {
+            ids[i] = static_cast<uint32_t>(i + 1);
+            mask[i] = i != 0 && (i < 32 || i >= 48);
+            if (mask[i]) {
+                expected.push_back(ids[i]);
+            }
+        }
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(mask.data(), count, false).ok());
+        ColumnSelectVector selection;
+        const std::vector<uint16_t> runs {count};
+        ASSERT_TRUE(selection.init(runs, count, nullptr, &filter, 0).ok());
+        ASSERT_EQ(selection.compact_non_null_indices(ids), expected.size());
+        EXPECT_TRUE(std::ranges::equal(expected, ids.first(expected.size())));
+        EXPECT_EQ(storage.front(), guard);
+        EXPECT_EQ(storage.back(), guard);
+    }
 }
 
 TEST(NativeColumnSelectVectorTest, CompactsNonNullDictionaryIdsInInputOrder) {

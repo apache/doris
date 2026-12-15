@@ -106,7 +106,8 @@ void prune_variant_residual_columns(const ParquetColumnSchema& schema,
 
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
-        const std::unordered_map<size_t, AdaptivePredicateStats>& stats);
+        const std::unordered_map<size_t, AdaptivePredicateStats>& stats,
+        bool dictionary_only = false);
 std::vector<size_t> adaptive_prefetch_prefix(
         const std::vector<size_t>& ordered_positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats,

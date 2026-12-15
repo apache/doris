@@ -558,22 +558,9 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                        ColumnSelectVector& select_vector,
                                        int64_t* materialization_time) {
     auto& selection = state.selection;
-    selection.ranges.clear();
-    selection.total_values = select_vector.num_values();
-    selection.selected_values = 0;
-
-    size_t cursor = 0;
-    ColumnSelectVector::DataReadType read_type;
-    while (const size_t run_length = select_vector.get_next_run<true>(&read_type)) {
-        DORIS_CHECK(read_type == ColumnSelectVector::CONTENT ||
-                    read_type == ColumnSelectVector::FILTERED_CONTENT);
-        if (read_type == ColumnSelectVector::CONTENT) {
-            selection.ranges.push_back({.first = cursor, .count = run_length});
-            selection.selected_values += run_length;
-        }
-        cursor += run_length;
-    }
-    DORIS_CHECK_EQ(cursor, selection.total_values);
+    // Without NULLs, the filter and physical values share coordinates. Reuse the
+    // decoder's range buffer and extract runs from mask words instead of visiting each row.
+    select_vector.consume_filtered_non_null_selection(selection);
     if (selection.selected_values == 0) {
         return decoder.skip_values(selection.total_values);
     }
@@ -2199,7 +2186,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
         }
     };
     if (select_vector.has_filter() && !has_nulls) {
-        selection = select_vector.consume_filtered_non_null_selection();
+        select_vector.consume_filtered_non_null_selection(selection);
     } else {
         if (select_vector.has_filter()) {
             build_selection.template operator()<true>();
@@ -2483,7 +2470,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
     if (num_nulls == 0) {
         if (num_selected == 0) {
             RETURN_IF_ERROR(_page_decoder->skip_values(num_values));
-        } else if (num_selected <= num_values / 16) {
+        } else if (num_selected <= num_values / SPARSE_DICTIONARY_RATIO) {
             // A short survivor run should not require a full-page ID allocation. The range
             // decoder still validates the IDs in the skipped gaps.
             SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
