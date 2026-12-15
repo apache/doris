@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.hms;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
+
 import org.apache.hadoop.hive.common.StatsSetupConst;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.DataOperationType;
@@ -139,17 +141,7 @@ public class ThriftHmsClientWriteAcidTest {
         RecordingClient fake = new RecordingClient().stub("add_partitions", 0);
         ThriftHmsClient client = newClient(fake);
 
-        List<HmsPartitionWithStatistics> many = new ArrayList<>();
-        for (int i = 0; i < 45; i++) {
-            many.add(HmsPartitionWithStatistics.builder()
-                    .partitionValues(Collections.singletonList("p" + i))
-                    .columns(Collections.emptyList())
-                    .parameters(new HashMap<>())
-                    .statistics(HmsPartitionStatistics.EMPTY)
-                    .build());
-        }
-
-        client.addPartitions("db", "t", many);
+        client.addPartitions("db", "t", partitions(45));
 
         // 3 chunks (20 + 20 + 5), and — the load-bearing contract — no partition is lost or
         // duplicated across the chunk boundaries: the union of forwarded partitions is exactly p0..p44.
@@ -174,6 +166,48 @@ public class ThriftHmsClientWriteAcidTest {
             expected.add("p" + i);
         }
         Assertions.assertEquals(expected, new HashSet<>(forwarded));
+    }
+
+    @Test
+    void cachedAddReportsOnlySubmittedBatchesOnFailure() {
+        AtomicInteger calls = new AtomicInteger();
+        RecordingClient fake = new RecordingClient().answer("add_partitions", args -> {
+            if (calls.incrementAndGet() == 2) {
+                throw new IOException("lost batch response");
+            }
+            return ((List<?>) args[0]).size();
+        });
+        HmsClient client = new CachingHmsClient(CatalogMetaCache.unmanaged(), newClient(fake), Collections.emptyMap());
+        HmsClient.AddPartitionsProgress progress = new HmsClient.AddPartitionsProgress();
+        Assertions.assertThrows(HmsClientException.class,
+                () -> client.addPartitions("db", "t", partitions(41), progress));
+        Assertions.assertEquals(2, calls.get());
+        Assertions.assertEquals(20, progress.getConfirmedCount());
+        Assertions.assertEquals(40, progress.getSubmittedCount());
+    }
+
+    @Test
+    void addDoesNotReportSubmissionsBeforeBorrowingClient() throws IOException {
+        ThriftHmsClient client = newClient(new RecordingClient());
+        client.close();
+        HmsClient.AddPartitionsProgress progress = new HmsClient.AddPartitionsProgress();
+        Assertions.assertThrows(HmsClientException.class,
+                () -> client.addPartitions("db", "t", partitions(21), progress));
+        Assertions.assertEquals(0, progress.getSubmittedCount());
+        Assertions.assertEquals(0, progress.getConfirmedCount());
+    }
+
+    private static List<HmsPartitionWithStatistics> partitions(int count) {
+        List<HmsPartitionWithStatistics> many = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            many.add(HmsPartitionWithStatistics.builder()
+                    .partitionValues(Collections.singletonList("p" + i))
+                    .columns(Collections.emptyList())
+                    .parameters(new HashMap<>())
+                    .statistics(HmsPartitionStatistics.EMPTY)
+                    .build());
+        }
+        return many;
     }
 
     // ---- table / partition statistics -----------------------------------------------------------

@@ -20,9 +20,12 @@ package org.apache.doris.filesystem.hdfs;
 import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.capability.ExclusiveDirectoryRename;
 
 import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.Options;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.hdfs.DistributedFileSystem;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
@@ -309,6 +312,48 @@ class DFSFileSystemTest {
     // ------------------------------------------------------------------
     // renameDirectory() — Finding #7
     // ------------------------------------------------------------------
+
+    @Test
+    void exclusiveRenameRequiresNativeHdfs() throws Exception {
+        try (DFSFileSystem fs = new DFSFileSystem(new HashMap<>())) {
+            injectHadoopFs(fs, "native", new DistributedFileSystem());
+            injectHadoopFs(fs, "other", Mockito.mock(org.apache.hadoop.fs.FileSystem.class));
+            ExclusiveDirectoryRename rename = fs.requireCapability(ExclusiveDirectoryRename.class);
+            Location src = Location.of("hdfs://native/stage/dt=a");
+            Assertions.assertTrue(rename.supportsExclusiveRename(src));
+            Assertions.assertFalse(rename.supportsExclusiveRename(Location.of("viewfs://native/stage")));
+            Assertions.assertFalse(rename.supportsExclusiveRename(Location.of("hdfs://other/stage")));
+            Assertions.assertThrows(IOException.class,
+                    () -> rename.renameDirectoryExclusive(src, Location.of("hdfs://other/dt=a")));
+            Assertions.assertThrows(IOException.class,
+                    () -> rename.renameDirectoryExclusive(src, Location.of("viewfs://native/dt=a")));
+        }
+    }
+
+    @Test
+    void exclusiveRenameDoesNotFallBackOnConflict() throws Exception {
+        // Mockito's subclass stands in for the concrete HDFS client selected by the provider.
+        try (DFSFileSystem fs = new DFSFileSystem(new HashMap<>()) {
+            @Override
+            public boolean supportsExclusiveRename(Location source) {
+                return true;
+            }
+        }) {
+            DistributedFileSystem hdfs = Mockito.mock(DistributedFileSystem.class);
+            injectHadoopFs(fs, "nn", hdfs);
+            Path src = new Path("hdfs://nn/stage/dt=b");
+            Path dst = new Path("hdfs://nn/table/year=2026/dt=b");
+            Mockito.when(hdfs.mkdirs(dst.getParent())).thenReturn(true);
+            Mockito.doThrow(new org.apache.hadoop.fs.FileAlreadyExistsException("occupied"))
+                    .when(hdfs).rename(src, dst, Options.Rename.NONE);
+            Assertions.assertThrows(IOException.class, () -> fs.renameDirectoryExclusive(
+                    Location.of(src.toString()), Location.of(dst.toString())));
+            Mockito.verify(hdfs).mkdirs(dst.getParent());
+            Mockito.verify(hdfs).rename(src, dst, Options.Rename.NONE);
+            Mockito.verify(hdfs, Mockito.never()).rename(src, dst);
+            Mockito.verify(hdfs, Mockito.never()).exists(dst);
+        }
+    }
 
     @Test
     void renameDirectory_failsFastOnCrossAuthority() throws Exception {
