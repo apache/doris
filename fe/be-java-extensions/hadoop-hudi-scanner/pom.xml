@@ -101,18 +101,10 @@ under the License.
             </exclusions>
         </dependency>
 
-        <dependency>
-            <groupId>org.apache.hudi</groupId>
-            <artifactId>hudi-io</artifactId>
-            <version>${hudi.version}</version>
-            <!-- Merged into hive-apache-shade below, and must not arrive a second time. -->
-            <exclusions>
-                <exclusion>
-                    <groupId>org.apache.hive</groupId>
-                    <artifactId>hive-storage-api</artifactId>
-                </exclusion>
-            </exclusions>
-        </dependency>
+        <!-- Hudi 1.1's hudi-common brings hudi-io with the shaded classifier. Do not also
+             declare the unshaded hudi-io here: both artifacts carry the same
+             org.apache.hudi.io classes, and a plugin directory holding the same class twice
+             is rejected by check_plugin_layout.py. -->
 
         <dependency>
             <groupId>org.apache.hudi</groupId>
