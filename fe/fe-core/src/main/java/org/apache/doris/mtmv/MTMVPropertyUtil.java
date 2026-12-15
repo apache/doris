@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ListPartitionInfo;
 import org.apache.doris.catalog.ListPartitionItem;
@@ -26,11 +27,13 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateRoutineLoadInfo;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
@@ -162,17 +165,67 @@ public class MTMVPropertyUtil {
         }
     }
 
+    public static void analyzeComputeGroup(UserIdentity owner, String value) {
+        if (StringUtils.isEmpty(value)) {
+            return;
+        }
+        try {
+            ComputeGroupBindingUtil.validateDeclaredComputeGroup(owner, value);
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+    }
+
     private static void analyzeWorkloadGroup(String value) {
         if (StringUtils.isEmpty(value)) {
             return;
         }
-        if (!StringUtils.isEmpty(value) && !Env.getCurrentEnv().getAccessManager()
-                .checkWorkloadGroupPriv(ConnectContext.get(), value, PrivPredicate.USAGE)) {
+        ConnectContext ctx = ConnectContext.get();
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkWorkloadGroupPriv(ctx, value, PrivPredicate.USAGE)) {
             String message = String
                     .format("Access denied; you need (at least one of) "
                                     + "the %s privilege(s) to use workload group '%s'.",
                             "USAGE/ADMIN", value);
             throw new AnalysisException(message);
+        }
+    }
+
+    public static void analyzeWorkloadGroup(UserIdentity owner, String value) {
+        if (StringUtils.isEmpty(value)) {
+            return;
+        }
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkWorkloadGroupPriv(owner, value, PrivPredicate.USAGE)) {
+            String message = String
+                    .format("Access denied; you need (at least one of) "
+                                    + "the %s privilege(s) to use workload group '%s'.",
+                            "USAGE/ADMIN", value);
+            throw new AnalysisException(message);
+        }
+    }
+
+    /**
+     * Validates the resulting {@code (compute_group, workload_group)} pair for an MV owner during
+     * ALTER. Checks compute group existence/USAGE and workload group USAGE against {@code owner},
+     * and in cloud mode checks workload group existence inside {@code effectiveComputeGroup} when
+     * both are specified.
+     */
+    public static void validateResourceBindingForOwner(UserIdentity owner, String effectiveComputeGroup,
+            String effectiveWorkloadGroup, boolean validateComputeGroup) {
+        if (validateComputeGroup && !StringUtils.isEmpty(effectiveComputeGroup)) {
+            analyzeComputeGroup(owner, effectiveComputeGroup);
+        }
+        if (StringUtils.isEmpty(effectiveWorkloadGroup)) {
+            return;
+        }
+        analyzeWorkloadGroup(owner, effectiveWorkloadGroup);
+        if (Config.isCloudMode() && !StringUtils.isEmpty(effectiveComputeGroup)) {
+            try {
+                CreateRoutineLoadInfo.checkWorkloadGroup(owner, effectiveWorkloadGroup, effectiveComputeGroup);
+            } catch (UserException e) {
+                throw new AnalysisException(e.getMessage(), e);
+            }
         }
     }
 

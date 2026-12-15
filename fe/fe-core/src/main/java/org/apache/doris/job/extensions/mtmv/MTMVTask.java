@@ -377,6 +377,11 @@ public class MTMVTask extends AbstractTask {
         if (LOG.isDebugEnabled()) {
             LOG.debug("mtmv task run, taskId: {}", super.getTaskId());
         }
+        try {
+            MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
+        } catch (UserException e) {
+            throw new JobException(e.getMessage(), e);
+        }
         mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
         ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
                 MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
@@ -1899,10 +1904,8 @@ public class MTMVTask extends AbstractTask {
      * privileges revoked while the MV exists, and without this the refresh would fail later with an
      * unrelated message.
      *
-     * <p>The identity used here is whatever the refresh actually runs as, which today is the
-     * hardcoded {@code admin} (see {@link MTMVPlanUtil#createBasicMvContext}). That makes the
-     * privilege half of the check always pass; the existence half is what has teeth right now. Once
-     * an MV carries a real owner, passing that owner here is the only change needed.
+     * <p>The identity used here is the MV owner that the refresh actually runs as
+     * (see {@link MTMVPlanUtil#createMTMVContext}).
      */
     private void checkComputeGroupBeforeTask(ConnectContext ctx, Optional<String> declaredComputeGroup)
             throws UserException {

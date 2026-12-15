@@ -258,12 +258,19 @@ public class InsertOverwriteTableCommand extends Command
                 InternalDatabaseUtil
                         .checkDatabase(((OlapTable) targetTable).getQualifiedDbName(), ConnectContext.get());
                 // check auth
+                ConnectContext currentCtx = ConnectContext.get();
+                boolean isInternalMvRefresh = targetTable instanceof MTMV
+                        && currentCtx != null
+                        && currentCtx.getState().isInternal()
+                        && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+                PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), targetTable.getDatabase().getCatalog().getName(),
+                        .checkTblPriv(currentCtx, targetTable.getDatabase().getCatalog().getName(),
                                 ((OlapTable) targetTable).getQualifiedDbName(),
-                                targetTable.getName(), PrivPredicate.LOAD)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                            ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                                targetTable.getName(), requiredPriv)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
+                            isInternalMvRefresh ? "CREATE" : "LOAD",
+                            currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
                             ((OlapTable) targetTable).getQualifiedDbName() + ": " + targetTable.getName());
                 }
             }

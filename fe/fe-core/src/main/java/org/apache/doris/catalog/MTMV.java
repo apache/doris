@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.analysis.PartitionKeyDesc;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.OlapTableFactory.MTMVParams;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
@@ -140,6 +141,8 @@ public class MTMV extends OlapTable {
     private long schemaChangeVersion;
     @SerializedName(value = "sv")
     private Map<String, String> sessionVariables;
+    @SerializedName(value = "own")
+    private UserIdentity owner;
 
     // For deserialization
     public MTMV() {
@@ -169,6 +172,7 @@ public class MTMV extends OlapTable {
         this.ivmInfo.setEnableIvm(params.enableIvm);
         this.envInfo = new EnvInfo(-1L, -1L);
         this.sessionVariables = params.sessionVariables;
+        this.owner = params.owner != null ? params.owner : UserIdentity.ADMIN;
         mvRwLock = new ReentrantReadWriteLock(true);
     }
 
@@ -188,6 +192,10 @@ public class MTMV extends OlapTable {
 
     public String getQuerySql() {
         return querySql;
+    }
+
+    public UserIdentity getOwner() {
+        return owner != null ? owner : UserIdentity.ADMIN;
     }
 
     public MTMVStatus getStatus() {
@@ -523,6 +531,20 @@ public class MTMV extends OlapTable {
         writeMvLock();
         try {
             Map<String, String> mvProperties = alterMTMV.getMvProperties();
+            if (!isReplay) {
+                boolean changesCg = mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP);
+                boolean changesWg = mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP);
+                if (changesCg || changesWg) {
+                    String effectiveCg = changesCg
+                            ? mvProperties.get(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP)
+                            : this.mvProperties.get(PropertyAnalyzer.PROPERTIES_COMPUTE_GROUP);
+                    String effectiveWg = changesWg
+                            ? mvProperties.get(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP)
+                            : this.mvProperties.get(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP);
+                    MTMVPropertyUtil.validateResourceBindingForOwner(
+                            getOwner(), effectiveCg, effectiveWg, changesCg);
+                }
+            }
             // Read the old values before the properties are applied, and unconditionally: a property that is
             // not part of this ALTER has to be compared against the value the MV actually holds. Reading it
             // only when its key is present would compare an empty default against the real value, report a
@@ -1709,8 +1731,13 @@ public class MTMV extends OlapTable {
 
     protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
             boolean addSessionVarGuard) {
+        ConnectContext cacheCtx = MTMVPlanUtil.createMTMVContext(
+                this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE);
+        if (Config.isCloudMode()) {
+            getComputeGroup().ifPresent(cacheCtx::setCloudCluster);
+        }
         return MTMVCache.from(this.getQuerySql(),
-                MTMVPlanUtil.createMTMVContext(this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE),
+                cacheCtx,
                 true, needLock, currentContext, addSessionVarGuard);
     }
 
@@ -1935,6 +1962,11 @@ public class MTMV extends OlapTable {
         super.gsonPostProcess();
         if (sessionVariables == null) {
             sessionVariables = Maps.newHashMap();
+        }
+        if (owner == null) {
+            owner = UserIdentity.ADMIN;
+        } else {
+            owner.setIsAnalyzed();
         }
         if (ivmInfo == null) {
             // Created with the MV as well; this covers an image that carries the member as null.

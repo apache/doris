@@ -158,11 +158,24 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             return RelatedPolicy.NO_POLICY;
         }
         TableIf table = getPolicyTable(logicalPlan);
-        Optional<Map<TableIf, Set<Expression>>> mvRefreshPredicates = cascadesContext.getStatementContext()
-                .getMvRefreshPredicates();
-        if (mvRefreshPredicates.isPresent()) {
-            return findPolicyByMvRefresh(mvRefreshPredicates.get(), table);
+        Optional<Expression> mvRefreshFilter = cascadesContext.getStatementContext()
+                .getMvRefreshPredicates()
+                .filter(predicates -> predicates.containsKey(table))
+                .map(predicates -> ExpressionUtils.or(predicates.get(table)));
+        RelatedPolicy userPolicy = findUserPolicy(
+                logicalPlan, table, cascadesContext, statementContext, validatedPolicy);
+        if (!mvRefreshFilter.isPresent()) {
+            return userPolicy;
         }
+        Expression combinedFilter = userPolicy.rowPolicyFilter
+                .map(policyFilter -> ExpressionUtils.and(mvRefreshFilter.get(), policyFilter))
+                .orElseGet(mvRefreshFilter::get);
+        return new RelatedPolicy(Optional.of(combinedFilter), userPolicy.dataMaskProjects);
+    }
+
+    private RelatedPolicy findUserPolicy(LogicalPlan logicalPlan, TableIf table,
+            CascadesContext cascadesContext, StatementContext statementContext,
+            DataPolicyContext validatedPolicy) {
         ConnectContext connectContext = cascadesContext.getConnectContext();
         AccessControllerManager accessManager = connectContext.getEnv().getAccessManager();
         UserIdentity currentUserIdentity = connectContext.getCurrentUserIdentity();
@@ -281,14 +294,6 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             table = ((OlapTableWrapper) table).getOriginTable();
         }
         return table;
-    }
-
-    private RelatedPolicy findPolicyByMvRefresh(Map<TableIf, Set<Expression>> mvRefreshPredicates,
-            TableIf table) {
-        if (mvRefreshPredicates.containsKey(table)) {
-            return new RelatedPolicy(Optional.of(ExpressionUtils.or(mvRefreshPredicates.get(table))), Optional.empty());
-        }
-        return RelatedPolicy.NO_POLICY;
     }
 
     private Expression mergeRowPolicy(List<RowFilterSpec> policies, NereidsParser nereidsParser) {
