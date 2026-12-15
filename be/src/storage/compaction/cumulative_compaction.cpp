@@ -238,7 +238,15 @@ Status CumulativeCompaction::pick_rowsets_to_compact() {
             int64_t interval_threshold = config::pick_rowset_to_compact_interval_sec * 1000;
             int64_t cumu_interval = now - last_cumu;
             int64_t base_interval = now - last_base;
-            if (cumu_interval > interval_threshold && base_interval > interval_threshold) {
+            bool idle_interval_elapsed =
+                    cumu_interval > interval_threshold && base_interval > interval_threshold;
+            DBUG_EXECUTE_IF(
+                    "CumulativeCompaction::pick_rowsets_to_compact.idle_interval_elapsed", {
+                        if (dp->param<int64_t>("tablet_id", -1) == tablet()->tablet_id()) {
+                            idle_interval_elapsed = true;
+                        }
+                    });
+            if (idle_interval_elapsed) {
                 // before increasing cumulative point, we should make sure all rowsets are non-overlapping.
                 // if at least one rowset is overlapping, we should compact them first.
                 for (auto& rs : candidate_rowsets) {
@@ -248,8 +256,16 @@ Status CumulativeCompaction::pick_rowsets_to_compact() {
                     }
                 }
 
-                // all candidate rowsets are non-overlapping, increase the cumulative point
-                tablet()->set_cumulative_layer_point(candidate_rowsets.back()->start_version() + 1);
+                // all candidate rowsets are non-overlapping, increase the cumulative point.
+                // The cumulative point is monotonic: bump it only when the new point is
+                // larger. A changelog tablet's candidates are not filtered by the point
+                // (see pick_candidate_rowsets_to_changelog_compaction), so the last
+                // candidate can start below the current point, and set_cumulative_layer_point
+                // would abort the BE process on a decrease.
+                int64_t new_point = candidate_rowsets.back()->start_version() + 1;
+                if (new_point > tablet()->cumulative_layer_point()) {
+                    tablet()->set_cumulative_layer_point(new_point);
+                }
             }
         } else {
             // init the compaction success time for first time
