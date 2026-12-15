@@ -227,7 +227,8 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
         probe("${c}_spark_only_desc", "DESC ${v}.dialect_spark_only", null)
         probe("${c}_drift", "SELECT * FROM ${v}.dialect_drift",
                 k.m ? "returns VARCHAR(5), which does not widen to its declared type INT" : null)
-        probe("${c}_nested", "SELECT * FROM ${c}.${nestedDb}.dialect_nested", k.m ? null : "does not exist")
+        probe("${c}_nested", "SELECT * FROM ${c}.${nestedDb}.dialect_nested",
+                k.m ? null : "Unknown column 'declared_col'")
         if (k.m) {
             // Without dialect mode a view that reads itself still recurses as it always did, so it is not probed.
             probe("${c}_cycle", "SELECT * FROM ${v}.dialect_cycle", "Circular external view reference")
@@ -352,12 +353,12 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
     order_qt_rest_widen_after "SELECT * FROM ${restOn}.${viewDb}.dialect_widen"
     order_qt_rest_widen_added_col "SELECT added_col FROM ${restOn}.${viewDb}.dialect_widen"
 
-    // A dialect-mode view that reads a view of a catalog without dialect mode: the inner view's names resolve in
-    // its own catalog and database, here a namespace the outer view's saved namespace does not contain.
+    // The inner view uses its own saved namespace for legacy_inner_src, even with dialect mode off.
+    // The outer view's saved namespace does not contain that source.
     restView("legacy_inner_src", [sqlRepresentation("spark", "SELECT CAST(9 AS INT) AS spark_value")],
             [namespace: nestedDb, schema: schemaOf("spark_value")])
     restView("legacy_inner", [sqlRepresentation("spark", "SELECT spark_value FROM legacy_inner_src")],
-            [namespace: nestedDb, schema: schemaOf("spark_value")])
+            [namespace: nestedDb, schema: schemaOf("spark_value"), version: ["default-namespace": [nestedDb]]])
     restView("dialect_to_legacy",
             [sqlRepresentation("doris", "SELECT spark_value FROM off_cat.${nestedDb}.legacy_inner")],
             [schema: schemaOf("spark_value")])

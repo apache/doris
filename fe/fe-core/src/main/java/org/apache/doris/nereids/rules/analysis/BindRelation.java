@@ -46,6 +46,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalView;
@@ -1064,7 +1065,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         try {
             if (view.legacyDefinition() != null) {
                 return parseAndAnalyzeExternalView(table, currentCatalog,
-                        table.getDatabase().getFullName(), selection.sql(), context);
+                        table.getDatabase().getFullName(), view.legacyDefinition(), context);
             }
             Plan body = parseAndAnalyzeView(table, selection.sql(), context, true);
             List<Column> columns = ConnectorColumnConverter.convertColumns(view.columns());
@@ -1077,8 +1078,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
     }
 
     /**
-     * Analyzes a view of a catalog without view metadata from its stored definition, in the catalog and database
-     * that hold it. Met inside an external view expansion, it joins the expansion path under the identity the table
+     * Analyzes a view of a catalog without view metadata from its stored definition.
+     * Met inside an external view expansion, it joins the expansion path under the identity the table
      * collection gives it ({@link CollectRelation#parseAndCollectFromConnectorView}), so that a cycle through such
      * views fails as a cycle instead of recursing. Read on its own, it keeps the original path, which has no cycle
      * check and reads no view metadata for an identity.
@@ -1087,15 +1088,16 @@ public class BindRelation extends OneAnalysisRuleFactory {
         String catalog = table.getCatalog().getName();
         String database = table.getDatabase().getFullName();
         StatementContext statement = context.getStatementContext();
+        ConnectorViewMetadata view = table.getViewMetadata();
         if (!statement.inExternalViewExpansion()) {
-            return parseAndAnalyzeExternalView(table, catalog, database, table.getViewText(), context);
+            return parseAndAnalyzeExternalView(table, catalog, database, view.legacyDefinition(), context);
         }
-        String identity = connectorViewIdentity(table, table.getViewMetadata());
+        String identity = connectorViewIdentity(table, view);
         if (!statement.enterExternalView(identity)) {
             throw new AnalysisException("Circular external view reference: " + qualifiedConnectorViewName(table));
         }
         try {
-            return parseAndAnalyzeExternalView(table, catalog, database, table.getViewText(), context);
+            return parseAndAnalyzeExternalView(table, catalog, database, view.legacyDefinition(), context);
         } finally {
             statement.leaveExternalView(identity);
         }
@@ -1186,14 +1188,15 @@ public class BindRelation extends OneAnalysisRuleFactory {
 
     private Plan parseAndAnalyzeExternalView(
             ExternalTable table, String externalCatalog, String externalDb,
-            String ddlSql, CascadesContext cascadesContext) {
+            ConnectorViewDefinition definition, CascadesContext cascadesContext) {
+        String ddlSql = definition.getSql();
         ConnectContext ctx = cascadesContext.getConnectContext();
         NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
         String convertedSql = SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable());
-        // The names in this view resolve in its own catalog and database, also when it is read from the body of a
-        // view whose names resolve in a saved namespace.
+        // Only bare table names use the saved database. Functions still resolve in the owning database.
         StatementContext statement = cascadesContext.getStatementContext();
-        Function<List<String>, List<String>> previousQualifier = statement.exchangeExternalViewQualifier(null);
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeStoredViewQualifier(
+                table, definition);
         // change catalog and db to external catalog and db,
         // so that we can parse and analyze the view sql in external context.
         try {

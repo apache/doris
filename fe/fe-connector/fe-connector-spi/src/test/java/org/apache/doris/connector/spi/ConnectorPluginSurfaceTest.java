@@ -95,8 +95,14 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 49 adds ConnectorCapability#SUPPORTS_NESTED_VARBINARY_TYPES after API 48 versioned view metadata.
-        Assertions.assertEquals("49.0", version.getProperty("api.version"));
+        // Major 50 adds the saved database to stored view definitions.
+        Assertions.assertEquals("50.0", version.getProperty("api.version"));
+    }
+
+    @Test
+    public void connectorViewDefinitionKeepsBothPublicConstructors() throws NoSuchMethodException {
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class);
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class, String.class);
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */

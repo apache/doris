@@ -1097,8 +1097,8 @@ public class PluginDrivenExternalTableTest {
 
     @Test
     public void getViewTextReturnsConnectorViewSqlForVerbatimNames() {
-        // WHY: BindRelation's plugin view arm (and SHOW CREATE) take the view body from getViewText(); it must
-        // surface the connector's view SQL (NOT the dialect) for the table's REMOTE (db, view) pair. MUTATION:
+        // SHOW CREATE reads SQL through getViewText(). BindRelation uses the full stored definition.
+        // The SQL wrapper must use the table's remote database and view names. MUTATION:
         // returning getDialect() instead of getSql() -> body becomes "spark" -> red; passing wrong db/view
         // names -> the eq-stub misses -> null -> NPE -> red.
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
