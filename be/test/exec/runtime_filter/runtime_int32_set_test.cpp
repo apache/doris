@@ -129,6 +129,69 @@ TEST(RuntimeInt32SetTest, CachesDensityRejectionWithinSpanCap) {
     EXPECT_EQ(probe(set, values, input), expected);
 }
 
+TEST(RuntimeInt32SetTest, UsesBoundedBitmapForSparseInt32Keys) {
+    RuntimeInt32Set set(false);
+    constexpr int32_t first = -600000;
+    constexpr int32_t stride = 1200;
+    constexpr int32_t key_count = 1001;
+    for (int32_t i = 0; i < key_count; ++i) {
+        const int32_t key = first + i * stride;
+        set.insert(&key);
+    }
+    std::array<int32_t, 4096> values;
+    std::array<uint8_t, 4096> input;
+    std::array<uint8_t, 4096> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        values[row] = first + static_cast<int32_t>(row % key_count) * stride +
+                      static_cast<int32_t>(row % 2);
+        input[row] = row % 7 == 0 ? 0 : 0xFF;
+        expected[row] = (input[row] & 1) && row % 2 == 0;
+    }
+    EXPECT_EQ(probe(set, values, input), expected);
+    ASSERT_TRUE(set._bitmap.words);
+    EXPECT_EQ(set._bitmap.span, 1200001U);
+    EXPECT_EQ(probe(set, std::array<int32_t, 4> {-600001, -600000, 600000, 600001}, {1, 1, 1, 1}),
+              (std::array<uint8_t, 4> {0, 1, 1, 0}));
+}
+
+TEST(RuntimeInt32SetTest, FullProbeBatchCanIndexMoreKeysThanRows) {
+    RuntimeInt32Set set(false);
+    for (int32_t key = 0; key < 32000; ++key) {
+        const int32_t value = key * 25;
+        set.insert(&value);
+    }
+    EXPECT_EQ(probe(set, std::array<int32_t, 1> {25}, {1}), (std::array<uint8_t, 1> {1}));
+    EXPECT_FALSE(set._bitmap_ready.load());
+
+    std::array<int32_t, 4096> values;
+    std::array<uint8_t, 4096> input;
+    std::array<uint8_t, 4096> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        values[row] = static_cast<int32_t>(row);
+        input[row] = 1;
+        expected[row] = row % 25 == 0;
+    }
+    EXPECT_EQ(probe(set, values, input), expected);
+    EXPECT_TRUE(set._bitmap.words);
+}
+
+TEST(RuntimeInt32SetTest, RepeatedShortProbeSpansCanBuildBitmap) {
+    RuntimeInt32Set set(false);
+    for (int32_t key = 0; key < 8000; ++key) {
+        const int32_t value = key * 3;
+        set.insert(&value);
+    }
+    const std::array<int32_t, 4> values {0, 1, 3, 4};
+    const std::array<uint8_t, 4> input {1, 1, 1, 1};
+    const std::array<uint8_t, 4> expected {1, 0, 1, 0};
+    for (size_t i = 0; i < 1023; ++i) {
+        ASSERT_EQ(probe(set, values, input), expected);
+    }
+    EXPECT_FALSE(set._bitmap_ready.load());
+    EXPECT_EQ(probe(set, values, input), expected);
+    EXPECT_TRUE(set._bitmap.words);
+}
+
 TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
     auto set = std::make_shared<RuntimeInt32Set>(false);
     std::array<int32_t, 64> values;
@@ -366,6 +429,39 @@ TEST(RuntimeInt64SetTest, DenseSignedBoundaryAndFullRangeFallback) {
     probe(set, large_probe, mask);
     EXPECT_FALSE(set._bitmap.words);
     EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 6> {1, 0, 1, 0, 0, 1}));
+}
+
+TEST(RuntimeInt64SetTest, WrapperAccumulatesShortProbesAcrossZeroAndResetsOnClear) {
+    const RuntimeFilterParams params {.filter_type = RuntimeFilterType::IN_FILTER,
+                                      .column_return_type = TYPE_BIGINT,
+                                      .max_in_num = 64};
+    RuntimeFilterWrapper wrapper(&params);
+    auto keys = ColumnInt64::create();
+    for (int64_t key = -64; key < 64; key += 2) {
+        keys->insert_value(key);
+    }
+    ASSERT_TRUE(wrapper.insert(std::move(keys), 0).ok());
+    auto set = std::dynamic_pointer_cast<RuntimeInt64Set>(wrapper.hybrid_set());
+    ASSERT_NE(set, nullptr);
+    // The last key has the same low 32 bits as a member. Truncation would produce a false hit.
+    const std::array<int64_t, 8> values {-65, -64, -2, 0, 1, 62, 64, int64_t {1} << 32};
+    const std::array<uint8_t, 8> input {1, 1, 0, 0xff, 1, 1, 1, 1};
+    const std::array<uint8_t, 8> expected {0, 1, 0, 1, 0, 1, 0, 0};
+    for (int i = 0; i < 7; ++i) {
+        ASSERT_EQ(probe(*set, values, input), expected);
+    }
+    EXPECT_FALSE(set->_bitmap_ready.load());
+    set->clear();
+    for (int64_t key = -64; key < 64; key += 2) {
+        set->insert(&key);
+    }
+    for (int i = 0; i < 7; ++i) {
+        ASSERT_EQ(probe(*set, values, input), expected);
+    }
+    EXPECT_FALSE(set->_bitmap_ready.load());
+    EXPECT_EQ(probe(*set, values, input), expected);
+    ASSERT_TRUE(set->_bitmap.words);
+    EXPECT_EQ(probe(*set, values, input), expected);
 }
 
 TEST(RuntimeInt32SetTest, ConcurrentFirstProbe) {

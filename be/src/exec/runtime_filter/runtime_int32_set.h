@@ -21,9 +21,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <type_traits>
-#include <vector>
+#include <utility>
 
 #include "common/exception.h"
 #include "core/allocator.h"
@@ -59,21 +60,27 @@ public:
 
     void clear() override {
         _invalidate_bitmap();
-        _bitmap = Bitmap {};
+        _short_probe_rows.store(0, std::memory_order_relaxed);
         Base::clear();
     }
 
     void find_batch_raw_fixed(
             const uint8_t* values, size_t rows, size_t value_width,
             uint8_t* matches) const override { // NOLINT(readability-non-const-parameter)
-        const auto keys = this->size();
+        const size_t keys = this->size();
         if (rows == 0 || value_width != sizeof(Key) || keys < 64) {
             Base::find_batch_raw_fixed(values, rows, value_width, matches);
             return;
         }
         if (!_bitmap_ready.load(std::memory_order_acquire)) {
-            // Small first probes should not pay to build an optional index.
-            if (rows < keys) {
+            // Selective readers probe several small spans. Count their rows together so that
+            // fragmentation cannot leave a frequently used set on the hash path for the whole scan.
+            // One full 4096-row batch also qualifies when the build set is larger than a batch.
+            // The relaxed counter only selects a build attempt. _bitmap_ready publishes the data.
+            const size_t build_after_rows = std::min<size_t>(keys, 4096);
+            if (rows < build_after_rows &&
+                _short_probe_rows.fetch_add(rows, std::memory_order_relaxed) + rows <
+                        build_after_rows) {
                 Base::find_batch_raw_fixed(values, rows, value_width, matches);
                 return;
             }
@@ -118,6 +125,7 @@ private:
         // As with the hash set, inserts and clear require exclusive access. Published runtime
         // filters can be probed by multiple scanners, so lazy bitmap construction is synchronized.
         if (_bitmap_ready.load(std::memory_order_relaxed)) {
+            _bitmap = Bitmap {};
             _bitmap_ready.store(false, std::memory_order_relaxed);
         }
     }
@@ -126,7 +134,7 @@ private:
         std::lock_guard lock(_bitmap_mutex);
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
             _bitmap = _build_bitmap(rows);
-            // Cache rejected spans too, so sparse build keys never trigger a second traversal.
+            // Cache rejections so later probes do not repeat the key traversal or admission check.
             _bitmap_ready.store(true, std::memory_order_release);
         }
     }
@@ -143,15 +151,19 @@ private:
         });
         // Reject large intervals before adding one. The full BIGINT interval would
         // wrap to a span of zero, while unsigned subtraction safely computes max - min.
-        constexpr uint32_t max_span = Type == TYPE_INT ? 1U << 20 : 1U << 23;
+        // Cap the extra storage at 256 KiB for INT and 1 MiB for BIGINT, independent of NDV.
+        constexpr uint32_t max_span = Type == TYPE_INT ? 1U << 21 : 1U << 23;
         const auto distance = static_cast<UnsignedKey>(max) - static_cast<UnsignedKey>(min);
         if (distance >= max_span) {
             return {};
         }
         const auto span = static_cast<uint32_t>(distance) + 1;
-        constexpr uint64_t max_words_per_key = 8;
+        // A compact INT domain can fit in a bounded bitmap even with relatively few hits.
+        // Amortize the extra bytes over large sets and keep the tighter budget for smaller sets.
+        const size_t key_count = this->size();
+        const uint64_t max_words_per_key = Type == TYPE_INT && key_count >= 512 ? 32 : 8;
         const uint64_t words = (span + 63) / 64;
-        if (words > static_cast<uint64_t>(this->size()) * max_words_per_key) {
+        if (words > key_count * max_words_per_key) {
             return {};
         }
 
@@ -203,6 +215,7 @@ private:
     }
 
     mutable std::mutex _bitmap_mutex;
+    mutable std::atomic<size_t> _short_probe_rows {0};
     mutable std::atomic<bool> _bitmap_ready {false};
     mutable Bitmap _bitmap;
 };

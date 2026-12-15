@@ -1103,6 +1103,37 @@ public class IcebergScanNodeTest {
     }
 
     @Test
+    public void testStatementScanTaskReuseRequiresAnotherScanOfTheSameTable() throws Exception {
+        StatementContext statementContext = new StatementContext();
+        ConnectContext context = new ConnectContext();
+        context.setStatementContext(statementContext);
+        context.setThreadLocalInfo();
+        try {
+            TestIcebergScanNode first = new TestIcebergScanNode(new SessionVariable());
+            TestIcebergScanNode second = new TestIcebergScanNode(new SessionVariable());
+            TestIcebergScanNode otherCatalog = new TestIcebergScanNode(new SessionVariable());
+            setIcebergSource(first, mockIcebergSource(10L, 20L));
+            setIcebergSource(second, mockIcebergSource(10L, 20L));
+            setIcebergSource(otherCatalog, mockIcebergSource(11L, 20L));
+            IcebergScanNode.prepareStatementScanTaskReuse(Arrays.asList(first, second, otherCatalog));
+
+            TableScan scan = Mockito.mock(TableScan.class);
+            Mockito.when(scan.schema()).thenReturn(new Schema());
+            Mockito.when(scan.filter()).thenReturn(Expressions.alwaysTrue());
+            List<FileScanTask> nativeTasks = new ArrayList<>();
+            Assert.assertSame(nativeTasks, otherCatalog.getOrPlanFileScanTasks(scan, () -> nativeTasks));
+            first.getOrPlanFileScanTasks(scan, Collections::emptyList);
+            second.getOrPlanFileScanTasks(scan, () -> {
+                Assert.fail("Repeated scans should reuse the planned tasks");
+                return Collections.emptyList();
+            });
+        } finally {
+            statementContext.close();
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
     public void testRepeatedActualIcebergPlanFilesUsesStatementCache() throws Exception {
         Schema schema = new Schema(
                 Types.NestedField.optional(1, "id", Types.IntegerType.get()));

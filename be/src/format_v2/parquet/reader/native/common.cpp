@@ -20,6 +20,9 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #include "core/types.h"
 #include "util/simd/bits.h"
@@ -388,6 +391,30 @@ ParquetSelection ColumnSelectVector::consume_filtered_non_null_selection() {
     return selection;
 }
 
+#if defined(__x86_64__)
+// The output prefix can overlap the input, so load each group before compressing it.
+__attribute__((target("avx512f"), noinline)) static size_t compact_dictionary_ids_avx512(
+        uint32_t* ids, const ColumnSelectVector::DataReadType* data_map, size_t count) {
+    size_t read = 0;
+    size_t kept = 0;
+    for (; count - read >= 16; read += 16) {
+        const auto flags = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data_map + read));
+        const auto keep = static_cast<uint16_t>(
+                _mm_movemask_epi8(_mm_cmpeq_epi8(flags, _mm_setzero_si128())));
+        if (keep != 0) {
+            const auto group = _mm512_loadu_si512(ids + read);
+            _mm512_mask_compressstoreu_epi32(ids + kept, keep, group);
+            kept += std::popcount(keep);
+        }
+    }
+    for (; read < count; ++read) {
+        ids[kept] = ids[read];
+        kept += data_map[read] == ColumnSelectVector::CONTENT;
+    }
+    return kept;
+}
+#endif
+
 size_t ColumnSelectVector::compact_non_null_indices(std::span<uint32_t> indices) {
     DCHECK(_has_filter);
     DCHECK_EQ(_num_nulls, 0);
@@ -397,6 +424,15 @@ size_t ColumnSelectVector::compact_non_null_indices(std::span<uint32_t> indices)
     if (_num_filtered == 0) {
         return _num_values;
     }
+#if defined(__x86_64__)
+    static_assert(CONTENT == 0);
+    if (indices.size() >= 16 && __builtin_cpu_supports("avx512f")) {
+        const size_t kept =
+                compact_dictionary_ids_avx512(indices.data(), _data_map.data(), indices.size());
+        DCHECK_EQ(kept, _num_values - _num_filtered);
+        return kept;
+    }
+#endif
     size_t kept = 0;
     for (size_t i = 0; i < indices.size(); ++i) {
         indices[kept] = indices[i];
