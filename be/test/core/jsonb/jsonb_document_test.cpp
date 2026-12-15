@@ -396,6 +396,26 @@ TEST_F(JsonbDocumentTest, last_offset_must_be_nonnegative) {
     }
 }
 
+TEST_F(JsonbDocumentTest, jsonb_path_clean_resets_wildcards) {
+    std::string wildcard = "$**.*";
+    std::string member = "$.qty";
+    JsonbPath path;
+    ASSERT_TRUE(path.seek(wildcard.data(), wildcard.size()));
+    EXPECT_EQ(path.get_leg_vector_size(), 1);
+    EXPECT_TRUE(path.is_wildcard());
+    EXPECT_TRUE(path.is_supper_wildcard());
+
+    path.clean();
+    EXPECT_EQ(path.get_leg_vector_size(), 0);
+    EXPECT_FALSE(path.is_wildcard());
+    EXPECT_FALSE(path.is_supper_wildcard());
+
+    ASSERT_TRUE(path.seek(member.data(), member.size()));
+    EXPECT_EQ(path.get_leg_vector_size(), 1);
+    EXPECT_FALSE(path.is_wildcard());
+    EXPECT_FALSE(path.is_supper_wildcard());
+}
+
 TEST_F(JsonbDocumentTest, jsonb_path_quoted_member_is_literal_key) {
     JsonbWriter writer;
     writer.writeStartObject();
