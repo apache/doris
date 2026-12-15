@@ -1014,24 +1014,26 @@ public class SuUserNarrowingTest extends TestWithFeService {
 
         // narrowed to the role the policy is bound to: that policy is planned, and the account's
         String limited = planOfNarrowedRead("rows_svc", "rows_person", "rows_limited");
-        Assertions.assertTrue(limited.contains("7031"), limited);
-        Assertions.assertTrue(limited.contains("9047"), limited);
+        Assertions.assertTrue(limited.contains("= 7031"), limited);
+        Assertions.assertTrue(limited.contains("= 9047"), limited);
 
         // narrowed to the other role only: the policy of the role outside the list is not planned, the
         // account's still is
         String reader = planOfNarrowedRead("rows_svc", "rows_person", "rows_reader");
-        Assertions.assertFalse(reader.contains("7031"), reader);
-        Assertions.assertTrue(reader.contains("9047"), reader);
+        Assertions.assertFalse(reader.contains("= 7031"), reader);
+        Assertions.assertTrue(reader.contains("= 9047"), reader);
 
         // narrowed to both: the role's policy is planned, and the account's
         String both = planOfNarrowedRead("rows_svc", "rows_person", "rows_limited", "rows_reader");
-        Assertions.assertTrue(both.contains("7031"), both);
-        Assertions.assertTrue(both.contains("9047"), both);
+        Assertions.assertTrue(both.contains("= 7031"), both);
+        Assertions.assertTrue(both.contains("= 9047"), both);
     }
 
     /** The plan of a read of test.su_rows_t by a session of the switcher narrowed to the target and roles. */
     private String planOfNarrowedRead(String switcher, String target, String... roles) throws Exception {
         ConnectContext ctx = createCtx(ident(switcher), "127.0.0.1");
+        // the table holds no rows: keep its scan, and with it the planned filter, in the plan
+        ctx.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
         try {
             new SuUserCommand(new UserIdentity(target, "%"), Lists.newArrayList(roles), null).run(ctx, null);
             Assertions.assertTrue(ctx.isSessionRoleNarrowed());
