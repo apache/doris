@@ -77,6 +77,7 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
+import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.cache.SqlCacheVersion;
@@ -241,6 +242,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     private long manifestCacheHits;
     private long manifestCacheMisses;
     private long manifestCacheFailures;
+    private boolean uniqueStatementScan;
     // The equality-delete preflight follows the real split path and hands its exact materialized
     // result to split dispatch instead of planning the same scan a second time.
     private List<FileScanTask> preplannedFileScanTasks;
@@ -2217,8 +2219,25 @@ public class IcebergScanNode extends FileQueryScanNode {
         // Preserve per-task semantics: files with deletes or unsupported formats must retain the
         // legacy split size even when neighboring files can use coarse FE ranges.
         Iterable<FileScanTask> splitTasks = FluentIterable.from(tasks)
-                .transformAndConcat(task -> task.split(selectFeSplitSize(task, fallbackSize)));
+                .transformAndConcat(task -> splitFileTask(task, fallbackSize));
         return CloseableIterable.combine(splitTasks, tasks);
+    }
+
+    private Iterable<FileScanTask> splitFileTask(FileScanTask task, long fallbackSize) {
+        long coarseSize = selectFeSplitSize(task, 0);
+        if (coarseSize <= 0) {
+            return task.split(fallbackSize);
+        }
+        // The BE keeps one encrypted Parquet reader, so preserve SDK split offsets.
+        DataFile file = task.file();
+        if (task.start() == 0 && task.length() == file.fileSizeInBytes()
+                && task.length() <= coarseSize
+                && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
+            // Iceberg ignores the target size when a file has recorded split offsets.
+            // Keep the full range so the BE can coalesce adjacent physical granules.
+            return Collections.singletonList(task);
+        }
+        return task.split(coarseSize);
     }
 
     @VisibleForTesting
@@ -2285,12 +2304,31 @@ public class IcebergScanNode extends FileQueryScanNode {
         return getOrPlanSerializedIcebergTasks(cacheKey, planner);
     }
 
+    /**
+     * Count actual scans before finalization. A table can have several aliases or predicates,
+     * so repeated scans must still use the full cache key to decide whether tasks are shareable.
+     */
+    public static void prepareStatementScanTaskReuse(List<ScanNode> scanNodes) {
+        Map<Pair<Long, Long>, IcebergScanNode> firstScanByTable = new HashMap<>();
+        for (ScanNode node : scanNodes) {
+            if (node instanceof IcebergScanNode && ((IcebergScanNode) node).canReuseExternalScanTasks()) {
+                IcebergScanNode scan = (IcebergScanNode) node;
+                Pair<Long, Long> table = Pair.of(scan.source.getCatalog().getId(),
+                        scan.source.getTargetTable().getId());
+                IcebergScanNode first = firstScanByTable.putIfAbsent(table, scan);
+                scan.uniqueStatementScan = first == null;
+                if (first != null) {
+                    first.uniqueStatementScan = false;
+                }
+            }
+        }
+    }
+
     private <T> List<T> getOrPlanSerializedIcebergTasks(
             IcebergScanTaskCacheKey<IcebergSerializedScanTask<T>> cacheKey,
             Callable<List<T>> planner) throws Exception {
-        if (!canReuseExternalScanTasks()) {
-            // Reuse is off (or no statement cache): consume the native tasks directly, so an
-            // opt-out never pays the serialization cost of the cache path.
+        if (uniqueStatementScan || !canReuseExternalScanTasks()) {
+            // With one scan of this table, there is no other consumer of the serialized tasks.
             return planner.call();
         }
         try {

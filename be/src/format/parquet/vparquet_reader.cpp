@@ -320,8 +320,6 @@ Status ParquetReader::_open_file() {
     if (_file_reader == nullptr) {
         SCOPED_RAW_TIMER(&_reader_statistics.file_reader_create_time);
         ++_reader_statistics.open_file_num;
-        _file_description.mtime =
-                _scan_range.__isset.modification_time ? _scan_range.modification_time : 0;
         io::FileReaderOptions reader_options =
                 FileFactory::get_reader_options(_state, _file_description);
         if (_io_ctx_holder) {
@@ -355,7 +353,13 @@ Status ParquetReader::_open_file() {
         bool enable_mapping_timestamp_tz = _scan_params.__isset.enable_mapping_timestamp_tz
                                                    ? _scan_params.enable_mapping_timestamp_tz
                                                    : false;
-        if (_meta_cache == nullptr) {
+        // File size alone cannot distinguish replacements. Stale footer statistics could
+        // prune rows even when the page cache is bypassed.
+        if (_file_description.mtime <= 0) {
+            _file_description.mtime = _tracing_file_reader->mtime();
+        }
+        if (_meta_cache == nullptr ||
+            (_file_description.mtime <= 0 && !_file_description.is_immutable)) {
             // wrap _file_metadata with unique ptr, so that it can be released finally.
             RETURN_IF_ERROR(parse_thrift_footer(_tracing_file_reader, &_file_metadata_ptr,
                                                 &meta_size, _io_ctx, enable_mapping_varbinary,
@@ -416,6 +420,8 @@ void ParquetReader::_init_system_properties() {
 
 void ParquetReader::_init_file_description() {
     _file_description.path = _scan_range.path;
+    _file_description.mtime =
+            _scan_range.__isset.modification_time ? _scan_range.modification_time : 0;
     _file_description.file_size = _scan_range.__isset.file_size ? _scan_range.file_size : -1;
     if (_scan_range.__isset.fs_name) {
         _file_description.fs_name = _scan_range.fs_name;

@@ -304,6 +304,18 @@ public:
                 " does not support cumulative mode, but it is called in cumulative mode"));
     }
 
+    // Opt in to first-phase streaming aggregation by run when hash-table insertion is bypassed.
+    // A run contains consecutive rows with the same group key. The same key can appear in
+    // multiple runs or input blocks, so merging the emitted states must be equivalent to
+    // merging the ordinary per-row states, including for all-NULL runs.
+    //
+    // The evaluator creates one state and shares one Arena across all runs in the input block.
+    // reset() must restore the initial state before the next run. serialize_without_key_to_column()
+    // must append a partial state that remains valid after the accumulator is reset or destroyed.
+    // Temporary state and scratch retained in the Arena must stay bounded regardless of run
+    // length or the number of runs.
+    virtual bool supports_streaming_agg_run_serialization() const { return false; }
+
 protected:
     DataTypes argument_types;
     int version {};
