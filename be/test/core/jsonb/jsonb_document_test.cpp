@@ -320,6 +320,26 @@ TEST_F(JsonbDocumentTest, jsonb_path_member_to_string_escapes_control_characters
     EXPECT_EQ(round_trip, expected_path);
 }
 
+TEST_F(JsonbDocumentTest, jsonb_path_clean_resets_wildcards) {
+    std::string wildcard = "$**.*";
+    std::string member = "$.qty";
+    JsonbPath path;
+    ASSERT_TRUE(path.seek(wildcard.data(), wildcard.size()));
+    EXPECT_EQ(path.get_leg_vector_size(), 1);
+    EXPECT_TRUE(path.is_wildcard());
+    EXPECT_TRUE(path.is_supper_wildcard());
+
+    path.clean();
+    EXPECT_EQ(path.get_leg_vector_size(), 0);
+    EXPECT_FALSE(path.is_wildcard());
+    EXPECT_FALSE(path.is_supper_wildcard());
+
+    ASSERT_TRUE(path.seek(member.data(), member.size()));
+    EXPECT_EQ(path.get_leg_vector_size(), 1);
+    EXPECT_FALSE(path.is_wildcard());
+    EXPECT_FALSE(path.is_supper_wildcard());
+}
+
 TEST_F(JsonbDocumentTest, jsonb_path_member_to_string_escapes_all_control_forms) {
     std::string key = "a";
     key.push_back('\b');
