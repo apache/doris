@@ -113,11 +113,15 @@ public class ConnectorStatementScopesTest {
         Assertions.assertNotSame(left, right);
         Assertions.assertSame(left, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a:b", "c"));
         Assertions.assertSame(right, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a", "b:c"));
-        Object escaped = ConnectorStatementScopes.resolveInStatement(session, "iceberg.table", "a\\:b", "c", Object::new);
-        Assertions.assertNotSame(left, escaped);
-        Assertions.assertSame(escaped,
-                ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a\\:b", "c"));
-        Assertions.assertEquals(3, scope.cache.size());
+        // Escaping only colons would give both pairs the same key.
+        Object first = ConnectorStatementScopes.resolveInStatement(
+                session, "iceberg.table", "a\\", "b:c", Object::new);
+        Object second = ConnectorStatementScopes.resolveInStatement(
+                session, "iceberg.table", "a:b\\", "c", Object::new);
+        Assertions.assertNotSame(first, second);
+        Assertions.assertSame(first, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a\\", "b:c"));
+        Assertions.assertSame(second, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a:b\\", "c"));
+        Assertions.assertEquals(4, scope.cache.size());
     }
 
     @Test

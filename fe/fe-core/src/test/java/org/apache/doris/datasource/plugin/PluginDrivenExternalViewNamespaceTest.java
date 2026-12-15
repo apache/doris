@@ -22,6 +22,8 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
+import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
+import org.apache.doris.datasource.infoschema.ExternalInfoSchemaTable;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -114,6 +116,33 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
         Plan plan = plan(new ConnectorViewDefinition("SELECT x FROM t", "hive", Collections.emptyList()),
                 SOURCE).analyze().getPlan();
         Assertions.assertEquals(STORE, remoteDatabase(plan));
+    }
+
+    @Test
+    public void lowercaseLookupReusesTheCollectedTableWithItsOriginalPhysicalName() {
+        String physical = "PHYSICAL_SOURCE";
+        PlanChecker checker = plan(new ConnectorViewDefinition("SELECT x FROM t", "spark", List.of(), physical),
+                physical);
+        TableIf source = checker.getCascadesContext().getStatementContext().getTables()
+                .get(List.of(CATALOG, SOURCE, "t"));
+        Mockito.when(source.getDatabase().getCatalog().getLowerCaseDatabaseNames()).thenReturn(1);
+        LogicalFileScan scan = (LogicalFileScan) checker.analyze().getPlan().collectToList(
+                node -> node instanceof LogicalFileScan).get(0);
+        Assertions.assertSame(source, scan.getTable());
+    }
+
+    @Test
+    public void savedNamespaceCannotBindASystemTable() {
+        PlanChecker checker = plan(new ConnectorViewDefinition("SELECT table_name AS x FROM tables", "spark",
+                List.of(), "information_schema"), SOURCE);
+        Map<List<String>, TableIf> tables = checker.getCascadesContext().getStatementContext().getTables();
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) tables.get(List.of(CATALOG, STORE, "v"))
+                .getDatabase().getCatalog();
+        ExternalInfoSchemaDatabase db = new ExternalInfoSchemaDatabase(catalog, 10006L);
+        tables.put(List.of(CATALOG, "information_schema", "tables"),
+                new ExternalInfoSchemaTable(10007L, "tables", catalog, db));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, checker::analyze);
+        Assertions.assertTrue(error.getMessage().contains("physical database 'information_schema'"));
     }
 
     @Test

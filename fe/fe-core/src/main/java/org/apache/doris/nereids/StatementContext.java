@@ -639,12 +639,14 @@ public class StatementContext implements Closeable {
                 throw new AnalysisException("Saved view namespace in catalog '" + catalog.getName()
                         + "' does not resolve to a default database");
             }
-            return List.of(catalog.getName(), database, name.get(0));
+            String lookupDatabase = catalog.getLowerCaseDatabaseNames() == 1
+                    ? database.toLowerCase(Locale.ROOT) : database;
+            return List.of(catalog.getName(), lookupDatabase, name.get(0));
         }
 
         // A case-insensitive lookup or a statement cache hit must still select the saved physical database.
         private void checkTable(TableIf table) {
-            if (!(table instanceof ExternalTable external) || external.getCatalog() != catalog
+            if (!(table instanceof PluginDrivenExternalTable external) || external.getCatalog() != catalog
                     || !database.equals(external.getRemoteDbName())) {
                 throw new AnalysisException("Saved view namespace in catalog '" + catalog.getName()
                         + "' does not resolve to its physical database '" + database + "'");
