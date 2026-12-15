@@ -22,7 +22,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthorizationException;
 import org.apache.doris.common.Config;
+import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -176,6 +178,45 @@ public class ForwardedSessionNarrowingTest extends TestWithFeService {
         } finally {
             connectContext.setThreadLocalInfo();
         }
+    }
+
+    /**
+     * The delegated credential the connection authenticated with is kept aside at the switch, and the switched
+     * session carries an empty one: the session, a context made for its internal queries, the statement it
+     * forwards and the master's proxy session built from that statement carry none. Reverting the switch
+     * restores the credential; clearSessionNarrowing drops what was kept aside.
+     */
+    @Test
+    public void testSwitchKeepsTheSwitchersDelegatedCredentialAside() throws Exception {
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(ident("cred_switcher"));
+        ctx.setRemoteIP("127.0.0.1");
+        ctx.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+        SessionContext login = SessionContext.of(new DelegatedCredential(
+                DelegatedCredential.Type.ID_TOKEN, "a-login-token"));
+        ctx.setSessionContext(login);
+        Assertions.assertEquals("a-login-token", forwardRequestOf(ctx).getDelegatedCredentialToken());
+
+        ctx.applySessionNarrowing(ident("cred_target"), Collections.singleton("cred_role"));
+        Assertions.assertFalse(ctx.getSessionContext().hasDelegatedCredential());
+        Assertions.assertFalse(ctx.createInternalQueryContext().getSessionContext().hasDelegatedCredential());
+        TMasterOpRequest narrowed = forwardRequestOf(ctx);
+        Assertions.assertTrue(narrowed.isIsSuUser());
+        Assertions.assertFalse(narrowed.isSetDelegatedCredentialToken());
+        ConnectContext proxy = new ConnectContext();
+        ConnectProcessor.restoreForwardedSessionContext(proxy, narrowed);
+        Assertions.assertFalse(proxy.getSessionContext().hasDelegatedCredential());
+
+        ctx.revertSessionNarrowing();
+        Assertions.assertSame(login, ctx.getSessionContext());
+        Assertions.assertEquals("a-login-token", forwardRequestOf(ctx).getDelegatedCredentialToken());
+
+        ctx.applySessionNarrowing(ident("cred_target"), Collections.singleton("cred_role"));
+        ctx.clearSessionNarrowing();
+        Assertions.assertFalse(ctx.getSessionContext().hasDelegatedCredential());
+        // nothing kept aside is left for a later revert to restore
+        ctx.revertSessionNarrowing();
+        Assertions.assertFalse(ctx.getSessionContext().hasDelegatedCredential());
     }
 
     @Test

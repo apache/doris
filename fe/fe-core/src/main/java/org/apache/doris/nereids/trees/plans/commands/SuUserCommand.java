@@ -149,7 +149,8 @@ public class SuUserCommand extends Command implements NoForward {
         checkNoAdministrativeEscalation(ctx, auth.getGlobalPrivsOfRoles(roles));
 
         UserIdentity authenticated = ctx.getCurrentUserIdentity();
-        // the switch, and with it the switcher's cached compute group and prepared statements
+        // the switch, and with it the switcher's cached compute group and prepared statements; the
+        // switcher's delegated credential is kept aside until the switch is left
         ctx.applySessionNarrowing(userIdentity, roles);
         // Placement only. USAGE on the session's workload group (this clause, or the target's
         // default_workload_group when omitted) is checked per query against the narrowed set, then

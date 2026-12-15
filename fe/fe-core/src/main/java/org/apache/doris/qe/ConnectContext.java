@@ -198,6 +198,9 @@ public class ConnectContext {
     // in Auth.getRolesByUserWithLdap under the same current-identity guard as authenticatedRoles.
     protected volatile UserIdentity authenticatedIdentity;
     protected volatile Set<String> sessionRoleOverride;
+    // The delegated credential (sessionContext) the connection authenticated with, kept aside while the
+    // session is switched by SU; null when nothing is kept aside. Never copied to another context.
+    private SessionContext sessionContextKeptAside;
     // Variables belong to this session.
     protected volatile SessionVariable sessionVariable;
     // Store user variable in this connection
@@ -401,7 +404,9 @@ public class ConnectContext {
      * identity that authenticated the connection is kept for the audit row and the revert. What the
      * session cached for the switcher goes with it: the compute group chosen for it (the next
      * statement resolves placement for the target) and the prepared statements, whose plans were
-     * authorized under the switcher and would otherwise execute as the target.
+     * authorized under the switcher and would otherwise execute as the target. The delegated
+     * credential the connection authenticated with is kept aside, and the switched session carries
+     * an empty one until the switch is left.
      */
     public void applySessionNarrowing(UserIdentity target, Collection<String> roles) {
         this.authenticatedIdentity = this.currentUserIdentity;
@@ -409,9 +414,14 @@ public class ConnectContext {
         this.sessionRoleOverride = Collections.unmodifiableSet(new HashSet<>(roles));
         this.cloudCluster = null;
         this.preparedStatementContextMap.clear();
+        this.sessionContextKeptAside = this.sessionContext;
+        this.sessionContext = SessionContext.empty();
     }
 
-    /** Revert an SU switch: back to the authenticated identity, override cleared. No-op if not switched. */
+    /**
+     * Revert an SU switch: back to the authenticated identity, override cleared, the delegated
+     * credential kept aside at the switch restored. No-op if not switched.
+     */
     public void revertSessionNarrowing() {
         UserIdentity authed = this.authenticatedIdentity;
         if (authed != null) {
@@ -419,6 +429,10 @@ public class ConnectContext {
             this.authenticatedIdentity = null;
             this.sessionRoleOverride = null;
             leaveSwitchedPlacement();
+            if (this.sessionContextKeptAside != null) {
+                this.sessionContext = this.sessionContextKeptAside;
+                this.sessionContextKeptAside = null;
+            }
         }
     }
 
@@ -442,13 +456,17 @@ public class ConnectContext {
         this.sessionRoleOverride = parent.sessionRoleOverride;
     }
 
-    /** Drop SU state without restoring identity — only for paths that fully re-authenticate. */
+    /**
+     * Drop SU state without restoring identity — only for paths that fully re-authenticate. The
+     * delegated credential kept aside at the switch is dropped, not restored.
+     */
     public void clearSessionNarrowing() {
         if (this.authenticatedIdentity != null) {
             leaveSwitchedPlacement();
         }
         this.authenticatedIdentity = null;
         this.sessionRoleOverride = null;
+        this.sessionContextKeptAside = null;
     }
 
     public UserIdentity getAuthenticatedIdentity() {
