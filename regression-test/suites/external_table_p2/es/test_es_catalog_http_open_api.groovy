@@ -66,8 +66,7 @@ suite("test_es_catalog_http_open_api", "p2,external") {
         """
 
         List<String> feHosts = getFrontendIpHttpPort()
-        // These FE endpoints require credentials: ESCatalogAction calls executeCheckPassword when
-        // enable_all_http_auth is on, which is the default.
+        // Raw ES passthrough requires a Doris administrator, even with table SELECT privileges.
         String feUser = context.config.jdbcUser
         String fePwd = context.config.jdbcPassword ?: ""
         // for each catalog 5..8, send a request
@@ -87,6 +86,46 @@ suite("test_es_catalog_http_open_api", "p2,external") {
             assertTrue(out1.toLowerCase().contains("success"))
             assertTrue(out1.toLowerCase().contains("hits"))
             assertTrue(out1.toLowerCase().contains(catalog))
+
+            // A search or mapping request must never be able to select another ES API.
+            // Use match_none so that even an unfixed server cannot delete fixture data.
+            for (String table : ["test1/_delete_by_query?conflicts=proceed#", "../_search",
+                                 "test1%2f_search%23", "test1,private", "*"]) {
+                String encodedTable = java.net.URLEncoder.encode(table, "UTF-8")
+                for (String operation : ["get_mapping", "search"]) {
+                    String method = operation == "search" ? "POST" : "GET"
+                    String query = operation == "search" ? '{"query":{"match_none":{}}}' : null
+                    def (rejectedCode, rejectedOut, rejectedErr) = curl(method,
+                            "http://${feHosts[0]}/rest/v2/api/es_catalog/${operation}?catalog=${catalog}&table=${encodedTable}",
+                            query, 10, feUser, fePwd)
+                    assertEquals(0, rejectedCode, rejectedErr)
+                    def rejected = new groovy.json.JsonSlurper().parseText(rejectedOut)
+                    assertEquals(403, rejected.code)
+                }
+            }
+
+            try_sql("DROP USER test_es_catalog_http_open_api_user")
+            sql """CREATE USER 'test_es_catalog_http_open_api_user' IDENTIFIED BY 'Es_http_C123'"""
+            try {
+                for (boolean withSelect : [false, true]) {
+                    if (withSelect) {
+                        sql """GRANT SELECT_PRIV ON ${catalog}.default_db.test1
+                               TO 'test_es_catalog_http_open_api_user'"""
+                    }
+                    for (String operation : ["get_mapping", "search"]) {
+                        String method = operation == "search" ? "POST" : "GET"
+                        String query = operation == "search" ? body : null
+                        def (deniedCode, deniedOut, deniedErr) = curl(method,
+                                "http://${feHosts[0]}/rest/v2/api/es_catalog/${operation}?catalog=${catalog}&table=test1",
+                                query, 10, "test_es_catalog_http_open_api_user", "Es_http_C123")
+                        assertEquals(0, deniedCode, deniedErr)
+                        def denied = new groovy.json.JsonSlurper().parseText(deniedOut)
+                        assertEquals(401, denied.code)
+                    }
+                }
+            } finally {
+                sql "DROP USER test_es_catalog_http_open_api_user"
+            }
         }
     }
 }
