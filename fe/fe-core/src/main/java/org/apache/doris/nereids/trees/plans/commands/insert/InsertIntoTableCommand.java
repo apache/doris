@@ -42,6 +42,8 @@ import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.dictionary.Dictionary;
 import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.load.loadv2.LoadStatistic;
+import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
@@ -316,8 +318,9 @@ public class InsertIntoTableCommand extends Command
             // plan defaults and partition fields against the table version that triggered the retry.
             ctx.getStatementContext().resetConnectorStatementScope();
             // A retry rebuilds the logical query from scratch, so the previous attempt's revoked partition-policy
-            // proofs must not block this attempt's collect/preload/lock planning.
+            // proofs and applied policy observations must not bleed into this attempt's planning.
             ctx.getStatementContext().beginPartitionPolicyReplan();
+            ctx.getStatementContext().resetAppliedDataPolicy();
             ctx.getStatementContext().getInsertTargetTables().remove(qualifiedTargetTableName);
             ctx.getStatementContext().getTables().remove(qualifiedTargetTableName);
             ctx.getStatementContext().getOneLevelTables().remove(qualifiedTargetTableName);
@@ -328,6 +331,8 @@ public class InsertIntoTableCommand extends Command
             boolean isInternalMvRefresh = targetTableIf instanceof MTMV
                     && currentCtx != null
                     && currentCtx.getState().isInternal()
+                    && currentCtx.getStatementContext() != null
+                    && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTableIf.getId()
                     && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
             PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
             if (needAuthCheck(targetTableIf) && !Env.getCurrentEnv().getAccessManager()
@@ -356,6 +361,12 @@ public class InsertIntoTableCommand extends Command
             parsedPlan = Optional.ofNullable(buildResult.planner.getParsedPlan());
             Plan analyzedPlan = buildResult.planner.getAnalyzedPlan();
             lineagePlan = Optional.ofNullable(analyzedPlan);
+            String expectedPolicySig = ctx.getStatementContext().getExpectedIncrementalPolicySignature();
+            if (expectedPolicySig != null && !Objects.equals(
+                    expectedPolicySig, ctx.getStatementContext().getAppliedDataPolicySignature())) {
+                throw new IvmException(IvmFailureReason.PLAN_SIGNATURE_MISMATCH,
+                        "Owner data policy changed during incremental refresh for MV " + targetTableIf.getName());
+            }
             // Fast INSERT INTO VALUES does not retain an analyzed plan and cannot contain table stream scans.
             if (analyzedPlan != null && !ctx.getStatementContext().isIvmMTMVRewrite()) {
                 for (LogicalOlapTableStreamScan streamScan : analyzedPlan

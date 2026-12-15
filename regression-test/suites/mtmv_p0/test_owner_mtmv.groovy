@@ -161,8 +161,9 @@ suite("test_owner_mtmv") {
         sql """use ${dbName};"""
         sql """SET enable_materialized_view_rewrite = true;"""
         def ownerExplain = sql """EXPLAIN SELECT id, val FROM ${baseTbl}"""
-        assertTrue(ownerExplain.toString().contains(rpMvName),
-                "Expected owner query to rewrite to ${rpMvName}, explain: ${ownerExplain}")
+        def explainText = ownerExplain.toString()
+        assertTrue(explainText.contains("TABLE: ${dbName}.${rpMvName}"),
+                "Expected owner query scan node to use ${rpMvName}, explain: ${explainText}")
         order_qt_owner_base_with_rp "SELECT id, val FROM ${baseTbl}"
     }
 

@@ -1447,6 +1447,10 @@ public class Alter {
                     // Live IVM changes are journaled inside MTMV; this branch applies the journal snapshot.
                     mtmv.alterIvmInfo(alterMTMV.getIvmInfo());
                     break;
+                case ALTER_POLICY_SIGNATURE:
+                    // Live policy baseline fences are journaled inside MTMV; this branch applies replay.
+                    mtmv.replayPolicySignature(alterMTMV);
+                    break;
                 case ALTER_PARTITION_STATES:
                     // Replay only, like ALTER_IVM_INFO: a live change journals itself from inside MTMV.
                     // The states and the snapshot removal land in one lock acquisition: a reader that saw
@@ -1559,8 +1563,12 @@ public class Alter {
             }
             failCreateStreamIfDebugPointed(createdCount);
             TableIf baseTable = MTMVUtil.getTable(baseTableInfo);
+            String streamName = IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers());
+            boolean existedBefore = db.getTableNullable(streamName) != null;
             CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable);
-            createdStreamNames.add(IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers()));
+            if (!existedBefore) {
+                createdStreamNames.add(streamName);
+            }
             createdCount++;
         }
     }

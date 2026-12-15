@@ -164,6 +164,8 @@ public class CreateMTMVInfo extends CreateTableInfo {
                     + "' authenticated with session-only integration roles cannot create asynchronous materialized "
                     + "view because background refreshes cannot restore session-scoped roles");
         }
+        // Also verify durability via local/LDAP lookup so follower-forwarded temporary identities are rejected.
+        MTMVPlanUtil.checkOwnerExists(ctx.getCurrentUserIdentity());
         this.owner = ctx.getCurrentUserIdentity();
         // analyze table name
         tableNameInfo.analyze(ctx.getNameSpaceContext());

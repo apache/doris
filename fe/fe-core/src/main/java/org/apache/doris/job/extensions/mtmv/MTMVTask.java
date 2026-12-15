@@ -323,6 +323,7 @@ public class MTMVTask extends AbstractTask {
     private transient boolean hasAppliedPolicyObservation = false;
     private transient String appliedPolicySignature = "";
     private transient Map<BaseTableInfo, Set<String>> appliedPolicyColumns = Collections.emptyMap();
+    private transient Map<BaseTableInfo, Long> appliedPolicyTableSchemaVersions = Collections.emptyMap();
     // How many partitions this refresh rebuilt because the criterion demanded it, which a strict
     // INCREMENTAL request reports so that "the request was incremental but the work was not" is visible.
     @SerializedName("irp")
@@ -440,6 +441,7 @@ public class MTMVTask extends AbstractTask {
             boolean disablePartitionRefresh = false;
             failureStage = IvmRefreshFailureStage.EXECUTION_FAILED.name();
             for (RefreshAttemptType attemptType : attempts) {
+                resetAppliedPolicyObservation();
                 switch (attemptType) {
                     case IVM:
                         AttemptResultType ivmResult = executeIvmAttempt(refreshContext, request, ctx, tableIfs);
@@ -609,7 +611,7 @@ public class MTMVTask extends AbstractTask {
     private List<RefreshAttemptType> buildAttempts(
             RefreshRequest request, boolean containsOneRowRelation, String currentPolicySignature)
             throws JobException {
-        if (mtmv.getStatus().getRefreshState() != MTMVRefreshState.INIT
+        if (mtmv.hasMaterializedPolicyBaseline()
                 && !mtmv.isPolicySignatureMatched(currentPolicySignature)) {
             boolean canEscalateToComplete = request.refreshMode == RefreshMode.COMPLETE
                     || request.refreshMode == RefreshMode.AUTO
@@ -1073,7 +1075,9 @@ public class MTMVTask extends AbstractTask {
                             createRefreshConsumer(signatureRef));
                     mtmv.validateIvmRefreshStart(mtmvSchemaChangeVersion);
                     IvmIncrRefreshResult result = ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
-                    recordAppliedPolicy(ivmConnectContext.getStatementContext());
+                    if (result.isSuccess()) {
+                        recordAppliedPolicy(ivmConnectContext.getStatementContext());
+                    }
                     return result;
                 } finally {
                     closeExecutionContext(ivmConnectContext);
@@ -1832,6 +1836,7 @@ public class MTMVTask extends AbstractTask {
         // StatementContext is null and a NullPointerException is thrown.
         mtmvCtx.setStatementContext(statementContext);
         statementContext.setConnectContext(mtmvCtx);
+        statementContext.setMtmvRefreshTargetId(mtmv.getId());
         statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
         statementContext.setIvmRewriteContext(rewriteContext);
         for (Entry<MvccTableInfo, MvccSnapshot> entry : snapshots.entrySet()) {
@@ -1941,18 +1946,29 @@ public class MTMVTask extends AbstractTask {
                 declaredComputeGroup.orElse(null));
     }
 
+    private void resetAppliedPolicyObservation() {
+        hasAppliedPolicyObservation = false;
+        appliedPolicySignature = "";
+        appliedPolicyColumns = Collections.emptyMap();
+        appliedPolicyTableSchemaVersions = Collections.emptyMap();
+    }
+
     private void recordAppliedPolicy(StatementContext statementContext) {
         String sig = statementContext == null ? "" : statementContext.getAppliedDataPolicySignature();
         MTMVPolicySignature snapshot = statementContext == null ? null : statementContext.getAppliedDataPolicy();
         Map<BaseTableInfo, Set<String>> cols = snapshot == null
                 ? Collections.emptyMap() : snapshot.getReferencedColumns();
+        Map<BaseTableInfo, Long> versions = snapshot == null
+                ? Collections.emptyMap() : snapshot.getTableSchemaVersions();
         if (!hasAppliedPolicyObservation) {
             hasAppliedPolicyObservation = true;
             appliedPolicySignature = sig;
             appliedPolicyColumns = cols;
+            appliedPolicyTableSchemaVersions = versions;
         } else if (!Objects.equals(appliedPolicySignature, sig)) {
             appliedPolicySignature = MTMVPolicySignature.MIXED_SIGNATURE;
             appliedPolicyColumns = Collections.emptyMap();
+            appliedPolicyTableSchemaVersions = Collections.emptyMap();
         }
     }
 
@@ -1966,6 +1982,10 @@ public class MTMVTask extends AbstractTask {
 
     public Map<BaseTableInfo, Set<String>> getAppliedPolicyColumns() {
         return appliedPolicyColumns;
+    }
+
+    public Map<BaseTableInfo, Long> getAppliedPolicyTableSchemaVersions() {
+        return appliedPolicyTableSchemaVersions;
     }
 
     public MTMVTaskRefreshMode getRefreshMode() {
