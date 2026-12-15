@@ -40,6 +40,7 @@ import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TNormalizedAggregateNode;
 import org.apache.doris.thrift.TNormalizedPlanNode;
+import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TSortInfo;
@@ -320,9 +321,8 @@ public class AggregationNode extends PlanNode {
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
-                    && !childBreaksLocalKeyDistribution(connectContext)) {
-                // PR #66222: keep the inherited distribution by default, but still reshuffle
-                // after a child that breaks the grouping-key distribution.
+                    && (!childBreaksLocalKeyDistribution(connectContext)
+                            || (parent == null && canReduceBeforeExchange(sessionVariable)))) {
                 requireChild = baseClassRequire(connectContext);
             } else if (!hasKeys) {
                 requireChild = needsFinalize
@@ -386,6 +386,18 @@ public class AggregationNode extends PlanNode {
                 = enforceRequire(translatorContext, children.get(0), 0, requireChild);
         children = Lists.newArrayList(enforceResult.first);
         return Pair.of(this, enforceResult.second);
+    }
+
+    // When the estimated groups fit in one batch per task, let each task reduce its rows
+    // before the fragment's hash exchange. The receiving merge combines duplicate groups.
+    // Keep the serial scan's passthrough exchange to fan out the work.
+    private boolean canReduceBeforeExchange(SessionVariable sessionVariable) {
+        return !needsFinalize && aggInfo.isFirstPhase() && !hasDistinctAggregate()
+                && !aggInfo.getAggregateExprs().isEmpty() && !aggInfo.getGroupingExprs().isEmpty()
+                && getChild(0) instanceof OlapScanNode
+                && cardinality > 0 && cardinality <= sessionVariable.batchSize
+                && getFragment().getSink() instanceof DataStreamSink
+                && getFragment().getOutputPartition().getType() == TPartitionType.HASH_PARTITIONED;
     }
 
     /** BE base class required_data_distribution: serial child → PASSTHROUGH, else → NOOP. */
