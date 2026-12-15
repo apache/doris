@@ -53,4 +53,24 @@ suite("test_variant_search_omitted_paths", "p0") {
             (4, parse_to_variant('{"hot":1,"label_Key":{"leaf/slash3":"hit"}}'))"""
         checkUnavailable()
     }
+
+    // A V3 TEXT child can share the physical bucket prefix without being a MAP.
+    sql "DROP TABLE IF EXISTS test_variant_search_bucket_prefix"
+    sql """CREATE TABLE test_variant_search_bucket_prefix (
+        id INT, v VARIANT<'__DORIS_VARIANT_SPARSE__*':TEXT, PROPERTIES(
+            "variant_max_subcolumns_count"="1", "variant_max_sparse_column_statistics_size"="1",
+            "variant_doc_hash_shard_count"="2", "variant_enable_doc_mode"="false",
+            "variant_doc_materialization_min_rows"="0", "variant_enable_nested_group"="false")>,
+        INDEX idx(v) USING INVERTED PROPERTIES("field_pattern"="__DORIS_VARIANT_SPARSE__*","parser"="english")
+    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES("replication_num"="1", "storage_format"="V3", "inverted_index_storage_format"="V3")"""
+    sql """INSERT INTO test_variant_search_bucket_prefix VALUES
+        (1, parse_to_variant('{"hot":1,"b":1,"c":2,"__DORIS_VARIANT_SPARSE__":{"b0_extra":"hit"}}')),
+        (2, parse_to_variant('{"hot":1}'))"""
+    ["v.__DORIS_VARIANT_SPARSE__:hit", "NOT v.__DORIS_VARIANT_SPARSE__:hit"].each { dsl ->
+        test {
+            sql """SELECT id FROM test_variant_search_bucket_prefix WHERE SEARCH('${dsl}')"""
+            exception "SEARCH index unavailable for Variant field 'v.__DORIS_VARIANT_SPARSE__'"
+        }
+    }
 }

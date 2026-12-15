@@ -124,20 +124,21 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     checkLabelUnavailable()
 
     // Pin both keys for the inherited parent index even when dynamic paths remain sparse.
-    ["'string_*':TEXT,", ""].each { template ->
+    // A lower-case parent makes the dotted scalar collide with the logical name too.
+    [["mixedRoot", "'string_*':TEXT,"], ["mixedRoot", ""], ["mixedroot", ""]].each { parent, template ->
         def plain = "${tbl}_plain"
         sql "DROP TABLE IF EXISTS ${plain}"
         sql """CREATE TABLE ${plain} (
-            id INT NOT NULL, mixedRoot VARIANT<${template}
+            id INT NOT NULL, ${parent} VARIANT<${template}
                 PROPERTIES("variant_max_subcolumns_count"="2", "variant_doc_materialization_min_rows"="0")>,
             `mixedroot.string_Key` INT,
-            INDEX idx(mixedRoot) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
+            INDEX idx(${parent}) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3")"""
-        sql """INSERT INTO ${plain} (id, mixedRoot) VALUES
+        sql """INSERT INTO ${plain} (id, ${parent}) VALUES
             (1, parse_to_variant('{"string_Key":"hit","string_key":"other"}')),
             (2, parse_to_variant('{"string_Key":"other","string_key":"hit"}'))"""
-        ["mixedRoot.string_Key": 1, "MIXEDROOT.string_key": 2].each { field, id ->
+        [("${parent}.string_Key"): 1, "MIXEDROOT.string_key": 2].each { field, id ->
             def rows = sql("""SELECT id, score() AS s FROM ${plain}
                 WHERE SEARCH('${field}:hit') ORDER BY s DESC LIMIT 2""")
             assertEquals([id], rows.collect { it[0] })

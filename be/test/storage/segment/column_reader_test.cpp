@@ -990,7 +990,7 @@ protected:
 private:
 };
 
-TEST(VariantSparseStatsTest, RequiresRowsetSchemaAndLiteralPrefix) {
+TEST_F(ColumnReaderTest, VariantSparseStatsRequiresRowsetSchemaAndLiteralPrefix) {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
     auto* column = schema_pb.add_column();
@@ -1028,7 +1028,24 @@ TEST(VariantSparseStatsTest, RequiresRowsetSchemaAndLiteralPrefix) {
     ASSERT_TRUE(complete.has_value()) << complete.error();
     EXPECT_FALSE(*complete);
     reader._statistics->sparse_column_non_null_size.emplace("noise", 1);
-    auto untrusted = reader.sparse_stats_may_hide_path(field, {}, /*use_rowset_template=*/false);
+    ColumnMetaPB meta;
+    io::FileReaderSPtr file;
+    constexpr ordinal_t num_keys = 128;
+    ASSERT_TRUE(create_dict_column_file(num_keys, &meta, &file).ok());
+    std::shared_ptr<ColumnReader> keys;
+    ASSERT_TRUE(ColumnReader::create({}, meta, num_keys, file, &keys).ok());
+    auto map = create_test_reader(false, 1, FieldType::OLAP_FIELD_TYPE_MAP);
+    map->_sub_readers.push_back(keys);
+    reader._binary_column_reader = std::make_shared<SingleSparseColumnReader>();
+    ASSERT_TRUE(reader._binary_column_reader->add_binary_column_reader(map, 0).ok());
+    OlapReaderStatistics stats;
+    ColumnIteratorOptions opts {.file_reader = file.get(),
+                                .stats = &stats,
+                                .io_ctx = {.reader_type = ReaderType::READER_QUERY}};
+    auto trusted = reader.sparse_stats_may_hide_path(field, opts, /*use_rowset_template=*/true);
+    ASSERT_TRUE(trusted.has_value()) << trusted.error();
+    EXPECT_FALSE(*trusted);
+    auto untrusted = reader.sparse_stats_may_hide_path(field, opts, /*use_rowset_template=*/false);
     ASSERT_TRUE(untrusted.has_value()) << untrusted.error();
     EXPECT_TRUE(*untrusted);
     EXPECT_TRUE(reader._has_literal_text_template(field));
