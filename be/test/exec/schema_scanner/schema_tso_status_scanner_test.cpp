@@ -108,6 +108,22 @@ TEST(SchemaTsoStatusScannerTest, test_start) {
     EXPECT_EQ(7000, scanner._rpc_timeout_ms);
 }
 
+TEST(SchemaTsoStatusScannerTest, execution_timeout_milliseconds) {
+    for (auto [seconds, expected_ms] :
+         {std::pair {2147483, 2147483000}, std::pair {2147484, 2147483647},
+          std::pair {2147483647, 2147483647}}) {
+        SCOPED_TRACE(seconds);
+        MockRuntimeState state;
+        state._query_options.__set_execution_timeout(seconds);
+        SchemaScannerParam param;
+        ObjectPool pool;
+        SchemaTsoStatusScanner scanner;
+        ASSERT_TRUE(scanner.init(&state, &param, &pool).ok());
+        ASSERT_TRUE(scanner.start(&state).ok());
+        EXPECT_EQ(expected_ms, scanner._rpc_timeout_ms);
+    }
+}
+
 TEST(SchemaTsoStatusScannerTest, test_get_next_block_invalid_input) {
     SchemaTsoStatusScanner scanner;
     auto block = Block::create_unique();

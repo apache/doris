@@ -617,7 +617,7 @@ Status VNodeChannel::init(RuntimeState* state) {
                                      _node_info.host, _node_info.brpc_port, channel_info());
     }
 
-    _rpc_timeout_ms = state->execution_timeout() * 1000;
+    _rpc_timeout_ms = static_cast<int64_t>(state->execution_timeout()) * 1000;
     _timeout_watch.start();
 
     // Initialize _cur_add_block_request
