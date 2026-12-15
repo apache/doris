@@ -16,6 +16,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+HIVE_JUICEFS_VERSION=1.3.1
+
 hive_sha256() {
     if command -v sha256sum >/dev/null; then
         sha256sum <"$1" | awk '{print $1}'
@@ -53,3 +55,32 @@ hive_download_verified() (
     done
     return 1
 )
+
+hive_fixture_prefix() {
+    if [[ -z ${HIVE_FIXTURE_URL_PREFIX:-} && ( -z ${s3BucketName:-} || -z ${s3Endpoint:-} ) ]]; then
+        . "$(dirname "${BASH_SOURCE[0]}")/../../../custom_settings.env"
+    fi
+    printf '%s\n' "${HIVE_FIXTURE_URL_PREFIX:-https://${s3BucketName}.${s3Endpoint}}"
+}
+
+# Manifests use OSS object paths relative to the bucket, independent of region.
+hive_fixture_sha256() {
+    local sha
+    sha=$(awk -v path="$2" '$1 == path && NF == 2 {print $2}' "$1") || return 1
+    if [[ ! $sha =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Expected one pinned SHA-256 for $2 in $1" >&2
+        return 1
+    fi
+    echo "$sha"
+}
+
+# The open file description keeps the lock until this preparation process exits.
+hive_cache_lock() {
+    exec 9>"$1"
+    if command -v flock >/dev/null; then
+        flock -w 1800 9
+    else
+        # macOS ships no flock command.
+        python3 -c 'import fcntl, signal; signal.alarm(1800); fcntl.flock(9, fcntl.LOCK_EX)'
+    fi
+}

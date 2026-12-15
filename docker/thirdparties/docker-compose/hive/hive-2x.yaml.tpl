@@ -78,6 +78,7 @@ services:
       - "${HIVE_HOST_ALIAS}:${IP_HOST}"
     volumes:
       - ./scripts:/mnt/scripts
+      - ${HIVE_RUNTIME_DIR}:/mnt/hive-auxlib:ro
     depends_on:
       datanode:
         condition: service_healthy
@@ -107,6 +108,7 @@ services:
       - "${HIVE_HOST_ALIAS}:${IP_HOST}"
     volumes:
       - ./scripts:/mnt/scripts
+      - ${HIVE_RUNTIME_DIR}:/mnt/hive-auxlib:ro
       - ${HIVE_VOLUME_PREFIX}-state:/mnt/state
     depends_on:
       hive-metastore-postgresql:

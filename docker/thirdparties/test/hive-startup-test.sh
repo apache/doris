@@ -66,7 +66,7 @@ echo "PASS: corrupt Tez API cache and download rejected for Hive3"
 mkdir -p "$tmp/auxlib" "$tmp/lib"
 touch "$tmp/auxlib"/{common,gcs-connector-hadoop3-2,hadoop-huaweicloud-3.1}.jar
 sed -e "s|/mnt/scripts|$tmp|g" -e "s|/mnt/hive-auxlib|$tmp/auxlib|g" \
-    -e "s|/opt/hive/lib|$tmp/lib|g" "$hive/scripts/hive-common-lib.sh" >"$tmp/lib.sh"
+    -e "s|/opt/hadoop|$tmp/hadoop|g" -e "s|/opt/hive/lib|$tmp/lib|g" "$hive/scripts/hive-common-lib.sh" >"$tmp/lib.sh"
 . "$tmp/lib.sh"
 prepare_hive_aux_lib
 [[ -f "$tmp/lib/common.jar" && $(find "$tmp/lib" -name '*.jar' | wc -l) -eq 1 ]]

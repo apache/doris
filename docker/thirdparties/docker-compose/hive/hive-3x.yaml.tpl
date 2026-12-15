@@ -80,6 +80,7 @@ services:
       - "${HIVE_HOST_ALIAS}:${IP_HOST}"
     volumes:
       - ./scripts:/mnt/scripts
+      - ${HIVE_RUNTIME_DIR}:/mnt/hive-auxlib:ro
       - ./cache/tez/tez-api-0.9.1.jar:/opt/hive/lib/tez-api-0.9.1.jar:ro
       - ./cache/tez/tez-dag-0.9.1.jar:/opt/hive/lib/tez-dag-0.9.1.jar:ro
     depends_on:
@@ -111,6 +112,7 @@ services:
       - "${HIVE_HOST_ALIAS}:${IP_HOST}"
     volumes:
       - ./scripts:/mnt/scripts
+      - ${HIVE_RUNTIME_DIR}:/mnt/hive-auxlib:ro
       - ${HIVE_VOLUME_PREFIX}-state:/mnt/state
       - /tmp/jfs-bucket:/tmp/jfs-bucket
     depends_on:

@@ -75,7 +75,7 @@ Hive 启动被拆分为三层互相独立的抽象：
 
 ## 状态存储：Docker 命名卷 + OSS Baseline
 
-Hive 运行态（HDFS 数据、Postgres Metastore、模块 SHA 记录）存放在**每个版本 4 个 Docker 命名卷**中，不再使用宿主机 bind mount。共享卷前缀固定为 `doris-shared`。
+Hive 运行态（HDFS 数据、Postgres Metastore、模块 SHA 记录）存放在**每个版本 4 个 Docker 命名卷**中，不再使用宿主机 bind mount。共享卷前缀默认为 `doris-shared`。隔离测试卷时设置 `HIVE_SHARED_ID`，并为容器指定独立的 `CONTAINER_UID`。
 
 | 卷 | 挂载位置 |
 |---|---|
@@ -98,11 +98,11 @@ Hive 运行态（HDFS 数据、Postgres Metastore、模块 SHA 记录）存放�
 
 恢复流程：
 
-1. 先在 `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>.tar.gz` 查找本地缓存。
-2. 未命中缓存时，从 `https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/hive_baseline/<hive_version>-baseline-<version>.tar.gz` 下载。
-3. 再查找 `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>/` 这个解压缓存目录；如果不存在，就把 tarball 解压到这里一次。
-4. 使用单个 `alpine tar` 容器把解压缓存目录恢复到 4 个卷中。
-5. bump `HIVE_BASELINE_VERSION` 后，本地缓存文件名和自动拼接的 OSS URL 会同时变化，因此 CI 主机会重新下载新发布的 baseline，而不是复用旧缓存。
+1. 先检查四卷目录结构与 `.extract.ready` 中的格式版本、baseline 版本和归档 SHA-256。匹配 `fixture-baselines.manifest` 时直接使用解压缓存。
+2. 缓存未命中时，校验本地归档或下载到临时文件，SHA-256 通过后再解压并发布缓存。
+3. 用一个 Alpine 容器恢复四卷。复制失败时先清空半恢复的卷，若清理失败则停止。没有可用 baseline 时，`refresh` 从零初始化数据，`fast` 报错。`--no-load-data` 始终跳过初始化和模块刷新。
+
+`prepare-hive-runtime.sh` 在宿主机准备只读 JAR 目录。启动器在其他组件启动期间运行一次 `prepare-hive-data.sh`，按所选版本准备数据。更新远端数据或 JAR 时，同步更新 `fixture-archives.manifest` 或 `fixture-jars.manifest` 中的相对路径和 SHA-256。测试镜像可通过 `HIVE_FIXTURE_URL_PREFIX` 指定桶根地址，默认使用 `https://${s3BucketName}.${s3Endpoint}`。
 
 相关环境变量：
 
@@ -124,7 +124,7 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 ```
 
 然后把得到的 tarball 上传到 `oss://<s3BucketName>/regression/datalake/pipeline_data/hive_baseline/hive3-baseline-<version>.tar.gz`（`hive2` 同理）。
-发布新 baseline 时，只需要在 `docker/thirdparties/custom_settings.env` 中更新一次 `HIVE_BASELINE_VERSION`，随后按相同版本号生成并上传对应 tarball。
+发布新 baseline 时，按新版本号生成并上传两份归档，然后一起更新 `custom_settings.env` 中的 `HIVE_BASELINE_VERSION` 和 `fixture-baselines.manifest` 中的路径与 SHA-256。
 
 ---
 
@@ -349,6 +349,7 @@ psql -h 127.0.0.1 -p 5732 -U postgres -d metastore \
 
 | 日志文件 | 内容 |
 |---|---|
+| `docker/thirdparties/logs/start_hive_prepare.log` | 两个版本共用的解压和下载日志 |
 | `docker/thirdparties/logs/start_hive3.log` | Hive3 完整启动日志 |
 | `docker/thirdparties/logs/start_hive2.log` | Hive2 完整启动日志 |
 

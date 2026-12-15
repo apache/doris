@@ -75,7 +75,7 @@ This selection is an internal implementation detail; developers normally do not 
 
 ## State: Docker Named Volumes + OSS Baseline
 
-Hive state (HDFS data, Postgres metastore, and the module SHA tracker) lives in four Docker named volumes per version, not host bind mounts. The shared volume prefix is fixed to `doris-shared`.
+Hive state (HDFS data, Postgres metastore, and the module SHA tracker) lives in four Docker named volumes per version, not host bind mounts. The shared volume prefix defaults to `doris-shared`. For isolated test volumes set `HIVE_SHARED_ID` and use a distinct `CONTAINER_UID` for the containers.
 
 | Volume | Mounted into |
 |---|---|
@@ -98,11 +98,11 @@ The script primes volumes from a pre-built baseline tarball in two cases:
 
 Baseline restore flow:
 
-1. Look for a cached tarball at `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>.tar.gz`.
-2. If not cached, download from `https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/hive_baseline/<hive_version>-baseline-<version>.tar.gz`.
-3. Look for an extracted cache directory at `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>/`; if missing, extract the tarball there once.
-4. Restore the four volumes from the extracted cache directory in a single `alpine tar` container.
-5. Bumping `HIVE_BASELINE_VERSION` changes both the cache filename and the auto-constructed OSS URL, so CI hosts fetch the newly published tarball instead of reusing an older cached artifact.
+1. Reuse the extracted tree when the four volume directories are complete and `.extract.ready` matches the cache format, baseline version and archive SHA-256 pinned in `fixture-baselines.manifest`.
+2. Otherwise verify the local archive or download it to a temporary file. Publish the extracted cache only after checking its digest and layout.
+3. Restore all four volumes with one Alpine container. If copying fails, discard partial volumes and abort if cleanup fails. Without a usable baseline, `refresh` initializes from scratch and `fast` fails. `--no-load-data` always skips initialization and module refresh.
+
+`prepare-hive-runtime.sh` prepares read-only JARs on the host. The launcher runs `prepare-hive-data.sh` once for the selected versions while other components start. When updating remote data or JARs, update the relative paths and SHA-256 digests in `fixture-archives.manifest` or `fixture-jars.manifest`. Set `HIVE_FIXTURE_URL_PREFIX` to a test mirror's bucket root to override `https://${s3BucketName}.${s3Endpoint}`.
 
 Relevant env vars:
 
@@ -124,7 +124,7 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 ```
 
 Then upload the resulting tarball to OSS at `oss://<s3BucketName>/regression/datalake/pipeline_data/hive_baseline/hive3-baseline-<version>.tar.gz` (same convention for `hive2`).
-To publish a new baseline, update `HIVE_BASELINE_VERSION` once in `docker/thirdparties/custom_settings.env`, produce the new tarballs, and upload them with the matching versioned filenames.
+After uploading both versioned archives, update `HIVE_BASELINE_VERSION` in `custom_settings.env` together with the paths and SHA-256 digests in `fixture-baselines.manifest`.
 
 ---
 
@@ -349,6 +349,7 @@ psql -h 127.0.0.1 -p 5732 -U postgres -d metastore \
 
 | Log file | Content |
 |---|---|
+| `docker/thirdparties/logs/start_hive_prepare.log` | Data extraction and downloads shared by both Hive versions |
 | `docker/thirdparties/logs/start_hive3.log` | Full Hive3 startup output |
 | `docker/thirdparties/logs/start_hive2.log` | Full Hive2 startup output |
 
