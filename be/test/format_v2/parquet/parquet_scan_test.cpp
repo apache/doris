@@ -2656,6 +2656,24 @@ TEST(ParquetScanAdaptivePredicateTest, OrdersByObservedCostPerRejectedRow) {
     EXPECT_EQ(prefetched, std::vector<size_t>({1}));
 }
 
+TEST(ParquetScanAdaptivePredicateTest, PromotesOnlySampledSparseDictionaryPredicates) {
+    using format::parquet::detail::AdaptivePredicateStats;
+    using format::parquet::detail::order_adaptive_predicates;
+    std::unordered_map<size_t, AdaptivePredicateStats> stats {
+            {0, {.cost_per_input_row_ns = 2, .survival_ratio = 0.5, .samples = 1}},
+            {1, {.cost_per_input_row_ns = 1, .survival_ratio = 0.5, .samples = 1}},
+            {2, {.cost_per_input_row_ns = 20, .survival_ratio = 1.0 / 16, .samples = 1}}};
+    const std::vector<size_t> positions {0, 1, 2};
+    const std::vector<size_t> by_cost {1, 0, 2};
+    EXPECT_EQ(order_adaptive_predicates(positions, stats, false), by_cost);
+    EXPECT_EQ(order_adaptive_predicates(positions, stats, true), std::vector<size_t>({2, 1, 0}));
+    stats.at(2).survival_ratio = 0.07;
+    EXPECT_EQ(order_adaptive_predicates(positions, stats, true), by_cost);
+    stats.at(2).survival_ratio = 0.01;
+    stats.at(1).samples = 0;
+    EXPECT_EQ(order_adaptive_predicates(positions, stats, true), positions);
+}
+
 TEST(ParquetScanAdaptivePredicateTest, SamplesWarmupThenAtLowFrequency) {
     using format::parquet::detail::should_sample_adaptive_predicate;
     for (size_t samples = 0; samples < 8; ++samples) {

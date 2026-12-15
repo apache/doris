@@ -64,7 +64,7 @@ namespace detail {
 
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
-        const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
+        const std::unordered_map<size_t, AdaptivePredicateStats>& stats, bool dictionary_only) {
     if (std::ranges::any_of(positions, [&](size_t position) {
             const auto it = stats.find(position);
             return it == stats.end() || it->second.samples == 0;
@@ -79,6 +79,16 @@ std::vector<size_t> order_adaptive_predicates(
         };
         return score(left) < score(right);
     });
+    // Even skipped dictionary IDs need validation. Charging that fixed cost to the few
+    // remaining rows can hide a predicate that would enable sparse decoding downstream.
+    if (dictionary_only && ordered.size() > 1) {
+        const auto best = std::ranges::min_element(
+                ordered, {}, [&](size_t position) { return stats.at(position).survival_ratio; });
+        if (best != ordered.begin() &&
+            stats.at(*best).survival_ratio <= 1.0 / native::SPARSE_DICTIONARY_RATIO) {
+            std::rotate(ordered.begin(), best, best + 1);
+        }
+    }
     return ordered;
 }
 
@@ -2841,8 +2851,16 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
                 _ordered_predicate_positions_scratch.push_back(position);
             }
         }
+        const auto& positions = _ordered_predicate_positions_scratch;
+        const bool dictionary_only =
+                positions.size() > 1 && std::ranges::all_of(positions, [&](size_t position) {
+                    const auto idx = _predicate_indices_by_position_scratch.at(position);
+                    const auto fid = request.predicate_columns[idx].column_id();
+                    const auto it = _current_dictionary_residual_conjuncts.find(fid);
+                    return it != _current_dictionary_residual_conjuncts.end() && it->second.empty();
+                });
         _ordered_predicate_positions_scratch = detail::order_adaptive_predicates(
-                _ordered_predicate_positions_scratch, _predicate_runtime_stats);
+                positions, _predicate_runtime_stats, dictionary_only);
         const auto& ordered_positions = _ordered_predicate_positions_scratch;
         for (size_t order_idx = 0; order_idx < ordered_positions.size(); ++order_idx) {
             const size_t position = ordered_positions[order_idx];

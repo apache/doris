@@ -34,6 +34,9 @@ namespace doris::format::parquet::native {
 // the legacy Parquet reader for filtering or level materialization.
 using level_t = int16_t;
 
+// The scheduler uses the same cutoff as the dictionary index decoder.
+inline constexpr size_t SPARSE_DICTIONARY_RATIO = 16;
+
 class FilterMap {
 public:
     Status init(const uint8_t* filter_map_data, size_t filter_map_size, bool filter_all);

@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -78,13 +79,23 @@ public:
             // One full 4096-row batch also qualifies when the build set is larger than a batch.
             // The relaxed counter only selects a build attempt. _bitmap_ready publishes the data.
             const size_t build_after_rows = std::min<size_t>(keys, 4096);
-            if (rows < build_after_rows &&
-                _short_probe_rows.fetch_add(rows, std::memory_order_relaxed) + rows <
-                        build_after_rows) {
+            const bool short_probe = rows < build_after_rows;
+            if (short_probe) {
+                // Only the span crossing the threshold gets an early attempt. After a transient
+                // refusal, later short probes stay on the hash path without taking the mutex.
+                const size_t previous =
+                        _short_probe_rows.load(std::memory_order_relaxed) >= build_after_rows
+                                ? build_after_rows
+                                : _short_probe_rows.fetch_add(rows, std::memory_order_relaxed);
+                if (previous >= build_after_rows || previous + rows < build_after_rows) {
+                    Base::find_batch_raw_fixed(values, rows, value_width, matches);
+                    return;
+                }
+            }
+            if (!_prepare_bitmap(rows, short_probe)) {
                 Base::find_batch_raw_fixed(values, rows, value_width, matches);
                 return;
             }
-            _prepare_bitmap(rows);
         }
         if (!_bitmap.words) {
             Base::find_batch_raw_fixed(values, rows, value_width, matches);
@@ -130,16 +141,33 @@ private:
         }
     }
 
-    void _prepare_bitmap(size_t rows) const {
+    bool _prepare_bitmap(size_t rows, bool short_probe) const {
         std::lock_guard lock(_bitmap_mutex);
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
-            _bitmap = _build_bitmap(rows);
-            // Cache rejections so later probes do not repeat the key traversal or admission check.
+            // Parquet appends multiple spans to one projected column. The set sees only this
+            // span, so bound early admission by the scheduler's uint16_t selection limit,
+            // including a possible null map. The unused reservation is released immediately.
+            constexpr size_t max_batch = std::numeric_limits<uint16_t>::max();
+            const size_t output_bytes =
+                    short_probe ? PaddedPODArray<Key>::allocated_bytes_for_elements(max_batch) +
+                                          PaddedPODArray<uint8_t>::allocated_bytes_for_elements(
+                                                  max_batch)
+                                : PaddedPODArray<Key>::allocated_bytes_for_elements(rows);
+            auto bitmap = _build_bitmap(output_bytes);
+            if (!bitmap && short_probe) {
+                // Do not publish a transient failure. A full probe may try once more. This
+                // caller must use the hash set without reading a concurrently rebuilt bitmap.
+                return false;
+            }
+            _bitmap = std::move(bitmap).value_or(Bitmap {});
             _bitmap_ready.store(true, std::memory_order_release);
         }
+        return true;
     }
 
-    Bitmap _build_bitmap(size_t rows) const {
+    // An empty Bitmap caches an unsuitable key distribution. Only allocation or reservation
+    // failures return nullopt, since those can change without mutating the set.
+    std::optional<Bitmap> _build_bitmap(size_t output_bytes) const {
         Key min = std::numeric_limits<Key>::max();
         Key max = std::numeric_limits<Key>::min();
         this->any_match_raw(Type, [&](const char* bytes, size_t) {
@@ -155,7 +183,7 @@ private:
         constexpr uint32_t max_span = Type == TYPE_INT ? 1U << 21 : 1U << 23;
         const auto distance = static_cast<UnsignedKey>(max) - static_cast<UnsignedKey>(min);
         if (distance >= max_span) {
-            return {};
+            return Bitmap {};
         }
         const auto span = static_cast<uint32_t>(distance) + 1;
         // A compact INT domain can fit in a bounded bitmap even with relatively few hits.
@@ -164,7 +192,7 @@ private:
         const uint64_t max_words_per_key = Type == TYPE_INT && key_count >= 512 ? 32 : 8;
         const uint64_t words = (span + 63) / 64;
         if (words > key_count * max_words_per_key) {
-            return {};
+            return Bitmap {};
         }
 
         SCOPED_INIT_THREAD_CONTEXT();
@@ -173,15 +201,14 @@ private:
         BitmapDeleter deleter {bytes, memory.limiter_mem_tracker_sptr()};
         // Reserve the bitmap and room for a full fixed-width output column atomically.
         // Different runtime filters can build their indexes against the same query limiter.
-        const size_t output_bytes = PaddedPODArray<Key>::allocated_bytes_for_elements(rows);
         const size_t required_bytes = bytes + output_bytes;
         const bool reserve_here = memory.reserved_mem() == 0;
         if (reserve_here) {
             if (!memory.try_reserve(required_bytes).ok()) {
-                return {};
+                return std::nullopt;
             }
         } else if (memory.reserved_mem() < required_bytes) {
-            return {};
+            return std::nullopt;
         }
         Defer release_unused_reservation([&] {
             if (reserve_here) {
@@ -199,7 +226,7 @@ private:
             if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
                 throw;
             }
-            return {};
+            return std::nullopt;
         }
         Bitmap result {.base = static_cast<UnsignedKey>(min),
                        .span = static_cast<uint32_t>(span),

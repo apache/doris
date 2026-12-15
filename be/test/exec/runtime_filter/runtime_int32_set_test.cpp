@@ -286,6 +286,61 @@ TEST(RuntimeInt32SetTest, LeavesHeadroomForProjectedInt32Batch) {
     EXPECT_NO_THROW(output.resize(values.size()));
 }
 
+TEST(RuntimeInt32SetTest, ShortSpansLeaveRoomForTheWholeProjectedBatch) {
+    RuntimeInt32Set set(false);
+    for (int32_t i = 0; i < 32000; ++i) {
+        const int32_t key = i * 25;
+        set.insert(&key);
+    }
+    std::array<int32_t, 2048> values {};
+    std::array<uint8_t, 2048> matches;
+    matches.fill(1);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    ASSERT_FALSE(set._bitmap_ready.load());
+    PaddedPODArray<int32_t> output;
+    output.resize(values.size());
+    // The second span crosses the build threshold. A 100,000-byte bitmap would leave
+    // enough room for a separate span (16 KiB), but not the combined column (32 KiB).
+    auto tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::QUERY, "runtime-in-fragmented-output", 100000 + 20 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_FALSE(set._bitmap.words);
+    EXPECT_TRUE(tracker->check_limit(PaddedPODArray<int32_t>::allocated_bytes_for_elements(
+                                             output.size() + values.size()))
+                        .ok());
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+}
+
+TEST(RuntimeInt32SetTest, FullProbeRetriesAfterShortSpanPressure) {
+    RuntimeInt32Set set(false);
+    for (int32_t i = 0; i < 800; ++i) {
+        const int32_t key = i * 100;
+        set.insert(&key);
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-retry", 10 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    std::array<int32_t, 400> values {};
+    std::array<uint8_t, 400> matches;
+    matches.fill(1);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_FALSE(set._bitmap.words);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+    tracker->set_limit(2 * 1024 * 1024);
+    // Short spans must not start retrying allocation on every decoder call.
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_FALSE(set._bitmap.words);
+    std::array<int32_t, 4096> full {};
+    std::array<uint8_t, 4096> expected;
+    expected.fill(1);
+    EXPECT_EQ(probe(set, full, expected), expected);
+    EXPECT_TRUE(set._bitmap.words);
+}
+
 TEST(RuntimeInt32SetTest, ConcurrentFiltersShareOneQueryBitmapBudget) {
     RuntimeInt32Set first_set(false);
     RuntimeInt32Set second_set(false);
