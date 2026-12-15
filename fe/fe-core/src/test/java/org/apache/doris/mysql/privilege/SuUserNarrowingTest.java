@@ -70,7 +70,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * person's own WORKLOAD GROUP usage (placement follows the person; never wider than their own
  * session); plus the PROXY_PRIV gate, the target-grants ceiling, the parser round trip and the
  * no-ConnectContext metadata-RPC path.
- * End-to-end row-policy + audit coverage belongs to the regression suite, not here.
+ * The row policies of a narrowed session are pinned on the planned filter here; audit coverage belongs to
+ * the regression suite.
  */
 public class SuUserNarrowingTest extends TestWithFeService {
 
@@ -972,6 +973,59 @@ public class SuUserNarrowingTest extends TestWithFeService {
             Deencapsulation.setField(ctx, "cloudCluster", "group_of_target");
             ctx.clearSessionNarrowing();
             Assertions.assertNull(Deencapsulation.getField(ctx, "cloudCluster"));
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    /**
+     * The row policies a narrowed session runs under, read off the planned filter. The session holds
+     * exactly the listed roles: the RESTRICTIVE policy bound to a listed role is planned, the one bound to a
+     * role outside the list is not. The policy bound to the target account itself is matched by the
+     * account's user name and is planned whatever the list. Both roles grant SELECT on the table, so each
+     * narrowing below can read it and plans a filter.
+     */
+    @Test
+    public void testNarrowedSessionPlansTheRowPoliciesOfTheListedRolesAndOfTheAccount() throws Exception {
+        createTable("create table test.su_rows_t (k1 int, k2 int) distributed by hash(k1) buckets 1 "
+                + "properties('replication_num' = '1')");
+        addUser("rows_person", true);
+        createRole("rows_limited");
+        createRole("rows_reader");
+        grantPriv("GRANT SELECT_PRIV ON internal.test.su_rows_t TO ROLE 'rows_limited';");
+        grantPriv("GRANT SELECT_PRIV ON internal.test.su_rows_t TO ROLE 'rows_reader';");
+        grantRole("GRANT 'rows_limited','rows_reader' TO 'rows_person'@'%'");
+        createPolicy("CREATE ROW POLICY su_rows_of_role ON test.su_rows_t AS RESTRICTIVE"
+                + " TO ROLE rows_limited USING (k1 = 7031)");
+        createPolicy("CREATE ROW POLICY su_rows_of_account ON test.su_rows_t AS RESTRICTIVE"
+                + " TO rows_person USING (k2 = 9047)");
+        addUser("rows_svc", true);
+        grantPriv("GRANT PROXY_PRIV ON *.*.* TO 'rows_svc'@'%';");
+
+        // narrowed to the role the policy is bound to: that policy is planned, and the account's
+        String limited = planOfNarrowedRead("rows_svc", "rows_person", "rows_limited");
+        Assertions.assertTrue(limited.contains("7031"), limited);
+        Assertions.assertTrue(limited.contains("9047"), limited);
+
+        // narrowed to the other role only: the policy of the role outside the list is not planned, the
+        // account's still is
+        String reader = planOfNarrowedRead("rows_svc", "rows_person", "rows_reader");
+        Assertions.assertFalse(reader.contains("7031"), reader);
+        Assertions.assertTrue(reader.contains("9047"), reader);
+
+        // narrowed to both: the role's policy is planned, and the account's
+        String both = planOfNarrowedRead("rows_svc", "rows_person", "rows_limited", "rows_reader");
+        Assertions.assertTrue(both.contains("7031"), both);
+        Assertions.assertTrue(both.contains("9047"), both);
+    }
+
+    /** The plan of a read of test.su_rows_t by a session of the switcher narrowed to the target and roles. */
+    private String planOfNarrowedRead(String switcher, String target, String... roles) throws Exception {
+        ConnectContext ctx = createCtx(ident(switcher), "127.0.0.1");
+        try {
+            new SuUserCommand(new UserIdentity(target, "%"), Lists.newArrayList(roles), null).run(ctx, null);
+            Assertions.assertTrue(ctx.isSessionRoleNarrowed());
+            return getSQLPlanOrErrorMsg(ctx, "EXPLAIN SELECT * FROM test.su_rows_t", false);
         } finally {
             connectContext.setThreadLocalInfo();
         }

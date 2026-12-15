@@ -55,8 +55,11 @@ import java.util.Set;
  * <ul>
  * <li>Allowed only for accounts holding {@code PROXY_PRIV} (or {@code ADMIN_PRIV}, which implies
  *     it); a session that does not switch keeps the switching account's own grants.</li>
- * <li>Narrowing only: every requested role must already be GRANTED to the target user, so the
- *     session can never exceed the person's real authority.</li>
+ * <li>Narrowing only: every requested role must already be GRANTED to the target user. The session
+ *     then holds exactly the listed roles: the grants of those roles and the row policies bound to
+ *     those roles. A grant or a row policy bound to a role outside the list does not apply. A row
+ *     policy bound to the target account itself ({@code TO 'user'}) is matched by the account's user
+ *     name, so it applies in every narrowed session of that account, whatever the list.</li>
  * <li>One-shot: a switched session cannot SU again, and nothing widens it. A connection reset
  *     reverts to the authenticated identity ({@link ConnectContext#revertSessionNarrowing}).</li>
  * </ul>

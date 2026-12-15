@@ -27,17 +27,23 @@ suite("test_su_session_narrowing", "p0,auth") {
     String tenantRole = 'su_narrow_tenant'
     String otherRole = 'su_narrow_other'
     String extraRole = 'su_narrow_extra'
+    String limitedRole = 'su_narrow_limited'
+    String readerRole = 'su_narrow_reader'
     String roleDb = 'su_narrow_role_db'
     String ownDb = 'su_narrow_own_db'
 
     try_sql("DROP ROW POLICY IF EXISTS su_narrow_tenant_rows ON ${roleDb}.t")
     try_sql("DROP ROW POLICY IF EXISTS su_narrow_extra_rows ON ${roleDb}.t")
     try_sql("DROP ROW POLICY IF EXISTS su_narrow_person_rows ON ${roleDb}.t")
+    try_sql("DROP ROW POLICY IF EXISTS su_narrow_limited_rows ON ${roleDb}.p")
+    try_sql("DROP ROW POLICY IF EXISTS su_narrow_person_p_rows ON ${roleDb}.p")
     try_sql("DROP USER ${svc}")
     try_sql("DROP USER ${person}")
     try_sql("DROP ROLE ${tenantRole}")
     try_sql("DROP ROLE ${otherRole}")
     try_sql("DROP ROLE ${extraRole}")
+    try_sql("DROP ROLE ${limitedRole}")
+    try_sql("DROP ROLE ${readerRole}")
     sql """DROP DATABASE IF EXISTS ${roleDb}"""
     sql """DROP DATABASE IF EXISTS ${ownDb}"""
 
@@ -70,6 +76,20 @@ suite("test_su_session_narrowing", "p0,auth") {
            TO ROLE '${extraRole}' USING (k = 2)"""
     sql """CREATE ROW POLICY su_narrow_person_rows ON ${roleDb}.t AS RESTRICTIVE
            TO '${person}'@'%' USING (k < 3)"""
+    // a second table read through two more roles of the person: both grant SELECT on it, one also
+    // carries a RESTRICTIVE policy, and the person carries one by name
+    sql """CREATE TABLE ${roleDb}.p (k1 INT, k2 INT) DISTRIBUTED BY HASH(k1) BUCKETS 1
+           PROPERTIES ('replication_num' = '1')"""
+    sql """INSERT INTO ${roleDb}.p VALUES (1, 1), (2, 1), (1, 5), (2, 5)"""
+    sql """CREATE ROLE ${limitedRole}"""
+    sql """CREATE ROLE ${readerRole}"""
+    sql """GRANT SELECT_PRIV ON ${roleDb}.p TO ROLE '${limitedRole}'"""
+    sql """GRANT SELECT_PRIV ON ${roleDb}.p TO ROLE '${readerRole}'"""
+    sql """GRANT '${limitedRole}', '${readerRole}' TO '${person}'@'%'"""
+    sql """CREATE ROW POLICY su_narrow_limited_rows ON ${roleDb}.p AS RESTRICTIVE
+           TO ROLE '${limitedRole}' USING (k1 = 1)"""
+    sql """CREATE ROW POLICY su_narrow_person_p_rows ON ${roleDb}.p AS RESTRICTIVE
+           TO '${person}'@'%' USING (k2 = 1)"""
     // the service account: nothing but the right to switch
     sql """GRANT PROXY_PRIV ON *.*.* TO '${svc}'@'%'"""
     // the framework connects with the default database in the URL, which needs a privilege on it
@@ -188,6 +208,25 @@ suite("test_su_session_narrowing", "p0,auth") {
             }
         }
 
+        // the session holds exactly the listed roles: the grants of those roles and the row policies
+        // bound to those roles. A policy bound to a role outside the list does not apply; the policy
+        // bound to the person by name applies whatever the list
+        connect(svc, pwd, context.config.jdbcUrl) {
+            sql """SU '${person}'@'%' WITH ROLES ('${limitedRole}')"""
+            def rows = sql """SELECT k1, k2 FROM ${roleDb}.p ORDER BY k1, k2"""
+            assertEquals([[1, 1]], rows.collect { [it[0] as int, it[1] as int] })
+        }
+        connect(svc, pwd, context.config.jdbcUrl) {
+            sql """SU '${person}'@'%' WITH ROLES ('${readerRole}')"""
+            def rows = sql """SELECT k1, k2 FROM ${roleDb}.p ORDER BY k1, k2"""
+            assertEquals([[1, 1], [2, 1]], rows.collect { [it[0] as int, it[1] as int] })
+        }
+        connect(svc, pwd, context.config.jdbcUrl) {
+            sql """SU '${person}'@'%' WITH ROLES ('${limitedRole}', '${readerRole}')"""
+            def rows = sql """SELECT k1, k2 FROM ${roleDb}.p ORDER BY k1, k2"""
+            assertEquals([[1, 1]], rows.collect { [it[0] as int, it[1] as int] })
+        }
+
         // the person's own login is untouched: both grants live, both roles' policies apply,
         // nothing is narrowed
         connect(person, pwd, context.config.jdbcUrl) {
@@ -195,6 +234,9 @@ suite("test_su_session_narrowing", "p0,auth") {
             assertEquals(1, own[0][0] as int)
             def role = sql """SELECT COUNT(*) FROM ${roleDb}.t"""
             assertEquals(2, role[0][0] as int)
+            // every role the person holds counts, the limited one's policy included
+            def limited = sql """SELECT k1, k2 FROM ${roleDb}.p ORDER BY k1, k2"""
+            assertEquals([[1, 1]], limited.collect { [it[0] as int, it[1] as int] })
             def narrowed = sql """SELECT CAST(session_is_narrowed() AS INT)"""
             assertEquals(0, narrowed[0][0] as int)
         }
@@ -202,11 +244,15 @@ suite("test_su_session_narrowing", "p0,auth") {
         try_sql("DROP ROW POLICY IF EXISTS su_narrow_tenant_rows ON ${roleDb}.t")
         try_sql("DROP ROW POLICY IF EXISTS su_narrow_extra_rows ON ${roleDb}.t")
         try_sql("DROP ROW POLICY IF EXISTS su_narrow_person_rows ON ${roleDb}.t")
+        try_sql("DROP ROW POLICY IF EXISTS su_narrow_limited_rows ON ${roleDb}.p")
+        try_sql("DROP ROW POLICY IF EXISTS su_narrow_person_p_rows ON ${roleDb}.p")
         try_sql("DROP USER ${svc}")
         try_sql("DROP USER ${person}")
         try_sql("DROP ROLE ${tenantRole}")
         try_sql("DROP ROLE ${otherRole}")
         try_sql("DROP ROLE ${extraRole}")
+        try_sql("DROP ROLE ${limitedRole}")
+        try_sql("DROP ROLE ${readerRole}")
         try_sql("DROP DATABASE IF EXISTS ${roleDb}")
         try_sql("DROP DATABASE IF EXISTS ${ownDb}")
     }
