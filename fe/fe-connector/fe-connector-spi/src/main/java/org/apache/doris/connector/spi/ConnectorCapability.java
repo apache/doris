@@ -281,6 +281,16 @@ public enum ConnectorCapability {
      */
     SUPPORTS_SORT_ORDER,
     /**
+     * Indicates the connector accepts {@code VARBINARY} nested in complex types in {@code CREATE TABLE}.
+     *
+     * <p>fe-core rejects nested VARBINARY for every other target. Top-level VARBINARY is rejected only for
+     * OLAP tables, which cannot store it; other connectors validate it themselves. The connector owns the
+     * type mapping.</p>
+     *
+     * <p><b>Scope: catalog-wide only.</b> Like {@link #SUPPORTS_SORT_ORDER}, the table does not exist yet.</p>
+     */
+    SUPPORTS_NESTED_VARBINARY_TYPES,
+    /**
      * Indicates the connector supports {@code ALTER TABLE} column schema-change DDL, including
      * dotted nested paths (e.g. {@code ADD/DROP/RENAME/MODIFY COLUMN s.b}, {@code arr.element},
      * {@code m.value}) and {@code MODIFY COLUMN ... COMMENT}.
@@ -352,5 +362,20 @@ public enum ConnectorCapability {
      * <p><b>Scope: catalog-wide OR per-table.</b> An iceberg-on-HMS table inherits it through the per-table
      * set the gateway reflects from its sibling, exactly like {@link #SUPPORTS_NESTED_COLUMN_PRUNE}.</p>
      */
-    SUPPORTS_WRITE_ONLY_DEFAULTS
+    SUPPORTS_WRITE_ONLY_DEFAULTS,
+    /**
+     * Indicates the engine reads this catalog's views through {@link ConnectorViewOps#getViewMetadata} and serves
+     * SHOW CREATE VIEW for them. For a view read through its SQL representations it picks the representation itself,
+     * binds it in the namespace saved in the view, checks the result against the declared columns, and checks the
+     * caller's privileges on the relations the view reads (invoker rights). A view whose snapshot carries a stored
+     * definition ({@link ConnectorViewMetadata#legacyDefinition()}), such as a traditional Hive view, is analyzed in
+     * the catalog and database that hold it and keeps the view-level privilege contract, which then also covers what
+     * it reads, views read through representations included. Without the capability the engine keeps the original
+     * contract for every view: one {@link ConnectorViewOps#getViewDefinition} per read, analyzed in the catalog and
+     * database that hold the view. Only meaningful together with {@link #SUPPORTS_VIEW}.
+     *
+     * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for
+     * {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads any view.</p>
+     */
+    SUPPORTS_VIEW_METADATA
 }

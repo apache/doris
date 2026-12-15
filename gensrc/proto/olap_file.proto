@@ -211,6 +211,7 @@ message RowsetMetaPB {
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;
 
+    optional RowsetVariantDescFingerprintPB variant_desc_fingerprint = 202;
 }
 
 message SchemaDictKeyList {
@@ -342,6 +343,14 @@ message RowsetMetaCloudPB {
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;
 
+    optional RowsetVariantDescFingerprintPB variant_desc_fingerprint = 202;
+}
+
+message RowsetVariantDescFingerprintPB {
+    // Each digest contains the 32 raw SHA-256 bytes. Use new field numbers
+    // if the fingerprint algorithm changes.
+    optional bytes layout_digest = 1;
+    optional bytes segment_set_digest = 2;
 }
 
 message SegmentStatisticsPB {
@@ -349,6 +358,7 @@ message SegmentStatisticsPB {
     optional int64 data_size = 2;
     optional int64 index_size = 3;
     optional KeyBoundsPB key_bounds = 4;
+    optional string variant_desc_fingerprint = 6;
 }
 
 // Local-mode only kv value for reclaiming remote rowset.

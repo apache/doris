@@ -25,7 +25,9 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "format_v2/file_reader.h"
 #include "format_v2/parquet/native_schema_desc.h"
 #include "format_v2/parquet/parquet_type.h"
 
@@ -368,43 +370,74 @@ Status build_parquet_column_schema(const NativeFieldDescriptor& schema,
     return Status::OK();
 }
 
-void sync_schema_types_from_column(const format::ColumnDefinition& column,
-                                   ParquetColumnSchema* schema) {
-    DORIS_CHECK(schema != nullptr);
-    DORIS_CHECK(column.type != nullptr);
-    // ColumnDefinition wraps required file fields as nullable for table mapping.
-    schema->type =
-            schema->type->is_nullable() ? make_nullable(column.type) : remove_nullable(column.type);
-    schema->type_descriptor.doris_type = schema->type;
-    DORIS_CHECK(column.children.size() == schema->children.size());
-    for (size_t i = 0; i < column.children.size(); ++i) {
-        sync_schema_types_from_column(column.children[i], schema->children[i].get());
+Status apply_output_bindings(const std::vector<format::FileColumnReadBinding>& bindings,
+                             std::vector<std::unique_ptr<ParquetColumnSchema>>* fields) {
+    const auto bind = [&](auto&& self, const format::FileColumnReadBinding& binding, size_t depth,
+                          auto* children) -> Status {
+        const auto id = binding.path[depth].value();
+        const auto found = std::ranges::find_if(
+                *children, [id](const auto& child) { return child->local_id == id; });
+        if (found == children->end()) {
+            return Status::InvalidArgument("Invalid file-local output binding column {}", id);
+        }
+        auto* field = found->get();
+        if (depth + 1 < binding.path.size()) {
+            RETURN_IF_ERROR(self(self, binding, depth + 1, &field->children));
+            rebuild_logical_complex_type(field, true);
+            field->type_descriptor.doris_type = field->type;
+            return Status::OK();
+        }
+        const auto primitive = remove_nullable(field->type)->get_primitive_type();
+        if (binding.representation != format::FileValueRepresentation::BINARY ||
+            (primitive != TYPE_GEOMETRY && primitive != TYPE_GEOGRAPHY &&
+             primitive != TYPE_VARBINARY)) {
+            return Status::InvalidArgument(
+                    "Unsupported physical output representation for column {}", id);
+        }
+        auto binary = std::make_shared<DataTypeVarbinary>();
+        field->type = field->type->is_nullable() ? make_nullable(binary) : binary;
+        field->type_descriptor.doris_type = field->type;
+        return Status::OK();
+    };
+    for (const auto& binding : bindings) {
+        if (binding.path.empty()) {
+            return Status::InvalidArgument("Empty file-local output binding");
+        }
+        RETURN_IF_ERROR(bind(bind, binding, 0, fields));
     }
+    return Status::OK();
 }
 
-bool apply_spatial_binary_types(format::ColumnDefinition* column, ParquetColumnSchema* schema) {
+bool apply_uuid_types(format::ColumnDefinition* column, ParquetColumnSchema* schema) {
     DORIS_CHECK(column->local_id == schema->local_id);
-    // A table-mapped BINARY leaf may have a spatial native annotation. Update the split-local
-    // reader schema used by both dictionary and plain-page readers, leaving the footer cache alone.
-    const auto physical_type = remove_nullable(schema->type)->get_primitive_type();
-    if ((physical_type == TYPE_GEOMETRY || physical_type == TYPE_GEOGRAPHY) &&
-        remove_nullable(column->type)->get_primitive_type() == TYPE_VARBINARY) {
-        schema->type = schema->type->is_nullable() ? column->type : remove_nullable(column->type);
-        schema->type_descriptor.doris_type = schema->type;
+    const auto requested = remove_nullable(column->type)->get_primitive_type();
+    const auto physical = remove_nullable(schema->type)->get_primitive_type();
+    auto& descriptor = schema->type_descriptor;
+    // Hudi's default Avro writer stores UUID as unannotated FIXED(16). Decoding these bytes
+    // as text before a UUID cast produces NULL, for example for fedcba98-7654-3210-8123-456789abcdef.
+    if (requested == TYPE_UUID && (physical == TYPE_STRING || physical == TYPE_VARBINARY) &&
+        descriptor.physical_type == tparquet::Type::FIXED_LEN_BYTE_ARRAY &&
+        descriptor.fixed_length == 16 && !descriptor.is_decimal &&
+        !descriptor.is_string_annotation && descriptor.unsupported_reason.empty()) {
+        schema->type = column->type->is_nullable() && !schema->type->is_nullable()
+                               ? remove_nullable(column->type)
+                               : column->type;
+        descriptor.doris_type = schema->type;
+        // Physical bounds are binary, not the canonical UUID text seen by predicates.
+        descriptor.is_uuid = true;
         return true;
     }
+    if (schema->children.empty()) {
+        // A legacy STRING UUID still needs the ordinary text-to-UUID cast; do not reinterpret it.
+        column->type = make_nullable(schema->type);
+        return false;
+    }
+    DORIS_CHECK(column->children.size() == schema->children.size());
     bool changed = false;
     for (size_t i = 0; i < column->children.size(); ++i) {
-        changed |= apply_spatial_binary_types(&column->children[i], schema->children[i].get());
+        changed |= apply_uuid_types(&column->children[i], schema->children[i].get());
     }
-    // Keep sibling semantics already applied to this split, such as a TIMESTAMPTZ marker on
-    // another child of the same STRUCT. Rebuilding from the native footer would restore the
-    // old DATETIMEV2 child and make the file block disagree with the reader output.
     if (changed) {
-        DORIS_CHECK(column->children.size() == schema->children.size());
-        for (size_t i = 0; i < column->children.size(); ++i) {
-            sync_schema_types_from_column(column->children[i], schema->children[i].get());
-        }
         rebuild_logical_complex_type(schema, true);
         column->type = make_nullable(schema->type);
     }

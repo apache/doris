@@ -481,6 +481,11 @@ public class CreateTableInfo {
         Preconditions.checkState(!Strings.isNullOrEmpty(ctlName), "catalog name is null or empty");
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName), "database name is null or empty");
 
+        // Only nested VARBINARY needs the connector's opt-in; ordinary DDL must not initialize a connector for it.
+        boolean allowNestedVarbinary = columns.stream().anyMatch(ColumnDefinition::containsNestedVarBinaryType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES);
         //check datatype: datev1, decimalv2
         for (ColumnDefinition columnDef : columns) {
             columnDef.analyzeType();
@@ -493,6 +498,7 @@ public class CreateTableInfo {
             if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
+            columnDef.setAllowNestedVarbinary(allowNestedVarbinary);
             if (columnDef.getType().isDateType() && Config.disable_datev1) {
                 throw new AnalysisException(
                         "Disable to create table with `DATE` type columns, please use `DATEV2`.");

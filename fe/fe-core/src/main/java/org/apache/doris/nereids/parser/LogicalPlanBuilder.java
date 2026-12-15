@@ -453,6 +453,7 @@ import org.apache.doris.nereids.DorisParser.ShowTriggersContext;
 import org.apache.doris.nereids.DorisParser.ShowUserPropertiesContext;
 import org.apache.doris.nereids.DorisParser.ShowVariablesContext;
 import org.apache.doris.nereids.DorisParser.ShowViewContext;
+import org.apache.doris.nereids.DorisParser.ShowViewDialectsContext;
 import org.apache.doris.nereids.DorisParser.ShowWarningErrorCountContext;
 import org.apache.doris.nereids.DorisParser.ShowWarningErrorsContext;
 import org.apache.doris.nereids.DorisParser.ShowWhitelistContext;
@@ -1999,19 +2000,22 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public AdminCompactTableCommand visitAdminCompactTable(AdminCompactTableContext ctx) {
         TableRefInfo tableRefInfo = visitBaseTableRefContext(ctx.baseTableRef());
-        EqualTo equalTo = null;
-        if (ctx.WHERE() != null) {
-            StringLiteral left = new StringLiteral(stripQuotes(ctx.TYPE().getText()));
-            StringLiteral right = new StringLiteral(stripQuotes(ctx.STRING_LITERAL().getText()));
-            equalTo = new EqualTo(left, right);
-        }
-        return new AdminCompactTableCommand(tableRefInfo, equalTo);
+        return new AdminCompactTableCommand(tableRefInfo, parseCompactionType(ctx.compactionTypeClause()));
     }
 
     @Override
     public AdminCompactTabletCommand visitAdminCompactTablet(AdminCompactTabletContext ctx) {
-        String compactionType = stripQuotes(ctx.STRING_LITERAL().getText());
-        return new AdminCompactTabletCommand(Long.parseLong(ctx.tabletId.getText()), compactionType);
+        return new AdminCompactTabletCommand(Long.parseLong(ctx.tabletId.getText()),
+                parseCompactionType(ctx.compactionTypeClause()));
+    }
+
+    private String parseCompactionType(DorisParser.CompactionTypeClauseContext ctx) {
+        PropertyItemContext property = ctx.propertyItem();
+        String key = parsePropertyKey(property.key);
+        if (!PropertyAnalyzer.PROPERTIES_TYPE.equalsIgnoreCase(key)) {
+            throw new ParseException("Unknown compaction property '" + key + "'. Expected 'type'", ctx);
+        }
+        return parsePropertyValue(property.value);
     }
 
     @Override
@@ -7177,6 +7181,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public LogicalPlan visitShowCreateTable(ShowCreateTableContext ctx) {
         List<String> nameParts = visitMultipartIdentifier(ctx.name);
         return new ShowCreateTableCommand(new TableNameInfo(nameParts), ctx.BRIEF() != null);
+    }
+
+    @Override
+    public LogicalPlan visitShowViewDialects(ShowViewDialectsContext ctx) {
+        return new ShowCreateViewCommand(new TableNameInfo(visitMultipartIdentifier(ctx.name)), true);
     }
 
     @Override

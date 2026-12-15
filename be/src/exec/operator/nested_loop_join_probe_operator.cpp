@@ -18,6 +18,7 @@
 #include "exec/operator/nested_loop_join_probe_operator.h"
 
 #include <memory>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/exception.h"
@@ -228,6 +229,32 @@ void process_build_block(int64_t build_block_pos, Block& block, const Block& bui
         const ColumnWithTypeAndName& src_column = build_block.get_by_position(i);
         append_many_from_source(dst_columns[probe_side_columns + i], src_column, build_block_pos,
                                 max_added_rows);
+    }
+}
+
+void NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(
+        Block& output, const Block& probe, const Block& build,
+        const std::set<int>* materialized_columns) {
+    const size_t rows = probe.rows();
+    const size_t probe_columns = probe.columns();
+    for (size_t i = 0; i < output.columns(); ++i) {
+        const auto& target = output.get_by_position(i);
+        if (materialized_columns != nullptr && !materialized_columns->contains(cast_set<int>(i))) {
+            output.replace_by_position(i,
+                                       target.type->create_column_const_with_default_value(rows));
+        } else if (i < probe_columns) {
+            const auto& column = probe.get_by_position(i).column;
+            output.replace_by_position(
+                    i,
+                    align_eval_column_nullable(target, column->convert_to_full_column_if_const()));
+        } else {
+            const auto& scalar = build.get_by_position(i - probe_columns).column;
+            // The cleared destination can retain a batch-sized buffer. Reuse it to avoid
+            // reserving a fresh buffer while the old one is still live.
+            auto destination = output.mutate_column_scoped(i);
+            append_many_from_column(destination.mutable_column(),
+                                    *scalar->convert_to_full_column_if_const(), 0, rows);
+        }
     }
 }
 
@@ -1169,6 +1196,31 @@ Status NestedLoopJoinProbeOperatorX::push(doris::RuntimeState* state, Block* blo
     COUNTER_UPDATE(local_state._probe_rows_counter, block->rows());
     COUNTER_SET(local_state._memory_used_counter, block->allocated_bytes());
     SCOPED_PEAK_MEM(&local_state.estimate_memory_usage());
+    const auto& build_blocks = local_state._shared_state->build_blocks;
+    const auto rows = block->rows();
+    if (_join_op == TJoinOp::CROSS_JOIN && !_is_mark_join && _join_conjuncts.empty() &&
+        build_blocks.size() == 1 && build_blocks.front().rows() == 1 && rows > 0 &&
+        std::cmp_less_equal(rows, state->batch_size()) &&
+        block->columns() == _num_probe_side_columns &&
+        build_blocks.front().columns() == _num_build_side_columns &&
+        local_state._join_block.columns() == _num_probe_side_columns + _num_build_side_columns) {
+        // One build row preserves the probe order and cardinality, so the output can share
+        // the probe columns without running the nested-loop copy or lazy filter pass.
+        SCOPED_TIMER(local_state._loop_join_timer);
+        DCHECK_EQ(local_state._join_block.rows(), 0);
+        {
+            // Eager joins also charge scalar expansion to temporary block construction.
+            SCOPED_TIMER(_enable_lazy_materialize ? nullptr
+                                                  : local_state._output_temp_blocks_timer);
+            NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(
+                    local_state._join_block, *block, build_blocks.front(),
+                    _enable_lazy_materialize ? &_materialize_column_ids : nullptr);
+        }
+        local_state._shared_state->probe_side_eos = eos;
+        local_state._matched_rows_done = eos;
+        local_state._need_more_input_data = !eos;
+        return Status::OK();
+    }
     local_state._cur_probe_row_visited_flags.resize(block->rows());
     std::fill(local_state._cur_probe_row_visited_flags.begin(),
               local_state._cur_probe_row_visited_flags.end(), 0);

@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.UUID;
 
 /**
  * Converts {@link ConnectorExpression} trees into SQL WHERE clauses
@@ -611,10 +612,14 @@ public final class JdbcQueryBuilder {
         return false;
     }
 
+    private boolean requiresLocalUuidOrdering() {
+        return dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER || dbType == JdbcDbType.MYSQL;
+    }
+
     private String comparisonToSql(ConnectorComparison comp, Map<String, String> colMapping) {
-        // ClickHouse and SQL Server UUID ordering differs from Doris unsigned 128-bit order.
-        // Equality remains pushable, but remote range filtering would discard valid rows.
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER)
+        // MariaDB UUIDv1, ClickHouse and SQL Server ordering differs from Doris unsigned UUID order.
+        // Representable equality remains pushable, but remote ranges would discard valid rows.
+        if (requiresLocalUuidOrdering()
                 && (isUuidValue(comp.getLeft()) || isUuidValue(comp.getRight()))) {
             switch (comp.getOperator()) {
                 case LT:
@@ -721,8 +726,9 @@ public final class JdbcQueryBuilder {
     }
 
     private String betweenToSql(ConnectorBetween between, Map<String, String> colMapping) {
-        // BETWEEN also depends on UUID ordering (including its bounds).
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER) && (isUuidValue(between.getValue())
+        // BETWEEN also needs local UUID ordering on MariaDB, ClickHouse and SQL Server.
+        if (requiresLocalUuidOrdering()
+                && (isUuidValue(between.getValue())
                 || isUuidValue(between.getLower()) || isUuidValue(between.getUpper()))) {
             return null;
         }
@@ -770,6 +776,11 @@ public final class JdbcQueryBuilder {
             return null;
         }
         String funcName = func.getFunctionName();
+        // An outer equality can still compare the wrong UUID if the remote function orders its arguments.
+        if (requiresLocalUuidOrdering() && ("least".equalsIgnoreCase(funcName) || "greatest".equalsIgnoreCase(funcName))
+                && func.getArguments().stream().anyMatch(JdbcQueryBuilder::isUuidValue)) {
+            return null;
+        }
 
         // 0. Handle arithmetic operators rendered as infix: (arg1 + arg2)
         if (ARITHMETIC_OPERATORS.contains(funcName) && func.getArguments().size() == 2) {
@@ -836,6 +847,18 @@ public final class JdbcQueryBuilder {
         return JdbcIdentifierQuoter.quoteRemoteIdentifier(dbType, remoteName);
     }
 
+    private static boolean isMariaDbUuid(String value) {
+        try {
+            UUID uuid = UUID.fromString(value);
+            int variantByte = (int) (uuid.getLeastSignificantBits() >>> 56);
+            // MariaDB rejects version >= 8 with byte 8 in [1, 0x80]. Its comparator returns SQL NULL
+            // on conversion failure, so even inequality/NOT IN can discard valid Doris UUID rows.
+            return uuid.version() < 8 || variantByte == 0 || variantByte > 0x80;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private String literalToSql(ConnectorLiteral lit) {
         if (lit.isNull()) {
             return "NULL";
@@ -843,6 +866,10 @@ public final class JdbcQueryBuilder {
         Object val = lit.getValue();
         if (val instanceof List) {
             // An ARRAY literal has no spelling the remote dialects share, and its elements' text is not SQL.
+            return null;
+        }
+        if (dbType == JdbcDbType.MYSQL && "UUID".equalsIgnoreCase(lit.getType().getTypeName())
+                && (!(val instanceof String) || !isMariaDbUuid((String) val))) {
             return null;
         }
         if ("UUID".equalsIgnoreCase(lit.getType().getTypeName())

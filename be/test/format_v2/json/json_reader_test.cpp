@@ -54,7 +54,7 @@
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_data.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
@@ -1119,7 +1119,7 @@ TEST(JsonReaderTest, AppliesDeleteAndNormalConjunctsWithPredicateFilterAccountin
 }
 
 // Partition-only scans have no file-local output columns, but still need one logical row per
-// accepted JSON record so TableReader can materialize the partition constants.
+// accepted JSON record so NativeTableReader can materialize the partition constants.
 TEST(JsonReaderTest, EmptyFileProjectionPreservesRows) {
     ObjectPool pool;
     const auto slots = build_slots(&pool);
@@ -1250,7 +1250,7 @@ TEST(JsonReaderTest, EmptyFileProjectionMaterializesPartitionRows) {
     RuntimeProfile profile("json_partition_only");
     MockRuntimeState state;
     state._batch_size = 2;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = {partition},
                              .conjuncts = {},
                              .format = FileFormat::JSON,

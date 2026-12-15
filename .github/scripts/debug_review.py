@@ -32,6 +32,10 @@ FC = "https://doris-cigger-hk-rcyzovlhbu.cn-hongkong.fcapp.run/reviews"
 AUDIENCE = "urn:apache:doris:ci:review"
 
 
+class ReviewSuperseded(ValueError):
+    pass
+
+
 class TransientHTTPError(Exception):
     pass
 
@@ -149,10 +153,7 @@ def review(pr, head, base):
     focus = requested_focus()
     rerun = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")) > 1
     if not current():
-        if rerun:
-            raise ValueError("The PR snapshot changed. Post a new /review.")
-        print("PR changed before dispatch")
-        return
+        raise ReviewSuperseded("The PR snapshot changed before dispatch. Post a new /review on the open PR.")
     if rerun:
         # FC and its inbox deduplicate by run ID across GitHub reruns. A run
         # that already authorized another snapshot needs a new /review event.
@@ -162,7 +163,7 @@ def review(pr, head, base):
             for job in page["jobs"]:
                 if (job["conclusion"] == "success" and job["name"].startswith("fc-review/v1/")
                         and job["name"] != expected):
-                    raise ValueError("This run authorized a different PR snapshot. Post a new /review.")
+                    raise ReviewSuperseded("This run authorized a different PR snapshot. Post a new /review.")
     snapshot = dict(pr_number=pr, head_sha=head, base_sha=base)
     for context in ("code-review", source):
         gh(f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"context={context}",
@@ -183,10 +184,21 @@ def review(pr, head, base):
     print(f"FC accepted {request_id} for PR #{pr}. The cloud publisher will report the result.")
 
 
+def submit_current_review():
+    try:
+        review(int(os.environ["PR_NUMBER"]), os.environ["HEAD_SHA"], os.environ["BASE_SHA"])
+    except ReviewSuperseded as exc:
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+            print("superseded=true", file=output)
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+            print(f"Review was not submitted. {exc}", file=summary)
+        raise SystemExit(str(exc)) from None
+
+
 if __name__ == "__main__":
     import sys
 
     if sys.argv[1:] == ["--focus-suffix"]:
         print("focus_suffix=" + focus_suffix(requested_focus()))
     else:
-        review(int(os.environ["PR_NUMBER"]), os.environ["HEAD_SHA"], os.environ["BASE_SHA"])
+        submit_current_review()

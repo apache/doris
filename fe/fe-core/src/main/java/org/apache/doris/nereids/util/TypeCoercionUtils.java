@@ -45,7 +45,6 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -1520,8 +1519,7 @@ public class TypeCoercionUtils {
 
         boolean leftIsVariant = left.getDataType().isVariantType();
         boolean rightIsVariant = right.getDataType().isVariantType();
-        // V2 equality is shared by scalar predicates and canonical hash join keys. Keep
-        // ordering and mixed Variant/scalar comparisons on their existing coercion paths.
+        // V2 equality is shared by scalar predicates and canonical hash join keys.
         if (leftIsVariant && rightIsVariant && comparisonPredicate instanceof EqualPredicate) {
             return comparisonPredicate;
         }
@@ -1533,11 +1531,9 @@ public class TypeCoercionUtils {
             return comparisonPredicate.withChildren(castIfNotSameType(left, variantDataType),
                     castIfNotSameType(right, variantDataType));
         }
-        boolean isDirectVariantSubpathScalarComparison = leftIsVariant != rightIsVariant
-                && ((leftIsVariant && left instanceof ElementAt)
-                        || (rightIsVariant && right instanceof ElementAt));
-        if ((leftIsVariant || rightIsVariant)
-                && !isDirectVariantSubpathScalarComparison) {
+        boolean isMixedVariantComparison = leftIsVariant != rightIsVariant
+                && !(leftIsVariant ? right : left).getDataType().isNullType();
+        if ((leftIsVariant || rightIsVariant) && !isMixedVariantComparison) {
             DataType variantDataType = leftIsVariant
                     ? left.getDataType() : right.getDataType();
             throw new AnalysisException("data type " + variantDataType

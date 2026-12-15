@@ -1243,6 +1243,12 @@ public class Config extends ConfigBase {
      */
     @ConfField public static boolean enable_metric_calculator = true;
 
+    @ConfField(description = "Comma-separated Kafka property names blocked on CREATE and ALTER ROUTINE LOAD, "
+            + "without the property. prefix. An explicit nonempty list replaces the defaults.")
+    public static String[] routine_load_kafka_property_blacklist = {
+            "sasl.kerberos.kinit.cmd", "sasl.kerberos.keytab", "plugin.library.paths", "ssl.engine.location"
+    };
+
     /**
      * the max routine load job num, including NEED_SCHEDULED, RUNNING, PAUSE
      */
@@ -1652,11 +1658,8 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true)
     public static boolean enable_access_file_without_broker = false;
 
-    /**
-     * Whether to allow the outfile function to export the results to the local disk.
-     * If set to true, there's risk to run out of FE disk capacity.
-     */
-    @ConfField
+    @Deprecated
+    @ConfField(description = "Deprecated and ignored. OUTFILE and EXPORT require remote storage.")
     public static boolean enable_outfile_to_local = false;
 
     /**

@@ -22,10 +22,13 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "common/config.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -46,6 +49,10 @@ protected:
     }
 
     void TearDown() override {
+        for (const char* name : {"CLASSPATH", "DORIS_CLASSPATH", "JAVA_OPTS", "LIBHDFS_OPTS",
+                                 "DORIS_HOME", "HADOOP_CONF_DIR"}) {
+            unsetenv(name);
+        }
         for (const auto& [name, value] : _saved) {
             setenv(name.c_str(), value.c_str(), 1);
         }
@@ -66,6 +73,74 @@ protected:
 private:
     std::vector<std::pair<std::string, std::string>> _saved;
 };
+
+TEST_F(JvmLauncherOptionsTest, FallbackClassPathExcludesUserArchives) {
+    test::ScopedTempDirectory directory("jvm_udf_classpath");
+    const auto& root = directory.path();
+    test::set_config(config::user_function_dir, (root / "lib" / "moved-udf-cache").string());
+    test::set_config(config::jni_plugin_fs_dir, (root / "plugins" / "jni_fs").string());
+    setenv("DORIS_HOME", root.c_str(), 1);
+
+    const std::vector<std::filesystem::path> archives = {
+            root / "lib" / "jni" / "spi" / "bootstrap.jar",
+            root / "lib" / "hadoop_hdfs" / "hadoop.jar",
+            root / "plugins" / "jni_fs" / "filesystem.jar",
+            root / "lib" / "udf" / "old-user.jar",
+            root / "lib" / "moved-udf-cache" / "user.jar",
+            root / "custom_lib" / "preinstalled.jar"};
+    for (const auto& archive : archives) {
+        std::filesystem::create_directories(archive.parent_path());
+        std::ofstream file(archive);
+        ASSERT_TRUE(file.good());
+    }
+    const auto classpath = JvmLauncher::_class_path_option();
+    for (size_t i = 0; i < archives.size(); ++i) {
+        if (i < 3) {
+            EXPECT_NE(classpath.find(archives[i].string()), std::string::npos);
+        } else {
+            EXPECT_EQ(classpath.find(archives[i].string()), std::string::npos);
+        }
+    }
+}
+
+TEST_F(JvmLauncherOptionsTest, TrailingCacheSeparatorDoesNotTrustUserArchives) {
+    test::ScopedTempDirectory directory("jvm_udf_cache_separator");
+    const auto& root = directory.path();
+    const auto cache = root / "lib" / "moved-cache";
+    std::filesystem::create_directories(cache);
+    std::ofstream archive(cache / "user.jar");
+    ASSERT_TRUE(archive.good());
+    setenv("DORIS_HOME", root.c_str(), 1);
+    for (const auto& suffix : {"/", "//", "/./"}) {
+        test::set_config(config::user_function_dir, cache.string() + suffix);
+        EXPECT_EQ(JvmLauncher::_class_path_option().find("user.jar"), std::string::npos);
+    }
+}
+
+TEST_F(JvmLauncherOptionsTest, UdfStartupDefaultsApplyWithoutTheShellScript) {
+    for (const auto& supplied : {"", "-Xmx2g"}) {
+        setenv("JAVA_OPTS", supplied, 1);
+        const auto actual = options();
+        EXPECT_TRUE(has(actual,
+                        "-Djava.util.concurrent.ForkJoinPool.common.threadFactory="
+                        "org.apache.doris.jni.bootstrap.DorisForkJoinWorkerThreadFactory"));
+        for (const auto& package : {"java.lang", "java.net", "java.util.concurrent"}) {
+            EXPECT_TRUE(
+                    has(actual, std::string("--add-opens=java.base/") + package + "=ALL-UNNAMED"));
+        }
+    }
+}
+
+TEST_F(JvmLauncherOptionsTest, ExplicitWorkerFactoryAndExistingOpensArePreserved) {
+    const std::string factory =
+            "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=operator.Factory";
+    setenv("JAVA_OPTS", (factory + " --add-opens=java.base/java.net=ALL-UNNAMED").c_str(), 1);
+    const auto actual = options();
+    EXPECT_TRUE(has(actual, factory));
+    EXPECT_EQ(1,
+              count_prefixed(actual, "-Djava.util.concurrent.ForkJoinPool.common.threadFactory="));
+    EXPECT_EQ(1, count_prefixed(actual, "--add-opens=java.base/java.net=ALL-UNNAMED"));
+}
 
 // start_be.sh publishes the class path under two names and only CLASSPATH carries conf/,
 // where the hadoop *-site.xml files live. Reading the other one builds a JVM that cannot

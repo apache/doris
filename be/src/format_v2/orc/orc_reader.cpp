@@ -1338,6 +1338,7 @@ Status OrcReader::init(RuntimeState* state) {
         _batch_size = std::max(1, state->batch_size());
     }
     _state = std::make_unique<OrcReaderScanState>();
+    _uuid_column_ids.clear();
     DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(_state->timezone, _state->timezone_obj));
     if (state != nullptr) {
         _state->enable_lazy_materialization = state->query_options().enable_orc_lazy_mat;
@@ -1573,7 +1574,8 @@ DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
         break;
     case ::orc::TypeKind::BINARY:
         // UUID metadata takes precedence over the physical BINARY kind.
-        if ((type.hasAttributeKey("doris.logical_type") &&
+        if (_uuid_column_ids.contains(type.getColumnId()) ||
+            (type.hasAttributeKey("doris.logical_type") &&
              type.getAttributeValue("doris.logical_type") == "uuid") ||
             (type.hasAttributeKey("iceberg.binary-type") &&
              type.getAttributeValue("iceberg.binary-type") == "UUID")) {
@@ -1781,6 +1783,56 @@ Status OrcReader::get_schema(std::vector<format::ColumnDefinition>* const file_s
     if (_global_rowid_context.has_value()) {
         file_schema->push_back(nullable_global_rowid_column_definition());
     }
+    return Status::OK();
+}
+
+bool OrcReader::_apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column) {
+    DORIS_CHECK(column->children.size() == type.getSubtypeCount());
+    if (column->children.empty()) {
+        if (remove_nullable(column->type)->get_primitive_type() != TYPE_UUID) {
+            return false;
+        }
+        if (type.getKind() == ::orc::TypeKind::BINARY) {
+            // Hudi's unannotated binary UUID marker must remain local to this reader.
+            _uuid_column_ids.insert(type.getColumnId());
+        } else {
+            // STRING UUIDs retain the legacy text cast rather than a binary decoder.
+            column->type = _convert_to_doris_type(type);
+        }
+        return true;
+    }
+    bool changed = false;
+    for (size_t i = 0; i < column->children.size(); ++i) {
+        changed |= _apply_uuid_types(*type.getSubtype(i), &column->children[i]);
+    }
+    if (!changed) {
+        return false;
+    }
+    // Reuse converted children once; recursively converting every ancestor is quadratic on deep
+    // schemas and needlessly rebuilds unrelated branches.
+    DataTypePtr result;
+    if (type.getKind() == ::orc::TypeKind::LIST) {
+        result = std::make_shared<DataTypeArray>(column->children[0].type);
+    } else if (type.getKind() == ::orc::TypeKind::MAP) {
+        result = std::make_shared<DataTypeMap>(column->children[0].type, column->children[1].type);
+    } else {
+        DORIS_CHECK(type.getKind() == ::orc::TypeKind::STRUCT);
+        DataTypes elements;
+        Strings names;
+        elements.reserve(column->children.size());
+        names.reserve(column->children.size());
+        for (size_t i = 0; i < column->children.size(); ++i) {
+            elements.push_back(column->children[i].type);
+            names.push_back(type.getFieldName(i));
+        }
+        result = std::make_shared<DataTypeStruct>(elements, names);
+    }
+    column->type = make_nullable(result);
+    return true;
+}
+
+Status OrcReader::apply_uuid_types(format::ColumnDefinition* file_column) {
+    _apply_uuid_types(*_state->root_type->getSubtype(file_column->local_id), file_column);
     return Status::OK();
 }
 
