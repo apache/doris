@@ -392,12 +392,23 @@ public class AggregationNode extends PlanNode {
     // before the fragment's hash exchange. The receiving merge combines duplicate groups.
     // Keep the serial scan's passthrough exchange to fan out the work.
     private boolean canReduceBeforeExchange(SessionVariable sessionVariable) {
-        return !needsFinalize && aggInfo.isFirstPhase() && !hasDistinctAggregate()
+        return !needsFinalize && aggInfo.isFirstPhase()
+                && (!hasDistinctAggregate() || canMergePartialCounts())
                 && !aggInfo.getAggregateExprs().isEmpty() && !aggInfo.getGroupingExprs().isEmpty()
                 && getChild(0) instanceof OlapScanNode
                 && cardinality > 0 && cardinality <= sessionVariable.batchSize
                 && getFragment().getSink() instanceof DataStreamSink
                 && getFragment().getOutputPartition().getType() == TPartitionType.HASH_PARTITIONED;
+    }
+
+    // A local hash on just a few group keys would build the entire distinct
+    // set for each hot key on one task. The downstream merge unions these sets.
+    private boolean canMergePartialCounts() {
+        return cardinality <= getFragment().getParallelExecNum()
+                && aggInfo.getAggregateExprs().stream().allMatch(expr -> {
+                    String name = expr.getFnName().getFunction();
+                    return name.equals("count") || name.equals("multi_distinct_count");
+                });
     }
 
     /** BE base class required_data_distribution: serial child → PASSTHROUGH, else → NOOP. */
