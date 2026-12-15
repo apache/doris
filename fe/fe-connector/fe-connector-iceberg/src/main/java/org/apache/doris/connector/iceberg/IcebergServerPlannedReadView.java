@@ -109,8 +109,7 @@ final class IcebergServerPlannedReadView implements Table, SupportsDistributedSc
     }
 
     /**
-     * One SDK scan configured for {@code handle}: {@code useRef} or {@code useSnapshot}, then
-     * {@code project}. Callers must not apply that pin again; Iceberg rejects a second snapshot.
+     * Configure the snapshot and its schema once. Callers may narrow the projection afterwards.
      */
     static TableScan configureScan(Table table, IcebergTableHandle handle, Schema selectedSchema) {
         return pin(table).configure(handle, selectedSchema);
@@ -333,7 +332,15 @@ final class IcebergServerPlannedReadView implements Table, SupportsDistributedSc
         } else {
             scan = pinSnapshot(scan);
         }
-        if (selectedSchema != null && !scan.schema().sameSchema(selectedSchema)) {
+        SnapshotRef ref = handle == null || handle.getRef() == null ? null : refs().get(handle.getRef());
+        boolean projectSchema = selectedSchema != null && !scan.schema().sameSchema(selectedSchema);
+        if ((ref != null && ref.isBranch()) || projectSchema) {
+            // RESTTableScan.useSnapshot selects the snapshot schema, even after project(). Branches
+            // and schema-only commits need the table schema. In Iceberg 1.12 useRef("main") keeps
+            // SnapshotScan's existing snapshot ID and clears use-snapshot-schema on the REST request.
+            scan = scan.useRef(SnapshotRef.MAIN_BRANCH);
+        }
+        if (projectSchema) {
             scan = scan.project(selectedSchema);
         }
         return scan;

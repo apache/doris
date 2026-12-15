@@ -75,6 +75,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /** Exercises actual SDK RESTTable / RESTTableScan server-side planning across Doris boundaries. */
 public class IcebergRestServerExecutionTest {
@@ -84,7 +85,7 @@ public class IcebergRestServerExecutionTest {
     @Test
     public void readViewPinsMetadataAndPreservesServerPlanningCapability() throws Exception {
         for (boolean serverOverride : new boolean[] {false, true}) {
-            try (RestFixture fixture = new RestFixture(serverOverride, true, true, PlanMode.FAIL_500)) {
+            try (RestFixture fixture = new RestFixture(serverOverride, PlanMode.FAIL_500, table -> {})) {
                 Table table = fixture.load();
                 Assertions.assertInstanceOf(BaseTable.class, table);
                 Assertions.assertFalse(((SupportsDistributedScanPlanning) table).allowDistributedPlanning());
@@ -142,7 +143,7 @@ public class IcebergRestServerExecutionTest {
                 + "\"file-format\":\"PARQUET\",\"spec-id\":0,\"record-count\":4,\"file-size-in-bytes\":100},"
                 + "\"residual-filter\":false}"
                 + "]}";
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.custom(completedBody))) {
+        try (RestFixture fixture = new RestFixture(PlanMode.custom(completedBody))) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -206,7 +207,7 @@ public class IcebergRestServerExecutionTest {
                 + "\"file-format\":\"PARQUET\",\"spec-id\":0,\"record-count\":4,\"file-size-in-bytes\":100},"
                 + "\"residual-filter\":{\"type\":\"lt-eq\",\"term\":\"id\",\"value\":2}}"
                 + "]}";
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.custom(completedBody))) {
+        try (RestFixture fixture = new RestFixture(PlanMode.custom(completedBody))) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -235,7 +236,7 @@ public class IcebergRestServerExecutionTest {
                 + "\"file-format\":\"PARQUET\",\"spec-id\":0,\"record-count\":4,\"file-size-in-bytes\":100},"
                 + "\"residual-filter\":{\"type\":\"starts-with\",\"term\":\"name\",\"value\":\"ab\"}}"
                 + "]}";
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.custom(startsWithBody))) {
+        try (RestFixture fixture = new RestFixture(PlanMode.custom(startsWithBody))) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -253,7 +254,7 @@ public class IcebergRestServerExecutionTest {
 
     @Test
     public void asyncSubmittedPollingAndBatchedTasksCloseAndCancelCleanly() throws Exception {
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.ASYNC_AND_BATCHED)) {
+        try (RestFixture fixture = new RestFixture(PlanMode.ASYNC_AND_BATCHED)) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -283,7 +284,7 @@ public class IcebergRestServerExecutionTest {
 
     @Test
     public void timedOutPlanIsCancelledWithoutReadingManifests() throws Exception {
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.TIMEOUT)) {
+        try (RestFixture fixture = new RestFixture(PlanMode.TIMEOUT)) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -296,6 +297,89 @@ public class IcebergRestServerExecutionTest {
             Assertions.assertEquals(1, fixture.fetchPlanRequests.get());
             Assertions.assertEquals(1, fixture.cancelPlanRequests.get());
             Assertions.assertEquals(0, fixture.io(table).reads.get());
+        }
+    }
+
+    @Test
+    public void onlyRefinableTasksCoalesceStoredOffsets() throws Exception {
+        String plan = """
+                {"status":"completed","file-scan-tasks":[
+                  {"data-file":{"content":"data","file-path":"s3://bucket/db/t/plain.parquet",
+                    "file-format":"PARQUET","spec-id":0,"record-count":4,"file-size-in-bytes":33554432,
+                    "split-offsets":[4,16777216]},"residual-filter":true},
+                  {"data-file":{"content":"data","file-path":"s3://bucket/db/t/filtered.parquet",
+                    "file-format":"PARQUET","spec-id":0,"record-count":4,"file-size-in-bytes":33554432,
+                    "split-offsets":[4,16777216]},"residual-filter":{"type":"lt-eq","term":"id","value":2}}]}
+                """;
+        try (RestFixture fixture = new RestFixture(PlanMode.custom(plan))) {
+            long mb = 1L << 20;
+            List<ConnectorScanRange> ranges = fixture.provider(null).planScan(null,
+                    ConnectorScanRequest.builder(new IcebergTableHandle("db", "t"), List.of())
+                            .coarseSplitSize(64 * mb).backendCapabilities(RESIDUAL_CAPS).build());
+            Assertions.assertEquals(3, ranges.size());
+            Assertions.assertEquals(0L, ranges.get(0).getStart());
+            Assertions.assertEquals(32 * mb, ranges.get(0).getLength());
+            Assertions.assertTrue(ranges.get(0).supportsBeSplitRefinement());
+            Assertions.assertEquals(4L, ranges.get(1).getStart());
+            Assertions.assertEquals(16 * mb, ranges.get(2).getStart());
+            for (ConnectorScanRange split : ranges.subList(1, 3)) {
+                Assertions.assertNotNull(((IcebergScanRange) split).getResidualExpr());
+                Assertions.assertFalse(split.supportsBeSplitRefinement());
+                Assertions.assertEquals(32 * mb, split.getTargetSplitSize());
+            }
+        }
+    }
+
+    @Test
+    public void relativePathsUseTheTableLocationForCredentialsAndPhysicalReads() throws Exception {
+        String plan = """
+                {"status":"completed","storage-credentials":[{"prefix":"s3://bucket/db/t/",
+                  "config":{"s3.access-key-id":"scan-ak","s3.secret-access-key":"scan-sk"}}],
+                 "file-scan-tasks":[{"data-file":{"content":"data","file-path":"data/part.parquet",
+                    "file-format":"PARQUET","spec-id":0,"record-count":4,"file-size-in-bytes":100},
+                    "delete-file-references":[0],"residual-filter":true}],
+                 "delete-files":[{"spec-id":0,"content":"position-deletes","file-path":"deletes/pos.parquet",
+                    "file-format":"PARQUET","record-count":1,"file-size-in-bytes":50}]}
+                """;
+        try (RestFixture fixture = new RestFixture(true, PlanMode.custom(plan), table -> {
+            table.updateLocation().setLocation("s3://bucket/db/t").commit();
+            table.updateProperties().set("format-version", "4").commit();
+        })) {
+            RecordingConnectorContext ctx = new RecordingConnectorContext();
+            ctx.vendedBeProps = Map.of("AWS_ACCESS_KEY", "scan-ak", "AWS_SECRET_KEY", "scan-sk");
+            ConnectorScanRequest request = ConnectorScanRequest.builder(new IcebergTableHandle("db", "t"),
+                    List.of()).backendCapabilities(RESIDUAL_CAPS).build();
+            List<ConnectorScanRange> ranges = fixture.provider(ctx).planScan(null, request);
+            Assertions.assertEquals("scan-ak", request.getScanContext().getStorageCredentialOverrides()
+                    .get("AWS_ACCESS_KEY"));
+            IcebergScanRange range = (IcebergScanRange) ranges.get(0);
+            Assertions.assertEquals("s3://bucket/db/t/data/part.parquet", range.getPath().orElseThrow());
+            TTableFormatFileDesc desc = new TTableFormatFileDesc();
+            range.populateRangeParams(desc, new TFileRangeDesc());
+            Assertions.assertEquals("data/part.parquet", desc.getIcebergParams().getOriginalFilePath());
+            Assertions.assertEquals("s3://bucket/db/t/deletes/pos.parquet",
+                    desc.getIcebergParams().getDeleteFiles().get(0).getPath());
+        }
+    }
+
+    @Test
+    public void branchAndLatestReadCurrentSchemaWhileTagUsesSnapshotSchema() throws Exception {
+        PlanMode empty = PlanMode.custom("{\"status\":\"completed\",\"file-scan-tasks\":[]}");
+        try (RestFixture fixture = new RestFixture(true, empty, table -> {
+            long id = table.currentSnapshot().snapshotId();
+            table.manageSnapshots().createBranch("stable", id).createTag("original", id).commit();
+            table.updateSchema().renameColumn("name", "new_name").commit();
+        })) {
+            Table table = fixture.load();
+            long id = table.currentSnapshot().snapshotId();
+            int oldSchema = table.currentSnapshot().schemaId();
+            int currentSchema = table.schema().schemaId();
+            Assertions.assertNotEquals(oldSchema, currentSchema);
+            IcebergTableHandle handle = new IcebergTableHandle("db", "t");
+            fixture.assertProjection(handle.withSnapshot(id, "stable", currentSchema), "new_name", false);
+            fixture.assertProjection(handle.withSnapshot(id, null, currentSchema), "new_name", false);
+            fixture.assertProjection(handle.withSnapshot(id, "original", oldSchema), "name", true);
+            fixture.assertProjection(handle.withSnapshot(id, null, oldSchema), "name", true);
         }
     }
 
@@ -318,7 +402,7 @@ public class IcebergRestServerExecutionTest {
                     "file-format":"PUFFIN","record-count":1,"file-size-in-bytes":60,
                     "referenced-data-file":"s3://bucket/db/t/b.parquet","content-offset":4,"content-size-in-bytes":40}]}
                 """;
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.custom(plan))) {
+        try (RestFixture fixture = new RestFixture(PlanMode.custom(plan))) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -358,7 +442,7 @@ public class IcebergRestServerExecutionTest {
                 + "\"file-format\":\"PARQUET\",\"spec-id\":0,\"record-count\":4,\"file-size-in-bytes\":100},"
                 + "\"residual-filter\":true}"
                 + "]}";
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.custom(credBody))) {
+        try (RestFixture fixture = new RestFixture(PlanMode.custom(credBody))) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -448,7 +532,7 @@ public class IcebergRestServerExecutionTest {
 
     @Test
     public void serverFailureSystemTablesAndWritesFailExplicitlyWithoutLocalFallback() throws Exception {
-        try (RestFixture fixture = new RestFixture(true, true, true, PlanMode.FAIL_500)) {
+        try (RestFixture fixture = new RestFixture(PlanMode.FAIL_500)) {
             Table table = fixture.load();
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
@@ -513,8 +597,11 @@ public class IcebergRestServerExecutionTest {
         private final AtomicInteger fetchTasksRequests = new AtomicInteger();
         private final AtomicInteger cancelPlanRequests = new AtomicInteger();
 
-        private RestFixture(boolean serverOverride, boolean populated, boolean serverPlanning,
-                PlanMode planMode) throws IOException {
+        private RestFixture(PlanMode planMode) throws IOException {
+            this(true, planMode, table -> {});
+        }
+
+        private RestFixture(boolean serverOverride, PlanMode planMode, Consumer<Table> configure) throws IOException {
             byte[] loadResponse;
             try (InMemoryCatalog storage = new InMemoryCatalog()) {
                 storage.initialize("storage", Map.of());
@@ -524,12 +611,11 @@ public class IcebergRestServerExecutionTest {
                                 Types.NestedField.required(1, "id", Types.IntegerType.get()),
                                 Types.NestedField.optional(2, "name", Types.StringType.get())));
                 table.updateProperties().set("format-version", "3").commit();
-                if (populated) {
-                    table.newAppend().appendFile(DataFiles.builder(PartitionSpec.unpartitioned())
-                            .withPath("s3://bucket/db/t/data.parquet").withRecordCount(4)
-                            .withFileSizeInBytes(100).build())
-                            .commit();
-                }
+                table.newAppend().appendFile(DataFiles.builder(PartitionSpec.unpartitioned())
+                        .withPath("s3://bucket/db/t/data.parquet").withRecordCount(4)
+                        .withFileSizeInBytes(100).build())
+                        .commit();
+                configure.accept(table);
                 LoadTableResponse.Builder response = LoadTableResponse.builder()
                         .withTableMetadata(((BaseTable) table).operations().current());
                 if (serverOverride) {
@@ -609,10 +695,26 @@ public class IcebergRestServerExecutionTest {
             server.start();
             catalog.initialize("rest", Map.of(
                     "uri", "http://127.0.0.1:" + server.getAddress().getPort(),
-                    "scan-planning-mode", serverPlanning && !serverOverride ? "server" : "client",
+                    "scan-planning-mode", serverOverride ? "client" : "server",
                     "rest.auth.type", "none",
                     "rest-scan-planning.poll-num-retries", planMode == PlanMode.TIMEOUT ? "0" : "3",
                     "io-impl", RecordingFileIO.class.getName()));
+        }
+
+        private IcebergScanPlanProvider provider(RecordingConnectorContext context) {
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = load();
+            return new IcebergScanPlanProvider(IcebergCatalogProperties.of(Map.of()),
+                    ignored -> ops, context, null, null);
+        }
+
+        private void assertProjection(IcebergTableHandle handle, String name, boolean snapshotSchema) {
+            provider(null).planScan(null, ConnectorScanRequest.builder(handle,
+                    List.of(new IcebergColumnHandle(name, 2))).backendCapabilities(RESIDUAL_CAPS).build());
+            PlanTableScanRequest submitted = PlanTableScanRequestParser.fromJson(lastPlanRequest);
+            Assertions.assertEquals(handle.getSnapshotId(), submitted.snapshotId());
+            Assertions.assertEquals(List.of(name), submitted.select());
+            Assertions.assertEquals(snapshotSchema, submitted.useSnapshotSchema(), lastPlanRequest);
         }
 
         private Table load() {
