@@ -88,17 +88,30 @@ struct AggregateFunctionUniqExactData {
 struct AggregateFunctionUniqVariantData {
     using Set = flat_hash_set<StringRef, StringRefHash>;
 
+    explicit AggregateFunctionUniqVariantData(bool is_window_function = false)
+            : window_arena(is_window_function ? std::make_unique<Arena>() : nullptr) {}
+
+    // Window frames are recomputed after reset. Their keys must not accumulate in
+    // the shared arena, which also owns the live aggregate states.
+    std::unique_ptr<Arena> window_arena;
     Set set;
+
+    Arena& key_arena(Arena& arena) const { return window_arena ? *window_arena : arena; }
 
     static String get_name() { return "multi_distinct"; }
 
-    void reset() { set.clear(); }
+    void reset() {
+        set.clear();
+        if (window_arena) {
+            window_arena->clear();
+        }
+    }
 
     void insert_borrowed(StringRef key, Arena& arena) {
         if (set.contains(key)) {
             return;
         }
-        key.data = arena.insert(key.data, key.size);
+        key.data = key_arena(arena).insert(key.data, key.size);
         set.emplace(key);
     }
 };
@@ -286,7 +299,14 @@ public:
                                               AggregateFunctionUniqVariant>;
 
     explicit AggregateFunctionUniqVariant(const DataTypes& argument_types_)
-            : Base(argument_types_) {}
+            : AggregateFunctionUniqVariant(false, argument_types_) {}
+
+    AggregateFunctionUniqVariant(bool is_window_function, const DataTypes& argument_types_)
+            : Base(argument_types_), _is_window_function(is_window_function) {}
+
+    void create(AggregateDataPtr __restrict place) const override {
+        new (place) AggregateFunctionUniqVariantData(_is_window_function);
+    }
 
     String get_name() const override { return AggregateFunctionUniqVariantData::get_name(); }
 
@@ -295,10 +315,12 @@ public:
     void reset(AggregateDataPtr __restrict place) const override { Base::data(place).reset(); }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena& arena) const override {
+             Arena& shared_arena) const override {
+        auto& data = Base::data(place);
+        Arena& arena = data.key_arena(shared_arena);
         const char* begin = nullptr;
         const StringRef key = columns[0]->serialize_value_into_arena(row_num, arena, begin);
-        const auto [unused, inserted] = Base::data(place).set.emplace(key);
+        const auto [unused, inserted] = data.set.emplace(key);
         static_cast<void>(unused);
         if (!inserted) {
             const auto* rolled_back = static_cast<const char*>(arena.rollback(key.size));
@@ -347,6 +369,9 @@ public:
         assert_cast<ColumnInt64&, TypeCheckOnRelease::DISABLE>(to).get_data().push_back(
                 Base::data(place).set.size());
     }
+
+private:
+    const bool _is_window_function;
 };
 
 } // namespace doris

@@ -43,7 +43,7 @@ AggregateFunctionPtr create_aggregate_function_uniq(const std::string& name,
         if (argument_type->get_primitive_type() == TYPE_VARIANT) {
             DORIS_CHECK(dynamic_cast<const DataTypeVariantV2*>(argument_type.get()) != nullptr);
             return creator_without_type::create<AggregateFunctionUniqVariant>(
-                    argument_types, result_is_nullable, attr);
+                    argument_types, result_is_nullable, attr, attr.is_window_function);
         }
     }
     return creator_with_type_list<
