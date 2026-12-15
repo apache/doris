@@ -91,6 +91,8 @@ public:
 
     String get_name() const override { return "sum"; }
 
+    bool supports_streaming_agg_run_serialization() const override { return is_decimal(TResult); }
+
     AggregateFunctionSum(const DataTypes& argument_types_)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionSum<T, TResult, Data>>(
                       argument_types_),

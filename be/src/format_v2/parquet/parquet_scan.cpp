@@ -40,7 +40,9 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
+#include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/vcompound_pred.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
@@ -1727,14 +1729,18 @@ Status ParquetScanScheduler::open_next_row_group(
     RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
             thrift_metadata, file_schema, request_scan_columns(row_group_request), row_group_idx,
             file_context.native_file->size(), compat.parquet_816_padding, &native_ranges));
-    const bool sequential_chunks =
-            !request.row_ids.has_value() && request.non_predicate_positions.empty();
-    if (!sequential_chunks) {
-        // Row-ID reads can skip pages, and separate predicate/output readers can revisit a leaf.
+    if (request.row_ids.has_value()) {
+        // Sparse row-ID reads can skip pages, so keep both paths demand-driven.
         native_ranges.clear();
     }
     auto local_budget = file_context.local_read_ahead_budget(native_ranges, _merge_read_slice_size);
+    if (!request.non_predicate_positions.empty()) {
+        // Separate predicate and output readers may revisit a leaf. Disable merge routing,
+        // but continue sharing the bounded read-ahead budget across the local streams.
+        native_ranges.clear();
+    }
     auto* local_read_ahead = local_budget ? &*local_budget : nullptr;
+    TEST_SYNC_POINT_CALLBACK("ParquetReader::local_read_ahead_budget", local_read_ahead);
     // Probed predicate readers execute with the same budget as the other leaves. Their cursor
     // stays on the base reader because the merge cache assumes sequential reads within a range.
     RETURN_IF_ERROR(prepare_current_dictionary_filters(
@@ -2137,63 +2143,19 @@ Status try_apply_runtime_filters_to_dictionary(size_t block_position,
     return Status::OK();
 }
 
-enum class StringDictionaryCompareOp {
-    EQ,
-    NE,
-    LT,
-    LE,
-    GT,
-    GE,
-};
-
-std::optional<StringDictionaryCompareOp> string_dictionary_compare_op(std::string_view name,
-                                                                      bool reverse) {
-    StringDictionaryCompareOp op;
-    if (name == "eq") {
-        op = StringDictionaryCompareOp::EQ;
-    } else if (name == "ne") {
-        op = StringDictionaryCompareOp::NE;
-    } else if (name == "lt") {
-        op = StringDictionaryCompareOp::LT;
-    } else if (name == "le") {
-        op = StringDictionaryCompareOp::LE;
-    } else if (name == "gt") {
-        op = StringDictionaryCompareOp::GT;
-    } else if (name == "ge") {
-        op = StringDictionaryCompareOp::GE;
-    } else {
-        return std::nullopt;
-    }
-    if (!reverse || op == StringDictionaryCompareOp::EQ || op == StringDictionaryCompareOp::NE) {
-        return op;
-    }
+bool string_compare_matches(int comparison, simd::RawComparisonOp op) {
     switch (op) {
-    case StringDictionaryCompareOp::LT:
-        return StringDictionaryCompareOp::GT;
-    case StringDictionaryCompareOp::LE:
-        return StringDictionaryCompareOp::GE;
-    case StringDictionaryCompareOp::GT:
-        return StringDictionaryCompareOp::LT;
-    case StringDictionaryCompareOp::GE:
-        return StringDictionaryCompareOp::LE;
-    default:
-        __builtin_unreachable();
-    }
-}
-
-bool string_compare_matches(int comparison, StringDictionaryCompareOp op) {
-    switch (op) {
-    case StringDictionaryCompareOp::EQ:
+    case simd::RawComparisonOp::EQ:
         return comparison == 0;
-    case StringDictionaryCompareOp::NE:
+    case simd::RawComparisonOp::NE:
         return comparison != 0;
-    case StringDictionaryCompareOp::LT:
+    case simd::RawComparisonOp::LT:
         return comparison < 0;
-    case StringDictionaryCompareOp::LE:
+    case simd::RawComparisonOp::LE:
         return comparison <= 0;
-    case StringDictionaryCompareOp::GT:
+    case simd::RawComparisonOp::GT:
         return comparison > 0;
-    case StringDictionaryCompareOp::GE:
+    case simd::RawComparisonOp::GE:
         return comparison >= 0;
     }
     __builtin_unreachable();
@@ -2203,7 +2165,9 @@ bool try_apply_string_dictionary_conjunct(size_t block_position, const DataTypeP
                                           const VExprSPtr& root, const IColumn& dictionary,
                                           IColumn::Filter* dictionary_filter) {
     const auto fn = std::dynamic_pointer_cast<VectorizedFnCall>(root);
-    if (fn == nullptr || (!dictionary.is_column_string() && !dictionary.is_column_string64())) {
+    if (fn == nullptr || fn->fn().binary_type != TFunctionBinaryType::BUILTIN ||
+        fn->op() == TExprOpcode::EQ_FOR_NULL ||
+        (!dictionary.is_column_string() && !dictionary.is_column_string64())) {
         return false;
     }
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(fn->children());
@@ -2213,8 +2177,7 @@ bool try_apply_string_dictionary_conjunct(size_t block_position, const DataTypeP
         !remove_nullable(slot_literal->literal_type)->equals(*remove_nullable(column_type))) {
         return false;
     }
-    const auto op =
-            string_dictionary_compare_op(fn->function_name(), slot_literal->literal_on_left);
+    const auto op = raw_comparison_op(fn->op(), slot_literal->literal_on_left);
     if (!op.has_value()) {
         return false;
     }

@@ -302,6 +302,10 @@ public:
                 " does not support cumulative mode, but it is called in cumulative mode"));
     }
 
+    // Streaming aggregation can reuse one bounded state and emit a mergeable partial state
+    // per adjacent run of equal keys, instead of serializing one state per input row.
+    virtual bool supports_streaming_agg_run_serialization() const { return false; }
+
 protected:
     DataTypes argument_types;
     int version {};

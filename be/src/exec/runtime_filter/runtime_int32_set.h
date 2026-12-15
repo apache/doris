@@ -27,6 +27,7 @@
 
 #include "common/exception.h"
 #include "core/allocator.h"
+#include "core/pod_array.h"
 #include "exprs/hybrid_set.h"
 #include "runtime/thread_context.h"
 
@@ -76,7 +77,7 @@ public:
                 Base::find_batch_raw_fixed(values, rows, value_width, matches);
                 return;
             }
-            _prepare_bitmap();
+            _prepare_bitmap(rows);
         }
         if (!_bitmap.words) {
             Base::find_batch_raw_fixed(values, rows, value_width, matches);
@@ -121,16 +122,16 @@ private:
         }
     }
 
-    void _prepare_bitmap() const {
+    void _prepare_bitmap(size_t rows) const {
         std::lock_guard lock(_bitmap_mutex);
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
-            _bitmap = _build_bitmap();
+            _bitmap = _build_bitmap(rows);
             // Cache rejected spans too, so sparse build keys never trigger a second traversal.
             _bitmap_ready.store(true, std::memory_order_release);
         }
     }
 
-    Bitmap _build_bitmap() const {
+    Bitmap _build_bitmap(size_t rows) const {
         Key min = std::numeric_limits<Key>::max();
         Key max = std::numeric_limits<Key>::min();
         this->any_match_raw(Type, [&](const char* bytes, size_t) {
@@ -158,29 +159,31 @@ private:
         auto& memory = *thread_context()->thread_mem_tracker_mgr;
         const size_t bytes = words * sizeof(uint64_t);
         BitmapDeleter deleter {bytes, memory.limiter_mem_tracker_sptr()};
-        // Bitmap allocations fit below the usual accounting batch size, but their charge must
-        // be visible to later scanners and checked allocations while the shared bitmap is live.
-        memory.flush_untracked_mem();
-        // The hash set already answers this probe when the query cannot afford the optional index.
-        if (!deleter.tracker->check_limit(bytes).ok()) {
+        // Reserve the bitmap and room for a full fixed-width output column atomically.
+        // Different runtime filters can build their indexes against the same query limiter.
+        const size_t output_bytes = PaddedPODArray<Key>::allocated_bytes_for_elements(rows);
+        const size_t required_bytes = bytes + output_bytes;
+        const bool reserve_here = memory.reserved_mem() == 0;
+        if (reserve_here) {
+            if (!memory.try_reserve(required_bytes).ok()) {
+                return {};
+            }
+        } else if (memory.reserved_mem() < required_bytes) {
             return {};
         }
+        Defer release_unused_reservation([&] {
+            if (reserve_here) {
+                memory.shrink_reserved();
+            }
+        });
+
         uint64_t* data;
         try {
-            const bool wait_gc = memory.wait_gc();
-            // A hash probe can proceed under pressure. Preserve the scanner's GC wait for
-            // required allocations and never wait for it while holding the bitmap mutex.
-            memory.disable_wait_gc();
-            ++enable_thread_catch_bad_alloc;
-            Defer restore_alloc_check {[&] {
-                --enable_thread_catch_bad_alloc;
-                if (wait_gc) {
-                    memory.enable_wait_gc();
-                }
-            }};
+            // The allocation consumes the existing reservation. Rechecking it would count the
+            // same memory twice and could wait for GC with the bitmap mutex held.
+            SCOPED_SKIP_MEMORY_CHECK();
             data = static_cast<uint64_t*>(Allocator<true>().alloc(bytes));
         } catch (const Exception& e) {
-            // Other scanners can consume the available headroom after our initial check.
             if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
                 throw;
             }
@@ -189,7 +192,6 @@ private:
         Bitmap result {.base = static_cast<UnsignedKey>(min),
                        .span = static_cast<uint32_t>(span),
                        .words = {data, std::move(deleter)}};
-        memory.flush_untracked_mem();
         this->any_match_raw(Type, [&](const char* bytes, size_t) {
             UnsignedKey key;
             std::memcpy(&key, bytes, sizeof(key));

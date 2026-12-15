@@ -109,6 +109,10 @@ public:
 
     AggFnEvaluator* clone(RuntimeState* state, ObjectPool* pool);
 
+    bool supports_streaming_agg_run_serialization() const {
+        return _function->supports_streaming_agg_run_serialization();
+    }
+
     bool is_blockable() const;
 
 private:

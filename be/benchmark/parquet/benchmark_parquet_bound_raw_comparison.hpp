@@ -37,6 +37,8 @@
 
 namespace doris::parquet_benchmark {
 
+// Kernel benchmark. The bound operand lives on the stack. The reader's vector allocation,
+// page decoding, and filter dispatch are outside the timed loop.
 static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
     constexpr size_t rows = 4096;
     const size_t span_size = state.range(0);

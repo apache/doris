@@ -89,7 +89,9 @@ inline void benchmark_compaction(benchmark::State& state, bool direct) {
     auto ids = input;
     size_t kept = 0;
     for (auto _ : state) {
+        state.PauseTiming();
         ids = input;
+        state.ResumeTiming();
         if (auto status = selection.init(null_runs, rows, nullptr, &filter, 0); !status.ok()) {
             state.SkipWithError(status.to_string().c_str());
             return;

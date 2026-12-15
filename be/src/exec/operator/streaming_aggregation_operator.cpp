@@ -25,6 +25,7 @@
 
 #include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
+#include "common/exception.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -35,6 +36,7 @@
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "exprs/vslot_ref.h"
+#include "runtime/thread_context.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -327,14 +329,20 @@ IColumn::Selector find_bigint_runs(const IColumn& column, uint32_t rows) {
         return {};
     }
 
+    // The sample can miss a high-cardinality tail. Prove the whole batch qualifies before
+    // allocating a selector on the memory-bypass path.
+    size_t num_runs = sample_runs;
+    for (uint32_t row = sample_size; row < rows; ++row) {
+        if (values[row] != values[row - 1] && ++num_runs > rows / 2) {
+            return {};
+        }
+    }
     IColumn::Selector starts;
-    starts.reserve(rows / 2);
+    TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::allocate_bigint_runs");
+    starts.reserve(num_runs);
     starts.push_back(0);
     for (uint32_t row = 1; row < rows; ++row) {
         if (values[row] != values[row - 1]) {
-            if (starts.size() == rows / 2) {
-                return {};
-            }
             starts.push_back(row);
         }
     }
@@ -374,26 +382,21 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
         // Runs may emit fewer rows than they received, but none reached the hash table.
         _bypassed_input_rows += rows;
         if (key_size == 1 && p._is_first_phase && limit < 0 && _aggregate_evaluators.size() == 1 &&
-            is_decimal(
-                    remove_nullable(_aggregate_evaluators[0]->data_type())->get_primitive_type())) {
+            _aggregate_evaluators[0]->supports_streaming_agg_run_serialization()) {
             auto* evaluator = _aggregate_evaluators[0];
             const auto& function = evaluator->function();
-            const auto name = function->get_name();
-            if (name == "sum" || name == "NullableV2(sum)") {
-                const auto starts = find_bigint_runs(*key_columns[0], rows);
-                if (!starts.empty()) {
-                    auto key_column = key_columns[0]->clone_empty();
-                    key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
-                    auto values = function->create_serialize_column();
-                    values->reserve(starts.size());
-                    RETURN_IF_ERROR(
-                            evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
-                    *out_block =
-                            Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
-                                    _probe_expr_ctxs[0]->root()->expr_name()},
-                                   {std::move(values), function->get_serialized_type(), ""}});
-                    return Status::OK();
-                }
+            const auto starts = find_bigint_runs(*key_columns[0], rows);
+            if (!starts.empty()) {
+                auto key_column = key_columns[0]->clone_empty();
+                key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
+                auto values = function->create_serialize_column();
+                values->reserve(starts.size());
+                RETURN_IF_ERROR(evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
+                *out_block =
+                        Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
+                                _probe_expr_ctxs[0]->root()->expr_name()},
+                               {std::move(values), function->get_serialized_type(), ""}});
+                return Status::OK();
             }
         }
         if (limit > 0) {
@@ -859,23 +862,51 @@ size_t compact_short_string_groups(const ColumnRawPtrs& columns, uint32_t rows,
         uint8_t group = 0;
     };
     std::array<Entry, SLOT_COUNT> slots {};
-    size_t groups = 0;
-    group_ids.resize(rows);
-    for (uint32_t row = 0; row < rows; ++row) {
-        const auto bytes =
-                static_cast<uint16_t>((static_cast<uint16_t>(left[row]) << 8) | right[row]);
+    const auto find_group = [&](uint32_t row, uint16_t bytes) -> Entry& {
         size_t slot = (left[row] * 13U + right[row]) & (SLOT_COUNT - 1);
         while (slots[slot].group != 0 && slots[slot].bytes != bytes) {
             slot = (slot + 1) & (SLOT_COUNT - 1);
         }
-        if (slots[slot].group == 0) {
+        return slots[slot];
+    };
+    const auto pair_at = [&](uint32_t row) {
+        return static_cast<uint16_t>((static_cast<uint16_t>(left[row]) << 8) | right[row]);
+    };
+    size_t groups = 0;
+    for (uint32_t row = 0; row < rows; ++row) {
+        const auto bytes = pair_at(row);
+        auto& entry = find_group(row, bytes);
+        if (entry.group == 0) {
             if (groups == MAX_COMPACT_STRING_GROUPS) {
                 return 0;
             }
             first_rows[groups] = row;
-            slots[slot] = {bytes, static_cast<uint8_t>(++groups)};
+            entry = {bytes, static_cast<uint8_t>(++groups)};
         }
-        group_ids[row] = slots[slot].group - 1;
+    }
+    // The existing hash table may have room for this batch even when new scratch cannot fit.
+    // Keep the row IDs optional and leave the scanner's GC policy intact on fallback.
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    const bool wait_gc = memory.wait_gc();
+    try {
+        memory.disable_wait_gc();
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] {
+            --enable_thread_catch_bad_alloc;
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            }
+        });
+        TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::allocate_compact_string_ids");
+        group_ids.resize(rows);
+    } catch (const Exception& e) {
+        if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
+            throw;
+        }
+        return 0;
+    }
+    for (uint32_t row = 0; row < rows; ++row) {
+        group_ids[row] = find_group(row, pair_at(row)).group - 1;
     }
     return groups;
 }

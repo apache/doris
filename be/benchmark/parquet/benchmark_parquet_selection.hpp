@@ -303,17 +303,25 @@ inline bool register_selection_benchmarks() {
             run_selection(state, scenario);
         })->Unit(benchmark::kNanosecond);
     }
-    for (const int selectivity : NON_NULL_RANGE_SELECTIVITIES) {
-        for (const auto pattern : NON_NULL_RANGE_PATTERNS) {
-            const std::string prefix = "ParquetSelection/non_null_ranges/sel_" +
-                                       std::to_string(selectivity) + "/" + to_string(pattern) + "/";
-            benchmark::RegisterBenchmark((prefix + "scalar").c_str(), [=](benchmark::State& state) {
-                run_non_null_ranges<false>(state, selectivity, pattern);
-            })->Unit(benchmark::kNanosecond);
-            benchmark::RegisterBenchmark((prefix + "bitmap").c_str(), [=](benchmark::State& state) {
-                run_non_null_ranges<true>(state, selectivity, pattern);
-            })->Unit(benchmark::kNanosecond);
-        }
+    // The production range builder uses a scalar loop on builds without AVX2.
+#ifdef __AVX2__
+    constexpr auto production_kernel = "bitmap";
+#else
+    constexpr auto production_kernel = "scalar_fallback";
+#endif
+    for (const auto& scenario : non_null_range_scenarios()) {
+        const bool production = scenario.implementation == NonNullRangeImplementation::PRODUCTION;
+        const std::string name = "ParquetSelection/non_null_ranges/sel_" +
+                                 std::to_string(scenario.selectivity_percent) + "/" +
+                                 to_string(scenario.pattern) + "/" +
+                                 (production ? production_kernel : "scalar");
+        benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
+            if (production) {
+                run_non_null_ranges<true>(state, scenario.selectivity_percent, scenario.pattern);
+            } else {
+                run_non_null_ranges<false>(state, scenario.selectivity_percent, scenario.pattern);
+            }
+        })->Unit(benchmark::kNanosecond);
     }
     return true;
 }

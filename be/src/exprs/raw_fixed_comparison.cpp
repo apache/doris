@@ -24,6 +24,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/expr_zonemap_filter.h"
+#include "exprs/vexpr.h"
 
 namespace doris {
 namespace {
@@ -104,14 +105,15 @@ size_t raw_comparison_value_size(PrimitiveType primitive_type) {
 
 } // namespace
 
-std::optional<RawFixedComparisonOperands> extract_raw_fixed_comparison(std::string_view name,
-                                                                       const VExprSPtrs& children,
+std::optional<RawFixedComparisonOperands> extract_raw_fixed_comparison(const VExpr& expr,
                                                                        const DataTypePtr& data_type,
                                                                        int column_id) {
-    if (data_type == nullptr || !raw_comparison_op(name, false).has_value()) {
+    const auto forward_op = raw_comparison_op(expr.op(), false);
+    if (data_type == nullptr || expr.fn().binary_type != TFunctionBinaryType::BUILTIN ||
+        !forward_op.has_value()) {
         return std::nullopt;
     }
-    auto slot_literal = expr_zonemap::extract_slot_and_literal(children);
+    auto slot_literal = expr_zonemap::extract_slot_and_literal(expr.children());
     if (!slot_literal.has_value() || slot_literal->slot_index != column_id ||
         slot_literal->literal.is_null()) {
         return std::nullopt;
@@ -126,11 +128,10 @@ std::optional<RawFixedComparisonOperands> extract_raw_fixed_comparison(std::stri
     if (width == 0) {
         return std::nullopt;
     }
+    const auto op =
+            slot_literal->literal_on_left ? *raw_comparison_op(expr.op(), true) : *forward_op;
     return RawFixedComparisonOperands {
-            .literal = std::move(slot_literal->literal),
-            .type = type,
-            .op = *raw_comparison_op(name, slot_literal->literal_on_left),
-            .width = width};
+            .literal = std::move(slot_literal->literal), .type = type, .op = op, .width = width};
 }
 
 Status execute_raw_fixed_comparison(const RawFixedComparisonOperands& comparison,
