@@ -25,7 +25,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "common/config.h"
@@ -57,6 +59,10 @@ public:
     void TearDown() override { _helper.TearDown(); }
 
 protected:
+    enum class ProbeRelease { ON_CLOSE, BY_TIMER, ON_CLOSE_AFTER_TERMINATE };
+    // A non-spilled sink whose inner sink holds back its short-circuited probe.
+    void run_short_circuit_probe_case(ProbeRelease release);
+
     PartitionedHashJoinTestHelper _helper;
 };
 
@@ -302,6 +308,81 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, SinkEosAndSpill) {
     }
 
     ASSERT_TRUE(sink_local_state->_dependency->_ready.load());
+}
+
+void PartitionedHashJoinSinkOperatorTest::run_short_circuit_probe_case(ProbeRelease release) {
+    if (ExecEnv::GetInstance()->runtime_filter_timer_queue() == nullptr) {
+        ExecEnv::GetInstance()->_init_runtime_filter_timer_queue();
+    }
+    _helper.runtime_state->_query_options.__set_runtime_filter_wait_time_ms(
+            release == ProbeRelease::BY_TIMER ? 1000 : 600000);
+    auto [_, sink_operator] = _helper.create_operators();
+
+    auto shared_state = std::make_shared<MockPartitionedHashJoinSharedState>();
+    shared_state->init(sink_operator->_partition_count);
+    LocalSinkStateInfo sink_info {.task_idx = 0,
+                                  .parent_profile = _helper.operator_profile.get(),
+                                  .sender_id = 0,
+                                  .shared_state = shared_state.get(),
+                                  .shared_state_map = {},
+                                  .tsink = TDataSink()};
+    auto st = sink_operator->setup_local_state(_helper.runtime_state.get(), sink_info);
+    ASSERT_TRUE(st.ok()) << "Setup local state failed: " << st.to_string();
+    st = sink_operator->init(sink_operator->_tnode, _helper.runtime_state.get());
+    ASSERT_TRUE(st.ok()) << "Init failed: " << st.to_string();
+    sink_operator->_inner_sink_operator->_child = nullptr;
+    sink_operator->_inner_probe_operator->_build_side_child = nullptr;
+    sink_operator->_inner_probe_operator->_child = nullptr;
+    st = sink_operator->prepare(_helper.runtime_state.get());
+    ASSERT_TRUE(st.ok()) << "Prepare failed: " << st.to_string();
+
+    auto* sink_local_state = reinterpret_cast<PartitionedHashJoinSinkLocalState*>(
+            _helper.runtime_state->get_sink_local_state());
+    ASSERT_TRUE(sink_local_state != nullptr) << "no sink local state";
+    st = sink_local_state->open(_helper.runtime_state.get());
+    ASSERT_TRUE(st.ok()) << "Open failed: " << st.to_string();
+
+    auto read_dependency =
+            Dependency::create_shared(sink_operator->operator_id(), sink_operator->node_id(),
+                                      "HashJoinBuildReadDependency", false);
+    shared_state->source_deps.emplace_back(read_dependency);
+
+    // The mocked inner sink does nothing at eos; hold back the probe as the real one does.
+    auto* inner_sink_state = assert_cast<HashJoinBuildSinkLocalState*>(
+            shared_state->_inner_runtime_state->get_sink_local_state());
+    inner_sink_state->_release_probe_on_close = true;
+
+    Block block;
+    st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
+    ASSERT_TRUE(st.ok()) << "Sink failed: " << st.to_string();
+    ASSERT_FALSE(read_dependency->ready());
+
+    if (release == ProbeRelease::BY_TIMER) {
+        for (int i = 0; i < 500 && !read_dependency->ready(); i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ASSERT_TRUE(read_dependency->ready());
+    }
+    if (release == ProbeRelease::ON_CLOSE_AFTER_TERMINATE) {
+        st = sink_local_state->terminate(_helper.runtime_state.get());
+        ASSERT_TRUE(st.ok()) << "Terminate failed: " << st.to_string();
+    }
+
+    st = sink_local_state->close(_helper.runtime_state.get(), Status::OK());
+    ASSERT_TRUE(st.ok()) << "Close failed: " << st.to_string();
+    ASSERT_TRUE(read_dependency->ready());
+}
+
+TEST_F(PartitionedHashJoinSinkOperatorTest, ReleaseShortCircuitProbeOnClose) {
+    ASSERT_NO_FATAL_FAILURE(run_short_circuit_probe_case(ProbeRelease::ON_CLOSE));
+}
+
+TEST_F(PartitionedHashJoinSinkOperatorTest, ReleaseShortCircuitProbeByTimer) {
+    ASSERT_NO_FATAL_FAILURE(run_short_circuit_probe_case(ProbeRelease::BY_TIMER));
+}
+
+TEST_F(PartitionedHashJoinSinkOperatorTest, ReleaseShortCircuitProbeOnCloseAfterTerminate) {
+    ASSERT_NO_FATAL_FAILURE(run_short_circuit_probe_case(ProbeRelease::ON_CLOSE_AFTER_TERMINATE));
 }
 
 TEST_F(PartitionedHashJoinSinkOperatorTest, RevokeMemoryEmpty) {

@@ -129,6 +129,8 @@ Status RuntimeFilterProducer::send_size(RuntimeState* state, uint64_t local_filt
     }
     set_state(State::WAITING_FOR_SYNCED_SIZE);
 
+    // The local producers whose sizes are merged into the request sent below, this one included.
+    std::vector<std::weak_ptr<RuntimeFilterProducer>> merged_producers;
     if (_need_do_merge(state)) {
         std::shared_ptr<LocalMergeContext> context;
         RETURN_IF_ERROR(state->global_runtime_filter_mgr()->get_local_merge_context(
@@ -149,6 +151,7 @@ Status RuntimeFilterProducer::send_size(RuntimeState* state, uint64_t local_filt
             }
             return Status::OK();
         }
+        merged_producers.assign(context->producers.begin(), context->producers.end());
         local_filter_size = received_sum_size;
 
     } else if (!_has_remote_target) {
@@ -168,8 +171,8 @@ Status RuntimeFilterProducer::send_size(RuntimeState* state, uint64_t local_filt
     auto request = std::make_shared<PSendFilterSizeRequest>();
     request->set_stage(_stage);
     // when failed, will check `ignore_runtime_filter_error` in callback to decide cancel or not
-    _sync_size_callback = SyncSizeCallback::create_shared(_dependency, _wrapper,
-                                                          state->get_query_ctx()->weak_from_this());
+    _sync_size_callback = SyncSizeCallback::create_shared(state->get_query_ctx()->weak_from_this(),
+                                                          std::move(merged_producers));
     // RuntimeFilter maybe deconstructed before the rpc finished, so that could not use
     // a raw pointer in closure. Has to use the context's shared ptr.
     auto closure = AutoReleaseClosure<PSendFilterSizeRequest, SyncSizeCallback>::create_unique(
@@ -204,6 +207,10 @@ Status RuntimeFilterProducer::send_size(RuntimeState* state, uint64_t local_filt
 
 void RuntimeFilterProducer::set_synced_size(uint64_t global_size) {
     std::unique_lock<std::recursive_mutex> l(_rmtx);
+    if (_released_on_sync_size_error) {
+        // The sink was released by a failed sync already; do not sub its dependency again.
+        return;
+    }
     if (!set_state(State::WAITING_FOR_DATA)) {
         _check_wrapper_state({RuntimeFilterWrapper::State::DISABLED});
     }
@@ -214,6 +221,21 @@ void RuntimeFilterProducer::set_synced_size(uint64_t global_size) {
                         "_dependency is nullptr in set_synced_size, filter: {}", debug_string());
     }
     _dependency->sub();
+}
+
+void RuntimeFilterProducer::release_on_sync_size_error(const std::string& reason) {
+    std::shared_ptr<CountedFinishDependency> dependency;
+    {
+        std::unique_lock<std::recursive_mutex> l(_rmtx);
+        if (_rf_state != State::WAITING_FOR_SYNCED_SIZE || _released_on_sync_size_error) {
+            return;
+        }
+        _released_on_sync_size_error = true;
+        _wrapper->set_state(RuntimeFilterWrapper::State::DISABLED, reason);
+        dependency = _dependency;
+    }
+    // sub() may wake up the sink task, so call it outside `_rmtx`.
+    dependency->sub();
 }
 
 Status RuntimeFilterProducer::init(size_t local_size) {
