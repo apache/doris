@@ -22,6 +22,7 @@
 #include <glog/logging.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <cstddef> // for size_t
 #include <cstdint> // for uint32_t
 #include <functional>
@@ -299,7 +300,8 @@ private:
     FieldType _meta_type;
     FieldType _meta_children_column_type;
     bool _meta_is_nullable;
-    bool _use_index_page_cache;
+    // Iterators can disable caching while other queries seek on the same reader.
+    std::atomic<bool> _use_index_page_cache;
     int _be_exec_version = -1;
 
     PagePointer _meta_dict_page;
