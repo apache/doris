@@ -596,6 +596,19 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
     }
 
     @Test
+    public void testPartialDistinctCountKeepsFanoutBeforeMerge() throws Exception {
+        setupLocalShuffleSession(sv -> sv.aggPhase = 2);
+        String sql = "select k2, count(*), count(distinct v1) from test.t1 group by k2";
+        assertPlanShape(sql, anyTree(agg(localExchange(PT, olapScan("t1")))));
+        setupLocalShuffleSession(sv -> {
+            sv.aggPhase = 2;
+            sv.enableLocalExchangeBeforeStreamingAgg = true;
+        });
+        assertPlanShape(sql, anyTree(agg(localExchange(LOCAL_HASH,
+                localExchange(PT, olapScan("t1"))))));
+    }
+
+    @Test
     public void testStreamingAggHashShuffleUsesGroupingExprs() throws Exception {
         // Regression for: FE-planned LE(LOCAL_HASH) under a streaming partial agg used
         // the child's table distribution (e.g. `k1`) instead of the grouping keys
