@@ -32,6 +32,7 @@ import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.iceberg.IcebergWriteSchemaContext;
 import org.apache.doris.datasource.mvcc.EmptyMvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
@@ -559,7 +560,10 @@ public class StatementContext implements Closeable {
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
         return tables.computeIfAbsent(
-                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+                tableQualifier, k -> {
+                    TableIf table = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
+                    return tableFrom == TableFrom.QUERY ? ExternalUtil.resolveForRead(table) : table;
+                });
     }
 
     public void setConnectContext(ConnectContext connectContext) {

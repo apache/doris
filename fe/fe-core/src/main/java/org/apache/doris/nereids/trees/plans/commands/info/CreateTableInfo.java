@@ -48,6 +48,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.es.EsUtil;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
@@ -378,7 +379,7 @@ public class CreateTableInfo {
         return ImmutableList.of(tableName);
     }
 
-    private void checkEngineWithCatalog() {
+    private void checkEngineWithCatalog(boolean asSelect) {
         if (engineName.equals(ENGINE_OLAP)) {
             if (!ctlName.equals(InternalCatalog.INTERNAL_CATALOG_NAME)) {
                 throw new AnalysisException("Cannot create olap table out of internal catalog."
@@ -390,6 +391,10 @@ public class CreateTableInfo {
         }
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
         if (catalog instanceof HMSExternalCatalog && !engineName.equals(ENGINE_HIVE)) {
+            if (engineName.equals(ENGINE_PAIMON)) {
+                throw new AnalysisException(HMSExternalTable.paimonReadOnlyMessage(
+                        asSelect ? "CREATE TABLE AS SELECT" : "CREATE TABLE", String.join(".", getTableNameParts())));
+            }
             throw new AnalysisException("Hms type catalog can only use `hive` engine.");
         } else if (catalog instanceof IcebergExternalCatalog && !engineName.equals(ENGINE_ICEBERG)) {
             throw new AnalysisException("Iceberg type catalog can only use `iceberg` engine.");
@@ -406,6 +411,10 @@ public class CreateTableInfo {
      * analyze create table info
      */
     public void validate(ConnectContext ctx) {
+        validate(ctx, false);
+    }
+
+    private void validate(ConnectContext ctx, boolean asSelect) {
         // pre-block in some cases.
         if (columns.isEmpty()) {
             throw new AnalysisException("table should contain at least one column");
@@ -454,12 +463,11 @@ public class CreateTableInfo {
             throw new AnalysisException(e.getMessage(), e);
         }
 
-        checkEngineWithCatalog();
-
         // analyze table name
         if (Strings.isNullOrEmpty(dbName)) {
             dbName = ctx.getDatabase();
         }
+        checkEngineWithCatalog(asSelect);
         try {
             InternalDatabaseUtil.checkDatabase(dbName, ConnectContext.get());
         } catch (org.apache.doris.common.AnalysisException e) {
@@ -950,7 +958,7 @@ public class CreateTableInfo {
             this.distribution = new DistributionDescriptor(true, false, 10,
                     Lists.newArrayList(columns.get(0).getName()));
         }
-        validate(ctx);
+        validate(ctx, true);
     }
 
     private void checkEngineName() {

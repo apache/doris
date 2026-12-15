@@ -21,8 +21,10 @@ import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheValue;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.metacache.AbstractExternalMetaCache;
 import org.apache.doris.datasource.metacache.ExternalMetaCacheBudgetManager;
 import org.apache.doris.datasource.metacache.MetaCacheEntry;
@@ -454,7 +456,7 @@ public class PaimonExternalMetaCache extends AbstractExternalMetaCache {
             // miss (the caller retries against the reinitialized catalog) instead of publishing
             // a spliced synthetic generation that every later fence and schema hydration would
             // deliberately trust.
-            PaimonExternalCatalog catalog = tableLoader.catalog(nameMapping);
+            ExternalCatalog catalog = tableLoader.catalog(nameMapping);
             // A credential/storage ALTER can leave the catalog reset-to-uninitialized while a
             // query still retains this external table. The authenticator exists again only after
             // lazy initialization, which the load below used to trigger implicitly, so
@@ -462,9 +464,9 @@ public class PaimonExternalMetaCache extends AbstractExternalMetaCache {
             catalog.makeSureInitialized();
             org.apache.doris.common.security.authentication.ExecutionAuthenticator authenticator =
                     catalog.getExecutionAuthenticator();
-            Table table = tableLoader.load(nameMapping);
+            Table table = PaimonTableLoader.load(catalog, nameMapping, null);
             ensureCatalogGenerationStable(catalog, authenticator, nameMapping);
-            return new PaimonTableCacheValue(table, authenticator);
+            return new PaimonTableCacheValue(table, PaimonHmsReadCatalog.fileAuthenticator(table, authenticator));
         } catch (java.io.IOException e) {
             throw new CacheException("failed to load paimon table %s.%s.%s: %s",
                     e, nameMapping.getCtlId(), nameMapping.getLocalDbName(),
@@ -472,7 +474,7 @@ public class PaimonExternalMetaCache extends AbstractExternalMetaCache {
         }
     }
 
-    private void ensureCatalogGenerationStable(PaimonExternalCatalog catalog,
+    private void ensureCatalogGenerationStable(ExternalCatalog catalog,
             org.apache.doris.common.security.authentication.ExecutionAuthenticator authenticator,
             NameMapping nameMapping) {
         boolean stable;
@@ -513,8 +515,17 @@ public class PaimonExternalMetaCache extends AbstractExternalMetaCache {
         }
     }
 
+    private ExternalTable resolveSchemaTable(PaimonSchemaCacheKey key) {
+        ExternalTable owner = findExternalTable(key.getNameMapping(), ENGINE);
+        ExternalTable reader = ExternalUtil.resolveForRead(owner);
+        if (owner instanceof HMSExternalTable && !(reader instanceof PaimonExternalTable)) {
+            throw new CacheException("HMS table %s no longer uses Paimon", null, key.getNameMapping());
+        }
+        return reader;
+    }
+
     private SchemaCacheValue loadSchemaCacheValue(PaimonSchemaCacheKey key) {
-        ExternalTable dorisTable = findExternalTable(key.getNameMapping(), ENGINE);
+        ExternalTable dorisTable = resolveSchemaTable(key);
         return dorisTable.initSchemaAndUpdateTime(key).orElseThrow(() ->
                 new CacheException("failed to load paimon schema cache value for: %s.%s.%s, schemaId: %s",
                         null, key.getNameMapping().getCtlId(), key.getNameMapping().getLocalDbName(),
@@ -522,7 +533,7 @@ public class PaimonExternalMetaCache extends AbstractExternalMetaCache {
     }
 
     private SchemaCacheValue loadSchemaCacheValue(PaimonSchemaCacheKey key, Table retainedTable) {
-        ExternalTable dorisTable = findExternalTable(key.getNameMapping(), ENGINE);
+        ExternalTable dorisTable = resolveSchemaTable(key);
         if (!(dorisTable instanceof PaimonExternalTable)) {
             SchemaCacheValue fallback = loadSchemaCacheValue(key);
             fallback.validateSchema();

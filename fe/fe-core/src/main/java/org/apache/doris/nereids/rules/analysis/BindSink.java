@@ -1385,6 +1385,7 @@ public class BindSink implements AnalysisRuleFactory {
             if (table.getDlaType() == HMSExternalTable.DLAType.HIVE) {
                 return Pair.of(((HMSExternalDatabase) pair.first), table);
             }
+            HMSExternalTable.checkWriteTarget(table, "INSERT INTO");
         }
         throw new AnalysisException("the target table of insert into is not a Hive table");
     }

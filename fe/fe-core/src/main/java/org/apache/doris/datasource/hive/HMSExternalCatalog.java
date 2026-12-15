@@ -40,6 +40,10 @@ import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.datasource.metacache.CacheSpec;
 import org.apache.doris.datasource.operations.ExternalMetadataOperations;
+import org.apache.doris.datasource.paimon.PaimonExternalMetaCache;
+import org.apache.doris.datasource.paimon.PaimonHmsReadCatalog;
+import org.apache.doris.datasource.paimon.PaimonHmsReadOps;
+import org.apache.doris.datasource.paimon.PaimonReaderOptions;
 import org.apache.doris.datasource.property.metastore.AbstractHiveProperties;
 import org.apache.doris.datasource.property.metastore.HMSBaseProperties;
 import org.apache.doris.datasource.property.metastore.MetastoreProperties;
@@ -105,6 +109,8 @@ public class HMSExternalCatalog extends ExternalCatalog {
     //for "type" = "hms" , but is iceberg table.
     private IcebergMetadataOps icebergMetadataOps;
     private IcebergCatalogResourceTracker icebergResourceTracker = new IcebergCatalogResourceTracker();
+
+    private transient PaimonHmsReadOps paimonReadOps;
 
     private volatile AbstractHiveProperties hmsProperties;
     private AtomicLong runtimeGeneration = new AtomicLong();
@@ -181,6 +187,7 @@ public class HMSExternalCatalog extends ExternalCatalog {
     @Override
     public void checkProperties() throws DdlException {
         checkProperties(catalogProperty);
+        PaimonReaderOptions.validateCatalogProperties(catalogProperty.getProperties());
     }
 
     @Override
@@ -200,6 +207,8 @@ public class HMSExternalCatalog extends ExternalCatalog {
                 ? new HashMap<>() : new HashMap<>(currentProperties);
         candidateProperties.putAll(updatedProperties);
         checkProperties(new CatalogProperty(null, candidateProperties));
+        // Only validate newly supplied options so old images survive unrelated ALTERs.
+        PaimonReaderOptions.validateCatalogProperties(updatedProperties);
         return true;
     }
 
@@ -372,8 +381,17 @@ public class HMSExternalCatalog extends ExternalCatalog {
         // lock stack.
         ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
         cacheMgr.removeCatalogByEngine(getId(), IcebergExternalMetaCache.ENGINE);
-
+        cacheMgr.removeCatalogByEngine(getId(), PaimonExternalMetaCache.ENGINE);
         synchronized (this) {
+            if (paimonReadOps != null) {
+                try {
+                    paimonReadOps.close();
+                } catch (Exception e) {
+                    LOG.warn("Failed to close HMS Paimon catalog {}", getName(), e);
+                } finally {
+                    paimonReadOps = null;
+                }
+            }
             ThreadPoolExecutor retiredExecutor = threadPoolWithPreAuth;
             threadPoolWithPreAuth = null;
             IcebergMetadataOps retiredIcebergMetadataOps = icebergMetadataOps;
@@ -517,6 +535,21 @@ public class HMSExternalCatalog extends ExternalCatalog {
             // always allow fallback to simple auth, so to support both kerberos and simple auth
             catalogProperty.addProperty(DFSFileSystem.PROP_ALLOW_FALLBACK_TO_SIMPLE_AUTH, "true");
         }
+    }
+
+    public synchronized PaimonHmsReadOps getPaimonReadOps() throws Exception {
+        makeSureInitialized();
+        if (paimonReadOps == null) {
+            paimonReadOps = createPaimonReadOps();
+        }
+        return paimonReadOps;
+    }
+
+    @VisibleForTesting
+    PaimonHmsReadOps createPaimonReadOps() throws Exception {
+        return new PaimonHmsReadOps(
+                executionAuthenticator.execute(() -> PaimonHmsReadCatalog.create(hmsProperties, catalogProperty)),
+                executionAuthenticator, getProperties());
     }
 
     public synchronized IcebergMetadataOps getIcebergMetadataOps() {
