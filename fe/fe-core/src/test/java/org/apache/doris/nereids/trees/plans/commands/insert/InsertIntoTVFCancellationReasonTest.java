@@ -295,7 +295,8 @@ public class InsertIntoTVFCancellationReasonTest extends TestWithFeService {
         for (Status delivered : coordinator.reasons) {
             assertStatus(reason, delivered);
         }
-        Assertions.assertEquals(reason.getErrorMsg(), context.getState().getErrorMessage(), "client diagnostic");
+        Assertions.assertEquals(coordinator.getExecStatus().getErrorMsg(),
+                context.getState().getErrorMessage(), "client diagnostic");
     }
 
     private void assertCleanedUp() {

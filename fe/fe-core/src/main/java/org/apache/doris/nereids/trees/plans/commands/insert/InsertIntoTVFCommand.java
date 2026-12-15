@@ -138,7 +138,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
             registered = true;
 
             execution.checkCanceled();
-            deleteExistingFiles(planner);
+            deleteExistingFiles(planner, execution);
             synchronized (execution.executionLock) {
                 execution.checkCanceled();
                 if (ctx.getConnectType() == ConnectType.MYSQL && ctx.getMysqlChannel() != null) {
@@ -176,11 +176,15 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
         } catch (Exception e) {
             Status failure = execution.cancelReason;
             if (failure == null) {
+                LOG.warn("INSERT INTO TVF failed for query {}", queryId, e);
                 failure = new Status(TStatusCode.INTERNAL_ERROR,
                         e.getMessage() == null ? "unknown error" : e.getMessage());
             }
             coordinator.cancel(failure);
-            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, failure.getErrorMsg());
+            // The coordinator keeps the first failure, which may predate cancellation.
+            Status first = coordinator.getExecStatus();
+            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR,
+                    first.ok() ? failure.getErrorMsg() : first.getErrorMsg());
         } finally {
             try {
                 if (registered) {
@@ -230,7 +234,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
         }
     }
 
-    private void deleteExistingFiles(NereidsPlanner planner) throws Exception {
+    private void deleteExistingFiles(NereidsPlanner planner, ExecutionState execution) throws Exception {
         // FE-side deletion of existing files (before BE execution)
         PhysicalPlan physicalPlan = planner.getPhysicalPlan();
         if (physicalPlan instanceof PhysicalTVFTableSink) {
@@ -241,7 +245,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
                     sinkProps.getOrDefault("delete_existing_files", "false"));
 
             if (deleteExisting && !"local".equals(sinkTvfName)) {
-                deleteExistingFilesInFE(sinkTvfName, sinkProps);
+                deleteExistingFilesInFE(sinkProps, execution);
             }
         }
     }
@@ -261,7 +265,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
         return this.logicalQuery;
     }
 
-    private void deleteExistingFilesInFE(String tvfName, Map<String, String> props)
+    private void deleteExistingFilesInFE(Map<String, String> props, ExecutionState execution)
             throws Exception {
         // Copy props for building the storage adapter (exclude write-specific params)
         Map<String, String> fsCopyProps = new HashMap<>(props);
@@ -280,9 +284,12 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
         String filePath = storageAdapter.validateAndNormalizeUri(props.get("file_path"));
         // Extract parent directory from prefix path: s3://bucket/path/to/prefix_ -> s3://bucket/path/to/
         String parentDir = FileSystemUtil.extractParentDirectory(filePath);
-        LOG.info("TVF sink: deleting existing files in directory: {}", parentDir);
+        Location directory = Location.of(parentDir);
         try (org.apache.doris.filesystem.FileSystem fs = FileSystemFactory.getFileSystem(storageAdapter)) {
-            fs.delete(Location.of(parentDir), true);
+            // Opening the filesystem may block while another thread cancels this execution.
+            // Keep the remote operation outside the dispatch lock so cancellation can return.
+            execution.checkCanceled();
+            fs.delete(directory, true);
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files in " + parentDir + ": " + e.getMessage());
         }

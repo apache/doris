@@ -21,6 +21,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -39,8 +40,8 @@ import org.apache.doris.job.common.TaskType;
 import org.apache.doris.job.executor.TaskProcessor;
 import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.load.loadv2.LoadStatistic;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.CancelJobTaskCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTVFCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
@@ -50,6 +51,7 @@ import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.QeProcessorImpl;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.workloadgroup.PausedAdmission;
 import org.apache.doris.resource.workloadgroup.QueryQueue;
@@ -84,6 +86,7 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
             + "\"format\"=\"csv\",\"s3.endpoint\"=\"http://127.0.0.1:1\",\"s3.region\"=\"us-east-1\","
             + "\"s3.access_key\"=\"unit-test-access\",\"s3.secret_key\"=\"unit-test-secret\") "
             + "SELECT k FROM task_lifecycle_test.src";
+    private String claimedJob;
     private final List<String> persisted = new ArrayList<>();
     private InsertJob job;
     private InsertTask task;
@@ -114,9 +117,9 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
         config.setImmediate(true);
         job = new InsertJob("task_lifecycle_job", JobStatus.RUNNING, "task_lifecycle_test", "",
                 UserIdentity.ROOT, config, System.currentTimeMillis(), SQL);
-        JobManager manager = Mockito.mock(JobManager.class);
-        Mockito.when(manager.getJob(Mockito.anyLong())).thenReturn(job);
-        Mockito.when(manager.getJob(Mockito.any(Long.class))).thenReturn(job);
+        job.setS3SqlMode(SqlModeHelper.MODE_PIPES_AS_CONCAT);
+        JobManager manager = new JobManager();
+        manager.replayCreateJob(job);
         originalJobManager = Env.getCurrentEnv().getJobManager();
         originalEditLog = Env.getCurrentEnv().getEditLog();
         Deencapsulation.setField(Env.getCurrentEnv(), "jobManager", manager);
@@ -134,7 +137,9 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
             return null;
         }).when(tvfCommand).run(Mockito.any(ConnectContext.class), Mockito.any(StmtExecutor.class));
         persisted.clear();
-        task = job.createTasks(TaskType.SCHEDULED, null).get(0);
+        task = job.commonCreateTasks(TaskType.SCHEDULED, null).get(0);
+        Assertions.assertEquals(1, persisted.size());
+        claimedJob = persisted.get(0);
         persisted.clear();
     }
 
@@ -154,7 +159,7 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
     }
 
     private void runTaskWithCommand(String sql, Command command, int completionTimeoutSeconds) throws Exception {
-        AtomicReference<StatementContext> statement = new AtomicReference<>();
+        AtomicReference<ScanNode> registeredScan = new AtomicReference<>();
         AtomicReference<Thread> worker = new AtomicReference<>();
         AtomicReference<Thread> reusedThread = new AtomicReference<>();
         CompletableFuture<ConnectContext> reusedContext = new CompletableFuture<>();
@@ -165,9 +170,10 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
                     Mockito.withSettings().defaultAnswer(Mockito.CALLS_REAL_METHODS),
                     (parser, creation) -> Mockito.doAnswer(invocation -> {
                         ConnectContext ctx = ConnectContext.get();
-                        StatementContext spy = Mockito.spy(ctx.getStatementContext());
-                        ctx.setStatementContext(spy);
-                        statement.set(spy);
+                        // The plan adapter retains the original statement context. Observe its real cleanup.
+                        ScanNode scan = Mockito.mock(ScanNode.class);
+                        ctx.getStatementContext().stopScanNodeAtClose(scan);
+                        registeredScan.set(scan);
                         return sql.equals(invocation.getArgument(0)) ? command : invocation.callRealMethod();
                     }).when(parser).parseSingle(Mockito.anyString()))) {
                 runnable.run();
@@ -186,8 +192,8 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
             Assertions.assertTrue(processor.addTask(probe));
             Assertions.assertNull(reusedContext.get(completionTimeoutSeconds, TimeUnit.SECONDS));
             Assertions.assertSame(worker.get(), reusedThread.get());
-            if (statement.get() != null) {
-                Mockito.verify(statement.get()).close();
+            if (registeredScan.get() != null) {
+                Mockito.verify(registeredScan.get()).stop();
             }
         } finally {
             processor.shutdown();
@@ -201,10 +207,54 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
     }
 
     @Test
+    public void claimedS3JobCannotAppendAgainAfterReplay() {
+        InsertJob restored = (InsertJob) GsonUtils.GSON.fromJson(claimedJob, AbstractJob.class);
+        Assertions.assertEquals(JobStatus.RUNNING, restored.getJobStatus());
+        Assertions.assertEquals(SqlModeHelper.MODE_PIPES_AS_CONCAT, restored.getS3SqlMode().longValue());
+        Assertions.assertFalse(restored.isReadyForScheduling(null));
+        restored.recoverInterruptedS3Job();
+        Assertions.assertEquals(JobStatus.STOPPED, restored.getJobStatus());
+        Assertions.assertTrue(restored.getFailMsg().getMsg().contains("Check the output"));
+        Assertions.assertEquals(TaskStatus.FAILED, restoredTask().getStatus());
+        restored.recoverInterruptedS3Job();
+        Assertions.assertEquals(1, persisted.size());
+    }
+
+    @Test
+    public void disablingTaskHistoryStillJournalsS3Claim() throws Exception {
+        InsertJob noHistory = new InsertJob("no_history", JobStatus.RUNNING, "task_lifecycle_test", "",
+                UserIdentity.ROOT, job.getJobConfig(), System.currentTimeMillis(), SQL);
+        noHistory.setS3SqlMode(0L);
+        int previousLimit = Config.max_persistence_task_count;
+        try {
+            Config.max_persistence_task_count = 0;
+            noHistory.commonCreateTasks(TaskType.SCHEDULED, null);
+        } finally {
+            Config.max_persistence_task_count = previousLimit;
+        }
+        Assertions.assertEquals(1, persisted.size());
+        InsertJob restored = (InsertJob) GsonUtils.GSON.fromJson(persisted.get(0), AbstractJob.class);
+        Assertions.assertFalse(restored.isReadyForScheduling(null));
+        restored.recoverInterruptedS3Job();
+        Assertions.assertEquals(JobStatus.STOPPED, restored.getJobStatus());
+    }
+
+    @Test
+    public void workerUsesCreatorSqlMode() throws Exception {
+        try {
+            task.before();
+            Assertions.assertTrue(SqlModeHelper.hasPipeAsConcat());
+        } finally {
+            task.closeOrReleaseResources();
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
     public void pendingCancellationIsPersistedAndNeverExecutes() throws Exception {
         AtomicInteger runs = new AtomicInteger();
         execution = ctx -> runs.incrementAndGet();
-        job.cancelTaskById(task.getTaskId());
+        new CancelJobTaskCommand(job.getJobName(), task.getTaskId()).doRun(connectContext);
         runTaskWithCommand();
         Assertions.assertEquals(0, runs.get());
         Assertions.assertEquals(TaskStatus.CANCELED, task.getStatus());
@@ -212,6 +262,9 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
         Assertions.assertNotNull(task.getFinishTimeMs());
         Assertions.assertEquals(1, job.getCanceledTaskCount().get());
         Assertions.assertEquals(0, job.getSucceedTaskCount().get());
+        Assertions.assertEquals(1, persisted.size());
+        InsertJob snapshot = (InsertJob) GsonUtils.GSON.fromJson(persisted.get(0), AbstractJob.class);
+        Assertions.assertEquals(JobStatus.FINISHED, snapshot.getJobStatus());
         InsertTask restored = restoredTask();
         Assertions.assertEquals(TaskStatus.CANCELED, restored.getStatus());
         Assertions.assertEquals(task.getFinishTimeMs(), restored.getFinishTimeMs());
@@ -266,7 +319,7 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
                 return null;
             });
             Assertions.assertTrue(entered.await(10, TimeUnit.SECONDS));
-            job.cancelTaskById(task.getTaskId());
+            new CancelJobTaskCommand(job.getJobName(), task.getTaskId()).doRun(connectContext);
             Assertions.assertSame(connectContext, ConnectContext.get(), "cancel must retain its caller's context");
             release.countDown();
             future.get(10, TimeUnit.SECONDS);
@@ -320,7 +373,7 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
                 if (stopJob) {
                     job.updateJobStatus(JobStatus.STOPPED);
                 } else {
-                    job.cancelTaskById(task.getTaskId());
+                    new CancelJobTaskCommand(job.getJobName(), task.getTaskId()).doRun(connectContext);
                 }
                 return null;
             });

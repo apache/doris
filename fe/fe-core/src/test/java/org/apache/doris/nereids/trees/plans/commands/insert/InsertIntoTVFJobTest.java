@@ -182,6 +182,8 @@ public class InsertIntoTVFJobTest extends TestWithFeService {
             Mockito.verifyNoInteractions(coordinator);
             Assertions.assertFalse(job.getTvfInfo().toString().contains("unit-test-secret"));
             AbstractJob restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), AbstractJob.class);
+            Assertions.assertEquals(connectContext.getSessionVariable().getSqlMode(),
+                    ((InsertJob) restored).getS3SqlMode().longValue());
             Assertions.assertFalse(restored.getTvfInfo().toString().contains("unit-test-secret"));
             Assertions.assertFalse(restored.getCommonShowInfo().toString().contains("unit-test-secret"));
         }

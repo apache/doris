@@ -358,7 +358,8 @@ public class InsertIntoTVFDeletionCancellationTest extends TestWithFeService {
     }
 
     private void assertFilesystemCleanup() throws Exception {
-        Mockito.verify(filesystem).delete(Mockito.any(Location.class), Mockito.eq(true));
+        Mockito.verify(filesystem, Mockito.times(boundary == Boundary.FACTORY ? 0 : 1))
+                .delete(Mockito.any(Location.class), Mockito.eq(true));
         Mockito.verify(filesystem).close();
         Assertions.assertEquals(List.of(runThread), filesystemCloses);
     }

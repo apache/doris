@@ -92,6 +92,8 @@ public class InsertTask extends AbstractTask {
     private StmtExecutor stmtExecutor;
     private ConnectContext ctx;
     private String sql;
+    @Setter
+    private Long s3SqlMode;
     private String currentDb;
     @SerializedName(value = "uif")
     private UserIdentity userIdentity;
@@ -181,6 +183,9 @@ public class InsertTask extends AbstractTask {
             throw new JobException("Export executor has been canceled, task id: {}", getTaskId());
         }
         ctx = makeConnectContext(userIdentity, currentDb);
+        if (s3SqlMode != null) {
+            ctx.getSessionVariable().setSqlMode(s3SqlMode);
+        }
         OriginStatement originStatement = StringUtils.isNotEmpty(sql) ? new OriginStatement(sql, 0) : null;
         StatementContext statementContext = new StatementContext(ctx, originStatement);
         ctx.setStatementContext(statementContext);

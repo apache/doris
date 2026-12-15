@@ -315,7 +315,7 @@ public class CreateJobInfo {
             } else {
                 throw new AnalysisException("Not support this sql : " + logicalPlan.getClass().getName());
             }
-            return new InsertJob(labelNameOptional.get(),
+            InsertJob job = new InsertJob(labelNameOptional.get(),
                     JobStatus.RUNNING,
                     currentDbName,
                     comment,
@@ -323,6 +323,10 @@ public class CreateJobInfo {
                     jobExecutionConfiguration,
                     System.currentTimeMillis(),
                     sql);
+            if (logicalPlan instanceof InsertIntoTVFCommand) {
+                job.setS3SqlMode(ConnectContext.get().getSessionVariable().getSqlMode());
+            }
+            return job;
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e);
         }
