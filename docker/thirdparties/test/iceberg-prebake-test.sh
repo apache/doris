@@ -169,6 +169,10 @@ case $1 in
                         else
                             printf 'dv_test_1w\t33334\t0\t0\n'
                         fi
+                        [[ $* == *'test_iceberg_systable_unpartitioned.entries'* ]]
+                        [[ $* == *'sales_by_date$partitions'* && $* == *'sale_date=2024-01-15'* ]]
+                        printf 'systable_entries\t%s\n' "${SYSTABLE_ENTRIES:-11}"
+                        printf 'sales_by_date\t2\t1\t%s\n' "${SALES_FILE_BYTES:-2100}"
                         printf 'complex_parquet_v2_schema_change\t15\t120\ntwo_partition\t5\t15\n'
                         for name in equality_delete_{par,orc}_{1,2,3} migrated_nested_without_name_mapping; do
                             printf 'multi_catalog\t%s\tfalse\n' "$name"
@@ -271,6 +275,12 @@ absent 'compose:'
 rm scripts/preinstalled_data/extra
 reject env BAD_ROWS=1 "${prebake[@]}" export
 grep -q 'expected row: dv_test_1w' "$log" || fail 'did not reject incomplete fixture'
+absent 'push '
+reject env SYSTABLE_ENTRIES=9 "${prebake[@]}" export
+grep -Fq $'expected row: systable_entries\t11' "$log" || fail 'did not reject wrong Iceberg entries count'
+absent 'push '
+reject env SALES_FILE_BYTES=2092 "${prebake[@]}" export
+grep -Fq $'expected row: sales_by_date\t2\t1\t2100' "$log" || fail 'did not reject wrong Paimon file size'
 absent 'push '
 ok "${prebake[@]}" export --tag candidate-test
 seen 'compose:0:up -d --wait spark-iceberg'

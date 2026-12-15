@@ -33,6 +33,9 @@ check="Spark SQL"
 # One session. A successful CLI exit alone does not prove all statements ran.
 sql="
 SELECT 'dv_test_1w', count(*), count_if(id % 2 = 1), count_if(id % 3 = 1) FROM demo.format_v3.dv_test_1w;
+SELECT 'systable_entries', count(*) FROM demo.test_db.test_iceberg_systable_unpartitioned.entries;
+SELECT 'sales_by_date', record_count, file_count, file_size_in_bytes
+FROM paimon.test_paimon_partition.\`sales_by_date\$partitions\` WHERE \`partition\` = 'sale_date=2024-01-15';
 SELECT 'complex_parquet_v2_schema_change', count(*), sum(id) FROM demo.test_db.complex_parquet_v2_schema_change;
 SELECT 'two_partition', count(*), sum(id) FROM paimon.test_paimon_spark.two_partition;
 SHOW TABLES IN demo.multi_catalog;
@@ -47,6 +50,8 @@ expect_row() {
     fi
 }
 expect_row $'dv_test_1w\t33334\t0\t0'
+expect_row $'systable_entries\t11'
+expect_row $'sales_by_date\t2\t1\t2100'
 expect_row $'complex_parquet_v2_schema_change\t15\t120'
 expect_row $'two_partition\t5\t15'
 for name in equality_delete_{par,orc}_{1,2,3} migrated_nested_without_name_mapping; do
