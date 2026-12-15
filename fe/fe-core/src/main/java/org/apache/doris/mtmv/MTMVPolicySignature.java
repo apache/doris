@@ -48,6 +48,7 @@ public class MTMVPolicySignature {
     private final Map<TableKey, TablePolicyRecord> tablePolicies = new TreeMap<>();
     private final Map<BaseTableInfo, Set<String>> referencedColumns = new LinkedHashMap<>();
     private final Map<BaseTableInfo, Long> tableSchemaVersions = new LinkedHashMap<>();
+    private boolean inconsistent = false;
 
     private static final class TableKey implements Comparable<TableKey> {
         private final String ctlName;
@@ -132,6 +133,10 @@ public class MTMVPolicySignature {
         private final TreeSet<RowFilterKey> rowFilters = new TreeSet<>();
         private final TreeMap<String, String> columnMasks = new TreeMap<>();
 
+        private boolean isEmpty() {
+            return rowFilters.isEmpty() && columnMasks.isEmpty();
+        }
+
         private void appendEncoded(StringBuilder sb) {
             sb.append("F").append(rowFilters.size()).append(':');
             for (RowFilterKey filter : rowFilters) {
@@ -143,6 +148,23 @@ public class MTMVPolicySignature {
                 appendField(sb, mask.getKey());
                 appendField(sb, mask.getValue());
             }
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof TablePolicyRecord)) {
+                return false;
+            }
+            TablePolicyRecord that = (TablePolicyRecord) o;
+            return rowFilters.equals(that.rowFilters) && columnMasks.equals(that.columnMasks);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * rowFilters.hashCode() + columnMasks.hashCode();
         }
     }
 
@@ -156,23 +178,31 @@ public class MTMVPolicySignature {
             Set<String> policyReferencedColumns) {
         boolean hasRows = !CollectionUtils.isEmpty(rowPolicies);
         boolean hasMasks = columnMasks != null && !columnMasks.isEmpty();
-        if (!hasRows && !hasMasks) {
-            return;
-        }
-        TableKey tableKey = new TableKey(ctlName, dbName, tableName);
-        TablePolicyRecord record = tablePolicies.computeIfAbsent(tableKey, k -> new TablePolicyRecord());
+        TablePolicyRecord observed = new TablePolicyRecord();
         if (hasRows) {
             for (RowFilterSpec spec : rowPolicies) {
                 String kind = spec.getMergeType() == RowFilterMergeType.PERMISSIVE ? "P" : "R";
-                record.rowFilters.add(new RowFilterKey(kind, spec.getFilterSql()));
+                observed.rowFilters.add(new RowFilterKey(kind, spec.getFilterSql()));
             }
         }
         if (hasMasks) {
             for (Map.Entry<String, String> entry : columnMasks.entrySet()) {
-                record.columnMasks.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+                observed.columnMasks.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
             }
         }
-        if (table != null && table.getDatabase() != null && table.getDatabase().getCatalog() != null) {
+        TableKey tableKey = new TableKey(ctlName, dbName, tableName);
+        TablePolicyRecord existing = tablePolicies.get(tableKey);
+        if (existing != null) {
+            // Repeated scans of the same table (e.g. self-join) must observe identical policies;
+            // if policies changed mid-analysis between scans, mark the observation MIXED.
+            if (!existing.equals(observed)) {
+                inconsistent = true;
+            }
+        } else {
+            tablePolicies.put(tableKey, observed);
+        }
+        if ((hasRows || hasMasks) && table != null
+                && table.getDatabase() != null && table.getDatabase().getCatalog() != null) {
             BaseTableInfo tableInfo = new BaseTableInfo(table);
             if (!CollectionUtils.isEmpty(policyReferencedColumns)) {
                 Set<String> cols = referencedColumns.computeIfAbsent(tableInfo, k -> new LinkedHashSet<>());
@@ -189,16 +219,36 @@ public class MTMVPolicySignature {
     }
 
     public boolean isEmpty() {
-        return tablePolicies.isEmpty();
+        if (inconsistent) {
+            return false;
+        }
+        for (TablePolicyRecord record : tablePolicies.values()) {
+            if (!record.isEmpty()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public String toSignature() {
-        if (tablePolicies.isEmpty()) {
+        if (inconsistent) {
+            return MIXED_SIGNATURE;
+        }
+        int nonEmptyCount = 0;
+        for (TablePolicyRecord record : tablePolicies.values()) {
+            if (!record.isEmpty()) {
+                nonEmptyCount++;
+            }
+        }
+        if (nonEmptyCount == 0) {
             return "";
         }
         StringBuilder raw = new StringBuilder();
-        raw.append("T").append(tablePolicies.size()).append(':');
+        raw.append("T").append(nonEmptyCount).append(':');
         for (Map.Entry<TableKey, TablePolicyRecord> entry : tablePolicies.entrySet()) {
+            if (entry.getValue().isEmpty()) {
+                continue;
+            }
             TableKey key = entry.getKey();
             appendField(raw, key.ctlName);
             appendField(raw, key.dbName);

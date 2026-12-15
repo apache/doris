@@ -42,6 +42,7 @@ import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.dictionary.Dictionary;
 import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.load.loadv2.LoadStatistic;
+import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
@@ -361,12 +362,6 @@ public class InsertIntoTableCommand extends Command
             parsedPlan = Optional.ofNullable(buildResult.planner.getParsedPlan());
             Plan analyzedPlan = buildResult.planner.getAnalyzedPlan();
             lineagePlan = Optional.ofNullable(analyzedPlan);
-            String expectedPolicySig = ctx.getStatementContext().getExpectedIncrementalPolicySignature();
-            if (expectedPolicySig != null && !Objects.equals(
-                    expectedPolicySig, ctx.getStatementContext().getAppliedDataPolicySignature())) {
-                throw new IvmException(IvmFailureReason.PLAN_SIGNATURE_MISMATCH,
-                        "Owner data policy changed during incremental refresh for MV " + targetTableIf.getName());
-            }
             // Fast INSERT INTO VALUES does not retain an analyzed plan and cannot contain table stream scans.
             if (analyzedPlan != null && !ctx.getStatementContext().isIvmMTMVRewrite()) {
                 for (LogicalOlapTableStreamScan streamScan : analyzedPlan
@@ -544,6 +539,18 @@ public class InsertIntoTableCommand extends Command
         try {
             stmtExecutor.setPlanner(planner);
             stmtExecutor.checkBlockRules();
+            // Validate expected MTMV policy signature before creating an executor or registering
+            // an InsertLoadJob so rejected refreshes leave no pending load entry.
+            String expectedPolicySig = ctx.getStatementContext().getExpectedIncrementalPolicySignature();
+            if (expectedPolicySig != null) {
+                String actualPolicySig = ctx.getStatementContext().getAppliedDataPolicySignature();
+                if (MTMVPolicySignature.isRewriteDisallowed(expectedPolicySig)
+                        || MTMVPolicySignature.isRewriteDisallowed(actualPolicySig)
+                        || !Objects.equals(expectedPolicySig, actualPolicySig)) {
+                    throw new IvmException(IvmFailureReason.PLAN_SIGNATURE_MISMATCH,
+                            "Owner data policy changed during refresh for MV " + targetTableIf.getName());
+                }
+            }
             Optional<PhysicalSink<?>> plan = (planner.getPhysicalPlan()
                     .<PhysicalSink<?>>collect(PhysicalSink.class::isInstance)).stream()
                     .findAny();

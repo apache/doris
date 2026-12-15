@@ -101,8 +101,8 @@ public class IvmIncrRefreshManager {
         // SET_VAR hints are applied while parsing the MV query, before executeCommand runs.
         context.getConnectContext().setStatementContext(statementContext);
         statementContext.setMtmvRefreshTargetId(mtmv.getId());
-        if (mtmv.hasMaterializedPolicyBaseline()) {
-            statementContext.setExpectedIncrementalPolicySignature(mtmv.getMaterializedPolicySignature());
+        if (context.getExpectedPolicySignature() != null) {
+            statementContext.setExpectedIncrementalPolicySignature(context.getExpectedPolicySignature());
         }
         // The delta may only read the base partitions the MV's partition definition keeps. A base
         // partition outside that set, expired by partition_sync_limit, would otherwise still be
