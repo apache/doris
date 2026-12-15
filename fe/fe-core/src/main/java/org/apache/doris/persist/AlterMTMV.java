@@ -71,6 +71,9 @@ public class AlterMTMV implements Writable {
     // existed carries the whole map, and an absent member reads as false, which is the replacing behavior.
     @SerializedName("mps")
     private boolean mergePartitionStates;
+    // Whether the materialized rows recorded by this task were filtered or masked by owner data policies.
+    @SerializedName("mwp")
+    private Boolean materializedWithPolicy;
 
     public AlterMTMV(TableNameInfo mvName, MTMVRefreshInfo refreshInfo, MTMVAlterOpType opType) {
         this.mvName = Objects.requireNonNull(mvName, "require mvName object");
@@ -184,6 +187,14 @@ public class AlterMTMV implements Writable {
     public void setRemovedSnapshotPartitions(Set<String> removedSnapshotPartitions) {
         this.removedSnapshotPartitions = removedSnapshotPartitions == null ? null
                 : Sets.newLinkedHashSet(removedSnapshotPartitions);
+    }
+
+    public Boolean getMaterializedWithPolicy() {
+        return materializedWithPolicy;
+    }
+
+    public void setMaterializedWithPolicy(Boolean materializedWithPolicy) {
+        this.materializedWithPolicy = materializedWithPolicy;
     }
 
     @Override
