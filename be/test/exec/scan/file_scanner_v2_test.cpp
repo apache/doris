@@ -1517,6 +1517,7 @@ void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::
     EXPECT_EQ(eof, expected.eof);
     EXPECT_EQ(scanner._not_found_file_counter->value(), expected.skipped);
     EXPECT_EQ(scanner._empty_file_counter->value(), expected.empty);
+    EXPECT_EQ(state.num_finished_range(), expected.skipped + expected.empty);
     EXPECT_EQ(bvar::Variable::describe_exposed(metric),
               std::to_string(std::stoull(before) + expected.warnings));
     std::vector<std::string> expected_messages;
@@ -1814,6 +1815,8 @@ TEST_P(FileScannerMissingFileTest, ReportsOnlyNotFoundStatus) {
     check_scan(format, "hive", true, Status::IOError<false>("NOT_FOUND is only text"), 1, {});
     check_scan(format, "hive", true, Status::EndOfFile("empty input"), 1,
                {.empty = 1, .eof = true});
+    check_scan(format, "hive", false, Status::EndOfFile("empty input"), 2,
+               {.empty = 2, .eof = true});
     check_scan(format, "hive", true, Status::NotFound<false>("unused status"), 0, {.eof = true});
     check_scan(format, "hive", true, Status::OK(), 1, {});
 }
@@ -1824,6 +1827,33 @@ INSTANTIATE_TEST_SUITE_P(
                         ReaderFailurePoint {"PlanSplits", &ErrorContextTableReader::split_status},
                         ReaderFailurePoint {"Read", &ErrorContextTableReader::read_status}),
         [](const auto& info) { return info.param.name; });
+
+TEST(FileScannerV2Test, InterruptedReadDoesNotCompleteAnEmptySplit) {
+    for (bool stop_scanner : {false, true}) {
+        SCOPED_TRACE(stop_scanner);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("interrupted_read");
+        auto reader = std::make_unique<ErrorContextTableReader>();
+        reader->read_status = Status::EndOfFile("stop read.");
+        FileScannerV2 scanner(&state, &profile, std::move(reader));
+        scanner._has_prepared_split = true;
+        scanner._current_split.source_progress = std::make_shared<SourceSplitProgress>();
+        scanner._split_source =
+                std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {}, 1);
+        scanner._empty_file_counter = ADD_COUNTER(&profile, "EmptyFileNum", TUnit::UNIT);
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        scanner._should_stop = stop_scanner;
+        scanner._io_ctx->should_stop = !stop_scanner;
+
+        Block block;
+        bool eof = false;
+        const auto status = scanner._get_block_impl(&state, &block, &eof);
+        EXPECT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
+        EXPECT_EQ(scanner._empty_file_counter->value(), 0);
+        EXPECT_EQ(state.num_finished_range(), 0);
+        EXPECT_TRUE(scanner._has_prepared_split);
+    }
+}
 
 TEST(FileScannerV2Test, ReaderErrorsRetainCurrentPathAndOrcContext) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -2583,25 +2613,6 @@ TEST(FileScannerV2Test, FileCacheStatisticsArePublishedToScannerProfile) {
     EXPECT_TRUE(children.at("IO").contains("FileCache"));
 }
 
-TEST(FileScannerV2Test, NotFoundIsSkippedOnlyWhenConfigured) {
-    const auto not_found = Status::NotFound("missing external file");
-    EXPECT_TRUE(FileScannerV2::TEST_should_skip_not_found(not_found, true));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_not_found(not_found, false));
-    EXPECT_FALSE(
-            FileScannerV2::TEST_should_skip_not_found(Status::InternalError("read failed"), true));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_not_found(Status::OK(), true));
-}
-
-TEST(FileScannerV2Test, EndOfFileIsSkippedAsEmptySplit) {
-    EXPECT_TRUE(FileScannerV2::TEST_should_skip_empty(Status::EndOfFile("empty file"), false));
-    // Deletion-vector and Parquet readers also use EOF to unwind an interrupted read. Once either
-    // scanner stop flag is visible, the same status is no longer evidence of an empty file.
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_empty(Status::EndOfFile("stop read."), true));
-    EXPECT_FALSE(
-            FileScannerV2::TEST_should_skip_empty(Status::InternalError("read failed"), false));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_empty(Status::OK(), false));
-}
-
 TEST(FileScannerV2Test, OrcScannerResidualFilterRetainsNextBatchContext) {
     auto status = FileScannerV2::TEST_contextualize_output_filter_status(
             Status::InvalidArgument("synthetic row filter failure"), TFileFormatType::FORMAT_ORC);
@@ -3255,18 +3266,6 @@ TEST(FileScannerV2Test, FileReaderProfilePublishesOnlyNewScannerDeltas) {
     EXPECT_EQ(deltas.read_bytes, 50);
     EXPECT_EQ(deltas.read_calls, 2);
     EXPECT_EQ(deltas.read_time_ns, 400);
-}
-
-TEST(FileScannerV2Test, SplitPlanningUsesTheSameIgnoredErrorPolicyAsOpen) {
-    EXPECT_EQ(FileScannerV2::TEST_classify_ignored_split_status(Status::NotFound("missing"), true,
-                                                                false),
-              FileScannerV2::IgnoredSplitStatus::NOT_FOUND);
-    EXPECT_EQ(FileScannerV2::TEST_classify_ignored_split_status(Status::EndOfFile("empty"), false,
-                                                                false),
-              FileScannerV2::IgnoredSplitStatus::EMPTY);
-    EXPECT_EQ(FileScannerV2::TEST_classify_ignored_split_status(Status::EndOfFile("stopped"), false,
-                                                                true),
-              FileScannerV2::IgnoredSplitStatus::NONE);
 }
 
 TEST(FileScannerV2Test, IcebergDeleteFilesDisablePhysicalSplitRefinement) {
