@@ -86,7 +86,7 @@ suite("test_variant_decimal_compaction", "p0,nonConcurrent") {
 
     qt_after query
 
-    // Merge the JSONB-backed output paths with a fresh rowset that infers decimal paths again.
+    // Merge the compacted paths with a fresh rowset that infers decimal paths again.
     sql """
         INSERT INTO test_variant_decimal_compaction VALUES
             (4, JSON_OBJECT('n', CAST('2.345678' AS DECIMAL(10, 6)),
@@ -105,4 +105,34 @@ suite("test_variant_decimal_compaction", "p0,nonConcurrent") {
             "Expected one rewritten segment after the second full compaction: ${secondOutput}")
 
     qt_after_second_compaction query
+
+    // SEARCH needs the numeric index after rewriting a higher-scale rowset first.
+    sql "DROP TABLE IF EXISTS test_variant_decimal_search"
+    sql """
+        CREATE TABLE test_variant_decimal_search (
+            id INT,
+            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "8",
+                                 "variant_enable_doc_mode" = "false",
+                                 "variant_doc_materialization_min_rows" = "0")>,
+            INDEX idx_v(v) USING INVERTED
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",
+                    "variant_escape_dots_in_keys" = "true")
+    """
+    sql """
+        INSERT INTO test_variant_decimal_search VALUES
+            (1, JSON_OBJECT('n', CAST('2.3400' AS DECIMAL(10, 4)))),
+            (2, JSON_OBJECT('n', CAST('7.8900' AS DECIMAL(10, 4))))
+    """
+    sql """
+        INSERT INTO test_variant_decimal_search VALUES
+            (3, JSON_OBJECT('n', CAST('-1.23' AS DECIMAL(10, 2))))
+    """
+    def searchQuery = """
+        SELECT id, CAST(CAST(v['n'] AS DECIMAL(38, 4)) AS STRING)
+        FROM test_variant_decimal_search WHERE SEARCH('v.n:*') ORDER BY id
+    """
+    qt_search_before searchQuery
+    trigger_and_wait_compaction("test_variant_decimal_search", "full")
+    qt_search_after searchQuery
 }

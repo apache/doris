@@ -44,6 +44,7 @@
 #include "exec/common/variant_util.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_fwd.h"
+#include "storage/segment/stream_reader.h"
 #include "storage/segment/variant/variant_column_writer_impl.h"
 
 using namespace doris;
@@ -1918,6 +1919,29 @@ TEST_F(SchemaUtilTest, get_compaction_subcolumns_from_data_types) {
     EXPECT_TRUE(relative_path.get_parts()[0].key.empty());
 }
 
+TEST_F(SchemaUtilTest, decimal_compaction_uses_both_segment_bounds) {
+    ColumnMetaPB meta;
+    meta.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_DECIMAL128I));
+    meta.set_precision(38);
+    meta.set_frac(2);
+    meta.set_is_nullable(true);
+    EXPECT_EQ(SubcolumnMeta::from_pb(meta, 1).decimal_integer_digits, 36);
+
+    auto* index = meta.add_indexes();
+    index->set_type(ZONE_MAP_INDEX);
+    auto* zone = index->mutable_zone_map_index()->mutable_segment_zone_map();
+    zone->set_has_not_null(true);
+    zone->set_min("-12345");
+    zone->set_max("99");
+    EXPECT_EQ(SubcolumnMeta::from_pb(meta, 1).decimal_integer_digits, 3);
+    zone->set_min("-1");
+    EXPECT_EQ(SubcolumnMeta::from_pb(meta, -1).decimal_integer_digits, 0);
+    zone->set_max("123456");
+    EXPECT_EQ(SubcolumnMeta::from_pb(meta, -1).decimal_integer_digits, 4);
+    zone->set_pass_all(true);
+    EXPECT_EQ(SubcolumnMeta::from_pb(meta, 1).decimal_integer_digits, 36);
+}
+
 TEST_F(SchemaUtilTest, compaction_decimal_subcolumns_preserve_range_and_scale) {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -1940,12 +1964,28 @@ TEST_F(SchemaUtilTest, compaction_decimal_subcolumns_preserve_range_and_scale) {
             {PathInData("decimal_reversed"), {scale_four, scale_two}},
             {PathInData("same_type"), {scale_two, scale_two}},
             {PathInData("wide"), {wide_scale_four, wide_scale_two}},
+            {PathInData("fits"), {wide_scale_four, wide_scale_two}},
+            {PathInData("reversed"), {wide_scale_two, wide_scale_four}},
+            {PathInData("overflow"), {wide_scale_four, wide_scale_two}},
             {PathInData("array"), {null_array, array_two, array_four}},
     };
     VariantCompactionPaths paths;
     auto output = std::make_shared<TabletSchema>();
     variant_util::VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
-            paths, target->columns().front(), target, path_types, output);
+            paths, target->columns().front(), target, path_types, output,
+            {{PathInData("fits"), 34}, {PathInData("reversed"), 1}, {PathInData("overflow"), 35}});
+
+    for (const std::string name : {"fits", "reversed"}) {
+        auto column = output->column("v1." + name);
+        ASSERT_TRUE(column.has_value()) << column.error();
+        EXPECT_EQ(column.value()->type(), FieldType::OLAP_FIELD_TYPE_DECIMAL128I);
+        EXPECT_EQ(column.value()->precision(), 38);
+        EXPECT_EQ(column.value()->frac(), 4);
+        EXPECT_EQ(paths.subcolumn_indexes.at(name).size(), 1);
+    }
+    auto overflow = output->column("v1.overflow");
+    ASSERT_TRUE(overflow.has_value()) << overflow.error();
+    EXPECT_EQ(overflow.value()->type(), FieldType::OLAP_FIELD_TYPE_JSONB);
 
     for (const std::string name : {"v1.decimal", "v1.decimal_reversed"}) {
         auto column = output->column(name);

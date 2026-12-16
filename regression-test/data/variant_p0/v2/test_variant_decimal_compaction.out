@@ -21,3 +21,13 @@
 3	\N	\N	\N	\N	\N	\N	\N	true	true
 4	["a", "n", "wide"]	2.345678	decimal	[-2.345678, null]	decimal	0.000001	decimal	false	true
 
+-- !search_before --
+1	2.3400
+2	7.8900
+3	-1.2300
+
+-- !search_after --
+1	2.3400
+2	7.8900
+3	-1.2300
+
