@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -554,22 +555,8 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                        ColumnSelectVector& select_vector,
                                        int64_t* materialization_time) {
     auto& selection = state.selection;
-    selection.ranges.clear();
-    selection.total_values = select_vector.num_values();
-    selection.selected_values = 0;
-
-    size_t cursor = 0;
-    ColumnSelectVector::DataReadType read_type;
-    while (const size_t run_length = select_vector.get_next_run<true>(&read_type)) {
-        DORIS_CHECK(read_type == ColumnSelectVector::CONTENT ||
-                    read_type == ColumnSelectVector::FILTERED_CONTENT);
-        if (read_type == ColumnSelectVector::CONTENT) {
-            selection.ranges.push_back({.first = cursor, .count = run_length});
-            selection.selected_values += run_length;
-        }
-        cursor += run_length;
-    }
-    DORIS_CHECK_EQ(cursor, selection.total_values);
+    // Reuse the materialization buffer and the same range builder as dictionary reads.
+    select_vector.consume_filtered_non_null_selection(selection);
     if (selection.selected_values == 0) {
         return decoder.skip_values(selection.total_values);
     }
@@ -2373,6 +2360,31 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
 
 namespace {
 
+#ifdef __AVX2__
+// Caller has validated all IDs. Normalize filter bytes before extracting the bit mask.
+size_t project_sparse_int32(std::span<const uint32_t> ids, const uint8_t* filter,
+                            const int32_t* values, uint8_t* matches, int32_t* output) {
+    for (size_t i = 0; i < ids.size(); ++i) {
+        matches[i] = filter[ids[i]] != 0;
+    }
+    size_t kept = 0;
+    size_t i = 0;
+    for (; i + 32 <= ids.size(); i += 32) {
+        uint32_t mask = simd::bytes32_mask_to_bits32_mask(matches + i);
+        while (mask != 0) {
+            output[kept++] = values[ids[i + std::countr_zero(mask)]];
+            mask &= mask - 1;
+        }
+    }
+    for (; i < ids.size(); ++i) {
+        if (matches[i]) {
+            output[kept++] = values[ids[i]];
+        }
+    }
+    return kept;
+}
+#endif
+
 template <typename ColumnType>
 bool try_filter_and_project_dictionary_values(const IColumn* typed_dictionary,
                                               IColumn* projected_values,
@@ -2403,6 +2415,26 @@ bool try_filter_and_project_dictionary_values(const IColumn* typed_dictionary,
         row_filter->resize(filter_start + count);
         auto* output = projected_data.data() + start;
         auto* matches = row_filter->data() + filter_start;
+#ifdef __AVX2__
+        if constexpr (std::is_same_v<ColumnType, ColumnInt32>) {
+            // Small dictionaries and dense batches benefit from the fused loop below.
+            if (dictionary_data.size() >= 65536 && count >= 1024) {
+                constexpr size_t sample = 128;
+                size_t hits = 0;
+                for (size_t i = 0; i < sample; ++i) {
+                    hits += dictionary_filter[selected_dictionary_indices[i]] != 0;
+                }
+                if (hits <= sample / 4) {
+                    const auto kept = project_sparse_int32(selected_dictionary_indices,
+                                                           dictionary_filter.data(),
+                                                           dictionary_data.data(), matches, output);
+                    projected_data.resize(start + kept);
+                    *survivor_count = kept;
+                    return true;
+                }
+            }
+        }
+#endif
         size_t survivors = 0;
         for (size_t i = 0; i < count; ++i) {
             const uint32_t id = selected_dictionary_indices[i];
