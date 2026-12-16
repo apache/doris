@@ -293,6 +293,26 @@ suite("test_date_or_datetime_computation_negative") {
                 assertTrue (exception != null)}
     }
 
+    // These BIGINT offsets used to wrap to five minutes or 44 seconds in the BE.
+    test {
+        sql "SELECT minutes_add('2020-02-02', 4611686018427387909)"
+        exception "out of range"
+    }
+    test {
+        sql "SELECT timestampadd(MINUTE, 307445734561825861, '2020-02-02')"
+        exception "out of range"
+    }
+    test {
+        sql """SELECT minutes_sub(datetime, CAST(row_id - 4611686018427387910 AS BIGINT))
+               FROM test_date_or_datetime_computation_negative WHERE row_id = 1"""
+        exception "out of range"
+    }
+    test {
+        sql """SELECT date_sub(datetime, INTERVAL 4611686018427387909 MINUTE)
+               FROM test_date_or_datetime_computation_negative WHERE row_id = 3"""
+        exception "out of range"
+    }
+
     // TODO:
     // nagetive test for microseconds_add/milliseconds_add/seconds_add/minutes_add/hours_add/days_add/weeks_add/months_add/years_add
 

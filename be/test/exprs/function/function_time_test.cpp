@@ -2012,6 +2012,37 @@ TEST(VTimestampFunctionsTest, hours_sub_v2_test) {
     }
 }
 
+TEST(VTimestampFunctionsTest, minute_interval_overflow) {
+    MockRuntimeState state;
+    FunctionContext context;
+    context._state = &state;
+    using DateTime = DateV2Value<DateTimeV2ValueType>;
+    using Add = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime, AddMinutesImpl<TYPE_DATETIMEV2>>;
+    using Sub = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime,
+                           SubtractMinutesImpl<TYPE_DATETIMEV2>>;
+
+    DateTime input;
+    input.unchecked_set_time(2020, 2, 2, 0, 0, 0, 123456);
+    constexpr Int64 wrapped = (Int64 {1} << 62) + 5;
+    for (Int64 delta : {wrapped, -wrapped, Int64 {307445734561825861},
+                        std::numeric_limits<Int64>::min(), std::numeric_limits<Int64>::max()}) {
+        SCOPED_TRACE(delta);
+        EXPECT_THROW(Add::execute(input, delta, &context), Exception);
+        EXPECT_THROW(Sub::execute(input, delta, &context), Exception);
+    }
+
+    // The largest valid minute offset exceeds INT32_MAX and must preserve the fraction.
+    DateTime first;
+    first.unchecked_set_time(0, 1, 1, 0, 0, 0, 123456);
+    DateTime last;
+    last.unchecked_set_time(9999, 12, 31, 23, 59, 0, 123456);
+    constexpr Int64 minutes = 5259490559LL;
+    EXPECT_EQ(Add::execute(first, minutes, &context), last);
+    EXPECT_EQ(Sub::execute(last, minutes, &context), first);
+    EXPECT_THROW(Add::execute(first, minutes + 1, &context), Exception);
+    EXPECT_THROW(Sub::execute(last, minutes + 1, &context), Exception);
+}
+
 TEST(VTimestampFunctionsTest, minutes_add_v2_test) {
     std::string func_name = "minutes_add";
     {
