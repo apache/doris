@@ -176,6 +176,7 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
         validateBooleanIfPresent(properties, INCLUDE_DELETE_SIGN);
         // TVF entrypoint shares server_id checks with the from-to path's validateSource.
         try {
+            DataSourceConfigValidator.validateMySqlBinlogOptions(properties, sourceType.name());
             DataSourceConfigValidator.validateServerIdConfig(properties);
         } catch (IllegalArgumentException e) {
             throw new AnalysisException(e.getMessage());

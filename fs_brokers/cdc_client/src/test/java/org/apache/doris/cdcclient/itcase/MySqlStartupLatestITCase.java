@@ -119,6 +119,41 @@ class MySqlStartupLatestITCase {
         }
     }
 
+    @Test
+    void parallelUpdatesStayOrderedAcrossExcludedRowsAndDdl() throws Exception {
+        insert("CREATE TABLE noise (id INT PRIMARY KEY, payload JSON)");
+        insert("ALTER TABLE t_user ADD payload JSON");
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness =
+                        CdcClientWriteHarness.mysql(
+                                        jobId,
+                                        MYSQL.getHost(),
+                                        MYSQL.getMappedPort(MySQLContainer.MYSQL_PORT),
+                                        ROOT_USER,
+                                        ROOT_PASSWORD,
+                                        database,
+                                        "t_user",
+                                        "latest",
+                                        "doris_target_db",
+                                        mock)
+                                .withBinlogOptions(2, true)) {
+            harness.enterBinlogFromStartupMode();
+            insert("UPDATE t_user SET payload=JSON_OBJECT('v', id) WHERE id IN (1, 2) ORDER BY id");
+            insert("INSERT INTO noise VALUES (99, JSON_ARRAY(1, 2, 3))");
+            insert("ALTER TABLE t_user ADD city VARCHAR(50)");
+            insert("UPDATE t_user SET city='shanghai', payload=JSON_OBJECT('v', 42) WHERE id=2");
+            List<String> records = harness.continueBinlog(3, Duration.ofSeconds(90));
+            assertThat(ids(records)).containsExactly(1, 2, 2);
+            JsonNode after = MAPPER.readTree(records.get(2));
+            assertThat(after.get("city").asText()).isEqualTo("shanghai");
+            JsonNode payload = after.get("payload");
+            if (payload.isTextual()) {
+                payload = MAPPER.readTree(payload.asText());
+            }
+            assertThat(payload.get("v").asInt()).isEqualTo(42);
+        }
+    }
+
     private List<Integer> ids(List<String> records) throws Exception {
         List<Integer> result = new ArrayList<>();
         for (String record : records) {

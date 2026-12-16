@@ -39,6 +39,15 @@ public class DataSourceConfigKeys {
     public static final String SNAPSHOT_SPLIT_KEY = "snapshot_split_key";
     public static final String SNAPSHOT_PARALLELISM = "snapshot_parallelism";
     public static final String SNAPSHOT_PARALLELISM_DEFAULT = "1";
+    public static final String EVENT_PARSER_THREADS = "event_parser_threads";
+    public static final String EVENT_PARSER_THREADS_DEFAULT = "1";
+    // Limit native threads per reader independently of the event queue capacity.
+    public static final int MAX_EVENT_PARSER_THREADS = 64;
+    public static final String EVENT_PARSER_QUEUE_CAPACITY = "event_parser_queue_capacity";
+    public static final String EVENT_PARSER_QUEUE_CAPACITY_DEFAULT = "256";
+    // Each reader allocates two arrays of references when parallel conversion starts.
+    public static final int MAX_EVENT_PARSER_QUEUE_CAPACITY = 65_536;
+    public static final String PARSE_ONLY_INCLUDED_TABLES = "parse_only_included_tables";
     public static final String COMPACT_SNAPSHOT_OFFSET = "_compact";
     public static final String SKIP_SNAPSHOT_BACKFILL = "skip_snapshot_backfill";
     public static final String SCHEMA_CHANGE_ENABLED = "schema_change_enabled";
