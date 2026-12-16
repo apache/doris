@@ -299,9 +299,9 @@ public class InsertIntoTableCommand extends Command
      * This function is used to generate the plan for Nereids.
      * There are some load functions that only need to the plan, such as stream_load.
      * Therefore, this section will be presented separately.
-     * @param needBeginTransaction whether to start a transaction.
-     *       For external uses such as creating a job, only basic analysis is needed without starting a transaction,
-     *       in which case this can be set to false.
+     * @param needBeginTransaction whether to start a transaction and register a load job.
+     *       For external uses such as creating a job or preliminary planning, only basic analysis is needed
+     *       without starting a transaction or registering a load job, in which case this can be set to false.
      */
     public AbstractInsertExecutor initPlan(ConnectContext ctx, StmtExecutor stmtExecutor,
                                            boolean needBeginTransaction) throws Exception {
@@ -335,7 +335,7 @@ public class InsertIntoTableCommand extends Command
             BuildInsertExecutorResult buildResult;
             try {
                 // use originLogicalQuery to build logicalQuery again.
-                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
+                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf, needBeginTransaction);
             } catch (InsertTargetSchemaChangedException exception) {
                 LOG.warn("insert plan failed {} times. query id is {}. {}",
                         retryTimes, DebugUtil.printId(ctx.queryId()), exception.getMessage());
@@ -456,7 +456,7 @@ public class InsertIntoTableCommand extends Command
     }
 
     private BuildInsertExecutorResult initPlanOnce(ConnectContext ctx,
-            StmtExecutor stmtExecutor, TableIf targetTableIf) throws Throwable {
+            StmtExecutor stmtExecutor, TableIf targetTableIf, boolean needRegisterLoadJob) throws Throwable {
         InsertUtils.pinConnectorWriteSchema(
                 ctx.getStatementContext(), targetTableIf, originLogicalQuery, branchName);
         InsertUtils.checkNormalizedWriteGeneration(ctx.getStatementContext(), targetTableIf, insertCtx);
@@ -487,7 +487,8 @@ public class InsertIntoTableCommand extends Command
         }
         LogicalPlanAdapter logicalPlanAdapter
                 = new LogicalPlanAdapter(logicalQuery.get(), ctx.getStatementContext());
-        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, normalizedTargetSchema);
+        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, normalizedTargetSchema,
+                needRegisterLoadJob);
     }
 
     static void checkCloudTableStreamPartitionLimit(List<TableStreamUpdateInfo> infos) {
@@ -522,6 +523,12 @@ public class InsertIntoTableCommand extends Command
     // DistributePlan have been generated, we can create InsertExecutor
     ExecutorFactory selectInsertExecutorFactory(
             NereidsPlanner planner, ConnectContext ctx, StmtExecutor stmtExecutor, TableIf targetTableIf) {
+        return selectInsertExecutorFactory(planner, ctx, stmtExecutor, targetTableIf, true);
+    }
+
+    ExecutorFactory selectInsertExecutorFactory(
+            NereidsPlanner planner, ConnectContext ctx, StmtExecutor stmtExecutor, TableIf targetTableIf,
+            boolean needRegisterLoadJob) {
         try {
             stmtExecutor.setPlanner(planner);
             stmtExecutor.checkBlockRules();
@@ -618,7 +625,8 @@ public class InsertIntoTableCommand extends Command
                                 dataSink,
                                 physicalSink,
                                 () -> new OlapInsertExecutor(
-                                        ctx, olapTable, label, planner, insertCtx, emptyInsert, jobId, jobId != -1)
+                                        ctx, olapTable, label, planner, insertCtx, emptyInsert, jobId,
+                                        needRegisterLoadJob && jobId != -1)
                         );
                     }
                 }
@@ -683,7 +691,7 @@ public class InsertIntoTableCommand extends Command
     private BuildInsertExecutorResult planInsertExecutor(
             ConnectContext ctx, StmtExecutor stmtExecutor,
             LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf,
-            List<Column> normalizedTargetSchema) throws Throwable {
+            List<Column> normalizedTargetSchema, boolean needRegisterLoadJob) throws Throwable {
         LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
         List<String> targetQualifier = InsertUtils.getTargetTableQualified(originLogicalQuery, ctx);
 
@@ -720,7 +728,7 @@ public class InsertIntoTableCommand extends Command
 
                 // step 2
                 executorFactoryRef.set(
-                        selectInsertExecutorFactory(this, ctx, stmtExecutor, targetTableIf)
+                        selectInsertExecutorFactory(this, ctx, stmtExecutor, targetTableIf, needRegisterLoadJob)
                 );
                 // step 3
                 super.doDistribute(explainLevel);
@@ -739,7 +747,9 @@ public class InsertIntoTableCommand extends Command
         BuildInsertExecutorResult build = executorFactoryRef.get().build();
 
         // apply insert plan Statistic
-        applyInsertPlanStatistic(planner);
+        if (needRegisterLoadJob) {
+            applyInsertPlanStatistic(planner);
+        }
         return build;
     }
 
