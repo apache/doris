@@ -398,6 +398,20 @@ TEST_F(OlapTypeTest, ser_deser_double) {
     }
 }
 
+TEST_F(OlapTypeTest, datev2_invalid_zone_map_bound) {
+    const std::string invalid = "not-a-valid-value";
+    auto serde = DataTypeFactory::instance().create_data_type(TYPE_DATEV2, false)->get_serde();
+    const auto expected =
+            Field::create_field<TYPE_DATEV2>(DateV2Value<DateV2ValueType>(MIN_DATE_V2));
+    Field field;
+    ASSERT_TRUE(serde->from_olap_string(invalid, field, DataTypeSerDe::FormatOptions()).ok());
+    EXPECT_TRUE(field == expected);
+    Field fe_field;
+    ASSERT_TRUE(serde->from_fe_string(invalid, fe_field).ok());
+    EXPECT_TRUE(fe_field == expected);
+    EXPECT_FALSE(serde->from_zonemap_string(invalid, field).ok());
+}
+
 TEST_F(OlapTypeTest, datelike_storage_string_parse_failure_defaults) {
     const std::string invalid = "not-a-valid-value";
 
@@ -418,15 +432,6 @@ TEST_F(OlapTypeTest, datelike_storage_string_parse_failure_defaults) {
             [&](const Field& field) {
                 ASSERT_EQ(field.get_type(), TYPE_DATETIME);
                 EXPECT_TRUE(field == expected_datetimev1);
-            });
-
-    const auto expected_datev2 =
-            Field::create_field<TYPE_DATEV2>(DateV2Value<DateV2ValueType>(MIN_DATE_V2));
-    expect_from_storage_string_paths(
-            DataTypeFactory::instance().create_data_type(TYPE_DATEV2, false), invalid,
-            [&](const Field& field) {
-                ASSERT_EQ(field.get_type(), TYPE_DATEV2);
-                EXPECT_TRUE(field == expected_datev2);
             });
 
     const auto expected_datetimev2 =

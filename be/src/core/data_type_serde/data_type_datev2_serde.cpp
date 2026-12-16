@@ -495,34 +495,34 @@ Status DataTypeDateV2SerDe::from_string_batch(const ColumnString& col_str, Colum
     return Status::OK();
 }
 
-// Deserializes a DateV2 value from its OLAP string representation (e.g. from ZoneMap protobuf).
-// This is the inverse of to_olap_string().
-//
-// Uses strptime("%Y-%m-%d") to parse, then bit-packs into DateV2 internal format:
-//   uint32_t value = (year << 9) | (month << 5) | day
-//
-// Expected input format: "YYYY-MM-DD", e.g. "2023-10-15"
-// On parse failure, falls back to MIN_DATE_V2, the packed lower-bound DateV2 value.
+static bool parse_datev2(const std::string& str, DateV2Value<DateV2ValueType>& res) {
+    tm time_tm {};
+    if (strptime(str.c_str(), "%Y-%m-%d", &time_tm) == nullptr) {
+        return false;
+    }
+    uint32_t value =
+            ((time_tm.tm_year + 1900) << 9) | ((time_tm.tm_mon + 1) << 5) | time_tm.tm_mday;
+    res = DateV2Value<DateV2ValueType>(value);
+    return true;
+}
+
+Status DataTypeDateV2SerDe::from_zonemap_string(const std::string& str, Field& field) const {
+    DateV2Value<DateV2ValueType> res;
+    if (!parse_datev2(str, res)) {
+        // A default maximum could prune matching rows or make a predicate look always true.
+        return Status::InvalidArgument("Invalid DATEV2 zone map bound");
+    }
+    field = Field::create_field<TYPE_DATEV2>(res);
+    return Status::OK();
+}
+
 Status DataTypeDateV2SerDe::from_olap_string(const std::string& str, Field& field,
                                              const FormatOptions& options) const {
-    CastParameters params {.status = Status::OK(), .is_strict = false};
-
     DateV2Value<DateV2ValueType> res;
-    tm time_tm;
-    char* tmp = strptime(str.c_str(), "%Y-%m-%d", &time_tm);
-
-    // In paths like partial update, we may fill default values into zonemap, while the default values for date-related
-    // types are filled with the default value 0 of the number base, corresponding to the date 0000-00-00, which is not always valid.
-    // so for the parse path of zonemap strings, we swallow the failure and return a default value. the value itself does not matter,
-    // after compaction it will be replaced.
-    if (nullptr != tmp) {
-        uint32_t value =
-                ((time_tm.tm_year + 1900) << 9) | ((time_tm.tm_mon + 1) << 5) | time_tm.tm_mday;
-        res = DateV2Value<DateV2ValueType>(value);
-    } else {
+    if (!parse_datev2(str, res)) {
         res = DateV2Value<DateV2ValueType>(MIN_DATE_V2);
     }
-    field = Field::create_field<TYPE_DATEV2>(std::move(res));
+    field = Field::create_field<TYPE_DATEV2>(res);
     return Status::OK();
 }
 
