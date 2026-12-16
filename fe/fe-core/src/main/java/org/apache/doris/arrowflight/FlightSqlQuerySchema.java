@@ -226,6 +226,7 @@ final class FlightSqlQuerySchema {
                 FlightSqlParameters.bind(statementContext, parameters);
             }
             List<Field> fields = new ArrayList<>();
+            boolean isUpdate = false;
             ParameterMetadata inputs = ParameterMetadata.EMPTY;
             if (plan instanceof Command) {
                 resolveNamespace(context, plan, scopedDatabases);
@@ -238,21 +239,9 @@ final class FlightSqlQuerySchema {
                     fields.add(Field.nullable(column.getName(), new ArrowType.Utf8()));
                 }
                 if (fields.isEmpty()) {
-                    switch (((Command) plan).stmtType()) {
-                        case SET:
-                        case USE:
-                        case SWITCH:
-                        case CREATE:
-                        case ALTER:
-                        case DROP:
-                        case TRUNCATE:
-                            // Only known no-row command categories have the protocol OK schema.
-                            fields.add(Field.nullable("StatusResult", new ArrowType.Utf8()));
-                            break;
-                        default:
-                            throw new UndiscoverableSchemaException(
-                                    "Result metadata is unavailable without executing this command");
-                    }
+                    // JDBC 20 uses is_update to choose DoPut. Keep the OK schema for clients using DoGet.
+                    isUpdate = isUpdateCommand((Command) plan);
+                    fields.add(Field.nullable("StatusResult", new ArrowType.Utf8()));
                 }
             } else {
                 // BindResultSink preserves SQL column labels only in query mode, just as
@@ -283,7 +272,7 @@ final class FlightSqlQuerySchema {
                     return new QueryMetadata(null, inputs);
                 }
             }
-            return new QueryMetadata(new Schema(fields), inputs);
+            return new QueryMetadata(new Schema(fields), inputs, isUpdate);
         } finally {
             try {
                 List<AutoCloseable> resources = new ArrayList<>();
@@ -407,16 +396,34 @@ final class FlightSqlQuerySchema {
             }
             return stringMetadata("Explain String(Nereids Planner)");
         }
-        ResultSetMetaData metadata = command.getResultSetMetaData();
-        // Concrete DML commands return OK; a subclass that declares its own header keeps it.
-        if (metadata != null && metadata.getColumnCount() == 0 && (command instanceof InsertIntoTableCommand
+        return command.getResultSetMetaData();
+    }
+
+    // Only called for commands without a result header. A SELECT can itself have a StatusResult column.
+    private static boolean isUpdateCommand(Command command) throws UndiscoverableSchemaException {
+        if (command instanceof InsertIntoTableCommand
                 || command instanceof InsertOverwriteTableCommand || command instanceof BatchInsertIntoTableCommand
                 || command instanceof InsertIntoTVFCommand || command instanceof UpdateCommand
-                || command instanceof DeleteFromCommand || command instanceof MergeIntoCommand
-                || command instanceof KillCommand || command instanceof TransactionCommand)) {
-            return stringMetadata("StatusResult");
+                || command instanceof DeleteFromCommand || command instanceof MergeIntoCommand) {
+            return true;
         }
-        return metadata;
+        if (command instanceof KillCommand || command instanceof TransactionCommand) {
+            return false;
+        }
+        switch (command.stmtType()) {
+            case CREATE:
+            case ALTER:
+            case DROP:
+            case TRUNCATE:
+                return true;
+            case SET:
+            case USE:
+            case SWITCH:
+                return false;
+            default:
+                throw new UndiscoverableSchemaException(
+                        "Result metadata is unavailable without executing this command");
+        }
     }
 
     private static ResultSetMetaData stringMetadata(String name) {

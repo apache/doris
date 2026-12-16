@@ -103,6 +103,18 @@ public class FlightForwardedOutcomeTest {
     }
 
     @Test
+    public void testForwardedUpdateKeepsLargeAffectedRowCount() throws Exception {
+        StmtExecutor executor = forwardedExecutor();
+        long affected = (long) Integer.MAX_VALUE + 1;
+        Mockito.when(executor.getProxyAffectedRows()).thenReturn(affected);
+
+        Assertions.assertTrue(adapter.finishStatement(context, executor, 0, 1));
+
+        Assertions.assertEquals(affected, context.getState().getAffectedRows());
+        Assertions.assertEquals(0L, context.getFlightSqlChannel().resultNum());
+    }
+
+    @Test
     public void testForwardedDdlKeepsTheSynthesizedOkResult() throws Exception {
         StmtExecutor executor = forwardedExecutor();
         Mockito.when(executor.getProxyStatusCode()).thenReturn(0);

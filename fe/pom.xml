@@ -311,7 +311,7 @@ under the License.
         <slf4j.version>2.0.17</slf4j.version>
         <metrics-core.version>4.0.2</metrics-core.version>
         <resilience4j.version>2.4.0</resilience4j.version>
-        <!-- Keep Netty compatible with Arrow Flight SQL 19 and other transitive Netty users. -->
+        <!-- Keep Netty compatible with Arrow Flight SQL and other transitive Netty users. -->
         <netty-all.version>4.2.18.Final</netty-all.version>
         <!-- OpenTelemetry versions before 1.62.0 allow unbounded allocation while parsing W3C
              baggage (CVE-2026-45292); align the complete OpenTelemetry graph on the fixed BOM. -->
@@ -328,8 +328,8 @@ under the License.
         <grpc.version>1.75.0</grpc.version>
         <check.freamework.version>3.53.0</check.freamework.version>
         <cel.version>0.12.0</cel.version>
-        <!-- FE-only Arrow 19 startup POC: align protobuf runtime with Arrow Java 19's protobuf BOM. -->
-        <protobuf.version>4.33.4</protobuf.version>
+        <!-- Flight's generated messages require a runtime at least as new as Arrow Java's protobuf BOM. -->
+        <protobuf.version>4.36.2</protobuf.version>
         <!-- we use protoc-jar-maven-plugin to generate protobuf generated code -->
         <!-- see https://repo.maven.apache.org/maven2/com/google/protobuf/protoc/ to get correct version -->
         <protoc.artifact.version>3.24.3</protoc.artifact.version>
@@ -365,11 +365,9 @@ under the License.
         <iceberg.version>1.12.0</iceberg.version>
         <!-- 0.56.1 has bug that "SplitMode" in query response may not be set-->
         <maxcompute.version>0.53.2-public</maxcompute.version>
-        <!-- FE-only POC: validate whether Arrow Java 19.0.0 can compile before touching BE/C++ thirdparty. -->
-        <arrow.version>19.0.0</arrow.version>
-        <!-- ADBC Java. Its own release line is independent of the C/Go one (this tag pairs with C/Go
-             1.12.0), and its parent pom pins Arrow Java 19.0.0 — the same version as arrow.version above,
-             so the fe-connector-adbc plugin introduces no second Arrow. -->
+        <arrow.version>20.0.0</arrow.version>
+        <!-- ADBC Java 0.24.0 pairs with C/Go 1.12.0. Manage its transitive Arrow dependencies
+             below so the connector uses the same Arrow Java version as the FE. -->
         <adbc.version>0.24.0</adbc.version>
         <!-- Lance Java SDK for fe-connector-lance. It declares Arrow 18.3.0; the Arrow artifacts managed below
              pin it to arrow.version, as fe-core did when it carried Lance. Changing it means changing the

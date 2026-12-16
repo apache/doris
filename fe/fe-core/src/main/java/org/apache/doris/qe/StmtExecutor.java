@@ -626,6 +626,10 @@ public class StmtExecutor {
         return masterOpExecutor.getStatusCode();
     }
 
+    public long getProxyAffectedRows() {
+        return masterOpExecutor.getAffectedRows();
+    }
+
     public String getProxyErrMsg() {
         if (masterOpExecutor == null) {
             return MysqlStateType.UNKNOWN.name();

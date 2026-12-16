@@ -360,6 +360,9 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         ShowResultSet resultSet = executor.getShowResultSet();
         if (resultSet != null) {
             executor.sendResultSet(resultSet);
+        } else {
+            // DoPut reports the master's 64-bit count, independent of the session's returned-row statistics.
+            ctx.getState().setOk(executor.getProxyAffectedRows(), 0, null);
         }
     }
 
@@ -780,7 +783,10 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     }
 
     /** A null result means only execution can tell the output schema. Input metadata is still available. */
-    public record QueryMetadata(Schema result, ParameterMetadata inputs) {
+    public record QueryMetadata(Schema result, ParameterMetadata inputs, boolean isUpdate) {
+        public QueryMetadata(Schema result, ParameterMetadata inputs) {
+            this(result, inputs, false);
+        }
     }
 
     /**

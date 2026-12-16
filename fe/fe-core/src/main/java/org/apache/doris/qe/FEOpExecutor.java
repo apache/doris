@@ -241,6 +241,10 @@ public class FEOpExecutor {
         return params;
     }
 
+    public long getAffectedRows() {
+        return result.getAffectedRows();
+    }
+
     public int getStatusCode() {
         if (result == null || !result.isSetStatusCode()) {
             return ErrorCode.ERR_UNKNOWN_ERROR.getCode();
