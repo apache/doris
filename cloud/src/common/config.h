@@ -315,6 +315,12 @@ CONF_mBool(enable_tablet_job_check, "true");
 CONF_mBool(enable_recycle_delete_rowset_key_check, "true");
 CONF_mBool(enable_mark_delete_rowset_before_recycle, "false");
 CONF_mBool(enable_abort_txn_and_job_for_delete_rowset_before_recycle, "false");
+// Whether to split recycle rowset keys into multiple ranges and scan them in round-robin order.
+// Set to false to fall back directly to the original sequential scan_and_recycle path.
+CONF_mBool(enable_recycle_rowsets_by_range, "true");
+// Target number of ranges to split the recycle rowset key range into.
+CONF_mInt32(recycle_rowsets_split_range_num, "64");
+CONF_Validator(recycle_rowsets_split_range_num, [](int32_t config) -> bool { return config > 0; });
 
 // Declare a selection strategy for those servers have many ips.
 // Note that there should at most one ip match this list.

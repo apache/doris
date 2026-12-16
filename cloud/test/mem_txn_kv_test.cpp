@@ -17,9 +17,11 @@
 
 #include "meta-store/mem_txn_kv.h"
 
+#include <fmt/format.h>
 #include <gtest/gtest-death-test.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <thread>
@@ -1783,4 +1785,116 @@ TEST(TxnMemKvTest, WatchKeyRaceConditionTest) {
         watch_key_race_condition_test(mem_txn_kv);
     }
     watch_key_race_condition_test(fdb_txn_kv);
+}
+
+static void get_estimated_range_size_and_split_points_test(std::shared_ptr<cloud::TxnKv> txn_kv) {
+    using namespace doris::cloud;
+    bool is_memkv = dynamic_cast<MemTxnKv*>(txn_kv.get()) != nullptr;
+    std::string txn_kv_class = is_memkv ? " memkv" : " fdb";
+
+    const std::string prefix = "range_split_ut_";
+    const std::string begin = prefix + "0000";
+    const std::string end = prefix + "9999";
+
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK) << txn_kv_class;
+
+    int64_t estimated_size = -1;
+    EXPECT_EQ(txn->get_estimated_range_size_bytes(end, begin, &estimated_size),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+    EXPECT_EQ(txn->get_estimated_range_size_bytes(begin, begin, &estimated_size),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+
+    std::vector<std::string> split_points;
+    EXPECT_EQ(txn->get_range_split_points(end, begin, 1024, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+    EXPECT_EQ(txn->get_range_split_points(begin, begin, 1024, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+    EXPECT_EQ(txn->get_range_split_points(begin, end, 0, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+    EXPECT_EQ(txn->get_range_split_points(begin, end, -10, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+
+    if (is_memkv) {
+        ASSERT_EQ(txn->get_estimated_range_size_bytes(begin, end, &estimated_size),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(estimated_size, 0);
+        ASSERT_EQ(txn->get_range_split_points(begin, end, 100, &split_points),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(split_points, (std::vector<std::string> {begin, end}));
+
+        // Populate 6 uniform KVs in [begin, end) plus 1 deleted key and 1 out-of-range key.
+        int64_t kv_bytes = 0;
+        {
+            std::unique_ptr<Transaction> wtxn;
+            ASSERT_EQ(txn_kv->create_txn(&wtxn), TxnErrorCode::TXN_OK);
+            for (int i = 0; i < 6; ++i) {
+                std::string k = fmt::format("{}{:04d}", prefix, i + 1);
+                std::string v(81, 'v');
+                kv_bytes = static_cast<int64_t>(k.size() + v.size());
+                wtxn->put(k, v);
+            }
+            wtxn->put(prefix + "0099", std::string(81, 'd'));
+            wtxn->put("z_outside_range", std::string(100, 'x'));
+            ASSERT_EQ(wtxn->commit(), TxnErrorCode::TXN_OK);
+        }
+        {
+            std::unique_ptr<Transaction> dtxn;
+            ASSERT_EQ(txn_kv->create_txn(&dtxn), TxnErrorCode::TXN_OK);
+            dtxn->remove(prefix + "0099");
+            ASSERT_EQ(dtxn->commit(), TxnErrorCode::TXN_OK);
+        }
+
+        // Snapshot isolation: old `txn` still sees 0 bytes; new txn sees 6 * kv_bytes.
+        ASSERT_EQ(txn->get_estimated_range_size_bytes(begin, end, &estimated_size),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(estimated_size, 0);
+
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(txn->get_estimated_range_size_bytes(begin, end, &estimated_size),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(estimated_size, 6 * kv_bytes);
+
+        // Split 6 uniform KVs with chunk_size = 2 * kv_bytes -> 3 even ranges.
+        split_points.push_back("stale");
+        ASSERT_EQ(txn->get_range_split_points(begin, end, 2 * kv_bytes, &split_points),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(split_points,
+                  (std::vector<std::string> {begin, prefix + "0003", prefix + "0005", end}));
+
+        // chunk_size larger than total size -> single unsplit range [begin, end].
+        ASSERT_EQ(txn->get_range_split_points(begin, end, 10 * kv_bytes, &split_points),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(split_points, (std::vector<std::string> {begin, end}));
+    } else {
+        ASSERT_EQ(txn->get_estimated_range_size_bytes(begin, end, &estimated_size),
+                  TxnErrorCode::TXN_OK)
+                << txn_kv_class;
+        EXPECT_GE(estimated_size, 0) << txn_kv_class;
+
+        split_points.push_back("stale");
+        ASSERT_EQ(txn->get_range_split_points(begin, end, 1024 * 1024, &split_points),
+                  TxnErrorCode::TXN_OK)
+                << txn_kv_class;
+        EXPECT_TRUE(std::is_sorted(split_points.begin(), split_points.end())) << txn_kv_class;
+        ASSERT_GE(split_points.size(), 2) << txn_kv_class;
+        EXPECT_EQ(split_points.front(), begin) << txn_kv_class;
+        EXPECT_EQ(split_points.back(), end) << txn_kv_class;
+    }
+}
+
+TEST(TxnMemKvTest, GetEstimatedRangeSizeAndSplitPointsTest) {
+    using namespace doris::cloud;
+
+    auto mem_txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
+    ASSERT_NE(mem_txn_kv.get(), nullptr);
+
+    get_estimated_range_size_and_split_points_test(mem_txn_kv);
+    get_estimated_range_size_and_split_points_test(fdb_txn_kv);
 }

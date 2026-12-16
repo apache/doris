@@ -516,6 +516,18 @@ private:
                          std::function<int()> loop_done = nullptr,
                          std::function<bool(std::string*)> next_begin_getter = nullptr);
 
+    struct RecycleScanRange {
+        std::string begin_key;
+        std::string end_key;
+    };
+
+    std::vector<RecycleScanRange> split_scan_ranges(std::string_view begin, std::string_view end);
+
+    int scan_and_recycle_by_ranges(
+            std::string_view begin, std::string_view end,
+            std::function<int(std::string_view k, std::string_view v)> recycle_func,
+            std::function<int()> loop_done = nullptr);
+
     static int next_recycle_rowset_tablet_key(const std::string& instance_id, int64_t tablet_id,
                                               std::string* next_key);
 

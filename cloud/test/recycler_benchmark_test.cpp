@@ -125,18 +125,24 @@ constexpr int64_t kBenchmarkDbId = 10000;
 struct RecycleRowsetConfigGuard {
     RecycleRowsetConfigGuard()
             : old_enable_mark(config::enable_mark_delete_rowset_before_recycle),
-              old_enable_abort(config::enable_abort_txn_and_job_for_delete_rowset_before_recycle) {
+              old_enable_abort(config::enable_abort_txn_and_job_for_delete_rowset_before_recycle),
+              old_enable_by_range(config::enable_recycle_rowsets_by_range) {
         config::enable_mark_delete_rowset_before_recycle = true;
         config::enable_abort_txn_and_job_for_delete_rowset_before_recycle = true;
+        // Disable range splitting so exact range-get baseline counts remain deterministic across
+        // FDB byte-sampling runs.
+        config::enable_recycle_rowsets_by_range = false;
     }
 
     ~RecycleRowsetConfigGuard() {
         config::enable_mark_delete_rowset_before_recycle = old_enable_mark;
         config::enable_abort_txn_and_job_for_delete_rowset_before_recycle = old_enable_abort;
+        config::enable_recycle_rowsets_by_range = old_enable_by_range;
     }
 
     bool old_enable_mark;
     bool old_enable_abort;
+    bool old_enable_by_range;
 };
 
 doris::TabletSchemaCloudPB make_benchmark_schema() {
