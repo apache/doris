@@ -280,6 +280,24 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
     }
 
     @Test
+    void testNullPropagationPreservesRequiredEvaluation() {
+        executor = new ExpressionRuleExecutor(ImmutableList.of(bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)));
+        assertRewriteAfterTypeCoercion("assert_true(BA, 'invalid') = null", "assert_true(BA, 'invalid') = null");
+        assertRewriteAfterTypeCoercion("null = (not assert_true(BA, 'invalid'))",
+                "null = (not assert_true(BA, 'invalid'))");
+        assertRewriteAfterTypeCoercion("BA = null", "null");
+    }
+
+    @Test
+    void testNullPropagationPreservesVolatileFunction() {
+        executor = new ExpressionRuleExecutor(ImmutableList.of(bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)));
+        assertRewriteAfterTypeCoercion("rand() + null", "rand() + null");
+        assertRewriteAfterTypeCoercion("repeat(uuid(), null)", "repeat(uuid(), null)");
+        assertRewriteAfterTypeCoercion("DA + null", "null");
+        assertRewriteAfterTypeCoercion("repeat(VA, null)", "null");
+    }
+
+    @Test
     void testIsNullFold() {
         executor = new ExpressionRuleExecutor(ImmutableList.of(
                 bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)

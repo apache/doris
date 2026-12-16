@@ -21,6 +21,22 @@ suite("fold_constant_nullable") {
 
     sql "set enable_fold_constant_by_be=false"
 
+    // A NULL result still requires evaluating the assertion on the single row (number = 0).
+    test {
+        sql "SELECT assert_true(number > 0, 'null comparison') = NULL FROM numbers('number' = '1')"
+        exception "null comparison"
+    }
+    ["IN", "NOT IN"].each { op ->
+        test {
+            sql """
+                SELECT CAST(NULL AS BOOLEAN) ${op} (assert_true(number > 0, 'single option'))
+                FROM numbers('number' = '1')
+            """
+            exception "single option"
+        }
+    }
+    testFoldConst("SELECT assert_true(number >= 0, 'valid') = NULL FROM numbers('number' = '1')")
+
     // Date and Time Functions
     testFoldConst("SELECT Years_Sub(NULL, NULL)")
     testFoldConst("SELECT YearWeek(NULL)")

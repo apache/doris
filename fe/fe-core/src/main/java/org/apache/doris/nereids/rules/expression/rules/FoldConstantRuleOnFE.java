@@ -926,8 +926,10 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (!expression.foldable()) {
             return Optional.of(expression);
         }
+        // A known NULL result does not make it safe to skip calls such as assert_true(...) in a comparison.
         if (ExpressionUtils.hasNullLiteral(expression.getArguments())
-                && (expression instanceof PropagateNullLiteral || expression instanceof PropagateNullable)) {
+                && (expression instanceof PropagateNullLiteral || expression instanceof PropagateNullable)
+                && !expression.containsVolatileOrNoneMovableExpression()) {
             return Optional.of(new NullLiteral(expression.getDataType()));
         }
         if (!ExpressionUtils.isAllLiteral(expression.getArguments())) {
