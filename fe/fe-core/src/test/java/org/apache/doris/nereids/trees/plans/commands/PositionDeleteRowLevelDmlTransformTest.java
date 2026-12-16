@@ -74,6 +74,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -375,6 +377,44 @@ public class PositionDeleteRowLevelDmlTransformTest {
             Assertions.assertEquals(visible, visibleScope.analyze(reference));
         }
         Assertions.assertEquals(locator, hiddenScope.analyze(user));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 2",
+            "DELETE FROM t a USING s b WHERE a.id = b.id ORDER BY a.id LIMIT 2",
+            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 2 OFFSET 1",
+            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 1, 2",
+            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 0",
+            "WITH s AS (SELECT id FROM u) DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 2",
+            "DELETE FROM t a USING UNNEST([1, 2]) b(id) WHERE a.id = b.id LIMIT 2"
+    })
+    public void rejectTopLevelLimitOnDuplicateProducingDeletes(String sql) {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> synthesizeDelete(sql));
+        Assertions.assertTrue(error.getMessage().contains("cannot combine USING with LIMIT/OFFSET"),
+                error::getMessage);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "DELETE FROM t a USING (SELECT id FROM s LIMIT 2) b WHERE a.id = b.id",
+            "WITH s AS (SELECT id FROM u LIMIT 2) DELETE FROM t a USING s b WHERE a.id = b.id",
+            "DELETE FROM t WHERE id > 0 LIMIT 2",
+            "DELETE FROM t WHERE id > 0 ORDER BY id LIMIT 2",
+            "DELETE FROM t LIMIT 0",
+            "DELETE FROM t a USING s b WHERE a.id = b.id",
+            "DELETE FROM t a USING s b WHERE a.id = b.id ORDER BY a.id",
+            "DELETE FROM t a USING UNNEST([1, 2]) b(id) WHERE a.id = b.id"
+    })
+    public void allowSingleTargetLimitsAndLimitedSources(String sql) {
+        Assertions.assertInstanceOf(LogicalExternalRowLevelDeleteSink.class, synthesizeDelete(sql));
+    }
+
+    private LogicalPlan synthesizeDelete(String sql) {
+        DeleteFromCommand command = (DeleteFromCommand) new NereidsParser().parseSingle(sql);
+        ConnectContext context = new ConnectContext();
+        context.setStatementContext(new StatementContext());
+        return transform.synthesize(context, command.rowLevelDmlArgs(deleteTarget()), RowLevelDmlOp.DELETE);
     }
 
     @Test

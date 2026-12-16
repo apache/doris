@@ -39,6 +39,8 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
 import org.apache.doris.nereids.trees.plans.commands.insert.PluginDrivenInsertExecutor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelDeleteSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalExternalRowLevelMergeSink;
@@ -144,6 +146,15 @@ public class PositionDeleteRowLevelDmlTransform implements RowLevelDmlTransform 
                 if (args.isTempPart() || !args.getPartitions().isEmpty()) {
                     throw new AnalysisException(
                             "Position DELETE does not support partition name lists; use a WHERE predicate");
+                }
+                // A top-level limit counts join matches before target deduplication. Limits in
+                // USING sources only restrict the input and do not have this ambiguity.
+                Plan input = args.getLogicalQuery();
+                while (input instanceof LogicalCTE<?> cte) {
+                    input = cte.child();
+                }
+                if (args.shouldDeduplicateTargetRows() && input instanceof LogicalLimit) {
+                    throw new AnalysisException("Position DELETE cannot combine USING with LIMIT/OFFSET");
                 }
                 return new ExternalRowLevelDeletePlanBuilder(
                         args.getNameParts(), args.getTableAlias(), args.isTempPart(),
