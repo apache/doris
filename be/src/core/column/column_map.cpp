@@ -248,17 +248,26 @@ StringRef ColumnMap::serialize_value_into_arena(size_t n, Arena& arena, char con
 }
 
 size_t ColumnMap::serialize_impl(char* pos, const size_t row) const {
+    return _serialize<&IColumn::serialize_impl>(pos, row);
+}
+
+size_t ColumnMap::serialize_key(char* pos, size_t row) const {
+    return _serialize<&IColumn::serialize_key>(pos, row);
+}
+
+template <auto write_child>
+size_t ColumnMap::_serialize(char* pos, size_t row) const {
     size_t array_size = size_at(row);
     size_t offset = offset_at(row);
 
     memcpy_fixed<size_t>(pos, (char*)&array_size);
     size_t sz = sizeof(array_size);
     for (size_t i = 0; i < array_size; ++i) {
-        sz += get_keys().serialize_impl(pos + sz, offset + i);
+        sz += (get_keys().*write_child)(pos + sz, offset + i);
     }
 
     for (size_t i = 0; i < array_size; ++i) {
-        sz += get_values().serialize_impl(pos + sz, offset + i);
+        sz += (get_values().*write_child)(pos + sz, offset + i);
     }
 
     DCHECK_EQ(sz, serialize_size_at(row));

@@ -87,46 +87,32 @@ public class Count extends NotNullableAggregateFunction
         if (arity() > 1 && !distinct) {
             throw new AnalysisException("COUNT must have DISTINCT for multiple arguments: " + this.toSql());
         }
-        if (distinct) {
-            for (Expression argument : getArguments()) {
-                checkSpatialDistinctArgument(argument);
+        // A rewrite can turn the argument into a GROUP BY key and remove DISTINCT.
+        // Only a single bitmap or HLL has a dedicated rewrite before the final check.
+        for (Expression argument : getDistinctArguments()) {
+            DataType type = argument.getDataType();
+            if (arity() == 1 && (type.isBitmapType() || type.isHllType())) {
+                continue;
             }
+            checkDistinctArgument(argument);
         }
     }
 
     @Override
     public void checkLegalityAfterRewrite() {
-        // after rewrite, count(distinct bitmap_column) should be rewritten to bitmap_union_count(bitmap_column)
-        for (Expression argument : getArguments()) {
-            if (distinct) {
-                checkDistinctArgument(argument, this);
-            }
+        for (Expression argument : getDistinctArguments()) {
+            checkDistinctArgument(argument);
         }
     }
 
-    static void checkDistinctArgument(Expression argument, Expression function) {
-        checkSpatialDistinctArgument(argument);
-        DataType argumentType = argument.getDataType();
-        if (isUnsupportedDistinctArgument(argumentType)) {
-            throwDistinctArgumentException(function);
-        }
-    }
-
-    private static void checkSpatialDistinctArgument(Expression argument) {
-        if (argument.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+    private void checkDistinctArgument(Expression argument) {
+        DataType type = argument.getDataType();
+        if (type.toCatalogDataType().typeContainsSpatialType()) {
             throw new AnalysisException("COUNT DISTINCT does not support spatial arguments");
         }
-    }
-
-    private static boolean isUnsupportedDistinctArgument(DataType argumentType) {
-        return argumentType.isComplexType()
-                || argumentType.isObjectType()
-                || argumentType.isJsonType()
-                || !argumentType.allowsKeyUse(DataType.KeyUse.GROUP_EQUALITY);
-    }
-
-    private static void throwDistinctArgumentException(Expression function) {
-        throw new AnalysisException("COUNT DISTINCT could not process type " + function.toSql());
+        if (!type.allowsKeyUse(DataType.KeyUse.COUNT_DISTINCT)) {
+            throw new AnalysisException("COUNT DISTINCT could not process type " + toSql());
+        }
     }
 
     public boolean isStar() {

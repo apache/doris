@@ -253,7 +253,7 @@ public class AggStateType extends DataType {
 
     @Override
     public boolean allowsKeyUse(KeyUse keyUse) {
-        return subTypes.stream().allMatch(subType -> subType.allowsKeyUse(keyUse));
+        return keyUse != KeyUse.COUNT_DISTINCT && subTypes.stream().allMatch(subType -> subType.allowsKeyUse(keyUse));
     }
 
     @Override

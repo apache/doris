@@ -346,6 +346,10 @@ public:
         throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
                                "Method serialize_impl is not supported for " + get_name());
     }
+    /// Same layout and size as serialize_impl, with floating-point values normalized for
+    /// grouping. Ordinary serialization (including row store) must preserve the original bits.
+    virtual size_t serialize_key(char* pos, size_t row) const { return serialize_impl(pos, row); }
+
     /// `deserialize_impl` will deserialize data which is serialized by `serialize_impl`.
     virtual size_t deserialize_impl(const char* pos) {
         throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,

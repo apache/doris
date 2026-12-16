@@ -24,6 +24,7 @@ import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSi
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 
@@ -36,8 +37,12 @@ import java.util.List;
 /** MultiDistinctCount */
 public class MultiDistinctCount extends NotNullableAggregateFunction
         implements ExplicitlyCastableSignature, MultiDistinction, NullIgnoringAggregateFunction {
+    // FOREACH wraps this signature in ARRAY and checks the item type during binding.
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(BigIntType.INSTANCE).varArgs(AnyDataType.GROUP_EQUALITY_WITHOUT_INDEX)
+            FunctionSignature.ret(BigIntType.INSTANCE).varArgs(AnyDataType.COUNT_DISTINCT_WITHOUT_INDEX)
+    );
+    private static final List<FunctionSignature> JSON_SIGNATURES = ImmutableList.of(
+            FunctionSignature.ret(BigIntType.INSTANCE).args(JsonType.INSTANCE)
     );
 
     // MultiDistinctCount is created in AggregateStrategies phase
@@ -89,7 +94,9 @@ public class MultiDistinctCount extends NotNullableAggregateFunction
 
     @Override
     public List<FunctionSignature> getSignatures() {
-        return SIGNATURES;
+        // Direct JSON calls historically hash the JSONB bytes. Only offer this signature
+        // for JSON itself, or the castable signature search could convert unsupported keys.
+        return getArgumentType(0).isJsonType() ? JSON_SIGNATURES : SIGNATURES;
     }
 
     @Override

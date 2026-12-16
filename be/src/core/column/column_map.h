@@ -233,6 +233,7 @@ public:
     }
 
     size_t serialize_impl(char* pos, const size_t row) const override;
+    size_t serialize_key(char* pos, size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override;
     void get_permutation(bool reverse, size_t limit, int nan_direction_hint, HybridSorter& sorter,
@@ -249,6 +250,9 @@ public:
     struct less;
 
 private:
+    template <auto write_child>
+    size_t _serialize(char* pos, size_t row) const;
+
     friend class COWHelper<IColumn, ColumnMap>;
 
     IColumn::WrappedPtr keys_column;     // nullable

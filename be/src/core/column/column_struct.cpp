@@ -187,9 +187,18 @@ size_t ColumnStruct::deserialize_impl(const char* pos) {
 }
 
 size_t ColumnStruct::serialize_impl(char* pos, const size_t row) const {
+    return _serialize<&IColumn::serialize_impl>(pos, row);
+}
+
+size_t ColumnStruct::serialize_key(char* pos, size_t row) const {
+    return _serialize<&IColumn::serialize_key>(pos, row);
+}
+
+template <auto write_child>
+size_t ColumnStruct::_serialize(char* pos, size_t row) const {
     size_t sz = 0;
     for (const auto& column : columns) {
-        sz += column->serialize_impl(pos + sz, row);
+        sz += ((*column).*write_child)(pos + sz, row);
     }
 
     DCHECK_EQ(sz, serialize_size_at(row));

@@ -67,6 +67,9 @@ static constexpr size_t max_array_size_as_field = 1000000;
   */
 class ColumnArray final : public COWHelper<IColumn, ColumnArray> {
 private:
+    template <auto write_child>
+    size_t _serialize(char* pos, size_t row) const;
+
     friend class COWHelper<IColumn, ColumnArray>;
 
     /** Create an array column with specified values and offsets. */
@@ -254,6 +257,7 @@ public:
     }
 
     size_t serialize_impl(char* pos, const size_t row) const override;
+    size_t serialize_key(char* pos, size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override;
 

@@ -225,6 +225,17 @@ size_t ColumnArray::serialize_size_at(size_t row) const {
 }
 
 size_t ColumnArray::serialize_impl(char* pos, const size_t row) const {
+    return _serialize<&IColumn::serialize_impl>(pos, row);
+}
+
+size_t ColumnArray::serialize_key(char* pos, size_t row) const {
+    return _serialize<&IColumn::serialize_key>(pos, row);
+}
+
+// Both encoders write the same array length and element boundaries. Pass the chosen
+// encoder down to the leaves so only key serialization normalizes values such as -0.0.
+template <auto write_child>
+size_t ColumnArray::_serialize(char* pos, size_t row) const {
     size_t array_size = size_at(row);
     size_t offset = offset_at(row);
 
@@ -233,7 +244,7 @@ size_t ColumnArray::serialize_impl(char* pos, const size_t row) const {
     size_t sz = sizeof(array_size);
 
     for (size_t i = 0; i < array_size; ++i) {
-        sz += get_data().serialize_impl(pos + sz, offset + i);
+        sz += (get_data().*write_child)(pos + sz, offset + i);
     }
 
     DCHECK_EQ(sz, serialize_size_at(row));

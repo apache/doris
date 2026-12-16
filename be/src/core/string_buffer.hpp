@@ -246,6 +246,8 @@ public:
 
     bool has_remaining() const { return _data < _end; }
 
+    size_t remaining() const { return _end - _data; }
+
     void add_offset(size_t len) { _data += len; }
 
     void read_var_uint(UInt64& x) {

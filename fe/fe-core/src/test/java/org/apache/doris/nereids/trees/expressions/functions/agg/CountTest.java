@@ -23,6 +23,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.exploration.mv.rollup.SingleCombinatorRollupHandler;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.ForEachCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.UnionCombinator;
 import org.apache.doris.nereids.types.ArrayType;
@@ -30,7 +31,10 @@ import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.types.HllType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VariantType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -68,6 +72,17 @@ class CountTest {
     }
 
     @Test
+    void testMultiDistinctCountPreservesJsonInputWithoutAdmittingNestedJson() {
+        SlotReference json = SlotReference.of("j", JsonType.INSTANCE);
+        Expression bound = TypeCoercionUtils.processBoundFunction(new MultiDistinctCount(json));
+        Assertions.assertSame(json, bound.child(0));
+
+        SlotReference array = SlotReference.of("a", ArrayType.of(JsonType.INSTANCE));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> TypeCoercionUtils.processBoundFunction(new MultiDistinctCount(array)));
+    }
+
+    @Test
     void testCountDistinctStillRejectsJson() {
         Count count = new Count(true, SlotReference.of("j", JsonType.INSTANCE));
 
@@ -86,6 +101,35 @@ class CountTest {
     }
 
     @Test
+    void testCountDistinctNestedKeys() {
+        SlotReference array = SlotReference.of("a", ArrayType.of(IntegerType.INSTANCE));
+        SlotReference map = SlotReference.of("m", MapType.of(StringType.INSTANCE, array.getDataType()));
+        Count count = new Count(true, array, map);
+        Assertions.assertDoesNotThrow(count::checkLegalityBeforeTypeCoercion);
+        Assertions.assertDoesNotThrow(count::checkLegalityAfterRewrite);
+        Assertions.assertDoesNotThrow(new Count(true, map)::convertToMultiDistinct);
+    }
+
+    @Test
+    void testUnsupportedNestedDistinctKey() {
+        SlotReference key = SlotReference.of("k", MapType.of(IntegerType.INSTANCE, ArrayType.of(HllType.INSTANCE)));
+        Assertions.assertDoesNotThrow(new Count(key)::checkLegalityBeforeTypeCoercion);
+        Assertions.assertThrows(AnalysisException.class, new Count(true, key)::checkLegalityBeforeTypeCoercion);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> TypeCoercionUtils.processBoundFunction(new MultiDistinctCount(key)));
+    }
+
+    @Test
+    void testMultiDistinctCountForEachChecksItemType() {
+        ArrayType itemType = ArrayType.of(HllType.INSTANCE);
+        SlotReference array = SlotReference.of("a", ArrayType.of(itemType));
+        MultiDistinctCount nested = new MultiDistinctCount(SlotReference.of("item", itemType));
+        ForEachCombinator forEach = new ForEachCombinator(ImmutableList.of(array), nested);
+
+        Assertions.assertThrows(AnalysisException.class, () -> TypeCoercionUtils.processBoundFunction(forEach));
+    }
+
+    @Test
     void testMultiDistinctCountAllowsArray() {
         MultiDistinctCount count = new MultiDistinctCount(
                 SlotReference.of("arr", ArrayType.of(IntegerType.INSTANCE)));
@@ -100,15 +144,19 @@ class CountTest {
 
     @Test
     void testMultiDistinctCountCanRollupFromUnionState() {
-        SlotReference kint = SlotReference.of("kint", IntegerType.INSTANCE);
-        MultiDistinctCount queryFunction = new MultiDistinctCount(kint);
+        Assertions.assertTrue(canRollupFromUnionState(SlotReference.of("kint", IntegerType.INSTANCE)));
+        Assertions.assertTrue(canRollupFromUnionState(SlotReference.of("a", ArrayType.of(IntegerType.INSTANCE))));
+    }
+
+    private boolean canRollupFromUnionState(SlotReference slot) {
+        MultiDistinctCount queryFunction = new MultiDistinctCount(slot);
         StateCombinator stateCombinator = StateCombinator.create(queryFunction);
         UnionCombinator unionCombinator = new UnionCombinator(ImmutableList.of(stateCombinator), queryFunction);
         SlotReference mvSlot = SlotReference.of("__multi_distinct_count_1", unionCombinator.getDataType());
         Pair<Expression, Expression> mvExprToMvScanExprPair = Pair.of(unionCombinator, mvSlot);
 
-        Assertions.assertTrue(SingleCombinatorRollupHandler.INSTANCE.canRollup(
+        return SingleCombinatorRollupHandler.INSTANCE.canRollup(
                 queryFunction, queryFunction, mvExprToMvScanExprPair,
-                ImmutableMap.of(unionCombinator, mvSlot)));
+                ImmutableMap.of(unionCombinator, mvSlot));
     }
 }

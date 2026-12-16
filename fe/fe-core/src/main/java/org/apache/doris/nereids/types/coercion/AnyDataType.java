@@ -44,6 +44,8 @@ public class AnyDataType extends DataType {
             = new AnyDataType(INDEX_OF_INSTANCE_WITHOUT_INDEX, KeyUse.ORDERING);
     public static final AnyDataType GROUP_EQUALITY_WITHOUT_INDEX
             = new AnyDataType(INDEX_OF_INSTANCE_WITHOUT_INDEX, KeyUse.GROUP_EQUALITY);
+    public static final AnyDataType COUNT_DISTINCT_WITHOUT_INDEX
+            = new AnyDataType(INDEX_OF_INSTANCE_WITHOUT_INDEX, KeyUse.COUNT_DISTINCT);
 
     private final int index;
     @Nullable
@@ -110,6 +112,8 @@ public class AnyDataType extends DataType {
             return "orderableAny";
         } else if (requiredKeyUse == KeyUse.GROUP_EQUALITY) {
             return "equatableAny";
+        } else if (requiredKeyUse == KeyUse.COUNT_DISTINCT) {
+            return "countDistinctAny";
         }
         return "any";
     }

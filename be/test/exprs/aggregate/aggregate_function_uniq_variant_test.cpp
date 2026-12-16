@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -25,10 +26,13 @@
 #include "common/exception.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_struct.h"
 #include "core/column/variant_v2/column_variant_v2.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/variant/variant_batch_builder.h"
@@ -153,6 +157,228 @@ int64_t result(const IAggregateFunction& function, ConstAggregateDataPtr place) 
     auto output = ColumnInt64::create();
     function.insert_result_into(place, *output);
     return output->get_data().front();
+}
+
+TEST(AggregateFunctionUniqKeyTest, StringKeysAgreeAcrossRowAndBatchReaders) {
+    auto values = ColumnString::create();
+    values->insert_data("a", 1);
+    values->insert_data("a\0b", 3);
+    const IColumn* columns[] = {values.get()};
+    for (const auto* name : {"multi_distinct_count", "multi_distinct_count_distribute_key"}) {
+        SCOPED_TRACE(name);
+        auto function = AggregateFunctionSimpleFactory::instance().get(
+                name, {std::make_shared<DataTypeString>()}, std::make_shared<DataTypeInt64>(),
+                false, BeExecVersionManager::get_newest_version());
+        ASSERT_NE(function, nullptr);
+        AggregateState source(*function);
+        function->add(source.place, columns, 0, source.arena);
+        function->add_batch_single_place(values->size(), source.place, columns, source.arena);
+
+        // The distributed-key aggregate emits a count, the regular one emits the set.
+        auto partial = function->create_serialize_column();
+        function->serialize_without_key_to_column(source.place, *partial);
+        AggregateState destination(*function);
+        function->deserialize_and_merge_from_column(destination.place, *partial, destination.arena);
+        EXPECT_EQ(result(*function, destination.place), 2);
+    }
+}
+
+TEST(AggregateFunctionUniqCollectionTest, BatchAndSingleRowRetainOnlyFingerprints) {
+    const auto type =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>()));
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {type}, std::make_shared<DataTypeInt64>(), false,
+            BeExecVersionManager::get_newest_version());
+    ASSERT_NE(function, nullptr);
+    auto array = type->create_column();
+    const auto one = Field::create_field<TYPE_BIGINT>(Int64(1));
+    array->insert(Field::create_field<TYPE_ARRAY>(Array {}));
+    array->insert(Field::create_field<TYPE_ARRAY>(Array {one, one, one}));
+    const IColumn* columns[] = {array.get()};
+
+    AggregateState first(*function);
+    AggregateState second(*function);
+    const auto initial = first.arena.used_size();
+    AggregateDataPtr places[] = {first.place, second.place};
+    function->add_batch(2, places, 0, columns, first.arena, false);
+    EXPECT_EQ(first.arena.used_size(), initial);
+    EXPECT_EQ(result(*function, first.place), 1);
+    EXPECT_EQ(result(*function, second.place), 1);
+
+    // Different input lengths must give equally sized partials with one key each.
+    ColumnString partials;
+    function->serialize_without_key_to_column(first.place, partials);
+    function->serialize_without_key_to_column(second.place, partials);
+    EXPECT_EQ(partials.get_data_at(0).size, partials.get_data_at(1).size);
+    function->merge(first.place, second.place, first.arena);
+    EXPECT_EQ(result(*function, first.place), 2);
+    ColumnString merged;
+    function->serialize_without_key_to_column(first.place, merged);
+    EXPECT_EQ(merged.get_data_at(0).size, partials.get_data_at(0).size + sizeof(UInt128));
+
+    function->add_batch_single_place(2, first.place, columns, first.arena);
+    add_column(*function, first, *array);
+    EXPECT_EQ(result(*function, first.place), 2);
+    EXPECT_EQ(first.arena.used_size(), initial);
+}
+
+TEST(AggregateFunctionUniqCollectionTest, MergePreservesNullPositions) {
+    const auto type =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>()));
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {type}, std::make_shared<DataTypeInt64>(), false,
+            BeExecVersionManager::get_newest_version());
+    ASSERT_NE(function, nullptr);
+    auto array = type->create_column();
+    auto one = Field::create_field<TYPE_BIGINT>(Int64(1));
+    array->insert(Field::create_field<TYPE_ARRAY>(Array {Field(), one}));
+    array->insert(Field::create_field<TYPE_ARRAY>(Array {one, Field()}));
+    const IColumn* columns[] = {array.get()};
+    AggregateState destination(*function);
+    function->add(destination.place, columns, 0, destination.arena);
+    {
+        AggregateState source(*function);
+        add_column(*function, source, *array);
+        ColumnString bytes;
+        function->serialize_without_key_to_column(source.place, bytes);
+        VectorBufferReader reader(bytes.get_data_at(0));
+        AggregateState scratch(*function);
+        function->deserialize_and_merge(destination.place, scratch.place, reader,
+                                        destination.arena);
+    }
+    const size_t used = destination.arena.used_size();
+    add_column(*function, destination, *array);
+    EXPECT_EQ(destination.arena.used_size(), used);
+    EXPECT_EQ(result(*function, destination.place), 2);
+}
+
+TEST(AggregateFunctionUniqCollectionTest, ForEachGrowthDoesNotRetainKeyBytes) {
+    const auto item =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>()));
+    const auto input = std::make_shared<DataTypeArray>(make_nullable(item));
+    AggregateFunctionAttr attr;
+    attr.is_foreach = true;
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count_foreachv2", {input}, item, false,
+            BeExecVersionManager::get_newest_version(), attr);
+    ASSERT_NE(function, nullptr);
+
+    // Both inputs grow from one position to two and end with one empty array at each
+    // position. Only the first input needs to carry an existing key across growth.
+    const auto key = Field::create_field<TYPE_ARRAY>(Array {});
+    auto used_bytes = [&](const Field& first, const Field& second) {
+        auto rows = input->create_column();
+        rows->insert(Field::create_field<TYPE_ARRAY>(Array {first}));
+        rows->insert(Field::create_field<TYPE_ARRAY>(Array {second, key}));
+        AggregateState state(*function);
+        add_column(*function, state, *rows);
+        auto output = function->get_return_type()->create_column();
+        function->insert_result_into(state.place, *output);
+        const auto one = Field::create_field<TYPE_BIGINT>(Int64(1));
+        EXPECT_EQ((*output)[0], Field::create_field<TYPE_ARRAY>(Array {one, one}));
+        return state.arena.used_size();
+    };
+    EXPECT_EQ(used_bytes(key, Field()), used_bytes(Field(), key));
+}
+
+void expect_rejected_collection_state(const IAggregateFunction& function, AggregateState& state,
+                                      StringRef bytes) {
+    VectorBufferReader reader(bytes);
+    EXPECT_THROW(function.deserialize(state.place, reader, state.arena), Exception);
+    EXPECT_EQ(result(function, state.place), 0);
+}
+
+TEST(AggregateFunctionUniqCollectionTest, RejectsIncompatibleAndTruncatedStates) {
+    const auto type =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>()));
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {type}, std::make_shared<DataTypeInt64>(), false,
+            BeExecVersionManager::get_newest_version());
+    ASSERT_NE(function, nullptr);
+    AggregateState state(*function);
+    ColumnString legacy_bytes;
+    VectorBufferWriter writer(legacy_bytes);
+    writer.write_var_uint(1);
+    writer.write_binary(UInt64 {42});
+    writer.commit();
+    writer.write_char('K');
+    writer.write_var_uint(1);
+    writer.write_binary(StringRef("full key"));
+    writer.commit();
+    for (size_t i = 0; i < legacy_bytes.size(); ++i) {
+        expect_rejected_collection_state(*function, state, legacy_bytes.get_data_at(i));
+    }
+
+    auto array = type->create_column();
+    array->insert(Field::create_field<TYPE_ARRAY>(Array {}));
+    AggregateState source(*function);
+    add_column(*function, source, *array);
+    ColumnString bytes;
+    function->serialize_without_key_to_column(source.place, bytes);
+    const auto valid = bytes.get_data_at(0);
+    for (size_t length = 0; length < valid.size; ++length) {
+        expect_rejected_collection_state(*function, state, {valid.data, length});
+    }
+
+    // FOREACH serializes consecutive nested states with no per-item length prefix.
+    function->serialize_without_key_to_column(source.place, bytes);
+    VectorBufferReader both(StringRef(bytes.get_chars().data(), bytes.get_chars().size()));
+    function->deserialize(state.place, both, state.arena);
+    EXPECT_TRUE(both.has_remaining());
+    function->deserialize(state.place, both, state.arena);
+    EXPECT_FALSE(both.has_remaining());
+    EXPECT_EQ(result(*function, state.place), 1);
+}
+
+TEST(AggregateFunctionUniqCollectionTest, FloatingKeysAgreeWithBothShuffleHashes) {
+    const auto type =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat64>()));
+    auto array = type->create_column();
+    for (double value : {-0.0, 0.0, std::nan("1"), std::nan("2")}) {
+        array->insert(
+                Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_DOUBLE>(value)}));
+    }
+    AggregateFunctionAttr attr;
+    attr.is_window_function = true;
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {type}, std::make_shared<DataTypeInt64>(), false,
+            BeExecVersionManager::get_newest_version(), attr);
+    ASSERT_NE(function, nullptr);
+    AggregateState state(*function);
+    const size_t initial = state.arena.used_size();
+    add_column(*function, state, *array);
+    EXPECT_EQ(result(*function, state.place), 2);
+    function->reset(state.place);
+    EXPECT_EQ(result(*function, state.place), 0);
+    add_column(*function, state, *array);
+    EXPECT_EQ(result(*function, state.place), 2);
+    EXPECT_EQ(state.arena.used_size(), initial);
+
+    std::array<uint32_t, 4> crc {};
+    array->update_crcs_with_value(crc.data(), TYPE_ARRAY, 4);
+    EXPECT_EQ(crc[0], crc[1]);
+    EXPECT_EQ(crc[2], crc[3]);
+    crc.fill(0);
+    array->update_crc32c_batch(crc.data(), nullptr);
+    EXPECT_EQ(crc[0], crc[1]);
+    EXPECT_EQ(crc[2], crc[3]);
+
+    auto floats = ColumnFloat64::create();
+    floats->insert_value(-0.0);
+    floats->insert_value(0.0);
+    Columns fields;
+    fields.emplace_back(std::move(floats));
+    auto structure = ColumnStruct::create(std::move(fields));
+    crc.fill(0);
+    structure->update_crc32c_batch(crc.data(), nullptr);
+    EXPECT_EQ(crc[0], crc[1]);
+
+    // The value codec must still distinguish -0 from +0 for row storage.
+    std::string negative(array->serialize_size_at(0), '\0');
+    std::string positive(array->serialize_size_at(1), '\0');
+    array->serialize_impl(negative.data(), 0);
+    array->serialize_impl(positive.data(), 1);
+    EXPECT_NE(negative, positive);
 }
 
 TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedValues) {

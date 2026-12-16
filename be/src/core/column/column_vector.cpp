@@ -52,6 +52,13 @@ size_t ColumnVector<T>::serialize_impl(char* pos, const size_t row) const {
 }
 
 template <PrimitiveType T>
+size_t ColumnVector<T>::serialize_key(char* pos, size_t row) const {
+    const auto value = _grouping_value(row);
+    memcpy_fixed<value_type>(pos, reinterpret_cast<const char*>(&value));
+    return sizeof(value_type);
+}
+
+template <PrimitiveType T>
 size_t ColumnVector<T>::deserialize_impl(const char* pos) {
     data.push_back(unaligned_load<value_type>(pos));
     return sizeof(value_type);
@@ -239,7 +246,9 @@ uint32_t ColumnVector<T>::_crc32c_hash_value(uint32_t hash, const value_type& va
 
 template <PrimitiveType T>
 uint32_t ColumnVector<T>::_crc32c_hash(uint32_t hash, size_t idx) const {
-    return _crc32c_hash_value(hash, data[idx]);
+    // A STRUCT hashes its fields in batches, whereas ARRAY and MAP use the range path.
+    // Both paths must route equal keys such as STRUCT(-0.0) and STRUCT(+0.0) together.
+    return _crc32c_hash_value(hash, _grouping_value(idx));
 }
 
 template <PrimitiveType T>

@@ -20,9 +20,7 @@
 
 #pragma once
 
-#include <stddef.h>
-
-#include <boost/iterator/iterator_facade.hpp>
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -48,19 +46,9 @@ class BufferWritable;
 
 template <PrimitiveType T>
 struct AggregateFunctionUniqDistributeKeyData {
-    static constexpr bool is_string_key = is_string_type(T);
-    using Key = std::conditional_t<
-            is_string_key, UInt128,
-            std::conditional_t<T == TYPE_BOOLEAN, UInt8, typename PrimitiveTypeTraits<T>::CppType>>;
-    using Hash = std::conditional_t<is_string_key, UInt128TrivialHash, HashCRC32<Key>>;
-
+    using Key = typename detail::UniqKeyReader<T>::Key;
+    using Hash = std::conditional_t<is_string_type(T), UInt128TrivialHash, HashCRC32<Key>>;
     using Set = flat_hash_set<Key, Hash>;
-
-    // TODO: replace SipHash with xxhash to speed up
-    static UInt128 ALWAYS_INLINE get_key(const StringRef& value) {
-        auto hash_value = XXH_INLINE_XXH128(value.data, value.size, 0);
-        return UInt128 {hash_value.high64, hash_value.low64};
-    }
 
     Set set;
     UInt64 count = 0;
@@ -77,8 +65,9 @@ class AggregateFunctionUniqDistributeKey final
           VarargsExpression,
           NullableAggregateFunction {
 public:
-    using KeyType = std::conditional_t<is_string_type(T), UInt128,
-                                       typename PrimitiveTypeTraits<T>::CppType>;
+    using KeyReader = detail::UniqKeyReader<T>;
+    using KeyType = typename Data::Key;
+
     AggregateFunctionUniqDistributeKey(const DataTypes& argument_types_)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionUniqDistributeKey<T, Data>>(
                       argument_types_) {}
@@ -90,30 +79,14 @@ public:
     void reset(AggregateDataPtr __restrict place) const override { this->data(place).reset(); }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena&) const override {
-        detail::OneAdder<T, Data>::add(this->data(place), *columns[0], row_num);
-    }
-
-    static ALWAYS_INLINE const KeyType* get_keys(std::vector<KeyType>& keys_container,
-                                                 const IColumn& column, size_t batch_size) {
-        if constexpr (is_string_type(T)) {
-            keys_container.resize(batch_size);
-            for (size_t i = 0; i != batch_size; ++i) {
-                StringRef value = column.get_data_at(i);
-                keys_container[i] = Data::get_key(value);
-            }
-            return keys_container.data();
-        } else {
-            return assert_cast<const typename PrimitiveTypeTraits<T>::ColumnType&>(column)
-                    .get_data()
-                    .data();
-        }
+             Arena& arena) const override {
+        this->data(place).set.insert(KeyReader::read(*columns[0], row_num, arena));
     }
 
     void add_batch(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
-                   const IColumn** columns, Arena&, bool /*agg_many*/) const override {
+                   const IColumn** columns, Arena& arena, bool /*agg_many*/) const override {
         std::vector<KeyType> keys_container;
-        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size);
+        const KeyType* keys = KeyReader::read_batch(keys_container, *columns[0], batch_size, arena);
 
         std::vector<typename Data::Set*> array_of_data_set(batch_size);
 
@@ -138,9 +111,9 @@ public:
     }
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
-                                Arena&) const override {
+                                Arena& arena) const override {
         std::vector<KeyType> keys_container;
-        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size);
+        const KeyType* keys = KeyReader::read_batch(keys_container, *columns[0], batch_size, arena);
         auto& set = this->data(place).set;
 
         // Precompute hash values to avoid double computation in prefetch + insert

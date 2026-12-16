@@ -324,6 +324,10 @@ public:
         return data->serialize_impl(pos, 0);
     }
 
+    size_t serialize_key(char* pos, size_t row) const override {
+        return data->serialize_key(pos, 0);
+    }
+
     size_t serialize_size_at(size_t row) const override { return data->serialize_size_at(0); }
 
     size_t deserialize_impl(const char* pos) override {

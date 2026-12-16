@@ -20,9 +20,7 @@
 
 #pragma once
 
-#include <stddef.h>
-
-#include <boost/iterator/iterator_facade.hpp>
+#include <cstddef>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -42,7 +40,7 @@
 #include "exec/common/hash_table/hash.h"
 #include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exprs/aggregate/aggregate_function.h"
-#include "util/var_int.h"
+#include "util/defer_op.h"
 
 template <typename T>
 struct HashCRC32;
@@ -52,31 +50,64 @@ namespace doris {
 class Arena;
 class BufferReadable;
 class BufferWritable;
+
+namespace detail {
+
+// Both distinct aggregates read the same keys, but keep different merge states.
 template <PrimitiveType T>
-class ColumnDecimal;
-/// uniqExact
+struct UniqKeyReader {
+    static constexpr bool is_collection = T == TYPE_ARRAY || T == TYPE_MAP || T == TYPE_STRUCT;
+    static constexpr bool uses_fingerprint = is_string_type(T) || is_varbinary(T) || is_collection;
+    using Key =
+            std::conditional_t<uses_fingerprint, UInt128, typename PrimitiveTypeTraits<T>::CppType>;
+
+    static Key read(const IColumn& column, size_t row, Arena& arena) {
+        if constexpr (is_collection) {
+            // Preserve NULL positions and normalize floats without modifying the input.
+            // Only the fingerprint outlives this call, even on the first occurrence.
+            const size_t size = column.serialize_size_at(row);
+            char* pos = arena.alloc(size);
+            DEFER({ arena.rollback(size); });
+            const size_t written = column.serialize_key(pos, row);
+            DCHECK_EQ(written, size);
+            return fingerprint({pos, written});
+        } else if constexpr (uses_fingerprint) {
+            return fingerprint(column.get_data_at(row));
+        } else {
+            return assert_cast<const typename PrimitiveTypeTraits<T>::ColumnType&,
+                               TypeCheckOnRelease::DISABLE>(column)
+                    .get_data()[row];
+        }
+    }
+
+    static const Key* read_batch(std::vector<Key>& keys, const IColumn& column, size_t rows,
+                                 Arena& arena) {
+        if constexpr (uses_fingerprint) {
+            keys.resize(rows);
+            for (size_t row = 0; row < rows; ++row) {
+                keys[row] = read(column, row, arena);
+            }
+            return keys.data();
+        } else {
+            return assert_cast<const typename PrimitiveTypeTraits<T>::ColumnType&>(column)
+                    .get_data()
+                    .data();
+        }
+    }
+
+private:
+    static UInt128 fingerprint(StringRef value) {
+        const auto hash = XXH_INLINE_XXH128(value.data, value.size, 0);
+        return UInt128 {hash.high64, hash.low64};
+    }
+};
+
+} // namespace detail
 
 template <PrimitiveType T>
 struct AggregateFunctionUniqExactData {
-    static constexpr bool is_string_key = is_string_type(T) || is_varbinary(T);
-    using Key = std::conditional_t<
-            is_string_key, UInt128,
-            std::conditional_t<T == TYPE_ARRAY, UInt64,
-                               std::conditional_t<T == TYPE_BOOLEAN, UInt8,
-                                                  typename PrimitiveTypeTraits<T>::CppType>>>;
-    using Hash = HashCRC32<Key>;
-
-    using Set = flat_hash_set<Key, Hash>;
-
-    static UInt128 ALWAYS_INLINE get_key(const StringRef& value) {
-        auto hash_value = XXH_INLINE_XXH128(value.data, value.size, 0);
-        return UInt128 {hash_value.high64, hash_value.low64};
-    }
-    static UInt64 ALWAYS_INLINE get_key(const IColumn& column, size_t row_num) {
-        UInt64 hash_value = 0;
-        column.update_xxHash_with_value(row_num, row_num + 1, hash_value, nullptr);
-        return hash_value;
-    }
+    using Key = typename detail::UniqKeyReader<T>::Key;
+    using Set = flat_hash_set<Key, HashCRC32<Key>>;
 
     Set set;
 
@@ -103,29 +134,6 @@ struct AggregateFunctionUniqVariantData {
     }
 };
 
-namespace detail {
-
-/** The structure for the delegation work to add one element to the `uniq` aggregate functions.
-  * Used for partial specialization to add strings.
-  */
-template <PrimitiveType T, typename Data>
-struct OneAdder {
-    static void ALWAYS_INLINE add(Data& data, const IColumn& column, size_t row_num) {
-        if constexpr (is_string_type(T) || is_varbinary(T)) {
-            StringRef value = column.get_data_at(row_num);
-            data.set.insert(Data::get_key(value));
-        } else if constexpr (T == TYPE_ARRAY) {
-            data.set.insert(Data::get_key(column, row_num));
-        } else {
-            data.set.insert(assert_cast<const typename PrimitiveTypeTraits<T>::ColumnType&,
-                                        TypeCheckOnRelease::DISABLE>(column)
-                                    .get_data()[row_num]);
-        }
-    }
-};
-
-} // namespace detail
-
 /// Calculates the number of different values approximately or exactly.
 template <PrimitiveType T, typename Data>
 class AggregateFunctionUniq final
@@ -133,9 +141,9 @@ class AggregateFunctionUniq final
           VarargsExpression,
           NotNullableAggregateFunction {
 public:
-    using KeyType = std::conditional_t<
-            is_string_type(T) || is_varbinary(T), UInt128,
-            std::conditional_t<T == TYPE_ARRAY, UInt64, typename PrimitiveTypeTraits<T>::CppType>>;
+    using KeyReader = detail::UniqKeyReader<T>;
+    using KeyType = typename Data::Key;
+
     AggregateFunctionUniq(const DataTypes& argument_types_)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionUniq<T, Data>>(argument_types_) {}
 
@@ -146,36 +154,14 @@ public:
     void reset(AggregateDataPtr __restrict place) const override { this->data(place).reset(); }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena&) const override {
-        detail::OneAdder<T, Data>::add(this->data(place), *columns[0], row_num);
-    }
-
-    static ALWAYS_INLINE const KeyType* get_keys(std::vector<KeyType>& keys_container,
-                                                 const IColumn& column, size_t batch_size) {
-        if constexpr (is_string_type(T) || is_varbinary(T)) {
-            keys_container.resize(batch_size);
-            for (size_t i = 0; i != batch_size; ++i) {
-                StringRef value = column.get_data_at(i);
-                keys_container[i] = Data::get_key(value);
-            }
-            return keys_container.data();
-        } else if constexpr (T == TYPE_ARRAY) {
-            keys_container.resize(batch_size);
-            for (size_t i = 0; i != batch_size; ++i) {
-                keys_container[i] = Data::get_key(column, i);
-            }
-            return keys_container.data();
-        } else {
-            return assert_cast<const typename PrimitiveTypeTraits<T>::ColumnType&>(column)
-                    .get_data()
-                    .data();
-        }
+             Arena& arena) const override {
+        this->data(place).set.insert(KeyReader::read(*columns[0], row_num, arena));
     }
 
     void add_batch(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
-                   const IColumn** columns, Arena&, bool /*agg_many*/) const override {
+                   const IColumn** columns, Arena& arena, bool /*agg_many*/) const override {
         std::vector<KeyType> keys_container;
-        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size);
+        const KeyType* keys = KeyReader::read_batch(keys_container, *columns[0], batch_size, arena);
 
         std::vector<typename Data::Set*> array_of_data_set(batch_size);
 
@@ -202,7 +188,9 @@ public:
     void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs,
                Arena&) const override {
         auto& rhs_set = this->data(rhs).set;
-        if (rhs_set.size() == 0) return;
+        if (rhs_set.empty()) {
+            return;
+        }
 
         auto& set = this->data(place).set;
         set.rehash(set.size() + rhs_set.size());
@@ -213,9 +201,9 @@ public:
     }
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
-                                Arena&) const override {
+                                Arena& arena) const override {
         std::vector<KeyType> keys_container;
-        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size);
+        const KeyType* keys = KeyReader::read_batch(keys_container, *columns[0], batch_size, arena);
         auto& set = this->data(place).set;
 
         // Precompute hash values to avoid double computation in prefetch + insert
@@ -234,32 +222,43 @@ public:
 
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
         auto& set = this->data(place).set;
-        buf.write_var_uint(set.size());
+        if constexpr (KeyReader::is_collection) {
+            buf.write_char(COLLECTION_FORMAT_V1);
+            buf.write_binary(static_cast<UInt64>(set.size()));
+        } else {
+            buf.write_var_uint(set.size());
+        }
         for (const auto& elem : set) {
             buf.write_binary(elem);
         }
     }
 
-    void deserialize_and_merge(AggregateDataPtr __restrict place, AggregateDataPtr __restrict rhs,
-                               BufferReadable& buf, Arena&) const override {
-        auto& set = this->data(place).set;
-        UInt64 size;
-        buf.read_var_uint(size);
-
-        set.rehash(size + set.size());
-
-        for (size_t i = 0; i < size; ++i) {
-            KeyType ref;
-            buf.read_binary(ref);
-            set.insert(ref);
-        }
+    void deserialize_and_merge(AggregateDataPtr __restrict place, AggregateDataPtr /*rhs*/,
+                               BufferReadable& buf, Arena& arena) const override {
+        deserialize(place, buf, arena);
     }
 
     void deserialize(AggregateDataPtr __restrict place, BufferReadable& buf,
                      Arena&) const override {
         auto& set = this->data(place).set;
         UInt64 size;
-        buf.read_var_uint(size);
+        if constexpr (KeyReader::is_collection) {
+            // Old arrays only stored 64-bit hashes. They cannot be upgraded without the input.
+            if (buf.remaining() < 1 + sizeof(size) || *buf.data() != COLLECTION_FORMAT_V1) {
+                throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                "Unsupported collection multi_distinct_count state format. "
+                                "Rebuild the state from the original values.");
+            }
+            buf.add_offset(1);
+            buf.read_binary(size);
+            // FOREACH can concatenate several nested states in the same buffer.
+            if (size > buf.remaining() / sizeof(KeyType)) {
+                throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                "Truncated collection multi_distinct_count state");
+            }
+        } else {
+            buf.read_var_uint(size);
+        }
 
         set.rehash(size + set.size());
 
@@ -274,6 +273,10 @@ public:
         assert_cast<ColumnInt64&, TypeCheckOnRelease::DISABLE>(to).get_data().push_back(
                 this->data(place).set.size());
     }
+
+private:
+    // Previous states start with a VarUInt byte count (1-9) or 'K' for full array keys.
+    static constexpr char COLLECTION_FORMAT_V1 = 'F';
 };
 
 class AggregateFunctionUniqVariant final

@@ -182,7 +182,8 @@ public:
             hash = HashUtil::zlib_crc_hash(buf, len, hash);
 
         } else {
-            hash = HashUtil::zlib_crc_hash(&data[idx], sizeof(value_type), hash);
+            const auto value = _grouping_value(idx);
+            hash = HashUtil::zlib_crc_hash(&value, sizeof(value_type), hash);
         }
     }
 
@@ -355,6 +356,7 @@ public:
                           uint8_t* __restrict filter) const override;
 
     size_t serialize_impl(char* pos, const size_t row) const override;
+    size_t serialize_key(char* pos, size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override { return sizeof(value_type); }
     // when run function which need_replace_null_data_to_default, use the value far from 0 to avoid
@@ -374,6 +376,15 @@ public:
     }
 
 protected:
+    // Nested CRC and exact DISTINCT must agree with GROUP BY, e.g. [-0.0] and [+0.0].
+    value_type _grouping_value(size_t row) const {
+        auto value = data[row];
+        if constexpr (is_float_or_double(T)) {
+            NormalizeFloat(value);
+        }
+        return value;
+    }
+
     uint32_t _zlib_crc32_hash(uint32_t hash, size_t idx) const;
     uint32_t _crc32c_hash_value(uint32_t hash, const value_type& value) const;
     uint32_t _crc32c_hash(uint32_t hash, size_t idx) const;

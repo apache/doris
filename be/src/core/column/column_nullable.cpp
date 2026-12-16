@@ -342,13 +342,22 @@ size_t ColumnNullable::get_max_row_byte_size() const {
 }
 
 size_t ColumnNullable::serialize_impl(char* pos, const size_t row) const {
+    return _serialize<&IColumn::serialize_impl>(pos, row);
+}
+
+size_t ColumnNullable::serialize_key(char* pos, size_t row) const {
+    return _serialize<&IColumn::serialize_key>(pos, row);
+}
+
+template <auto write_child>
+size_t ColumnNullable::_serialize(char* pos, size_t row) const {
     const auto& arr = get_null_map_data();
     memcpy_fixed<NullMap::value_type>(pos, (char*)&arr[row]);
     if (arr[row]) {
         return sizeof(NullMap::value_type);
     }
     return sizeof(NullMap::value_type) +
-           get_nested_column().serialize_impl(pos + sizeof(NullMap::value_type), row);
+           (get_nested_column().*write_child)(pos + sizeof(NullMap::value_type), row);
 }
 
 void ColumnNullable::serialize(StringRef* keys, size_t num_rows) const {

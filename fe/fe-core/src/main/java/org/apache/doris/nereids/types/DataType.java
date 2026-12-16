@@ -823,11 +823,17 @@ public abstract class DataType {
     /** Key capabilities required by ordering, grouping, or deduplication operations. */
     public enum KeyUse {
         ORDERING,
-        GROUP_EQUALITY
+        GROUP_EQUALITY,
+        COUNT_DISTINCT
     }
 
     /** Whether expressions of this bound type can participate in keys requiring {@code keyUse}. */
     public boolean allowsKeyUse(KeyUse keyUse) {
+        // Containers propagate the requested use to their children. For example,
+        // STRUCT<k:BITMAP> cannot use the top-level bitmap union rewrite.
+        if (keyUse == KeyUse.COUNT_DISTINCT) {
+            return isPrimitive() && !isObjectType() && !isJsonType() && allowsKeyUse(KeyUse.GROUP_EQUALITY);
+        }
         return true;
     }
 
