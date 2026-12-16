@@ -119,6 +119,10 @@ public class Profile {
     // 1. profile is stored to storage
     // 2. or profile is loaded from storage
     private String profileStoragePath = "";
+    // Rendering holds ProfileManager's read lock. updateSummary takes its write lock
+    // while holding this Profile's monitor, so rendering must never acquire that monitor.
+    private final Object completionStateLock = new Object();
+
     private volatile String storageProfileCompletionState;
     private volatile boolean executionProfilesReleased;
     // isQueryFinished means the coordinator or stmt executor is finished.
@@ -692,15 +696,19 @@ public class Profile {
         return SummaryProfile.PROFILE_COMPLETION_STATE_COMPLETE;
     }
 
-    private synchronized void updateProfileCompletionStateForStorage() {
-        // Freeze the terminal state before serialization. Concurrent rendering must not
-        // replace INCOMPLETE with COLLECTING while the storage path is still unpublished.
-        storageProfileCompletionState = getProfileCompletionStateForStorage();
-        summaryProfile.setProfileCompletionState(storageProfileCompletionState);
+    private void updateProfileCompletionStateForStorage() {
+        synchronized (completionStateLock) {
+            // Freeze the terminal state before serialization. Concurrent rendering must not
+            // replace INCOMPLETE with COLLECTING while the storage path is still unpublished.
+            storageProfileCompletionState = getProfileCompletionStateForStorage();
+            summaryProfile.setProfileCompletionState(storageProfileCompletionState);
+        }
     }
 
-    private synchronized void updateProfileCompletionStateForDisplay() {
-        summaryProfile.setProfileCompletionState(getProfileCompletionState());
+    private void updateProfileCompletionStateForDisplay() {
+        synchronized (completionStateLock) {
+            summaryProfile.setProfileCompletionState(getProfileCompletionState());
+        }
     }
 
     // Profile IO threads races with Coordinator threads.
