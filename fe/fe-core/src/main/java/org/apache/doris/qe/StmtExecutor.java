@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ExprToStringValueVisitor;
@@ -1912,9 +1913,9 @@ public class StmtExecutor {
         try {
             // Cleanup, writers and the success marker must use the same resource snapshot,
             // even if ALTER RESOURCE runs after planning.
-            OutFileClause outFileClause = isOutfileQuery ? getResultFileSink().getOutFileClause() : null;
-            if (outFileClause != null) {
-                deleteExistingOutfileFilesInFe(outFileClause);
+            ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
+            if (fileSink != null) {
+                prepareOutfile(fileSink, context.getExecTimeoutS());
             }
             coordBase.exec();
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
@@ -1976,8 +1977,8 @@ public class StmtExecutor {
                             sender.sendFields(queryStmt.getColLabels(), queryStmt.getFieldInfos(),
                                     getReturnTypes(queryStmt));
                         } else {
-                            if (!Strings.isNullOrEmpty(outFileClause.getSuccessFileName())) {
-                                outfileWriteSuccess(outFileClause);
+                            if (!Strings.isNullOrEmpty(fileSink.getOutFileClause().getSuccessFileName())) {
+                                outfileWriteSuccess(fileSink);
                             }
                             sender.sendFields(OutFileClause.RESULT_COL_NAMES, null, OutFileClause.RESULT_COL_TYPES);
                         }
@@ -2075,15 +2076,15 @@ public class StmtExecutor {
         }
     }
 
-    private void outfileWriteSuccess(OutFileClause outFileClause) throws Exception {
+    private void outfileWriteSuccess(ResultFileSink fileSink) throws Exception {
         // 1. set TResultFileSinkOptions
-        TResultFileSinkOptions sinkOptions = outFileClause.toSinkOptions();
+        TResultFileSinkOptions sinkOptions = fileSink.getSuccessFileOptions();
 
         // 2. set brokerNetAddress
-        StorageType storageType = outFileClause.getBrokerDesc().getStorageType();
+        StorageType storageType = fileSink.getStorageType();
         if (storageType == StorageType.BROKER) {
             // set the broker address for OUTFILE sink
-            String brokerName = outFileClause.getBrokerDesc().getName();
+            String brokerName = fileSink.getBrokerName();
             FsBroker broker = Env.getCurrentEnv().getBrokerMgr().getAnyBroker(brokerName);
             sinkOptions.setBrokerAddresses(Lists.newArrayList(new TNetworkAddress(broker.host, broker.port)));
         }
@@ -2130,29 +2131,27 @@ public class StmtExecutor {
         }
     }
 
-    private void deleteExistingOutfileFilesInFe(OutFileClause outFileClause) throws UserException {
+    static void prepareOutfile(ResultFileSink fileSink, int timeoutSeconds) throws UserException {
+        BrokerDesc execution = fileSink.prepareForExecution(timeoutSeconds);
+        OutFileClause outFileClause = fileSink.getOutFileClause();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
         if (!outFileClause.shouldDeleteExistingFiles()) {
             return;
         }
-        Preconditions.checkState(outFileClause.getBrokerDesc() != null,
+        Preconditions.checkState(execution != null,
                 "delete_existing_files requires a remote outfile sink");
-        Preconditions.checkState(outFileClause.getBrokerDesc().storageType() != StorageType.LOCAL,
+        Preconditions.checkState(execution.storageType() != StorageType.LOCAL,
                 "delete_existing_files is not supported for local outfile sinks");
         // Concrete filesystems only accept their native schemes; normalize legacy compatibility
         // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
-        String filePath = outFileClause.getBrokerDesc().getFileLocation(outFileClause.getFilePath());
+        String filePath = execution.getFileLocation(outFileClause.getFilePath());
         try (org.apache.doris.filesystem.FileSystem fs =
-                FileSystemFactory.getFileSystem(outFileClause.getBrokerDesc())) {
+                FileSystemFactory.getFileSystem(execution)) {
             fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
         }
-        clearDeleteExistingFilesInPlan();
-    }
-
-    private void clearDeleteExistingFilesInPlan() {
-        getResultFileSink().setDeleteExistingFiles(false);
+        fileSink.setDeleteExistingFiles(false);
     }
 
     private ResultFileSink getResultFileSink() {

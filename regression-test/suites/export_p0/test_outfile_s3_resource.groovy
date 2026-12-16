@@ -18,9 +18,15 @@
 import org.apache.doris.regression.util.ExportTestHelper
 
 suite("test_outfile_s3_resource", "p0") {
+    // The MinIO override takes precedence over the runner's default storage provider.
+    if (!getConf("exportMinioPort") && "Azure".equalsIgnoreCase(getS3Provider())) {
+        logger.info("Skipping named S3 OUTFILE because only Azure Blob Storage is configured")
+        return
+    }
     def helper = new ExportTestHelper(delegate)
     def suffix = UUID.randomUUID().toString().replace("-", "")
     def resource = "outfile_store_${suffix}"
+    def spacedResource = "outfile_spaced_${suffix}"
     def user = "outfile_user_${suffix}"
     def password = UUID.randomUUID().toString()
     String prefix = "regression/test_outfile_s3_resource/${suffix}/"
@@ -66,6 +72,16 @@ suite("test_outfile_s3_resource", "p0") {
                 PROPERTIES ("s3.resource" = "${resource}")"""
             exception "outside the S3 resource"
         }
+        String spaced = prefix + "export archive/"
+        sql """CREATE RESOURCE "${spacedResource}" PROPERTIES (
+            "type" = "s3", "s3.bucket" = "${bucket}", "s3.root.path" = "${spaced}",
+            "s3_validity_check" = "false", ${helper.storageProperties()})"""
+        sql """SELECT 1 INTO OUTFILE "${helper.uri(spaced + 'part')}"
+            PROPERTIES ("s3.resource" = "${spacedResource}", "success_file_name" = "_SUCCESS")"""
+        def spacedKeys = helper.keys(spaced)
+        assertTrue(spacedKeys.contains(spaced + "part_SUCCESS"))
+        assertTrue(spacedKeys.any { it.endsWith(".csv") })
+
         def deleteConfig = sql "ADMIN SHOW FRONTEND CONFIG LIKE 'enable_delete_existing_files'"
         if (deleteConfig[0][1].toBoolean()) {
             sql """SELECT 7 INTO OUTFILE "${helper.uri(prefix + 'new_')}"
@@ -84,6 +100,7 @@ suite("test_outfile_s3_resource", "p0") {
     } finally {
         try_sql "DROP USER IF EXISTS '${user}'"
         try_sql """DROP RESOURCE IF EXISTS "${resource}" """
+        try_sql """DROP RESOURCE IF EXISTS "${spacedResource}" """
         helper.deleteFiles(prefix)
     }
 }

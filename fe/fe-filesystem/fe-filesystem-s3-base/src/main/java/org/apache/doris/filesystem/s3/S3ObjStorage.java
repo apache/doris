@@ -75,6 +75,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -494,21 +495,36 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
 
     @Override
     public StsCredentials getStsToken() throws IOException {
+        return getStsToken(0);
+    }
+
+    @Override
+    public StsCredentials getStsToken(int minimumValiditySeconds) throws IOException {
         if (StringUtils.isBlank(s3Properties.getRoleArn())) {
             throw new IOException("STS role ARN (AWS_ROLE_ARN) is not configured");
         }
         try {
             try (StsClient stsClient = buildStsClient(
                     buildStsSourceCredentialsProvider(), s3Properties.getRegion())) {
+                // Allow for STS round-trip time. A shorter session must fail before OUTFILE deletes files.
+                int duration = Math.max(SESSION_EXPIRE_SECONDS, Math.addExact(minimumValiditySeconds, 60));
                 AssumeRoleRequest.Builder reqBuilder = AssumeRoleRequest.builder()
                         .roleArn(s3Properties.getRoleArn())
-                        .durationSeconds(SESSION_EXPIRE_SECONDS)
+                        .durationSeconds(duration)
                         .roleSessionName("doris_" + UUID.randomUUID().toString().replace("-", ""));
                 if (StringUtils.isNotBlank(s3Properties.getExternalId())) {
                     reqBuilder.externalId(s3Properties.getExternalId());
                 }
                 AssumeRoleResponse resp = stsClient.assumeRole(reqBuilder.build());
                 Credentials cred = resp.credentials();
+                if (minimumValiditySeconds > 0 && (cred == null || StringUtils.isAnyBlank(
+                        cred.accessKeyId(), cred.secretAccessKey(), cred.sessionToken()))) {
+                    throw new IOException("STS returned incomplete session credentials");
+                }
+                if (minimumValiditySeconds > 0 && (cred.expiration() == null
+                        || cred.expiration().isBefore(Instant.now().plusSeconds(minimumValiditySeconds)))) {
+                    throw new IOException("STS session expires before the query timeout");
+                }
                 return new StsCredentials(cred.accessKeyId(), cred.secretAccessKey(), cred.sessionToken());
             }
         } catch (Exception e) {

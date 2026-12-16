@@ -152,6 +152,7 @@ public class OutFileClause {
     private List<Pair<String, String>> orcSchemas = new ArrayList<>();
 
     private boolean isAnalyzed = false;
+    private boolean assumeResourceRole;
 
     private FileFormatProperties fileFormatProperties;
 
@@ -485,6 +486,10 @@ public class OutFileClause {
                 filePath = filePath.replace(HDFS_FILE_PREFIX, HDFS_FILE_PREFIX + dfsNameServices);
             }
         }
+        if (properties != null && properties.keySet().stream().anyMatch(PROP_S3_RESOURCE::equalsIgnoreCase)) {
+            // The object store consumes a literal key. Normalize its segments in analyzeS3Resource.
+            return;
+        }
         // delete repeated '/'
         try {
             filePath = new URI(filePath).normalize().toString();
@@ -619,16 +624,39 @@ public class OutFileClause {
             throw new AnalysisException("s3.resource requires an s3:// destination");
         }
         filePath = brokerDesc.getFileLocationForExport(filePath);
-        URI uri = URI.create(filePath);
+        String bucket = storage.get(S3ResourceCompat.BUCKET);
+        String prefix = "s3://" + bucket + "/";
         String root = StringUtils.strip(storage.get(S3ResourceCompat.ROOT_PATH), "/");
-        // Require the directory boundary: a prefix such as "data_" would put both generated
-        // files and delete_existing_files outside a resource rooted at "data".
-        if (!StringUtils.equals(uri.getRawAuthority(), storage.get(S3ResourceCompat.BUCKET))
-                || uri.getRawQuery() != null || uri.getRawFragment() != null
-                || StringUtils.isEmpty(uri.getRawPath())
-                || (StringUtils.isNotEmpty(root) && !uri.getRawPath().startsWith("/" + root + "/"))) {
-            throw new AnalysisException("OUTFILE destination is outside the S3 resource '" + name + "'");
+        String outside = "OUTFILE destination is outside the S3 resource '" + name + "'";
+        if (StringUtils.isBlank(bucket) || !filePath.startsWith(prefix)
+                || StringUtils.containsAny(filePath, '?', '#') || filePath.indexOf("://", prefix.length()) >= 0) {
+            throw new AnalysisException(outside);
         }
+        // Quote the raw key exactly once. A literal space and the three characters "%20"
+        // name distinct objects in both the FE filesystem and the BE writer.
+        String path;
+        try {
+            path = new URI("s3", bucket, filePath.substring(prefix.length() - 1), null, null)
+                    .normalize().getPath();
+        } catch (URISyntaxException e) {
+            throw new AnalysisException(outside, e);
+        }
+        // The BE strips leading whitespace from the key. Never authorize a different prefix.
+        if ((path.length() > 1 && Character.isWhitespace(path.charAt(1)))
+                || path.equals("/..") || path.startsWith("/../")
+                || (StringUtils.isNotEmpty(root) && !path.startsWith("/" + root + "/"))) {
+            throw new AnalysisException(outside);
+        }
+        filePath = "s3://" + bucket + path;
+        assumeResourceRole = StringUtils.isNotBlank(
+                brokerDesc.getBackendConfigProperties().get(S3ResourceCompat.Env.ROLE_ARN));
+        if (!assumeResourceRole && StringUtils.isNotBlank(storage.get(S3ResourceCompat.ROLE_ARN))) {
+            throw new AnalysisException("The storage provider does not support the configured S3 role");
+        }
+    }
+
+    public boolean shouldAssumeResourceRole() {
+        return assumeResourceRole;
     }
 
     /**
@@ -821,8 +849,9 @@ public class OutFileClause {
         sinkOptions.setWithBom(withBom);
         sinkOptions.setFileNamePadding(fileNamePadding);
 
-        // Coordinator chooses a broker near the result sink node.
-        sinkOptions.setBrokerProperties(brokerDesc.getBackendConfigProperties());
+        // Only the FE may use the source keys. Execution supplies the assumed session before dispatch.
+        sinkOptions.setBrokerProperties(assumeResourceRole
+                ? Maps.newHashMap() : brokerDesc.getBackendConfigProperties());
         if (!Strings.isNullOrEmpty(successFileName)) {
             sinkOptions.setSuccessFileName(successFileName);
         }
