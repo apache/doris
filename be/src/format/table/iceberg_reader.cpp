@@ -46,6 +46,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_struct.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -58,6 +59,7 @@
 #include "format/parquet/schema_desc.h"
 #include "format/parquet/vparquet_column_chunk_reader.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format/table/iceberg/iceberg_equality_key.h"
 #include "format/table/iceberg/iceberg_orc_nested_column_utils.h"
 #include "format/table/iceberg/iceberg_parquet_nested_column_utils.h"
 #include "format/table/iceberg_default_value.h"
@@ -65,7 +67,7 @@
 #include "format/table/iceberg_scan_semantics.h"
 #include "format/table/nested_column_access_helper.h"
 #include "format/table/table_format_reader.h"
-#include "format_v2/expr/cast.h"
+#include "format_v2/expr/evolution_cast.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "util/coding.h"
@@ -1040,6 +1042,43 @@ Status IcebergTableReader::_register_missing_equality_delete_column(
     return Status::OK();
 }
 
+Status IcebergTableReader::_resolve_equality_key_type(int32_t field_id, DataTypePtr data_type,
+                                                      const DataTypePtr& delete_type,
+                                                      DataTypePtr* comparison_type) const {
+    // A projected key may have been promoted already. A missing key's initial default
+    // also belongs to the table type, even when the tombstone uses an older schema.
+    const auto path = _find_schema_field_path(field_id);
+    if (!path.empty() && _id_to_block_column_name.contains(path.front()->id)) {
+        std::vector<size_t> indexes;
+        DataTypePtr projected_type;
+        bool projected = false;
+        RETURN_IF_ERROR(_get_projected_schema_equality_delete_path(field_id, &indexes,
+                                                                   &projected_type, &projected));
+        if (projected) {
+            data_type = projected_type;
+        }
+    }
+    if (!data_type && !path.empty() && path.back()->__isset.type) {
+        const auto& type = path.back()->type;
+        const auto primitive = thrift_to_type(type.type);
+        if (primitive != TYPE_STRING && primitive != TYPE_VARIANT && !is_complex_type(primitive)) {
+            data_type = DataTypeFactory::instance().create_data_type(
+                    primitive, true, type.__isset.precision ? type.precision : 0,
+                    type.__isset.scale ? type.scale : 0, type.__isset.len ? type.len : -1);
+        }
+    }
+    // Narrowing a large data key to INT could turn it into NULL and match a NULL tombstone.
+    if (!data_type || is_equality_delete_widening(data_type, delete_type)) {
+        *comparison_type = make_nullable(delete_type);
+    } else if (is_equality_delete_widening(delete_type, data_type)) {
+        *comparison_type = make_nullable(data_type);
+    } else {
+        return Status::NotSupported("Incompatible Iceberg equality key {}: {} and {}", field_id,
+                                    data_type->get_name(), delete_type->get_name());
+    }
+    return Status::OK();
+}
+
 std::string IcebergTableReader::_get_or_register_equality_delete_carrier(
         int32_t field_id, const std::string& source_name, const DataTypePtr& delete_key_type) {
     DORIS_CHECK(delete_key_type != nullptr);
@@ -1091,7 +1130,11 @@ Status IcebergTableReader::_prepare_nested_equality_delete_column(
     }
 
     auto slot_ref = VSlotRef::create_shared(0, 0, -1, source_type, nested_field->block_name);
-    auto cast_expr = format::Cast::create_shared(target_type);
+    if (!is_equality_delete_widening(source_type, target_type)) {
+        return Status::NotSupported("Unsafe Iceberg equality key conversion from {} to {}",
+                                    source_type->get_name(), target_type->get_name());
+    }
+    auto cast_expr = format::EvolutionCast::create_shared(target_type, true);
     cast_expr->add_child(std::move(slot_ref));
     nested_field->cast_context = VExprContext::create_shared(std::move(cast_expr));
     RowDescriptor row_desc;
@@ -2205,13 +2248,23 @@ Status IcebergParquetReader::_process_equality_delete(
             }
             const std::string leaf_name = to_lower(leaf->name);
             const std::string root_name = to_lower(root->name);
-            const auto leaf_type = make_nullable(leaf->data_type);
+            const auto source_type = make_nullable(leaf->data_type);
+            ParquetEqualityFieldPath data_path;
+            DataTypePtr data_type;
+            if (_data_file_field_desc != nullptr &&
+                find_parquet_equality_field_path_by_id(_data_file_field_desc, field_id,
+                                                       &data_path)) {
+                data_type = data_path.fields.back()->data_type;
+            }
+            DataTypePtr leaf_type;
+            RETURN_IF_ERROR(
+                    _resolve_equality_key_type(field_id, data_type, source_type, &leaf_type));
             read_specs.push_back({
                     {
                             .field_id = field_id,
                             .block_name = leaf_name,
                             .source_block_name = {},
-                            .source_leaf_type = leaf_type,
+                            .source_leaf_type = source_type,
                             .leaf_type = leaf_type,
                             .child_indexes = path.child_indexes,
                             .missing_value = nullptr,
@@ -2220,6 +2273,8 @@ Status IcebergParquetReader::_process_equality_delete(
                     root_name,
                     make_nullable(root->data_type),
             });
+            RETURN_IF_ERROR(
+                    _prepare_nested_equality_delete_column(&read_specs.back().nested_field));
             delete_col_ids.push_back(field_id);
             delete_col_names.push_back(leaf_name);
             delete_col_types.push_back(leaf_type);
@@ -2353,14 +2408,23 @@ Status IcebergOrcReader::_process_equality_delete(
             }
             const std::string leaf_name = to_lower(path.names.back());
             const std::string root_name = to_lower(path.names.front());
-            const auto leaf_type = make_nullable(delete_reader->convert_to_doris_type(leaf));
+            const auto source_type = make_nullable(delete_reader->convert_to_doris_type(leaf));
             const auto root_type = make_nullable(delete_reader->convert_to_doris_type(root));
+            OrcEqualityFieldPath data_path;
+            DataTypePtr data_type;
+            if (_data_file_type_desc != nullptr &&
+                find_orc_equality_field_path_by_id(_data_file_type_desc, field_id, &data_path)) {
+                data_type = delete_reader->convert_to_doris_type(data_path.fields.back());
+            }
+            DataTypePtr leaf_type;
+            RETURN_IF_ERROR(
+                    _resolve_equality_key_type(field_id, data_type, source_type, &leaf_type));
             read_specs.push_back({
                     {
                             .field_id = field_id,
                             .block_name = leaf_name,
                             .source_block_name = {},
-                            .source_leaf_type = leaf_type,
+                            .source_leaf_type = source_type,
                             .leaf_type = leaf_type,
                             .child_indexes = path.child_indexes,
                             .missing_value = nullptr,
@@ -2369,6 +2433,8 @@ Status IcebergOrcReader::_process_equality_delete(
                     root_name,
                     root_type,
             });
+            RETURN_IF_ERROR(
+                    _prepare_nested_equality_delete_column(&read_specs.back().nested_field));
             delete_col_ids.push_back(field_id);
             delete_col_names.push_back(leaf_name);
             delete_col_types.push_back(leaf_type);

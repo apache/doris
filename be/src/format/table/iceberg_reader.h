@@ -173,6 +173,9 @@ protected:
                                                  size_t physical_path_size, ColumnPtr* value) const;
     Status _register_missing_equality_delete_column(int32_t field_id, const std::string& name,
                                                     const DataTypePtr& delete_key_type);
+    Status _resolve_equality_key_type(int32_t field_id, DataTypePtr data_type,
+                                      const DataTypePtr& delete_type,
+                                      DataTypePtr* comparison_type) const;
     std::string _get_or_register_equality_delete_carrier(int32_t field_id,
                                                          const std::string& source_name,
                                                          const DataTypePtr& delete_key_type);
