@@ -376,12 +376,26 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     st = fs->open_file(file_path, &fr, &opts);
     ASSERT_TRUE(st.ok()) << st.to_json();
 
+    for (bool other_root : {false, true}) {
+        auto missing = std::make_shared<SegmentFooterPB>();
+        if (other_root) {
+            missing->CopyFrom(footer);
+        }
+        std::weak_ptr<SegmentFooterPB> weak_footer = missing;
+        VariantExternalMetaReader reader;
+        ASSERT_TRUE(reader.init_from_footer(missing, fr, root_uid + 1).ok());
+        EXPECT_FALSE(reader.available());
+        missing.reset();
+        EXPECT_TRUE(weak_footer.expired()) << "other_root=" << other_root;
+    }
+
     VariantExternalMetaReader reader_new;
     auto footer_sp = std::make_shared<SegmentFooterPB>();
     footer_sp->CopyFrom(footer);
     st = reader_new.init_from_footer(footer_sp, fr, root_uid);
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(reader_new.available());
+    footer_sp.reset();
 
     // 6. Lookup meta by relative path and verify content.
     ColumnMetaPB loaded_meta;
@@ -412,6 +426,7 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     st = reader_legacy.init_from_footer(legacy_footer_sp, fr, root_uid);
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(reader_legacy.available());
+    legacy_footer_sp.reset();
 
     ColumnMetaPB loaded_meta_legacy;
     st = reader_legacy.lookup_meta_by_path("key0", &loaded_meta_legacy);
