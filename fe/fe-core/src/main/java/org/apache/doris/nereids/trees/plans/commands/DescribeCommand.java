@@ -89,7 +89,7 @@ public class DescribeCommand extends ShowCommand {
 
     private TableNameInfo dbTableName;
     private boolean isAllTables = false;
-    private boolean isOlapTable = false;
+    private ShowResultSetMetaData allMetaData;
     private boolean showComment = false;
 
     private PartitionNamesInfo partitionNames;
@@ -147,7 +147,17 @@ public class DescribeCommand extends ShowCommand {
         return builder.build();
     }
 
-    static List<String> describeJdbcTable(JdbcTable table) {
+    private static ShowResultSetMetaData getJdbcMetaData() {
+        // The protocol uses the metadata width to serialize each row, including Resource and TableType.
+        ShowResultSetMetaData.Builder builder = ShowResultSetMetaData.builder();
+        for (String name : Arrays.asList("JdbcUrl", "User", "Password", "DriverClass", "DriverUrl", "Table",
+                "Resource", "TableType")) {
+            builder.addColumn(new Column(name, ScalarType.createStringType()));
+        }
+        return builder.build();
+    }
+
+    private static List<String> describeJdbcTable(JdbcTable table) {
         // URLs may carry credentials independently of the password field.
         return Arrays.asList(PrintableMap.redactProperty(JdbcResource.JDBC_URL, table.getJdbcUrl()),
                 table.getJdbcUser(), PrintableMap.PASSWORD_MASK, table.getDriverClass(),
@@ -180,13 +190,8 @@ public class DescribeCommand extends ShowCommand {
                 builder.addColumn(new Column(IndexSchemaProcNode.COMMENT_COLUMN_TITLE, ScalarType.createStringType()));
             }
             return builder.build();
-        } else {
-            if (isOlapTable) {
-                return getAllMetaData();
-            } else {
-                return getMysqlMetaData();
-            }
         }
+        return allMetaData == null ? getMysqlMetaData() : allMetaData;
     }
 
     /**
@@ -325,7 +330,7 @@ public class DescribeCommand extends ShowCommand {
             } else {
                 Util.prohibitExternalCatalog(dbTableName.getCtl(), this.getClass().getSimpleName() + " ALL");
                 if (table instanceof OlapTable) {
-                    isOlapTable = true;
+                    allMetaData = getAllMetaData();
                     OlapTable olapTable = (OlapTable) table;
                     Set<String> bfColumns = olapTable.getCopiedBfColumns();
                     Map<Long, List<Column>> indexIdToSchema = olapTable.getIndexIdToSchema();
@@ -397,7 +402,7 @@ public class DescribeCommand extends ShowCommand {
                         }
                     } // end for indices
                 } else if (table.getType() == TableIf.TableType.ODBC) {
-                    isOlapTable = false;
+                    allMetaData = getMysqlMetaData();
                     OdbcTable odbcTable = (OdbcTable) table;
                     List<String> row = Arrays.asList(odbcTable.getHost(),
                             odbcTable.getPort(),
@@ -409,10 +414,10 @@ public class DescribeCommand extends ShowCommand {
                             odbcTable.getOdbcTableTypeName());
                     rows.add(row);
                 } else if (table.getType() == TableIf.TableType.JDBC) {
-                    isOlapTable = false;
+                    allMetaData = getJdbcMetaData();
                     rows.add(describeJdbcTable((JdbcTable) table));
                 } else if (table.getType() == TableIf.TableType.MYSQL) {
-                    isOlapTable = false;
+                    allMetaData = getMysqlMetaData();
                     MysqlTable mysqlTable = (MysqlTable) table;
                     List<String> row = Arrays.asList(mysqlTable.getHost(),
                             mysqlTable.getPort(),

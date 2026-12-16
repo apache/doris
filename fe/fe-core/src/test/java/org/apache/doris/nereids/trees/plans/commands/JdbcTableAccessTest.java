@@ -17,16 +17,22 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.ResourceMgr;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.PrintableMap;
+import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.info.TableNameInfo;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ShowResultSet;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
@@ -70,12 +76,37 @@ class JdbcTableAccessTest {
     }
 
     @Test
-    void describeMasksConnectionDetailsWithoutReadingPassword() {
+    void describeMasksConnectionDetailsWithoutReadingPassword() throws Exception {
         JdbcTable table = Mockito.mock(JdbcTable.class);
         Mockito.when(table.getJdbcUrl()).thenReturn("jdbc:mysql://example.org/shop");
         Mockito.when(table.getDriverUrl()).thenReturn("https://example.org/driver.jar?token=sample");
         Mockito.when(table.getResourceName()).thenReturn("inventory");
-        List<String> row = DescribeCommand.describeJdbcTable(table);
+        Mockito.when(table.getType()).thenReturn(TableIf.TableType.JDBC);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Env env = Mockito.mock(Env.class);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database database = Mockito.mock(Database.class);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogs);
+        String ctl = InternalCatalog.INTERNAL_CATALOG_NAME;
+        Mockito.when(catalogs.getCatalogOrAnalysisException(ctl)).thenReturn(catalog);
+        Mockito.when(catalog.getDbOrAnalysisException("shop")).thenReturn(database);
+        Mockito.when(database.getTableNullable("items")).thenReturn(table);
+        Mockito.when(database.getTableOrDdlException("items")).thenReturn(table);
+        Mockito.when(access.checkTblPriv(context, ctl, "shop", "items", PrivPredicate.SHOW)).thenReturn(true);
+        ShowResultSet result;
+        try (MockedStatic<Env> environments = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            environments.when(Env::getCurrentEnv).thenReturn(env);
+            contexts.when(ConnectContext::get).thenReturn(context);
+            DescribeCommand command = new DescribeCommand(new TableNameInfo("shop", "items"), true, null);
+            result = command.doRun(context, null);
+        }
+        List<String> row = result.getResultRows().get(0);
+        Assertions.assertEquals(8, result.getMetaData().getColumnCount());
+        Assertions.assertEquals("Resource", result.getMetaData().getColumn(6).getName());
         Assertions.assertEquals(8, row.size());
         Assertions.assertEquals(PrintableMap.PASSWORD_MASK, row.get(0));
         Assertions.assertEquals(PrintableMap.PASSWORD_MASK, row.get(2));

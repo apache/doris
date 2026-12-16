@@ -49,7 +49,9 @@ suite("test_jdbc_query_mysql", "p0,external,mysql,external_docker,external_docke
             """
 
         // Database CREATE and resource USAGE are independent grants.
-        def db = context.config.getDbNameByFile(context.file)
+        def db = getCurDbName()
+        // The reader only has grants on the suite database, so it must connect there from the start.
+        def readerUrl = getCurDbConnectUrl()
         def suffix = UUID.randomUUID().toString().replace("-", "")
         def reader = "jdbc_reader_${suffix}"
         def probe = "${db}.jdbc_items_${suffix}"
@@ -58,17 +60,18 @@ suite("test_jdbc_query_mysql", "p0,external,mysql,external_docker,external_docke
         sql "CREATE USER '${reader}'"
         try {
             sql "GRANT CREATE_PRIV, SELECT_PRIV ON ${db}.* TO '${reader}'"
-            connect(reader, "", context.config.jdbcUrl) {
+            connect(reader, "", readerUrl) {
                 test {
                     sql createJdbc
                     exception "USAGE denied"
                 }
             }
             sql "GRANT USAGE_PRIV ON RESOURCE '${jdbcResourceMysql57}' TO '${reader}'"
-            connect(reader, "", context.config.jdbcUrl) {
+            connect(reader, "", readerUrl) {
                 sql createJdbc
                 def details = sql "DESC ${probe} ALL"
                 assertEquals(1, details.size())
+                assertEquals(8, details[0].size())
                 assertEquals("*XXX", details[0][0])
                 assertEquals("*XXX", details[0][2])
                 assertEquals(jdbcResourceMysql57, details[0][6])
