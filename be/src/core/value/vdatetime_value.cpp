@@ -2501,9 +2501,12 @@ bool DateV2Value<T>::date_add_interval(const TimeInterval& interval, DateV2Value
         }
     } else if constexpr (unit == QUARTER || unit == MONTH || unit == YEAR_MONTH) {
         // This will change month and year information, maybe date.
+        if (interval.year > MAX_YEAR || interval.month > 12 * (MAX_YEAR + 1)) {
+            return false;
+        }
         int64_t months = date_v2_value_.year_ * 12 + date_v2_value_.month_ - 1 +
                          sign * (12 * interval.year + interval.month);
-        if (months < 0 || months / 12 > MAX_YEAR) {
+        if (months < 0) {
             return false;
         }
         PROPAGATE_FALSE(to_value.template set_time_unit<TimeUnit::YEAR>(months / 12));
@@ -2583,9 +2586,12 @@ bool DateV2Value<T>::date_add_interval(const TimeInterval& interval) {
         }
     } else if constexpr (unit == QUARTER || unit == MONTH || unit == YEAR_MONTH) {
         // This will change month and year information, maybe date.
+        if (interval.year > MAX_YEAR || interval.month > 12 * (MAX_YEAR + 1)) {
+            return false;
+        }
         int64_t months = date_v2_value_.year_ * 12 + date_v2_value_.month_ - 1 +
                          sign * (12 * interval.year + interval.month);
-        if (months < 0 || months / 12 > MAX_YEAR) {
+        if (months < 0) {
             return false;
         }
         PROPAGATE_FALSE(this->template set_time_unit<TimeUnit::YEAR>(months / 12));

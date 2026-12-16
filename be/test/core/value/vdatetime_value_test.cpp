@@ -1603,7 +1603,7 @@ TEST(VDateTimeValueTest, date_add_interval_edge_cases_test) {
     }
 }
 
-TEST(VDateTimeValueTest, date_add_interval_year_out_of_uint32_test) {
+TEST(VDateTimeValueTest, date_add_interval_year_month_out_of_range_test) {
     DateV2Value<DateTimeV2ValueType> base;
     {
         CastParameters p;
@@ -1624,6 +1624,15 @@ TEST(VDateTimeValueTest, date_add_interval_year_out_of_uint32_test) {
         EXPECT_FALSE(base.date_add_interval<TimeUnit::MONTH>(interval, to));
     }
 
+    // 12 * (2^62 + 1) years wraps to 12 months in uint64
+    for (bool is_neg : {false, true}) {
+        DateV2Value<DateTimeV2ValueType> dt = base;
+        TimeInterval interval;
+        interval.year = 4611686018427387905ULL;
+        interval.is_neg = is_neg;
+        EXPECT_FALSE(dt.date_add_interval<TimeUnit::YEAR_MONTH>(interval));
+    }
+
     // Year 9999 is still reachable, one month more is not
     {
         DateV2Value<DateTimeV2ValueType> dt = base;
@@ -1640,6 +1649,27 @@ TEST(VDateTimeValueTest, date_add_interval_year_out_of_uint32_test) {
         TimeInterval interval;
         interval.year = 7979;
         interval.month = 11;
+        EXPECT_FALSE(dt.date_add_interval<TimeUnit::YEAR_MONTH>(interval));
+    }
+
+    // Year 0 is still reachable, one month less is not
+    {
+        DateV2Value<DateTimeV2ValueType> dt = base;
+        TimeInterval interval;
+        interval.year = 2020;
+        interval.month = 1;
+        interval.is_neg = true;
+        EXPECT_TRUE(dt.date_add_interval<TimeUnit::YEAR_MONTH>(interval));
+        EXPECT_EQ(dt.year(), 0);
+        EXPECT_EQ(dt.month(), 1);
+        EXPECT_EQ(dt.day(), 2);
+    }
+    {
+        DateV2Value<DateTimeV2ValueType> dt = base;
+        TimeInterval interval;
+        interval.year = 2020;
+        interval.month = 2;
+        interval.is_neg = true;
         EXPECT_FALSE(dt.date_add_interval<TimeUnit::YEAR_MONTH>(interval));
     }
 }

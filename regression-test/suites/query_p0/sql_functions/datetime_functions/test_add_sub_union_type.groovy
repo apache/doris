@@ -76,6 +76,10 @@ suite('test_add_sub_union_type') {
 		sql """select date_sub(seconds_add('2020-02-02 00:00:00', number), interval '-4294967297-0' year_month) from numbers("number" = "1")"""
 		exception "out of range"
 	}
+	test {
+		sql """select date_add(seconds_add('2020-02-02 00:00:00', number), interval '0-51539607564' year_month) from numbers("number" = "1")"""
+		exception "out of range"
+	}
 	testFoldConst("select date_add('2023-01-02', interval '3&4' year_month) AS year_month")
 	testFoldConst("select date_add('2023-01-02', interval '1--2' year_month) AS year_month")
 	testFoldConst("select date_add('2023-01-02', interval '5' year_month) AS year_month")
