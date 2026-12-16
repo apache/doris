@@ -389,10 +389,8 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(reader_new.available());
 
-    // A reader can adopt the accessor's pre-parsed offset table instead of re-parsing its own
-    // copy: both must reference the same underlying table (shared ownership, use_count >= 2).
-    // This test's footer is written without an explicit version (for legacy-reader coverage),
-    // so build a V3-versioned copy to exercise the accessor's shared-table path.
+    // The accessor uses the external metadata layout for V3 footers. Set the version on a
+    // copy of the test footer so the reader can adopt the accessor's offset table.
     SegmentFooterPB v3_footer;
     v3_footer.CopyFrom(footer);
     v3_footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
@@ -408,7 +406,7 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(reader_shared.available());
     EXPECT_EQ(reader_shared.meta_ptrs_for_test().get(), shared_ptrs.get());
-    // Adopting the shared table adds a third reference (reader survives cache eviction).
+    // The reader holds the third reference and uses the shared table for lookups.
     EXPECT_EQ(shared_ptrs.use_count(), 3L);
     ColumnMetaPB shared_meta;
     st = reader_shared.lookup_meta_by_path("key0", &shared_meta);

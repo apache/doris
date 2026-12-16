@@ -336,8 +336,7 @@ TEST(ColumnMetaAccessorTest, V3_ExternalMetaRegion) {
     ColumnMetaAccessor accessor;
     ASSERT_TRUE(accessor.init(loaded_footer, fr).ok());
 
-    // V3 exposes the shared, immutable offset table, sized by its resident capacity. This is
-    // the table adopted by variant root readers and billed into the segment cache weight.
+    // The accessor exposes one offset per column, and bytes_used() reflects the table capacity.
     const auto& ext_ptrs = accessor.external_meta_pointers();
     ASSERT_NE(ext_ptrs, nullptr);
     EXPECT_EQ(ext_ptrs->entries.size(), 2);
@@ -710,10 +709,8 @@ TEST(ColumnMetaAccessorTest, FooterSizeWithManyColumnsExternalVsInline) {
     EXPECT_LT(external_footer_size, inline_footer_size / 10);
 }
 
-// Verify the V3 external-meta offset table is billed into the segment cache weight exactly
-// once: meta_mem_usage() grows by the table's resident bytes when _create_column_meta runs
-// lazily (triggered here by requesting a column iterator), not at Segment::open time. Even
-// with many columns there is a single shared copy, so the charge matches one table only.
+// Verify that requesting the first column iterator increases meta_mem_usage() by the
+// allocated capacity of one V3 external-meta offset table, measured in bytes.
 TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentMetaUsage) {
     constexpr int kNumColumns = 64;
     constexpr int kNumRowsPerColumn = 32;
@@ -756,7 +753,7 @@ TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentMetaUsage) {
     // Segment::open (run inside build_segment) estimates meta_mem_usage without the table.
     int64_t before = external_segment->meta_mem_usage();
 
-    // Trigger lazy _create_column_meta, which bills the offset table into the cache weight.
+    // Request an iterator to initialize the column metadata and update meta_mem_usage().
     OlapReaderStatistics stats;
     StorageReadOptions read_options(stats);
     ColumnIteratorUPtr iter;

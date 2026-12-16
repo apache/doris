@@ -497,8 +497,7 @@ int64_t TrackedMemory(const std::shared_ptr<MemTracker>& tracker) {
 
 TEST_F(CacheTest, UpdateChargeIfResidentGrowsChargeAndSkipsOlderSnapshot) {
     for (bool check_timestamp : {false, true}) {
-        // Round-robin eviction is covered by the next tests, so disable LRU-K here to keep both
-        // timestamp-checking eviction paths on the hot path.
+        // Check that charge updates behave the same with and without timestamp checks.
         LRUCache cache(LRUCacheType::SIZE, false);
         cache.set_capacity(4096);
         cache.set_cache_value_time_extractor([](const void* value) -> int64_t {
@@ -613,8 +612,8 @@ TEST_F(CacheTest, UpdateChargeIfResidentDoesNotEvictGrowingEntry) {
         ASSERT_NE(growing_handle, nullptr);
         cache.release(growing_handle);
 
-        // Idle entries are pinned again, so the growing entry is the only candidate: it has no
-        // outstanding handle and is dropped instead of being left over budget.
+        // Reinserting the idle entry exceeds capacity and evicts the growing entry. The later
+        // update for the evicted key leaves the reinserted entry in the cache.
         auto* idle_handle = cache.insert(idle, 1, new CacheValue(EncodeValue(1)), 100);
         cache.update_charge_if_resident(growing, 2, matches, 512, 0, false);
         EXPECT_LE(cache.get_usage(), 1024);
