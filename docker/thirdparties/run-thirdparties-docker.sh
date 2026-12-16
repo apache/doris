@@ -559,15 +559,22 @@ prepare_juicefs_meta_for_hive() {
 }
 
 compose_cmd() {
-    local compose_file="$1"
-    local env_file="$2"
-    shift 2
+    compose_for_project "$1" "$2" "" "${@:3}"
+}
 
-    if [[ -n "${env_file}" ]]; then
-        docker_cli compose -f "${compose_file}" --env-file "${env_file}" "$@"
-    else
-        docker_cli compose -f "${compose_file}" "$@"
+compose_for_project() {
+    local compose_file="$1" env_file="$2" project_name="$3"
+    shift 3
+    local -a args=(compose)
+    if [[ -n "$project_name" ]]; then args+=(-p "$project_name"); fi
+    args+=(-f "$compose_file")
+    if [[ -n "$env_file" ]]; then args+=(--env-file "$env_file"); fi
+
+    # Only stacks we actually try to bring up belong to this launch.
+    if [[ "$1" == up ]]; then
+        register_stack_metadata "$compose_file" "$env_file" "$project_name" || return 1
     fi
+    docker_cli "${args[@]}" "$@"
 }
 
 compose_down_stack() {
@@ -596,26 +603,31 @@ reset_data_dirs() {
 
 declare -A START_PIDS=()
 declare -A START_LOGS=()
-declare -A START_COMPOSE_FILES=()
-declare -A START_ENV_FILES=()
 declare -A START_DONE=()
 START_ORDER=()
 
+# Worker-local arrays cannot communicate with the parent. Publish only the
+# three Compose selectors, never the environment or command line.
 register_stack_metadata() {
-    local component="$1"
-    local compose_file="$2"
-    local env_file="${3:-}"
+    local record="$STACK_DIR/$stack_component"
+    printf '%s\0' "$1" "$2" "$3" >"$record.tmp" && mv -f "$record.tmp" "$record"
+}
 
-    START_COMPOSE_FILES["${component}"]="${compose_file}"
-    START_ENV_FILES["${component}"]="${env_file}"
+read_stack_metadata() {
+    local record="$STACK_DIR/$1"
+    [[ -f "$record" ]] || return 1
+    {
+        IFS= read -r -d '' compose_file &&
+            IFS= read -r -d '' env_file &&
+            IFS= read -r -d '' project_name
+    } <"$record"
 }
 
 start_rendered_compose_stack() {
-    local component="$1"
-    local template_file="$2"
-    local compose_file="$3"
-    local env_file="$4"
-    shift 4
+    local template_file="$1"
+    local compose_file="$2"
+    local env_file="$3"
+    shift 3
 
     local stage="up"
     local -a up_args=()
@@ -637,7 +649,6 @@ start_rendered_compose_stack() {
     done
 
     render_uid_template "${template_file}" "${compose_file}"
-    register_stack_metadata "${component}" "${compose_file}" "${env_file}"
     compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
 
     if [[ "${STOP}" -eq 1 ]]; then
@@ -667,32 +678,19 @@ register_job() {
 }
 
 cleanup_started_stacks() {
-    local component
-    local compose_file
-    local env_file
-    local i
-
+    local component compose_file env_file project_name i
     [[ "${START_CLEANUP_ON_FAILURE}" -eq 1 ]] || return 0
 
     for ((i = ${#START_ORDER[@]} - 1; i >= 0; --i)); do
         component="${START_ORDER[$i]}"
-        if [[ "${component}" == "mongodb" ]]; then
-            # Metadata registered by the background worker is not visible in this parent shell.
-            # Use the known MongoDB paths so another component's failure cannot leak these services.
-            if [[ -x "${ROOT}/docker-compose/mongodb/.ci-venv/bin/python" ]]; then
-                "${ROOT}/docker-compose/mongodb/.ci-venv/bin/python" \
-                    "${ROOT}/docker-compose/mongodb/ci_fixture.py" \
-                    --state-dir "${MONGODB_CI_STATE_DIR:-${ROOT}/docker-compose/mongodb/.ci-state}" --remove || true
-            fi
-            compose_down_stack "${ROOT}/docker-compose/mongodb/mongodb.yaml" \
-                "${ROOT}/docker-compose/mongodb/mongodb.env" --remove-orphans >/dev/null 2>&1 || true
-            continue
+        read_stack_metadata "$component" || continue
+        echo "Cleaning component '$component' after startup failure" >&2
+        if [[ "$component" == mongodb && -x "$ROOT/docker-compose/mongodb/.ci-venv/bin/python" ]]; then
+            "$ROOT/docker-compose/mongodb/.ci-venv/bin/python" \
+                "$ROOT/docker-compose/mongodb/ci_fixture.py" \
+                --state-dir "${MONGODB_CI_STATE_DIR:-$ROOT/docker-compose/mongodb/.ci-state}" --remove || true
         fi
-        compose_file="${START_COMPOSE_FILES["${component}"]:-}"
-        env_file="${START_ENV_FILES["${component}"]:-}"
-        [[ -n "${compose_file}" ]] || continue
-        echo "Cleaning component '${component}' after startup failure" >&2
-        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans >/dev/null 2>&1 || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" down --remove-orphans >/dev/null 2>&1 || true
     done
 }
 
@@ -715,9 +713,20 @@ handle_start_failure() {
 
     record_start_failure "${component}" "${status}"
     dump_start_failure "${component}" "${status}"
-    kill_running_jobs
-    wait_remaining_jobs_quietly
-    cleanup_started_stacks
+}
+
+finish_launcher() {
+    local status=$?
+    [[ $BASHPID == "$$" ]] || return
+    trap - EXIT
+    trap '' INT TERM
+    if (( status != 0 )); then
+        record_launcher_failure "$status" launcher
+        kill_running_jobs
+        wait_remaining_jobs_quietly
+        cleanup_started_stacks
+    fi
+    rm -rf -- "$STACK_DIR"
 }
 
 collect_one_finished_job() {
@@ -747,13 +756,17 @@ collect_one_finished_job() {
 }
 
 launch_component() {
-    local component="$1"
+    local stack_component="$1"
     local log_file="$2"
     shift 2
 
-    echo "Launching ${component}, log => ${log_file}"
-    "$@" >"${log_file}" 2>&1 &
-    register_job "${component}" "$!" "${log_file}"
+    echo "Launching $stack_component, log => $log_file"
+    # Each worker owns a process group. Include foreground CLI children in
+    # cancellation and let the worker reap them before the parent runs down.
+    set -m
+    (set +m; trap 'exit 143' TERM; "$@") >"$log_file" 2>&1 &
+    register_job "$stack_component" "$!" "$log_file"
+    set +m
 }
 
 kill_running_jobs() {
@@ -764,7 +777,7 @@ kill_running_jobs() {
         [[ "${START_DONE["${component}"]:-0}" -eq 0 ]] || continue
         pid="${START_PIDS["${component}"]:-}"
         [[ -n "${pid}" ]] || continue
-        kill "${pid}" >/dev/null 2>&1 || true
+        kill -TERM -- "-${pid}" >/dev/null 2>&1 || true
     done
 }
 
@@ -796,19 +809,18 @@ dump_start_failure() {
     local component="$1"
     local status="$2"
     local log_file="${START_LOGS["${component}"]}"
-    local compose_file="${START_COMPOSE_FILES["${component}"]:-}"
-    local env_file="${START_ENV_FILES["${component}"]:-}"
+    local compose_file env_file project_name
 
     echo "ERROR: docker component '${component}' failed with exit code ${status}" >&2
     echo "ERROR: start log file: ${log_file}" >&2
     echo "===== ${component} start log (tail -200) =====" >&2
     tail -n 200 "${log_file}" >&2 || true
 
-    if [[ -n "${compose_file}" ]]; then
+    if read_stack_metadata "$component"; then
         echo "===== ${component} docker compose ps =====" >&2
-        compose_cmd "${compose_file}" "${env_file}" ps >&2 || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" ps >&2 || true
         echo "===== ${component} docker compose logs (tail -200) =====" >&2
-        compose_cmd "${compose_file}" "${env_file}" logs --no-color --tail 200 >&2 || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" logs --no-color --tail 200 >&2 || true
     fi
 
     echo "===== unhealthy containers =====" >&2
@@ -819,24 +831,23 @@ print_started_summary() {
     local component
     local compose_file
     local env_file
+    local project_name
     local compose_ids
     local container_id
 
     echo "===== started components summary ====="
     for component in "${START_ORDER[@]}"; do
-        compose_file="${START_COMPOSE_FILES["${component}"]:-}"
-        env_file="${START_ENV_FILES["${component}"]:-}"
-
         echo "component: ${component}"
         echo "  log: ${START_LOGS["${component}"]}"
+        read_stack_metadata "$component" || continue
         echo "  compose: ${compose_file}"
         if [[ -n "${env_file}" ]]; then
             echo "  env: ${env_file}"
         fi
         echo "  compose ps:"
-        compose_cmd "${compose_file}" "${env_file}" ps 2>/dev/null || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" ps 2>/dev/null || true
 
-        compose_ids="$(compose_cmd "${compose_file}" "${env_file}" ps -q 2>/dev/null || true)"
+        compose_ids="$(compose_for_project "$compose_file" "$env_file" "$project_name" ps -q 2>/dev/null || true)"
         if [[ -n "${compose_ids}" ]]; then
             echo "  containers:"
             while read -r container_id; do
@@ -889,7 +900,6 @@ wait_for_started_jobs() {
 start_es() {
     # elasticsearch
     render_uid_template "${ROOT}/docker-compose/elasticsearch/es.yaml.tpl" "${ROOT}/docker-compose/elasticsearch/es.yaml"
-    register_stack_metadata "es" "${ROOT}/docker-compose/elasticsearch/es.yaml" "${ROOT}/docker-compose/elasticsearch/es.env"
     compose_down_stack "${ROOT}/docker-compose/elasticsearch/es.yaml" "${ROOT}/docker-compose/elasticsearch/es.env" --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         local version
@@ -907,7 +917,7 @@ start_es() {
 
 start_mysql() {
     # mysql 5.7
-    start_rendered_compose_stack "mysql" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/mysql/mysql-5.7.yaml.tpl" \
         "${ROOT}/docker-compose/mysql/mysql-5.7.yaml" \
         "${ROOT}/docker-compose/mysql/mysql-5.7.env" \
@@ -924,7 +934,7 @@ start_mongodb() {
     export MONGODB_PORT="${MONGODB_PORT:-27017}"
     envsubst '${MONGODB_PORT}' <"${ROOT}/docker-compose/mongodb/mongodb.env.tpl" \
         >"${ROOT}/docker-compose/mongodb/mongodb.env"
-    start_rendered_compose_stack "mongodb" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/mongodb/mongodb.yaml.tpl" \
         "${ROOT}/docker-compose/mongodb/mongodb.yaml" \
         "${ROOT}/docker-compose/mongodb/mongodb.env" \
@@ -959,7 +969,7 @@ start_mongodb() {
 
 start_pg() {
     # pg 14
-    start_rendered_compose_stack "pg" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/postgresql/postgresql-14.yaml.tpl" \
         "${ROOT}/docker-compose/postgresql/postgresql-14.yaml" \
         "${ROOT}/docker-compose/postgresql/postgresql-14.env" \
@@ -969,7 +979,7 @@ start_pg() {
 
 start_oracle() {
     # oracle
-    start_rendered_compose_stack "oracle" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/oracle/oracle-11.yaml.tpl" \
         "${ROOT}/docker-compose/oracle/oracle-11.yaml" \
         "${ROOT}/docker-compose/oracle/oracle-11.env" \
@@ -979,7 +989,7 @@ start_oracle() {
 
 start_db2() {
     # db2
-    start_rendered_compose_stack "db2" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/db2/db2.yaml.tpl" \
         "${ROOT}/docker-compose/db2/db2.yaml" \
         "${ROOT}/docker-compose/db2/db2.env" \
@@ -989,7 +999,7 @@ start_db2() {
 
 start_oceanbase() {
     # oceanbase
-    start_rendered_compose_stack "oceanbase" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/oceanbase/oceanbase.yaml.tpl" \
         "${ROOT}/docker-compose/oceanbase/oceanbase.yaml" \
         "${ROOT}/docker-compose/oceanbase/oceanbase.env" \
@@ -999,7 +1009,7 @@ start_oceanbase() {
 
 start_sqlserver() {
     # sqlserver
-    start_rendered_compose_stack "sqlserver" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/sqlserver/sqlserver.yaml.tpl" \
         "${ROOT}/docker-compose/sqlserver/sqlserver.yaml" \
         "${ROOT}/docker-compose/sqlserver/sqlserver.env" \
@@ -1009,7 +1019,7 @@ start_sqlserver() {
 
 start_clickhouse() {
     # clickhouse
-    start_rendered_compose_stack "clickhouse" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/clickhouse/clickhouse.yaml.tpl" \
         "${ROOT}/docker-compose/clickhouse/clickhouse.yaml" \
         "${ROOT}/docker-compose/clickhouse/clickhouse.env" \
@@ -1022,7 +1032,6 @@ start_kafka() {
     KAFKA_CONTAINER_ID="${CONTAINER_UID}kafka"
     render_uid_template "${ROOT}/docker-compose/kafka/kafka.yaml.tpl" "${ROOT}/docker-compose/kafka/kafka.yaml"
     sed -i "s/localhost/${IP_HOST}/g" "${ROOT}/docker-compose/kafka/kafka.yaml"
-    register_stack_metadata "kafka" "${ROOT}/docker-compose/kafka/kafka.yaml" "${ROOT}/docker-compose/kafka/kafka.env"
     compose_down_stack "${ROOT}/docker-compose/kafka/kafka.yaml" "${ROOT}/docker-compose/kafka/kafka.env" --remove-orphans
 
     create_kafka_topics() {
@@ -1224,7 +1233,8 @@ render_hive_compose() {
 
 hive_compose_cmd() {
     local hive_version="$1"
-    docker_cli compose -p "${CONTAINER_UID}${hive_version}" -f "$(hive_compose_file_for "${hive_version}")" --env-file "$(hive_env_file_for "${hive_version}")" "${@:2}"
+    compose_for_project "$(hive_compose_file_for "$hive_version")" "$(hive_env_file_for "$hive_version")" \
+        "${CONTAINER_UID}${hive_version}" "${@:2}"
 }
 
 exec_hive_script() {
@@ -1475,7 +1485,6 @@ start_iceberg() {
     fi
     render_uid_template "${compose_file}.tpl" "${compose_file}"
     render_uid_template "${iceberg_dir}/entrypoint.sh.tpl" "${iceberg_dir}/scripts/entrypoint.sh"
-    register_stack_metadata "iceberg" "${compose_file}" "${env_file}"
 
     if [[ "${STOP}" -eq 1 ]]; then
         compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
@@ -1547,7 +1556,6 @@ start_hudi() {
     set +a
     envsubst <"${HUDI_DIR}"/hudi.yaml.tpl >"${HUDI_DIR}"/hudi.yaml
     chmod +x "${HUDI_DIR}"/scripts/init.sh
-    register_stack_metadata "hudi" "${HUDI_DIR}/hudi.yaml" "${HUDI_DIR}/hudi.env"
     compose_down_stack "${HUDI_DIR}/hudi.yaml" "${HUDI_DIR}/hudi.env" --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         compose_up_stack "${HUDI_DIR}/hudi.yaml" "${HUDI_DIR}/hudi.env" -d --wait
@@ -1556,7 +1564,7 @@ start_hudi() {
 
 start_mariadb() {
     # mariadb
-    start_rendered_compose_stack "mariadb" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/mariadb/mariadb-10.yaml.tpl" \
         "${ROOT}/docker-compose/mariadb/mariadb-10.yaml" \
         "${ROOT}/docker-compose/mariadb/mariadb-10.env" \
@@ -1631,7 +1639,6 @@ start_fluss() {
     set +a
 
     render_uid_template "${fluss_dir}/fluss.yaml.tpl" "${fluss_dir}/fluss.yaml"
-    register_stack_metadata "fluss" "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env"
     compose_down_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" --volumes --remove-orphans
 
     if [[ "${STOP}" -eq 1 ]]; then
@@ -1826,7 +1833,6 @@ start_kerberos() {
             envsubst <"${KERBEROS_DIR}/conf/${config}.tpl" >"${KERBEROS_DIR}/conf/kerberos${i}/${config}"
         done
     done
-    register_stack_metadata "kerberos" "${KERBEROS_DIR}/kerberos.yaml" ""
     compose_cmd "${KERBEROS_DIR}/kerberos.yaml" "" down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         require_rootless_host_network
@@ -1866,7 +1872,7 @@ start_kerberos() {
 
 start_minio() {
     echo "RUN_MINIO"
-    start_rendered_compose_stack "minio" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/minio/minio-RELEASE.2024-11-07.yaml.tpl" \
         "${ROOT}/docker-compose/minio/minio-RELEASE.2024-11-07.yaml" \
         "${ROOT}/docker-compose/minio/minio-RELEASE.2024-11-07.env" \
@@ -1885,7 +1891,6 @@ start_polaris() {
         # Fallback: let docker compose handle variable substitution from current shell env
         cp "${POLARIS_DIR}/docker-compose.yaml.tpl" "${POLARIS_DIR}/docker-compose.yaml"
     fi
-    register_stack_metadata "polaris" "${POLARIS_DIR}/docker-compose.yaml" ""
     compose_cmd "${POLARIS_DIR}/docker-compose.yaml" "" down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         compose_cmd "${POLARIS_DIR}/docker-compose.yaml" "" up -d --wait --remove-orphans
@@ -1950,7 +1955,6 @@ start_ranger() {
     export CONTAINER_UID=${CONTAINER_UID}
     . "${ROOT}/docker-compose/ranger/ranger_settings.env"
     envsubst <"${ROOT}"/docker-compose/ranger/ranger.yaml.tpl >"${ROOT}"/docker-compose/ranger/ranger.yaml
-    register_stack_metadata "ranger" "${ROOT}/docker-compose/ranger/ranger.yaml" "${ROOT}/docker-compose/ranger/ranger_settings.env"
     compose_down_stack "${ROOT}/docker-compose/ranger/ranger.yaml" "${ROOT}/docker-compose/ranger/ranger_settings.env" --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         # Inside the start branch: this function also handles `--stop`, and under `set -e` an
@@ -1982,7 +1986,6 @@ start_iceberg_rest() {
             >"${ICEBERG_REST_DIR}/docker-compose.rootless.yaml"
         mv "${ICEBERG_REST_DIR}/docker-compose.rootless.yaml" "${ICEBERG_REST_DIR}/docker-compose.yaml"
     fi
-    register_stack_metadata "iceberg-rest" "${ICEBERG_REST_DIR}/docker-compose.yaml" ""
     compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         # Start the REST catalogs and their built-in HDFS.
@@ -1993,6 +1996,10 @@ start_iceberg_rest() {
 echo "starting dockers in parallel"
 
 reserve_ports
+STACK_DIR=$(mktemp -d "$LOG_ROOT/.stacks.XXXXXXXX")
+trap finish_launcher EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ "${RUN_ES}" -eq 1 ]]; then
     launch_component "es" "${LOG_ROOT}/start_es.log" start_es
