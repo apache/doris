@@ -123,11 +123,12 @@ public class ESCatalogAction extends RestBaseController {
         String forbidden = "\\/*?\"<>| ,#:%";
         for (int i = 0; i < indexName.length(); i++) {
             char ch = indexName.charAt(i);
-            if (forbidden.indexOf(ch) >= 0 || Character.isWhitespace(ch) || Character.isISOControl(ch)) {
+            if (forbidden.indexOf(ch) >= 0 || Character.isISOControl(ch)) {
                 throw new BadRequestException(error);
             }
         }
-        return UrlEscapers.urlPathSegmentEscaper().escape(indexName);
+        // Elasticsearch 6.8 decodes '+' as a space even in path parameters.
+        return UrlEscapers.urlPathSegmentEscaper().escape(indexName).replace("+", "%2B");
     }
 
     private String getRequestBody(HttpServletRequest request) throws IOException {

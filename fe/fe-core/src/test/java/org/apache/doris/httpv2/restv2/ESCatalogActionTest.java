@@ -46,6 +46,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -215,12 +216,19 @@ class ESCatalogActionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"orders", "orders-2026.12", ".hidden", "orders_alias", "订单"})
-    void forwardsOnlyTheSelectedIndexAndOperation(String table) throws Exception {
+    @CsvSource({
+            "orders, orders",
+            "orders-2026.12, orders-2026.12",
+            ".hidden, .hidden",
+            "orders_alias, orders_alias",
+            "订单, %E8%AE%A2%E5%8D%95",
+            "orders\u2003archive, orders%E2%80%83archive",
+            "orders+archive, orders%2Barchive"
+    })
+    void forwardsOnlyTheSelectedIndexAndOperation(String table, String encodedIndex) throws Exception {
         Mockito.when(request.getParameter("table")).thenReturn(table);
         assertSuccess(invoke(false));
         assertSuccess(invoke(true));
-        String encodedIndex = table.equals("订单") ? "%E8%AE%A2%E5%8D%95" : table;
         String credentials = "Basic " + Base64.getEncoder()
                 .encodeToString("elastic:catalog-secret".getBytes(StandardCharsets.UTF_8));
         Assertions.assertEquals(List.of("GET /" + encodedIndex + "/_mapping " + credentials + " ",

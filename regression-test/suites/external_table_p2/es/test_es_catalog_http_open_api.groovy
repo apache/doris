@@ -65,14 +65,15 @@ suite("test_es_catalog_http_open_api", "p2,external") {
         );
         """
 
-        List<String> feHosts = getFrontendIpHttpPort()
+        // The master already has the users, grants, and catalogs created by this fixture's SQL.
+        String feHost = "${getMasterIp()}:${getMasterPort()}"
         // Raw ES passthrough requires a Doris administrator, even with table SELECT privileges.
         String feUser = context.config.jdbcUser
         String fePwd = context.config.jdbcPassword ?: ""
         // for each catalog 5..8, send a request
         for (int i = 5; i <= 8; i++) {
             String catalog = String.format("test_es_catalog_http_open_api_es%s", i)
-            def (code, out, err) = curl("GET", String.format("http://%s/rest/v2/api/es_catalog/get_mapping?catalog=%s&table=test1", feHosts[0], catalog), null, 10, feUser, fePwd)
+            def (code, out, err) = curl("GET", String.format("http://%s/rest/v2/api/es_catalog/get_mapping?catalog=%s&table=test1", feHost, catalog), null, 10, feUser, fePwd)
             logger.info("Get mapping response: code=" + code + ", out=" + out + ", err=" + err)
             assertTrue(code == 0)
             assertTrue(out.toLowerCase().contains("success"))
@@ -80,7 +81,7 @@ suite("test_es_catalog_http_open_api", "p2,external") {
             assertTrue(out.toLowerCase().contains(catalog))
 
             String body = '{"query":{"match_all":{}},"stored_fields":"_none_","docvalue_fields":["test6"],"sort":["_doc"],"size":4064}';
-            def (code1, out1, err1) = curl("POST", String.format("http://%s/rest/v2/api/es_catalog/search?catalog=%s&table=test1", feHosts[0], catalog), body, 10, feUser, fePwd)
+            def (code1, out1, err1) = curl("POST", String.format("http://%s/rest/v2/api/es_catalog/search?catalog=%s&table=test1", feHost, catalog), body, 10, feUser, fePwd)
             logger.info("Search index response: code=" + code1 + ", out=" + out1 + ", err=" + err1)
             assertTrue(code1 == 0)
             assertTrue(out1.toLowerCase().contains("success"))
@@ -96,7 +97,7 @@ suite("test_es_catalog_http_open_api", "p2,external") {
                     String method = operation == "search" ? "POST" : "GET"
                     String query = operation == "search" ? '{"query":{"match_none":{}}}' : null
                     def (rejectedCode, rejectedOut, rejectedErr) = curl(method,
-                            "http://${feHosts[0]}/rest/v2/api/es_catalog/${operation}?catalog=${catalog}&table=${encodedTable}",
+                            "http://${feHost}/rest/v2/api/es_catalog/${operation}?catalog=${catalog}&table=${encodedTable}",
                             query, 10, feUser, fePwd)
                     assertEquals(0, rejectedCode, rejectedErr)
                     def rejected = new groovy.json.JsonSlurper().parseText(rejectedOut)
@@ -116,7 +117,7 @@ suite("test_es_catalog_http_open_api", "p2,external") {
                         String method = operation == "search" ? "POST" : "GET"
                         String query = operation == "search" ? body : null
                         def (deniedCode, deniedOut, deniedErr) = curl(method,
-                                "http://${feHosts[0]}/rest/v2/api/es_catalog/${operation}?catalog=${catalog}&table=test1",
+                                "http://${feHost}/rest/v2/api/es_catalog/${operation}?catalog=${catalog}&table=test1",
                                 query, 10, "test_es_catalog_http_open_api_user", "Es_http_C123")
                         assertEquals(0, deniedCode, deniedErr)
                         def denied = new groovy.json.JsonSlurper().parseText(deniedOut)
