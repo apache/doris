@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -236,7 +237,7 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
 
         Optional<SqlCacheContext> sqlCacheContext = statementContext.getSqlCacheContext();
         boolean hasDataMask = false;
-        boolean hasSystemVariable = false;
+        boolean hasNonReusablePolicyExpr = false;
         Map<String, String> appliedMasks = null;
         Set<String> policyReferencedCols = null;
         // One question for the whole relation rather than one per column: that is what the contract offers
@@ -285,8 +286,9 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
                 }
                 policyReferencedCols.add(slot.getName().toLowerCase(Locale.ROOT));
                 collectPolicyColumnNames(childOfAlias, policyReferencedCols);
-                if (childOfAlias.containsType(UnboundVariable.class)) {
-                    hasSystemVariable = true;
+                if (childOfAlias.containsType(UnboundVariable.class)
+                        || childOfAlias.containsType(SubqueryExpr.class)) {
+                    hasNonReusablePolicyExpr = true;
                 }
             } else {
                 dataMasks.add(slot);
@@ -313,14 +315,15 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
                     policyReferencedCols = new LinkedHashSet<>();
                 }
                 collectPolicyColumnNames(mergedRowPolicy, policyReferencedCols);
-                if (mergedRowPolicy.containsType(UnboundVariable.class)) {
-                    hasSystemVariable = true;
+                if (mergedRowPolicy.containsType(UnboundVariable.class)
+                        || mergedRowPolicy.containsType(SubqueryExpr.class)) {
+                    hasNonReusablePolicyExpr = true;
                 }
             }
             MTMVPolicySignature appliedDataPolicy = statementContext.getOrCreateAppliedDataPolicy();
             appliedDataPolicy.recordTablePolicy(
                     table, ctlName, dbName, tableName, rowPolicies, appliedMasks, policyReferencedCols);
-            if (hasSystemVariable) {
+            if (hasNonReusablePolicyExpr) {
                 appliedDataPolicy.markNonReusable();
             }
         } else if (statementContext.getMtmvRefreshTargetId() != -1L || statementContext.isForceRecordTmpPlan()) {
