@@ -44,6 +44,7 @@ import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.load.loadv2.LoadStatistic;
 import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureClassifier;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -549,7 +550,7 @@ public class InsertIntoTableCommand extends Command
                         || MTMVPolicySignature.isRewriteDisallowed(actualPolicySig)
                         || !Objects.equals(expectedPolicySig, actualPolicySig)) {
                     throw new IvmException(IvmFailureReason.POLICY_SIGNATURE_MISMATCH,
-                            "Owner data policy changed during refresh for MV " + targetTableIf.getName());
+                            IvmFailureClassifier.POLICY_SIGNATURE_MISMATCH_MSG_PREFIX + targetTableIf.getName());
                 }
             }
             Optional<PhysicalSink<?>> plan = (planner.getPhysicalPlan()

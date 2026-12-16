@@ -483,13 +483,6 @@ public class MTMVTask extends AbstractTask {
                             if (executePartitionBasedRefresh(refreshContext, request, ctx)) {
                                 return;
                             }
-                        } catch (Exception e) {
-                            if (attempts.contains(RefreshAttemptType.COMPLETE) && isPolicyMismatchFailure(e)) {
-                                LOG.warn("Owner data policy changed during partition refresh for mv={}, taskId={}. "
-                                        + "Escalating to COMPLETE refresh.", mtmv.getName(), getTaskId());
-                                break;
-                            }
-                            throw e;
                         } finally {
                             // Record rebuilt partitions only for the row-level agg fallback route
                             // (which previously reported via COMPLETE), preserving existing
@@ -991,10 +984,8 @@ public class MTMVTask extends AbstractTask {
                 // or a mid-refresh owner policy drift. All require a whole-MV rebuild. Other failures
                 // still fail the attempt.
                 String detail = Util.getRootCauseMessage(e);
-                Optional<IvmFailureReason> reason = isPolicyMismatchFailure(e)
-                        ? Optional.of(IvmFailureReason.POLICY_SIGNATURE_MISMATCH)
-                        : IvmFailureClassifier.classifyExecutionFailure(detail)
-                                .filter(IvmFailureReason::requiresCompleteRefresh);
+                Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(e)
+                        .filter(IvmFailureReason::requiresCompleteRefresh);
                 if (reason.isEmpty()) {
                     throw e;
                 }
@@ -1486,10 +1477,8 @@ public class MTMVTask extends AbstractTask {
                     partitionPlan.partitions);
             return true;
         } catch (JobException e) {
-            Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(
-                    Util.getRootCauseMessage(e))
-                    .filter(candidate -> candidate == IvmFailureReason.PLAN_SIGNATURE_MISMATCH
-                            || candidate == IvmFailureReason.CHANGELOG_BROKEN);
+            Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(e)
+                    .filter(IvmFailureReason::requiresCompleteRefresh);
             if (reason.isEmpty()) {
                 throw e;
             }
@@ -1498,9 +1487,11 @@ public class MTMVTask extends AbstractTask {
                 failureStage = reasonName;
                 throw e;
             }
-            ivmFallbackReason = reasonName;
-            fallingBack = true;
-            LOG.warn("IVM partition refresh fell back for mv={}, reason={}, taskId={}. "
+            if (mtmv.isIvm()) {
+                ivmFallbackReason = reasonName;
+                fallingBack = true;
+            }
+            LOG.warn("Partition refresh fell back for mv={}, reason={}, taskId={}. "
                     + "Continuing with COMPLETE refresh.",
                     mtmv.getName(), reasonName, getTaskId());
             return false;
@@ -2002,19 +1993,6 @@ public class MTMVTask extends AbstractTask {
         // the session's group, which the user never chose for it.
         ComputeGroupBindingUtil.checkComputeGroupBeforeTask(ctx.getCurrentUserIdentity(),
                 declaredComputeGroup.orElse(null));
-    }
-
-    private static boolean isPolicyMismatchFailure(Throwable throwable) {
-        Throwable cur = throwable;
-        while (cur != null) {
-            if (cur instanceof org.apache.doris.mtmv.ivm.IvmException
-                    && ((org.apache.doris.mtmv.ivm.IvmException) cur).getFailureReason()
-                            == IvmFailureReason.POLICY_SIGNATURE_MISMATCH) {
-                return true;
-            }
-            cur = cur.getCause();
-        }
-        return false;
     }
 
     private void resetAppliedPolicyObservation() {
