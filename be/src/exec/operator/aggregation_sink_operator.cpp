@@ -901,6 +901,25 @@ Status AggSinkOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {
     return Status::OK();
 }
 
+LargeBlockInput AggSinkOperatorX::large_block_input() const {
+    // Only _execute_without_key uses a single state and passes block->rows() directly
+    // to add_batch_single_place. Grouping, merging and evaluating arguments such as
+    // COUNT(f(x)) can all allocate temporary storage proportional to the input.
+    if (!_probe_expr_ctxs.empty() || _is_merge || _aggregate_evaluators.size() != 1) {
+        return LargeBlockInput::DISABLED;
+    }
+    const auto* evaluator = _aggregate_evaluators.front();
+    if (!evaluator->supports_large_batch_single_place()) {
+        return LargeBlockInput::DISABLED;
+    }
+    const auto& args = evaluator->input_exprs_ctxs();
+    if (args.empty()) {
+        return LargeBlockInput::ROW_COUNT_ONLY;
+    }
+    return args.size() == 1 && args.front()->root()->is_slot_ref() ? LargeBlockInput::DIRECT_COLUMN
+                                                                   : LargeBlockInput::DISABLED;
+}
+
 Status AggSinkOperatorX::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(DataSinkOperatorX<AggSinkLocalState>::prepare(state));
 

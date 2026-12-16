@@ -52,3 +52,17 @@ b	1
 -- !split --
 10001	10001	50005000	0	10000
 
+-- !large_count_rows --
+65537
+
+-- !large_count_column --
+65536
+
+-- !large_expression --
+65535
+
+-- !large_grouped --
+\N	1
+0	32768
+1	32768
+

@@ -101,6 +101,8 @@ private:
     RuntimeProfile::Counter* _filter_timer = nullptr;
     RuntimeProfile::Counter* _zero_copy_blocks = nullptr;
     RuntimeProfile::Counter* _zero_copy_rows = nullptr;
+    RuntimeProfile::Counter* _large_zero_copy_blocks = nullptr;
+    RuntimeProfile::Counter* _large_zero_copy_rows = nullptr;
 };
 
 class TableFunctionOperatorX MOCK_REMOVE(final)

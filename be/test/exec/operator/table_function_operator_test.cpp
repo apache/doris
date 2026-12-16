@@ -33,8 +33,11 @@
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
+#include "exec/operator/aggregation_sink_operator.h"
 #include "exec/operator/operator_helper.h"
+#include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/function/array/function_array_utils.h"
+#include "exprs/vectorized_agg_fn.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
@@ -1607,6 +1610,108 @@ TEST_F(UnnestTest, skip_hidden_elements_of_null_arrays) {
     EXPECT_TRUE(eos);
     EXPECT_EQ(0, result.rows());
     EXPECT_EQ(0, op->get_local_state(runtime_state.get())._zero_copy_blocks->value());
+}
+
+TEST_F(UnnestTest, only_direct_update_count_accepts_large_input) {
+    AggFnEvaluator count(false, true, false);
+    count._function = std::make_shared<AggregateFunctionCount>(DataTypes {});
+    auto sink = std::make_shared<AggSinkOperatorX>();
+    sink->_is_merge = false;
+    sink->_aggregate_evaluators = {&count};
+    EXPECT_EQ(LargeBlockInput::ROW_COUNT_ONLY, sink->large_block_input());
+
+    const auto type = make_nullable(std::make_shared<DataTypeInt32>());
+    count._function = std::make_shared<AggregateFunctionCountNotNullUnary>(DataTypes {type});
+    count._input_exprs_ctxs = MockSlotRef::create_mock_contexts(0, type);
+    EXPECT_EQ(LargeBlockInput::DIRECT_COLUMN, sink->large_block_input());
+    sink->_probe_expr_ctxs = count._input_exprs_ctxs;
+    EXPECT_EQ(LargeBlockInput::DISABLED, sink->large_block_input());
+    sink->_probe_expr_ctxs.clear();
+    sink->_is_merge = true;
+    EXPECT_EQ(LargeBlockInput::DISABLED, sink->large_block_input());
+    sink->_is_merge = false;
+    sink->_aggregate_evaluators.push_back(&count);
+    EXPECT_EQ(LargeBlockInput::DISABLED, sink->large_block_input());
+    sink->_aggregate_evaluators.pop_back();
+    count._input_exprs_ctxs = {MockLiteral::create<DataTypeInt32>(1)};
+    EXPECT_EQ(LargeBlockInput::DISABLED, sink->large_block_input());
+}
+
+TEST_F(UnnestTest, large_column_is_shared_only_with_a_capable_sink) {
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op));
+    op->configure_large_block_output(LargeBlockInput::DIRECT_COLUMN);
+    runtime_state->_batch_size = 2;
+    auto& state = op->get_local_state(runtime_state.get());
+    Block result;
+    bool eos = false;
+    auto values = ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 0, 4}, {0, 0, 1, 0});
+    ASSERT_NO_FATAL_FAILURE(push_arrays(*op, values, {2, 4}, {0, 0}, false));
+    ASSERT_TRUE(op->pull(runtime_state.get(), &result, &eos).ok());
+    EXPECT_FALSE(eos);
+    ASSERT_EQ(4, result.rows());
+    EXPECT_EQ(values.get(), result.get_by_position(0).column.get());
+    EXPECT_TRUE(result.get_by_position(0).column->is_null_at(2));
+    EXPECT_TRUE(op->need_more_input_data(runtime_state.get()));
+
+    // Reusing the block must neither mutate the borrowed column nor count a
+    // batch-sized column as another large block.
+    result.clear_column_data();
+    auto next = ColumnHelper::create_nullable_column<DataTypeInt32>({5, 6}, {0, 0});
+    ASSERT_NO_FATAL_FAILURE(push_arrays(*op, next, {2}, {0}, true));
+    ASSERT_TRUE(op->pull(runtime_state.get(), &result, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_EQ(next.get(), result.get_by_position(0).column.get());
+    EXPECT_EQ(4, values->size());
+    EXPECT_EQ(2, state._zero_copy_blocks->value());
+    EXPECT_EQ(1, state._large_zero_copy_blocks->value());
+    EXPECT_EQ(4, state._large_zero_copy_rows->value());
+}
+
+TEST_F(UnnestTest, large_column_row_budget) {
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op));
+    op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
+    runtime_state->_batch_size = 8192;
+    constexpr size_t max_rows = 2 * 1024 * 1024;
+    for (size_t rows : {max_rows, max_rows + 1}) {
+        ColumnPtr values =
+                ColumnNullable::create(ColumnInt32::create(rows, 42), ColumnUInt8::create(rows, 0));
+        ASSERT_NO_FATAL_FAILURE(push_arrays(*op, values, {rows}, {0}, false));
+        Block result;
+        bool eos = false;
+        ASSERT_TRUE(op->pull(runtime_state.get(), &result, &eos).ok());
+        EXPECT_FALSE(eos);
+        if (rows == max_rows) {
+            EXPECT_EQ(values.get(), result.get_by_position(0).column.get());
+            EXPECT_EQ(rows, result.rows());
+        } else {
+            EXPECT_EQ(8192, result.rows());
+            EXPECT_FALSE(op->need_more_input_data(runtime_state.get()));
+        }
+    }
+    EXPECT_EQ(1, op->get_local_state(runtime_state.get())._large_zero_copy_blocks->value());
+}
+
+TEST_F(UnnestTest, large_column_requires_safe_projection_and_no_limit) {
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op, 2));
+    op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
+    EXPECT_EQ(LargeBlockInput::DISABLED, op->_large_block_output);
+    op->_limit = -1;
+    auto& projection = op->set_projection_for_test(RowDescriptor {});
+    projection.projections = {MockLiteral::create<DataTypeInt32>(1)};
+    op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
+    EXPECT_EQ(LargeBlockInput::DISABLED, op->_large_block_output);
+    projection.projections = {MockLiteral::create<DataTypeInt8>(1)};
+    op->configure_large_block_output(LargeBlockInput::DIRECT_COLUMN);
+    EXPECT_EQ(LargeBlockInput::DISABLED, op->_large_block_output);
+    projection.intermediate_projections = {projection.projections};
+    op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
+    EXPECT_EQ(LargeBlockInput::DISABLED, op->_large_block_output);
+    projection.intermediate_projections.clear();
+    op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
+    EXPECT_EQ(LargeBlockInput::ROW_COUNT_ONLY, op->_large_block_output);
 }
 
 TEST_F(UnnestTest, oversized_array_keeps_copying_until_last_batch) {

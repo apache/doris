@@ -127,6 +127,9 @@ public:
     }
     // Whether the inline UInt64 count path can replace this aggregate function.
     bool is_simple_count() const;
+    bool supports_large_batch_single_place() const {
+        return _function->supports_large_batch_single_place();
+    }
     bool supports_streaming_agg_run_serialization() const {
         return _function->supports_streaming_agg_run_serialization();
     }

@@ -572,6 +572,10 @@ protected:
     SharedStateType* _shared_state = nullptr;
 };
 
+// The final operator may offer a larger block only to its immediate sink. A sink that
+// evaluates expressions or forwards rows to another pipeline keeps the default.
+enum class LargeBlockInput { DISABLED, ROW_COUNT_ONLY, DIRECT_COLUMN };
+
 class DataSinkOperatorXBase : public OperatorBase {
 public:
     DataSinkOperatorXBase(const int operator_id, const int node_id, const int dest_id)
@@ -590,6 +594,8 @@ public:
 #endif
 
     ~DataSinkOperatorXBase() override = default;
+
+    virtual LargeBlockInput large_block_input() const { return LargeBlockInput::DISABLED; }
 
     // For agg/sort/join sink.
     virtual Status init(const TPlanNode& tnode, RuntimeState* state);
@@ -961,6 +967,9 @@ public:
                                 : operator_row_desc_before_projection();
     }
 
+    // Called once after both endpoints have been prepared, before tasks start.
+    void configure_large_block_output(LargeBlockInput input);
+
     [[nodiscard]] bool has_projection() const { return _projection.has_value(); }
 
     [[nodiscard]] bool has_intermediate_projection() const {
@@ -1013,6 +1022,8 @@ protected:
     const TBackendResourceProfile _resource_profile;
 
     int64_t _limit; // -1: no limit
+
+    LargeBlockInput _large_block_output = LargeBlockInput::DISABLED;
 
     uint32_t _debug_point_count = 0;
     std::atomic_uint32_t _bytes_per_row = 0;

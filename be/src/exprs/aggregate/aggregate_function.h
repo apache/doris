@@ -373,6 +373,10 @@ public:
 
     virtual bool is_simple_count() const { return false; }
 
+    // Opt in only for the single-place update that consumes a complete input column
+    // without batch-sized scratch space. Wrappers have to opt in independently.
+    virtual bool supports_large_batch_single_place() const { return false; }
+
     /**
     * Executes the aggregate function in incremental mode.
     * This is a virtual function that should be overridden by aggregate functions supporting incremental calculation.

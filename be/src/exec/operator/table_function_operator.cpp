@@ -57,6 +57,8 @@ Status TableFunctionLocalState::init(RuntimeState* state, LocalStateInfo& info) 
     _filter_timer = ADD_TIMER(custom_profile(), "FilterTime");
     _zero_copy_blocks = ADD_COUNTER(custom_profile(), "ZeroCopyBlocks", TUnit::UNIT);
     _zero_copy_rows = ADD_COUNTER(custom_profile(), "ZeroCopyRows", TUnit::UNIT);
+    _large_zero_copy_blocks = ADD_COUNTER(custom_profile(), "LargeZeroCopyBlocks", TUnit::UNIT);
+    _large_zero_copy_rows = ADD_COUNTER(custom_profile(), "LargeZeroCopyRows", TUnit::UNIT);
     return Status::OK();
 }
 
@@ -262,9 +264,19 @@ bool TableFunctionLocalState::_can_share_elements(RuntimeState* state, size_t vi
     }
 
     const auto& elements = _block_fast_path_ctx.array_col->get_data_ptr();
-    if (visible_rows == 0 || visible_rows > cast_set<size_t>(state->batch_size()) ||
-        visible_rows != elements->size()) {
+    if (visible_rows == 0 || visible_rows != elements->size()) {
         return false;
+    }
+    if (visible_rows > cast_set<size_t>(state->batch_size())) {
+        // 1,356 arrays of 1,234 nullable INTs occupy about 8 MiB, but would require
+        // 206 pulls at batch_size=8160. Share the whole column only across a negotiated
+        // edge. Bound both work per pull and retained data for variable-width elements.
+        constexpr size_t max_rows = 2 * 1024 * 1024;
+        constexpr size_t max_bytes = 16 * 1024 * 1024;
+        if (p._large_block_output == LargeBlockInput::DISABLED || visible_rows > max_rows ||
+            elements->byte_size() > max_bytes) {
+            return false;
+        }
     }
 
     // Exclude conversions (e.g. VARIANT to ARRAY) and changes in element nullability.
@@ -523,6 +535,10 @@ Status TableFunctionLocalState::get_expanded_block(RuntimeState* state, Block* o
             }
             COUNTER_UPDATE(_zero_copy_blocks, 1);
             COUNTER_UPDATE(_zero_copy_rows, elements->size());
+            if (elements->size() > cast_set<size_t>(state->batch_size())) {
+                COUNTER_UPDATE(_large_zero_copy_blocks, 1);
+                COUNTER_UPDATE(_large_zero_copy_rows, elements->size());
+            }
             _finish_child_block();
             *eos = _child_eos;
             return Status::OK();

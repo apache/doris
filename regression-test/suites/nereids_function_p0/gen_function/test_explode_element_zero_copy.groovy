@@ -64,4 +64,25 @@ suite("test_explode_element_zero_copy", "unnest") {
         SELECT /*+ SET_VAR(batch_size=1024) */ count(*), count(x), sum(x), min(x), max(x)
         FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 6
     """
+
+    // A single update COUNT can consume the entire column. COUNT(x) must still
+    // skip the NULL at the end, even though it falls in a different normal batch.
+    sql "INSERT INTO tf_element_zero_copy VALUES (7, array_concat(array_range(0, 65536), [NULL]), NULL)"
+    qt_large_count_rows """
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(*)
+        FROM tf_element_zero_copy t LATERAL VIEW explode(t.a) u AS x WHERE id = 7
+    """
+    qt_large_count_column """
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(x)
+        FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7
+    """
+    // The sink needs per-row work for a computed argument or a grouping key.
+    qt_large_expression """
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(nullif(x, 1024))
+        FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7
+    """
+    order_qt_large_grouped """
+        SELECT /*+ SET_VAR(batch_size=1024) */ x % 2, count(*)
+        FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7 GROUP BY x % 2
+    """
 }

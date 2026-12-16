@@ -20,6 +20,7 @@
 #include <algorithm>
 
 #include "common/status.h"
+#include "core/data_type/primitive_type.h"
 #include "exec/common/util.hpp"
 #include "exec/exchange/local_exchange_sink_operator.h"
 #include "exec/exchange/local_exchange_source_operator.h"
@@ -319,6 +320,27 @@ Status PipelineXLocalStateBase::filter_block(const VExprContextSPtrs& expr_conte
 bool PipelineXLocalStateBase::is_blockable() const {
     return std::any_of(_projections.begin(), _projections.end(),
                        [&](VExprContextSPtr expr) -> bool { return expr->is_blockable(); });
+}
+
+void OperatorXBase::configure_large_block_output(LargeBlockInput input) {
+    if (input == LargeBlockInput::DISABLED || _limit != -1 || has_intermediate_projection()) {
+        return;
+    }
+    if (has_projection()) {
+        // The projection runs before the sink. Even COUNT(*) cannot make arbitrary
+        // projections safe: materializing a 4 KiB string for 2M rows exceeds 4 GiB.
+        if (_projection->projections.size() != 1) {
+            return;
+        }
+        const auto& expr = _projection->projections.front()->root();
+        const bool count_literal = input == LargeBlockInput::ROW_COUNT_ONLY && expr->is_literal() &&
+                                   expr->data_type()->get_primitive_type() == TYPE_TINYINT &&
+                                   !expr->is_nullable();
+        if (!expr->is_slot_ref() && !count_literal) {
+            return;
+        }
+    }
+    _large_block_output = input;
 }
 
 Status OperatorXBase::do_projections(RuntimeState* state, Block* origin_block,
