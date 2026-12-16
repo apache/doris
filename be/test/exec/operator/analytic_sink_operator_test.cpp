@@ -514,6 +514,7 @@ TEST_F(AnalyticSinkOperatorTest, VariantDistinctSharesFrameStorage) {
         EXPECT_LE(arena.size(), 64 * 1024 * 1024);
         sink_local_state->_reset_agg_status();
         EXPECT_EQ(arena.used_size(), 0);
+        EXPECT_EQ(arena.size(), 0);
     }
     EXPECT_TRUE(sink_local_state->close(state.get(), Status::OK()).ok());
     EXPECT_TRUE(source_local_state->close(state.get()).ok());
