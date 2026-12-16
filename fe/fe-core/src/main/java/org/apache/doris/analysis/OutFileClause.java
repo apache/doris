@@ -41,6 +41,7 @@ import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.datasource.storage.S3ResourceCompat;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.properties.HadoopClientOptions;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileFormatType;
@@ -683,44 +684,12 @@ public class OutFileClause {
         } catch (RuntimeException e) {
             throw new AnalysisException("Invalid outfile path: " + filePath + ", " + e.getMessage(), e);
         }
-        /*
-         * Note on HDFS export behavior and URI handling:
-         *
-         * 1. Currently, URI extraction from user input supports case-insensitive key matching
-         *    (e.g., "URI", "Uri", "uRI", etc.), to tolerate non-standard input from users.
-         *
-         * 2. In OUTFILE scenarios, if FE  fails to pass 'fs.defaultFS' to the BE ,
-         *    it may lead to data export failure *without* triggering an actual error (appears as success),
-         *    which is misleading and can cause silent data loss or inconsistencies.
-         *
-         * 3. As a temporary safeguard, the following logic forcibly extracts the default FS from the provided
-         *    file path and injects it into the broker descriptor config:
-         *
-         *      if (brokerDesc.getStorageType() == HDFS) {
-         *          extract default FS from file path
-         *          and put into BE config as 'fs.defaultFS'
-         *      }
-         *
-         * 4. Long-term solution: We should define and enforce a consistent parameter specification
-         *    across all user-facing entry points (including FE input validation, broker desc normalization, etc.),
-         *    to prevent missing critical configs like 'fs.defaultFS'.
-         *
-         * 5. Suggested improvements:
-         *    - Normalize all parameter keys (e.g., to lowercase)
-         *    - Centralize HDFS URI parsing logic
-         *    - Add validation in FE to reject incomplete or malformed configs
-         */
-        if (null != brokerDesc.getStorageType() && (brokerDesc.getStorageType()
-                .equals(StorageBackend.StorageType.HDFS)
-                || brokerDesc.getStorageType().equals(StorageBackend.StorageType.JFS))) {
-            String defaultFs = extractDefaultFsFromPath(filePath);
-            if (!Strings.isNullOrEmpty(defaultFs)) {
-                // getBackendConfigProperties() returns a defensive copy, so inject fs.defaultFS
-                // into the source properties and rebuild the descriptor.
-                // "fs.defaultFS" is the exact literal of the legacy HdfsProperties.HDFS_DEFAULT_FS_NAME.
-                copiedProps.put("fs.defaultFS", defaultFs);
-                brokerDesc = new BrokerDesc(brokerName, copiedProps);
-            }
+        // The BE writer needs the filesystem root even when the user only specifies the output path.
+        if (brokerDesc.getStorageType() == StorageBackend.StorageType.HDFS
+                || brokerDesc.getStorageType() == StorageBackend.StorageType.JFS) {
+            // Rebind the source properties because getBackendConfigProperties() returns a copy.
+            copiedProps.put("fs.defaultFS", HadoopClientOptions.defaultFsFromUri(URI.create(filePath)));
+            brokerDesc = new BrokerDesc(brokerName, copiedProps);
         }
     }
 
@@ -881,14 +850,5 @@ public class OutFileClause {
             sinkOptions.setOrcSchema(serializeOrcSchema());
         }
         return sinkOptions;
-    }
-
-    /** Direct copy of the legacy {@code HdfsPropertiesUtils.extractDefaultFsFromPath} pure function. */
-    private static String extractDefaultFsFromPath(String filePath) {
-        if (StringUtils.isBlank(filePath)) {
-            return null;
-        }
-        URI uri = URI.create(filePath);
-        return uri.getScheme() + "://" + uri.getAuthority();
     }
 }

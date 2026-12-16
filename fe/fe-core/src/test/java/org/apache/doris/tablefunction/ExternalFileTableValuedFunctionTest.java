@@ -388,8 +388,6 @@ public class ExternalFileTableValuedFunctionTest {
         Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(env.getResourceMgr().getResource(resourceName).getCopiedProperties())
                 .thenReturn(Maps.newHashMap(resource));
-        Mockito.when(env.getAccessManager().checkResourcePriv(context, resourceName, PrivPredicate.USAGE))
-                .thenReturn(true);
 
         boolean previousRunningUnitTest = FeConstants.runningUnitTest;
         FeConstants.runningUnitTest = true;
@@ -397,8 +395,16 @@ public class ExternalFileTableValuedFunctionTest {
                 MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
             mockedContext.when(ConnectContext::get).thenReturn(context);
-            HdfsTableValuedFunction tvf = new HdfsTableValuedFunction(Map.of(
-                    "resource", resourceName, "uri", path, "format", "csv", selector, "other_table"));
+            StatementContext statement = new StatementContext(0);
+            Mockito.when(context.getStatementContext()).thenReturn(statement);
+            boolean previous = statement.exchangeViewPrivilegeBoundary(true);
+            HdfsTableValuedFunction tvf;
+            try {
+                tvf = new HdfsTableValuedFunction(Map.of(
+                        "resource", resourceName, "uri", path, "format", "csv", selector, "other_table"));
+            } finally {
+                statement.exchangeViewPrivilegeBoundary(previous);
+            }
 
             Assertions.assertEquals(path, tvf.getFilePath());
             Assertions.assertEquals(implementation, tvf.getBackendConnectProperties().get("fs.hdfs.impl"));
@@ -407,6 +413,9 @@ public class ExternalFileTableValuedFunctionTest {
             Assertions.assertEquals("false", tvf.getBackendConnectProperties().get("fs.viewfs.mount.links.as.symlinks"));
             Assertions.assertEquals("warehouse", tvf.getBackendConnectProperties().get(selector));
             Assertions.assertEquals("hdfs://nn/warehouse", tvf.getBackendConnectProperties().get(mount));
+            // Direct access outside the view still requires USAGE.
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> tvf.checkAuth(context));
             Mockito.verify(env.getAccessManager()).checkResourcePriv(context, resourceName, PrivPredicate.USAGE);
         } finally {
             FeConstants.runningUnitTest = previousRunningUnitTest;

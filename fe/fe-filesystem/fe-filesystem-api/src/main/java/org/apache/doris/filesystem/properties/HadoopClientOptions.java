@@ -166,6 +166,14 @@ public final class HadoopClientOptions {
         return result;
     }
 
+    /** An authority-less ViewFS path selects the default mount table. */
+    public static String defaultFsFromUri(URI uri) {
+        if ("viewfs".equalsIgnoreCase(uri.getScheme()) && uri.getAuthority() == null) {
+            return "viewfs:///";
+        }
+        return uri.getScheme() + "://" + uri.getAuthority();
+    }
+
     public static boolean isRemoteHadoopUri(String location) {
         return remoteUri(location, REMOTE_SCHEMES) != null;
     }
