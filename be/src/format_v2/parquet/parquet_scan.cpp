@@ -63,6 +63,23 @@ namespace doris::format::parquet {
 
 namespace detail {
 
+void AdaptivePredicateStats::record_sample(double cost_per_row, uint16_t input_rows,
+                                           uint16_t output_rows, int64_t batch_rows) {
+    const double survival = static_cast<double>(output_rows) / std::max<uint16_t>(input_rows, 1);
+    const auto smooth = [](double previous, double current) {
+        constexpr double alpha = 0.25;
+        return alpha * current + (1 - alpha) * previous;
+    };
+    cost_per_input_row_ns =
+            samples == 0 ? cost_per_row : smooth(cost_per_input_row_ns, cost_per_row);
+    survival_ratio = samples == 0 ? survival : smooth(survival_ratio, survival);
+    if (input_rows != 0 && std::cmp_equal(input_rows, batch_rows)) {
+        full_input_survival_ratio =
+                full_input_survival_ratio ? smooth(*full_input_survival_ratio, survival) : survival;
+    }
+    ++samples;
+}
+
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats, bool dictionary_only) {
@@ -83,10 +100,12 @@ std::vector<size_t> order_adaptive_predicates(
     // Even skipped dictionary IDs need validation. Charging that fixed cost to the few
     // remaining rows can hide a predicate that would enable sparse decoding downstream.
     if (dictionary_only && ordered.size() > 1) {
-        const auto best = std::ranges::min_element(
-                ordered, {}, [&](size_t position) { return stats.at(position).survival_ratio; });
+        const auto full_survival = [&](size_t position) {
+            return stats.at(position).full_input_survival_ratio.value_or(1.0);
+        };
+        const auto best = std::ranges::min_element(ordered, {}, full_survival);
         if (best != ordered.begin() &&
-            stats.at(*best).survival_ratio <= 1.0 / native::SPARSE_DICTIONARY_RATIO) {
+            full_survival(*best) <= 1.0 / native::SPARSE_DICTIONARY_RATIO) {
             std::rotate(ordered.begin(), best, best + 1);
         }
     }
@@ -1449,10 +1468,31 @@ const detail::PredicateConjunctSchedule& ParquetScanScheduler::predicate_conjunc
     return _predicate_schedule;
 }
 
+std::vector<size_t> ParquetScanScheduler::ordered_single_column_predicates(
+        const format::FileScanRequest& request) {
+    // Prefetch and execution must start with the same column. Preserve request order
+    // while the adaptive cost model is cold, regardless of hash map iteration order.
+    auto& positions = _ordered_predicate_positions_scratch;
+    positions.clear();
+    for (size_t position : _predicate_positions_scratch) {
+        if (_predicate_schedule.single_column_conjuncts.contains(position)) {
+            positions.push_back(position);
+        }
+    }
+    const bool dictionary_only =
+            positions.size() > 1 && std::ranges::all_of(positions, [&](size_t position) {
+                const auto idx = _predicate_indices_by_position_scratch.at(position);
+                const auto fid = request.predicate_columns[idx].column_id();
+                const auto it = _current_dictionary_residual_conjuncts.find(fid);
+                return it != _current_dictionary_residual_conjuncts.end() && it->second.empty();
+            });
+    return detail::order_adaptive_predicates(positions, _predicate_runtime_stats, dictionary_only);
+}
+
 std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_prefetch_columns(
         const format::FileScanRequest& request,
         const std::vector<format::LocalColumnIndex>& physical_predicate_columns) {
-    std::vector<size_t> positions;
+    std::vector<size_t> ordered;
     std::unordered_map<size_t, const format::LocalColumnIndex*> columns_by_position;
     columns_by_position.reserve(physical_predicate_columns.size());
     for (const auto& column : physical_predicate_columns) {
@@ -1462,32 +1502,16 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
         columns_by_position.emplace(position, &column);
     }
     const auto& schedule = predicate_conjunct_schedule(request);
-    if (!schedule.supports_lazy_materialization) {
-        positions.reserve(request.predicate_columns.size());
-        for (const auto& column : request.predicate_columns) {
-            positions.push_back(request.local_positions.at(column.column_id()).value());
-        }
-    } else if (!schedule.single_column_conjuncts.empty()) {
-        positions.reserve(schedule.single_column_conjuncts.size());
-        for (const auto& column : request.predicate_columns) {
-            const size_t position = request.local_positions.at(column.column_id()).value();
-            if (schedule.single_column_conjuncts.contains(position)) {
-                // Cold adaptive statistics intentionally preserve request order; iterating the
-                // hash map here would make the first decoded predicate depend on bucket layout.
-                positions.push_back(position);
-            }
-        }
-    } else if (!schedule.remaining_stages.empty()) {
-        // Match execution's first reachable stage. Warming columns owned only by later residuals
-        // would turn lazy decode into eager remote IO before an earlier conjunct can reject rows.
-        positions = schedule.remaining_stages.front().required_positions;
+    if (schedule.supports_lazy_materialization && !schedule.single_column_conjuncts.empty()) {
+        ordered = ordered_single_column_predicates(request);
     } else {
-        positions.reserve(request.predicate_columns.size());
-        for (const auto& column : request.predicate_columns) {
-            positions.push_back(request.local_positions.at(column.column_id()).value());
-        }
+        // Only warm the first reachable stage when residuals own all predicates.
+        const auto& positions =
+                schedule.supports_lazy_materialization && !schedule.remaining_stages.empty()
+                        ? schedule.remaining_stages.front().required_positions
+                        : _predicate_positions_scratch;
+        ordered = detail::order_adaptive_predicates(positions, _predicate_runtime_stats);
     }
-    auto ordered = detail::order_adaptive_predicates(positions, _predicate_runtime_stats);
     ordered = detail::adaptive_prefetch_prefix(ordered, _predicate_runtime_stats, 0.25);
     std::vector<format::LocalColumnIndex> result;
     result.reserve(ordered.size());
@@ -2855,27 +2879,7 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         // Single-column conjuncts can be evaluated immediately after their column is read. Once
         // selection shrinks, later predicate columns use ParquetColumnReader::select() so the
         // reader skips rows already rejected by earlier predicates instead of materializing them.
-        _ordered_predicate_positions_scratch.clear();
-        _ordered_predicate_positions_scratch.reserve(schedule.single_column_conjuncts.size());
-        for (const auto& column : request.predicate_columns) {
-            const size_t position = request.local_positions.at(column.column_id()).value();
-            if (schedule.single_column_conjuncts.contains(position)) {
-                // The request order is the stable cold-start policy until measured costs can
-                // reorder predicates; unordered-map iteration can defeat an early selective filter.
-                _ordered_predicate_positions_scratch.push_back(position);
-            }
-        }
-        const auto& positions = _ordered_predicate_positions_scratch;
-        const bool dictionary_only =
-                positions.size() > 1 && std::ranges::all_of(positions, [&](size_t position) {
-                    const auto idx = _predicate_indices_by_position_scratch.at(position);
-                    const auto fid = request.predicate_columns[idx].column_id();
-                    const auto it = _current_dictionary_residual_conjuncts.find(fid);
-                    return it != _current_dictionary_residual_conjuncts.end() && it->second.empty();
-                });
-        _ordered_predicate_positions_scratch = detail::order_adaptive_predicates(
-                positions, _predicate_runtime_stats, dictionary_only);
-        const auto& ordered_positions = _ordered_predicate_positions_scratch;
+        const auto ordered_positions = ordered_single_column_predicates(request);
         for (size_t order_idx = 0; order_idx < ordered_positions.size(); ++order_idx) {
             const size_t position = ordered_positions[order_idx];
             const size_t idx = _predicate_indices_by_position_scratch.at(position);
@@ -2917,20 +2921,7 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
             if (sample) {
                 const double cost_per_row = static_cast<double>(MonotonicNanos() - start_ns) /
                                             std::max<uint16_t>(rows_before, 1);
-                const double survival =
-                        static_cast<double>(*selected_rows) / std::max<uint16_t>(rows_before, 1);
-                constexpr double ADAPTIVE_ALPHA = 0.25;
-                if (stats.samples == 0) {
-                    stats.cost_per_input_row_ns = cost_per_row;
-                    stats.survival_ratio = survival;
-                } else {
-                    stats.cost_per_input_row_ns =
-                            ADAPTIVE_ALPHA * cost_per_row +
-                            (1 - ADAPTIVE_ALPHA) * stats.cost_per_input_row_ns;
-                    stats.survival_ratio =
-                            ADAPTIVE_ALPHA * survival + (1 - ADAPTIVE_ALPHA) * stats.survival_ratio;
-                }
-                ++stats.samples;
+                stats.record_sample(cost_per_row, rows_before, *selected_rows, batch_rows);
             }
             if (*selected_rows != 0) {
                 continue;

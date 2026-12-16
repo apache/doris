@@ -78,6 +78,12 @@ struct AdaptivePredicateStats {
     double cost_per_input_row_ns = 0;
     double survival_ratio = 1;
     size_t samples = 0;
+    // A later predicate can be selective only among survivors of a correlated filter.
+    // Only observations on the entire batch predict its selectivity in first position.
+    std::optional<double> full_input_survival_ratio = std::nullopt;
+
+    void record_sample(double cost_per_row, uint16_t input_rows, uint16_t output_rows,
+                       int64_t batch_rows);
 };
 
 struct ParquetAdaptiveSnapshot {
@@ -295,6 +301,7 @@ private:
     bool finish_current_reader_batch_profiles();
     const detail::PredicateConjunctSchedule& predicate_conjunct_schedule(
             const format::FileScanRequest& request);
+    std::vector<size_t> ordered_single_column_predicates(const format::FileScanRequest& request);
     std::vector<format::LocalColumnIndex> adaptive_predicate_prefetch_columns(
             const format::FileScanRequest& request,
             const std::vector<format::LocalColumnIndex>& physical_predicate_columns);
