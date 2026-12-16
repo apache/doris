@@ -76,6 +76,28 @@ suite("test_jdbc_query_mysql", "p0,external,mysql,external_docker,external_docke
                 assertEquals("*XXX", details[0][2])
                 assertEquals(jdbcResourceMysql57, details[0][6])
             }
+            // Disable client-side fallback so metadata is checked before the server executes DESC.
+            def prepareUrl = getServerPrepareJdbcUrl(context.config.jdbcUrl, db, false) +
+                    "&emulateUnsupportedPstmts=false"
+            connect(reader, "", prepareUrl) {
+                def names = ["JdbcUrl", "User", "Password", "DriverClass", "DriverUrl",
+                             "Table", "Resource", "TableType"]
+                def checkColumns = { meta ->
+                    assertEquals(names.size(), meta.getColumnCount())
+                    assertEquals(names, (1..names.size()).collect { meta.getColumnLabel(it) })
+                }
+                prepareStatement("DESC ${probe} ALL").withCloseable { stmt ->
+                    checkColumns(stmt.getMetaData())
+                    2.times {
+                        stmt.executeQuery().withCloseable { result ->
+                            checkColumns(result.getMetaData())
+                            assertTrue(result.next())
+                            assertEquals(jdbcResourceMysql57, result.getString("Resource"))
+                            assertFalse(result.next())
+                        }
+                    }
+                }
+            }
         } finally {
             sql "DROP TABLE IF EXISTS ${probe}"
             sql "DROP USER IF EXISTS '${reader}'"

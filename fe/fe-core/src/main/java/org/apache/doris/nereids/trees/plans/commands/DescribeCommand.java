@@ -97,8 +97,6 @@ public class DescribeCommand extends ShowCommand {
     private TableValuedFunctionRefInfo tableValuedFunctionRefInfo;
     private boolean isTableValuedFunction;
 
-    private List<List<String>> rows = new LinkedList<List<String>>();
-
     public DescribeCommand(TableNameInfo dbTableName, boolean isAllTables, PartitionNamesInfo partitionNames) {
         super(PlanType.DESCRIBE);
         this.dbTableName = dbTableName;
@@ -194,6 +192,34 @@ public class DescribeCommand extends ShowCommand {
         return allMetaData == null ? getMysqlMetaData() : allMetaData;
     }
 
+    private void checkShowPrivilege(ConnectContext ctx) throws AnalysisException {
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, dbTableName.getCtl(),
+                dbTableName.getDb(), dbTableName.getTbl(), PrivPredicate.SHOW)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "DESCRIBE",
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(), dbTableName.toString());
+        }
+    }
+
+    private static ShowResultSetMetaData getAllMetaDataForTable(TableIf table) {
+        if (table instanceof OlapTable) {
+            return getAllMetaData();
+        }
+        return table.getType() == TableIf.TableType.JDBC ? getJdbcMetaData() : getMysqlMetaData();
+    }
+
+    ShowResultSetMetaData getPrepareMetaData(ConnectContext ctx) throws UserException {
+        if (!isAllTables) {
+            return getMetaData();
+        }
+        // COM_STMT_PREPARE needs the table-specific columns before doRun builds any result rows.
+        dbTableName.analyze(ctx);
+        checkShowPrivilege(ctx);
+        Util.prohibitExternalCatalog(dbTableName.getCtl(), getClass().getSimpleName() + " ALL");
+        CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
+        DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
+        return getAllMetaDataForTable(db.getTableOrDdlException(dbTableName.getTbl()));
+    }
+
     /**
      * validateTableValuedFunction
      */
@@ -211,6 +237,8 @@ public class DescribeCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        // A prepared statement reuses this command. Each result must retain only its own rows.
+        List<List<String>> rows = new LinkedList<>();
         if (dbTableName != null) {
             dbTableName.analyze(ctx);
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
@@ -275,17 +303,7 @@ public class DescribeCommand extends ShowCommand {
             }
         }
 
-        if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(),
-                        dbTableName.getCtl(),
-                        dbTableName.getDb(),
-                        dbTableName.getTbl(),
-                        PrivPredicate.SHOW)) {
-            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "DESCRIBE",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
-                    dbTableName.toString());
-        }
-
+        checkShowPrivilege(ctx);
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
         DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
         TableIf table = db.getTableOrDdlException(dbTableName.getTbl());
@@ -329,8 +347,8 @@ public class DescribeCommand extends ShowCommand {
                 }
             } else {
                 Util.prohibitExternalCatalog(dbTableName.getCtl(), this.getClass().getSimpleName() + " ALL");
+                allMetaData = getAllMetaDataForTable(table);
                 if (table instanceof OlapTable) {
-                    allMetaData = getAllMetaData();
                     OlapTable olapTable = (OlapTable) table;
                     Set<String> bfColumns = olapTable.getCopiedBfColumns();
                     Map<Long, List<Column>> indexIdToSchema = olapTable.getIndexIdToSchema();
@@ -402,7 +420,6 @@ public class DescribeCommand extends ShowCommand {
                         }
                     } // end for indices
                 } else if (table.getType() == TableIf.TableType.ODBC) {
-                    allMetaData = getMysqlMetaData();
                     OdbcTable odbcTable = (OdbcTable) table;
                     List<String> row = Arrays.asList(odbcTable.getHost(),
                             odbcTable.getPort(),
@@ -414,10 +431,8 @@ public class DescribeCommand extends ShowCommand {
                             odbcTable.getOdbcTableTypeName());
                     rows.add(row);
                 } else if (table.getType() == TableIf.TableType.JDBC) {
-                    allMetaData = getJdbcMetaData();
                     rows.add(describeJdbcTable((JdbcTable) table));
                 } else if (table.getType() == TableIf.TableType.MYSQL) {
-                    allMetaData = getMysqlMetaData();
                     MysqlTable mysqlTable = (MysqlTable) table;
                     List<String> row = Arrays.asList(mysqlTable.getHost(),
                             mysqlTable.getPort(),

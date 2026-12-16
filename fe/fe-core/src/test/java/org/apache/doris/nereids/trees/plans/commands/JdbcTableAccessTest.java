@@ -24,15 +24,22 @@ import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableNameInfo;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ShowResultSet;
+import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
@@ -40,6 +47,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -75,15 +84,12 @@ class JdbcTableAccessTest {
         }
     }
 
-    @Test
-    void describeMasksConnectionDetailsWithoutReadingPassword() throws Exception {
+    private JdbcTable mockJdbcTable(Env env, ConnectContext context) throws Exception {
         JdbcTable table = Mockito.mock(JdbcTable.class);
         Mockito.when(table.getJdbcUrl()).thenReturn("jdbc:mysql://example.org/shop");
         Mockito.when(table.getDriverUrl()).thenReturn("https://example.org/driver.jar?token=sample");
         Mockito.when(table.getResourceName()).thenReturn("inventory");
         Mockito.when(table.getType()).thenReturn(TableIf.TableType.JDBC);
-        ConnectContext context = Mockito.mock(ConnectContext.class);
-        Env env = Mockito.mock(Env.class);
         AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
         CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
@@ -96,6 +102,14 @@ class JdbcTableAccessTest {
         Mockito.when(database.getTableNullable("items")).thenReturn(table);
         Mockito.when(database.getTableOrDdlException("items")).thenReturn(table);
         Mockito.when(access.checkTblPriv(context, ctl, "shop", "items", PrivPredicate.SHOW)).thenReturn(true);
+        return table;
+    }
+
+    @Test
+    void describeMasksConnectionDetailsWithoutReadingPassword() throws Exception {
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Env env = Mockito.mock(Env.class);
+        JdbcTable table = mockJdbcTable(env, context);
         ShowResultSet result;
         try (MockedStatic<Env> environments = Mockito.mockStatic(Env.class);
                 MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
@@ -113,5 +127,91 @@ class JdbcTableAccessTest {
         Assertions.assertFalse(row.get(4).contains("sample"));
         Assertions.assertEquals("inventory", row.get(6));
         Mockito.verify(table, Mockito.never()).getJdbcPasswd();
+    }
+
+    @Test
+    void preparedDescribeUsesJdbcColumnsBeforeExecution() throws Exception {
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Env env = Mockito.mock(Env.class);
+        JdbcTable table = mockJdbcTable(env, context);
+        Mockito.when(context.getCommand()).thenReturn(MysqlCommand.COM_STMT_PREPARE);
+        Mockito.when(context.getStatementContext()).thenReturn(new StatementContext());
+        Mockito.when(context.getDatabase()).thenReturn("shop");
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        List<Slot> fields = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            fields.addAll(invocation.<List<Slot>>getArgument(2));
+            return null;
+        }).when(executor).sendStmtPrepareOK(Mockito.eq(1), Mockito.anyList(), Mockito.anyList());
+
+        try (MockedStatic<Env> environments = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            environments.when(Env::getCurrentEnv).thenReturn(env);
+            contexts.when(ConnectContext::get).thenReturn(context);
+            DescribeCommand command = new DescribeCommand(new TableNameInfo("items"), true, null);
+            PrepareCommand prepare = new PrepareCommand("1", command, Collections.emptyList(),
+                    new OriginStatement("DESC items ALL", 0));
+            prepare.run(context, executor);
+            Mockito.verify(table, Mockito.never()).getJdbcUrl();
+
+            List<String> names = Arrays.asList("JdbcUrl", "User", "Password", "DriverClass", "DriverUrl",
+                    "Table", "Resource", "TableType");
+            Assertions.assertEquals(names.size(), fields.size());
+            Mockito.when(context.getCommand()).thenReturn(MysqlCommand.COM_STMT_EXECUTE);
+            ShowResultSet result = command.doRun(context, executor);
+            Mockito.verify(env.getAccessManager(), Mockito.times(2)).checkTblPriv(context,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, "shop", "items", PrivPredicate.SHOW);
+            Assertions.assertEquals(names.size(), result.getMetaData().getColumnCount());
+            for (int i = 0; i < names.size(); i++) {
+                Assertions.assertEquals(names.get(i), fields.get(i).getName());
+                Assertions.assertEquals(names.get(i), result.getMetaData().getColumn(i).getName());
+                Assertions.assertEquals(fields.get(i).getDataType().toCatalogDataType(),
+                        result.getMetaData().getColumn(i).getType());
+            }
+        }
+    }
+
+    @Test
+    void preparedDescribeChecksShowBeforePublishingMetadata() throws Exception {
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Env env = Mockito.mock(Env.class);
+        mockJdbcTable(env, context);
+        Mockito.when(context.getState()).thenReturn(new QueryState());
+        Mockito.when(env.getAccessManager().checkTblPriv(context, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "shop", "items", PrivPredicate.SHOW)).thenReturn(false);
+        Mockito.when(context.getCommand()).thenReturn(MysqlCommand.COM_STMT_PREPARE);
+        Mockito.when(context.getStatementContext()).thenReturn(new StatementContext());
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        try (MockedStatic<Env> environments = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            environments.when(Env::getCurrentEnv).thenReturn(env);
+            contexts.when(ConnectContext::get).thenReturn(context);
+            DescribeCommand command = new DescribeCommand(new TableNameInfo("shop", "items"), true, null);
+            PrepareCommand prepare = new PrepareCommand("1", command, Collections.emptyList(),
+                    new OriginStatement("DESC shop.items ALL", 0));
+            Assertions.assertThrows(AnalysisException.class, () -> prepare.run(context, executor));
+            Mockito.verify(executor, Mockito.never()).sendStmtPrepareOK(Mockito.anyInt(),
+                    Mockito.anyList(), Mockito.anyList());
+        }
+    }
+
+    @Test
+    void repeatedDescribeKeepsPreviousResultsIndependent() throws Exception {
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Env env = Mockito.mock(Env.class);
+        JdbcTable table = mockJdbcTable(env, context);
+        try (MockedStatic<Env> environments = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            environments.when(Env::getCurrentEnv).thenReturn(env);
+            contexts.when(ConnectContext::get).thenReturn(context);
+            DescribeCommand command = new DescribeCommand(new TableNameInfo("shop", "items"), true, null);
+            ShowResultSet first = command.doRun(context, null);
+            Mockito.when(table.getResourceName()).thenReturn("updated");
+            ShowResultSet second = command.doRun(context, null);
+            Assertions.assertEquals(1, second.getResultRows().size());
+            Assertions.assertEquals("updated", second.getResultRows().get(0).get(6));
+            Assertions.assertEquals(1, first.getResultRows().size());
+            Assertions.assertEquals("inventory", first.getResultRows().get(0).get(6));
+        }
     }
 }
