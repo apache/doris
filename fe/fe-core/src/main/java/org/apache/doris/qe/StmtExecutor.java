@@ -1909,13 +1909,10 @@ public class StmtExecutor {
         }
 
         coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
-        OutFileClause outFileClause = null;
-        if (isOutfileQuery) {
-            outFileClause = queryStmt.getOutFileClause();
-            Preconditions.checkState(outFileClause != null, "OUTFILE query must have OutFileClause");
-        }
-
         try {
+            // Cleanup, writers and the success marker must use the same resource snapshot,
+            // even if ALTER RESOURCE runs after planning.
+            OutFileClause outFileClause = isOutfileQuery ? getResultFileSink().getOutFileClause() : null;
             if (outFileClause != null) {
                 deleteExistingOutfileFilesInFe(outFileClause);
             }
@@ -2155,6 +2152,10 @@ public class StmtExecutor {
     }
 
     private void clearDeleteExistingFilesInPlan() {
+        getResultFileSink().setDeleteExistingFiles(false);
+    }
+
+    private ResultFileSink getResultFileSink() {
         ResultFileSink resultFileSink = null;
         for (PlanFragment fragment : planner.getFragments()) {
             if (fragment.getSink() instanceof ResultFileSink) {
@@ -2163,7 +2164,7 @@ public class StmtExecutor {
             }
         }
         Preconditions.checkState(resultFileSink != null, "OUTFILE query must have ResultFileSink");
-        resultFileSink.setDeleteExistingFiles(false);
+        return resultFileSink;
     }
 
     public static void syncLoadForTablets(List<List<Backend>> backendsList, List<Long> allTabletIds) {

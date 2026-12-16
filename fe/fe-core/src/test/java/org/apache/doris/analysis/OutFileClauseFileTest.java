@@ -42,7 +42,7 @@ class OutFileClauseFileTest {
                         Collections.singletonMap("hadoop.username", "doris"));
                 AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                         () -> clause.analyze(Collections.singletonList(new SlotRef(type, true)),
-                                Collections.singletonList("payload"), true));
+                                Collections.singletonList("payload")));
                 Assertions.assertEquals("OUTFILE does not support FILE", error.getDetailMessage(), format);
             }
         }
@@ -54,7 +54,7 @@ class OutFileClauseFileTest {
                 Collections.singletonMap("hadoop.username", "doris"));
         clause.analyze(Arrays.asList(new SlotRef(Type.INT, true),
                         new SlotRef(new ArrayType(Type.STRING), true)),
-                Arrays.asList("id", "items"), true);
+                Arrays.asList("id", "items"));
         Assertions.assertEquals(2, clause.toSinkOptions().getParquetSchemasSize());
     }
 }

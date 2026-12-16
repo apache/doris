@@ -36,7 +36,8 @@ import java.util.ArrayList;
 
 public class ResultFileSink extends DataSink {
     private PlanNodeId exchNodeId;
-    private TResultFileSinkOptions fileSinkOptions;
+    private final OutFileClause outFileClause;
+    private final TResultFileSinkOptions fileSinkOptions;
     private String brokerName;
     private StorageBackend.StorageType storageType;
     private DataPartition outputPartition;
@@ -46,6 +47,7 @@ public class ResultFileSink extends DataSink {
 
     private ResultFileSink(PlanNodeId exchNodeId, OutFileClause outFileClause) {
         this.exchNodeId = exchNodeId;
+        this.outFileClause = outFileClause;
         this.fileSinkOptions = outFileClause.toSinkOptions();
         this.brokerName = outFileClause.getBrokerDesc().getName();
         this.storageType = outFileClause.getBrokerDesc().getStorageType();
@@ -71,6 +73,10 @@ public class ResultFileSink extends DataSink {
             }
             headerType = outFileClause.getHeaderType();
         }
+    }
+
+    public OutFileClause getOutFileClause() {
+        return outFileClause;
     }
 
     public String getBrokerName() {
