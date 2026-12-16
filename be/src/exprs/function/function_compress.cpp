@@ -156,9 +156,9 @@ public:
         RETURN_IF_ERROR(get_block_compression_codec(segment_v2::CompressionTypePB::ZLIB,
                                                     &compression_codec));
 
-        const uint8_t* input_null_map;
-        const auto& arg_column =
-                assert_cast<const ColumnString&>(peel_nullable(input, 0, &input_null_map));
+        const auto* nullable_input = check_and_get_column<ColumnNullable>(input);
+        const auto& arg_column = assert_cast<const ColumnString&>(
+                nullable_input ? nullable_input->get_nested_column() : input);
 
         auto& arg_data = arg_column.get_chars();
         auto& arg_offset = arg_column.get_offsets();
@@ -179,7 +179,7 @@ public:
         for (size_t row = 0; row < input_rows_count; row++) {
             data = Slice(arg_begin + arg_offset[row - 1], arg_offset[row] - arg_offset[row - 1]);
             // Ignore bytes hidden by NULL. Only the empty string is valid without a payload.
-            null_map[row] = (input_null_map && input_null_map[row]) ||
+            null_map[row] = (nullable_input && nullable_input->is_null_at(row)) ||
                             (data.size != 0 && data.size <= COMPRESS_STR_LENGTH);
             if (null_map[row] || data.size == 0) {
                 col_offset[row] = col_offset[row - 1];
