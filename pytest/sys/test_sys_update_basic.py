@@ -26,14 +26,12 @@
   **************************************************************************/
 """
 import time
-import pytest
 
 from data import schema as DATA
 from data import load_file as FILE
 from lib import palo_client
 from lib import util
 from lib import common
-from lib import palo_job
 from lib import palo_task
 
 LOG = palo_client.LOG
@@ -998,8 +996,8 @@ def test_update_multi_table():
 def test_concurrent_update_table_1():
     """
     {
-    "title": "test_update_multi_table_1",
-    "describe": "enable_concurrent_update=false，对同一个表执行update操作，偶发报错：There is an update operation in progress for the current table. Please try again later, or set enable_concurrent_update in fe.conf to true",
+    "title": "test_concurrent_update_table_1",
+    "describe": "并发更新同一张表中同一行的不同列",
     "tag": "function,p0,fuzz"
     }
     """
@@ -1007,11 +1005,6 @@ def test_concurrent_update_table_1():
     LOG.info(L('', database_name=database_name,
                table_name=table_name, index_name=index_name))
     client = common.create_workspace(database_name)
-    if client.user in ('root', 'admin'):
-        ret = client.admin_show_config('enable_concurrent_update')
-        fe_config = palo_job.AdminShowConfig(ret[0])
-        if fe_config.get_value() == 'true':
-            raise pytest.skip("need to set fe config: enable_concurrent_update=false")
     # init table
     ret = client.create_table(table_name, DATA.double_column_no_agg_list, keys_desc=DATA.unique_key)
     assert ret, 'create table failed'
@@ -1037,17 +1030,17 @@ def test_concurrent_update_table_1():
     time.sleep(1)
     LOG.info(L('there are %s update v1=v1+1 succ' % update_task_1.succ_count))
     LOG.info(L('there are %s update v2=v2+1 succ' % update_task_2.succ_count))
-    sql1 = 'select * from %s' % table_name
-    sql2 = 'select 1, 2 + %s, 3 + %s, 4, 5' % (update_task_1.succ_count, update_task_2.succ_count)
-    #common.check2(client, sql1=sql1, sql2=sql2)
-    # msg = 'There is an update operation in progress for the current table. Please try again later, or set enable_concurrent_update in fe.conf to true'
+    # Concurrent updates to the same row can overwrite each other.
+    assert update_task_1.succ_count > 0
+    assert update_task_2.succ_count > 0
+    client.clean(database_name)
 
 
 def test_concurrent_update_table_2():
     """
     {
-    "title": "test_update_multi_table_2",
-    "describe": "enable_concurrent_update=fasle，对同一个表执行update操作，update的数据不冲突，偶发报错：There is an update operation in progress for the current table. Please try again later, or set enable_concurrent_update in fe.conf to true",
+    "title": "test_concurrent_update_table_2",
+    "describe": "并发更新同一张表中不同行",
     "tag": "function,p0,fuzz"
     }
     """
@@ -1055,11 +1048,6 @@ def test_concurrent_update_table_2():
     LOG.info(L('', database_name=database_name,
                table_name=table_name, index_name=index_name))
     client = common.create_workspace(database_name)
-    if client.user in ('root', 'admin'):
-        ret = client.admin_show_config('enable_concurrent_update')
-        fe_config = palo_job.AdminShowConfig(ret[0])
-        if fe_config.get_value() == 'true':
-            raise pytest.skip("need to set fe config: enable_concurrent_update=false")
     # init table
     ret = client.create_table(table_name, DATA.double_column_no_agg_list, keys_desc=DATA.unique_key)
     assert ret, 'create table failed'
@@ -1082,104 +1070,12 @@ def test_concurrent_update_table_2():
     update_thread_2.join()
     LOG.info(L('there are %s update k1=1 succ' % update_task_1.succ_count))
     LOG.info(L('there are %s update k1=2 succ' % update_task_2.succ_count))
+    assert update_task_1.succ_count > 0
+    assert update_task_2.succ_count > 0
     sql1 = 'select * from %s' % table_name
     sql2 = 'select 1, 2 + %s, 3, 4, 5 union select 2, 3, 4 + %s, 5, 6' \
            % (update_task_1.succ_count, update_task_2.succ_count)
     common.check2(client, sql1=sql1, sql2=sql2, forced=True)
-    client.clean(database_name)
-
-
-def test_concurrent_update_table_3():
-    """
-    {
-    "title": "test_update_multi_table_2",
-    "describe": "enable_concurrent_update=true，对同一个表执行update操作，update的数据不冲突"
-    "tag": "function,p0,fuzz"
-    }
-    """
-    database_name, table_name, index_name = util.gen_num_format_name_list()
-    LOG.info(L('', database_name=database_name,
-               table_name=table_name, index_name=index_name))
-    client = common.create_workspace(database_name)
-    if client.user in ('root', 'admin'):
-        ret = client.admin_show_config('enable_concurrent_update')
-        fe_config = palo_job.AdminShowConfig(ret[0])
-        if fe_config.get_value() == 'false':
-            raise pytest.skip("need to set fe config: enable_concurrent_update=true")
-    # init table
-    ret = client.create_table(table_name, DATA.double_column_no_agg_list, keys_desc=DATA.unique_key)
-    assert ret, 'create table failed'
-    sql = 'insert into %s values(1, 2, 3, 4, 5), (2,3,4,5,6)' % table_name
-    ret = client.execute(sql)
-    assert ret == (), 'insert date failed'
-    # update
-    client1 = common.get_client()
-    client2 = common.get_client()
-    update_task_1 = palo_task.SyncTask(client1.update, table_name, ['v1=v1+1'], 'k1=1', database_name)
-    update_thread_1 = palo_task.TaskThread(update_task_1)
-    update_thread_1.start()
-    update_task_2 = palo_task.SyncTask(client2.update, table_name, ['v2=v2+1'], 'k1=2', database_name)
-    update_thread_2 = palo_task.TaskThread(update_task_2)
-    update_thread_2.start()
-    time.sleep(10)
-    update_thread_1.stop()
-    update_thread_1.join()
-    update_thread_2.stop()
-    update_thread_2.join()
-    LOG.info(L('there are %s update k1=1 succ' % update_task_1.succ_count))
-    LOG.info(L('there are %s update k1=2 succ' % update_task_2.succ_count))
-    sql1 = 'select * from %s' % table_name
-    sql2 = 'select 1, 2 + %s, 3, 4, 5 union select 2, 3, 4 + %s, 5, 6' \
-           % (update_task_1.succ_count, update_task_2.succ_count)
-    common.check2(client, sql1=sql1, sql2=sql2, forced=True)
-    client.clean(database_name)
-
-
-def test_concurrent_update_table_4():
-    """
-    {
-    "title": "test_update_multi_table_4",
-    "describe": "enable_concurrent_update=true，对同一个表执行update操作，update的数据冲突"
-    "tag": "function,p0,fuzz"
-    }
-    """
-    database_name, table_name, index_name = util.gen_num_format_name_list()
-    LOG.info(L('', database_name=database_name,
-               table_name=table_name, index_name=index_name))
-    client = common.create_workspace(database_name)
-    if client.user in ('root', 'admin'):
-        ret = client.admin_show_config('enable_concurrent_update')
-        fe_config = palo_job.AdminShowConfig(ret[0])
-        if fe_config.get_value() == 'false':
-            raise pytest.skip("need to set fe config: enable_concurrent_update=true")
-    # init table
-    ret = client.create_table(table_name, DATA.double_column_no_agg_list, keys_desc=DATA.unique_key)
-    assert ret, 'create table failed'
-    sql = 'insert into %s values(1, 2, 3, 4, 5)' % table_name
-    ret = client.execute(sql)
-    assert ret == (), 'insert date failed'
-    print(client.select_all(table_name))
-    # update
-    client1 = common.get_client()
-    client2 = common.get_client()
-    update_task_1 = palo_task.SyncTask(client1.update, table_name, ['v1=v1+1'], 'k1=1', database_name)
-    update_thread_1 = palo_task.TaskThread(update_task_1)
-    update_thread_1.start()
-    update_task_2 = palo_task.SyncTask(client2.update, table_name, ['v2=v2+1'], 'k1=1', database_name)
-    update_thread_2 = palo_task.TaskThread(update_task_2)
-    update_thread_2.start()
-    time.sleep(10)
-    update_thread_1.stop()
-    update_thread_1.join()
-    time.sleep(1)
-    update_thread_2.stop()
-    update_thread_2.join()
-    time.sleep(1)
-    LOG.info(L('there are %s update v1=v1+1 succ' % update_task_1.succ_count))
-    LOG.info(L('there are %s update v2=v2+1 succ' % update_task_2.succ_count))
-    sql1 = 'select * from %s' % table_name
-    sql2 = 'select 1, 2 + %s, 3 + %s, 4, 5' % (update_task_1.succ_count, update_task_2.succ_count)
-    # common.check2(client, sql1=sql1, sql2=sql2, forced=True)
     client.clean(database_name)
 
 
