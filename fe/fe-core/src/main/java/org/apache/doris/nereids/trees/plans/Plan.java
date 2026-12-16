@@ -25,7 +25,10 @@ import org.apache.doris.nereids.trees.TreeNode;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.algebra.Filter;
 import org.apache.doris.nereids.trees.plans.algebra.Join;
+import org.apache.doris.nereids.trees.plans.algebra.Limit;
+import org.apache.doris.nereids.trees.plans.algebra.Sort;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.MutableState;
@@ -280,6 +283,7 @@ public interface Plan extends TreeNode<Plan> {
         computeUnique(fdBuilder);
         computeEqualSet(fdBuilder);
         computeFd(fdBuilder);
+        computeProvenConjuncts(fdBuilder);
 
         for (Slot slot : getOutput()) {
             Set<Slot> o = ImmutableSet.of(slot);
@@ -306,6 +310,13 @@ public interface Plan extends TreeNode<Plan> {
             }
         }
         return fdBuilder.build();
+    }
+
+    /** Only pass partition guarantees through operators that preserve the input slots and their values. */
+    default void computeProvenConjuncts(DataTrait.Builder builder) {
+        if (this instanceof Filter || this instanceof Limit || this instanceof Sort) {
+            builder.setProvenConjuncts(child(0).getLogicalProperties().getTrait().getProvenConjuncts());
+        }
     }
 
     void computeUnique(DataTrait.Builder builder);
