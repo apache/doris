@@ -146,26 +146,33 @@ class ESCatalogActionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void rejectsNonAdminEvenWithTableSelectAndStaleAdminContext(boolean search) throws Exception {
-        ConnectContext previous = new ConnectContext();
-        previous.setCurrentUserIdentity(UserIdentity.ROOT);
-        previous.setThreadLocalInfo();
-        Mockito.when(accessManager.checkGlobalPriv(Mockito.any(ConnectContext.class),
-                Mockito.eq(PrivPredicate.ADMIN))).thenReturn(false);
-        Mockito.when(accessManager.checkTblPriv(Mockito.any(UserIdentity.class), Mockito.eq("es_prod"),
-                Mockito.eq("default_db"), Mockito.eq("orders"), Mockito.eq(PrivPredicate.SELECT))).thenReturn(true);
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void rejectsNonAdminEvenWithTableSelectAndStaleAdminContext(boolean search, boolean enableHttpAuth)
+            throws Exception {
+        boolean previousHttpAuth = Config.enable_all_http_auth;
+        try {
+            Config.enable_all_http_auth = enableHttpAuth;
+            ConnectContext previous = new ConnectContext();
+            previous.setCurrentUserIdentity(UserIdentity.ROOT);
+            previous.setThreadLocalInfo();
+            Mockito.when(accessManager.checkGlobalPriv(Mockito.any(ConnectContext.class),
+                    Mockito.eq(PrivPredicate.ADMIN))).thenReturn(false);
+            Mockito.when(accessManager.checkTblPriv(Mockito.any(UserIdentity.class), Mockito.eq("es_prod"),
+                    Mockito.eq("default_db"), Mockito.eq("orders"), Mockito.eq(PrivPredicate.SELECT))).thenReturn(true);
 
-        UnauthorizedException denied = Assertions.assertThrows(UnauthorizedException.class, () -> invoke(search));
-        Assertions.assertEquals("Access denied; you need (at least one of) the Admin_priv"
-                + " privilege(s) for this operation", denied.getMessage());
-        Mockito.verify(accessManager).checkGlobalPriv(Mockito.argThat((ConnectContext ctx) ->
-                "alice".equals(ctx.getCurrentUserIdentity().getQualifiedUser())
-                        && "127.0.0.1".equals(ctx.getRemoteIP())), Mockito.eq(PrivPredicate.ADMIN));
-        Mockito.verify(request, Mockito.never()).getReader();
-        Mockito.verify(catalog, Mockito.never()).makeSureInitialized();
-        Mockito.verify(catalog, Mockito.never()).getConnector();
-        Assertions.assertTrue(upstreamRequests.isEmpty());
+            UnauthorizedException denied = Assertions.assertThrows(UnauthorizedException.class, () -> invoke(search));
+            Assertions.assertEquals("Access denied; you need (at least one of) the Admin_priv"
+                    + " privilege(s) for this operation", denied.getMessage());
+            Mockito.verify(accessManager).checkGlobalPriv(Mockito.argThat((ConnectContext ctx) ->
+                    "alice".equals(ctx.getCurrentUserIdentity().getQualifiedUser())
+                            && "127.0.0.1".equals(ctx.getRemoteIP())), Mockito.eq(PrivPredicate.ADMIN));
+            Mockito.verify(request, Mockito.never()).getReader();
+            Mockito.verify(catalog, Mockito.never()).makeSureInitialized();
+            Mockito.verify(catalog, Mockito.never()).getConnector();
+            Assertions.assertTrue(upstreamRequests.isEmpty());
+        } finally {
+            Config.enable_all_http_auth = previousHttpAuth;
+        }
     }
 
     @ParameterizedTest
@@ -209,8 +216,7 @@ class ESCatalogActionTest {
 
     private static Stream<Arguments> invalidIndices() {
         return Stream.of(null, "", "orders/_delete_by_query?conflicts=proceed#", "../_search", ".", "..",
-                "orders?x=1", "orders#", "orders\\_search", "%2e%2e", "orders%2f_delete_by_query%23",
-                "orders%252f_delete_by_query%2523", "orders/", "*", "orders*", "orders,private",
+                "orders?x=1", "orders#", "orders\\_search", "orders/", "*", "orders*", "orders,private",
                 "_all", "remote:orders", "orders private", "orders\n", "orders\u0000")
                 .flatMap(table -> Stream.of(false, true).map(search -> Arguments.of(search, table)));
     }
@@ -223,7 +229,11 @@ class ESCatalogActionTest {
             "orders_alias, orders_alias",
             "订单, %E8%AE%A2%E5%8D%95",
             "orders\u2003archive, orders%E2%80%83archive",
-            "orders+archive, orders%2Barchive"
+            "orders+archive, orders%2Barchive",
+            "orders%archive, orders%25archive",
+            "%2e%2e, %252e%252e",
+            "orders%2f_delete_by_query%23, orders%252f_delete_by_query%2523",
+            "orders%252f_delete_by_query%2523, orders%25252f_delete_by_query%252523"
     })
     void forwardsOnlyTheSelectedIndexAndOperation(String table, String encodedIndex) throws Exception {
         Mockito.when(request.getParameter("table")).thenReturn(table);

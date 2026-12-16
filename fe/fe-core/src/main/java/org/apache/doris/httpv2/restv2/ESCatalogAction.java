@@ -119,14 +119,15 @@ public class ESCatalogAction extends RestBaseController {
                 || "_+-".indexOf(indexName.charAt(0)) >= 0) {
             throw new BadRequestException(error);
         }
-        // Reject URL syntax, encoded delimiters, and ES expressions that can select additional indices.
-        String forbidden = "\\/*?\"<>| ,#:%";
+        // Reject URL delimiters and ES expressions that can select additional indices.
+        String forbidden = "\\/*?\"<>| ,#:";
         for (int i = 0; i < indexName.length(); i++) {
             char ch = indexName.charAt(i);
             if (forbidden.indexOf(ch) >= 0 || Character.isISOControl(ch)) {
                 throw new BadRequestException(error);
             }
         }
+        // Escape the servlet-decoded name as literal data: '%2f' must become '%252f'.
         // Elasticsearch 6.8 decodes '+' as a space even in path parameters.
         return UrlEscapers.urlPathSegmentEscaper().escape(indexName).replace("+", "%2B");
     }

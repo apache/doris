@@ -91,7 +91,7 @@ suite("test_es_catalog_http_open_api", "p2,external") {
             // A search or mapping request must never be able to select another ES API.
             // Use match_none so that even an unfixed server cannot delete fixture data.
             for (String table : ["test1/_delete_by_query?conflicts=proceed#", "../_search",
-                                 "test1%2f_search%23", "test1,private", "*"]) {
+                                 "test1/_search#", "test1,private", "*"]) {
                 String encodedTable = java.net.URLEncoder.encode(table, "UTF-8")
                 for (String operation : ["get_mapping", "search"]) {
                     String method = operation == "search" ? "POST" : "GET"
