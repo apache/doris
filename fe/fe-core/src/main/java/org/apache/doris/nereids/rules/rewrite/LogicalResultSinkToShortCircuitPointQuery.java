@@ -96,9 +96,20 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         && olapTable.storeRowColumn();
     }
 
-    // Queries reading hidden columns do not use the short circuit.
-    private boolean readsHiddenColumn(Set<Slot> slots) {
-        return slots.stream().anyMatch(slot -> !((SlotReference) slot).isVisible());
+    private boolean supportsProjection(Set<Slot> slots) {
+        // Row-store blobs can predate a nested schema change. Check input columns, since even
+        // a scalar result such as struct_element(s, 'a') needs to decode the old layout.
+        for (Slot slot : slots) {
+            if (!(slot instanceof SlotReference)) {
+                return false;
+            }
+            SlotReference ref = (SlotReference) slot;
+            if (!ref.isVisible() || ref.hasSubColPath() || ref.getDataType().isComplexType()
+                    || ref.getOriginalColumn().map(c -> c.getType().isComplexType()).orElse(false)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // set short circuit flag and return the original plan
@@ -126,7 +137,7 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         logicalResultSink(logicalProject(logicalFilter(logicalOlapScan()
                             .when(this::scanMatchShortCircuitCondition)
                     ).when(this::filterMatchShortCircuitCondition))
-                        .when(project -> !readsHiddenColumn(project.getInputSlots())))
+                        .when(project -> supportsProjection(project.getInputSlots())))
                         .thenApply(ctx -> {
                             return shortCircuit(ctx.root, ctx.root.child().child().child().getTable(),
 
@@ -136,7 +147,7 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         logicalResultSink(logicalFilter(logicalOlapScan()
                                 .when(this::scanMatchShortCircuitCondition)
                         ).when(this::filterMatchShortCircuitCondition))
-                                .when(sink -> !readsHiddenColumn(sink.getInputSlots()))
+                                .when(sink -> supportsProjection(sink.getInputSlots()))
                                 .thenApply(ctx -> {
                                     return shortCircuit(ctx.root, ctx.root.child().child().getTable(),
                                             ctx.root.child().getConjuncts(), ctx.statementContext);

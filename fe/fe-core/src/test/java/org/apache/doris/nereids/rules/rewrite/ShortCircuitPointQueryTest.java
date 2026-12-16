@@ -80,6 +80,10 @@ class ShortCircuitPointQueryTest extends TestWithFeService
                 + "  \"light_schema_change\" = \"true\",\n"
                 + "  \"store_row_column\" = \"true\"\n"
                 + ");");
+        createTable("CREATE TABLE nested_point (k INT NOT NULL, s STRUCT<a:INT>, v STRING, "
+                + "items ARRAY<INT>, attrs MAP<INT,INT>) UNIQUE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 "
+                + "PROPERTIES ('replication_num'='1', 'enable_unique_key_merge_on_write'='true', "
+                + "'light_schema_change'='true', 'store_row_column'='true')");
         // Carries both __DORIS_VERSION_COL__ and __DORIS_COMMIT_TSO_COL__.
         createTable("CREATE TABLE `tbl_changelog_point_query` (\n"
                 + "  `key` int(11) NULL,\n"
@@ -94,6 +98,22 @@ class ShortCircuitPointQueryTest extends TestWithFeService
                 + "  \"store_row_column\" = \"true\",\n"
                 + "  \"changelog.enable\" = \"true\"\n"
                 + ");");
+    }
+
+    @Test
+    void complexInputsUseNormalScanEvenWhenTheResultIsScalar() {
+        for (String expr : new String[] {"s", "struct_element(s, 'a')", "items[1]", "attrs[1]", "v, s"}) {
+            rewrite("select " + expr + " from nested_point where k = 1");
+            Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery(), expr);
+        }
+    }
+
+    @Test
+    void scalarInputsOnATableWithComplexColumnsStillUsePointLookup() {
+        for (String expr : new String[] {"v", "length(v)", "k + 1", "ifnull(v, 'empty')"}) {
+            rewrite("select " + expr + " from nested_point where k = 1");
+            Assertions.assertTrue(connectContext.getStatementContext().isShortCircuitQuery(), expr);
+        }
     }
 
     @Test

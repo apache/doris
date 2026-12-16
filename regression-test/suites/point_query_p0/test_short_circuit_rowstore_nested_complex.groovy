@@ -98,7 +98,7 @@ suite("test_short_circuit_rowstore_nested_complex", "p0,nonConcurrent") {
                 FROM short_circuit_rowstore_nested_complex
                 WHERE pk = 5
             """
-            contains "SHORT-CIRCUIT"
+            notContains "SHORT-CIRCUIT"
         }
         order_qt_short_circuit_path """
             SELECT /*+ SET_VAR(enable_nereids_planner=true) */
