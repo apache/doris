@@ -339,6 +339,8 @@ public final class PaimonScanParams {
             // Legacy append schemas used an implicit full-row hash. Guessing a key could prune valid files.
             merged.put(CoreOptions.BUCKET.key(), "-1");
             merged.remove(CoreOptions.BUCKET_KEY.key());
+            // This writer interval requires fixed buckets. Only the temporary read schema is unaware.
+            merged.remove(CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key());
         }
         // Field-referencing options evolve with the schema (e.g. bucket-key and sequence.field
         // on rename). Only replay the catalog/runtime delta, never another generation's options.

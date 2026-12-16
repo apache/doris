@@ -87,7 +87,10 @@ suite("test_paimon_renamed_field_time_travel", "p0,external,paimon") {
             }
             // A failed CREATE skips normal cache invalidation. Check a fresh remote table list.
             sql "REFRESH DATABASE ${catalogName}.${dbName}"
-            assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
+            // An unavailable listing also returns no matches. Require a known table in the same response.
+            def listed = sql("SHOW TABLES").collect { it[0] }
+            assertTrue(listed.contains("sequence_timeline"))
+            assertFalse(listed.contains(rejected))
         }
 
         sql """refresh table sequence_timeline"""
@@ -222,15 +225,25 @@ suite("test_paimon_renamed_field_time_travel", "p0,external,paimon") {
         def password = "Tag_" + UUID.randomUUID().toString().replace("-", "") + "9x"
         sql "CREATE USER '${reader}' IDENTIFIED BY '${password}'"
         try {
+            // Match the suite's usable compute resources, including virtual groups and custom location tags.
+            def groups = sql "SHOW COMPUTE GROUPS"
+            assertFalse(groups.isEmpty())
+            def currentGroup = null
             if (isCloudMode()) {
-                // Scheduling the scan requires compute access even for a SELECT-only reader.
-                def clusters = sql "SHOW CLUSTERS"
-                assertTrue(!clusters.isEmpty())
-                sql """GRANT USAGE_PRIV ON CLUSTER `${clusters[0][0]}` TO '${reader}'@'%'"""
+                currentGroup = groups.find { it[1].toString().equalsIgnoreCase("true") }?.getAt(0)
+                assertNotNull(currentGroup)
+                sql """GRANT USAGE_PRIV ON CLUSTER `${currentGroup}` TO '${reader}'@'%'"""
+            } else {
+                def tags = groups.collect { it[0] }.join(",")
+                sql """SET PROPERTY FOR '${reader}' 'resource_tags.location' = '${tags}'"""
             }
-            sql "GRANT SELECT_PRIV ON regression_test TO '${reader}'"
             sql "GRANT SELECT_PRIV ON ${catalogName}.${dbName}.sequence_timeline TO '${reader}'"
-            connect(reader, password, context.config.jdbcUrl) {
+            // Fully qualified tag queries need no grant on the runner's login database.
+            def readerUrl = context.config.jdbcUrl.replaceFirst(/(jdbc:mysql:\/\/[^\/]+\/)[^?]*/, '$1')
+            connect(reader, password, readerUrl) {
+                if (currentGroup != null) {
+                    sql "USE @`${currentGroup}`"
+                }
                 def table = "${catalogName}.${dbName}.sequence_timeline"
                 ["FOR VERSION AS OF 'sequence_base'", "@tag(sequence_base)"].each { selector ->
                     def rows = sql """SELECT id, old_sequence, payload FROM ${table} ${selector} ORDER BY id"""

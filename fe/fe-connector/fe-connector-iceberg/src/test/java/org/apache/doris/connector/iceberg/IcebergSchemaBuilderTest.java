@@ -297,6 +297,17 @@ public class IcebergSchemaBuilderTest {
     }
 
     @Test
+    public void testRangeWithoutExplicitBoundsKeepsIdentityField() {
+        PartitionSpec result = IcebergSchemaBuilder.buildPartitionSpec(
+                new ConnectorPartitionSpec(ConnectorPartitionSpec.Style.RANGE,
+                        Collections.singletonList(new ConnectorPartitionField("name", "identity",
+                                Collections.emptyList()))), partSchema());
+        Assertions.assertEquals(1, result.fields().size());
+        Assertions.assertEquals("name", result.fields().get(0).name());
+        Assertions.assertEquals("identity", result.fields().get(0).transform().toString());
+    }
+
+    @Test
     public void testNullOrEmptyPartitionSpecIsUnpartitioned() {
         Assertions.assertTrue(IcebergSchemaBuilder.buildPartitionSpec(null, partSchema()).isUnpartitioned());
     }
