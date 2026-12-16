@@ -101,19 +101,18 @@ public:
         };
         if (!dispatch_switch_scalar(type.get_nested_type()->get_primitive_type(),
                                     sort_fixed_size)) {
-            const auto& data = array.get_data();
-            const auto* nullable = check_and_get_column<ColumnNullable>(data);
-            const auto& nested = nullable ? nullable->get_nested_column() : data;
-            if (const auto* strings = check_and_get_column<ColumnString>(nested)) {
+            const auto& nullable = assert_cast<const ColumnNullable&>(array.get_data());
+            if (const auto* strings =
+                        check_and_get_column<ColumnString>(nullable.get_nested_column())) {
                 Less<ColumnString> less {*strings};
-                if (nullable && nullable->has_null()) {
+                if (nullable.has_null()) {
                     dest_column_ptr = _sort_permutation(
-                            array, NullableStringLess {less, nullable->get_null_map_data()});
+                            array, NullableStringLess {less, nullable.get_null_map_data()});
                 } else {
                     dest_column_ptr = _sort_permutation(array, less);
                 }
             } else {
-                dest_column_ptr = _sort_permutation(array, Less<IColumn> {data});
+                dest_column_ptr = _sort_permutation(array, Less<IColumn> {nullable});
             }
         }
 
@@ -145,11 +144,9 @@ private:
     template <typename ColumnType>
     static ColumnPtr _sort_fixed_size(const ColumnArray& array) {
         auto result = array.get_data().clone_resized(array.get_data().size());
-        auto* nullable = check_and_get_column<ColumnNullable>(*result);
-        auto& nested = nullable ? nullable->get_nested_column() : *result;
-        auto* data = assert_cast<ColumnType&>(nested).get_data().data();
-        auto* nulls =
-                nullable && nullable->has_null() ? nullable->get_null_map_data().data() : nullptr;
+        auto& nullable = assert_cast<ColumnNullable&>(*result);
+        auto* data = assert_cast<ColumnType&>(nullable.get_nested_column()).get_data().data();
+        auto* nulls = nullable.has_null() ? nullable.get_null_map_data().data() : nullptr;
         size_t offset = 0;
         for (size_t end : array.get_offsets()) {
             size_t begin = offset;
