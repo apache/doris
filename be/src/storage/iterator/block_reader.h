@@ -88,6 +88,8 @@ private:
 
     bool _min_delta_values_equal(ChangelogOp first_op, size_t last_row);
 
+    void _init_projected_min_delta_compare_modes();
+
     void _init_pending_row_columns(const Block& block);
 
     bool _emit_pending_row(MutableColumns& target_columns, size_t& output_row_count);

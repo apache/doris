@@ -1130,6 +1130,7 @@ TEST_F(BlockReaderChangeNextBlockTest, ProjectedMinDeltaKeyOnlySkipsUpdateAndKee
         BlockReader reader;
         configure_reader(reader, source, 16, schema, {});
         reader._changelog_projected_min_delta = true;
+        reader._init_projected_min_delta_compare_modes();
         Block out_block = source->clone_empty();
         bool eof = false;
         ASSERT_TRUE(reader._min_delta_next_block(&out_block, &eof).ok());
@@ -1177,6 +1178,7 @@ TEST_F(BlockReaderChangeNextBlockTest, ProjectedMinDeltaRetainsSignedZeroUpdate)
         BlockReader reader;
         configure_reader(reader, source, 16, schema, {{1, 2}});
         reader._changelog_projected_min_delta = true;
+        reader._init_projected_min_delta_compare_modes();
         Block out_block = source->clone_empty();
         bool eof = false;
         ASSERT_TRUE(reader._min_delta_next_block(&out_block, &eof).ok());
@@ -1189,6 +1191,7 @@ TEST_F(BlockReaderChangeNextBlockTest, ProjectedMinDeltaRetainsSignedZeroUpdate)
         BlockReader reader;
         configure_reader(reader, source, 16, schema, {{1, 2}});
         reader._changelog_projected_min_delta = true;
+        reader._init_projected_min_delta_compare_modes();
         Block out_block = source->clone_empty();
         bool eof = false;
         ASSERT_TRUE(reader._min_delta_next_block(&out_block, &eof).ok());

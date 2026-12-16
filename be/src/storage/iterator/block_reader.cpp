@@ -231,6 +231,8 @@ bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row)
         return _changelog_projected_min_delta && first_op == ChangelogOp::UPDATE;
     }
     bool before_image_available = false;
+    DCHECK(!_changelog_projected_min_delta ||
+           _projected_min_delta_compare_modes.size() == value_column_pairs.size());
     for (size_t i = 0; i < value_column_pairs.size(); ++i) {
         const auto& [after_idx, before_idx] = value_column_pairs[i];
         const auto* before_column = _stored_data_columns[before_idx].get();
@@ -268,6 +270,19 @@ bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row)
     // as an all-NULL row. Without a persisted validity bit, retaining the UPDATE is the only safe
     // choice; otherwise a missing-key DELETE followed by an all-NULL INSERT would disappear.
     return before_image_available;
+}
+
+void BlockReader::_init_projected_min_delta_compare_modes() {
+    _projected_min_delta_compare_modes.clear();
+    if (!_changelog_projected_min_delta) {
+        return;
+    }
+    const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
+    _projected_min_delta_compare_modes.reserve(value_column_pairs.size());
+    for (const auto& [after_idx, before_idx] : value_column_pairs) {
+        _projected_min_delta_compare_modes.push_back(
+                resolve_projected_min_delta_compare_mode(_read_schema->data_type(after_idx)));
+    }
 }
 
 void BlockReader::_init_pending_row_columns(const Block& block) {
@@ -692,16 +707,7 @@ Status BlockReader::init(const ReaderParams& read_params) {
         _changelog_projected_min_delta =
                 read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA &&
                 read_params.changelog_projected_min_delta;
-        _projected_min_delta_compare_modes.clear();
-        if (_changelog_projected_min_delta) {
-            const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
-            _projected_min_delta_compare_modes.reserve(value_column_pairs.size());
-            for (const auto& [after_idx, before_idx] : value_column_pairs) {
-                _projected_min_delta_compare_modes.push_back(
-                        resolve_projected_min_delta_compare_mode(
-                                _read_schema->data_type(after_idx)));
-            }
-        }
+        _init_projected_min_delta_compare_modes();
     }
 
     // Every merge and caller Block has the exact read-schema layout. Cache only
