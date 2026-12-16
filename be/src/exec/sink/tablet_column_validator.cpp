@@ -144,9 +144,12 @@ Result<ColumnPtr> validate_string(ColumnPtr column, const DataTypePtr& type,
         return column;
     }
 
-    // Non-strict loads truncate in characters, but the tablet limit is in bytes.
-    // For example, two Chinese characters can still exceed a VARCHAR(2) byte limit.
-    if (type_str && !context.state->enable_insert_strict()) {
+    // substring() truncates in characters, but the tablet limit is in bytes.
+    // In non-strict mode, rows that still exceed the byte limit are truncated at a valid
+    // UTF-8 boundary below. For example, two Chinese characters can still exceed a
+    // VARCHAR(2) byte limit after substring().
+    const bool non_strict_string = type_str && !context.state->enable_insert_strict();
+    if (non_strict_string) {
         auto int_type =
                 DataTypeFactory::instance().create_data_type(FieldType::OLAP_FIELD_TYPE_INT, 0, 0);
         ColumnsWithTypeAndName arguments {{nullptr, type, "string column"},
@@ -173,27 +176,59 @@ Result<ColumnPtr> validate_string(ColumnPtr column, const DataTypePtr& type,
     }
 
     const auto& checked = assert_cast<const ColumnString&>(*column);
-    for (size_t i = 0; i < column->size(); ++i) {
+    bool need_manual_truncation = false;
+    for (size_t i = 0; i < checked.size(); ++i) {
         if (!rows.should_validate(i, context)) {
             continue;
         }
         auto value = checked.get_data_at(i);
         if (std::cmp_greater(value.size, static_cast<size_t>(limit))) {
-            fmt::memory_buffer message;
-            if (std::cmp_greater(value.size, static_cast<size_t>(len))) {
-                fmt::format_to(message, "the length of input is too long than schema. ");
-                fmt::format_to(message, "first 32 bytes of input str: [{}] ", value.to_prefix(32));
-                fmt::format_to(message, "schema length: {}; actual length: {}; ", len, value.size);
+            if (non_strict_string) {
+                need_manual_truncation = true;
             } else {
-                fmt::format_to(message, "the length of input string is too long than vec schema. ");
-                fmt::format_to(message, "first 32 bytes of input str: [{}] ", value.to_prefix(32));
-                fmt::format_to(message, "schema length: {}; limit length: {}; actual length: {}; ",
-                               len, limit, value.size);
+                fmt::memory_buffer message;
+                if (std::cmp_greater(value.size, static_cast<size_t>(len))) {
+                    fmt::format_to(message, "the length of input is too long than schema. ");
+                    fmt::format_to(message, "first 32 bytes of input str: [{}] ",
+                                   value.to_prefix(32));
+                    fmt::format_to(message, "schema length: {}; actual length: {}; ", len,
+                                   value.size);
+                } else {
+                    fmt::format_to(message,
+                                   "the length of input string is too long than vec schema. ");
+                    fmt::format_to(message, "first 32 bytes of input str: [{}] ",
+                                   value.to_prefix(32));
+                    fmt::format_to(message,
+                                   "schema length: {}; limit length: {}; actual length: {}; ", len,
+                                   limit, value.size);
+                }
+                RETURN_IF_ERROR_RESULT(context.reject(rows.original_row(i), message));
             }
-            RETURN_IF_ERROR_RESULT(context.reject(rows.original_row(i), message));
         }
     }
-    return column;
+    if (!need_manual_truncation) {
+        return column;
+    }
+
+    auto truncated = ColumnString::create();
+    truncated->reserve(checked.size());
+    for (size_t i = 0; i < checked.size(); ++i) {
+        auto value = checked.get_data_at(i);
+        size_t new_size = value.size;
+        if (std::cmp_greater(new_size, static_cast<size_t>(limit))) {
+            // Find the largest prefix no longer than limit that ends at a UTF-8 boundary.
+            // value.data[limit] is the first byte outside the prefix; if it is a continuation
+            // byte, the prefix ends in the middle of a character and must be shortened.
+            size_t truncate_pos = static_cast<size_t>(limit);
+            while (truncate_pos > 0 &&
+                   (static_cast<uint8_t>(value.data[truncate_pos]) & 0xC0) == 0x80) {
+                --truncate_pos;
+            }
+            new_size = truncate_pos;
+        }
+        truncated->insert_data(value.data, new_size);
+    }
+    return ColumnPtr(std::move(truncated));
 }
 
 Status validate_jsonb(const ColumnString& column, TabletValidateContext& context,

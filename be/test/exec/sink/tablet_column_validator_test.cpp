@@ -333,6 +333,31 @@ TEST_F(TabletColumnValidatorTest, NonStrictTruncationReplacesOnlyNestedString) {
     EXPECT_EQ(filter_map, (std::vector<char> {0}));
 }
 
+TEST_F(TabletColumnValidatorTest, NonStrictTruncationKeepsUtf8Boundary) {
+    RuntimeState non_strict(options(false), TQueryGlobals {});
+    context.state = &non_strict;
+    ColumnPtr column = strings({"中1234567890", "abcıdefghij", "正常数据", "ııııııııııı", "hello"});
+    auto type = std::make_shared<DataTypeString>(10, TYPE_VARCHAR);
+
+    column = TEST_TRY(validate(column, type));
+
+    const auto& result = assert_cast<const ColumnString&>(*column);
+    EXPECT_EQ(result.get_data_at(0).to_string(), "中1234567");
+    EXPECT_EQ(result.get_data_at(1).to_string(), "abcıdefgh");
+    EXPECT_EQ(result.get_data_at(2).to_string(), "正常数");
+    EXPECT_EQ(result.get_data_at(3).to_string(), "ııııı");
+    EXPECT_EQ(result.get_data_at(4).to_string(), "hello");
+    EXPECT_EQ(filter_map, (std::vector<char> {0, 0, 0, 0, 0}));
+}
+
+TEST_F(TabletColumnValidatorTest, StrictStringLengthRejectsMultiByteValue) {
+    ColumnPtr column = strings({"中1234567890"});
+    auto before = snapshot(*column);
+    column = TEST_TRY(validate(column, std::make_shared<DataTypeString>(10, TYPE_VARCHAR)));
+    expect_same_storage(before, *column);
+    EXPECT_EQ(filter_map, (std::vector<char> {1}));
+}
+
 TEST_F(TabletColumnValidatorTest, StrictStringLengthFailurePreservesStorage) {
     ColumnPtr column = strings({"abcd"});
     auto before = snapshot(*column);
