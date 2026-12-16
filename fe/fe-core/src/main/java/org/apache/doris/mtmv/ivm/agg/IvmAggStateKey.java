@@ -20,6 +20,7 @@ package org.apache.doris.mtmv.ivm.agg;
 /** Persisted hidden state kind used by aggregate IVM. */
 public enum IvmAggStateKey {
     COUNT,
+    TRUE_COUNT,
     SUM,
     BITMAP_UNION,
     MIN_TOPK,

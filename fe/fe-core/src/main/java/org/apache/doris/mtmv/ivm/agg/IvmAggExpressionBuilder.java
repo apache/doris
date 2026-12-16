@@ -141,9 +141,9 @@ public class IvmAggExpressionBuilder {
     String deltaColumnName(IvmAggTarget target, IvmAggFunctionKind slotKind) {
         switch (slotKind) {
             case COUNT:
-                return target.stateColumnName(IvmAggStateKey.COUNT);
+            case TRUE_COUNT:
             case SUM:
-                return target.stateColumnName(IvmAggStateKey.SUM);
+                return target.stateColumnName(IvmAggStateKey.valueOf(slotKind.name()));
             case MIN:
             case MAX:
             case BITMAP_UNION:

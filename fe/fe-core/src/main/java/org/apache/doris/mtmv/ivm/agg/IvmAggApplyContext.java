@@ -112,9 +112,13 @@ public class IvmAggApplyContext {
 
     /** Builds the new hidden non-NULL row count for SUM/AVG/MIN/MAX targets. */
     Expression buildNewHiddenCount(IvmAggTarget target) {
+        return buildNewHiddenCount(target, IvmAggStateKey.COUNT);
+    }
+
+    Expression buildNewHiddenCount(IvmAggTarget target, IvmAggStateKey key) {
         return expressionBuilder.assertNonNegative(new Add(
-                oldMvSlotZeroIfNull(target.getHiddenStateSlot(IvmAggStateKey.COUNT).getName()),
-                deltaStateValue(target, IvmAggStateKey.COUNT)),
+                oldMvSlotZeroIfNull(target.getHiddenStateSlot(key).getName()),
+                deltaStateValue(target, key)),
                 "negative hidden count for " + target.getVisibleSlot().getName());
     }
 }

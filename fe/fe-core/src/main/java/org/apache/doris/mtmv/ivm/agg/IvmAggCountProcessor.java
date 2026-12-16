@@ -19,13 +19,19 @@ package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BoolAnd;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BoolOr;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
@@ -47,9 +53,9 @@ class IvmAggCountProcessor extends IvmAggFunctionProcessor {
 
     @Override
     protected List<Expression> targetArguments(AggregateFunction function) {
-        return ((Count) function).isCountStar()
+        return function instanceof Count count && count.isCountStar()
                 ? ImmutableList.of()
-                : ImmutableList.of(function.child(0));
+                : super.targetArguments(function);
     }
 
     @Override
@@ -83,7 +89,7 @@ class IvmAggCountProcessor extends IvmAggFunctionProcessor {
     @Override
     protected List<IvmAggFunctionKind> zeroDefaultSlotKinds(IvmAggTarget target, boolean scalarAgg) {
         return scalarAgg && !target.isCountStar()
-                ? ImmutableList.of(IvmAggFunctionKind.COUNT)
+                ? applyDeltaSlotKinds(target)
                 : ImmutableList.of();
     }
 
@@ -105,5 +111,60 @@ class IvmAggCountProcessor extends IvmAggFunctionProcessor {
                 new If(ctx.isPositive(newCount),
                         TypeCoercionUtils.castIfNotMatchType(newCount, target.getVisibleSlot().getDataType()),
                         ctx.zeroOf(target.getVisibleSlot().getDataType())));
+    }
+
+    static final class BoolProcessor extends IvmAggCountProcessor {
+        private final IvmAggFunctionKind kind;
+
+        BoolProcessor(IvmAggFunctionKind kind) {
+            this.kind = kind;
+        }
+
+        @Override
+        public boolean supportsOriginalFunction(AggregateFunction function) {
+            return kind == IvmAggFunctionKind.BOOL_AND ? function instanceof BoolAnd : function instanceof BoolOr;
+        }
+
+        @Override
+        public IvmAggFunctionKind handledFunctionKind() {
+            return kind;
+        }
+
+        @Override
+        protected List<IvmAggStateKey> hiddenStateKeys(AggregateFunction function, long minMaxTopK) {
+            return ImmutableList.of(IvmAggStateKey.COUNT, IvmAggStateKey.TRUE_COUNT);
+        }
+
+        @Override
+        boolean visibleColumnHoldsValueState(IvmAggTarget target) {
+            return false;
+        }
+
+        @Override
+        public void appendDeltaAggregateOutputs(IvmAggTarget target, Slot dmlFactorSlot,
+                List<NamedExpression> outputs, IvmAggExpressionBuilder ctx) {
+            super.appendDeltaAggregateOutputs(target, dmlFactorSlot, outputs, ctx);
+            Expression arg = target.getExprArgs().get(0);
+            outputs.add(new Alias(new Sum(new If(arg, dmlFactorSlot, new TinyIntLiteral((byte) 0))),
+                    ctx.deltaColumnName(target, IvmAggFunctionKind.TRUE_COUNT)));
+        }
+
+        @Override
+        protected List<IvmAggFunctionKind> applyDeltaSlotKinds(IvmAggTarget target) {
+            return ImmutableList.of(IvmAggFunctionKind.COUNT, IvmAggFunctionKind.TRUE_COUNT);
+        }
+
+        @Override
+        public void appendApplyExpressions(IvmAggTarget target, IvmAggApplyContext applyContext) {
+            IvmAggExpressionBuilder ctx = applyContext.expressions();
+            Expression count = applyContext.buildNewHiddenCount(target);
+            Expression trueCount = applyContext.buildNewHiddenCount(target, IvmAggStateKey.TRUE_COUNT);
+            applyContext.putFinalExpression(target, target.stateColumnName(IvmAggStateKey.COUNT), count);
+            applyContext.putFinalExpression(target, target.stateColumnName(IvmAggStateKey.TRUE_COUNT), trueCount);
+            Expression result = kind == IvmAggFunctionKind.BOOL_AND
+                    ? new EqualTo(trueCount, count) : ctx.isPositive(trueCount);
+            applyContext.putFinalExpression(target, target.getVisibleSlot().getName(),
+                    new If(ctx.isPositive(count), result, new NullLiteral(BooleanType.INSTANCE)));
+        }
     }
 }
