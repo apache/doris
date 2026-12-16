@@ -122,15 +122,16 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         if (MapUtils.isEmpty(origProps)) {
             return;
         }
+        String table = HadoopClientOptions.viewFsTable(origProps);
         userOverriddenHdfsConfig = new HashMap<>();
         origProps.forEach((key, value) -> {
-            if (isHdfsProviderOption(key, value)) {
+            if (isHdfsProviderOption(key, value, table)) {
                 userOverriddenHdfsConfig.put(key, value);
             }
         });
     }
 
-    private boolean isHdfsProviderOption(String key, String value) {
+    private static boolean isHdfsProviderOption(String key, String value, String table) {
         Set<String> implementations = HDFS_IMPLEMENTATIONS.get(key);
         if (implementations != null) {
             if (!implementations.contains(StringUtils.trimToEmpty(value))) {
@@ -138,7 +139,7 @@ public class HdfsProperties extends HdfsCompatibleProperties {
             }
             return true;
         }
-        return VIEWFS_SETTINGS.contains(key) || HadoopClientOptions.isHdfsOption(key, value, origProps);
+        return VIEWFS_SETTINGS.contains(key) || HadoopClientOptions.isHdfsOption(key, value, table);
     }
 
     private void initBackendConfigProperties() {

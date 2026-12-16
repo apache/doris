@@ -90,9 +90,10 @@ public class JfsProperties extends HdfsCompatibleProperties {
         if (MapUtils.isEmpty(origProps)) {
             return;
         }
+        String table = HadoopClientOptions.viewFsTable(origProps);
         userOverriddenConfig = new HashMap<>();
         origProps.forEach((key, value) -> {
-            if (HadoopClientOptions.isHdfsOption(key, value, origProps)) {
+            if (HadoopClientOptions.isHdfsOption(key, value, table)) {
                 userOverriddenConfig.put(key, value);
             }
         });

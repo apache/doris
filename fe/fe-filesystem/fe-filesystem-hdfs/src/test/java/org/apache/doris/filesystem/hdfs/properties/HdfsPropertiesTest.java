@@ -62,6 +62,21 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void sharedViewFsConfigurationPreservesOtherMountTables() {
+        String active = "fs.viewfs.mounttable.reporting.link./warehouse";
+        String archived = "fs.viewfs.mounttable.archive.linkNfly.prod.link./warehouse";
+        String home = "fs.viewfs.mounttable.archive.linkRegex.prod.homedir";
+        Map<String, String> resource = new HashMap<>(Map.of(
+                active, "hdfs://nn/reports", archived, "hdfs://nn/archive,2026", home, "/users"));
+        for (String root : new String[] {"viewfs://reporting/", "viewfs:///"}) {
+            resource.put("fs.defaultFS", root);
+            resource.put("fs.viewfs.mounttable.default.name.key", "reporting");
+            Map<String, String> resolved = resolve(resource);
+            resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+        }
+    }
+
+    @Test
     void rejectsUnrecognizedViewFsImplementations() {
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> resolve(Map.of("fs.hdfs.impl", "test.Unconfigured")));

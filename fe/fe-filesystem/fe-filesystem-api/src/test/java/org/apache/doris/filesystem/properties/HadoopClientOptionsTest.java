@@ -98,6 +98,29 @@ class HadoopClientOptionsTest {
     }
 
     @Test
+    void usesCanonicalDefaultFsWhenCheckingStatementMounts() {
+        String table = "team.linkNfly.prod";
+        String key = "fs.viewfs.mounttable." + table + ".link./warehouse";
+        String target = "hdfs://nn/data,2026";
+        String root = "viewfs://" + table + "/";
+        Map<String, String> selected = HadoopClientOptions.forStatement(Map.of(
+                "file_path", "/warehouse/out_", "FS.DEFAULTFS", root, "hadoop.username", "alice", key, target));
+        Assertions.assertEquals(root, selected.get("fs.defaultFS"));
+        Assertions.assertEquals(target, selected.get(key));
+        Assertions.assertEquals(target, HadoopClientOptions.forStatement(Map.of(
+                "BROKER.FS.DEFAULTFS", root, "broker." + key, target)).get("broker." + key));
+    }
+
+    @Test
+    void rejectsInvalidListEvenWhenTheTableNameLooksLikeARegexLink() {
+        String key = "fs.viewfs.mounttable.team.linkRegex.prod.linkMerge./warehouse";
+        Assertions.assertThrows(IllegalArgumentException.class, () -> HadoopClientOptions.forStatement(Map.of(
+                "Fs.DefaultFS", "viewfs://team.linkRegex.prod/", key, "hdfs://one/data,relative")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> HadoopClientOptions.forStatement(Map.of(
+                "fs.defaultFS", "viewfs://reporting/", key, "relative")));
+    }
+
+    @Test
     void checksEachMountTarget() {
         String key = "fs.viewfs.mounttable.cluster.one.linkMerge./warehouse";
         Assertions.assertTrue(HadoopClientOptions.isHdfsOption(key, "hdfs://one/data,hdfs://two/data"));
