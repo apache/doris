@@ -57,7 +57,7 @@ class OutFileClauseFileTest {
                 new StructField("unit:price", Type.INT), new StructField("item`code", Type.STRING))));
         clause.analyze(Arrays.asList(new SlotRef(Type.INT, true), new SlotRef(nested, true)),
                 Arrays.asList("id", "order, details`"), true);
-        Assertions.assertEquals("struct<`id`:int,`order, details```:struct<`unit:price`:int,`item``code`:string>>",
+        Assertions.assertEquals("struct<id:int,`order, details```:struct<`unit:price`:int,`item``code`:string>>",
                 clause.toSinkOptions().getOrcSchema());
     }
 
@@ -68,6 +68,21 @@ class OutFileClauseFileTest {
         clause.analyze(Collections.singletonList(new SlotRef(Type.INT, true)),
                 Collections.singletonList("amount"), true);
         Assertions.assertEquals("struct<`order:total`:int>", clause.toSinkOptions().getOrcSchema());
+    }
+
+    @Test
+    void orcDecodesOnlyExplicitSchemaIdentifiers() throws Exception {
+        OutFileClause explicit = new OutFileClause("hdfs://nn/export/schema_", "orc",
+                Map.of("hadoop.username", "doris", "schema", "`order:total`,int;`item``code`,int"));
+        explicit.analyze(Arrays.asList(new SlotRef(Type.INT, true), new SlotRef(Type.INT, true)),
+                Arrays.asList("amount", "code"), true);
+        Assertions.assertEquals("struct<`order:total`:int,`item``code`:int>", explicit.toSinkOptions().getOrcSchema());
+
+        OutFileClause generated = new OutFileClause("hdfs://nn/export/fields_", "orc",
+                Collections.singletonMap("hadoop.username", "doris"));
+        generated.analyze(Collections.singletonList(new SlotRef(Type.INT, true)),
+                Collections.singletonList("`order:total`"), true);
+        Assertions.assertEquals("struct<```order:total```:int>", generated.toSinkOptions().getOrcSchema());
     }
 
     @Test

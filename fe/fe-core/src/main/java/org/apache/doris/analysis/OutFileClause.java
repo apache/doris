@@ -53,9 +53,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 // For syntax select * from tbl INTO OUTFILE xxxx
 public class OutFileClause {
+
+    private static final Pattern SIMPLE_ORC_NAME = Pattern.compile("[a-zA-Z0-9_]+");
+    private static final Pattern QUOTED_ORC_NAME = Pattern.compile("`(?:[^`]++|``)++`");
 
     public static final List<String> RESULT_COL_NAMES = Lists.newArrayList();
     public static final List<Type> RESULT_COL_TYPES = Lists.newArrayList();
@@ -342,7 +346,10 @@ public class OutFileClause {
     }
 
     private static String quoteOrcFieldName(String name) {
-        // The ORC parser must see one field name even when a label contains type delimiters.
+        // Keep the existing schema text for names the ORC parser accepts without quoting.
+        if (SIMPLE_ORC_NAME.matcher(name).matches()) {
+            return name;
+        }
         return "`" + name.replace("`", "``") + "`";
     }
 
@@ -705,7 +712,12 @@ public class OutFileClause {
                     throw new AnalysisException(errorMsg);
                 }
             }
-            orcSchemas.add(Pair.of(fields[0], fields[1]));
+            // Only the schema property can contain ORC syntax. SQL labels already contain literal names.
+            String name = fields[0];
+            if (QUOTED_ORC_NAME.matcher(name).matches()) {
+                name = name.substring(1, name.length() - 1).replace("``", "`");
+            }
+            orcSchemas.add(Pair.of(name, fields[1]));
         }
         copiedProps.remove(SCHEMA);
     }
