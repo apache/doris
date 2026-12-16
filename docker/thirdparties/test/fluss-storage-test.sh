@@ -64,6 +64,49 @@ export FLUSS_REMOTE_DATA_DIR=/another-root/files
 check_path "$FLUSS_REMOTE_DATA_DIR"
 export THIRD_PARTY_PREBAKE_ENABLED=0
 check_path "$FLUSS_REMOTE_DATA_DIR"
+# A literal address must remain a single env assignment.
+: >"$EVENTS"
+if FLUSS_HOST_IP='host"extra' bash run-thirdparties-docker.sh -c fluss >launcher.log 2>&1; then
+    echo "invalid address accepted" >&2
+    exit 1
+fi
+[[ ! -s $EVENTS ]]
+
+# The launcher's selected NIC wins over a changed route or caller environment.
+dir=docker-compose/fluss
+mkdir "$dir/scripts"
+cp "$root/$dir/scripts/verify-fixture.sh" "$dir/scripts/"
+cat >"$dir/scripts/verify_fixture.py" <<'PY'
+import os
+import sys
+if "--offline" not in sys.argv:
+    print(os.environ["FLUSS_HOST_IP"], os.environ["DOCKER_FLUSS_COORDINATOR_EXTERNAL_PORT"],
+          os.environ["DOCKER_FLUSS_TABLET_EXTERNAL_PORT"])
+PY
+cat >bin/ip <<'EOF'
+#!/usr/bin/env bash
+echo route >>"$EVENTS"
+echo '1.1.1.1 dev eth1 src 192.0.2.80'
+EOF
+printf '#!/bin/sh\necho Linux\n' >bin/uname
+chmod +x bin/ip bin/uname
+IP_HOST=192.0.2.70 check_path "$FLUSS_REMOTE_DATA_DIR"
+verify=(bash "$dir/scripts/verify-fixture.sh" --mode restore)
+export IP_HOST=127.0.0.1
+[[ $("${verify[@]}") == '192.0.2.70 19123 19124' ]] || { echo 'verification probed a different NIC' >&2; exit 1; }
+grep -Fxq 'FLUSS_HOST_IP="192.0.2.70"' "$dir/fluss.env"
+[[ $(FLUSS_HOST_IP=192.0.2.90 "${verify[@]}") == '192.0.2.70 19123 19124' ]]
+if grep -qx route "$EVENTS"; then exit 1; fi
+# Older rendered files contain a parameter expansion. Missing files must
+# still have port defaults, and neither case probes during offline checks.
+echo 'FLUSS_HOST_IP="${FLUSS_HOST_IP:-127.0.0.1}"' >"$dir/fluss.env"
+echo 'DOCKER_FLUSS_COORDINATOR_EXTERNAL_PORT=29123' >>"$dir/fluss.env"
+echo 'DOCKER_FLUSS_TABLET_EXTERNAL_PORT=29124' >>"$dir/fluss.env"
+[[ $("${verify[@]}") == '192.0.2.80 29123 29124' ]]
+rm "$dir/fluss.env"
+[[ $("${verify[@]}") == '192.0.2.80 19123 19124' ]]
+"${verify[@]}" --offline unused
+[[ $(grep -cx route "$EVENTS") == 2 ]]
 : >"$EVENTS"
 THIRD_PARTY_PREBAKE_ENABLED=1 FLUSS_HOST_IP=127.0.0.1 bash run-thirdparties-docker.sh -c fluss --stop >launcher.log
 [[ $(cat "$EVENTS") == down ]]

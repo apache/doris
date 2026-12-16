@@ -1611,7 +1611,7 @@ try_fluss_snapshot() {
 
 start_fluss() {
     local fluss_dir="${ROOT}/docker-compose/fluss"
-    local fluss_host_ip
+    local fluss_host_ip=""
 
     if [[ $HOST_OS == Linux ]] && command -v flock >/dev/null; then
         # An export passes the already locked directory to its cold launcher.
@@ -1622,6 +1622,10 @@ start_fluss() {
     if [[ "${STOP}" -ne 1 ]]; then
         . "${fluss_dir}/fluss-network.sh"
         fluss_host_ip="$(resolve_fluss_host_ip)" || return
+        if [[ ! $fluss_host_ip =~ ^[][A-Za-z0-9_.:%-]+$ ]]; then
+            echo "Invalid FLUSS_HOST_IP" >&2
+            return 1
+        fi
         export FLUSS_HOST_IP="${fluss_host_ip}"
     fi
 
@@ -1638,8 +1642,11 @@ start_fluss() {
     if [[ $FLUSS_ARTIFACT_CACHE != /* ]]; then
         FLUSS_ARTIFACT_CACHE="$PWD/$FLUSS_ARTIFACT_CACHE"
     fi
-    CONTAINER_UID="${CONTAINER_UID}" envsubst \
-        <"${fluss_dir}/fluss.env.tpl" >"${fluss_dir}/fluss.env"
+    # envsubst leaves the template's shell default expression intact. Record the
+    # address chosen for this launch so an independent verifier sees the same NIC.
+    CONTAINER_UID="${CONTAINER_UID}" envsubst <"$fluss_dir/fluss.env.tpl" |
+        awk -v host="$fluss_host_ip" 'host != "" && /^FLUSS_HOST_IP=/ { $0 = "FLUSS_HOST_IP=\"" host "\"" } 1' \
+        >"$fluss_dir/fluss.env"
     set -a
     # shellcheck source=/dev/null
     . "${fluss_dir}/fluss.env"

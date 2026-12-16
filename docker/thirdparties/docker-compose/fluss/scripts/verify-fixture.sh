@@ -26,10 +26,20 @@ HOST_OS=$(uname -s)
 
 # An offline check runs before the tablet server consumes its clean marker.
 if [[ ${3:-} != --offline ]]; then
-    FLUSS_HOST_IP=$(resolve_fluss_host_ip)
-    export FLUSS_HOST_IP
-    set -a
-    . "$dir/fluss.env"
-    set +a
+    # Read just the listeners. Old env files still contain a shell default
+    # expression, which must not override address discovery on this host.
+    listeners="$dir/fluss.env"
+    [[ -f "$listeners" ]] || listeners="$dir/fluss.env.tpl"
+    host=""
+    while IFS='=' read -r key value; do
+        case "$key" in
+            FLUSS_HOST_IP)
+                if [[ $value =~ ^\"([^\"\$]+)\"$ ]]; then host="${BASH_REMATCH[1]}"; fi ;;
+            DOCKER_FLUSS_COORDINATOR_EXTERNAL_PORT|DOCKER_FLUSS_TABLET_EXTERNAL_PORT)
+                export "$key=$value" ;;
+        esac
+    done <"$listeners"
+    if [[ -z $host ]]; then host=$(resolve_fluss_host_ip); fi
+    export FLUSS_HOST_IP="$host"
 fi
 exec python3 -B "$dir/scripts/verify_fixture.py" "$@"

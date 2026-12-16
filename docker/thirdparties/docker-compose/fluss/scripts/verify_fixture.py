@@ -220,14 +220,13 @@ def check_objects(lake):
     return {"objects": objects, "samples": samples}
 
 
-def verify_sql():
+def verify_sql(lake):
     # Keep credentials inside the existing SQL client. Never print its SQL transcript.
-    sql = """
-SET 'execution.runtime-mode' = 'batch';
-SET 'sql-client.execution.result-mode' = 'tableau';
+    sql = (ROOT / "sql/lake-readable-counts.sql").read_text() + """
 SET 'parallelism.default' = '2';
 CREATE CATALOG fixture WITH ('type'='fluss', 'bootstrap.servers'='__BOOTSTRAP__',
-  'paimon.s3.access-key'='__ACCESS__', 'paimon.s3.secret-key'='__SECRET__');
+  'paimon.s3.access-key'='__FLUSS_LAKE_S3_ACCESS_KEY__',
+  'paimon.s3.secret-key'='__FLUSS_LAKE_S3_SECRET_KEY__');
 USE CATALOG fixture;
 USE fluss_test;
 """
@@ -240,18 +239,33 @@ USE fluss_test;
             expected[table] += f"/{SUMS[table]}"
         queries.append(f"SELECT CONCAT('ROWS:{table}=', CAST(COUNT(*) AS STRING){suffix}) "
                        f"AS marker FROM {table}")
+    # Fluss can merge a stale lake with newer log records. Read the updated
+    # keys directly from the snapshots advertised to lake-only consumers.
+    updates = {"lake_pk": (2, "lp2-lake"), "lake_pk_multi": (5, "m5-lake")}
+    for table, (key, _) in updates.items():
+        sid = str(lake[table])
+        require(re.fullmatch(r"[1-9][0-9]*", sid), f"invalid readable snapshot ID: {table}")
+        queries.append(f"SELECT CONCAT('LAKE:{table}=', name) AS marker "
+                       f"FROM paimon_catalog.fluss_test.{table} /*+ OPTIONS('scan.snapshot-id'='{sid}') */ "
+                       f"WHERE id = {key}")
     sql += "\nUNION ALL\n".join(queries) + ";\n"
     output = docker("exec", "-i", "--user", "9999:9999", service("sql-client"), "bash", "-ec", """
         file=$(mktemp --suffix=.sql)
         trap 'rm -f "$file"' EXIT
         sed -e "s/__BOOTSTRAP__/$FLUSS_BOOTSTRAP_SERVERS/g" \
-            -e "s/__ACCESS__/$FLUSS_LAKE_S3_ACCESS_KEY/g" \
-            -e "s/__SECRET__/$FLUSS_LAKE_S3_SECRET_KEY/g" >"$file"
+            -e "s|__FLUSS_PAIMON_WAREHOUSE__|$FLUSS_PAIMON_WAREHOUSE|g" \
+            -e "s|__FLUSS_LAKE_S3_ENDPOINT__|$FLUSS_LAKE_S3_ENDPOINT|g" \
+            -e "s|__FLUSS_LAKE_S3_ACCESS_KEY__|$FLUSS_LAKE_S3_ACCESS_KEY|g" \
+            -e "s|__FLUSS_LAKE_S3_SECRET_KEY__|$FLUSS_LAKE_S3_SECRET_KEY|g" >"$file"
         /opt/flink/bin/sql-client.sh -f "$file"
     """, stdin=sql.encode(), timeout=240).decode()
     results = re.findall(r"^\|\s*ROWS:(\w+)=([0-9/]+)\s*\|$", output, re.M)
     require("[ERROR]" not in output and len(results) == len(ROWS) and dict(results) == expected,
             f"unexpected Flink results: {dict(results)}")
+    values = re.findall(r"^\|\s*LAKE:(\w+)=(.*?)\s*\|$", output, re.M)
+    require(sorted(values) == sorted((t, value) for t, (_, value) in updates.items()),
+            "missing or stale Paimon updates in readable snapshots")
+    print("Verified readable Paimon updates:", " ".join(f"{k}={v}" for k, v in sorted(values)))
     print("Verified 30 SQL counts:", " ".join(f"{k}={v}" for k, v in sorted(results)))
     jobs = docker("exec", service("jobmanager"), "curl", "-fsS", "http://localhost:8081/jobs/overview")
     require(all(j["state"] in ("CANCELED", "FINISHED") for j in json.loads(jobs)["jobs"]),
@@ -300,9 +314,9 @@ def main():
         return
 
     check_services(export)
-    if export:
-        verify_sql()
     lake, marks, kv_count = check_metadata(data)
+    if export:
+        verify_sql(lake)
     actual = check_objects(lake)
     # The immutable fixture stops writing before export. Check every reader-visible
     # file after startup too, including small offset files and shared SSTs.

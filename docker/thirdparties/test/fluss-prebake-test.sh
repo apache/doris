@@ -125,6 +125,35 @@ reject(v.physical, image)
 (tablet / "recovery-point-offset-checkpoint").write_text("different")
 reject(v.physical, image)
 reject(v.remote_file, image, "/another/checkout/kv/file")
+# A same-key update preserves counts and ID sums. Only a read of the
+# coordinator's exact Paimon snapshot can prove the lake saw the new value.
+lake = {name: n for n, name in enumerate(v.LAKE, 41)}
+queries = []
+def fake_docker(*args, stdin=None, **kwargs):
+    if stdin is None:
+        assert args[1].endswith("fluss-jobmanager")
+        return b'{"jobs": []}'
+    queries.append(stdin.decode())
+    markers = [f"| ROWS:{name}={count}" + (f"/{v.SUMS[name]}" if name in v.SUMS else "") + " |"
+               for name, count in v.ROWS.items()]
+    return "\n".join(markers + updates).encode()
+
+v.docker = fake_docker
+updates = ["| LAKE:lake_pk=lp2-lake |", "| LAKE:lake_pk_multi=m5-lake |"]
+v.verify_sql(lake)
+sql, = queries
+assert sql.count("ROWS:") == 30 and sql.count("OPTIONS('scan.snapshot-id'=") == 2
+assert "CREATE CATALOG paimon_catalog" in sql
+for table, key in [("lake_pk", 2), ("lake_pk_multi", 5)]:
+    assert (f"FROM paimon_catalog.fluss_test.{table} /*+ OPTIONS('scan.snapshot-id'='{lake[table]}') */ "
+            f"WHERE id = {key}") in sql
+updates[0] = "| LAKE:lake_pk=lp2 |"
+reject(v.verify_sql, lake)
+updates = ["| LAKE:lake_pk=lp2-lake |"]
+reject(v.verify_sql, lake)
+reject(v.verify_sql, dict(lake, lake_pk="invalid"))
+assert len(queries) == 3
+print("PASS: pinned Paimon updates, stale and missing lake values")
 print("PASS: producer inputs, manifests, unsafe members and checkpoint gates")
 PY
 )
