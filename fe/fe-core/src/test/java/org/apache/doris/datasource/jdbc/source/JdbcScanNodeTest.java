@@ -53,6 +53,27 @@ import java.util.List;
 public class JdbcScanNodeTest {
 
     @Test
+    public void testBackslashTextStaysLocal() throws Exception {
+        Method method = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
+                TOdbcTableType.class, Expr.class);
+        method.setAccessible(true);
+        SlotRef slot = new SlotRef(null, "path_text");
+        slot.setType(Type.STRING);
+        StringLiteral path = new StringLiteral("dir\\notes");
+        Expr eq = new BinaryPredicate(Operator.EQ, slot, path);
+        Expr plain = new BinaryPredicate(Operator.EQ, slot, new StringLiteral("notes"));
+        for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.MYSQL, TOdbcTableType.CLICKHOUSE,
+                TOdbcTableType.POSTGRESQL)) {
+            Assert.assertEquals(true, method.invoke(null, dialect, plain));
+            Assert.assertEquals(false, method.invoke(null, dialect, eq));
+            Assert.assertEquals(false, method.invoke(null, dialect,
+                    new InPredicate(slot, Arrays.asList(new StringLiteral("notes"), path), false)));
+            Assert.assertEquals(false, method.invoke(null, dialect,
+                    new CompoundPredicate(CompoundPredicate.Operator.OR, plain, eq)));
+        }
+    }
+
+    @Test
     public void testUdfNamedAbsStaysLocal() throws Exception {
         Method method = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
                 TOdbcTableType.class, Expr.class);

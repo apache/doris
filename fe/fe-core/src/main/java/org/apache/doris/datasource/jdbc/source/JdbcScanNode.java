@@ -31,6 +31,7 @@ import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.UuidLiteral;
 import org.apache.doris.catalog.ArrayType;
@@ -562,6 +563,12 @@ public class JdbcScanNode extends ExternalScanNode {
     }
 
     private static boolean shouldPushDownConjunct(TOdbcTableType tableType, Expr expr) {
+        // Remote escape rules can change a text literal, including one inside CASE.
+        // Reject the conjunct before SQL rendering so its LIMIT also stays local.
+        if (expr.contains((Expr child) -> child instanceof StringLiteral
+                && child.getStringValue().indexOf('\\') >= 0)) {
+            return false;
+        }
         // Check the original tree before dialect rewrites can erase a UDF's identity.
         if (expr.contains((Expr child) -> child instanceof FunctionCallExpr
                 && ((FunctionCallExpr) child).isNonBuiltinFunction())) {
