@@ -48,6 +48,7 @@
 
 #include "common/defer.h"
 #include "common/stopwatch.h"
+#include "meta-service/meta_server.h"
 #include "meta-service/meta_service.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-service/meta_service_schema.h"
@@ -314,8 +315,8 @@ Recycler::Recycler(std::shared_ptr<TxnKv> txn_kv) : txn_kv_(std::move(txn_kv)) {
             RecyclerThreadPoolGroup(std::move(s3_producer_pool), std::move(recycle_tablet_pool),
                                     std::move(group_recycle_function_pool));
 
-    auto resource_mgr = std::make_shared<ResourceManager>(txn_kv_);
-    txn_lazy_committer_ = std::make_shared<TxnLazyCommitter>(txn_kv_, std::move(resource_mgr));
+    resource_mgr_ = std::make_shared<ResourceManager>(txn_kv_);
+    txn_lazy_committer_ = std::make_shared<TxnLazyCommitter>(txn_kv_, resource_mgr_);
     snapshot_manager_ = create_snapshot_manager(txn_kv_);
 }
 
@@ -392,7 +393,7 @@ void Recycler::recycle_callback() {
             continue;
         }
         auto instance_recycler = std::make_shared<InstanceRecycler>(
-                txn_kv_, instance, _thread_pool_group, txn_lazy_committer_);
+                txn_kv_, instance, _thread_pool_group, txn_lazy_committer_, resource_mgr_);
 
         if (int r = instance_recycler->init(); r != 0) {
             LOG(WARNING) << "failed to init instance recycler, instance_id=" << instance_id
@@ -507,8 +508,21 @@ int Recycler::start(brpc::Server* server) {
     initialize_azure_sdk(config::azure_log_level);
 #endif
 
+    if (int ret = resource_mgr_->init(); ret != 0) {
+        LOG(ERROR) << "failed to init resource manager, ret=" << ret;
+        return ret;
+    }
+
+    if (config::enable_instance_update_watcher) {
+        instance_watcher_ = std::make_unique<MetaServerInstanceWatcher>(txn_kv_, resource_mgr_);
+        if (int ret = instance_watcher_->start(); ret != 0) {
+            LOG(ERROR) << "failed to start instance watcher, ret=" << ret;
+            return ret;
+        }
+    }
+
     if (config::enable_checker) {
-        checker_ = std::make_unique<Checker>(txn_kv_);
+        checker_ = std::make_unique<Checker>(txn_kv_, resource_mgr_);
         int ret = checker_->start();
         std::string msg;
         if (ret != 0) {
@@ -581,6 +595,9 @@ void Recycler::stop() {
     }
     if (snapshot_chain_compactor_) {
         snapshot_chain_compactor_->stop();
+    }
+    if (instance_watcher_) {
+        instance_watcher_->stop();
     }
 }
 
@@ -680,6 +697,23 @@ private:
 InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
                                    RecyclerThreadPoolGroup thread_pool_group,
                                    std::shared_ptr<TxnLazyCommitter> txn_lazy_committer)
+        : InstanceRecycler(txn_kv, instance, std::move(thread_pool_group),
+                           std::move(txn_lazy_committer),
+                           std::make_shared<ResourceManager>(txn_kv)) {
+    if (int ret = resource_mgr_->init(); ret != 0) {
+        LOG(WARNING) << "failed to init private resource manager, instance_id=" << instance_id_
+                     << " ret=" << ret;
+    }
+    resource_mgr_->refresh_instance(instance_id_, instance);
+    if (txn_lazy_committer_ && txn_lazy_committer_->resource_manager() != nullptr) {
+        txn_lazy_committer_->resource_manager()->refresh_instance(instance_id_, instance);
+    }
+}
+
+InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
+                                   RecyclerThreadPoolGroup thread_pool_group,
+                                   std::shared_ptr<TxnLazyCommitter> txn_lazy_committer,
+                                   std::shared_ptr<ResourceManager> resource_mgr)
         : txn_kv_(std::move(txn_kv)),
           instance_id_(instance.instance_id()),
           instance_info_(instance),
@@ -687,16 +721,11 @@ InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const Instance
           _thread_pool_group(std::move(thread_pool_group)),
           txn_lazy_committer_(std::move(txn_lazy_committer)),
           delete_bitmap_lock_white_list_(std::make_shared<DeleteBitmapLockWhiteList>()),
-          resource_mgr_(std::make_shared<ResourceManager>(txn_kv_)) {
+          resource_mgr_(std::move(resource_mgr)) {
+    DCHECK(resource_mgr_);
     delete_bitmap_lock_white_list_->init();
-    resource_mgr_->init();
-
     snapshot_manager_ = create_snapshot_manager(txn_kv_);
-
-    // Since the recycler's resource manager could not be notified when instance info changes,
-    // we need to refresh the instance info here to ensure the resource manager has the latest info.
-    txn_lazy_committer_->resource_manager()->refresh_instance(instance_id_, instance);
-};
+}
 
 InstanceRecycler::~InstanceRecycler() = default;
 

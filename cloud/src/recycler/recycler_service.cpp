@@ -193,7 +193,8 @@ void RecyclerServiceImpl::statistics_recycle(StatisticsRecycleRequest& req, Meta
             continue;
         }
         auto instance_recycler = std::make_shared<InstanceRecycler>(
-                txn_kv_, instance, recycler_->_thread_pool_group, txn_lazy_committer_);
+                txn_kv_, instance, recycler_->_thread_pool_group, txn_lazy_committer_,
+                recycler_->resource_manager());
 
         if (int r = instance_recycler->init(); r != 0) {
             LOG(WARNING) << "failed to init instance recycler, instance_id=" << id << " ret=" << r;
@@ -476,12 +477,10 @@ std::pair<MetaServiceCode, std::string> RecyclerServiceImpl::skip_instance_data_
     return {MetaServiceCode::OK, "OK"};
 }
 
-void recycle_copy_jobs(const std::shared_ptr<TxnKv>& txn_kv, const std::string& instance_id,
-                       MetaServiceCode& code, std::string& msg,
-                       RecyclerThreadPoolGroup thread_pool_group,
-                       std::shared_ptr<TxnLazyCommitter> txn_lazy_committer) {
+void RecyclerServiceImpl::recycle_copy_jobs(const std::string& instance_id, MetaServiceCode& code,
+                                            std::string& msg) {
     std::unique_ptr<Transaction> txn;
-    TxnErrorCode err = txn_kv->create_txn(&txn);
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         code = MetaServiceCode::KV_TXN_CREATE_ERR;
         msg = "failed to create txn";
@@ -517,8 +516,9 @@ void recycle_copy_jobs(const std::shared_ptr<TxnKv>& txn_kv, const std::string& 
         }
     }
 
-    auto recycler = std::make_unique<InstanceRecycler>(txn_kv, instance, thread_pool_group,
-                                                       txn_lazy_committer);
+    auto recycler =
+            std::make_unique<InstanceRecycler>(txn_kv_, instance, recycler_->thread_pool_group(),
+                                               txn_lazy_committer_, recycler_->resource_manager());
     if (recycler->init() != 0) {
         LOG(WARNING) << "failed to init InstanceRecycler recycle_copy_jobs on instance "
                      << instance_id;

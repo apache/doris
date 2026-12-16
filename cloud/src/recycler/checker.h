@@ -163,6 +163,7 @@ private:
 class Checker {
 public:
     explicit Checker(std::shared_ptr<TxnKv> txn_kv);
+    explicit Checker(std::shared_ptr<TxnKv> txn_kv, std::shared_ptr<ResourceManager> resource_mgr);
     ~Checker();
 
     int start();
@@ -203,8 +204,12 @@ private:
 
 class InstanceChecker {
 public:
+    // Production callers should pass the shared ResourceManager via the 3-arg/4-arg constructor.
+    // This 2-arg overload creates and initializes a private ResourceManager for standalone
+    // unit tests.
+    explicit InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id);
     explicit InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id,
-                             std::shared_ptr<ResourceManager> resource_mgr = nullptr,
+                             std::shared_ptr<ResourceManager> resource_mgr,
                              std::shared_ptr<SharedStorageIndex> shared_storage_index = nullptr);
     // Return 0 if success, otherwise error
     int init(const InstanceInfoPB& instance);

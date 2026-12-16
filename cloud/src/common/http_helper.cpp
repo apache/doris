@@ -795,8 +795,7 @@ HttpResponse process_recycle_copy_jobs(RecyclerServiceImpl* service, brpc::Contr
     }
     MetaServiceCode code = MetaServiceCode::OK;
     std::string msg = "OK";
-    recycle_copy_jobs(service->txn_kv(), *instance_id, code, msg,
-                      service->recycler()->thread_pool_group(), service->txn_lazy_committer());
+    service->recycle_copy_jobs(*instance_id, code, msg);
     return http_text_reply(code, msg, msg);
 }
 

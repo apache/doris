@@ -130,8 +130,17 @@ TxnErrorCode collect_pending_table_stream_drops(
     return iter->error_code();
 }
 
-Checker::Checker(std::shared_ptr<TxnKv> txn_kv)
-        : txn_kv_(std::move(txn_kv)), resource_mgr_(std::make_shared<ResourceManager>(txn_kv_)) {
+Checker::Checker(std::shared_ptr<TxnKv> txn_kv) : txn_kv_(std::move(txn_kv)) {
+    resource_mgr_ = std::make_shared<ResourceManager>(txn_kv_);
+    if (int ret = resource_mgr_->init(); ret != 0) {
+        LOG(ERROR) << "failed to init resource manager, ret=" << ret;
+    }
+    ip_port_ = std::string(butil::my_ip_cstr()) + ":" + std::to_string(config::brpc_listen_port);
+}
+
+Checker::Checker(std::shared_ptr<TxnKv> txn_kv, std::shared_ptr<ResourceManager> resource_mgr)
+        : txn_kv_(std::move(txn_kv)), resource_mgr_(std::move(resource_mgr)) {
+    DCHECK(resource_mgr_);
     ip_port_ = std::string(butil::my_ip_cstr()) + ":" + std::to_string(config::brpc_listen_port);
 }
 
@@ -660,6 +669,14 @@ int SharedStorageIndex::get_shared_resource_owners(std::string_view instance_id,
     return 0;
 }
 
+InstanceChecker::InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id)
+        : InstanceChecker(txn_kv, instance_id, std::make_shared<ResourceManager>(txn_kv)) {
+    if (int ret = resource_mgr_->init(); ret != 0) {
+        LOG(WARNING) << "failed to init private resource manager, instance_id=" << instance_id_
+                     << " ret=" << ret;
+    }
+}
+
 InstanceChecker::InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id,
                                  std::shared_ptr<ResourceManager> resource_mgr,
                                  std::shared_ptr<SharedStorageIndex> shared_storage_index)
@@ -667,20 +684,16 @@ InstanceChecker::InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::strin
           instance_id_(instance_id),
           resource_mgr_(std::move(resource_mgr)),
           shared_storage_index_(std::move(shared_storage_index)) {
+    DCHECK(resource_mgr_);
     snapshot_manager_ = create_snapshot_manager(txn_kv);
     if (!shared_storage_index_) {
         shared_storage_index_ = std::make_shared<SharedStorageIndex>(txn_kv);
-    }
-    if (!resource_mgr_) {
-        resource_mgr_ = std::make_shared<ResourceManager>(std::move(txn_kv));
-        resource_mgr_->init();
     }
 }
 
 int InstanceChecker::init(const InstanceInfoPB& instance) {
     table_stream_versioned_write_ = instance.multi_version_status() == MULTI_VERSION_WRITE_ONLY ||
                                     instance.multi_version_status() == MULTI_VERSION_READ_WRITE;
-    resource_mgr_->refresh_instance(instance_id_, instance);
 
     int ret = init_obj_store_accessors(instance);
     if (ret != 0) {

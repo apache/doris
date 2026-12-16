@@ -1746,4 +1746,88 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
     EXPECT_EQ(nodes.size(), 1);
 }
 
+TEST(ResourceManagerTest, InitPopulatesAllCachesConsistentWithRefresh) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    auto write_instance = [&](const InstanceInfoPB& inst) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key(inst.instance_id()), inst.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    };
+
+    // 1. Active clone with multi-version status and source snapshot info.
+    InstanceInfoPB active_clone;
+    active_clone.set_instance_id("inst_active_clone");
+    active_clone.set_status(InstanceInfoPB::NORMAL);
+    active_clone.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_ENABLED);
+    active_clone.set_source_instance_id("inst_root");
+    active_clone.set_source_snapshot_id(Versionstamp(1000).to_string());
+    ASSERT_NO_FATAL_FAILURE(write_instance(active_clone));
+
+    // 2. Compacted clone should not populate source snapshot info.
+    InstanceInfoPB compacted_clone;
+    compacted_clone.set_instance_id("inst_compacted_clone");
+    compacted_clone.set_status(InstanceInfoPB::NORMAL);
+    compacted_clone.set_source_instance_id("inst_root");
+    compacted_clone.set_source_snapshot_id(Versionstamp(2000).to_string());
+    compacted_clone.set_snapshot_compact_status(SnapshotCompactStatus::SNAPSHOT_COMPACT_DONE);
+    ASSERT_NO_FATAL_FAILURE(write_instance(compacted_clone));
+
+    // 3. Predecessor/successor pair sharing a node cloud_unique_id.
+    auto add_compute_node = [](InstanceInfoPB* inst, const std::string& uid) {
+        auto* cluster = inst->add_clusters();
+        cluster->set_type(ClusterPB::COMPUTE);
+        cluster->set_cluster_id("cluster_id");
+        cluster->set_cluster_name("cluster_name");
+        auto* node = cluster->add_nodes();
+        node->set_cloud_unique_id(uid);
+        node->set_ip("127.0.0.1");
+        node->set_heartbeat_port(10000);
+    };
+
+    InstanceInfoPB pred;
+    pred.set_instance_id("inst_pred");
+    pred.set_status(InstanceInfoPB::NORMAL);
+    pred.set_successor_instance_id("inst_succ");
+    add_compute_node(&pred, "uid_shared");
+    ASSERT_NO_FATAL_FAILURE(write_instance(pred));
+
+    InstanceInfoPB succ;
+    succ.set_instance_id("inst_succ");
+    succ.set_status(InstanceInfoPB::NORMAL);
+    succ.set_original_instance_id("inst_pred");
+    succ.set_predecessor_instance_id("inst_pred");
+    succ.set_source_instance_id("inst_pred");
+    succ.set_source_snapshot_id(Versionstamp(3000).to_string());
+    add_compute_node(&succ, "uid_shared");
+    ASSERT_NO_FATAL_FAILURE(write_instance(succ));
+
+    ResourceManager resource_mgr(txn_kv);
+    ASSERT_EQ(resource_mgr.init(), 0);
+
+    std::string source_instance_id;
+    Versionstamp source_snapshot_version;
+    ASSERT_TRUE(resource_mgr.get_source_snapshot_info("inst_active_clone", &source_instance_id,
+                                                      &source_snapshot_version));
+    EXPECT_EQ(source_instance_id, "inst_root");
+    EXPECT_EQ(source_snapshot_version, Versionstamp(1000));
+    EXPECT_TRUE(resource_mgr.is_version_read_enabled("inst_active_clone"));
+    EXPECT_TRUE(resource_mgr.is_version_write_enabled("inst_active_clone"));
+
+    EXPECT_FALSE(resource_mgr.get_source_snapshot_info("inst_compacted_clone", &source_instance_id,
+                                                       &source_snapshot_version));
+
+    std::vector<NodeInfo> nodes;
+    EXPECT_EQ(resource_mgr.get_node("uid_shared", &nodes), "");
+    ASSERT_EQ(nodes.size(), 1);
+    EXPECT_EQ(nodes[0].instance_id, "inst_succ");
+
+    ASSERT_TRUE(resource_mgr.get_source_snapshot_info("inst_succ", &source_instance_id,
+                                                      &source_snapshot_version));
+    EXPECT_EQ(source_instance_id, "inst_pred");
+    EXPECT_EQ(source_snapshot_version, Versionstamp(3000));
+}
+
 } // namespace doris::cloud
