@@ -1324,19 +1324,8 @@ start_prebaked_hive() {
     echo "[$version] snapshot failed (exit $status), resetting all four volumes"
     fresh_hive_volumes "$version" "$prefix" || return 70
     bash "$ROOT/docker-compose/hive/scripts/prepare-hive-data.sh" || return $?
-    maybe_restore_baseline_to_volumes "$prefix" "$version" || return $?
-    if [[ $HIVE_BASELINE_RESTORE_RESULT == restored ]]; then
-        if start_checked_hive "$version" restored; then
-            prebake_summary
-            return 0
-        else
-            status=$?
-        fi
-        if (( status == 70 || status >= 128 )); then return "$status"; fi
-        summary_reason="baseline_$status"
-        echo "[$version] baseline failed (exit $status), rebuilding from empty volumes"
-        fresh_hive_volumes "$version" "$prefix" || return 70
-    fi
+    # The legacy baseline has no source hashes for the static HDFS trees.
+    # Both full-load modes must copy the current inputs after a snapshot miss.
     start_checked_hive "$version" missing || return $?
     prebake_summary
 }

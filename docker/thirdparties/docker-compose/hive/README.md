@@ -177,7 +177,7 @@ bash "$launcher" -c hive2,hive3 --hive-mode rebuild --hive-modules all
 
 Use `hive2` and `HIVE2_PREBAKE_CANDIDATE` for Hive 2. Leave both candidate variables unset to consume promoted tags. A hit mounts the carrier read-only with `type=image`, or copies it with `docker cp` on older engines. Keep space for the archive copy on that path. The consumer checks the manifest, SHA-256, four volumes, PostgreSQL ownership, HDFS identity, module state and representative queries. It prepares only runtime JARs. Snapshot module hashes use selected source files and pinned digests so the same checks work without extracted data.
 
-Each version can independently fall back to its verified OSS baseline and then to a cold build. A failed cleanup or interrupted restore aborts startup. Look for `PREBAKE_SUMMARY` in `docker/thirdparties/logs/start_hive{2,3}.log`. A successful fallback is still a cache miss. Run `bash docker/thirdparties/test/hive-prebake-test.sh` for offline checks.
+On a snapshot miss or failed verification, each version rebuilds once from current inputs on fresh volumes. Both full-load modes skip the legacy OSS baseline because it cannot attest to the current static HDFS files. A failed cleanup or interrupted restore aborts startup. Look for `PREBAKE_SUMMARY` in `docker/thirdparties/logs/start_hive{2,3}.log`. A successful fallback is still a cache miss. Run `bash docker/thirdparties/test/hive-prebake-test.sh` for offline checks.
 
 ### Startup Modes (`--hive-mode`)
 

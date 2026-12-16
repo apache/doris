@@ -121,6 +121,7 @@ assert (h2, h3) == (fp("hive2"), fp("hive3"))
 for name, effect in [("scripts/data/multi_catalog/test_wide_table/run.sh", (False, True)),
                      ("scripts/data/multi_catalog/logs1_parquet/create_table.hql", (False, True)),
                      ("scripts/create_preinstalled_scripts/run67.hql", (True, False)),
+                     ("scripts/preinstalled_data/data_case/partial_update/update.csv", (True, True)),
                      ("scripts/data/test/hive_test/run.sh", (True, True))]:
     path = Path(name)
     saved = path.read_bytes()
@@ -185,6 +186,7 @@ case "$1" in
         if [[ $* == *ServerVersion* ]]; then echo 29.9.3; else echo '["name=rootless"]'; fi ;;
     version) echo linux/amd64 ;;
     pull)
+        if [[ $2 == */hive3:* && ${MISS_THREE:-} ]]; then echo 'manifest unknown'; exit 1; fi
         if [[ $2 == */hive2:* && ${MISS_TWO:-} ]]; then echo 'manifest unknown'; exit 1; fi
         if [[ $2 != *@* && ${NO_TAG:-} && ! -f "$ARTIFACTS/pushed" ]]; then echo 'manifest unknown'; exit 1; fi
         if [[ -n ${ABORT:-} ]]; then exit "$ABORT"; fi
@@ -241,8 +243,22 @@ export MYSQL_SENTINEL="$tmp/docker-compose/mysql/data/sentinel" JFS_BUCKET_DIR="
 export PATH="$tmp/bin:$PATH"
 run() {
     : >"$EVENTS"
-    bash ./run-thirdparties-docker.sh -c "$1" --load-parallel 2 --hive-mode rebuild --hive-modules all >"$tmp/launch.log" 2>&1
+    bash ./run-thirdparties-docker.sh -c "$1" --load-parallel 2 --hive-mode "${2:-rebuild}" --hive-modules all >"$tmp/launch.log" 2>&1
 }
+# A stale OSS baseline cannot prove that static HDFS directories are current.
+for mode in rebuild refresh; do
+    MISS_THREE=1 BASELINE_OK=1 run hive3 "$mode"
+    if grep -q '^BASELINE ' "$EVENTS"; then echo "stale baseline used in $mode" >&2; exit 1; fi
+    [[ $(grep -c 'init-hive-baseline.sh' "$EVENTS") == 1 ]]
+    [[ $(grep -c 'refresh-hive-modules.sh' "$EVENTS") == 1 ]]
+    grep -q 'component=hive3 result=fallback' logs/start_hive3.log
+done
+THIRD_PARTY_PREBAKE_ENABLED=0 BASELINE_OK=1 run hive3 refresh
+grep -qx 'BASELINE hive3' "$EVENTS"
+if grep -Eq '^pull |init-hive-baseline.sh' "$EVENTS"; then exit 1; fi
+grep -q 'refresh-hive-modules.sh' "$EVENTS"
+echo 'PASS: both snapshot misses initialize HDFS, traditional refresh uses baseline'
+
 # The producer uses the ordinary rebuild launcher. Use the real settings
 # default here, not the Redis override used to isolate the other cases.
 (
@@ -287,6 +303,12 @@ grep -q 'component=hive3 result=hit' logs/start_hive3.log
 grep -q 'component=hive2 result=fallback' logs/start_hive2.log
 [[ $(grep -c '^RAW ' "$EVENTS") == 1 ]]
 grep -Fxq 'RAW common,hive2_only' "$EVENTS"
+MISS_THREE=1 BASELINE_OK=1 run hive2,hive3
+grep -q 'component=hive2 result=hit' logs/start_hive2.log
+grep -q 'component=hive3 result=fallback' logs/start_hive3.log
+grep -Fxq 'RAW common,hive3_only' "$EVENTS"
+[[ $(grep -c '^RAW ' "$EVENTS") == 1 ]]
+if grep -q '^BASELINE ' "$EVENTS"; then exit 1; fi
 NO_MOUNT=1 run hive3
 grep -q 'Snapshot transport: docker cp' logs/start_hive3.log
 grep -q '^create --pull=never hive3 /noop' "$EVENTS"
@@ -298,7 +320,8 @@ fallback() {
     for suffix in namenode datanode pgdata state; do
         [[ $(grep -c "^volume rm isolated-hive3-$suffix" "$EVENTS") == 2 ]]
     done
-    for key in '^RAW ' '^BASELINE ' init-hive-baseline.sh refresh-hive-modules.sh; do
+    if grep -q '^BASELINE ' "$EVENTS"; then exit 1; fi
+    for key in '^RAW ' init-hive-baseline.sh refresh-hive-modules.sh; do
         [[ $(grep -c "$key" "$EVENTS") == 1 ]]
     done
 }
@@ -310,9 +333,7 @@ echo tampered >"$ARTIFACTS/hive3/snapshot.tar.gz"
 fallback
 echo verified >"$ARTIFACTS/hive3/snapshot.tar.gz"
 PARTIAL=1 fallback
-BASELINE_OK=1 PARTIAL=1 run hive3
-if grep -q init-hive-baseline.sh "$EVENTS"; then exit 1; fi
-grep -q 'refresh-hive-modules.sh' "$EVENTS"
+BASELINE_OK=1 PARTIAL=1 fallback
 if BAD_STATE=1 BASELINE_OK=1 run hive3; then exit 1; fi
 [[ $(grep -c 'init-hive-baseline.sh' "$EVENTS") == 1 ]]
 for code in 70 130 143; do
