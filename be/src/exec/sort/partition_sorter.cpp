@@ -98,12 +98,10 @@ Status PartitionSorter::get_next(RuntimeState* state, Block* block, bool* eos) {
 
 Status PartitionSorter::_read_row_num(Block* output_block, bool* eos, int batch_size) {
     auto& queue = _state->get_queue();
-    size_t num_columns = _state->unsorted_block()->columns();
 
     auto scoped_mutable_block = VectorizedUtils::build_scoped_mutable_mem_reuse_block(
             output_block, *_state->unsorted_block());
     auto& m_block = scoped_mutable_block.mutable_block();
-    MutableColumns& merged_columns = m_block.mutable_columns();
     size_t merged_rows = 0;
 
     Defer defer {[&]() {
@@ -137,10 +135,7 @@ Status PartitionSorter::_read_row_num(Block* output_block, bool* eos, int batch_
         if (step) {
             merged_rows += step;
             _output_total_rows += step;
-            for (size_t i = 0; i < num_columns; ++i) {
-                merged_columns[i]->insert_range_from(*current->impl->columns[i], current->impl->pos,
-                                                     step);
-            }
+            RETURN_IF_ERROR(m_block.add_rows(current->impl->block.get(), current->impl->pos, step));
         }
 
         if (!current->impl->is_last(step)) {
@@ -156,12 +151,10 @@ Status PartitionSorter::_read_row_num(Block* output_block, bool* eos, int batch_
 Status PartitionSorter::_read_row_rank(Block* output_block, bool* eos, int batch_size) {
     *eos = false;
     auto& queue = _state->get_queue();
-    size_t num_columns = _state->unsorted_block()->columns();
 
     auto scoped_mutable_block = VectorizedUtils::build_scoped_mutable_mem_reuse_block(
             output_block, *_state->unsorted_block());
     auto& m_block = scoped_mutable_block.mutable_block();
-    MutableColumns& merged_columns = m_block.mutable_columns();
     size_t merged_rows = 0;
 
     while (queue.is_valid() && merged_rows < batch_size) {
@@ -184,9 +177,7 @@ Status PartitionSorter::_read_row_rank(Block* output_block, bool* eos, int batch
                 *_previous_row = *current;
                 _output_distinct_rows++;
             }
-            for (size_t i = 0; i < num_columns; ++i) {
-                merged_columns[i]->insert_from(*current->impl->columns[i], current->impl->pos);
-            }
+            m_block.add_row(current->impl->block.get(), current->impl->pos);
             merged_rows++;
             _output_total_rows++;
             if (!current->impl->is_last(1)) {

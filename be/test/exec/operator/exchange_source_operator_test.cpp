@@ -27,6 +27,7 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/common/partition_sort_utils.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/mock_operator.h"
 #include "exec/operator/operator_helper.h"
@@ -792,6 +793,55 @@ TEST_F(ExchangeRuntimeFilterTest, FullSortAndMergingExchangeKeepCommonFilters) {
     ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
     ASSERT_EQ(output.rows(), 1);
     EXPECT_EQ(output.get_by_position(1).column->get_int(0), 7);
+    ASSERT_TRUE(_local_state->close(state).ok());
+    auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
+    ASSERT_NE(skipped, nullptr);
+    EXPECT_EQ(skipped->value(), 6);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, PartitionTopNKeepsOnlyCommonFilters) {
+    auto* state = _runtime_states[0].get();
+    state->_query_options.__set_batch_size(2);
+    ASSERT_NO_FATAL_FAILURE(init_op(false, 0, -1, false, true));
+    ASSERT_NO_FATAL_FAILURE(publish_filter({1, 2}));
+    ASSERT_TRUE(_local_state->open(state).ok());
+    auto ordering = MockSlotRef::create_mock_contexts(0, std::make_shared<DataTypeInt64>());
+    for (auto algorithm :
+         {TopNAlgorithm::ROW_NUMBER, TopNAlgorithm::RANK, TopNAlgorithm::DENSE_RANK}) {
+        for (bool mixed : {false, true}) {
+            auto info = std::make_shared<PartitionSortInfo>(
+                    &ordering, -1, 0, &_pool, std::vector<bool> {true}, std::vector<bool> {false},
+                    _op->operator_row_desc_before_projection(), state, &_profile, false, 2,
+                    algorithm, TPartTopNPhase::TWO_PHASE_LOCAL);
+            PartitionBlocks partition(info, true);
+            // Fill one buffered block from two selectors, then interleave a second run.
+            auto first = ColumnHelper::create_block<DataTypeInt64>({10, 99}, {1, 9});
+            first.set_applied_runtime_filters({0b111});
+            partition.add_row_idx(0);
+            ASSERT_TRUE(partition.append_block_by_selector(&first, false).ok());
+            auto second = ColumnHelper::create_block<DataTypeInt64>({30}, {1});
+            second.set_applied_runtime_filters({0b101});
+            partition.add_row_idx(0);
+            ASSERT_TRUE(partition.append_block_by_selector(&second, false).ok());
+            ASSERT_EQ(partition._blocks.front()->applied_runtime_filters().bits, 0b101);
+            auto third = ColumnHelper::create_block<DataTypeInt64>({20, 40}, {mixed ? 9 : 2, 2});
+            third.set_applied_runtime_filters({mixed ? 0U : 0b011U});
+            partition.add_row_idx(0);
+            partition.add_row_idx(1);
+            ASSERT_TRUE(partition.append_block_by_selector(&third, true).ok());
+            partition.create_sorter_if_needed();
+            ASSERT_TRUE(partition.do_partition_topn_sort().ok());
+            ASSERT_EQ(partition._blocks.size(), 1);
+            auto& result = *partition._blocks.front();
+            ASSERT_EQ(result.rows(), 2);
+            EXPECT_EQ(result.applied_runtime_filters().bits, mixed ? 0 : 1);
+            _recvr->_block.swap(result);
+            bool eos = false;
+            Block output;
+            ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+            EXPECT_EQ(output.rows(), mixed ? 1 : 2);
+        }
+    }
     ASSERT_TRUE(_local_state->close(state).ok());
     auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
     ASSERT_NE(skipped, nullptr);
