@@ -183,7 +183,7 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
             return new RemoteObject(uri.key(), uri.key(), metadata.getEtag(), contentLength(metadata),
                     lastModifiedMs(metadata.getLastModified()));
         } catch (ObsException e) {
-            if (isNotFound(e)) {
+            if (isObjectNotFound(e)) {
                 throw new FileNotFoundException("Object not found: " + remotePath);
             }
             throw new IOException("headObject failed for " + remotePath + ": " + e.getMessage(), e);
@@ -452,10 +452,13 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
         return value;
     }
 
+    private static boolean isObjectNotFound(ObsException e) {
+        return (e.getResponseCode() == 404 || "NoSuchKey".equals(e.getErrorCode()))
+                && !"NoSuchBucket".equals(e.getErrorCode());
+    }
+
     private static boolean isNotFound(ObsException e) {
-        return e.getResponseCode() == 404
-                || "NoSuchKey".equals(e.getErrorCode())
-                || "NoSuchBucket".equals(e.getErrorCode());
+        return isObjectNotFound(e) || "NoSuchBucket".equals(e.getErrorCode());
     }
 
     private static long contentLength(ObjectMetadata metadata) {

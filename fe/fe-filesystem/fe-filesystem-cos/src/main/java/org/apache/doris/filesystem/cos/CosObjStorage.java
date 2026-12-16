@@ -207,7 +207,7 @@ public class CosObjStorage implements ObjStorage<COSClient> {
             return new RemoteObject(uri.key(), uri.key(), metadata.getETag(), metadata.getContentLength(),
                     lastModifiedMs(metadata.getLastModified()));
         } catch (CosServiceException e) {
-            if (isNotFound(e)) {
+            if (isObjectNotFound(e)) {
                 throw new FileNotFoundException("Object not found: " + remotePath);
             }
             throw new IOException("headObject failed for " + remotePath + ": " + e.getMessage(), e);
@@ -462,10 +462,13 @@ public class CosObjStorage implements ObjStorage<COSClient> {
                 + bucket + "; failing keys [" + sample + "]" + suffix, cause);
     }
 
+    private static boolean isObjectNotFound(CosServiceException e) {
+        return (e.getStatusCode() == 404 || "NoSuchKey".equals(e.getErrorCode()))
+                && !"NoSuchBucket".equals(e.getErrorCode());
+    }
+
     private static boolean isNotFound(CosServiceException e) {
-        return e.getStatusCode() == 404
-                || "NoSuchKey".equals(e.getErrorCode())
-                || "NoSuchBucket".equals(e.getErrorCode());
+        return isObjectNotFound(e) || "NoSuchBucket".equals(e.getErrorCode());
     }
 
     private static long lastModifiedMs(Date lastModified) {

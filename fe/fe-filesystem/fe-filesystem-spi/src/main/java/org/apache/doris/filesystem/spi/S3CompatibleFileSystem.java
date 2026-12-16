@@ -35,7 +35,10 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -52,8 +55,19 @@ import java.util.regex.Pattern;
  */
 public abstract class S3CompatibleFileSystem extends ObjFileSystem {
 
+    private static final System.Logger LOG = System.getLogger(S3CompatibleFileSystem.class.getName());
+
     // Object stores do not have real directories; use a zero-byte marker with trailing slash.
     private static final String DIR_MARKER_SUFFIX = "/";
+
+    /** Per-call HEAD listing policy; non-positive maxPaths disables the optimization. */
+    public record HeadListingPolicy(boolean enabled, int maxPaths) {
+    }
+
+    private static final HeadListingPolicy DEFAULT_HEAD_LISTING_POLICY =
+            new HeadListingPolicy(true, 100);
+    private volatile Supplier<HeadListingPolicy> headListingPolicySupplier =
+            () -> DEFAULT_HEAD_LISTING_POLICY;
 
     private final boolean usePathStyle;
     private final Set<String> supportedSchemes;
@@ -63,6 +77,15 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
         super(objStorage);
         this.usePathStyle = usePathStyle;
         this.supportedSchemes = supportedSchemes;
+    }
+
+    /**
+     * Supplies mutable host HEAD-listing settings without rebuilding cached storage clients or
+     * rebinding provider properties. The supplier must be thread-safe and perform no I/O; each
+     * glob call snapshots it once so its entire listing uses the same policy.
+     */
+    public void setHeadListingPolicySupplier(Supplier<HeadListingPolicy> supplier) {
+        headListingPolicySupplier = Objects.requireNonNull(supplier, "supplier");
     }
 
     @Override
@@ -872,6 +895,87 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
         return Pattern.compile(globToRegex(ObjectStorageGlob.expandNumericRanges(keyPattern)));
     }
 
+    private boolean canUseHeadListing(HeadListingPolicy policy, String startAfter,
+            long maxBytes, long maxFiles) {
+        return policy != null
+                && policy.enabled()
+                && policy.maxPaths() > 0
+                && !usePathStyle
+                && (startAfter == null || startAfter.isEmpty())
+                && maxBytes <= 0
+                && maxFiles <= 0;
+    }
+
+    private static boolean isPlainObjectKey(String key) {
+        return !key.isEmpty()
+                && !key.startsWith(DIR_MARKER_SUFFIX)
+                && !key.endsWith(DIR_MARKER_SUFFIX)
+                && key.indexOf('*') < 0
+                && key.indexOf('?') < 0
+                && key.indexOf('\\') < 0
+                && key.indexOf('{') < 0
+                && key.indexOf('}') < 0
+                && key.indexOf('[') < 0;
+    }
+
+    /** An empty optional selects LIST. A present list contains all keys to HEAD, possibly none. */
+    static Optional<List<String>> resolveDeterministicHeadKeys(String pattern, Pattern matcher, int maxPaths) {
+        if (maxPaths <= 0 || pattern.isEmpty() || pattern.startsWith(DIR_MARKER_SUFFIX)
+                || pattern.endsWith(DIR_MARKER_SUFFIX) || pattern.indexOf('*') >= 0
+                || pattern.indexOf('?') >= 0 || pattern.indexOf('\\') >= 0) {
+            return Optional.empty();
+        }
+        if (isPlainObjectKey(pattern)) {
+            return Optional.of(List.of(pattern));
+        }
+
+        List<String> expanded = ObjectStorageGlob.expandGlobKeys(pattern, maxPaths);
+        // ObjectStorageUri strips leading key slashes. Such expansions must use LIST, otherwise
+        // a HEAD for "/foo.csv" would select the different object "foo.csv".
+        if (expanded == null || expanded.stream().anyMatch(key -> key.isEmpty()
+                || key.startsWith(DIR_MARKER_SUFFIX) || key.endsWith(DIR_MARKER_SUFFIX))) {
+            return Optional.empty();
+        }
+        // Character-class intersections may exclude some of the expanded candidates.
+        return Optional.of(expanded.stream()
+                .filter(matcher.asMatchPredicate())
+                .distinct()
+                .sorted(ObjectStorageGlob::compareUtf8Binary)
+                .toList());
+    }
+
+    private RemoteObject headObjectIfPresent(String path) throws IOException {
+        try {
+            return objStorage.headObject(path);
+        } catch (IOException e) {
+            if (isNotFoundError(e)) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    private GlobListing globListByHead(String bucket, String patternPrefix, String base,
+            List<String> keys) throws IOException {
+        List<FileEntry> files = new ArrayList<>();
+        String lastMatchedKey = "";
+        for (String key : keys) {
+            RemoteObject obj = headObjectIfPresent(base + key);
+            if (obj == null) {
+                continue;
+            }
+            String objectKey = obj.getKey();
+            files.add(new FileEntry(
+                    Location.of(base + objectKey),
+                    obj.getSize(),
+                    false,
+                    obj.getModificationTime(),
+                    List.of()));
+            lastMatchedKey = objectKey;
+        }
+        return new GlobListing(files, bucket, patternPrefix, lastMatchedKey);
+    }
+
     @Override
     public GlobListing globListWithLimit(Location path, String startAfter, long maxBytes,
             long maxFiles) throws IOException {
@@ -882,13 +986,40 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
         String keyPattern = parsed.key();
         String base = uriBase(uri, parsed);
 
-        String expandedKeyPattern = ObjectStorageGlob.expandNumericRanges(keyPattern);
-        // Translate the glob to a regex and match against the raw object storage key. We do NOT
-        // route through java.nio.file.Paths because (a) on Windows the filesystem
-        // separator is '\' which would corrupt object storage keys, and (b) Paths.get rejects keys
-        // containing characters illegal in the host OS path syntax (':', '\', etc.).
-        Pattern matcher = Pattern.compile(globToRegex(expandedKeyPattern));
-        String listPrefix = globListPrefix(expandedKeyPattern);
+        HeadListingPolicy policy = headListingPolicySupplier.get();
+        String expandedKeyPattern = null;
+        Pattern matcher = null;
+        String listPrefix = null;
+        Optional<List<String>> headKeys = Optional.empty();
+
+        if (canUseHeadListing(policy, startAfter, maxBytes, maxFiles)) {
+            if (isPlainObjectKey(keyPattern)) {
+                listPrefix = globListPrefix(keyPattern);
+                headKeys = Optional.of(List.of(keyPattern));
+            } else {
+                // Match raw object keys directly to preserve characters the host filesystem may reject or reinterpret.
+                expandedKeyPattern = ObjectStorageGlob.expandNumericRanges(keyPattern);
+                matcher = Pattern.compile(globToRegex(expandedKeyPattern));
+                listPrefix = globListPrefix(expandedKeyPattern);
+                headKeys = resolveDeterministicHeadKeys(keyPattern, matcher, policy.maxPaths());
+            }
+        }
+        if (headKeys.isPresent()) {
+            try {
+                return globListByHead(bucket, listPrefix, base, headKeys.get());
+            } catch (IOException | RuntimeException e) {
+                // Discard partial HEAD results and retry the complete pattern through LIST.
+                LOG.log(System.Logger.Level.WARNING,
+                        "Failed to use HEAD requests for " + uri + ", falling back to listing", e);
+            }
+        }
+
+        if (expandedKeyPattern == null) {
+            // Match raw object keys directly to preserve characters the host filesystem may reject or reinterpret.
+            expandedKeyPattern = ObjectStorageGlob.expandNumericRanges(keyPattern);
+            matcher = Pattern.compile(globToRegex(expandedKeyPattern));
+            listPrefix = globListPrefix(expandedKeyPattern);
+        }
         List<String> listPrefixes = globListPrefixes(expandedKeyPattern, listPrefix);
 
         List<FileEntry> files = new ArrayList<>();
@@ -928,7 +1059,7 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
                                 obj.getSize(),
                                 false,
                                 obj.getModificationTime(),
-                                null));
+                                List.of()));
                         totalSize += obj.getSize();
                         lastMatchedKey = obj.getKey();
 

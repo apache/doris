@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -40,6 +41,20 @@ import java.util.regex.Pattern;
  * paging past such fully-filtered pages instead of reporting end-of-listing.
  */
 class S3CompatibleFileSystemTest {
+
+    @Test
+    void resolveDeterministicHeadKeys_distinguishesFinalKeysFromListFallback() {
+        Assertions.assertEquals(Optional.of(List.of("dir/file.csv")), resolveHeadKeys("dir/file.csv", 100));
+        Assertions.assertEquals(Optional.of(List.of("fileb.csv")), resolveHeadKeys("file[ab&&bc].csv", 100));
+        Assertions.assertEquals(Optional.of(List.of()), resolveHeadKeys("file[a&&b].csv", 100));
+        Assertions.assertEquals(Optional.empty(), resolveHeadKeys("{/,a}foo.csv", 100));
+        Assertions.assertEquals(Optional.empty(), resolveHeadKeys("dir/file.csv", 0));
+    }
+
+    private static Optional<List<String>> resolveHeadKeys(String pattern, int maxPaths) {
+        return S3CompatibleFileSystem.resolveDeterministicHeadKeys(
+                pattern, S3CompatibleFileSystem.compileGlobPattern(pattern), maxPaths);
+    }
 
     @Test
     void numericRangesPreservePaddedMinimumLong() {
