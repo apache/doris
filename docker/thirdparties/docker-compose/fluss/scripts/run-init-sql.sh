@@ -221,7 +221,7 @@ wait_for_lake_rows() {
         missing=""
         if run_sql_probe "${MARKER_DIR}/lake-row-counts.sql" "${log}" "${deadline}"; then
             for expected in "${LAKE_EXPECTED_ROWS[@]}"; do
-                grep -qF "LAKEROWS:${expected}" "${log}" || missing="${missing} ${expected}"
+                has_count_marker "LAKEROWS:${expected}" "${log}" || missing="${missing} ${expected}"
             done
             if [[ -z "${missing}" ]]; then
                 echo "Tiered to paimon:${LAKE_EXPECTED_ROWS[*]}"
@@ -264,7 +264,7 @@ request_readable_snapshot_ids() {
 
     while :; do
         if [[ -f "${snapshot_file}" ]]; then
-            if grep -qF "generation=${request_id}" "${snapshot_file}"; then
+            if grep -qxF "generation=${request_id}" "${snapshot_file}"; then
                 printf '%s\n' "${snapshot_file}"
                 return 0
             fi
@@ -323,7 +323,7 @@ wait_for_readable_lake_snapshots() {
             && build_readable_count_sql "${snapshots}" \
             && run_sql_probe "${MARKER_DIR}/lake-readable-counts.sql" "${sql_log}" "${deadline}"; then
             for expected in "${LAKE_EXPECTED_ROWS[@]}"; do
-                grep -qF "READABLE:${expected}" "${sql_log}" || missing="${missing} ${expected}"
+                has_count_marker "READABLE:${expected}" "${sql_log}" || missing="${missing} ${expected}"
             done
         else
             missing=" (exact readable-snapshot query failed)"

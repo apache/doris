@@ -39,10 +39,9 @@ pinned in `fluss.env.tpl` and pulled by compose:
   `plugins/paimon` (fluss-lake-paimon, paimon-bundle, a shaded hadoop) but not
   `paimon-s3`, which the servers need to open the object-store warehouse the
   moment a datalake-enabled table is created. `fetch-paimon-s3.sh` downloads
-  that one jar into `cache/` (git-ignored, checked against the repository's
-  `.sha1`, looked up in `~/.m2` first) and the compose file bind mounts it into
-  the plugin directory of both server containers -- the same arrangement the
-  fluss project's lakehouse quickstart uses.
+  the jar into `FLUSS_ARTIFACT_CACHE` (default `cache/`). It verifies the pinned SHA-256
+  for cached, local Maven and downloaded copies before use. Compose mounts
+  the verified jar into both server containers.
 - `apache/fluss-quickstart-flink:1.20-1.0.0` runs the Flink cluster and the
   sql-client: stock Flink 1.20 plus the fluss connector, the lake tiering job
   under `opt/`, and the paimon runtime (paimon-flink, paimon-s3,
@@ -55,10 +54,8 @@ cluster the suites run against is the release the connector was compiled
 against. Moving it means editing the two image tags, and `FLUSS_PAIMON_VERSION`
 if the fluss parent pom's `paimon.version` moved with it.
 
-Note that the paimon this environment runs (the one fluss was compiled against,
-2.0.0 at the time of writing) is not Doris's own `paimon.version` (1.3.1). Doris
-reads the lake half of a table with its own paimon, so the tables tiered here
-double as a cross-version read check.
+The Fluss image determines the Paimon version used to write the lake tables.
+Doris reads them with its own Paimon version from `fe/pom.xml`.
 
 ## Start / stop
 

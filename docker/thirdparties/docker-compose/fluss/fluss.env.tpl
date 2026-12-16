@@ -103,12 +103,6 @@ FLUSS_LAKE_S3_SECRET_KEY=minioadmin
 # quickstart uses. Matched to the paimon.version fluss 1.0.0 was compiled
 # against, which is what its images ship as paimon-bundle and paimon-flink; read
 # it off the fluss parent pom (org/apache/fluss/fluss/<version>/ on central) when
-# the image tags move. NOT matched to Doris's own paimon.version (1.3.1 as of
-# this pin): Doris reads the lake half of a table with its own paimon, so the
-# tables tiered here double as the check that a paimon 1.x reader still reads
-# what a 2.x writer produced. The version is spelled out again in the jar name
-# below, because this file is rendered with envsubst, which resolves names from
-# the environment and not from the lines above it; fetch-paimon-s3.sh derives
-# the same name from FLUSS_PAIMON_VERSION.
+# the image tags move. Doris reads these tables with its own Paimon version.
 FLUSS_PAIMON_VERSION=2.0.0
-FLUSS_PAIMON_S3_JAR=${FLUSS_COMPOSE_DIR}/cache/paimon-s3-2.0.0.jar
+FLUSS_PAIMON_S3_JAR="${FLUSS_ARTIFACT_CACHE}/paimon-s3-2.0.0.jar"

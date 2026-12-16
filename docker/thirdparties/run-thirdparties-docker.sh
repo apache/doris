@@ -1586,6 +1586,10 @@ start_fluss() {
     # the host) can read the kv snapshots and remote log segments the servers
     # write, and the lake files the tiering service writes.
     export FLUSS_COMPOSE_DIR="${fluss_dir}"
+    export FLUSS_ARTIFACT_CACHE="${FLUSS_ARTIFACT_CACHE:-$fluss_dir/cache}"
+    if [[ $FLUSS_ARTIFACT_CACHE != /* ]]; then
+        FLUSS_ARTIFACT_CACHE="$PWD/$FLUSS_ARTIFACT_CACHE"
+    fi
     CONTAINER_UID="${CONTAINER_UID}" envsubst \
         <"${fluss_dir}/fluss.env.tpl" >"${fluss_dir}/fluss.env"
     set -a
@@ -1611,7 +1615,6 @@ start_fluss() {
     # The fluss and flink images run as uid 9999, mapped to a subordinate
     # host UID in rootless Docker. Let both images write the fixture paths.
     chmod 777 "${FLUSS_REMOTE_DATA_DIR}" "${FLUSS_PAIMON_WAREHOUSE_DIR}"
-    chmod +x "${fluss_dir}/scripts/run-init-sql.sh"
 
     compose_up_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" -d --wait
 }
