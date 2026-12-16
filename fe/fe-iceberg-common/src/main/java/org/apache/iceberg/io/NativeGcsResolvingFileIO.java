@@ -366,7 +366,26 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     }
 
     @Override
+    public OutputFile newOutputFile(String location) {
+        return resolve(location, true).newOutputFile(location);
+    }
+
+    @Override
     DelegateFileIO io(String location) {
+        return resolve(location, false);
+    }
+
+    private static void validateAdcWrite(Map<String, String> effective) {
+        // GCS rejects a keyed download of an object written without a customer-supplied key.
+        // A decryption-only scope can still read existing objects, so check every write, including cache hits.
+        if (effective.get(GCPProperties.GCS_DECRYPTION_KEY) != null
+                && effective.get(GCPProperties.GCS_ENCRYPTION_KEY) == null && !hasSdkIdentity(effective)) {
+            throw new IllegalArgumentException(
+                    "Writing with gcs.decryption-key requires a matching gcs.encryption-key");
+        }
+    }
+
+    private DelegateFileIO resolve(String location, boolean forWrite) {
         while (true) {
             String prefix;
             Object load;
@@ -387,6 +406,9 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
                 }
                 DelegateFileIO cached = scopedIos.get(prefix);
                 if (cached != null) {
+                    if (forWrite && hasHadoopGcsConfiguration()) {
+                        validateAdcWrite(cached.properties());
+                    }
                     return cached;
                 }
                 effective = effectiveProperties(matching == null ? Collections.emptyMap() : matching.config());
@@ -415,6 +437,9 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
                     // Close, reinitialization or credential replacement invalidates the pending load.
                     if (adcLoads == null || !adcLoads.remove(prefix, load)) {
                         continue;
+                    }
+                    if (forWrite) {
+                        validateAdcWrite(effective);
                     }
                     DelegateFileIO delegate = effective.get(GCPProperties.GCS_USER_PROJECT) != null
                             ? new RequesterPaysGcsFileIO(effective) : newSdkDelegate(effective, prefix, false);

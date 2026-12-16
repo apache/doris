@@ -21,24 +21,29 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.PageImpl;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.WriteChannel;
+import com.google.cloud.storage.BlobId;
+import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.alias.CredentialProvider;
 import org.apache.hadoop.security.alias.CredentialProviderFactory;
+import org.apache.iceberg.BaseMetastoreTableOperations;
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.gcp.GCPProperties;
 import org.apache.iceberg.gcp.gcs.GCSFileIO;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.NativeGcsResolvingFileIO;
-import org.apache.iceberg.io.PositionOutputStream;
-import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.apache.iceberg.jdbc.JdbcCatalog;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.SerializableSupplier;
 import org.apache.iceberg.util.SerializationUtil;
 import org.junit.jupiter.api.Assertions;
@@ -47,6 +52,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -273,10 +279,7 @@ class NativeGcsOperatorAdcTest {
                     throw new UnsupportedOperationException(method.getName());
                 });
         try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of(), false)) {
-            GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
-            Field supplier = GCSFileIO.class.getDeclaredField("storageSupplier");
-            supplier.setAccessible(true);
-            supplier.set(sdk, (SerializableSupplier<Storage>) () -> storage);
+            GCSFileIO sdk = installStorage(io, storage);
             Assertions.assertAll(
                     () -> ((SupportsPrefixOperations) sdk).listPrefix(LOCATION).iterator().hasNext(),
                     () -> sdk.deleteFile(LOCATION),
@@ -306,13 +309,10 @@ class NativeGcsOperatorAdcTest {
         });
         server.start();
         try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of(), false)) {
-            GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
             Storage storage = StorageOptions.newBuilder().setCredentials(NoCredentials.getInstance())
                     .setProjectId("fixture-project").setHost("http://127.0.0.1:" + server.getAddress().getPort())
                     .build().getService();
-            Field supplier = GCSFileIO.class.getDeclaredField("storageSupplier");
-            supplier.setAccessible(true);
-            supplier.set(sdk, (SerializableSupplier<Storage>) () -> storage);
+            installStorage(io, storage);
             io.deleteFiles(List.of(LOCATION));
             Assertions.assertNotNull(request.get());
             Assertions.assertTrue(request.get().contains("userProject=fixture-billing"));
@@ -429,22 +429,138 @@ class NativeGcsOperatorAdcTest {
     }
 
     @ParameterizedTest
-    @ValueSource(classes = {JdbcCatalog.class, DorisHiveCatalog.class, HadoopCatalog.class})
-    void sdkReadAndWriteCarryTheCustomerKey(Class<?> catalog) throws Exception {
-        AtomicBoolean read = new AtomicBoolean();
-        AtomicBoolean write = new AtomicBoolean();
-        Storage storage = (Storage) Proxy.newProxyInstance(Storage.class.getClassLoader(),
+    @ValueSource(booleans = {false, true})
+    void rejectsDecryptionOnlyMetadataWrite(boolean serialized) {
+        try (NativeGcsResolvingFileIO io = configuredResolver(configuration(),
+                Map.of(CatalogProperties.CATALOG_IMPL, JdbcCatalog.class.getName(),
+                        "gcs.decryption-key", KEY), serialized)) {
+            assertDecryptionOnlyWriteRejected(io);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesExistingSdkWriteRouting(boolean explicitIdentity) {
+        Map<String, String> options = new HashMap<>();
+        options.put("gcs.decryption-key", KEY);
+        if (explicitIdentity) {
+            options.put("gcs.oauth2.token", "fixture-token");
+        }
+        Configuration conf = explicitIdentity ? configuration() : new Configuration(false);
+        try (NativeGcsResolvingFileIO io = configuredResolver(conf, options, false)) {
+            Assertions.assertEquals(LOCATION, io.newOutputFile(LOCATION).location());
+            String next = LOCATION + ".next";
+            Assertions.assertEquals(next, io.newOutputFile(next).location());
+        }
+    }
+
+    private static void assertDecryptionOnlyWriteRejected(NativeGcsResolvingFileIO io) {
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> io.newOutputFile(LOCATION));
+        Assertions.assertTrue(error.getMessage().contains("gcs.encryption-key"));
+        Assertions.assertTrue(error.getMessage().contains("gcs.decryption-key"));
+        Assertions.assertFalse(error.getMessage().contains(KEY));
+    }
+
+    private static TableMetadata metadata() {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        return TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(),
+                "gs://fixture-bucket/private/table", Map.of());
+    }
+
+    // Model only the metastore pointer. Iceberg writes and reloads the actual metadata through FileIO.
+    private static BaseMetastoreTableOperations operations(FileIO files, AtomicReference<String> location) {
+        return new BaseMetastoreTableOperations() {
+            @Override
+            public FileIO io() {
+                return files;
+            }
+
+            @Override
+            protected String tableName() {
+                return "fixture";
+            }
+
+            @Override
+            protected void doCommit(TableMetadata base, TableMetadata metadata) {
+                location.set(writeNewMetadataIfRequired(base == null, metadata));
+            }
+
+            @Override
+            protected void doRefresh() {
+                refreshFromMetadataLocation(location.get(), 0);
+            }
+        };
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cachedDecryptionOnlyScopeRemainsReadable(boolean billed) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CatalogProperties.CATALOG_IMPL, JdbcCatalog.class.getName());
+        if (billed) {
+            options.put("gcs.user-project", "fixture-billing");
+        }
+        AtomicReference<String> location = new AtomicReference<>();
+        Storage storage = recordingStorage();
+        TableMetadata original = metadata();
+        Map<String, String> paired = new HashMap<>(options);
+        paired.put("gcs.encryption-key", KEY);
+        paired.put("gcs.decryption-key", KEY);
+        try (NativeGcsResolvingFileIO writer = configuredResolver(configuration(), paired, false)) {
+            installStorage(writer, storage);
+            operations(writer, location).commit(null, original);
+        }
+        try (NativeGcsResolvingFileIO reader = configuredResolver(configuration(), options, true)) {
+            reader.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/private/",
+                    Map.of("gcs.decryption-key", KEY))));
+            installStorage(reader, storage);
+            Assertions.assertEquals(original.uuid(), operations(reader, location).current().uuid());
+            AtomicReference<String> second = new AtomicReference<>();
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> operations(reader, second).commit(null, metadata()));
+            Assertions.assertTrue(error.getMessage().contains("gcs.encryption-key"));
+            Assertions.assertNull(second.get());
+            Assertions.assertEquals(original.uuid(), operations(reader, location).current().uuid());
+        }
+    }
+
+    private static GCSFileIO installStorage(NativeGcsResolvingFileIO io, Storage storage)
+            throws ReflectiveOperationException {
+        GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
+        Field supplier = GCSFileIO.class.getDeclaredField("storageSupplier");
+        supplier.setAccessible(true);
+        supplier.set(sdk, (SerializableSupplier<Storage>) () -> storage);
+        return sdk;
+    }
+
+    private static Storage recordingStorage() {
+        AtomicReference<BlobId> written = new AtomicReference<>();
+        ByteArrayOutputStream object = new ByteArrayOutputStream();
+        return (Storage) Proxy.newProxyInstance(Storage.class.getClassLoader(),
                 new Class<?>[] {Storage.class}, (proxy, method, args) -> {
                     if (method.getName().equals("reader")) {
                         Assertions.assertTrue(Arrays.asList((Storage.BlobSourceOption[]) args[1])
                                 .contains(Storage.BlobSourceOption.decryptionKey(KEY)));
-                        read.set(true);
+                        Assertions.assertEquals(written.get(), args[0]);
+                        ByteBuffer source = ByteBuffer.wrap(object.toByteArray());
                         return Proxy.newProxyInstance(ReadChannel.class.getClassLoader(),
                                 new Class<?>[] {ReadChannel.class}, (channel, operation, arguments) -> {
                                     if (operation.getName().equals("read")) {
-                                        return -1;
+                                        if (!source.hasRemaining()) {
+                                            return -1;
+                                        }
+                                        ByteBuffer target = (ByteBuffer) arguments[0];
+                                        int count = Math.min(target.remaining(), source.remaining());
+                                        target.put(source.slice(source.position(), count));
+                                        source.position(source.position() + count);
+                                        return count;
                                     }
-                                    if (operation.getName().equals("close") || operation.getName().equals("seek")) {
+                                    if (operation.getName().equals("seek")) {
+                                        source.position(Math.toIntExact((long) arguments[0]));
+                                        return null;
+                                    }
+                                    if (operation.getName().equals("close")) {
                                         return null;
                                     }
                                     throw new UnsupportedOperationException(operation.getName());
@@ -453,14 +569,16 @@ class NativeGcsOperatorAdcTest {
                     if (method.getName().equals("writer")) {
                         Assertions.assertTrue(Arrays.asList((Storage.BlobWriteOption[]) args[1])
                                 .contains(Storage.BlobWriteOption.encryptionKey(KEY)));
-                        write.set(true);
+                        written.set(((BlobInfo) args[0]).getBlobId());
+                        object.reset();
                         return Proxy.newProxyInstance(WriteChannel.class.getClassLoader(),
                                 new Class<?>[] {WriteChannel.class}, (channel, operation, arguments) -> {
                                     if (operation.getName().equals("write")) {
                                         ByteBuffer bytes = (ByteBuffer) arguments[0];
-                                        int count = bytes.remaining();
-                                        bytes.position(bytes.limit());
-                                        return count;
+                                        byte[] chunk = new byte[bytes.remaining()];
+                                        bytes.get(chunk);
+                                        object.writeBytes(chunk);
+                                        return chunk.length;
                                     }
                                     if (operation.getName().equals("close")) {
                                         return null;
@@ -470,6 +588,14 @@ class NativeGcsOperatorAdcTest {
                     }
                     throw new UnsupportedOperationException(method.getName());
                 });
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = {JdbcCatalog.class, DorisHiveCatalog.class, HadoopCatalog.class})
+    void sdkReadAndWriteCarryTheCustomerKey(Class<?> catalog) throws Exception {
+        Storage storage = recordingStorage();
+        TableMetadata original = metadata();
+        AtomicReference<String> location = new AtomicReference<>();
         Map<String, String> options = new HashMap<>();
         options.put(CatalogProperties.CATALOG_IMPL, catalog.getName());
         if (catalog == JdbcCatalog.class) {
@@ -477,23 +603,15 @@ class NativeGcsOperatorAdcTest {
         } else {
             options.put("gcs.encryption-key", KEY);
         }
-        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(), options, false);
-                GCSFileIO sdk = new GCSFileIO(() -> storage)) {
-            sdk.initialize(delegate(io).properties());
-            try (PositionOutputStream output = sdk.newOutputFile(LOCATION).createOrOverwrite()) {
-                output.write(42);
-            }
+        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(), options, false)) {
+            installStorage(io, storage);
+            operations(io, location).commit(null, original);
         }
         // A fresh resolver must supply the same key even without the writer's cached delegate.
-        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(), options, true);
-                GCSFileIO sdk = new GCSFileIO(() -> storage)) {
-            sdk.initialize(delegate(io).properties());
-            try (SeekableInputStream input = sdk.newInputFile(LOCATION, 1).newStream()) {
-                Assertions.assertEquals(-1, input.read());
-            }
+        try (NativeGcsResolvingFileIO io = configuredResolver(encryptedConfiguration(), options, true)) {
+            installStorage(io, storage);
+            Assertions.assertEquals(original.uuid(), operations(io, location).current().uuid());
         }
-        Assertions.assertTrue(read.get());
-        Assertions.assertTrue(write.get());
     }
 
     @ParameterizedTest
