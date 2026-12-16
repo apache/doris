@@ -270,6 +270,7 @@ Status SpillFileReader::read(Block* block, bool* eos) {
         size_t uncompressed_size = 0;
         int64_t uncompressed_time = 0;
         RETURN_IF_ERROR(block->deserialize(_pb_block, &uncompressed_size, &uncompressed_time));
+        block->set_applied_runtime_filters({_pb_block.applied_runtime_filters()});
     }
     COUNTER_UPDATE(_read_block_data_size, block->bytes());
     COUNTER_UPDATE(_read_rows_count, block->rows());
