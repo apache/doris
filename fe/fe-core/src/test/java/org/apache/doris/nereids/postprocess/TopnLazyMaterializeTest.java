@@ -256,6 +256,11 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
                 connectContext.getSessionVariable().topNLazyMaterializationThreshold = 48;
                 plan = postProcess(sql);
                 Assertions.assertEquals(ImmutableList.of(3), lazyColumnIndexes(plan), plan.treeString());
+
+                // The outer sort needs every output, but the inner one can still defer rank_value.
+                plan = postProcess("select id, rank_value from (select id, rank_value from tm_nested_limit "
+                        + "order by id limit 17 offset 1) q order by rank_value, id limit 48");
+                Assertions.assertEquals(ImmutableList.of(2), lazyColumnIndexes(plan), plan.treeString());
             }
         } finally {
             connectContext.getSessionVariable().topNLazyMaterializationThreshold = originalThreshold;

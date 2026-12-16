@@ -140,6 +140,10 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
 
     private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput,
             boolean thresholdAdmitsTopN) {
+        // The probe would reject every output at this sort, so skip the subtree walks.
+        if (topN.getInputSlots().containsAll(effectiveOutput)) {
+            return topN;
+        }
         Map<Slot, MaterializeSource> materializeMap = new HashMap<>();
         List<Slot> materializedSlots = new ArrayList<>();
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
