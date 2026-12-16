@@ -303,20 +303,26 @@ Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
     }
     const Block& file = _data_reader.block_template;
     const auto& positions =
-            assert_cast<const ColumnInt64&>(*file.get_by_position(_position_in_file_block).column);
+            assert_cast<const ColumnInt64&>(*file.get_by_position(_position_in_file_block).column)
+                    .get_data();
     const auto& tracking = *_rewrite_tracking;
     auto append = [&](const std::string& name, std::optional<size_t> index, bool row_id) -> Status {
-        ColumnPtr old = index ? file.get_by_position(*index).column : nullptr;
-        const auto* stored =
-                old ? &assert_cast<const ColumnInt64&>(*remove_nullable(old)) : nullptr;
+        const uint8_t* null_map = nullptr;
+        const int64_t* stored = nullptr;
+        if (index) {
+            const IColumn& old = *file.get_by_position(*index).column;
+            const IColumn& nested = peel_nullable(old, 0, &null_map);
+            stored = assert_cast<const ColumnInt64&>(nested).get_data().data();
+        }
         auto values = ColumnInt64::create();
-        values->reserve(rows);
+        auto& output = values->get_data();
+        output.resize(rows);
         for (size_t i = 0; i < rows; ++i) {
             int64_t value;
-            if (old && !old->is_null_at(i)) {
-                value = stored->get_element(i);
+            if (stored != nullptr && (null_map == nullptr || !null_map[i])) {
+                value = stored[i];
             } else if (row_id) {
-                const int64_t pos = positions.get_element(i);
+                const int64_t pos = positions[i];
                 if (pos < 0 || pos > std::numeric_limits<int64_t>::max() - tracking.base_id) {
                     return Status::DataQualityError("Invalid Delta row ID at position {}", pos);
                 }
@@ -327,7 +333,7 @@ Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
             if (value < 0) {
                 return Status::DataQualityError("Negative Delta tracking value for {}", name);
             }
-            values->insert_value(value);
+            output[i] = value;
         }
         block->insert({std::move(values), std::make_shared<DataTypeInt64>(), name});
         return Status::OK();

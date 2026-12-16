@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -259,6 +260,40 @@ protected:
         }
     }
 
+    // Exercise the exact file-column layouts at the rewrite boundary without relying on
+    // Parquet's choice of nullability for a required BIGINT.
+    Status finalize_tracking(Block* block, int64_t base_id, std::initializer_list<Int64> ids,
+                             std::initializer_list<Int64> versions,
+                             std::initializer_list<UInt8> id_nulls = {},
+                             std::initializer_list<UInt8> version_nulls = {}) {
+        deltalake::DeltaReader reader;
+        columns.clear();
+        RETURN_IF_ERROR(init(&reader));
+        reader._data_reader.column_mapper = std::make_unique<ParquetColumnMapper>();
+        reader._rewrite_tracking =
+                deltalake::DeltaReader::RowTracking {"rid", "version", base_id, 7};
+        auto& file = reader._data_reader.block_template;
+        auto append = [&](const std::string& name, std::initializer_list<Int64> data,
+                          std::initializer_list<UInt8> nulls) {
+            auto values = ColumnInt64::create();
+            values->get_data().assign(data);
+            auto type = std::make_shared<DataTypeInt64>();
+            if (nulls.size() == 0) {
+                file.insert({std::move(values), type, name});
+            } else {
+                auto mask = ColumnUInt8::create();
+                mask->get_data().assign(nulls);
+                file.insert({ColumnNullable::create(std::move(values), std::move(mask)),
+                             make_nullable(type), name});
+            }
+            return file.columns() - 1;
+        };
+        reader._position_in_file_block = append("position", {0, 3, 8}, {});
+        reader._materialized_id = append("rid", ids, id_nulls);
+        reader._materialized_version = append("version", versions, version_nulls);
+        return reader.finalize_chunk(block, 3);
+    }
+
     void project_position() {
         auto column = typed_column(
                 -1, BeConsts::ICEBERG_ROWID_COL,
@@ -444,6 +479,74 @@ TEST_F(DeltaReaderTest, ReadsSparkDataWithPartitionAndNoDeletionVector) {
         EXPECT_EQ(ids[i], i);
     }
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(DeltaReaderTest, RewriteTrackingDefaultsUsePhysicalPositionsAfterDeletes) {
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    reader.set_batch_size(4);
+    auto deleted = std::make_shared<DeletionVector>();
+    deleted->add(uint64_t {1});
+    deleted->add(uint64_t {7});
+    auto status =
+            reader.prepare_rewrite(split(table_params()), deleted, false,
+                                   deltalake::DeltaReader::RowTracking {"rid", "version", 100, 7});
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<std::vector<std::string>> rows;
+    read_strings(&reader, &rows);
+    std::vector<std::vector<std::string>> expected;
+    for (int id = 0; id < 50; ++id) {
+        if (id != 1 && id != 7) {
+            expected.push_back({std::to_string(id), std::to_string(100 + id), "7"});
+        }
+    }
+    EXPECT_EQ(expected, rows);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(DeltaReaderTest, RewriteTrackingUsesIndependentNullMapsAndOnlyChecksOverflowOnFallback) {
+    Block stored;
+    // Every physical position after the first would overflow if added to this base.
+    auto status = finalize_tracking(&stored, std::numeric_limits<int64_t>::max(), {10, 11, 12},
+                                    {20, 21, 22});
+    ASSERT_TRUE(status.ok()) << status;
+    Block mixed;
+    status = finalize_tracking(&mixed, 100, {10, -1, -1}, {-1, 21, -1}, {0, 1, 1}, {1, 0, 1});
+    ASSERT_TRUE(status.ok()) << status;
+    auto check = [](const Block& block, size_t index, const std::string& name,
+                    std::initializer_list<int64_t> expected) {
+        ASSERT_LT(index, block.columns());
+        const auto& entry = block.get_by_position(index);
+        EXPECT_EQ(name, entry.name);
+        const auto& column = entry.column;
+        ASSERT_FALSE(column->is_nullable());
+        ASSERT_EQ(expected.size(), column->size());
+        size_t i = 0;
+        for (int64_t value : expected) {
+            EXPECT_EQ(value, column->get_int(i++));
+        }
+    };
+    check(stored, 0, "rid", {10, 11, 12});
+    check(stored, 1, "version", {20, 21, 22});
+    check(mixed, 0, "rid", {10, 103, 108});
+    check(mixed, 1, "version", {7, 21, 7});
+}
+
+TEST_F(DeltaReaderTest, RewriteTrackingRejectsNegativeMaterializedValuesAndOverflow) {
+    Block bad_id;
+    auto status = finalize_tracking(&bad_id, 100, {10, -1, 12}, {20, 21, 22});
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("Negative Delta tracking value for rid"));
+    Block bad_version;
+    status = finalize_tracking(&bad_version, 100, {10, 11, 12}, {20, -1, 22});
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("Negative Delta tracking value for version"));
+    Block overflow;
+    status = finalize_tracking(&overflow, std::numeric_limits<int64_t>::max() - 7, {10, 11, 12},
+                               {20, 21, 22}, {0, 0, 1});
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("Invalid Delta row ID at position 8"));
 }
 
 TEST_F(DeltaReaderTest, DiskAndInlineVectorsFilterIdenticallyAndResetBetweenSplits) {
