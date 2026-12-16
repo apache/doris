@@ -322,6 +322,17 @@ public:
         return rowsets;
     }
 
+    static void check_cloned_overlap(const RowsetMetaPB& cloned, const KeyBoundsPB& original) {
+        EXPECT_EQ(OVERLAPPING, cloned.segments_overlap_pb());
+        EXPECT_TRUE(cloned.segments_key_bounds_aggregated());
+        ASSERT_EQ(1, cloned.segments_key_bounds_size());
+        EXPECT_EQ(original.min_key(), cloned.segments_key_bounds(0).min_key());
+        EXPECT_EQ(original.max_key(), cloned.segments_key_bounds(0).max_key());
+        RowsetMeta restored;
+        ASSERT_TRUE(restored.init_from_pb(cloned));
+        EXPECT_EQ(2, restored.get_merge_way_num());
+    }
+
     TabletReader::ReaderParams create_reader_params(
             TabletSchemaSPtr tablet_schema, const std::vector<std::vector<std::string>>& data,
             const std::vector<int64_t>& truncate_lengths = {}) {
@@ -393,6 +404,11 @@ TEST_F(SegmentsKeyBoundsTruncationTest, CompareFuncTest) {
                              double(count1) / count2, total);
 }
 
+DORIS_TEST_CONFIG(SegmentsKeyBoundsTruncationTest, ClonePreservesOverlapWithAggregatedBounds) {
+    // Clone removes the original files. This local fixture has no file cache.
+    config::enable_file_cache = false;
+}
+
 TEST_F(SegmentsKeyBoundsTruncationTest, ClonePreservesOverlapWithAggregatedBounds) {
     disable_segments_key_bounds_truncation();
     test::set_config(config::enable_aggregate_non_mow_key_bounds, true);
@@ -425,15 +441,7 @@ TEST_F(SegmentsKeyBoundsTruncationTest, ClonePreservesOverlapWithAggregatedBound
         ASSERT_EQ(1, header.rs_metas_size());
         const auto& cloned = header.rs_metas(0);
         EXPECT_NE(old_id, cloned.rowset_id_v2());
-        EXPECT_EQ(OVERLAPPING, cloned.segments_overlap_pb());
-        EXPECT_TRUE(cloned.segments_key_bounds_aggregated());
-        ASSERT_EQ(1, cloned.segments_key_bounds_size());
-        const auto& original = meta.get_segments_key_bounds().Get(0);
-        EXPECT_EQ(original.min_key(), cloned.segments_key_bounds(0).min_key());
-        EXPECT_EQ(original.max_key(), cloned.segments_key_bounds(0).max_key());
-        RowsetMeta restored;
-        ASSERT_TRUE(restored.init_from_pb(cloned));
-        EXPECT_EQ(2, restored.get_merge_way_num());
+        check_cloned_overlap(cloned, meta.get_segments_key_bounds().Get(0));
     }
 }
 
