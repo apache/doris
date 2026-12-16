@@ -27,26 +27,22 @@ import org.apache.doris.statistics.analysis.BaseAnalysisTask;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.thrift.TTableDescriptor;
 
-import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.ImmutableSetMultimap;
-
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeSet;
 
 public class ExternalView implements ViewIf {
     private final String viewText;
     private final ExternalTable externalTable;
     private final boolean invokerPrivileges;
-    private final ImmutableSetMultimap<String, String> renamedOutputs;
+    private final Set<String> replacedColumnNames;
     // The declared columns of the view version the statement binds; null when the table's schema applies.
     private final List<Column> declaredColumns;
 
     public ExternalView(ExternalTable externalTable, String viewText) {
-        this(externalTable, viewText, List.of(), ImmutableSetMultimap.of());
+        this(externalTable, viewText, List.of(), Set.of());
     }
 
     /**
@@ -58,33 +54,23 @@ public class ExternalView implements ViewIf {
         this.viewText = viewText;
         this.externalTable = externalTable;
         this.invokerPrivileges = true;
-        this.renamedOutputs = ImmutableSetMultimap.of();
+        this.replacedColumnNames = Set.of();
         this.declaredColumns = List.copyOf(declaredColumns);
     }
 
     /** Stored views use their own privileges and fall back to the table schema when no columns were supplied. */
     public ExternalView(ExternalTable externalTable, String viewText, List<Column> declaredColumns,
-            ImmutableSetMultimap<String, String> renamedOutputs) {
+            Set<String> replacedColumnNames) {
         this.viewText = viewText;
         this.externalTable = externalTable;
         this.invokerPrivileges = false;
-        this.renamedOutputs = renamedOutputs;
+        this.replacedColumnNames = Set.copyOf(replacedColumnNames);
         this.declaredColumns = declaredColumns.isEmpty() ? null : List.copyOf(declaredColumns);
     }
 
-    /** Previous labels to check for column masks, including labels forwarded from nested stored views. */
-    public ImmutableSetMultimap<String, String> getRenamedOutputs() {
-        return renamedOutputs;
-    }
-
-    /** Names that may have identified a different position before a nested view exposed its declared names. */
-    public Set<String> reusedColumnNames() {
-        if (renamedOutputs.isEmpty()) {
-            return Set.of();
-        }
-        Set<String> oldNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        oldNames.addAll(renamedOutputs.values());
-        return renamedOutputs.keySet().stream().filter(oldNames::contains).collect(ImmutableSet.toImmutableSet());
+    /** SQL output names replaced by this view's own column list, for the mask lookup. */
+    public Set<String> getReplacedColumnNames() {
+        return replacedColumnNames;
     }
 
     public boolean usesInvokerPrivileges() {

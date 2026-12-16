@@ -60,7 +60,6 @@ import com.google.common.collect.ImmutableList;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -200,9 +199,8 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         for (Slot slot : logicalPlan.getOutput()) {
             outputColumns.add(slot.getName());
         }
-        Collection<String> renamed = table instanceof ExternalView view
-                ? view.getRenamedOutputs().values() : List.of();
-        outputColumns.addAll(renamed);
+        Set<String> replaced = table instanceof ExternalView view ? view.getReplacedColumnNames() : Set.of();
+        outputColumns.addAll(replaced);
         DataPolicyContext policyContext = validatedPolicy != null ? validatedPolicy
                 : statementContext.hasPartitionPolicyObservation(table)
                         ? accessManager.captureDataPolicyContext(currentUserIdentity, ctlName, dbName, tableName,
@@ -210,8 +208,8 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         Map<String, DataMaskSpec> masksByColumn = policyContext == null
                 ? accessManager.evalDataMaskPolicies(currentUserIdentity, ctlName, dbName, tableName, outputColumns)
                 : accessManager.evalDataMaskPolicies(policyContext, statementContext);
-        // A mask on the old name can now refer to another position or disappear altogether.
-        for (String name : renamed) {
+        // Do not silently drop a mask configured on a SQL output renamed by this view.
+        for (String name : replaced) {
             if (masksByColumn.containsKey(name.toLowerCase(Locale.ROOT))) {
                 throw new AnalysisException("Review the mask on renamed view column '" + name
                         + "' of " + table.getNameWithFullQualifiers()
@@ -243,11 +241,6 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         List<RowFilterSpec> rowPolicies = policyContext == null
                 ? accessManager.evalRowFilterPolicies(currentUserIdentity, ctlName, dbName, tableName)
                 : accessManager.evalRowFilterPolicies(policyContext);
-        if (table instanceof ExternalView view && !CollectionUtils.isEmpty(rowPolicies)
-                && !view.reusedColumnNames().isEmpty()) {
-            throw new AnalysisException("Row filter on " + table.getNameWithFullQualifiers()
-                    + " may refer to a different column. Align nested SQL aliases with declared view columns");
-        }
         statementContext.recordPartitionRowPolicies(logicalPlan, rowPolicies);
         statementContext.validatePartitionPolicy(logicalPlan);
         if (sqlCacheContext.isPresent()) {

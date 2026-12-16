@@ -137,10 +137,8 @@ import org.apache.doris.tso.TSOTimestamp;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
-import com.google.common.collect.TreeMultiset;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -1218,11 +1216,13 @@ public class BindRelation extends OneAnalysisRuleFactory {
             ctx.changeDefaultCatalog(externalCatalog);
             ctx.setDatabase(externalDb);
             Plan body = parseAndAnalyzeView(table, convertedSql, cascadesContext, false);
+            if (definition.getColumns().isEmpty()) {
+                return new LogicalView<>(new ExternalView(table, ddlSql), body);
+            }
             List<Column> columns = ConnectorColumnConverter.convertColumns(definition.getColumns());
-            Plan projected = columns.isEmpty() ? body
-                    : projectDeclaredColumns(table.getNameWithFullQualifiers(), columns, body, false);
-            ImmutableSetMultimap<String, String> renamed = renamedViewOutputs(body, projected.getOutput());
-            return new LogicalView<>(new ExternalView(table, ddlSql, columns, renamed), projected);
+            Plan projected = projectDeclaredColumns(table.getNameWithFullQualifiers(), columns, body, false);
+            Set<String> replaced = replacedColumnNames(body.getOutput(), projected.getOutput());
+            return new LogicalView<>(new ExternalView(table, ddlSql, columns, replaced), projected);
         } finally {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
@@ -1230,56 +1230,28 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }
     }
 
-    private static ImmutableSetMultimap<String, String> renamedViewOutputs(Plan body, List<Slot> outputs) {
-        // Set operations drop slot origins and masks can replace them. Retain matching labels from
-        // the nearest view boundaries so the outer view checks all possible previous mask names.
-        ImmutableSetMultimap.Builder<String, String> nested = ImmutableSetMultimap.builder();
-        body.foreach(node -> {
-            if (node instanceof LogicalView<?> view) {
-                if (view.getView() instanceof ExternalView external) {
-                    nested.putAll(external.getRenamedOutputs());
-                }
-                return true;
-            }
-            return false;
-        });
-        ImmutableSetMultimap<String, String> inherited = nested.build();
-        ImmutableSetMultimap.Builder<String, String> changes = ImmutableSetMultimap.builder();
-        Set<String> previous = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        List<Slot> slots = body.getOutput();
-        for (Slot slot : slots) {
-            previous.add(slot.getName());
-        }
+    // Only compare the current view's output positions. An inner view can use the same names independently.
+    private static Set<String> replacedColumnNames(List<Slot> slots, List<Slot> outputs) {
+        Set<String> sourceNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        slots.forEach(slot -> sourceNames.add(slot.getName()));
+        Set<String> declaredNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        Set<String> replaced = new HashSet<>();
         for (int i = 0; i < slots.size(); i++) {
             String label = slots.get(i).getName();
             String name = outputs.get(i).getName();
+            if (!declaredNames.add(name)) {
+                throw new AnalysisException("Duplicate view column '" + name + "'");
+            }
             if (!label.equalsIgnoreCase(name)) {
-                if (previous.contains(name)) {
+                // Transferring an existing column name to a different position would move its grants too.
+                if (sourceNames.contains(name)) {
                     throw new AnalysisException("View column '" + name + "' changes position. "
                             + "Align the stored SQL aliases with the declared view columns");
                 }
-                changes.put(name, label);
-            }
-            // A CTE column list can supply the same label independently. Inherited names are candidates
-            // for policy checks only, never evidence that a column changed position.
-            for (String candidate : inherited.get(label)) {
-                if (!candidate.equalsIgnoreCase(name)) {
-                    changes.put(name, candidate);
-                }
+                replaced.add(label);
             }
         }
-        ImmutableSetMultimap<String, String> renamed = changes.build();
-        if (!renamed.isEmpty()) {
-            // A nested rename can merge two previously distinct column privilege keys.
-            TreeMultiset<String> names = TreeMultiset.create(String.CASE_INSENSITIVE_ORDER);
-            outputs.forEach(output -> names.add(output.getName()));
-            for (String name : renamed.keySet()) {
-                if (names.count(name) > 1) {
-                    throw new AnalysisException("Duplicate view column '" + name + "' after renaming");
-                }
-            }
-        }
-        return renamed;
+        return replaced;
     }
 
     private Plan parseAndAnalyzeDorisView(View view, List<String> tableQualifier, CascadesContext parentContext) {
