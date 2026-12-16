@@ -479,6 +479,230 @@ TEST_F(AggregateFunctionArrayAggTest, first_merge_of_empty_strings_does_not_allo
     EXPECT_EQ(restored.column_data->size(), 128);
     EXPECT_EQ(restored.nested_column->get_chars().allocated_bytes(), 0);
     EXPECT_LE(restored.nested_column->get_offsets().allocated_bytes(), 1024);
+
+    // 129 empty strings still fit in the 1024 B offsets bucket (248 uint32 offsets + 32 B
+    // padding). Pre-reserving offsets avoids ColumnString::insert_range_from -> offsets.assign
+    // rounding 129 to 256 before adding padding (which would jump to 2048 B).
+    AggregateFunctionArrayAggData<TYPE_STRING> rhs_129(types);
+    for (size_t row = 0; row < 129; ++row) {
+        rhs_129.add(*input, 0);
+    }
+    AggregateFunctionArrayAggData<TYPE_STRING> merged_129(types);
+    merged_129.merge(rhs_129);
+    EXPECT_EQ(merged_129.column_data->size(), 129);
+    EXPECT_EQ(merged_129.nested_column->get_chars().allocated_bytes(), 0);
+    EXPECT_EQ(merged_129.nested_column->get_offsets().allocated_bytes(), 1024);
+}
+
+TEST_F(AggregateFunctionArrayAggTest,
+       deserialize_and_merge_into_nonempty_numeric_state_with_nulls) {
+    const DataTypes types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionArrayAggData<TYPE_BIGINT> state(types);
+    auto nullable_input = make_nullable(types[0])->create_column();
+    nullable_input->insert(Field::create_field<TYPE_BIGINT>(7));
+    state.add(*nullable_input, 0);
+    ASSERT_EQ(state.column_data->size(), 1);
+    ASSERT_EQ(state.column_data->allocated_bytes(), 128);
+
+    auto array_type = std::make_shared<DataTypeArray>(make_nullable(types[0]));
+    auto serialized = array_type->create_column();
+    serialized->insert(Field::create_field<TYPE_ARRAY>(Array {}));
+    Array batch1;
+    batch1.reserve(507);
+    for (size_t i = 0; i < 507; ++i) {
+        batch1.emplace_back(
+                i % 7 == 0 ? Field()
+                           : Field::create_field<TYPE_BIGINT>(static_cast<Int64>(100 + i)));
+    }
+    serialized->insert(Field::create_field<TYPE_ARRAY>(std::move(batch1)));
+    serialized->insert(Field::create_field<TYPE_ARRAY>(
+            Array {Field(), Field::create_field<TYPE_BIGINT>(999)}));
+    serialized->insert(
+            Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(1000)}));
+
+    state.deserialize_and_merge(*serialized, 0);
+    EXPECT_EQ(state.column_data->size(), 1);
+    EXPECT_EQ(state.column_data->allocated_bytes(), 128);
+
+    state.deserialize_and_merge(*serialized, 1);
+    ASSERT_EQ(state.column_data->size(), 508);
+    EXPECT_EQ(state.nested_column->get_data().allocated_bytes(), 4096);
+    EXPECT_EQ(state.null_map->allocated_bytes(), 1024);
+
+    state.deserialize_and_merge(*serialized, 2);
+    state.deserialize_and_merge(*serialized, 3);
+
+    auto expected = make_nullable(types[0])->create_column();
+    expected->insert(Field::create_field<TYPE_BIGINT>(7));
+    for (size_t i = 0; i < 507; ++i) {
+        expected->insert(i % 7 == 0
+                                 ? Field()
+                                 : Field::create_field<TYPE_BIGINT>(static_cast<Int64>(100 + i)));
+    }
+    expected->insert(Field());
+    expected->insert(Field::create_field<TYPE_BIGINT>(999));
+    expected->insert(Field::create_field<TYPE_BIGINT>(1000));
+    EXPECT_TRUE(ColumnHelper::column_equal(std::move(state.column_data), std::move(expected)));
+}
+
+TEST_F(AggregateFunctionArrayAggTest, deserialize_and_merge_into_nonempty_string_state_with_nulls) {
+    const DataTypes types {std::make_shared<DataTypeString>()};
+    AggregateFunctionArrayAggData<TYPE_STRING> state(types);
+    auto nullable_input = make_nullable(types[0])->create_column();
+    nullable_input->insert(Field::create_field<TYPE_STRING>(String("init")));
+    state.add(*nullable_input, 0);
+
+    auto array_type = std::make_shared<DataTypeArray>(make_nullable(types[0]));
+    auto serialized = array_type->create_column();
+    serialized->insert(Field::create_field<TYPE_ARRAY>(Array {}));
+    Array batch1;
+    batch1.reserve(129);
+    for (size_t i = 0; i < 129; ++i) {
+        if (i % 5 == 0) {
+            batch1.emplace_back(Field());
+        } else {
+            batch1.emplace_back(Field::create_field<TYPE_STRING>(
+                    i % 3 == 0 ? String("") : String("v" + std::to_string(i))));
+        }
+    }
+    serialized->insert(Field::create_field<TYPE_ARRAY>(std::move(batch1)));
+    serialized->insert(Field::create_field<TYPE_ARRAY>(
+            Array {Field(), Field::create_field<TYPE_STRING>(String("")),
+                   Field::create_field<TYPE_STRING>(String("tail"))}));
+    serialized->insert(Field::create_field<TYPE_ARRAY>(
+            Array {Field::create_field<TYPE_STRING>(String("one"))}));
+
+    state.deserialize_and_merge(*serialized, 0);
+    EXPECT_EQ(state.column_data->size(), 1);
+    state.deserialize_and_merge(*serialized, 1);
+    state.deserialize_and_merge(*serialized, 2);
+    state.deserialize_and_merge(*serialized, 3);
+
+    auto expected = make_nullable(types[0])->create_column();
+    expected->insert(Field::create_field<TYPE_STRING>(String("init")));
+    for (size_t i = 0; i < 129; ++i) {
+        if (i % 5 == 0) {
+            expected->insert(Field());
+        } else {
+            expected->insert(Field::create_field<TYPE_STRING>(
+                    i % 3 == 0 ? String("") : String("v" + std::to_string(i))));
+        }
+    }
+    expected->insert(Field());
+    expected->insert(Field::create_field<TYPE_STRING>(String("")));
+    expected->insert(Field::create_field<TYPE_STRING>(String("tail")));
+    expected->insert(Field::create_field<TYPE_STRING>(String("one")));
+    EXPECT_TRUE(ColumnHelper::column_equal(std::move(state.column_data), std::move(expected)));
+}
+
+TEST_F(AggregateFunctionArrayAggTest,
+       string_binary_write_read_round_trip_keeps_empty_chars_unallocated) {
+    const DataTypes types {std::make_shared<DataTypeString>()};
+    auto nullable_input = make_nullable(types[0])->create_column();
+    nullable_input->insert(Field::create_field<TYPE_STRING>(String("")));
+    nullable_input->insert_default();
+
+    AggregateFunctionArrayAggData<TYPE_STRING> empty_src(types);
+    auto expected = make_nullable(types[0])->create_column();
+    for (size_t i = 0; i < 128; ++i) {
+        const size_t row = (i % 4 == 0) ? 1 : 0;
+        empty_src.add(*nullable_input, row);
+        expected->insert_from(*nullable_input, row);
+    }
+
+    auto serialized = ColumnString::create();
+    BufferWritable writer(*serialized);
+    empty_src.write(writer);
+    writer.commit();
+
+    BufferReadable reader(serialized->get_data_at(0));
+    AggregateFunctionArrayAggData<TYPE_STRING> restored(types);
+    restored.read(reader);
+    ASSERT_EQ(restored.column_data->size(), 128);
+    EXPECT_EQ(restored.nested_column->get_chars().allocated_bytes(), 0);
+    EXPECT_EQ(restored.nested_column->get_offsets().allocated_bytes(), 1024);
+    EXPECT_TRUE(ColumnHelper::column_equal(std::move(restored.column_data), std::move(expected)));
+}
+
+TEST_F(AggregateFunctionArrayAggTest, string_binary_write_read_round_trip_preserves_values) {
+    const DataTypes types {std::make_shared<DataTypeString>()};
+    auto mixed_input = make_nullable(types[0])->create_column();
+    mixed_input->insert(Field::create_field<TYPE_STRING>(String("alpha")));
+    mixed_input->insert_default();
+    mixed_input->insert(Field::create_field<TYPE_STRING>(String("")));
+    mixed_input->insert(Field::create_field<TYPE_STRING>(String("beta")));
+    AggregateFunctionArrayAggData<TYPE_STRING> mixed_src(types);
+    for (size_t i = 0; i < mixed_input->size(); ++i) {
+        mixed_src.add(*mixed_input, i);
+    }
+
+    auto serialized = ColumnString::create();
+    BufferWritable writer(*serialized);
+    mixed_src.write(writer);
+    writer.commit();
+
+    BufferReadable reader(serialized->get_data_at(0));
+    AggregateFunctionArrayAggData<TYPE_STRING> restored(types);
+    restored.read(reader);
+    EXPECT_TRUE(
+            ColumnHelper::column_equal(std::move(restored.column_data), std::move(mixed_input)));
+}
+
+TEST_F(AggregateFunctionArrayAggTest, numeric_reset_preserves_small_capacity) {
+    const DataTypes types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionArrayAggData<TYPE_BIGINT> state(types);
+    auto input = make_nullable(types[0])->create_column();
+    input->insert(Field::create_field<TYPE_BIGINT>(7));
+    input->insert_default();
+    input->insert(Field::create_field<TYPE_BIGINT>(42));
+
+    state.add(*input, 0);
+    ASSERT_EQ(state.column_data->allocated_bytes(), 128);
+    state.reset();
+    EXPECT_EQ(state.column_data->size(), 0);
+    EXPECT_EQ(state.column_data->allocated_bytes(), 128);
+
+    state.add(*input, 1);
+    state.add(*input, 2);
+    ASSERT_EQ(state.column_data->size(), 2);
+    EXPECT_EQ(state.column_data->allocated_bytes(), 128);
+    EXPECT_TRUE(state.column_data->is_null_at(0));
+    EXPECT_FALSE(state.column_data->is_null_at(1));
+    EXPECT_EQ(state.nested_column->get_data()[1], 42);
+}
+
+TEST_F(AggregateFunctionArrayAggTest, uuid_reset_preserves_small_capacity) {
+    const DataTypes types {make_nullable(std::make_shared<DataTypeUUID>())};
+    AggregateFunctionArrayAggData<TYPE_UUID> state(types);
+    auto input = types[0]->create_column();
+    input->insert_default();
+    state.add(*input, 0);
+    ASSERT_LE(state.column_data->allocated_bytes(), 128);
+    state.reset();
+    state.add(*input, 0);
+    ASSERT_EQ(state.column_data->size(), 1);
+    EXPECT_TRUE(state.column_data->is_null_at(0));
+    EXPECT_LE(state.column_data->allocated_bytes(), 128);
+}
+
+TEST_F(AggregateFunctionArrayAggTest, string_reset_then_merge_129_empty_strings_keeps_bucket) {
+    const DataTypes types {std::make_shared<DataTypeString>()};
+    AggregateFunctionArrayAggData<TYPE_STRING> state(types);
+    auto input = make_nullable(types[0])->create_column();
+    input->insert(Field::create_field<TYPE_STRING>(String("")));
+    state.add(*input, 0);
+    state.reset();
+    EXPECT_EQ(state.column_data->size(), 0);
+    EXPECT_EQ(state.nested_column->get_chars().allocated_bytes(), 0);
+
+    AggregateFunctionArrayAggData<TYPE_STRING> rhs_129(types);
+    for (size_t i = 0; i < 129; ++i) {
+        rhs_129.add(*input, 0);
+    }
+    state.merge(rhs_129);
+    EXPECT_EQ(state.column_data->size(), 129);
+    EXPECT_EQ(state.nested_column->get_chars().allocated_bytes(), 0);
+    EXPECT_EQ(state.nested_column->get_offsets().allocated_bytes(), 1024);
 }
 
 TEST_F(AggregateFunctionArrayAggTest, one_row_uses_small_nullable_capacity) {

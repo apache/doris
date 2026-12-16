@@ -20,6 +20,7 @@
 #include <cctz/time_zone.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -28,6 +29,7 @@
 #include <string>
 #include <type_traits>
 
+#include "common/compiler_util.h"
 #include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
@@ -44,6 +46,7 @@
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_collect_reserve_helper.h"
 #include "util/var_int.h"
 
 namespace doris {
@@ -211,22 +214,25 @@ struct AggregateFunctionCollectListData {
     }
 
     void merge(const SelfType& rhs) {
+        size_t rows = rhs.size();
         if constexpr (HasLimit) {
             if (max_size == -1) {
                 max_size = rhs.max_size;
             }
-            for (auto& rhs_elem : rhs.data) {
-                if (size() >= max_size) {
+            if (max_size >= 0) {
+                if (size() >= static_cast<size_t>(max_size)) {
                     return;
                 }
-                data.push_back(rhs_elem);
+                rows = std::min<size_t>(static_cast<size_t>(max_size) - size(), rows);
             }
-        } else {
-            // Bulk insert rounds the row count up before accounting for padding. Reserve the
-            // actual final size first so merging two small live states does not skip a bucket.
-            data.reserve(data.size() + rhs.data.size());
-            data.insert_assume_reserved(rhs.data.begin(), rhs.data.end());
         }
+        if (rows == 0) {
+            return;
+        }
+        // Bulk insert rounds the row count up before accounting for padding. Reserve the
+        // actual final size first so merging two small live states does not skip a bucket.
+        data.reserve(data.size() + rows);
+        data.insert_assume_reserved(rhs.data.begin(), rhs.data.begin() + rows);
     }
 
     void write(BufferWritable& buf) const {
@@ -269,19 +275,28 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
         data = ColVecType::create();
     }
 
-    size_t size() const { return data->size(); }
+    size_t size() const {
+        return assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*data).size();
+    }
 
-    void reserve_for_first_append(size_t rows) {
-        // Empty strings need offsets but no chars. Reserving the whole column for 128 empty
-        // strings would retain an unused chars buffer in every small group.
-        if (rows != 0 && data->empty()) {
-            assert_cast<ColVecType&>(*data).get_offsets().reserve(rows);
+    void reserve_offsets_for_first_append(size_t rows) {
+        // Empty strings need offsets but no chars. Reserving offsets before insert_range_from
+        // also prevents ColumnString::insert_range_from -> offsets.assign from rounding the row
+        // count up before accounting for padding when offsets is empty.
+        auto& offsets = assert_cast<ColVecType&, TypeCheckOnRelease::DISABLE>(*data).get_offsets();
+        if (rows != 0 && offsets.empty()) {
+            offsets.reserve(rows);
         }
     }
 
+    NO_INLINE void reserve_offsets_for_first_row(ColVecType& col) { col.get_offsets().reserve(1); }
+
     void add(const IColumn& column, size_t row_num) {
-        reserve_for_first_append(1);
-        data->insert_from(column, row_num);
+        auto& col = assert_cast<ColVecType&, TypeCheckOnRelease::DISABLE>(*data);
+        if (UNLIKELY(col.get_offsets().capacity() == 0)) {
+            reserve_offsets_for_first_row(col);
+        }
+        col.insert_from(column, row_num);
     }
 
     void merge(const AggregateFunctionCollectListData& rhs) {
@@ -290,10 +305,19 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
             if (max_size == -1) {
                 max_size = rhs.max_size;
             }
-            rows = std::min(static_cast<size_t>(max_size - size()), rows);
+            if (max_size >= 0) {
+                if (size() >= static_cast<size_t>(max_size)) {
+                    return;
+                }
+                rows = std::min<size_t>(static_cast<size_t>(max_size) - size(), rows);
+            }
         }
-        reserve_for_first_append(rows);
-        data->insert_range_from(*rhs.data, 0, rows);
+        if (rows == 0) {
+            return;
+        }
+        reserve_offsets_for_first_append(rows);
+        assert_cast<ColVecType&, TypeCheckOnRelease::DISABLE>(*data).insert_range_from(*rhs.data, 0,
+                                                                                       rows);
     }
 
     void write(BufferWritable& buf) const {
@@ -352,18 +376,8 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
 
     size_t size() const { return column_data->size(); }
 
-    void reserve_for_first_append(size_t rows) {
-        // The factory also maps arrays to INVALID_TYPE. Reserving one empty array
-        // recursively would allocate buffers for its children despite having no elements.
-        if constexpr (T != INVALID_TYPE && !is_complex_type(T) && T != TYPE_VARIANT) {
-            if (rows != 0 && column_data->empty()) {
-                column_data->reserve(rows);
-            }
-        }
-    }
-
     void add(const IColumn& column, size_t row_num) {
-        reserve_for_first_append(1);
+        reserve_generic_collect_column_for_first_append<T, false>(*column_data, 1);
         column_data->insert_from(column, row_num);
     }
 
@@ -373,10 +387,16 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
             if (max_size == -1) {
                 max_size = rhs.max_size;
             }
-            rows = std::min(static_cast<size_t>(max_size - size()), rows);
+            if (max_size >= 0) {
+                if (size() >= static_cast<size_t>(max_size)) {
+                    return;
+                }
+                rows = std::min<size_t>(static_cast<size_t>(max_size) - size(), rows);
+            }
         }
-        reserve_for_first_append(rows);
-        column_data->insert_range_from(*rhs.column_data, 0, rows);
+        if (rows != 0) {
+            column_data->insert_range_from(*rhs.column_data, 0, rows);
+        }
     }
 
     void write(BufferWritable& buf) const {
