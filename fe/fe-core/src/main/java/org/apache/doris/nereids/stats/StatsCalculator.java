@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.expressions.AssertNumRowsElement;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -1395,6 +1396,8 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
                             .setMinValue(literalStats.minValue).setMinExpr(literalStats.minExpr)
                             .setMaxValue(literalStats.maxValue).setMaxExpr(literalStats.maxExpr).build());
                 }
+            } else if (conjunct instanceof InPredicate && scanStats.arePartitionPredicatesApplied()) {
+                FilterEstimation.applyProvenInPredicate((InPredicate) conjunct, scanStats);
             }
         }
         return scanStats;

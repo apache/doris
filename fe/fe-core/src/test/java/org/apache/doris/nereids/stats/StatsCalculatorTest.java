@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
@@ -395,6 +396,47 @@ public class StatsCalculatorTest {
                 Assertions.assertEquals(wrapper ? 4 : 6,
                         new StatsCalculator(null).computeFilter(filter, scanStats).getRowCount());
             }
+        }
+    }
+
+    @Test
+    public void testProvenInRetainsKeyStatistics() {
+        ColumnStatistic cached = new ColumnStatisticBuilder(30000).setNdv(100).setNumNulls(300)
+                .setHotValues(ImmutableMap.of(new IntegerLiteral(42), 0.4f))
+                .setMinValue(1).setMinExpr(new IntLiteral(1)).setMaxValue(100).setMaxExpr(new IntLiteral(100))
+                .build();
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, cached, null)) {
+            OlapTable table = fixture.scan.getTable();
+            Mockito.when(table.getRowCountForIndex(10L, true)).thenReturn(30000L);
+            Mockito.when(table.getRowCountForPartitionIndex(1L, 10L, true)).thenReturn(10000L);
+            InPredicate predicate = new InPredicate(fixture.slot, ImmutableList.of(new IntegerLiteral(1),
+                    new IntegerLiteral(3), new IntegerLiteral(3), new NullLiteral(IntegerType.INSTANCE)));
+            fixture.prove(predicate);
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+            Statistics result = new StatsCalculator(null).computeFilter(filter, fixture.computeOlapScan());
+            ColumnStatistic key = result.findColumnStatistics(fixture.slot);
+            Assertions.assertEquals(10000, result.getRowCount());
+            Assertions.assertEquals(2, key.ndv);
+            Assertions.assertEquals(0, key.numNulls);
+            Assertions.assertEquals(1, key.minValue);
+            Assertions.assertEquals(3, key.maxValue);
+            Assertions.assertNull(key.getHotValues());
+            Assertions.assertEquals(2, StatsCalculator.estimateGroupByRowCount(ImmutableList.of(fixture.slot), result));
+            Assertions.assertEquals(100, cached.ndv);
+        }
+    }
+
+    @Test
+    public void testProvenInWithStaleBounds() {
+        // The cached range [2, 2] contains neither option.
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, newTableStatistic(2), null)) {
+            fixture.prove(new InPredicate(fixture.slot,
+                    ImmutableList.of(new IntegerLiteral(1), new IntegerLiteral(3))));
+            ColumnStatistic key = fixture.computeOlapScan().findColumnStatistics(fixture.slot);
+            Assertions.assertEquals(2, key.ndv);
+            Assertions.assertEquals(1, key.minValue);
+            Assertions.assertEquals(3, key.maxValue);
+            Assertions.assertEquals(0, key.numNulls);
         }
     }
 
