@@ -389,11 +389,12 @@ PhysicalResultSink
 --------------PhysicalQuickSort[MERGE_SORT]
 ----------------PhysicalQuickSort[LOCAL_SORT]
 ------------------PhysicalLazyMaterializeOlapScan[t1 lazySlots:(t1.msg)]
---------PhysicalTopN[GATHER_SORT]
-----------PhysicalWindow
-------------PhysicalQuickSort[MERGE_SORT]
---------------PhysicalQuickSort[LOCAL_SORT]
-----------------PhysicalOlapScan[t2]
+--------PhysicalLazyMaterialize[materializedSlots:(t2.id,row_num) lazySlots:(t2.msg)]
+----------PhysicalTopN[GATHER_SORT]
+------------PhysicalWindow
+--------------PhysicalQuickSort[MERGE_SORT]
+----------------PhysicalQuickSort[LOCAL_SORT]
+------------------PhysicalLazyMaterializeOlapScan[t2 lazySlots:(t2.msg)]
 
 -- !limit_subquery_join_filter --
 PhysicalResultSink

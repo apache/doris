@@ -67,20 +67,16 @@ import java.util.Set;
 public class LazyMaterializeTopN extends PlanPostProcessor {
     private static final Logger LOG = LogManager.getLogger(LazyMaterializeTopN.class);
     private final Map<PhysicalTopN<?>, Boolean> externalSearchByTopN = new IdentityHashMap<>();
-    private boolean hasMaterialized = false;
 
     @Override
     public Plan visitPhysicalTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
-        if (hasMaterialized) {
-            return topN;
-        }
         try {
             Plan result = computeTopN(topN, ctx);
             if (result != topN) {
                 if (SessionVariable.isFeDebug()) {
                     new Validator().processRoot(result, ctx);
                 }
-                hasMaterialized = true;
+                // Stop at the first successful TopN on this path. Sibling branches can fetch independently.
                 return result;
             }
         } catch (Exception e) {

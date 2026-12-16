@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.MaterializationNode;
 import org.apache.doris.planner.OlapScanNode;
@@ -212,6 +213,13 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
                 PhysicalPlan plan = postProcess(sql);
                 Assertions.assertEquals(ImmutableList.of(2, 3), lazyColumnIndexes(plan), plan.treeString());
 
+                // A fetch below the left outer sort must leave the right branch free to fetch its payload.
+                plan = postProcess("(" + sql + ") union all "
+                        + "(select id, v from tm_nested_limit order by rank_value, id limit 10)");
+                PhysicalUnion union = plan.<PhysicalUnion>collectFirst(PhysicalUnion.class::isInstance).get();
+                Assertions.assertEquals(ImmutableList.of(2, 3), lazyColumnIndexes(union.child(0)), plan.treeString());
+                Assertions.assertEquals(ImmutableList.of(3), lazyColumnIndexes(union.child(1)), plan.treeString());
+
                 // When both qualify, the outer TopN wins and needs rank_value for its own sort.
                 connectContext.getSessionVariable().topNLazyMaterializationThreshold = 48;
                 plan = postProcess(sql);
@@ -388,7 +396,7 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
     }
 
     // The base column indexes the plan fetches lazily, sorted.
-    private static List<Integer> lazyColumnIndexes(PhysicalPlan plan) {
+    private static List<Integer> lazyColumnIndexes(Plan plan) {
         List<PhysicalLazyMaterialize<? extends Plan>> materializeNodes = plan.collectToList(
                 node -> node instanceof PhysicalLazyMaterialize);
         Assertions.assertTrue(materializeNodes.size() <= 1, plan.treeString());

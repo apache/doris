@@ -47,22 +47,39 @@ suite("topn_lazy_nested_limit") {
     qt_gather_plan "explain shape plan ${nested}"
     qt_gather_result nested
 
+    // The left branch fetches after the inner TopN. The right branch still fetches after its own TopN.
+    def siblings = """
+        * from (
+            (${nested})
+            union all
+            (select id, v, v as v_copy from topn_lazy_nested_limit order by rank_value desc, id limit 10)
+        ) u order by id
+    """
+    explain {
+        sql "shape plan select ${siblings}"
+        multiContains("PhysicalLazyMaterialize[", 2)
+    }
+    check_sqls_result_equal(
+        "select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${siblings}",
+        "select ${siblings}"
+    )
+
     // The final limit qualifies even though the local stage keeps 18 rows.
     sql "set topn_lazy_materialization_threshold = 17"
     sql "set sort_phase_num = 2"
     qt_merge_plan "explain shape plan ${nested}"
     qt_merge_result nested
 
-    // The pushed-down TopN orders by id and fetches s for the join. Left ids 7, 8, 9
-    // have keys 11, 18, 6, so the last row has no right-side match.
+    // Select l.s to avoid a projection that blocks TopN pushdown through the join.
+    // The pushed-down TopN fetches s for ids 7, 8, 9. Only keys 11 and 18 match on the right.
     def joinByFetchedKey = """
-        l.id, r.id from topn_lazy_nested_limit l
+        l.id, l.s, r.id from topn_lazy_nested_limit l
         left join topn_lazy_nested_limit r on l.s = r.id
         order by l.id limit 3
     """
     explain {
         sql "shape plan select ${joinByFetchedKey}"
-        contains "PhysicalLazyMaterialize["
+        contains "PhysicalLazyMaterialize[materializedSlots:(l.id) lazySlots:(l.s)]"
     }
     check_sqls_result_equal(
         "select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${joinByFetchedKey}",
