@@ -38,6 +38,7 @@ import org.apache.logging.log4j.Logger;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
@@ -124,6 +125,11 @@ public final class JdbcQueryBuilder {
     public String buildQuery(String remoteDbName, String remoteTableName,
             List<ConnectorColumnHandle> columns,
             Optional<ConnectorExpression> filter, long limit) {
+        return buildQuery(remoteDbName, remoteTableName, columns, filter, limit, true);
+    }
+
+    String buildQuery(String remoteDbName, String remoteTableName, List<ConnectorColumnHandle> columns,
+            Optional<ConnectorExpression> filter, long limit, boolean matchingSource) {
         // Build local→remote column name mapping from column handles
         Map<String, String> colMapping = new HashMap<>();
         for (ConnectorColumnHandle col : columns) {
@@ -136,7 +142,8 @@ public final class JdbcQueryBuilder {
         List<String> filterClauses = new ArrayList<>();
         boolean allFiltersCollected = true;
         if (filter.isPresent()) {
-            allFiltersCollected = collectFilters(filter.get(), filterClauses, colMapping);
+            allFiltersCollected = collectFilters(filter.get(), filterClauses, colMapping,
+                    matchingSource ? columns : Collections.emptyList());
         }
 
         StringBuilder sql = new StringBuilder("SELECT ");
@@ -467,18 +474,18 @@ public final class JdbcQueryBuilder {
      *         false if any sub-expression was dropped (not pushed down)
      */
     private boolean collectFilters(ConnectorExpression expr, List<String> clauses,
-            Map<String, String> colMapping) {
+            Map<String, String> colMapping, List<ConnectorColumnHandle> boundColumns) {
         if (expr instanceof ConnectorAnd) {
             ConnectorAnd and = (ConnectorAnd) expr;
             boolean allCollected = true;
             for (ConnectorExpression child : and.getChildren()) {
-                if (!collectFilters(child, clauses, colMapping)) {
+                if (!collectFilters(child, clauses, colMapping, boundColumns)) {
                     allCollected = false;
                 }
             }
             return allCollected;
         } else {
-            if (!shouldPushDownExpression(expr)) {
+            if (!shouldPushDownExpression(expr, boundColumns)) {
                 return false;
             }
             String sql = expressionToSql(expr, colMapping);
@@ -494,9 +501,21 @@ public final class JdbcQueryBuilder {
      * Determines whether a single conjunct should be pushed down.
      * Mirrors the old JdbcScanNode.shouldPushDownConjunct() guards.
      */
-    private boolean shouldPushDownExpression(ConnectorExpression expr) {
+    private boolean shouldPushDownExpression(ConnectorExpression expr, List<ConnectorColumnHandle> boundColumns) {
         // Stripped CASTs lose the Doris session zone when an instant is compared with wall-clock fields.
         if (hasInstant(expr) && hasWallClockValue(expr)) {
+            return false;
+        }
+        if (clickHouseTimestampRangeMicros(expr) != null) {
+            // The analyzed slot can predate a refresh. Only compare the actual timestamp column remotely.
+            ConnectorComparison comparison = (ConnectorComparison) expr;
+            ConnectorColumnRef ref = (ConnectorColumnRef) (comparison.getLeft() instanceof ConnectorColumnRef
+                    ? comparison.getLeft() : comparison.getRight());
+            for (ConnectorColumnHandle handle : boundColumns) {
+                if (handle instanceof JdbcColumnHandle column && column.getLocalName().equals(ref.getColumnName())) {
+                    return "TIMESTAMPTZ".equals(column.getType().getTypeName());
+                }
+            }
             return false;
         }
         // Remote NULL handling and calendar operations can differ from decoded Doris instants.
@@ -535,6 +554,40 @@ public final class JdbcQueryBuilder {
         }
 
         return true;
+    }
+
+    private Long clickHouseTimestampRangeMicros(ConnectorExpression expr) {
+        if (dbType != JdbcDbType.CLICKHOUSE || !(expr instanceof ConnectorComparison)) {
+            return null;
+        }
+        ConnectorComparison comparison = (ConnectorComparison) expr;
+        boolean columnLeft = comparison.getLeft() instanceof ConnectorColumnRef;
+        ConnectorExpression column = columnLeft ? comparison.getLeft() : comparison.getRight();
+        ConnectorExpression constant = columnLeft ? comparison.getRight() : comparison.getLeft();
+        if (!(column instanceof ConnectorColumnRef) || !(constant instanceof ConnectorLiteral)
+                || !"TIMESTAMPTZ".equals(((ConnectorColumnRef) column).getType().getTypeName())
+                || !"TIMESTAMPTZ".equals(((ConnectorLiteral) constant).getType().getTypeName())) {
+            return null;
+        }
+        // Decoding truncates DateTime64(7..9) to microseconds. Only aligned >= and <
+        // boundaries are equivalent on the original positive timestamp values.
+        ConnectorComparison.Operator operator = comparison.getOperator();
+        if (columnLeft ? operator != ConnectorComparison.Operator.GE && operator != ConnectorComparison.Operator.LT
+                : operator != ConnectorComparison.Operator.LE && operator != ConnectorComparison.Operator.GT) {
+            return null;
+        }
+        Object value = ((ConnectorLiteral) constant).getValue();
+        if (!(value instanceof LocalDateTime)) {
+            return null;
+        }
+        LocalDateTime timestamp = (LocalDateTime) value;
+        long seconds = timestamp.toEpochSecond(ZoneOffset.UTC);
+        if (seconds < 0 || seconds > 0xffffffffL || timestamp.getNano() % 1000 != 0) {
+            return null;
+        }
+        long micros = seconds * 1_000_000 + timestamp.getNano() / 1000;
+        // A negative sub-microsecond value decodes to epoch zero. Keep that boundary local.
+        return micros > 0 && micros <= 4_294_967_295_000_000L ? micros : null;
     }
 
     private static boolean containsNullLiteral(ConnectorExpression expr) {
@@ -617,6 +670,15 @@ public final class JdbcQueryBuilder {
     }
 
     private String comparisonToSql(ConnectorComparison comp, Map<String, String> colMapping) {
+        Long micros = clickHouseTimestampRangeMicros(comp);
+        if (micros != null) {
+            String constant = "fromUnixTimestamp64Micro(toInt64(" + micros + "), 'UTC')";
+            boolean columnLeft = comp.getLeft() instanceof ConnectorColumnRef;
+            String column = columnToSql((ConnectorColumnRef) (columnLeft ? comp.getLeft() : comp.getRight()),
+                    colMapping);
+            return (columnLeft ? column : constant) + " " + comp.getOperator().getSymbol() + " "
+                    + (columnLeft ? constant : column);
+        }
         // MariaDB UUIDv1, ClickHouse and SQL Server ordering differs from Doris unsigned UUID order.
         // Representable equality remains pushable, but remote ranges would discard valid rows.
         if (requiresLocalUuidOrdering()

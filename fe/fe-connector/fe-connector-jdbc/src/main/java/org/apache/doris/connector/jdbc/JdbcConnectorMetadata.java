@@ -52,7 +52,7 @@ public class JdbcConnectorMetadata implements ConnectorMetadata, ConnectorPassth
     private static final Logger LOG = LogManager.getLogger(JdbcConnectorMetadata.class);
 
     /**
-     * Namespace for jdbc's per-statement RAW remote-columns memo (a {@code List<JdbcFieldInfo>}), shared by the
+     * Namespace for jdbc's per-statement RAW remote-columns memo (a {@code RemoteColumns}), shared by the
      * schema path ({@link #getTableSchema}), the scan column-handle path ({@link #getColumnHandles}) and the write
      * INSERT-SQL shaping ({@code JdbcWritePlanProvider#buildInsertSql}). Source-prefixed with the connector type
      * ("jdbc") so it stays distinct across a heterogeneous gateway; see {@link ConnectorStatementScopes}.
@@ -66,6 +66,21 @@ public class JdbcConnectorMetadata implements ConnectorMetadata, ConnectorPassth
     public JdbcConnectorMetadata(JdbcConnectorClient client, JdbcCatalogProperties props) {
         this.client = client;
         this.props = props;
+    }
+
+    // A catalog refresh can replace the scan provider while the statement still owns the old columns.
+    private record RemoteColumns(JdbcCatalogProperties source, List<JdbcFieldInfo> fields) {
+    }
+
+    private List<JdbcFieldInfo> remoteColumns(ConnectorSession session, String db, String table) {
+        return ConnectorStatementScopes.resolveInStatement(session, COLUMNS_NAMESPACE, db, table,
+                () -> new RemoteColumns(props, client.getJdbcColumnsInfo(db, table))).fields();
+    }
+
+    static boolean columnsBelongTo(ConnectorSession session, JdbcTableHandle table, JdbcCatalogProperties props) {
+        RemoteColumns columns = ConnectorStatementScopes.getIfPresent(session, COLUMNS_NAMESPACE,
+                table.getRemoteDbName(), table.getRemoteTableName());
+        return columns != null && columns.source() == props;
     }
 
     private JdbcIdentifierMapper getIdentifierMapper(ConnectorSession session) {
@@ -126,9 +141,7 @@ public class JdbcConnectorMetadata implements ConnectorMetadata, ConnectorPassth
         String dbName = jdbcHandle.getRemoteDbName();
         String tableName = jdbcHandle.getRemoteTableName();
 
-        List<JdbcFieldInfo> fields = ConnectorStatementScopes.resolveInStatement(
-                session, COLUMNS_NAMESPACE, dbName, tableName,
-                () -> client.getJdbcColumnsInfo(dbName, tableName));
+        List<JdbcFieldInfo> fields = remoteColumns(session, dbName, tableName);
 
         List<ConnectorColumn> columns = new ArrayList<>(fields.size());
         for (JdbcFieldInfo field : fields) {
@@ -178,9 +191,7 @@ public class JdbcConnectorMetadata implements ConnectorMetadata, ConnectorPassth
         String tableName = jdbcHandle.getRemoteTableName();
 
         JdbcIdentifierMapper mapper = getIdentifierMapper(session);
-        List<JdbcFieldInfo> fields = ConnectorStatementScopes.resolveInStatement(
-                session, COLUMNS_NAMESPACE, dbName, tableName,
-                () -> client.getJdbcColumnsInfo(dbName, tableName));
+        List<JdbcFieldInfo> fields = remoteColumns(session, dbName, tableName);
         Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>(fields.size());
         for (JdbcFieldInfo field : fields) {
             String remoteName = field.getColumnName();
