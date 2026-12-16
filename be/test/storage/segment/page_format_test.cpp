@@ -906,7 +906,9 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
                 check_and_get_column<ColumnBitmap>(*remove_nullable(input.data.column));
         expected_bitmaps != nullptr) {
         const auto* expected_nullable = check_and_get_column<ColumnNullable>(*input.data.column);
-        const auto& actual_bitmaps = assert_cast<const ColumnBitmap&>(*remove_nullable(read));
+        const auto* actual_nullable = check_and_get_column<ColumnNullable>(read);
+        const auto& actual_bitmaps = assert_cast<const ColumnBitmap&>(
+                actual_nullable != nullptr ? actual_nullable->get_nested_column() : read);
         for (size_t i = 0; i < rowids.size(); ++i) {
             if (expected_nullable != nullptr && expected_nullable->is_null_at(rowids[i])) {
                 continue;
