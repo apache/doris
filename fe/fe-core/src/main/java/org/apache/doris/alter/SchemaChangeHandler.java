@@ -2191,7 +2191,7 @@ public class SchemaChangeHandler extends AlterHandler {
             cycleCount = 0;
         }
         runAlterJobV2();
-        submitPendingIndexBuilds();
+        cancelMissingIndexBuilds();
         runIndexChangeJob();
         cycleCount++;
     }
@@ -3661,7 +3661,7 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     // buildIndexIds are the added indexes that BUILD IMMEDIATE builds for the existing data; the journal record
-    // keeps them so that a new master can submit build jobs that were not journaled yet.
+    // keeps them so that a new master can report which build jobs are missing.
     private void modifyTableLightSchemaChange(String rawSql, Database db, OlapTable olapTable,
                                               Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes,
                                               List<Index> alterIndexes, boolean isDropIndex,
@@ -4157,10 +4157,10 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
-    // Submits the build jobs of BUILD IMMEDIATE whose index metadata a previous master journaled, but not the jobs.
-    // Runs on the master only. A failed submission is logged and dropped; BUILD INDEX can build the rest.
+    // On the master, report interrupted BUILD IMMEDIATE jobs in SHOW BUILD INDEX for manual retry.
+    // Replayed jobs continue normally. Never submit new work for a missing job.
     @VisibleForTesting
-    void submitPendingIndexBuilds() {
+    void cancelMissingIndexBuilds() {
         if (!pendingIndexBuildsScanned) {
             // Tables loaded from an image can hold pending builds that no replayed journal record added.
             for (Database db : Env.getCurrentInternalCatalog().getDbs()) {
@@ -4193,7 +4193,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     continue;
                 }
                 for (Map.Entry<Long, Set<Long>> pending : olapTable.getPendingIndexBuilds().entrySet()) {
-                    submitPendingIndexBuild(db, olapTable, pending.getKey(), pending.getValue());
+                    cancelMissingIndexBuilds(db, olapTable, pending.getKey(), pending.getValue());
                 }
             } finally {
                 olapTable.writeUnlock();
@@ -4207,9 +4207,7 @@ public class SchemaChangeHandler extends AlterHandler {
         return db.getTableNullable(tableId);
     }
 
-    // Submits one index on its own: a build job skips a rowset that already has any of its indexes, so a job for
-    // indexes with different pending partitions could miss one of them.
-    private void submitPendingIndexBuild(Database db, OlapTable olapTable, long indexId, Set<Long> partitionIds) {
+    private void cancelMissingIndexBuilds(Database db, OlapTable olapTable, long indexId, Set<Long> partitionIds) {
         Optional<Index> index = olapTable.getIndexes().stream()
                 .filter(existing -> existing.getIndexId() == indexId)
                 .findFirst();
@@ -4221,38 +4219,26 @@ public class SchemaChangeHandler extends AlterHandler {
                         && job.getAlterInvertedIndexIds().contains(indexId))
                 .map(IndexChangeJob::getPartitionId)
                 .collect(Collectors.toSet());
-        Set<String> existingPartitions = new HashSet<>();
+        Set<Long> resolved = new HashSet<>();
         for (long partitionId : partitionIds) {
             if (!index.isPresent()) {
                 // The index was dropped since.
-                olapTable.removePendingIndexBuilds(Lists.newArrayList(indexId), partitionId);
+                resolved.add(partitionId);
             } else if (partitionIdsNow.contains(partitionId)) {
-                // A renamed partition keeps its id.
                 if (!partitionsWithJob.contains(partitionId)) {
-                    existingPartitions.add(olapTable.getPartition(partitionId).getName());
+                    // Use the current name even if the partition was renamed. Only add the job to history.
+                    IndexChangeJob job = IndexChangeJob.cancelMissingBuild(db.getId(), olapTable,
+                            olapTable.getPartition(partitionId), index.get());
+                    indexChangeJobs.put(job.getJobId(), job);
+                    resolved.add(partitionId);
                 }
             } else if (!Env.getCurrentRecycleBin().isRecyclePartition(db.getId(), olapTable.getId(), partitionId)) {
-                // A partition dropped for good, replaced or truncated has a new id or none, and its old data with it.
-                // One in the recycle bin can be recovered with its old data, so its build stays pending until then.
-                olapTable.removePendingIndexBuilds(Lists.newArrayList(indexId), partitionId);
+                // A recovered partition keeps its id and data. Only forget permanently removed partitions.
+                resolved.add(partitionId);
             }
         }
-        if (existingPartitions.isEmpty()) {
-            return;
-        }
-        Map<Long, LinkedList<Column>> indexSchemaMap = new HashMap<>();
-        indexSchemaMap.put(olapTable.getBaseIndexId(),
-                new LinkedList<>(olapTable.getSchemaByIndexId(olapTable.getBaseIndexId(), true)));
-        Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
-        indexOnPartitions.put(indexId, existingPartitions);
-        LOG.info("submit pending BUILD IMMEDIATE jobs. table: {}, index: {}, partitions: {}",
-                olapTable.getName(), index.get().getIndexName(), existingPartitions);
-        try {
-            buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap, Lists.newArrayList(index.get()),
-                    indexOnPartitions, false);
-        } catch (UserException e) {
-            LOG.warn("failed to submit BUILD IMMEDIATE jobs of index {} of table {}, run BUILD INDEX to build them",
-                    index.get().getIndexName(), olapTable.getName(), e);
+        if (!resolved.isEmpty()) {
+            olapTable.removePendingIndexBuilds(Collections.singleton(indexId), resolved);
         }
     }
 

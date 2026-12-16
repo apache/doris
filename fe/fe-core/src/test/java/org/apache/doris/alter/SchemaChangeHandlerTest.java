@@ -49,6 +49,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
+import org.apache.doris.nereids.trees.plans.commands.ShowBuildIndexCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.TableAddOrDropInvertedIndicesInfo;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -70,6 +71,10 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.lang.reflect.Method;
 import java.util.LinkedList;
 import java.util.List;
@@ -1828,9 +1833,9 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         p1Job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
         handler.replayIndexChangeJob(p1Job);
 
-        // The new master submits the missing build job of p2 once, and nothing for p1.
-        handler.submitPendingIndexBuilds();
-        handler.submitPendingIndexBuilds();
+        // Only the missing p2 job is cancelled. The journaled p1 job can still run.
+        handler.cancelMissingIndexBuilds();
+        handler.cancelMissingIndexBuilds();
         List<IndexChangeJob> newJobs = handler.getIndexChangeJobs().values().stream()
                 .filter(job -> !jobIdsBefore.contains(job.getJobId()) && job.getTableId() == tbl.getId())
                 .collect(Collectors.toList());
@@ -1840,6 +1845,33 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertTrue(job.hasAlterInvertedIndex(Lists.newArrayList(index)));
             Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "));
         }
+        IndexChangeJob p2Job = newJobs.stream().filter(job -> job.getPartitionName().equals("p2"))
+                .findFirst().orElseThrow();
+        Assertions.assertEquals(IndexChangeJob.JobState.CANCELLED, p2Job.getJobState());
+        Assertions.assertFalse(handler.runnableIndexChangeJob.containsKey(p2Job.getJobId()));
+        Assertions.assertSame(p1Job, handler.runnableIndexChangeJob.get(p1Job.getJobId()));
+        Assertions.assertEquals(Sets.newHashSet(p1Job.getPartitionId()),
+                tbl.getPendingIndexBuilds().get(index.getIndexId()));
+
+        String sql = "SHOW BUILD INDEX FROM test WHERE TableName = 'sc_build_immediate_failover'"
+                + " AND State = 'CANCELLED'";
+        ShowBuildIndexCommand show = (ShowBuildIndexCommand) new NereidsParser().parseSingle(sql);
+        List<List<String>> rows = show.doRun(connectContext, new StmtExecutor(connectContext, sql)).getResultRows();
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertEquals(String.valueOf(p2Job.getJobId()), rows.get(0).get(0));
+        Assertions.assertEquals("p2", rows.get(0).get(2));
+        Assertions.assertTrue(rows.get(0).get(3).contains("idx_v1"));
+        Assertions.assertEquals("CANCELLED", rows.get(0).get(7));
+        Assertions.assertTrue(rows.get(0).get(8).contains("master"));
+        Assertions.assertTrue(rows.get(0).get(8).contains("BUILD INDEX"));
+
+        runCommand("BUILD INDEX idx_v1 ON test.sc_build_immediate_failover PARTITION (p2)");
+        List<IndexChangeJob> retries = handler.runnableIndexChangeJob.values().stream()
+                .filter(job -> job.getTableId() == tbl.getId() && job.getPartitionId() == p2Job.getPartitionId())
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, retries.size());
+        Assertions.assertNotEquals(p2Job.getJobId(), retries.get(0).getJobId());
+        Assertions.assertEquals(IndexChangeJob.JobState.CANCELLED, p2Job.getJobState());
         endBuildJobs(handler, tbl);
         Assertions.assertFalse(tbl.hasPendingIndexBuilds());
     }
@@ -1899,17 +1931,11 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         // holds the pending builds only in the table.
         tbl.addPendingIndexBuilds(Lists.newArrayList(index.getIndexId()), tbl.getPartitionIds());
 
-        // A master started from that image finds them and submits one build job per partition.
+        // An image has neither job. Report both missing partitions once without scheduling any builds.
         SchemaChangeHandler newMaster = new SchemaChangeHandler();
-        newMaster.submitPendingIndexBuilds();
-        newMaster.submitPendingIndexBuilds();
-        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), newMaster.getIndexChangeJobs().values().stream()
-                .filter(job -> job.getTableId() == tbl.getId())
-                .map(IndexChangeJob::getPartitionName).sorted().collect(Collectors.toList()));
-        Assertions.assertTrue(newMaster.getIndexChangeJobs().values().stream()
-                .filter(job -> job.getTableId() == tbl.getId())
-                .allMatch(job -> job.hasAlterInvertedIndex(Lists.newArrayList(index))));
-        endBuildJobs(newMaster, tbl);
+        newMaster.cancelMissingIndexBuilds();
+        newMaster.cancelMissingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), cancelledPartitions(newMaster, tbl, index));
         Assertions.assertFalse(tbl.hasPendingIndexBuilds());
     }
 
@@ -1918,14 +1944,13 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
         SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
 
-        // A partition renamed before the new master submits the pending builds still gets its build job.
+        // The cancellation shows the current partition name so the user can retry it.
         OlapTable partitioned = createBuildModeTable("sc_build_immediate_rename_partition");
         Index partitionedIndex = replayBuildImmediateAddIndex(db, partitioned);
         alterTable("ALTER TABLE test.sc_build_immediate_rename_partition RENAME PARTITION p1 p1_new", connectContext);
-        handler.submitPendingIndexBuilds();
+        handler.cancelMissingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("p1_new", "p2"),
-                buildJobPartitions(handler, partitioned, partitionedIndex));
-        endBuildJobs(handler, partitioned);
+                cancelledPartitions(handler, partitioned, partitionedIndex));
         Assertions.assertFalse(partitioned.hasPendingIndexBuilds());
 
         // Renaming an unpartitioned table renames its only partition as well.
@@ -1939,10 +1964,9 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Index unpartitionedIndex = replayBuildImmediateAddIndex(db, unpartitioned);
         alterTable("ALTER TABLE test.sc_build_immediate_rename_table RENAME sc_build_immediate_renamed_table",
                 connectContext);
-        handler.submitPendingIndexBuilds();
+        handler.cancelMissingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("sc_build_immediate_renamed_table"),
-                buildJobPartitions(handler, unpartitioned, unpartitionedIndex));
-        endBuildJobs(handler, unpartitioned);
+                cancelledPartitions(handler, unpartitioned, unpartitionedIndex));
         Assertions.assertFalse(unpartitioned.hasPendingIndexBuilds());
     }
 
@@ -1955,22 +1979,21 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         OlapTable table = createBuildModeTable("sc_build_immediate_recover_table");
         Index tableIndex = replayBuildImmediateAddIndex(db, table);
         runCommand("DROP TABLE test.sc_build_immediate_recover_table");
-        handler.submitPendingIndexBuilds();
+        handler.cancelMissingIndexBuilds();
         runCommand("RECOVER TABLE test.sc_build_immediate_recover_table");
-        handler.submitPendingIndexBuilds();
-        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(handler, table, tableIndex));
+        handler.cancelMissingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), cancelledPartitions(handler, table, tableIndex));
 
-        // The same for a partition: the other partition gets its job right away.
+        // Only the live partition gets a cancellation until the other partition is recovered.
         OlapTable partitioned = createBuildModeTable("sc_build_immediate_recover_partition");
         Index partitionIndex = replayBuildImmediateAddIndex(db, partitioned);
         runCommand("ALTER TABLE test.sc_build_immediate_recover_partition DROP PARTITION p1");
-        handler.submitPendingIndexBuilds();
-        Assertions.assertEquals(Lists.newArrayList("p2"), buildJobPartitions(handler, partitioned, partitionIndex));
+        handler.cancelMissingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p2"), cancelledPartitions(handler, partitioned, partitionIndex));
         runCommand("RECOVER PARTITION p1 FROM test.sc_build_immediate_recover_partition");
-        handler.submitPendingIndexBuilds();
+        handler.cancelMissingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("p1", "p2"),
-                buildJobPartitions(handler, partitioned, partitionIndex));
-        endBuildJobs(handler, partitioned);
+                cancelledPartitions(handler, partitioned, partitionIndex));
         Assertions.assertFalse(partitioned.hasPendingIndexBuilds());
 
         // And for a database.
@@ -1983,10 +2006,10 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         OlapTable dbTable = (OlapTable) recoverDb.getTableOrMetaException("t", Table.TableType.OLAP);
         Index dbIndex = replayBuildImmediateAddIndex(recoverDb, dbTable);
         runCommand("DROP DATABASE sc_build_immediate_recover_db");
-        handler.submitPendingIndexBuilds();
+        handler.cancelMissingIndexBuilds();
         runCommand("RECOVER DATABASE sc_build_immediate_recover_db");
-        handler.submitPendingIndexBuilds();
-        Assertions.assertEquals(Lists.newArrayList("t"), buildJobPartitions(handler, dbTable, dbIndex));
+        handler.cancelMissingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("t"), cancelledPartitions(handler, dbTable, dbIndex));
     }
 
     @Test
@@ -2011,25 +2034,33 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         expected.put(index.getIndexId(), Sets.newHashSet(p1, p2));
         Assertions.assertEquals(expected, tbl.getPendingIndexBuilds());
 
-        // A master restarted from an image taken now has neither job and submits both.
-        SchemaChangeHandler restarted = new SchemaChangeHandler();
-        restarted.submitPendingIndexBuilds();
-        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(restarted, tbl, index));
-
-        // This master submits only p2, because p1 already has a job.
-        handler.submitPendingIndexBuilds();
-        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(handler, tbl, index));
-
-        // A job that ends, finished or cancelled, clears its partition.
+        // A finished job clears just its own partition.
         p1Job.setJobState(IndexChangeJob.JobState.FINISHED);
         handler.replayIndexChangeJob(p1Job);
         expected.put(index.getIndexId(), Sets.newHashSet(p2));
         Assertions.assertEquals(expected, tbl.getPendingIndexBuilds());
+
+        handler.cancelMissingIndexBuilds();
+        Assertions.assertFalse(tbl.hasPendingIndexBuilds());
         IndexChangeJob p2Job = handler.getIndexChangeJobs().values().stream()
                 .filter(job -> job.getTableId() == tbl.getId() && job.getPartitionId() == p2).findFirst().get();
-        p2Job.setJobState(IndexChangeJob.JobState.CANCELLED);
-        handler.replayIndexChangeJob(p2Job);
+        Assertions.assertEquals(IndexChangeJob.JobState.CANCELLED, p2Job.getJobState());
+        Assertions.assertTrue(p2Job.getFinishedTimeMs() > 0);
+
+        // Another FE replays just the cancellation for p2, with no preceding job creation record.
+        tbl.addPendingIndexBuilds(Lists.newArrayList(index.getIndexId()), Lists.newArrayList(p2));
+        SchemaChangeHandler follower = new SchemaChangeHandler();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            p2Job.write(out);
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            follower.replayIndexChangeJob(IndexChangeJob.read(in));
+        }
         Assertions.assertFalse(tbl.hasPendingIndexBuilds());
+        follower.cancelMissingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p2"), cancelledPartitions(follower, tbl, index));
+        Assertions.assertTrue(follower.getIndexChangeJobs().containsKey(p2Job.getJobId()));
     }
 
     @Test
@@ -2041,15 +2072,15 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
 
         // A DROP TABLE commits after the master looked the table up and before it locks the table.
         tbl.markDropped();
-        handler.submitPendingIndexBuilds();
-        Assertions.assertTrue(buildJobPartitions(handler, tbl, index).isEmpty());
+        handler.cancelMissingIndexBuilds();
+        Assertions.assertTrue(cancelledPartitions(handler, tbl, index).isEmpty());
         Assertions.assertTrue(tbl.hasPendingIndexBuilds());
 
         // RECOVER TABLE brings it back and watches it again.
         tbl.unmarkDropped();
         handler.watchPendingIndexBuilds(db.getId(), tbl);
-        handler.submitPendingIndexBuilds();
-        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(handler, tbl, index));
+        handler.cancelMissingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), cancelledPartitions(handler, tbl, index));
     }
 
     @Test
@@ -2076,11 +2107,11 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         }).when(spyHandler).lookUpWatchedTable(Mockito.any(), Mockito.eq(tbl.getId()));
         Deencapsulation.setField(alter, "schemaChangeHandler", spyHandler);
         try {
-            spyHandler.submitPendingIndexBuilds();
+            spyHandler.cancelMissingIndexBuilds();
             Assertions.assertTrue(recovered.get());
-            // The recovery's watch survives, so the next cycle submits the build jobs.
-            spyHandler.submitPendingIndexBuilds();
-            Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(spyHandler, tbl, index));
+            // The recovery's watch survives, so the next cycle reports both missing jobs.
+            spyHandler.cancelMissingIndexBuilds();
+            Assertions.assertEquals(Lists.newArrayList("p1", "p2"), cancelledPartitions(spyHandler, tbl, index));
         } finally {
             Deencapsulation.setField(alter, "schemaChangeHandler", handler);
         }
@@ -2147,10 +2178,16 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         }
     }
 
-    private static List<String> buildJobPartitions(SchemaChangeHandler handler, OlapTable tbl, Index index) {
-        return handler.getIndexChangeJobs().values().stream()
-                .filter(job -> job.getTableId() == tbl.getId() && job.hasAlterInvertedIndex(Lists.newArrayList(index)))
-                .map(IndexChangeJob::getPartitionName).sorted().collect(Collectors.toList());
+    private static List<String> cancelledPartitions(SchemaChangeHandler handler, OlapTable tbl, Index index) {
+        List<String> partitions = Lists.newArrayList();
+        for (IndexChangeJob job : handler.getIndexChangeJobs().values()) {
+            if (job.getTableId() == tbl.getId() && job.hasAlterInvertedIndex(Lists.newArrayList(index))) {
+                Assertions.assertEquals(IndexChangeJob.JobState.CANCELLED, job.getJobState());
+                Assertions.assertFalse(handler.runnableIndexChangeJob.containsKey(job.getJobId()));
+                partitions.add(job.getPartitionName());
+            }
+        }
+        return partitions.stream().sorted().collect(Collectors.toList());
     }
 
     @Test

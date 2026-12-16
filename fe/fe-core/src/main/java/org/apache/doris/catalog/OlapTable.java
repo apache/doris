@@ -240,9 +240,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @SerializedName(value = "aIncg")
     private AutoIncrementGenerator autoIncrementGenerator;
 
-    // Partition ids, by index id, of indexes added with BUILD IMMEDIATE whose build job has not ended; null when there
-    // are none. It is table metadata and build jobs are not, so a master that starts from an image still submits the
-    // build jobs it does not have.
+    // Partition ids, by index id, of unfinished BUILD IMMEDIATE builds. Images contain this table metadata but
+    // no build jobs. A new master can therefore report a missing build as cancelled even after loading an image.
     // Ids, unlike names, stay the same when a partition or an unpartitioned table is renamed.
     // A change replaces the map and never edits it, because serializing the table (BACKUP copies it under the read
     // lock only) can read the map while a build job that ends changes the pending builds.
@@ -467,7 +466,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     // A build job of these indexes on the partition covers their pending build there.
-    public synchronized void removePendingIndexBuilds(Collection<Long> indexIds, long partitionId) {
+    public void removePendingIndexBuilds(Collection<Long> indexIds, long partitionId) {
+        removePendingIndexBuilds(indexIds, Collections.singleton(partitionId));
+    }
+
+    // Copy the pending map once when a new master resolves many missing jobs for an index.
+    public synchronized void removePendingIndexBuilds(Collection<Long> indexIds, Set<Long> partitions) {
         if (pendingIndexBuilds == null) {
             return;
         }
@@ -475,7 +479,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         for (Long indexId : indexIds) {
             Set<Long> partitionIds = updated.get(indexId);
             if (partitionIds != null) {
-                partitionIds.remove(partitionId);
+                partitionIds.removeAll(partitions);
                 if (partitionIds.isEmpty()) {
                     updated.remove(indexId);
                 }
