@@ -46,10 +46,12 @@ done
 if grep -q 'CONTAINER_UID=' "$root"/docker-compose/hive/hive-?x_settings.env; then exit 1; fi
 (
     auth=""
-    timeout() { echo "$2"; }
+    timeout() { echo "$*"; }
     unset THIRD_PARTY_PREBAKE_LOGIN_TIMEOUT THIRD_PARTY_PREBAKE_PULL_TIMEOUT THIRD_PARTY_PREBAKE_PUSH_TIMEOUT
-    [[ $(registry login) == 60 && $(registry pull) == 900 && $(registry push) == 3600 ]]
-    [[ $(THIRD_PARTY_PREBAKE_PUSH_TIMEOUT=17 registry push) == 17 ]]
+    [[ $(registry login) == *'--kill-after=10s 60 docker login' ]]
+    [[ $(registry pull) == *'--kill-after=10s 900 docker pull' ]]
+    [[ $(registry push) == *'--kill-after=10s 3600 docker push' ]]
+    [[ $(THIRD_PARTY_PREBAKE_PUSH_TIMEOUT=17 registry push) == *'--kill-after=10s 17 docker push' ]]
 )
 echo "PASS: CI defaults, timeouts, repository precedence and published Iceberg fingerprint"
 
@@ -186,6 +188,18 @@ case "$1" in
         if [[ $* == *ServerVersion* ]]; then echo 29.9.3; else echo '["name=rootless"]'; fi ;;
     version) echo linux/amd64 ;;
     pull)
+        if [[ -n ${PULL_PID:-} ]]; then
+            if [[ $2 == */hive3:* ]]; then
+                echo "$$" >"$PULL_PID"
+                exec sleep 30
+            fi
+            # Fail Hive2 only once Hive3 is inside the real timeout wrapper.
+            for i in {1..200}; do
+                if [[ -s $PULL_PID ]]; then exit 70; fi
+                sleep 0.05
+            done
+            exit 82
+        fi
         if [[ $2 == */hive3:* && ${MISS_THREE:-} ]]; then echo 'manifest unknown'; exit 1; fi
         if [[ $2 == */hive2:* && ${MISS_TWO:-} ]]; then echo 'manifest unknown'; exit 1; fi
         if [[ $2 != *@* && ${NO_TAG:-} && ! -f "$ARTIFACTS/pushed" ]]; then echo 'manifest unknown'; exit 1; fi
@@ -245,6 +259,27 @@ run() {
     : >"$EVENTS"
     bash ./run-thirdparties-docker.sh -c "$1" --load-parallel 2 --hive-mode "${2:-rebuild}" --hive-modules all >"$tmp/launch.log" 2>&1
 }
+# Container cleanup is optional. Cancelling pending pulls is unconditional.
+for cleanup in 0 1; do
+    pid_file="$tmp/pull-$cleanup.pid"
+    if PULL_PID="$pid_file" START_CLEANUP_ON_FAILURE=$cleanup run hive2,hive3; then
+        echo 'FAIL: ignored a failed sibling' >&2
+        exit 1
+    fi
+    grep -q "component 'hive2' failed with exit code 70" "$tmp/launch.log"
+    pid=$(<"$pid_file")
+    for i in {1..20}; do
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 0.05
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        echo "FAIL: registry pull survived launcher failure (cleanup=$cleanup)" >&2
+        exit 1
+    fi
+done
+echo 'PASS: pending registry pulls stop with the failed launch'
+
 # A stale OSS baseline cannot prove that static HDFS directories are current.
 for mode in rebuild refresh; do
     MISS_THREE=1 BASELINE_OK=1 run hive3 "$mode"

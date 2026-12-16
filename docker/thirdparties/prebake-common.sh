@@ -51,7 +51,9 @@ registry() (
         *) return 1 ;;
     esac
     [[ $seconds =~ ^[1-9][0-9]*$ ]] || fail "invalid registry timeout"
-    timeout --kill-after=10s "$seconds" docker "$@"
+    # The launcher cancels each worker's process group on sibling failure.
+    # Keep the Docker CLI in that group while still enforcing its deadline.
+    timeout --foreground --kill-after=10s "$seconds" docker "$@"
 )
 
 setup_registry() {
