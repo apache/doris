@@ -20,6 +20,8 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlProto;
@@ -44,6 +46,33 @@ import java.util.Collections;
 import java.util.List;
 
 public class FEOpExecutorMysqlProtocolTest {
+    @Test
+    public void mappedRolesSurviveForwardingAndProcedureCalls() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            ConnectContext caller = createContext();
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            Mockito.when(catalog.getName()).thenReturn("internal");
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(env.getCatalogMgr()).thenReturn(Mockito.mock(CatalogMgr.class));
+            Mockito.when(env.getCatalogMgr().getCatalog("internal")).thenReturn(catalog);
+            caller.setEnv(env);
+            caller.setAuthenticatedRoles(Collections.singleton("reader"));
+            Assertions.assertEquals(caller.getAuthenticatedRoles(), caller.cloneContext().getAuthenticatedRoles());
+            TMasterOpRequest request = new TestFEOpExecutor(caller).build();
+            TMasterOpRequest restored = new TMasterOpRequest();
+            new TDeserializer().deserialize(restored, new TSerializer().serialize(request));
+            ConnectContext leader = createContext();
+            ConnectProcessor.restoreForwardedIdentity(leader, restored);
+            Assertions.assertEquals(caller.getAuthenticatedRoles(), leader.getAuthenticatedRoles());
+            restored.getCurrentUserIdent().unsetAuthenticatedRoles();
+            ConnectProcessor.restoreForwardedIdentity(leader, restored);
+            Assertions.assertTrue(leader.getAuthenticatedRoles().isEmpty());
+        }
+    }
+
     @Test
     public void testForwardRequestCarriesMysqlProtocolContext() throws Exception {
         Env env = Mockito.mock(Env.class);

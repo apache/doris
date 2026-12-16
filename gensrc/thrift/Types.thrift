@@ -797,6 +797,8 @@ struct TUserIdentity {
     1: optional string username
     2: optional string host
     3: optional bool is_domain
+    // Session-only roles carried by forwarded statements.
+    4: optional set<string> authenticated_roles
 }
 
 const i32 TSNAPSHOT_REQ_VERSION1 = 3; // corresponding to alpha rowset

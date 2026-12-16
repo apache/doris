@@ -28,7 +28,9 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.systable.SysTableResolver;
 import org.apache.doris.info.TableNameInfo;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -52,6 +54,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 class JdbcTableAccessTest {
     @Test
@@ -168,6 +171,32 @@ class JdbcTableAccessTest {
                 Assertions.assertEquals(fields.get(i).getDataType().toCatalogDataType(),
                         result.getMetaData().getColumn(i).getType());
             }
+        }
+    }
+
+    @Test
+    void nativeSystemTableMetadataMatchesExecution() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        JdbcTable base = mockJdbcTable(env, context);
+        Mockito.when(env.getAccessManager().checkTblPriv(context, "lake", "shop", "items", PrivPredicate.SHOW))
+                .thenReturn(true);
+        ExternalTable system = Mockito.mock(ExternalTable.class);
+        Mockito.when(system.getFullSchema()).thenReturn(Collections.emptyList());
+        CatalogMgr catalogs = env.getCatalogMgr();
+        InternalCatalog catalog = (InternalCatalog) catalogs.getCatalogOrAnalysisException(
+                InternalCatalog.INTERNAL_CATALOG_NAME);
+        Mockito.when(catalogs.getCatalogOrAnalysisException("lake")).thenReturn(catalog);
+        try (MockedStatic<Env> environments = Mockito.mockStatic(Env.class);
+                MockedStatic<SysTableResolver> resolver = Mockito.mockStatic(SysTableResolver.class)) {
+            environments.when(Env::getCurrentEnv).thenReturn(env);
+            resolver.when(() -> SysTableResolver.resolveForDescribe(base, "lake", "shop", "items$files"))
+                    .thenReturn(Optional.of(SysTableResolver.SysTableDescribe.forNative(null, system)));
+            DescribeCommand command = new DescribeCommand(new TableNameInfo("lake", "shop", "items$files"),
+                    true, null);
+            Assertions.assertEquals(6, command.getPrepareMetaData(context).getColumnCount());
+            Mockito.verify(system, Mockito.never()).getFullSchema();
+            Assertions.assertEquals(6, command.doRun(context, null).getMetaData().getColumnCount());
         }
     }
 

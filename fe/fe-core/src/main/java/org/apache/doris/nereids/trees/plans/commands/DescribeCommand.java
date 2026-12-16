@@ -193,8 +193,12 @@ public class DescribeCommand extends ShowCommand {
     }
 
     private void checkShowPrivilege(ConnectContext ctx) throws AnalysisException {
+        checkShowPrivilege(ctx, dbTableName.getTbl());
+    }
+
+    private void checkShowPrivilege(ConnectContext ctx, String table) throws AnalysisException {
         if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, dbTableName.getCtl(),
-                dbTableName.getDb(), dbTableName.getTbl(), PrivPredicate.SHOW)) {
+                dbTableName.getDb(), table, PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "DESCRIBE",
                     ctx.getQualifiedUser(), ctx.getRemoteIP(), dbTableName.toString());
         }
@@ -207,16 +211,37 @@ public class DescribeCommand extends ShowCommand {
         return table.getType() == TableIf.TableType.JDBC ? getJdbcMetaData() : getMysqlMetaData();
     }
 
+    private Optional<SysTableResolver.SysTableDescribe> resolveSystemTable(ConnectContext ctx, DatabaseIf db)
+            throws UserException {
+        // A real table containing '$' takes precedence over the system-table suffix.
+        Pair<String, String> names = SysTable.getTableNameWithSysTableName(dbTableName.getTbl());
+        if (Strings.isNullOrEmpty(names.second) || db.getTableNullable(dbTableName.getTbl()) != null) {
+            return Optional.empty();
+        }
+        checkShowPrivilege(ctx, names.first);
+        TableIf base = db.getTableOrDdlException(names.first);
+        Optional<SysTableResolver.SysTableDescribe> resolved = SysTableResolver.resolveForDescribe(
+                base, dbTableName.getCtl(), dbTableName.getDb(), dbTableName.getTbl());
+        if (!resolved.isPresent()) {
+            throw new AnalysisException("sys table not found: " + names.second);
+        }
+        return resolved;
+    }
+
     ShowResultSetMetaData getPrepareMetaData(ConnectContext ctx) throws UserException {
         if (!isAllTables) {
             return getMetaData();
         }
         // COM_STMT_PREPARE needs the table-specific columns before doRun builds any result rows.
         dbTableName.analyze(ctx);
-        checkShowPrivilege(ctx);
-        Util.prohibitExternalCatalog(dbTableName.getCtl(), getClass().getSimpleName() + " ALL");
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
         DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
+        // Native system tables return the same six columns before ordinary ALL validation in doRun.
+        if (resolveSystemTable(ctx, db).filter(SysTableResolver.SysTableDescribe::isNative).isPresent()) {
+            return getMysqlMetaData();
+        }
+        checkShowPrivilege(ctx);
+        Util.prohibitExternalCatalog(dbTableName.getCtl(), getClass().getSimpleName() + " ALL");
         return getAllMetaDataForTable(db.getTableOrDdlException(dbTableName.getTbl()));
     }
 
@@ -243,39 +268,28 @@ public class DescribeCommand extends ShowCommand {
             dbTableName.analyze(ctx);
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
             DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
-            TableIf fullTable = db.getTableNullable(dbTableName.getTbl());
-            if (fullTable == null) {
-                Pair<String, String> tableNameWithSysTableName
-                        = SysTable.getTableNameWithSysTableName(dbTableName.getTbl());
-                if (!Strings.isNullOrEmpty(tableNameWithSysTableName.second)) {
-                    TableIf table = db.getTableOrDdlException(tableNameWithSysTableName.first);
-                    Optional<SysTableResolver.SysTableDescribe> sysTableDescribeOpt =
-                            SysTableResolver.resolveForDescribe(
-                                    table, dbTableName.getCtl(), dbTableName.getDb(), dbTableName.getTbl());
-                    if (!sysTableDescribeOpt.isPresent()) {
-                        throw new AnalysisException("sys table not found: " + tableNameWithSysTableName.second);
+            Optional<SysTableResolver.SysTableDescribe> resolved = resolveSystemTable(ctx, db);
+            if (resolved.isPresent()) {
+                SysTableResolver.SysTableDescribe sysTableDescribe = resolved.get();
+                if (sysTableDescribe.isNative()) {
+                    ExternalTable sysTable = sysTableDescribe.getSysExternalTable();
+                    List<Column> columns = sysTable.getFullSchema();
+                    for (Column column : columns) {
+                        List<String> row = Arrays.asList(
+                                column.getName(),
+                                column.getOriginType().hideVersionForVersionColumn(true),
+                                column.isAllowNull() ? "Yes" : "No",
+                                ((Boolean) column.isKey()).toString(),
+                                column.getDefaultValue() == null
+                                        ? FeConstants.null_string : column.getDefaultValue(),
+                                "NONE");
+                        rows.add(row);
                     }
-                    SysTableResolver.SysTableDescribe sysTableDescribe = sysTableDescribeOpt.get();
-                    if (sysTableDescribe.isNative()) {
-                        ExternalTable sysTable = sysTableDescribe.getSysExternalTable();
-                        List<Column> columns = sysTable.getFullSchema();
-                        for (Column column : columns) {
-                            List<String> row = Arrays.asList(
-                                    column.getName(),
-                                    column.getOriginType().hideVersionForVersionColumn(true),
-                                    column.isAllowNull() ? "Yes" : "No",
-                                    ((Boolean) column.isKey()).toString(),
-                                    column.getDefaultValue() == null
-                                            ? FeConstants.null_string : column.getDefaultValue(),
-                                    "NONE");
-                            rows.add(row);
-                        }
-                        return new ShowResultSet(getMetaData(), rows);
-                    }
-
-                    isTableValuedFunction = true;
-                    tableValuedFunctionRefInfo = sysTableDescribe.getTvfRef();
+                    return new ShowResultSet(isAllTables ? getMysqlMetaData() : getMetaData(), rows);
                 }
+
+                isTableValuedFunction = true;
+                tableValuedFunctionRefInfo = sysTableDescribe.getTvfRef();
             }
         }
 
