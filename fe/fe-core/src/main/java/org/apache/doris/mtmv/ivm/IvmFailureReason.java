@@ -40,6 +40,7 @@ public enum IvmFailureReason {
     NEGATIVE_AGGREGATE_COUNT,
     BITMAP_AGG_DELETE,
     PLAN_SIGNATURE_MISMATCH,
+    POLICY_SIGNATURE_MISMATCH,
     /** A previous IVM refresh txn committed but its data is not yet visible. */
     MV_COMMIT_NOT_VISIBLE,
     MV_PARTITION_NOT_FOUND;
@@ -57,7 +58,8 @@ public enum IvmFailureReason {
         return this == CHANGELOG_BROKEN
                 || this == STREAM_UNSUPPORTED
                 || this == NEGATIVE_AGGREGATE_COUNT
-                || this == PLAN_SIGNATURE_MISMATCH;
+                || this == PLAN_SIGNATURE_MISMATCH
+                || this == POLICY_SIGNATURE_MISMATCH;
     }
 
     /**
