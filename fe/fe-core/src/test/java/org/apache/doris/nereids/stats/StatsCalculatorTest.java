@@ -747,6 +747,37 @@ public class StatsCalculatorTest {
     }
 
     @Test
+    public void testSemiOrAntiJoinReliabilityUsesBothInputs() {
+        ColumnStatistic known = new ColumnStatisticBuilder(10_000).setNdv(100).build();
+        for (JoinType type : ImmutableList.of(JoinType.LEFT_SEMI_JOIN, JoinType.RIGHT_SEMI_JOIN,
+                JoinType.LEFT_ANTI_JOIN, JoinType.RIGHT_ANTI_JOIN, JoinType.NULL_AWARE_LEFT_ANTI_JOIN)) {
+            checkJoinReliability(type, ColumnStatistic.UNKNOWN, ColumnStatistic.UNKNOWN, false);
+            checkJoinReliability(type, known, ColumnStatistic.UNKNOWN, true);
+            checkJoinReliability(type, ColumnStatistic.UNKNOWN, known, true);
+        }
+    }
+
+    private void checkJoinReliability(JoinType type, ColumnStatistic leftStats, ColumnStatistic rightStats,
+            boolean expectedReliable) {
+        SlotReference leftKey = new SlotReference("leftKey", IntegerType.INSTANCE);
+        SlotReference rightKey = new SlotReference("rightKey", IntegerType.INSTANCE);
+        Group left = newFakeGroup();
+        Group right = newFakeGroup();
+        left.setStatistics(new Statistics(10_000, ImmutableMap.of(leftKey, leftStats)));
+        right.setStatistics(new Statistics(10_000, ImmutableMap.of(rightKey, rightStats)));
+        LogicalJoin<GroupPlan, GroupPlan> join = new LogicalJoin<>(type,
+                ImmutableList.of(new EqualTo(rightKey, leftKey)),
+                new GroupPlan(left), new GroupPlan(right), JoinReorderContext.EMPTY);
+        GroupExpression expression = new GroupExpression(join, ImmutableList.of(left, right));
+        Group owner = new Group(null, expression, null);
+        StatsCalculator.estimate(expression, null);
+
+        Assertions.assertEquals(expectedReliable, owner.isStatsReliable(), type.name());
+        SlotReference retainedKey = type.isLeftSemiOrAntiJoin() ? leftKey : rightKey;
+        Assertions.assertEquals(ImmutableSet.of(retainedKey), owner.getStatistics().columnStatistics().keySet());
+    }
+
+    @Test
     public void testSemiJoinUsesTightestNdvBound() {
         SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
         SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
