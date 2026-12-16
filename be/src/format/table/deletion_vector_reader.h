@@ -88,6 +88,7 @@ public:
     ~DeletionVectorReader();
     DeletionVectorReader(const DeletionVectorReader&) = delete;
     DeletionVectorReader& operator=(const DeletionVectorReader&) = delete;
+    bool file_missing() const { return _file_missing; }
     Status open();
     Status read_at(size_t offset, Slice result);
 
@@ -114,6 +115,7 @@ private:
     io::FileCacheStatistics _file_cache_stats;
     io::FileReaderStats _file_reader_stats;
     bool _statistics_merged = false;
+    bool _file_missing = false;
 
     io::FileSystemProperties _system_properties;
     io::FileDescription _file_description;

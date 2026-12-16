@@ -24,6 +24,7 @@ import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.LiteralExpr;
+import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.thrift.TExprOpcode;
 
@@ -134,15 +135,18 @@ public class PaimonPredicateConverter {
         String colName = slotRef.getColumnName();
         int idx = getFieldIndex(colName);
         DataType dataType = paimonFieldTypes.get(idx);
+        // Only a SQL NULL means IS NULL. A non-null operand must keep matching data files.
+        if (literalExpr instanceof NullLiteral) {
+            return opcode == TExprOpcode.EQ_FOR_NULL ? builder.isNull(idx) : null;
+        }
         Object value = dataType.accept(new PaimonValueConverter(literalExpr));
         if (value == null) {
             return null;
         }
         switch (opcode) {
             case EQ:
-                return builder.equal(idx, value);
             case EQ_FOR_NULL:
-                return builder.isNull(idx);
+                return builder.equal(idx, value);
             case NE:
                 return builder.notEqual(idx, value);
             case GE:

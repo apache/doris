@@ -1093,6 +1093,22 @@ TEST(PaimonReaderTest, MissingDataFileWithDeletionVectorStillReportsNotFound) {
 
     EXPECT_TRUE(status.is<ErrorCode::NOT_FOUND>()) << status;
     ASSERT_TRUE(reader.close().ok());
+    // Repeat without a cached vector. Both objects have now disappeared.
+    std::filesystem::remove(dv_path);
+    ShardedKVCache empty_cache(1);
+    split_options.cache = &empty_cache;
+    paimon::PaimonReader missing;
+    ASSERT_TRUE(missing.init({.projected_columns = projected_columns,
+                              .conjuncts = {},
+                              .format = FileFormat::PARQUET,
+                              .scan_params = &scan_params,
+                              .io_ctx = io_ctx,
+                              .runtime_state = &state,
+                              .scanner_profile = &profile})
+                        .ok());
+    auto both_missing = missing.prepare_split(split_options);
+    EXPECT_TRUE(both_missing.is<ErrorCode::NOT_FOUND>()) << both_missing;
+    ASSERT_TRUE(missing.close().ok());
     std::filesystem::remove_all(test_dir);
 }
 
