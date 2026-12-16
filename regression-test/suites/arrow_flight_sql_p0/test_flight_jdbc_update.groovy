@@ -36,6 +36,30 @@ suite("test_flight_jdbc_update", "arrow_flight_sql") {
         def prefixed = statement.executeUpdate("SET @flight_key = 8; INSERT INTO flight_jdbc_update VALUES (@flight_key)")
         qt_prefixed "SELECT ${prefixed}, k FROM flight_jdbc_update WHERE k = 8 ORDER BY k"
 
+        statement.executeUpdate("UNSET SESSION VARIABLE query_timeout")
+        statement.executeUpdate("SET @flight_default_timeout = @@session.query_timeout")
+        statement.executeUpdate("SET SESSION query_timeout = 71")
+        test {
+            sql("INSERT INTO flight_jdbc_update SELECT " +
+                    "/*+ SET_VAR(max_execution_time=17000, no_such_flight_variable=1) */ 10") { query ->
+                [[statement.executeUpdate(query)]]
+            }
+            exception "no_such_flight_variable"
+        }
+        statement.executeQuery("SELECT @@session.query_timeout").withCloseable { result ->
+            result.next()
+            qt_timeout "SELECT ${result.getInt(1)}"
+        }
+
+        def prefix = "UNSET SESSION VARIABLE query_timeout"
+        if (isCloudMode()) {
+            def group = sql_return_maparray("SHOW COMPUTE GROUPS").find { it.IsCurrent == "TRUE" }
+            prefix += "; USE @`${group.Name}`"
+        }
+        def unset = statement.executeUpdate("${prefix}; INSERT INTO flight_jdbc_update " +
+                "SELECT 13 WHERE @@session.query_timeout = @flight_default_timeout")
+        qt_unset "SELECT ${unset}, k FROM flight_jdbc_update WHERE k = 13 ORDER BY k"
+
         // Reuse the connection so that a missed rollback would also commit the first row.
         statement.executeUpdate("SET @flight_txn_key = 22")
         statement.execute("BEGIN")

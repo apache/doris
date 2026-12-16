@@ -34,12 +34,10 @@ import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.CopyIntoCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExecuteActionCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
-import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
+import org.apache.doris.nereids.trees.plans.commands.SessionSetting;
 import org.apache.doris.nereids.trees.plans.commands.ShowCommand;
 import org.apache.doris.nereids.trees.plans.commands.WarmUpClusterCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.WarmupSelectCommand;
-import org.apache.doris.nereids.trees.plans.commands.use.SwitchCommand;
-import org.apache.doris.nereids.trees.plans.commands.use.UseCommand;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
@@ -145,11 +143,12 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         } finally {
             directUpdate = false;
             rejectedUpdate = false;
-            // SET_VAR can apply before a later hint fails or validation rejects the request.
-            // Without a StmtExecutor no one has restored those temporary values.
-            if (session.getIsSingleSetVar()) {
-                VariableMgr.restoreTemporaryAuditHintValues(session);
-                // Restoring max_execution_time also overwrites an independently set query_timeout.
+            // Before execution the parser may already have restored max_execution_time and cleared
+            // the hint flag. That restoration also changes an independently set query_timeout.
+            if (executor == null) {
+                if (session.getIsSingleSetVar()) {
+                    VariableMgr.restoreTemporaryAuditHintValues(session);
+                }
                 session.setQueryTimeoutS(queryTimeout);
             }
         }
@@ -164,8 +163,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
             }
             Plan plan = statement.getLogicalPlan();
             if (i < statements.size() - 1) {
-                if (!(plan instanceof UseCommand || plan instanceof SwitchCommand
-                        || (plan instanceof SetOptionsCommand set && !set.toRedirectStatus().isForwardToMaster()))) {
+                if (!isLocalSessionSetting(plan)) {
                     throw new IllegalArgumentException("Only local session settings may precede a statement update");
                 }
                 continue;
@@ -174,6 +172,10 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
                 throw new IllegalArgumentException(UPDATE_RESULT_ERROR);
             }
         }
+    }
+
+    static boolean isLocalSessionSetting(Plan plan) {
+        return plan instanceof SessionSetting setting && !setting.toRedirectStatus().isForwardToMaster();
     }
 
     static boolean mayReturnResultSet(Plan plan) {

@@ -24,6 +24,7 @@ import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.proc.ProcNodeInterface;
@@ -871,6 +872,16 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     }
 
     @Test
+    void directUpdateAcceptsLocalSessionSettingsAsPrefixes() {
+        NereidsParser parser = new NereidsParser();
+        for (String sql : Arrays.asList("USE schema_test", "SWITCH internal", "USE @compute_cluster1",
+                "USE schema_test@compute_cluster1", "SET @n = 7", "SET SESSION query_timeout = 71",
+                "UNSET SESSION VARIABLE query_timeout", "UNSET VARIABLE ALL")) {
+            Assertions.assertTrue(FlightSqlConnectProcessor.isLocalSessionSetting(parser.parseSingle(sql)), sql);
+        }
+    }
+
+    @Test
     void directUpdateRestoresHintsAfterParseFailure() {
         SessionVariable session = flightContext.getSessionVariable();
         int timeout = session.getQueryTimeoutS();
@@ -895,6 +906,34 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     }
 
     @Test
+    void directUpdateRestoresTimeoutAfterParserCleanup() {
+        boolean previous = Config.query_audit_always_on;
+        SessionVariable session = flightContext.getSessionVariable();
+        int timeout = session.getQueryTimeoutS();
+        int maxExecutionTime = session.getMaxExecutionTimeMS();
+        try {
+            Config.query_audit_always_on = true;
+            session.setMaxExecutionTimeMS(900000);
+            session.setQueryTimeoutS(60);
+            // The parser restores the first hint and clears the temporary flag before returning the error.
+            CommandStatementUpdate invalid = CommandStatementUpdate.newBuilder()
+                    .setQuery("INSERT INTO schema_input SELECT /*+ SET_VAR(max_execution_time=17000,"
+                            + " enable_prepared_stmt_audit_log=false) */ 1, 'x'").build();
+            FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class,
+                    producer.acceptPutStatement(invalid, callContext, Mockito.mock(FlightStream.class),
+                            Mockito.mock(StreamListener.class))::run);
+            Assertions.assertTrue(error.getMessage().contains("enable_prepared_stmt_audit_log"), error.getMessage());
+            Assertions.assertFalse(session.getIsSingleSetVar());
+            Assertions.assertEquals(900000, session.getMaxExecutionTimeMS());
+            Assertions.assertEquals(60, session.getQueryTimeoutS());
+        } finally {
+            Config.query_audit_always_on = previous;
+            session.setMaxExecutionTimeMS(maxExecutionTime);
+            session.setQueryTimeoutS(timeout);
+        }
+    }
+
+    @Test
     void directUpdateRejectsResultSetsBeforeExecution() {
         FlightStream input = Mockito.mock(FlightStream.class);
         StreamListener<PutResult> output = Mockito.mock(StreamListener.class);
@@ -905,6 +944,8 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                     "ALTER TABLE schema_input EXECUTE rollback_to_snapshot('snapshot_id' = '1')",
                     "WARM UP SELECT * FROM schema_input", "SET @n = 7; SELECT @n",
                     "SET GLOBAL query_timeout = 1; DELETE FROM schema_input WHERE id = 7",
+                    "UNSET GLOBAL VARIABLE query_timeout; DELETE FROM schema_input WHERE id = 7",
+                    "COMMIT; INSERT INTO schema_input VALUES (1, 'x')",
                     "INSERT INTO schema_input VALUES (1, 'x'); DROP TABLE schema_input",
                     "INSERT INTO schema_input VALUES (?, 'x')")) {
                 CommandStatementUpdate query = CommandStatementUpdate.newBuilder().setQuery(sql).build();

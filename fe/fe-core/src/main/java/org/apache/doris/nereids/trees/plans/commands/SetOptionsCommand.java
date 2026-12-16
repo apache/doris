@@ -34,7 +34,7 @@ import java.util.List;
 /**
  * SetOptionsCommand
  */
-public class SetOptionsCommand extends Command implements Forward, NeedAuditEncryption {
+public class SetOptionsCommand extends Command implements Forward, SessionSetting, NeedAuditEncryption {
     private final List<SetVarOp> setVarOpList;
 
     public SetOptionsCommand(List<SetVarOp> setVarOpList) {

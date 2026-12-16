@@ -28,6 +28,7 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.NoForward;
+import org.apache.doris.nereids.trees.plans.commands.SessionSetting;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
@@ -39,7 +40,7 @@ import org.apache.logging.log4j.Logger;
 /**
  * switch command.
  */
-public class SwitchCommand extends Command implements NoForward {
+public class SwitchCommand extends Command implements NoForward, SessionSetting {
     private static final Logger LOG = LogManager.getLogger(SwitchCommand.class);
     private final String catalogName;
 

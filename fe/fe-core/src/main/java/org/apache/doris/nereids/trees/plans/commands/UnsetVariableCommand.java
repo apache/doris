@@ -43,7 +43,7 @@ import org.apache.logging.log4j.Logger;
 /**
  * UnSetVarOp
  */
-public class UnsetVariableCommand extends Command implements Forward {
+public class UnsetVariableCommand extends Command implements Forward, SessionSetting {
     private static final Logger LOG = LogManager.getLogger(UnsetVariableCommand.class);
 
     private SetType setType;
