@@ -56,10 +56,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 // For syntax select * from tbl INTO OUTFILE xxxx
 public class OutFileClause {
     private static final Logger LOG = LogManager.getLogger(OutFileClause.class);
+
+    private static final Pattern SIMPLE_ORC_NAME = Pattern.compile("[a-zA-Z0-9_]+");
+    private static final Pattern QUOTED_ORC_NAME = Pattern.compile("`(?:[^`]++|``)++`");
 
     public static final List<String> RESULT_COL_NAMES = Lists.newArrayList();
     public static final List<Type> RESULT_COL_TYPES = Lists.newArrayList();
@@ -326,7 +330,7 @@ public class OutFileClause {
                         sb.append(",");
                     }
                     StructField field = structType.getFields().get(i);
-                    sb.append(field.getName())
+                    sb.append(quoteOrcFieldName(field.getName()))
                             .append(":")
                             .append(dorisTypeToOrcTypeMap(field.getType()));
                 }
@@ -361,10 +365,19 @@ public class OutFileClause {
         return orcType;
     }
 
+    private static String quoteOrcFieldName(String name) {
+        // Keep the existing schema text for names the ORC parser accepts without quoting.
+        if (SIMPLE_ORC_NAME.matcher(name).matches()) {
+            return name;
+        }
+        return "`" + name.replace("`", "``") + "`";
+    }
+
     private String serializeOrcSchema() {
         StringBuilder sb = new StringBuilder();
         sb.append("struct<");
-        this.orcSchemas.forEach(pair -> sb.append(pair.first + ":" + pair.second + ","));
+        this.orcSchemas.forEach(pair ->
+                sb.append(quoteOrcFieldName(pair.first)).append(":").append(pair.second).append(","));
         if (!this.orcSchemas.isEmpty()) {
             return sb.substring(0, sb.length() - 1) + ">";
         } else {
@@ -737,7 +750,17 @@ public class OutFileClause {
                     throw new AnalysisException(errorMsg);
                 }
             }
-            orcSchemas.add(Pair.of(fields[0], fields[1]));
+            // Only explicit schema names use ORC syntax. Re-quoting malformed identifiers would
+            // silently turn their delimiters into literal backticks in the file.
+            String name = fields[0];
+            boolean quoted = name.startsWith("`");
+            if (name.isEmpty() || (quoted && !QUOTED_ORC_NAME.matcher(name).matches())) {
+                throw new AnalysisException("Invalid ORC schema field name");
+            }
+            if (quoted) {
+                name = name.substring(1, name.length() - 1).replace("``", "`");
+            }
+            orcSchemas.add(Pair.of(name, fields[1]));
         }
         copiedProps.remove(SCHEMA);
     }
