@@ -1204,13 +1204,6 @@ bool same_physical_scan_layout(const FileScanRequest& lhs, const FileScanRequest
 
 } // namespace
 
-std::optional<uint64_t> NativeTableReader::_current_predicate_snapshot_digest() const {
-    // CSV, ORC and JNI never consume adaptive predicate keys. In particular, preparing 10,000
-    // CSV files must not hash the same multi-MiB Bloom filter 10,000 times.
-    return _data_reader.reader->uses_predicate_snapshot_digest() ? _predicate_snapshot->digest()
-                                                                 : std::nullopt;
-}
-
 Status TableReaderRuntime::refresh_conjuncts(
         VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
         bool all_runtime_filters_applied,
@@ -1251,7 +1244,8 @@ Status NativeTableReader::refresh_conjuncts(
         // this newest snapshot directly, so no pending request is needed.
         return Status::OK();
     }
-    if (!_data_reader.reader->supports_scan_request_refresh()) {
+    auto update_filters = _data_reader.reader->runtime_filter_updater();
+    if (!update_filters) {
         return Status::OK();
     }
 
@@ -1271,7 +1265,7 @@ Status NativeTableReader::refresh_conjuncts(
                                           : &_file_scan_request->non_predicate_positions));
     refreshed_request->output_bindings = _data_reader.output_bindings;
     refreshed_request->row_ids = _row_ids;
-    refreshed_request->predicate_snapshot_digest = _current_predicate_snapshot_digest();
+    refreshed_request->predicate_snapshot = _predicate_snapshot;
     // A refresh does not prove that every future runtime filter has arrived. Keep carrier values
     // available whenever the split started with pending filters.
     if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
@@ -1301,7 +1295,7 @@ Status NativeTableReader::refresh_conjuncts(
     {
         SCOPED_TIMER(_profile.file_reader_total_timer);
         SCOPED_TIMER(_profile.file_reader_refresh_timer);
-        RETURN_IF_ERROR(_data_reader.reader->queue_scan_request(refreshed_request));
+        RETURN_IF_ERROR(update_filters(refreshed_request));
     }
     _file_scan_request = std::move(refreshed_request);
     return Status::OK();
@@ -2331,12 +2325,12 @@ Status NativeTableReader::_prepare_file_mapping() {
     TableFileMappingPlan plan {.schema = std::move(file_schema), .options = _mapper_options};
     plan.options.mode = TableColumnMappingMode::BY_NAME;
     RETURN_IF_ERROR(plan_file_mapping(&plan));
+    if (_file_semantics.uuid == UuidRepresentation::FROM_TABLE) {
+        RETURN_IF_ERROR(TableColumnMapper::bind_output_types(
+                FileValueRepresentation::UUID, _projected_columns, &plan.schema, plan.options));
+    }
     _data_reader.file_schema = std::move(plan.schema);
     _mapper_options = plan.options;
-    // Ordinary default-only STRUCT outputs need the same parent-presence capability as
-    // missing delete keys. Derive it per reader so the next split cannot inherit it.
-    _mapper_options.enable_nullability_only_projection =
-            _data_reader.reader->supports_nullability_only_projection();
 
     {
         SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -2360,7 +2354,7 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
     TableColumnMapper::collect_output_bindings(_data_reader.file_schema, file_request);
     _data_reader.output_bindings = file_request->output_bindings;
     file_request->row_ids = _row_ids;
-    file_request->predicate_snapshot_digest = _current_predicate_snapshot_digest();
+    file_request->predicate_snapshot = _predicate_snapshot;
     _constant_pruning_safe_filter_count =
             std::min(_constant_pruning_safe_filter_count,
                      file_request->constant_pruning_safe_table_filter_count);

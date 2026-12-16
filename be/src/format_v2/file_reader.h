@@ -51,6 +51,7 @@ struct IOContext;
 
 namespace doris::format {
 
+class PredicateSnapshot;
 class TableColumnMapper;
 struct TableColumnMapperOptions;
 
@@ -127,9 +128,9 @@ struct FileScanRequest {
     // Variant. Keeping this explicit prevents generic Parquet scans from guessing based on names.
     std::vector<LocalColumnIndex> variant_schema_overrides;
 
-    // Digest of the exact table-predicate snapshot used to build this immutable request. Format
-    // readers use it to prevent late runtime filters from inheriting stale adaptive state.
-    std::optional<uint64_t> predicate_snapshot_digest;
+    // Shared across splits with the same filters. Only readers sharing adaptive statistics
+    // need to hash the snapshot, which may include a large Bloom filter.
+    std::shared_ptr<const PredicateSnapshot> predicate_snapshot;
 
     bool is_count_star_placeholder(LocalColumnId column_id) const {
         return std::ranges::find(count_star_placeholder_columns, column_id) !=
@@ -440,15 +441,11 @@ public:
     // This method can only be called after init() successfully, but does not require open() to be
     // called.
     virtual Status get_schema(std::vector<ColumnDefinition>* file_schema) const = 0;
-    // Schema discovery shares construction and semantics with scans. Text readers override this
-    // because inference precedes FE physical-slot planning.
-    virtual Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
 
-    // Resolve table-selected UUID leaves to supported physical binary carriers before open().
-    // Text carriers must retain their file type so the normal UUID text cast still runs.
-    virtual Status apply_uuid_types(ColumnDefinition*) {
-        return Status::NotSupported("File reader does not support table-selected UUID types");
-    }
+    // Schema discovery starts with a fresh reader, before the FE has planned any slots.
+    // The default calls init() and get_schema(). Text and JSON sample the input instead.
+    // The caller closes the reader even when inference fails.
+    virtual Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
 
     // Create the mapper that matches this reader's scan-request capabilities. NativeTableReader still
     // owns table-format semantics such as BY_NAME/BY_FIELD_ID/BY_INDEX, partition values and
@@ -457,22 +454,15 @@ public:
     virtual std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const;
 
-    // Validate an optional reader schema in this file format's dialect after init(), before
-    // mapping or filter localization. This checks physical compatibility only; the mapper remains
-    // authoritative for projection, defaults and materialization. The format dialect owns
-    // named-type compatibility rather than a table-layer record-name matching flag.
-    // An optional projected schema, also in the file dialect, requires direct materialization
-    // to preserve the intermediate reader's value types for every projected field.
-    virtual Status validate_read_schema(const std::string& schema,
-                                        const std::string& projected_schema = {}) const {
+    // After init() and before column mapping, check that the file can be read using the
+    // supplied schema in this format's dialect. An optional projection must preserve the
+    // reader schema's value conversions. The mapper still owns defaults and SQL casts.
+    virtual Status validate_reader_schema(const std::string& reader_schema,
+                                          const std::string& projected_schema = {}) const {
         return Status::NotSupported("File reader schema validation is unsupported");
     }
 
     virtual bool supports_rowid_fetch() const { return false; }
-
-    // A nullability-only STRUCT projection returns an opaque UInt8 plus the real parent null map.
-    // Callers must retain value projections for readers without this physical capability.
-    virtual bool supports_nullability_only_projection() const { return false; }
 
     // Open the file reader with file-local scan request. The file reader should initialize its internal state according to the request, but does not need to interpret table/global schema semantics. For example, all schema change, filter localization, default/generated/partition columns should be handled in table reader layer. This method can only be called after init() successfully.
     virtual Status open(std::shared_ptr<FileScanRequest> request) {
@@ -491,18 +481,12 @@ public:
         return Status::OK();
     }
 
-    // Readers opt in only when they can keep an immutable request for the active physical
-    // granule and switch a newer snapshot at a well-defined boundary.
-    virtual bool supports_scan_request_refresh() const { return false; }
-
-    // Only adaptive consumers need a semantic snapshot key. Other readers must not traverse
-    // large Bloom/IN runtime-filter payloads just to prepare another file.
-    virtual bool uses_predicate_snapshot_digest() const { return false; }
-
-    virtual Status queue_scan_request(std::shared_ptr<FileScanRequest> request) {
-        (void)request;
-        return Status::NotSupported("FileReader does not support scan request refresh");
-    }
+    // An open reader can accept a replacement request when a runtime filter arrives late.
+    // An empty updater leaves filtering to the scanner and avoids rebuilding the column mapping.
+    // Invoke it synchronously while the reader is open. The reader chooses a safe boundary
+    // for activation so a partially consumed batch keeps its original predicates.
+    using RuntimeFilterUpdater = std::function<Status(std::shared_ptr<FileScanRequest>)>;
+    virtual RuntimeFilterUpdater runtime_filter_updater() { return {}; }
 
     virtual Status get_block(Block* file_block, size_t* rows, bool* eof) {
         if (rows != nullptr) {

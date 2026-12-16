@@ -44,7 +44,8 @@ namespace {
 
 class WalColumnMapper final : public TableColumnMapper {
 public:
-    using TableColumnMapper::TableColumnMapper;
+    explicit WalColumnMapper(TableColumnMapperOptions options)
+            : TableColumnMapper(options, NestedProjection::FULL) {}
 
     Status create_mapping(const std::vector<ColumnDefinition>& projected_columns,
                           const std::map<std::string, Field>& partition_values,
@@ -68,7 +69,6 @@ public:
 
 protected:
     bool enable_lazy_materialization() const override { return false; }
-    bool force_full_complex_scan_projection() const override { return true; }
 };
 
 ColumnDefinition build_wal_column_definition(const PColumnMeta& meta, int32_t local_id) {
