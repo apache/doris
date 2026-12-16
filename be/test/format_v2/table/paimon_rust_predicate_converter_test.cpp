@@ -330,10 +330,7 @@ protected:
 TEST_F(PaimonRustPredicateConverterTest, EqForNullColumnToColumnIsNotPushed) {
     // The P1 case: `a <=> b` must stay in the residual. Pushing `a IS NULL`
     // would keep only the (NULL, NULL) row and drop (1, 1) forever.
-    // (The literal forms `a <=> NULL` / `a <=> 1` are not covered: FE's
-    // NullSafeEqualToEqual rewrite turns them into IS NULL / plain equality
-    // before they ever reach a BE converter, so EQ_FOR_NULL arriving here is
-    // always column-to-column.)
+    // Literal pushdown is exercised against actual rows in PaimonRustTableReaderTest.
     EXPECT_EQ(push(TExprOpcode::EQ_FOR_NULL, slot_ref("a"), slot_ref("b")).get(), nullptr);
 }
 
