@@ -40,7 +40,7 @@ struct RenewalConfigCase {
     std::optional<std::string> expected_renewal;
 };
 
-class HdfsBuilderRenewalTest : public testing::TestWithParam<RenewalConfigCase> {
+class HdfsBuilderDispatchTest : public testing::Test {
 protected:
     void SetUp() override {
         auto* sync_point = SyncPoint::get_instance();
@@ -59,6 +59,47 @@ protected:
     std::vector<std::pair<std::string, std::string>> _emitted_config;
     SyncPoint::CallbackGuard _callback_guard;
 };
+
+class HdfsBuilderRenewalTest : public HdfsBuilderDispatchTest,
+                               public testing::WithParamInterface<RenewalConfigCase> {};
+
+TEST_F(HdfsBuilderDispatchTest, EmitsRenewalThroughProductionBuilder) {
+    SyncPoint::CallbackGuard identity_guard;
+    SyncPoint::get_instance()->set_call_back(
+            "create_hdfs_builder::set_kerberos_identity",
+            [](auto&& args) { *try_any_cast<bool*>(args.back()) = true; }, &identity_guard);
+
+    THdfsConf authentication;
+    authentication.__set_key(HADOOP_SECURITY_AUTHENTICATION);
+    authentication.__set_value("kerberos");
+    THdfsConf renewal;
+    renewal.__set_key(AUTO_RENEWAL_KEY);
+    renewal.__set_value("false");
+    THdfsParams params;
+    params.__set_fs_name("hdfs://test-cluster");
+    params.__set_hdfs_kerberos_principal("be@EXAMPLE.INVALID");
+    params.__set_hdfs_kerberos_keytab("/tmp/be-renewal.keytab");
+    params.__set_hdfs_conf({authentication, renewal});
+
+    HDFSCommonBuilder builder;
+#ifdef USE_HADOOP_HDFS
+    // The entry point can fail before allocation; libhdfs requires a non-null builder to free.
+    Defer free_builder {[&]() {
+        if (builder.get() != nullptr) {
+            hdfsFreeBuilder(builder.get());
+        }
+    }};
+#endif
+    ASSERT_TRUE(create_hdfs_builder(params, params.fs_name, &builder).ok());
+    ASSERT_TRUE(builder.is_kerberos());
+    std::vector<std::string> renewal_values;
+    for (const auto& [key, value] : _emitted_config) {
+        if (key == AUTO_RENEWAL_KEY) {
+            renewal_values.push_back(value);
+        }
+    }
+    EXPECT_EQ(renewal_values, std::vector<std::string> {"true"});
+}
 
 TEST_P(HdfsBuilderRenewalTest, EmitsResolvedRenewalOnce) {
     const auto& test_case = GetParam();

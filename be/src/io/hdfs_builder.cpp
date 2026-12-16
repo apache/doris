@@ -238,11 +238,15 @@ Status create_hdfs_builder(const THdfsParams& hdfsParams, const std::string& fs_
         builder->kerberos_login = true;
         builder->hdfs_kerberos_principal = hdfsParams.hdfs_kerberos_principal;
         builder->hdfs_kerberos_keytab = hdfsParams.hdfs_kerberos_keytab;
-        hdfsBuilderSetPrincipal(builder->get(), builder->hdfs_kerberos_principal.c_str());
+        // Tests can isolate JNI identity setup while exercising the production builder path.
+        [&] {
+            TEST_SYNC_POINT_RETURN_WITH_VOID("create_hdfs_builder::set_kerberos_identity");
+            hdfsBuilderSetPrincipal(builder->get(), builder->hdfs_kerberos_principal.c_str());
 #ifdef USE_HADOOP_HDFS
-        hdfsBuilderSetKerb5Conf(builder->get(), doris::config::kerberos_krb5_conf_path.c_str());
-        hdfsBuilderSetKeyTabFile(builder->get(), builder->hdfs_kerberos_keytab.c_str());
+            hdfsBuilderSetKerb5Conf(builder->get(), doris::config::kerberos_krb5_conf_path.c_str());
+            hdfsBuilderSetKeyTabFile(builder->get(), builder->hdfs_kerberos_keytab.c_str());
 #endif
+        }();
         // RETURN_IF_ERROR(builder->set_kerberos_ticket_cache());
     } else {
         if (hdfsParams.__isset.user) {
