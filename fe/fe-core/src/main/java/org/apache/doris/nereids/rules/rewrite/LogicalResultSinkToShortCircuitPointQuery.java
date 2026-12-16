@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.types.coercion.ComplexDataType;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -98,13 +99,13 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
 
     private boolean supportsProjection(Set<Slot> slots) {
         // Row-store blobs can predate a nested schema change. Check input columns, since even
-        // a scalar result such as struct_element(s, 'a') needs to decode the old layout.
+        // a scalar result can decode an old layout. Binary aggregate states have no nested fields.
         for (Slot slot : slots) {
             if (!(slot instanceof SlotReference)) {
                 return false;
             }
             SlotReference ref = (SlotReference) slot;
-            if (!ref.isVisible() || ref.hasSubColPath() || ref.getDataType().isComplexType()
+            if (!ref.isVisible() || ref.hasSubColPath() || ref.getDataType() instanceof ComplexDataType
                     || ref.getOriginalColumn().map(c -> c.getType().isComplexType()).orElse(false)) {
                 return false;
             }

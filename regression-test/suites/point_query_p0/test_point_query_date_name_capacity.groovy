@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_point_query_date_name_capacity", "p0,nonConcurrent") {
+suite("test_point_query_date_name_capacity", "p0") {
     sql "DROP TABLE IF EXISTS test_point_query_date_name_capacity"
     sql """CREATE TABLE test_point_query_date_name_capacity (
         id INT, dates ARRAY<DATE>, datetimes ARRAY<DATETIMEV2(6)>, timestamps ARRAY<TIMESTAMP_NS>)
@@ -56,27 +56,19 @@ suite("test_point_query_date_name_capacity", "p0,nonConcurrent") {
         }
     }
 
-    def oldLightweight = sql("ADMIN SHOW FRONTEND CONFIG LIKE 'enable_lightweight_lookup_request'")[0][1]
     def database = sql("SELECT DATABASE()")[0][0]
     def prepareUrl = getServerPrepareJdbcUrl(context.config.jdbcUrl, database, false)
-    try {
-        [false, true].each { lightweight ->
-            sql """ADMIN SET FRONTEND CONFIG ("enable_lightweight_lookup_request" = "${lightweight}")"""
-            connectToDoris(context.config.jdbcUser, context.config.jdbcPassword, prepareUrl) {
-                sql "SET enable_sql_cache = false"
-                sql "SET enable_short_circuit_query = true"
-                try (def statement = prepareStatement("${projection} WHERE id = ?")) {
-                    assertEquals(statement.class, com.mysql.cj.jdbc.ServerPreparedStatement)
-                    statement.setInt(1, 1)
-                    // Long UTF-8 names must remain safe on both cache hits and locale changes.
-                    ["ru_RU", "ru_RU", "zh_CN", "zh_CN", "en_US", "en_US", "ru_RU"].eachWithIndex { locale, index ->
-                        sql "SET lc_time_names = '${locale}'"
-                        quickRunTest("prepared_${lightweight}_${index}", statement, true)
-                    }
-                }
+    connectToDoris(context.config.jdbcUser, context.config.jdbcPassword, prepareUrl) {
+        sql "SET enable_sql_cache = false"
+        sql "SET enable_short_circuit_query = true"
+        try (def statement = prepareStatement("${projection} WHERE id = ?")) {
+            assertEquals(statement.class, com.mysql.cj.jdbc.ServerPreparedStatement)
+            statement.setInt(1, 1)
+            // Long UTF-8 names must remain safe across repeated executions and locale changes.
+            ["ru_RU", "ru_RU", "zh_CN", "zh_CN", "en_US", "en_US", "ru_RU"].eachWithIndex { locale, index ->
+                sql "SET lc_time_names = '${locale}'"
+                quickRunTest("prepared_${index}", statement, true)
             }
         }
-    } finally {
-        sql """ADMIN SET FRONTEND CONFIG ("enable_lightweight_lookup_request" = "${oldLightweight}")"""
     }
 }

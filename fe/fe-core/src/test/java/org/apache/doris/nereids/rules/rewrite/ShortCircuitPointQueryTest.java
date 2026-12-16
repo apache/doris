@@ -116,6 +116,22 @@ class ShortCircuitPointQueryTest extends TestWithFeService
     }
 
     @Test
+    void storedAggregateStateKeepsPointLookup() throws Exception {
+        boolean previous = Config.enable_non_aggregate_table_state_types;
+        try {
+            Config.enable_non_aggregate_table_state_types = true;
+            createTable("CREATE TABLE state_point (k INT NOT NULL, v INT) UNIQUE KEY(k) "
+                    + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num'='1', "
+                    + "'enable_unique_key_merge_on_write'='true', 'store_row_column'='true')");
+            alterTableSync("ALTER TABLE state_point ADD COLUMN a AGG_STATE<SUM(INT NOT NULL)>");
+            rewrite("select sum_finalize(a) from state_point where k = 1");
+            Assertions.assertTrue(connectContext.getStatementContext().isShortCircuitQuery());
+        } finally {
+            Config.enable_non_aggregate_table_state_types = previous;
+        }
+    }
+
+    @Test
     void sinkWithoutProjectChecksTheSelectedColumn() throws Exception {
         Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
         OlapTable table = (OlapTable) database.getTableOrMetaException("nested_point");
