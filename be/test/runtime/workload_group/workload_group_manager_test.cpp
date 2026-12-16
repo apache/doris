@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "agent/cgroup_cpu_ctl.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
@@ -338,6 +339,43 @@ private:
 TEST_F(WorkloadGroupManagerTest, get_or_create_workload_group) {
     auto wg = _wg_manager->get_or_create_workload_group({});
     ASSERT_EQ(wg->id(), 0);
+}
+
+// Here the FE publishes only the normal group's new id. Its threads still use query/1.
+// Keep both query/1 and the directory for the published id. Remove the dropped group's directory.
+TEST_F(WorkloadGroupManagerTest, cgroup_cleanup_keeps_directory_of_internal_normal_group) {
+    auto normal = _wg_manager->get_or_create_workload_group({.id = 1, .name = "normal"});
+    const uint64_t fe_normal_wg_id = 1765432100001;
+    ASSERT_EQ(_wg_manager->get_or_create_workload_group({.id = fe_normal_wg_id, .name = "normal"}),
+              normal);
+    ASSERT_EQ(normal->id(), fe_normal_wg_id);
+    // FE no longer publishes this group and it runs no query, so the publish drops it.
+    const uint64_t dropped_wg_id = 12345;
+    _wg_manager->get_or_create_workload_group({.id = dropped_wg_id, .name = "dropped"});
+
+    // The directories are empty, so the cleanup removes any of them that it tries to remove.
+    const auto query_path = std::filesystem::absolute(_test_dir) / "cgroup" / "query";
+    const auto normal_dir = query_path / "1";
+    const auto published_dir = query_path / std::to_string(fe_normal_wg_id);
+    const auto dropped_dir = query_path / std::to_string(dropped_wg_id);
+    ASSERT_TRUE(std::filesystem::create_directories(normal_dir));
+    ASSERT_TRUE(std::filesystem::create_directories(published_dir));
+    ASSERT_TRUE(std::filesystem::create_directories(dropped_dir));
+    const std::string original_query_path = CgroupCpuCtl::_doris_cgroup_cpu_query_path;
+    const bool original_query_path_valid = CgroupCpuCtl::_is_cgroup_query_path_valid;
+    Defer restore_query_path {[&]() {
+        CgroupCpuCtl::_doris_cgroup_cpu_query_path = original_query_path;
+        CgroupCpuCtl::_is_cgroup_query_path_valid = original_query_path_valid;
+    }};
+    CgroupCpuCtl::_doris_cgroup_cpu_query_path = query_path.string();
+    CgroupCpuCtl::_is_cgroup_query_path_valid = true;
+    test::set_config(config::doris_cgroup_cpu_path, query_path.parent_path().string());
+
+    _wg_manager->delete_workload_group_by_ids({fe_normal_wg_id});
+
+    EXPECT_TRUE(std::filesystem::exists(normal_dir));
+    EXPECT_TRUE(std::filesystem::exists(published_dir));
+    EXPECT_FALSE(std::filesystem::exists(dropped_dir));
 }
 
 TEST_F(WorkloadGroupManagerTest, refresh_memory_usage_updates_memory_limits) {
