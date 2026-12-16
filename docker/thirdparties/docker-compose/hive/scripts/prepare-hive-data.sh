@@ -17,7 +17,7 @@
 # under the License.
 
 set -eo pipefail
-CUR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CUR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "${CUR_DIR}/bootstrap/bootstrap-groups.sh"
 . "${CUR_DIR}/fixture-lib.sh"
 
@@ -38,7 +38,8 @@ fi
 extract_archives=()
 for archive in "${CUR_DIR}"/data/*/*/data.tar.gz; do
     [[ -f "$archive" ]] || continue
-    if [[ -n $prepared_groups ]] && bootstrap_archive_selected "$prepared_groups" "${archive#"$CUR_DIR"/}"; then
+    if [[ ${HIVE_PREBAKE_BUILD:-0} != 1 && -n $prepared_groups ]] && \
+            bootstrap_archive_selected "$prepared_groups" "${archive#"$CUR_DIR"/}"; then
         continue
     fi
     if bootstrap_archive_selected "$groups" "${archive#"$CUR_DIR"/}"; then
@@ -46,16 +47,7 @@ for archive in "${CUR_DIR}"/data/*/*/data.tar.gz; do
     fi
 done
 if (( ${#extract_archives[@]} )); then
-    printf '%s\0' "${extract_archives[@]}" | xargs -0 -n1 -P"${LOAD_PARALLEL:-4}" bash -c '
-        echo "Extracting hive data $0"
-        tar -xzf "$0" -C "$(dirname "$0")"
-    '
-fi
-
-if [[ -n ${HIVE_PREPARE_RUN_ID:-} ]]; then
-    merged=$groups
-    if [[ -n $prepared_groups ]]; then merged=$(bootstrap_merge_groups "$prepared_groups" "$groups"); fi
-    echo "$HIVE_PREPARE_RUN_ID $merged" >"$cache/local.ready"
+    python3 "$CUR_DIR/fixture_archives.py" --jobs "${LOAD_PARALLEL:-4}" "${extract_archives[@]}"
 fi
 
 prepare_archive() (
@@ -65,21 +57,16 @@ prepare_archive() (
     archive="$cache/$sha-${path##*/}"
     marker="$cache/${target//\//_}.ready"
     target="${CUR_DIR}/$target"
-    if [[ -f "$marker" && $(<"$marker") == "$sha" && -d "$target" && -n $(find "$target" -mindepth 1 -print -quit) ]]; then
+    if [[ ${HIVE_PREBAKE_BUILD:-0} != 1 && -f "$marker" && $(<"$marker") == "$sha" && -d "$target" &&
+          -n $(find "$target" -mindepth 1 -print -quit) ]]; then
         return 0
     fi
     hive_download_verified "$archive" "$sha" "${prefix%/}/$path"
-    tmp=$(mktemp -d "$target.tmp.XXXXXXXX")
-    trap 'rm -rf "$tmp"' EXIT
-    tar -xzf "$archive" -C "$tmp"
-    if [[ ! -d "$tmp/${target##*/}" || -z $(find "$tmp/${target##*/}" -mindepth 1 -print -quit) ]]; then
-        echo "Missing expected directory ${target##*/} in $path" >&2
-        exit 1
-    fi
-    rm -rf "${target:?}"
-    mv "$tmp/${target##*/}" "$target"
-    printf '%s\n' "$sha" >"$tmp/ready"
-    mv "$tmp/ready" "$marker"
+    python3 "$CUR_DIR/fixture_archives.py" --target "$target" "$archive"
+    tmp=$(mktemp "$marker.tmp.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' "$sha" >"$tmp"
+    mv "$tmp" "$marker"
     rm -f "$archive"
 )
 
@@ -90,3 +77,13 @@ for suite in test_complex_types test_compress_partitioned test_wide_table logs1_
 done
 prepare_archive data/tvf/test_hdfs_tvf_compression/test_data test_hdfs_tvf_compression/test_data.tar.gz
 prepare_archive data/tvf/test_tvf/tvf test_tvf/data.tar.gz
+
+# Publish only after all selected inputs have been prepared successfully.
+if [[ -n ${HIVE_PREPARE_RUN_ID:-} ]]; then
+    merged=$groups
+    if [[ -n $prepared_groups ]]; then merged=$(bootstrap_merge_groups "$prepared_groups" "$groups"); fi
+    tmp=$(mktemp "$cache/local.ready.tmp.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    echo "$HIVE_PREPARE_RUN_ID $merged" >"$tmp"
+    mv "$tmp" "$cache/local.ready"
+fi

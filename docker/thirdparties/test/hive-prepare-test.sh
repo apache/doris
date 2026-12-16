@@ -26,6 +26,7 @@ scripts="$hive/scripts"
 mkdir -p "$tmp/bin" "$scripts" "$tmp/objects"
 cp "$root/juicefs-helpers.sh" "$tmp/"
 cp "$src"/scripts/{fixture-lib,prepare-hive-data,prepare-hive-runtime,prepare-hive-baseline}.sh "$scripts/"
+cp "$src/scripts/fixture_archives.py" "$scripts/"
 cp -R "$src"/scripts/{bootstrap,auxlib} "$scripts/"
 . "$scripts/fixture-lib.sh"
 
@@ -103,6 +104,98 @@ if grep -Eq 'test_wide_table|logs1_parquet' "$REQUESTS"; then exit 1; fi
 HIVE_BOOTSTRAP_GROUPS=common,hive3_only bash "$scripts/prepare-hive-data.sh"
 [[ $(wc -l <"$REQUESTS") -eq 8 && -s "$scripts/data/multi_catalog/test_wide_table/data/input" ]]
 echo "PASS: Hive2 selects six archives and Hive3 adds only the other two"
+
+
+# Each local tar owns exactly its data/ child. Existing suite sources stay put.
+suite="$scripts/data/test/t"
+for source in run.sh create.hql generate.script; do echo "$source" >"$suite/$source"; done
+mkdir -p "$suite/data/student/old_partition"
+touch "$suite/data/student/old_partition/stale"
+mkdir -p "$tmp/local/data/student"
+echo original >"$tmp/local/data/student/keep"
+echo deleted >"$tmp/local/data/student/removed"
+repack() { tar -czf "$suite/data.tar.gz" -C "$tmp/local" data; }
+prepare() { bash "$scripts/prepare-hive-data.sh"; }
+repack
+prepare
+if [[ -e "$suite/data/student/old_partition" ]]; then echo 'stale partition survived extraction' >&2; exit 1; fi
+[[ -f "$suite/data/student/removed" ]]
+rm "$tmp/local/data/student/removed"
+echo current >"$tmp/local/data/student/keep"
+repack
+prepare
+[[ ! -e "$suite/data/student/removed" ]]
+for source in run.sh create.hql generate.script; do grep -qx "$source" "$suite/$source"; done
+cp "$suite/data.tar.gz" "$tmp/valid.tar.gz"
+reject_archive() {
+    if HIVE_PREPARE_RUN_ID=failed prepare >"$tmp/rejected" 2>&1; then
+        echo "accepted invalid archive: $1" >&2
+        exit 1
+    fi
+    grep -qx current "$suite/data/student/keep"
+    grep -qx run.sh "$suite/run.sh"
+    [[ ! -e "$hive/cache/archives/local.ready" ]]
+}
+printf invalid >"$suite/data.tar.gz"
+reject_archive broken
+for kind in wrong-root absolute escape symlink hardlink fifo; do
+    python3 - "$suite/data.tar.gz" "$kind" <<'PY'
+import sys
+import tarfile
+path, kind = sys.argv[1:]
+with tarfile.open(path, 'w:gz') as tf:
+    tf.addfile(tarfile.TarInfo('data/first'))
+    name = {'wrong-root': 'run.sh', 'absolute': '/data/outside',
+            'escape': 'data/../run.sh'}.get(kind, 'data/link')
+    entry = tarfile.TarInfo(name)
+    if kind in ('symlink', 'hardlink'):
+        entry.type = tarfile.SYMTYPE if kind == 'symlink' else tarfile.LNKTYPE
+        entry.linkname = 'data/first'
+    if kind == 'fifo':
+        entry.type = tarfile.FIFOTYPE
+    tf.addfile(entry)
+PY
+    reject_archive "$kind"
+done
+cp "$tmp/valid.tar.gz" "$suite/data.tar.gz"
+# Inject failure after the old tree was moved, not just before extraction.
+python3 - "$scripts" "$suite" <<'PY'
+from pathlib import Path
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import fixture_archives as f
+
+suite = Path(sys.argv[2])
+rename = Path.rename
+
+def fail_publish(path, dest):
+    if path.name == "data" and dest == suite / "data":
+        raise OSError("injected publish failure")
+    return rename(path, dest)
+
+with patch.object(Path, "rename", fail_publish):
+    try:
+        f.prepare_local(suite / "data.tar.gz")
+    except OSError as exc:
+        assert "injected publish failure" in str(exc)
+    else:
+        raise AssertionError("publish failure was ignored")
+assert (suite / "data/student/keep").read_text().strip() == "current"
+assert not list(suite.glob(".hive-extract-*"))
+PY
+git -C "$hive" init -q
+echo tracked >"$suite/data/protected"
+git -C "$hive" add -f scripts/data/test/t/data/protected
+reject_archive tracked
+grep -qx tracked "$suite/data/protected"
+git -C "$hive" rm --cached -q scripts/data/test/t/data/protected
+touch "$scripts/tpch1.db/old_partition"
+: >"$REQUESTS"
+HIVE_PREBAKE_BUILD=1 prepare
+[[ ! -e "$scripts/tpch1.db/old_partition" && $(wc -l <"$REQUESTS") -eq 6 ]]
+cmp "$suite/data.tar.gz" "$tmp/valid.tar.gz"
+echo "PASS: clean local data, rejected unsafe archives, tracked paths and fresh export inputs"
 
 export HIVE_BASELINE_VERSION=fixture HIVE_BASELINE_TARBALL_CACHE="$tmp/baseline"
 name=hive3-baseline-fixture

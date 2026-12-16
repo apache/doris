@@ -261,7 +261,7 @@ refresh_run_scripts_in_dir() {
         if bootstrap_item_selected "${BOOTSTRAP_GROUPS}" "run_sh" "${relative_run_script}"; then
             run_scripts+=("${run_script}")
         fi
-    done < <(find "${module_dir}" -type f -name 'run.sh' -print0 | sort -z)
+    done < <(find "${module_dir}" -mindepth 2 -maxdepth 2 -type f -name 'run.sh' -print0 | sort -z)
 
     local total=${#run_scripts[@]}
     LAST_REFRESH_DETAIL="run_sh=${total}"

@@ -95,6 +95,28 @@ except ValueError as e:
 else:
     raise AssertionError("the producer accepted an untracked source")
 untracked.unlink()
+extra.unlink()
+extra.parent.rmdir()
+extra.parent.parent.rmdir()
+suite = Path("scripts/data/default/student")
+managed = suite / "data/student"
+managed.mkdir(parents=True)
+(managed / "old_partition").touch()
+p.clean("hive3")
+for name in ("loose.csv", "nested/run.sh"):
+    dirty = suite / name
+    dirty.parent.mkdir(exist_ok=True)
+    dirty.touch()
+    try:
+        p.clean("hive3")
+    except ValueError as e:
+        assert "unmanaged Hive fixture" in str(e)
+    else:
+        raise AssertionError(f"accepted {name}")
+    dirty.unlink()
+    if name == "nested/run.sh":
+        dirty.parent.rmdir()
+p.clean("hive2")
 assert (h2, h3) == (fp("hive2"), fp("hive3"))
 for name, effect in [("scripts/data/multi_catalog/test_wide_table/run.sh", (False, True)),
                      ("scripts/data/multi_catalog/logs1_parquet/create_table.hql", (False, True)),
@@ -139,6 +161,12 @@ done
         if module_needs_refresh "$module"; then exit 1; fi
         echo "HIVE_MODULE_CURRENT module=$module"
     done
+    # Only the source-level run.sh may be discovered, never one in generated data.
+    mkdir -p "$tmp/module/suite/data/nested"
+    echo 'exit 82' >"$tmp/module/suite/data/nested/run.sh"
+    echo 'exit 0' >"$tmp/module/suite/run.sh"
+    refresh_run_scripts_in_dir "$tmp/module"
+    [[ $LAST_REFRESH_DETAIL == run_sh=1 ]]
     echo stale >"$HIVE_STATE_DIR/modules/test.sha"
     module_needs_refresh test
 )

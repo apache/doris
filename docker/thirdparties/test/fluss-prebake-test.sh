@@ -35,8 +35,9 @@ export THIRD_PARTY_PREBAKE_NAMESPACE=doris-prebake
 [[ $(prebake_repository fluss) == doris-prebake/fluss ]]
 [[ $(FLUSS_PREBAKE_IMAGE_REPO=team/snapshot prebake_repository fluss) == team/snapshot ]]
 [[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == dfd9f977dc6972bac890edf0a6a74e5ef9a193ea760343ba8b94390b2ec3ba33 ]]
-[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive2) == a2e390a12f6a833c12951be1de1ec8d3f32a6c5a34cac1375149754534e61756 ]]
-[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive3) == b522ac41389698175fd0ee335faaed374faf49c9bde7c56a050de9982d921135 ]]
+[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive2) == 56252d8b4dfe2bd5f5ec58e2744ade1bbb18e608fd2310d2e17f73056ad8ff0a ]]
+[[ $(python3 "$root/docker-compose/hive/prebake.py" fingerprint hive3) == cb4745263174efbb0b41116a64cdd9eab20b25079fcc2b367b648960718e6ce0 ]]
+[[ $(python3 "$root/docker-compose/fluss/prebake.py" fingerprint) == 079de2e3c9afcab1575426bd205f188dbd5d0e24ecbf0df55b46fba3d6ad8f62 ]]
 echo 'PASS: namespace precedence and published fingerprints'
 
 cd "$tmp"
