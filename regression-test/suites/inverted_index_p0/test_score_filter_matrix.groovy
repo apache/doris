@@ -145,6 +145,7 @@ suite("test_score_filter_matrix", "p0") {
             """)
         }
 
+        // The post-DELETE scores require delete bitmaps, since light delete retains term statistics.
         sql "DROP TABLE IF EXISTS test_score_filter_mow"
         sql """
             CREATE TABLE test_score_filter_mow (
@@ -153,7 +154,7 @@ suite("test_score_filter_matrix", "p0") {
                     "parser"="english", "lower_case"="true", "support_phrase"="true")
             ) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES ("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                "inverted_index_storage_format"="${format}")
+                "enable_mow_light_delete"="false", "inverted_index_storage_format"="${format}")
         """
         sql "INSERT INTO test_score_filter_mow VALUES (1, 'apple red'), (2, 'apple green'), (3, 'banana yellow')"
         sql "INSERT INTO test_score_filter_mow VALUES (1, 'banana yellow'), (3, 'apple apple'), (4, NULL)"
