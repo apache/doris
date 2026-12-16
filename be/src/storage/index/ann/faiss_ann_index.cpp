@@ -824,7 +824,10 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         ScopedIoCtxBinding io_ctx_binding(params.io_ctx);
         try {
             _index->search(1, query_vec, k, distances, labels, search_param.get());
-        } catch (faiss::FaissException& e) {
+        } catch (const doris::Exception& e) {
+            // Faiss rethrows exceptions from positional reads with their original type.
+            return e.to_status();
+        } catch (const faiss::FaissException& e) {
             return doris::Status::RuntimeError("exception occurred during ann topn search: {}",
                                                e.what());
         }
@@ -1035,7 +1038,9 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
                 search_index->range_search(1, query_vec, search_radius, &native_search_result,
                                            search_param.get());
             }
-        } catch (faiss::FaissException& e) {
+        } catch (const doris::Exception& e) {
+            return e.to_status();
+        } catch (const faiss::FaissException& e) {
             return doris::Status::RuntimeError("exception occurred during ann range search: {}",
                                                e.what());
         }
