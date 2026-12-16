@@ -1573,10 +1573,12 @@ DECLARE_mBool(inverted_index_ram_dir_enable_when_base_compaction);
 // to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
 // BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DECLARE_mBool(inverted_index_skip_norms_for_variant);
-// Turn this on to store the norms of a variant path index (inverted index storage format V3)
-// only for the rows that hold the path, instead of one byte for every row of the segment. Scores
-// stay the same. A BE without this option reads such a segment as one without norms: MATCH still
-// works, score() on it fails. Turn it on only when every BE reads the format.
+// This setting affects only new writes to V3 inverted indexes on VARIANT paths. When enabled,
+// only rows that hold the path need a norm byte. This saves space without changing scores.
+// Turning it off does not rewrite existing indexes. BEs that support sparse norms use the
+// on-disk flag to read them even with the setting off. Older BEs without sparse norms support
+// see no norms for the field. MATCH still works, but score() fails. Enable only after all BEs
+// have been upgraded to support sparse norms.
 DECLARE_mBool(inverted_index_sparse_norms_for_variant);
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DECLARE_Int32(num_broadcast_buffer);

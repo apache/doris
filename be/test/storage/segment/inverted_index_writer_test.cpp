@@ -2336,6 +2336,7 @@ constexpr uint32_t kNormsLayoutRows = 3000;
 // What a reader takes from one written index, for comparing the dense and sparse norms layouts.
 struct NormsLayoutView {
     std::vector<std::string> files;
+    int64_t norms_bytes = 0;
     bool has_norms = false;
     std::optional<uint64_t> token_count;
     // read through norms(field, bytes) before anything is cached, then through norms(field)
@@ -2385,9 +2386,21 @@ std::string norms_layout_value(uint32_t row) {
     return value;
 }
 
+using NormsRows = std::vector<std::optional<std::string>>;
+
+NormsRows mixed_norms_rows() {
+    NormsRows rows(kNormsLayoutRows);
+    for (uint32_t row = 0; row < kNormsLayoutRows; ++row) {
+        if (row % 7 != 0) {
+            rows[row] = norms_layout_value(row);
+        }
+    }
+    return rows;
+}
+
 void write_norms_layout_index(InvertedIndexWriterTest* fixture, const std::string& rowset_id,
-                              const std::string& index_suffix,
-                              InvertedIndexStorageFormatPB format) {
+                              const std::string& index_suffix, InvertedIndexStorageFormatPB format,
+                              const NormsRows& rows = mixed_norms_rows()) {
     auto tablet_schema = fixture->create_schema();
     TabletIndex index_meta = make_norms_index_meta(index_suffix);
     const std::string prefix {InvertedIndexDescriptor::get_index_file_path_prefix(
@@ -2403,12 +2416,11 @@ void write_norms_layout_index(InvertedIndexWriterTest* fixture, const std::strin
     auto status = IndexColumnWriter::create(&tablet_schema->column(1), &column_writer,
                                             index_file_writer.get(), &index_meta);
     ASSERT_TRUE(status.ok()) << status;
-    for (uint32_t row = 0; row < kNormsLayoutRows; ++row) {
-        if (row % 7 == 0) {
+    for (const auto& value : rows) {
+        if (!value.has_value()) {
             status = column_writer->add_nulls(1);
         } else {
-            const std::string value = norms_layout_value(row);
-            Slice slice(value);
+            Slice slice(*value);
             status = column_writer->add_values(reinterpret_cast<const uint8_t*>(&slice), 1);
         }
         ASSERT_TRUE(status.ok()) << status;
@@ -2483,6 +2495,10 @@ void read_norms_layout_index(InvertedIndexWriterTest* fixture, const std::string
             view->postings_files[file] = read_whole_file(dir, file);
         } else if (file.ends_with(".fnm")) {
             ASSERT_NO_FATAL_FAILURE(read_fnm(dir, file, view));
+        } else if (file.ends_with(".nrm") || file.ends_with(".nrs")) {
+            const int64_t length = dir->fileLength(file.c_str());
+            ASSERT_GT(length, 0) << file;
+            view->norms_bytes += length;
         }
     }
     ASSERT_NO_FATAL_FAILURE(read_norms_through_reader(dir, view));
@@ -2513,8 +2529,6 @@ void expect_same_norms(const NormsLayoutView& dense, const NormsLayoutView& spar
     EXPECT_EQ(dense.copied_norms, dense.cached_norms);
     EXPECT_EQ(dense.copied_norms, sparse.copied_norms);
     EXPECT_EQ(dense.cached_norms, sparse.cached_norms);
-    // equal norms must not be equal by being all defaults: the lengths 1 to 40 encode apart
-    EXPECT_GT(std::set<uint8_t>(dense.copied_norms.begin(), dense.copied_norms.end()).size(), 20U);
 }
 
 // The postings files carry the block-max data that the writer computes from the norms.
@@ -2523,30 +2537,30 @@ void expect_same_postings(const NormsLayoutView& dense, const NormsLayoutView& s
     EXPECT_EQ(dense.postings_files, sparse.postings_files);
 }
 
-void write_dense_and_sparse_indexes(InvertedIndexWriterTest* fixture,
-                                    const std::string& dense_rowset,
-                                    const std::string& sparse_rowset) {
+// Write the same rows to two V3 indexes and compare both reader APIs.
+void write_and_compare_norms(InvertedIndexWriterTest* fixture, const NormsRows& rows,
+                             NormsLayoutView* dense, NormsLayoutView* sparse) {
+    const auto dense_rowset = UniqueId::gen_uid().to_string();
+    const auto sparse_rowset = UniqueId::gen_uid().to_string();
     test::set_config(config::inverted_index_sparse_norms_for_variant, false);
     ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(fixture, dense_rowset, "v.s_host",
-                                                     InvertedIndexStorageFormatPB::V3));
+                                                     InvertedIndexStorageFormatPB::V3, rows));
     test::set_config(config::inverted_index_sparse_norms_for_variant, true);
     ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(fixture, sparse_rowset, "v.s_host",
-                                                     InvertedIndexStorageFormatPB::V3));
+                                                     InvertedIndexStorageFormatPB::V3, rows));
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, dense_rowset, "v.s_host", dense));
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, sparse_rowset, "v.s_host", sparse));
+    expect_norms_files(*dense, *sparse);
+    ASSERT_NO_FATAL_FAILURE(expect_same_norms(*dense, *sparse));
 }
 
-// Writes the same rows with dense and with sparse norms, and compares what a reader takes from
-// them.
 void check_sparse_norms_layout(InvertedIndexWriterTest* fixture, int32_t max_buffered_docs) {
     test::set_config(config::inverted_index_max_buffered_docs, max_buffered_docs);
-    const std::string dense_rowset = "dense_norms" + std::to_string(max_buffered_docs);
-    const std::string sparse_rowset = "sparse_norms" + std::to_string(max_buffered_docs);
-    ASSERT_NO_FATAL_FAILURE(write_dense_and_sparse_indexes(fixture, dense_rowset, sparse_rowset));
     NormsLayoutView dense;
     NormsLayoutView sparse;
-    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, dense_rowset, "v.s_host", &dense));
-    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, sparse_rowset, "v.s_host", &sparse));
-    expect_norms_files(dense, sparse);
-    expect_same_norms(dense, sparse);
+    ASSERT_NO_FATAL_FAILURE(write_and_compare_norms(fixture, mixed_norms_rows(), &dense, &sparse));
+    // equal norms must not be equal by being all defaults: the lengths 1 to 40 encode apart
+    EXPECT_GT(std::set<uint8_t>(dense.copied_norms.begin(), dense.copied_norms.end()).size(), 20U);
     expect_same_postings(dense, sparse);
 }
 
@@ -2611,6 +2625,32 @@ TEST_F(InvertedIndexWriterTest, SparseNormsDecodeToDenseNorms) {
     ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, -1));
     // three: 1000 buffered documents flush the norms buffers twice before the writer closes
     ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, 1000));
+}
+
+TEST_F(InvertedIndexWriterTest, SparseNormsReduceSizeForRareVariantPath) {
+    test::set_config(config::inverted_index_skip_norms_for_variant, false);
+    test::set_config(config::inverted_index_max_buffered_docs, 1000);
+    // One row in 100 has two tokens. Missing rows get the default norm of one.
+    constexpr uint32_t stride = 100;
+    NormsRows rows(kNormsLayoutRows);
+    std::vector<uint8_t> expected(kNormsLayoutRows, 1);
+    for (uint32_t row = 0; row < kNormsLayoutRows; row += stride) {
+        rows[row] = "red fox";
+        expected[row] = 2;
+    }
+
+    NormsLayoutView dense;
+    NormsLayoutView sparse;
+    ASSERT_NO_FATAL_FAILURE(write_and_compare_norms(this, rows, &dense, &sparse));
+    EXPECT_EQ(dense.token_count, 2U * (kNormsLayoutRows / stride));
+    EXPECT_EQ(dense.copied_norms, expected);
+
+    ASSERT_GT(dense.norms_bytes, 0);
+    ASSERT_GT(sparse.norms_bytes, 0);
+    RecordProperty("dense_norms_bytes", std::to_string(dense.norms_bytes));
+    RecordProperty("sparse_norms_bytes", std::to_string(sparse.norms_bytes));
+    // At 1% occupancy, half the dense size leaves ample room for bitmaps and segment headers.
+    EXPECT_LT(sparse.norms_bytes, dense.norms_bytes / 2);
 }
 
 // Explicit norms override the skip default. With both switches on, only an opted-in
