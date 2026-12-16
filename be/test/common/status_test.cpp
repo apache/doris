@@ -60,12 +60,9 @@ TEST_F(StatusTest, SplitPrunedPropagatesWithoutAnErrorMessage) {
         RETURN_IF_ERROR(Status::SplitPruned());
         return Status::OK();
     };
-    auto status = prepare();
+    const auto status = prepare();
     EXPECT_TRUE(status.is<ErrorCode::SPLIT_PRUNED>());
     EXPECT_TRUE(status.msg().empty());
-    const auto [code, message] = status.retrieve_error_msg();
-    EXPECT_EQ(code, ErrorCode::SPLIT_PRUNED);
-    EXPECT_TRUE(message.empty());
 }
 
 TEST_F(StatusTest, OK) {

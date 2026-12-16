@@ -571,10 +571,6 @@ public:
 
     std::string_view msg() const { return _err_msg ? _err_msg->_msg : std::string_view(""); }
 
-    std::pair<int, std::string> retrieve_error_msg() {
-        return {_code, _err_msg ? std::move(_err_msg->_msg) : std::string {}};
-    }
-
 private:
     int _code;
     struct ErrMsg {
