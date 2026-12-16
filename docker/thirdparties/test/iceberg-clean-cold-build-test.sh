@@ -223,11 +223,30 @@ bash "${fixture}/run-thirdparties-docker.sh" -c iceberg >"${test_dir}/round2-def
 [[ ! -f "${iceberg_dir}/data/input/minio/warehouse/nyc/taxis/metadata/00001.metadata.json" ]] \
     || fail "default restart unexpectedly overwrote existing data/"
 
+# A standalone extraction may target a scratch path, but the launcher always
+# mounts ./data. Reject mismatches before touching either directory or stack.
+scratch="$test_dir/custom"
+ICEBERG_DATA_DIR="$scratch" bash "$iceberg_dir/prepare-data.sh" >"$test_dir/extract.log"
+[[ -f "$scratch/input/pgdata/PG_VERSION" ]] || fail "standalone extraction lost its override"
+touch "$scratch/keep"
+for reset in 0 1; do
+    : >"$DOCKER_TEST_LOG"
+    : >"$JAR_PREP_LOG"
+    if ICEBERG_DATA_DIR="$scratch" ICEBERG_CLEAN_RESET=$reset \
+        bash "$fixture/run-thirdparties-docker.sh" -c iceberg >"$test_dir/mismatch.log" 2>&1; then
+        fail "launcher accepted a different ICEBERG_DATA_DIR (reset=$reset)"
+    fi
+    grep -q 'ICEBERG_DATA_DIR' "$fixture/logs/start_iceberg.log" || fail "wrong rejection"
+    if grep -Eq '^(compose|run|pull) ' "$DOCKER_TEST_LOG"; then fail "stack already changed"; fi
+    [[ ! -s "$JAR_PREP_LOG" && -f "$scratch/keep" && -f "$iceberg_dir/data/input/pgdata/local_dev_marker" ]] \
+        || fail "directory mismatch touched data or prepared JARs"
+done
+
 # 6. --stop must only tear down containers without --volumes and without wiping data/,
 #    even if ICEBERG_CLEAN_RESET=1 happens to be set in the environment.
 : >"${DOCKER_TEST_LOG}"
 : >"${JAR_PREP_LOG}"
-ICEBERG_CLEAN_RESET=1 bash "${fixture}/run-thirdparties-docker.sh" -c iceberg --stop \
+ICEBERG_DATA_DIR="$scratch" ICEBERG_CLEAN_RESET=1 bash "${fixture}/run-thirdparties-docker.sh" -c iceberg --stop \
     >"${test_dir}/stop.log" 2>&1
 [[ -f "${iceberg_dir}/data/input/pgdata/local_dev_marker" ]] \
     || fail "--stop unexpectedly wiped data/"

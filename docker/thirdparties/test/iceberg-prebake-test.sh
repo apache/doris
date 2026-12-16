@@ -378,7 +378,7 @@ absent 'push '
 echo 'PASS immutable promotion, idempotence and conflict'
 
 # One redacted summary per worker, regardless of the chosen path.
-ok "${launch[@]}"
+ok env ICEBERG_DATA_DIR="$ice/data" "${launch[@]}"
 grep -Eq '^PREBAKE_SUMMARY component=iceberg result=hit fp=[0-9a-f]{12} restore_s=[0-9]+ up_s=[0-9]+ verify_s=[0-9]+ total_s=[0-9]+ reason=ok$' "$fixture/logs/start_iceberg.log"
 fallback env FAIL_HIT_VERIFY=1 "${launch[@]}"
 grep -Eq '^PREBAKE_SUMMARY component=iceberg result=fallback .* reason=verify_[0-9]+$' "$fixture/logs/start_iceberg.log"

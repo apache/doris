@@ -140,11 +140,13 @@ export_snapshot() {
 
 case ${1:-} in
     fingerprint) metadata fingerprint; exit ;;
-    verify) exec bash "$dir/scripts/verify-fixture.sh" "${@:2}" ;;
-    restore|export|promote) ;;
+    restore|export|promote|verify) ;;
     *) fail "expected fingerprint, export, restore, verify or promote" ;;
 esac
 configure_docker_access
+if [[ $1 == verify ]]; then
+    exec bash "$dir/scripts/verify-fixture.sh" "${@:2}"
+fi
 [[ $HOST_OS == Linux && $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') == linux/amd64 &&
    ${DOCKER_DEFAULT_PLATFORM:-linux/amd64} == linux/amd64 ]] || fail "expected linux/amd64"
 if [[ $1 != promote ]]; then

@@ -1491,6 +1491,13 @@ start_iceberg() {
         return
     fi
 
+    # Compose and reset both use ./data. Only standalone prepare-data.sh
+    # supports extraction elsewhere. Normalize an explicit default for restore.
+    if [[ -n "${ICEBERG_DATA_DIR:-}" && "${ICEBERG_DATA_DIR%/}" != "$iceberg_dir/data" ]]; then
+        echo "ERROR: ICEBERG_DATA_DIR must match the launcher's $iceberg_dir/data" >&2
+        return 1
+    fi
+    unset ICEBERG_DATA_DIR
     start_prebake_summary iceberg
     if [[ -f "$iceberg_dir/prebake.py" ]]; then
         summary_fp=$(python3 "$iceberg_dir/prebake.py" fingerprint 2>/dev/null) || summary_fp=""

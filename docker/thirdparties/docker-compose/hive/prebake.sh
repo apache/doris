@@ -149,11 +149,16 @@ version=${2:-hive3}
 [[ $version == hive2 || $version == hive3 ]] || fail "expected hive2 or hive3"
 case "$command" in
     fingerprint) metadata fingerprint; exit ;;
-    verify) exec bash "$dir/scripts/verify-fixture.sh" "$version" "${@:3}" ;;
-    restore|export|promote) ;;
+    restore|export|promote|verify) ;;
     *) fail "expected fingerprint, export, restore, verify or promote" ;;
 esac
 configure_docker_access
+if [[ $command == verify ]]; then
+    if [[ -z "${CONTAINER_UID+x}" ]]; then
+        . "$ROOT/custom_settings.env"
+    fi
+    exec bash "$dir/scripts/verify-fixture.sh" "$version" "${@:3}"
+fi
 [[ $HOST_OS == Linux && $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') == linux/amd64 &&
    ${DOCKER_DEFAULT_PLATFORM:-linux/amd64} == linux/amd64 ]] || fail "expected linux/amd64"
 work=$(mktemp -d)
