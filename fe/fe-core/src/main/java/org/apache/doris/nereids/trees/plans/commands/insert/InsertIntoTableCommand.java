@@ -548,7 +548,7 @@ public class InsertIntoTableCommand extends Command
                 if (MTMVPolicySignature.isRewriteDisallowed(expectedPolicySig)
                         || MTMVPolicySignature.isRewriteDisallowed(actualPolicySig)
                         || !Objects.equals(expectedPolicySig, actualPolicySig)) {
-                    throw new IvmException(IvmFailureReason.PLAN_SIGNATURE_MISMATCH,
+                    throw new IvmException(IvmFailureReason.POLICY_SIGNATURE_MISMATCH,
                             "Owner data policy changed during refresh for MV " + targetTableIf.getName());
                 }
             }
@@ -842,6 +842,8 @@ public class InsertIntoTableCommand extends Command
         boolean isInternalMvRefresh = targetTableIf instanceof MTMV
                 && currentCtx != null
                 && currentCtx.getState().isInternal()
+                && currentCtx.getStatementContext() != null
+                && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTableIf.getId()
                 && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
         PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
         if (!Env.getCurrentEnv().getAccessManager()
