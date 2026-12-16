@@ -444,8 +444,7 @@ public class MTMVTask extends AbstractTask {
             // Decided after the sync and the alignment, because the escalation it can take reads the
             // partition states and only then is the partition set they describe final.
             this.plannedPolicySignature = queryAnalysis.getPolicySignature();
-            List<RefreshAttemptType> attempts = buildAttempts(
-                    request, queryAnalysis.containsOneRowRelation(), this.plannedPolicySignature);
+            List<RefreshAttemptType> attempts = buildAttempts(request, queryAnalysis.containsOneRowRelation());
             MTMVRefreshContext refreshContext = buildRefreshContext(tableIfs);
             boolean disablePartitionRefresh = false;
             failureStage = IvmRefreshFailureStage.EXECUTION_FAILED.name();
@@ -619,14 +618,8 @@ public class MTMVTask extends AbstractTask {
 
     private List<RefreshAttemptType> buildAttempts(RefreshRequest request, boolean containsOneRowRelation)
             throws JobException {
-        return buildAttempts(request, containsOneRowRelation, "");
-    }
-
-    private List<RefreshAttemptType> buildAttempts(
-            RefreshRequest request, boolean containsOneRowRelation, String currentPolicySignature)
-            throws JobException {
         if (mtmv.hasMaterializedPolicyBaseline()
-                && !mtmv.isPolicySignatureMatched(currentPolicySignature)) {
+                && !mtmv.isPolicySignatureMatched(this.plannedPolicySignature)) {
             boolean canEscalateToComplete = request.refreshMode == RefreshMode.COMPLETE
                     || request.refreshMode == RefreshMode.AUTO
                     || (!request.explicitPartitions && request.allowFallback);
