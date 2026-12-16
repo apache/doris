@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -437,6 +438,30 @@ public class StatsCalculatorTest {
             Assertions.assertEquals(1, key.minValue);
             Assertions.assertEquals(3, key.maxValue);
             Assertions.assertEquals(0, key.numNulls);
+        }
+    }
+
+    @Test
+    public void testSingleResidualComparisonDiscardsStaleBounds() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, newTableStatistic(2), null)) {
+            TableStatsMeta meta = Mockito.mock(TableStatsMeta.class);
+            OlapTable table = fixture.scan.getTable();
+            Mockito.when(Env.getCurrentEnv().getAnalysisManager().findTableStatsStatus(table.getId())).thenReturn(meta);
+            Mockito.when(meta.getBaseIndexDeltaRowCount(table)).thenReturn(100L);
+            EqualTo proven = new EqualTo(fixture.slot, new IntegerLiteral(2));
+            fixture.prove(proven);
+            Statistics input = fixture.computeOlapScan();
+            SlotReference payload = new SlotReference("payload", IntegerType.INSTANCE);
+            input.addColumnStats(payload, new ColumnStatisticBuilder(4).setNdv(4)
+                    .setMinValue(1).setMinExpr(new IntLiteral(1)).setMaxValue(10).setMaxExpr(new IntLiteral(10))
+                    .build());
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(proven,
+                    new GreaterThan(payload, new IntegerLiteral(10))), fixture.scan);
+            Statistics result = new StatsCalculator(null).computeFilter(filter, input);
+            Assertions.assertEquals(50, result.getRowCount());
+            Assertions.assertTrue(result.findColumnStatistics(payload).isUnKnown);
+            Assertions.assertEquals(1, result.findColumnStatistics(fixture.slot).ndv);
+            Assertions.assertEquals(0, result.getDeltaRowCount());
         }
     }
 

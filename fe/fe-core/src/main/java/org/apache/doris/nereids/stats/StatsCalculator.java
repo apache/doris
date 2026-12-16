@@ -1369,7 +1369,10 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             filterInput.enforceValid();
             return filterInput;
         }
-        Statistics result = new FilterEstimation().estimate(ExpressionUtils.and(residual), filterInput);
+        boolean partitionPredicateRemoved = inputStats.arePartitionPredicatesApplied()
+                && residual.size() < filter.getConjuncts().size();
+        Statistics result = new FilterEstimation().estimate(ExpressionUtils.and(residual), filterInput,
+                partitionPredicateRemoved);
         result.setPartitionPredicatesApplied(inputStats.arePartitionPredicatesApplied());
         return result;
     }

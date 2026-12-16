@@ -96,6 +96,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
      * This method will update the stats according to the selectivity.
      */
     public Statistics estimate(Expression expression, Statistics inputStats) {
+        return estimate(expression, inputStats, false);
+    }
+
+    Statistics estimate(Expression expression, Statistics inputStats, boolean partitionPredicateRemoved) {
         Statistics outputStats = expression.accept(this, new EstimationContext(inputStats));
         if (outputStats.getRowCount() == 0 && inputStats.getDeltaRowCount() > 0) {
             StatisticsBuilder deltaStats = new StatisticsBuilder();
@@ -118,7 +122,11 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                             }
                         }
                     }
-
+                }
+            } else if (partitionPredicateRemoved && expression instanceof ComparisonPredicate) {
+                // The single remaining comparison already rejected every row using the old bounds.
+                for (Slot slot : expression.getInputSlots()) {
+                    builder.putColumnStatistics(slot, ColumnStatistic.UNKNOWN);
                 }
             }
             outputStats = builder.build();
