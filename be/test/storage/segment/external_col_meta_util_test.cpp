@@ -32,6 +32,7 @@
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
+#include "storage/iterators.h"
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/segment.h"
@@ -487,6 +488,11 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
         non_sparse->set_none_null_size(123);
     }
 
+    auto* child = footer.add_columns();
+    child->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
+    PathInData("v1.parent.child").to_protobuf(child->mutable_column_path_info(), root_uid);
+    child->set_none_null_size(42);
+
     std::string file_path = make_test_file_path("variant_ext_meta_limiter.bin");
     io::FileWriterPtr fw;
     auto fs = io::global_local_filesystem();
@@ -579,6 +585,23 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     ASSERT_TRUE(cache.get_column_reader(root_uid, &cached, &reader_stats, &io_ctx).ok());
     auto failed = std::static_pointer_cast<VariantColumnReader>(cached);
 
+    // The first lookup of parent needs the key index to discover parent.child.
+    TabletColumn parent;
+    parent.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    parent.set_unique_id(-1);
+    parent.set_parent_unique_id(root_uid);
+    parent.set_path_info(PathInData("v1.parent"));
+    StorageReadOptions read_opts(reader_stats);
+    read_opts.io_ctx = io_ctx;
+    DataTypePtr type;
+    reset_recording("#prefix_failure");
+    recording_fr->fail_next_read_with_allocation_error();
+    st = failed->infer_data_type_for_path(&type, parent, read_opts, &cache);
+    EXPECT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
+    expect_recorded_reads_with_limiter("prefix failure");
+    ASSERT_TRUE(failed->infer_data_type_for_path(&type, parent, read_opts, &cache).ok());
+    ASSERT_NE(type, nullptr);
+
     reset_recording("#load_external_meta_once");
     const PathInData key_path("key0");
     recording_fr->fail_next_read_with_allocation_error();
@@ -594,8 +617,11 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     auto replacement = std::static_pointer_cast<VariantColumnReader>(cached);
     ASSERT_NE(failed, replacement);
     ASSERT_TRUE(replacement->healthy_status().ok());
+    reset_recording("#replacement_load");
     st = replacement->load_external_meta_once(&reader_stats, &io_ctx);
     ASSERT_TRUE(st.ok()) << st.to_json();
+    EXPECT_EQ(recording_fr->records().size(), 1);
+    EXPECT_EQ(replacement->get_stats()->subcolumns_non_null_size.at("parent.child"), 42);
     expect_recorded_reads_with_limiter("load_external_meta_once");
     EXPECT_NE(replacement->get_subcolumn_meta_by_path(key_path), nullptr);
     EXPECT_EQ(replacement->get_stats()->subcolumns_non_null_size.at("key0"), 123);
@@ -610,6 +636,53 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     ASSERT_TRUE(st.ok()) << st.to_json();
     expect_recorded_reads_with_limiter("has_prefix");
     EXPECT_TRUE(has);
+}
+
+TEST(ExternalColMetaUtilTest, LoadExternalMetaAcrossBatchBoundaries) {
+    auto footer = std::make_shared<SegmentFooterPB>();
+    footer->set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
+    auto* root = footer->add_columns();
+    root->set_unique_id(1);
+    root->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
+    PathInData("v").to_protobuf(root->mutable_column_path_info(), 1);
+    for (int i = 0; i < 4; ++i) {
+        auto* child = footer->add_columns();
+        child->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
+        PathInData("v.k" + std::to_string(i)).to_protobuf(child->mutable_column_path_info(), 1);
+        child->set_none_null_size(i + 1);
+        if (i == 2) {
+            // Force an entry larger than the batch budget between two small ranges.
+            child->set_function_name(std::string(1 << 20, 'x'));
+        }
+    }
+    auto fs = io::global_local_filesystem();
+    auto path = make_test_file_path("variant_ext_meta_batches.bin");
+    io::FileWriterPtr fw;
+    ASSERT_TRUE(fs->create_file(path, &fw).ok());
+    ASSERT_TRUE(ExternalColMetaUtil::write_external_column_meta(
+                        fw.get(), footer.get(), CompressionTypePB::LZ4,
+                        [&](const std::vector<Slice>& slices) {
+                            return fw->appendv(slices.data(), slices.size());
+                        })
+                        .ok());
+    ASSERT_TRUE(fw->close().ok());
+
+    io::FileReaderSPtr fr;
+    io::FileReaderOptions opts;
+    ASSERT_TRUE(fs->open_file(path, &fr, &opts).ok());
+    auto recording = std::make_shared<RecordingFileReader>(fr);
+    VariantExternalMetaReader reader;
+    ASSERT_TRUE(reader.init_from_footer(footer, recording, 1).ok());
+    recording->clear_records();
+    SubcolumnColumnMetaInfo tree;
+    VariantStatistics stats;
+    ASSERT_TRUE(reader.load_all(&tree, &stats).ok());
+    EXPECT_EQ(recording->records().size(), 3);
+    for (int i = 0; i < 4; ++i) {
+        auto key = "k" + std::to_string(i);
+        EXPECT_NE(tree.find_leaf(PathInData(key)), nullptr);
+        EXPECT_EQ(stats.subcolumns_non_null_size.at(key), i + 1);
+    }
 }
 
 // End-to-end test: use ExternalColMetaUtil to write external ColumnMeta region + CMO
