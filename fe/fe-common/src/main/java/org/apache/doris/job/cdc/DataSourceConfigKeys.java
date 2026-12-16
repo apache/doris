@@ -44,7 +44,7 @@ public class DataSourceConfigKeys {
     // Limit native threads per reader independently of the event queue capacity.
     public static final int MAX_EVENT_PARSER_THREADS = 64;
     public static final String EVENT_PARSER_QUEUE_CAPACITY = "event_parser_queue_capacity";
-    public static final String EVENT_PARSER_QUEUE_CAPACITY_DEFAULT = "256";
+    public static final String EVENT_PARSER_QUEUE_CAPACITY_DEFAULT = "128";
     // Each reader allocates two arrays of references when parallel conversion starts.
     public static final int MAX_EVENT_PARSER_QUEUE_CAPACITY = 65_536;
     public static final String PARSE_ONLY_INCLUDED_TABLES = "parse_only_included_tables";

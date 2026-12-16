@@ -41,6 +41,7 @@ import io.debezium.relational.TableSchema;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -205,11 +206,13 @@ class MySqlParallelEventProcessorTest {
             processor.submitEvent(heartbeat);
             processor.submitEvent(last);
             assertTrue(second.await(5, TimeUnit.SECONDS));
+            Awaitility.await().atMost(3, TimeUnit.SECONDS).until(processor::isWaitingForConversion);
             assertTrue(output.isEmpty());
             release.countDown();
             assertSame(first, output.take().getEvent());
             assertSame(heartbeat, output.take().getEvent());
             assertSame(last, output.take().getEvent());
+            assertFalse(processor.isWaitingForConversion());
             assertNull(failure.get());
         }
     }

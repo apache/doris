@@ -22,6 +22,7 @@ import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.kafka.connect.data.Struct;
 
 import java.io.Serializable;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -42,10 +43,19 @@ import com.github.shyiko.mysql.binlog.event.UpdateRowsEventData;
 import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer.EventDataWrapper;
 import io.debezium.relational.TableSchema;
+import io.debezium.util.Clock;
 import io.debezium.util.Strings;
+import io.debezium.util.Threads;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** One binlog reader submits events, workers convert rows and one publisher owns the offset. */
 public final class MySqlParallelEventProcessor implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(MySqlParallelEventProcessor.class);
+    private static final Duration LOG_INTERVAL = Duration.ofSeconds(10);
+
+    private final int eventParserThreads;
+    private final int queueCapacity;
     private final ArrayBlockingQueue<EventWrapper> publishQueue;
     private final ArrayBlockingQueue<EventWrapper> workQueue;
     private final AtomicBoolean stopped = new AtomicBoolean();
@@ -55,6 +65,12 @@ public final class MySqlParallelEventProcessor implements AutoCloseable {
     private final Consumer<Throwable> reportFailure;
     private volatile CompletableFuture<Void> pendingDdl;
     private long nextSequence;
+    private volatile CountDownLatch pendingConversion;
+
+    // Only the reader's control loop updates the sampling window.
+    private Threads.Timer queueLogTimer;
+    private int samples;
+    private int conversionWaitSamples;
 
     public MySqlParallelEventProcessor(
             int eventParserThreads,
@@ -72,6 +88,8 @@ public final class MySqlParallelEventProcessor implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Invalid event_parser_queue_capacity: " + queueCapacity);
         }
+        this.eventParserThreads = eventParserThreads;
+        this.queueCapacity = queueCapacity;
         this.publishQueue = new ArrayBlockingQueue<>(queueCapacity);
         this.workQueue = new ArrayBlockingQueue<>(queueCapacity);
         this.schemaFor = schemaFor;
@@ -137,6 +155,35 @@ public final class MySqlParallelEventProcessor implements AutoCloseable {
         return publishQueue.size();
     }
 
+    boolean isWaitingForConversion() {
+        CountDownLatch latch = pendingConversion;
+        return latch != null && latch.getCount() > 0;
+    }
+
+    public void sampleAndLogQueues(long serverId, Clock clock) {
+        if (queueLogTimer == null) {
+            queueLogTimer = Threads.timer(clock, LOG_INTERVAL);
+        }
+        samples++;
+        if (isWaitingForConversion()) {
+            conversionWaitSamples++;
+        }
+        if (queueLogTimer.expired()) {
+            LOG.info(
+                    "MySQL parallel event queues: server_id={}, workers={}, capacity={},"
+                            + " work_queue_size={}, publish_queue_size={}, publish_wait_conversion_pct={}",
+                    serverId,
+                    eventParserThreads,
+                    queueCapacity,
+                    getWorkQueueSize(),
+                    getPublishQueueSize(),
+                    Math.round(1000.0 * conversionWaitSamples / samples) / 10.0);
+            samples = 0;
+            conversionWaitSamples = 0;
+            queueLogTimer = Threads.timer(clock, LOG_INTERVAL);
+        }
+    }
+
     private void runWorker() {
         try {
             while (!stopped.get()) {
@@ -154,6 +201,7 @@ public final class MySqlParallelEventProcessor implements AutoCloseable {
             while (!stopped.get()) {
                 EventWrapper wrapper = publishQueue.take();
                 if (wrapper.conversionDone != null) {
+                    pendingConversion = wrapper.conversionDone;
                     wrapper.conversionDone.await();
                 }
                 if (stopped.get()) {
@@ -176,6 +224,8 @@ public final class MySqlParallelEventProcessor implements AutoCloseable {
             }
         } catch (Throwable failure) {
             stop(failure);
+        } finally {
+            pendingConversion = null;
         }
     }
 

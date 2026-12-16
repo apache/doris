@@ -109,7 +109,7 @@ import static io.debezium.util.Strings.isNullOrEmpty;
  *
  * <p>Lines 281-415 and 1071: share TABLE_MAP metadata and optionally skip excluded row payloads.
  * Lines 1031-1049 and 1252-1277: publish worker results through the original ordered handlers.
- * Lines 1426-1440: log parallel queue sizes in the existing reader loop.
+ * Lines 1427-1429: delegate queue diagnostics to the parallel processor.
  */
 public class MySqlStreamingChangeEventSource
         implements StreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
@@ -123,7 +123,6 @@ public class MySqlStreamingChangeEventSource
             LoggerFactory.getLogger(MySqlStreamingChangeEventSource.class);
 
     private static final String KEEPALIVE_THREAD_NAME = "blc-keepalive";
-    private static final Duration LOG_INTERVAL = Duration.ofSeconds(10);
 
     private final EnumMap<EventType, BlockingConsumer<Event>> eventHandlers =
             new EnumMap<>(EventType.class);
@@ -1423,20 +1422,10 @@ public class MySqlStreamingChangeEventSource
                             e);
                 }
             }
-            Threads.Timer queueLogTimer =
-                    processor == null ? null : Threads.timer(clock, LOG_INTERVAL);
             while (context.isRunning() && (processor == null || !processor.isStopped())) {
                 Thread.sleep(100);
-                if (queueLogTimer != null && queueLogTimer.expired()) {
-                    LOGGER.info(
-                            "MySQL parallel event queues: server_id={}, workers={}, capacity={},"
-                                    + " work_queue_size={}, publish_queue_size={}",
-                            client.getServerId(),
-                            eventParserThreads,
-                            eventParserQueueCapacity,
-                            processor.getWorkQueueSize(),
-                            processor.getPublishQueueSize());
-                    queueLogTimer = Threads.timer(clock, LOG_INTERVAL);
+                if (processor != null) {
+                    processor.sampleAndLogQueues(client.getServerId(), clock);
                 }
             }
         } finally {

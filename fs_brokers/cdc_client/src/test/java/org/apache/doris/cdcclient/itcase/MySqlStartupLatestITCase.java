@@ -18,11 +18,16 @@
 package org.apache.doris.cdcclient.itcase;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.source.reader.mysql.MySqlSourceReader;
+import org.apache.doris.job.cdc.DataSourceConfigKeys;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.flink.cdc.connectors.mysql.debezium.reader.BinlogSplitReader;
+import org.apache.flink.cdc.connectors.mysql.debezium.task.context.StatefulTaskContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,6 +36,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
+import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -88,18 +94,7 @@ class MySqlStartupLatestITCase {
     @Test
     void latestSkipsSnapshotAndReadsOnlyNewChanges() throws Exception {
         try (MockDorisServer mock = new MockDorisServer();
-                CdcClientWriteHarness harness =
-                        CdcClientWriteHarness.mysql(
-                                jobId,
-                                MYSQL.getHost(),
-                                MYSQL.getMappedPort(MySQLContainer.MYSQL_PORT),
-                                ROOT_USER,
-                                ROOT_PASSWORD,
-                                database,
-                                "t_user",
-                                "latest",
-                                "doris_target_db",
-                                mock)) {
+                CdcClientWriteHarness harness = latestHarness(mock)) {
 
             // Resolve the latest binlog position now; rows 1 and 2 are already behind it.
             harness.enterBinlogFromStartupMode();
@@ -124,28 +119,9 @@ class MySqlStartupLatestITCase {
         insert("CREATE TABLE noise (id INT PRIMARY KEY, payload JSON)");
         insert("ALTER TABLE t_user ADD payload JSON");
         try (MockDorisServer mock = new MockDorisServer();
-                CdcClientWriteHarness harness =
-                        CdcClientWriteHarness.mysql(
-                                        jobId,
-                                        MYSQL.getHost(),
-                                        MYSQL.getMappedPort(MySQLContainer.MYSQL_PORT),
-                                        ROOT_USER,
-                                        ROOT_PASSWORD,
-                                        database,
-                                        "t_user",
-                                        "latest",
-                                        "doris_target_db",
-                                        mock)
-                                .withBinlogOptions(4, 2, true)) {
+                CdcClientWriteHarness harness = latestHarness(mock).withBinlogOptions(4, 2, true)) {
             harness.enterBinlogFromStartupMode();
-            // A serial fallback would produce the same output, so also check the live workers.
-            String prefix = "binlog-reader-" + Math.abs(jobId.hashCode()) + "-";
-            assertThat(Thread.getAllStackTraces().keySet().stream()
-                            .map(Thread::getName)
-                            .filter(name -> name.startsWith(prefix))
-                            .map(name -> name.substring(prefix.length()))
-                            .toList())
-                    .containsExactlyInAnyOrder("convert-0", "convert-1", "convert-2", "convert-3", "publish");
+            assertLiveReader(4, 2, true);
 
             try (Connection conn = rootConnection(database);
                     Statement st = conn.createStatement()) {
@@ -175,6 +151,67 @@ class MySqlStartupLatestITCase {
                 }
             }
         }
+    }
+
+    @Test
+    void resumeAppliesNewBinlogOptionsAndStopsOldWorkers() throws Exception {
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness = latestHarness(mock)) {
+            harness.enterBinlogFromStartupMode();
+            assertLiveReader(1, 128, false);
+
+            insert("INSERT INTO t_user VALUES (3,'carol')");
+            harness.withBinlogOptions(4, 32, true).rebuildReaderOnNextWrite();
+            assertThat(ids(harness.continueBinlog(1, Duration.ofSeconds(90)))).containsExactly(3);
+            assertLiveReader(4, 32, true);
+
+            insert("INSERT INTO t_user VALUES (4,'dave')");
+            harness.withBinlogOptions(1, 256, false).rebuildReaderOnNextWrite();
+            assertThat(ids(harness.continueBinlog(1, Duration.ofSeconds(90)))).containsExactly(4);
+            assertLiveReader(1, 256, false);
+        }
+    }
+
+    private CdcClientWriteHarness latestHarness(MockDorisServer mock) {
+        return CdcClientWriteHarness.mysql(
+                jobId,
+                MYSQL.getHost(),
+                MYSQL.getMappedPort(MySQLContainer.MYSQL_PORT),
+                ROOT_USER,
+                ROOT_PASSWORD,
+                database,
+                "t_user",
+                "latest",
+                "doris_target_db",
+                mock);
+    }
+
+    private void assertLiveReader(int threads, int capacity, boolean filter) throws Exception {
+        // Inspect the running split reader, since the request can change while a stale reader survives.
+        MySqlSourceReader reader = (MySqlSourceReader) Env.getCurrentEnv().getReaderIfPresent(jobId);
+        Field context = BinlogSplitReader.class.getDeclaredField("statefulTaskContext");
+        context.setAccessible(true);
+        StatefulTaskContext task = (StatefulTaskContext) context.get(reader.getBinlogReader());
+        var config = task.getSourceConfig().getDbzConfiguration();
+        assertThat(config.getInteger(DataSourceConfigKeys.EVENT_PARSER_THREADS)).isEqualTo(threads);
+        assertThat(config.getInteger(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY)).isEqualTo(capacity);
+        assertThat(config.getBoolean(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES)).isEqualTo(filter);
+
+        String prefix = "binlog-reader-" + Math.abs(jobId.hashCode()) + "-";
+        List<String> expected = new ArrayList<>();
+        if (threads > 1) {
+            expected.add("publish");
+            for (int i = 0; i < threads; i++) {
+                expected.add("convert-" + i);
+            }
+        }
+        await("parser threads for job " + jobId).atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(Thread.getAllStackTraces().keySet().stream()
+                                .map(Thread::getName)
+                                .filter(name -> name.startsWith(prefix))
+                                .map(name -> name.substring(prefix.length()))
+                                .toList())
+                        .containsExactlyInAnyOrderElementsOf(expected));
     }
 
     private List<Integer> ids(List<String> records) throws Exception {

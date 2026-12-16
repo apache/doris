@@ -36,8 +36,8 @@ suite("test_streaming_mysql_job_parallel", "p0,external,mysql,external_docker,ex
     def waitUntil = { Closure done ->
         Awaitility.await().atMost(180, SECONDS).pollInterval(1, SECONDS).until(done)
     }
-    // The data can be visible before the FE commits the corresponding binlog position.
-    def waitForCommit = { List before ->
+    // Sample after each write so another transaction cannot satisfy the wait before our DML commits.
+    def waitForCommit = { List afterWrite ->
         waitUntil {
             def position = (sql "SELECT CurrentOffset ${jobInfo}")[0][0] as String
             if (!position?.startsWith("{")) {
@@ -45,7 +45,8 @@ suite("test_streaming_mysql_job_parallel", "p0,external,mysql,external_docker,ex
             }
             def offset = new JsonSlurper().parseText(position)
             offset.file != null && offset.pos != null &&
-                    (offset.file > before[0] || (offset.file == before[0] && (offset.pos as long) > (before[1] as long)))
+                    (offset.file > afterWrite[0] ||
+                            (offset.file == afterWrite[0] && (offset.pos as long) >= (afterWrite[1] as long)))
         }
     }
     def changeOptions = { int threads, int capacity, boolean filter ->
@@ -88,12 +89,12 @@ suite("test_streaming_mysql_job_parallel", "p0,external,mysql,external_docker,ex
            ) TO DATABASE ${targetDb} ("table.create.properties.replication_num" = "1")"""
     try {
         waitUntil { ((sql "SELECT SucceedTaskCount ${jobInfo}")[0][0] as long) > 0 }
-        List before
+        List afterWrite
         connect("root", "123456", url) {
-            before = (sql "SHOW MASTER STATUS")[0]
             sql "INSERT INTO ${source} VALUES (1, 10)"
+            afterWrite = (sql "SHOW MASTER STATUS")[0]
         }
-        waitForCommit(before)
+        waitForCommit(afterWrite)
         order_qt_default "SELECT id, v FROM mysql_parallel_rows"
 
         // Writes while paused must survive a reader rebuild. Row 0 must stay outside the latest start.
@@ -102,11 +103,11 @@ suite("test_streaming_mysql_job_parallel", "p0,external,mysql,external_docker,ex
             sql("INSERT INTO ${source} VALUES " + (2..64).collect { "(${it}, ${it})" }.join(","))
             sql "INSERT INTO ${noise} VALUES (99, JSON_OBJECT('v', 42))"
             sql "UPDATE ${source} SET v=v+100 WHERE id > 0"
-            before = (sql "SHOW MASTER STATUS")[0]
             sql "DELETE FROM ${source} WHERE MOD(id, 4)=0 AND id>0"
+            afterWrite = (sql "SHOW MASTER STATUS")[0]
         }
         sql "RESUME JOB WHERE jobname = '${job}'"
-        waitForCommit(before)
+        waitForCommit(afterWrite)
         order_qt_parallel """SELECT COUNT(*), MIN(id), MAX(id), SUM(v),
                 SUM(IF(MOD(id, 4)=0 OR v != IF(id=1, 110, id+100), 1, 0)) FROM mysql_parallel_rows"""
         order_qt_excluded """SELECT COUNT(*) FROM information_schema.tables
@@ -114,11 +115,11 @@ suite("test_streaming_mysql_job_parallel", "p0,external,mysql,external_docker,ex
 
         changeOptions(1, 256, false)
         connect("root", "123456", url) {
-            before = (sql "SHOW MASTER STATUS")[0]
             sql "UPDATE ${source} SET v=999 WHERE id=1"
+            afterWrite = (sql "SHOW MASTER STATUS")[0]
         }
         sql "RESUME JOB WHERE jobname = '${job}'"
-        waitForCommit(before)
+        waitForCommit(afterWrite)
         order_qt_serial "SELECT COUNT(*), SUM(v), MAX(IF(id=1, v, NULL)) FROM mysql_parallel_rows"
     } finally {
         sql "DROP JOB IF EXISTS WHERE jobname = '${job}'"

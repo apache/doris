@@ -280,7 +280,7 @@ public class MySqlSourceReaderTest {
         var defaults = sourceConfig(new MySqlSourceReader(), "initial", Map.of(), false, true)
                 .getDbzConfiguration();
         assertEquals("1", defaults.getString(DataSourceConfigKeys.EVENT_PARSER_THREADS));
-        assertEquals("256", defaults.getString(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY));
+        assertEquals("128", defaults.getString(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY));
         assertEquals("false", defaults.getString(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES));
     }
 
