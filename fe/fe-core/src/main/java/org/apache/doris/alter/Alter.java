@@ -1560,9 +1560,7 @@ public class Alter {
             failCreateStreamIfDebugPointed(createdCount);
             TableIf baseTable = MTMVUtil.getTable(baseTableInfo);
             String streamName = IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers());
-            boolean existedBefore = db.getTableNullable(streamName) != null;
-            CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable);
-            if (!existedBefore) {
+            if (CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable)) {
                 createdStreamNames.add(streamName);
             }
             createdCount++;

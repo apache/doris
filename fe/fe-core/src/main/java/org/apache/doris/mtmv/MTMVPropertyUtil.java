@@ -213,18 +213,28 @@ public class MTMVPropertyUtil {
      */
     public static void validateResourceBindingForOwner(UserIdentity owner, String effectiveComputeGroup,
             String effectiveWorkloadGroup, boolean validateComputeGroup) {
-        if (validateComputeGroup && !StringUtils.isEmpty(effectiveComputeGroup)) {
-            analyzeComputeGroup(owner, effectiveComputeGroup);
-        }
-        if (StringUtils.isEmpty(effectiveWorkloadGroup)) {
-            return;
-        }
-        analyzeWorkloadGroup(owner, effectiveWorkloadGroup);
-        if (Config.isCloudMode() && !StringUtils.isEmpty(effectiveComputeGroup)) {
-            try {
-                CreateRoutineLoadInfo.checkWorkloadGroup(owner, effectiveWorkloadGroup, effectiveComputeGroup);
-            } catch (UserException e) {
-                throw new AnalysisException(e.getMessage(), e);
+        // Detach any caller ConnectContext so role resolution uses only the owner's durable
+        // privileges (matching background refresh tasks), never session-only authenticated roles.
+        ConnectContext prevCtx = ConnectContext.get();
+        ConnectContext.remove();
+        try {
+            if (validateComputeGroup && !StringUtils.isEmpty(effectiveComputeGroup)) {
+                analyzeComputeGroup(owner, effectiveComputeGroup);
+            }
+            if (StringUtils.isEmpty(effectiveWorkloadGroup)) {
+                return;
+            }
+            analyzeWorkloadGroup(owner, effectiveWorkloadGroup);
+            if (Config.isCloudMode() && !StringUtils.isEmpty(effectiveComputeGroup)) {
+                try {
+                    CreateRoutineLoadInfo.checkWorkloadGroup(owner, effectiveWorkloadGroup, effectiveComputeGroup);
+                } catch (UserException e) {
+                    throw new AnalysisException(e.getMessage(), e);
+                }
+            }
+        } finally {
+            if (prevCtx != null) {
+                prevCtx.setThreadLocalInfo();
             }
         }
     }

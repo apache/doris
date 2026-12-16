@@ -49,6 +49,7 @@ public class MTMVPolicySignature {
     private final Map<BaseTableInfo, Set<String>> referencedColumns = new LinkedHashMap<>();
     private final Map<BaseTableInfo, Long> tableSchemaVersions = new LinkedHashMap<>();
     private boolean inconsistent = false;
+    private boolean nonReusable = false;
 
     private static final class TableKey implements Comparable<TableKey> {
         private final String ctlName;
@@ -218,8 +219,12 @@ public class MTMVPolicySignature {
         }
     }
 
+    public void markNonReusable() {
+        this.nonReusable = true;
+    }
+
     public boolean isEmpty() {
-        if (inconsistent) {
+        if (inconsistent || nonReusable) {
             return false;
         }
         for (TablePolicyRecord record : tablePolicies.values()) {
@@ -233,6 +238,9 @@ public class MTMVPolicySignature {
     public String toSignature() {
         if (inconsistent) {
             return MIXED_SIGNATURE;
+        }
+        if (nonReusable) {
+            return NON_REUSABLE_SIGNATURE;
         }
         int nonEmptyCount = 0;
         for (TablePolicyRecord record : tablePolicies.values()) {

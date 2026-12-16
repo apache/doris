@@ -18,6 +18,7 @@
 package org.apache.doris.job.extensions.mtmv;
 
 import org.apache.doris.analysis.PartitionKeyDesc;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -34,6 +35,8 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.Status;
@@ -44,6 +47,7 @@ import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
@@ -78,6 +82,7 @@ import org.apache.doris.mtmv.ivm.IvmRefreshFailureStage;
 import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
@@ -325,6 +330,7 @@ public class MTMVTask extends AbstractTask {
     private transient Map<BaseTableInfo, Set<String>> appliedPolicyColumns = Collections.emptyMap();
     private transient Map<BaseTableInfo, Long> appliedPolicyTableSchemaVersions = Collections.emptyMap();
     private transient String plannedPolicySignature = "";
+    private transient boolean startedWithoutPolicyBaseline = false;
     // How many partitions this refresh rebuilt because the criterion demanded it, which a strict
     // INCREMENTAL request reports so that "the request was incremental but the work was not" is visible.
     @SerializedName("irp")
@@ -384,6 +390,7 @@ public class MTMVTask extends AbstractTask {
             LOG.debug("mtmv task run, taskId: {}", super.getTaskId());
         }
         mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
+        startedWithoutPolicyBaseline = !mtmv.hasMaterializedPolicyBaseline();
         try {
             MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
         } catch (UserException e) {
@@ -980,11 +987,14 @@ public class MTMVTask extends AbstractTask {
             try {
                 executePartitionBasedRefresh(refreshContext, RefreshMode.PARTITIONS, ctx, toRebuild);
             } catch (JobException e) {
-                // The partition rebuild can encounter an expired stream offset or an incompatible layout.
-                // Both require a whole-MV rebuild. Other failures still fail the attempt.
+                // The partition rebuild can encounter an expired stream offset, an incompatible layout,
+                // or a mid-refresh owner policy drift. All require a whole-MV rebuild. Other failures
+                // still fail the attempt.
                 String detail = Util.getRootCauseMessage(e);
-                Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(detail)
-                        .filter(IvmFailureReason::requiresCompleteRefresh);
+                Optional<IvmFailureReason> reason = isPolicyMismatchFailure(e)
+                        ? Optional.of(IvmFailureReason.PLAN_SIGNATURE_MISMATCH)
+                        : IvmFailureClassifier.classifyExecutionFailure(detail)
+                                .filter(IvmFailureReason::requiresCompleteRefresh);
                 if (reason.isEmpty()) {
                     throw e;
                 }
@@ -1738,6 +1748,14 @@ public class MTMVTask extends AbstractTask {
     private void reconcileIvmStreams(ConnectContext ctx) throws JobException {
         try {
             Database mvDb = (Database) mtmv.getDatabase();
+            // Verify the MV owner can write to the MV before repairing its hidden internal streams.
+            // Base-table SELECT privilege is verified per base table below (and again during refresh).
+            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, mvDb.getFullName(), mtmv.getName(),
+                    PrivPredicate.CREATE)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                        PrivPredicate.CREATE.getPrivs().toString(), mtmv.getName());
+            }
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
             for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
                 OlapTable baseTable = (OlapTable) MTMVUtil.getTable(baseTableInfo);
@@ -1748,7 +1766,27 @@ public class MTMVTask extends AbstractTask {
                 if (usableIvmStream(mvDb, baseTable) != null) {
                     continue;
                 }
-                CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, baseTable);
+                if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                        baseTableInfo.getCtlName(), baseTableInfo.getDbName(), baseTableInfo.getTableName(),
+                        PrivPredicate.SELECT)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                            PrivPredicate.SELECT.getPrivs().toString(), baseTableInfo.getTableName());
+                }
+                // Hidden internal stream names (__DORIS_INTERNAL_STREAM_...) are not directly granted
+                // to MV owners; create them under an internal ADMIN context once owner MV CREATE and
+                // base-table SELECT privileges have been checked, and restore the caller thread-local.
+                ConnectContext prevCtx = ConnectContext.get();
+                try {
+                    ConnectContext internalStreamCtx = MTMVPlanUtil.createMTMVContext(
+                            mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, UserIdentity.ADMIN);
+                    CreateMTMVCommand.createTableStream(internalStreamCtx, mvDb, mtmv, baseTable);
+                } finally {
+                    if (prevCtx != null) {
+                        prevCtx.setThreadLocalInfo();
+                    } else {
+                        ConnectContext.remove();
+                    }
+                }
             }
         } catch (UserException e) {
             throw new JobException("Failed to reconcile IVM streams for mv=" + mtmv.getName(), e);
@@ -2034,6 +2072,10 @@ public class MTMVTask extends AbstractTask {
 
     public boolean hasAppliedPolicyObservation() {
         return hasAppliedPolicyObservation;
+    }
+
+    public boolean isStartedWithoutPolicyBaseline() {
+        return startedWithoutPolicyBaseline;
     }
 
     public String getAppliedPolicySignature() {
