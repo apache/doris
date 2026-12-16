@@ -654,7 +654,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     private String loadTableComment(ConnectorSession session, String dbName, String tableName) {
-        Table table = loadTable(session, new IcebergTableHandle(dbName, tableName));
+        return tableComment(loadTable(session, new IcebergTableHandle(dbName, tableName)));
+    }
+
+    /** A table's COMMENT; shared with the comment cache's background refresh ({@code IcebergConnector}). */
+    static String tableComment(Table table) {
         return table.properties().getOrDefault(TABLE_COMMENT_PROP, "");
     }
 
@@ -3019,7 +3023,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * different times, so consulting both could pair a current table with an older snapshot. Catalogs without
      * a raw table cache use the per-catalog {@link IcebergLatestSnapshotCache}, which keeps a stable pin within
      * its TTL. The pin carries BOTH ids atomically so a schema-only ALTER cannot skew snapshotId vs schemaId.
-     * A disabled cache ({@code meta.cache.iceberg.table.enable=false}, {@code ttl-second <= 0} or
+     * A disabled cache ({@code meta.cache.iceberg.table.enable=false}, {@code ttl-second = 0} or
      * {@code capacity=0}) reads live every call (the legacy no-cache catalog).
      */
     @Override
@@ -3091,6 +3095,12 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     private IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(Table table) {
+        return latestSnapshotPin(table, catalogProps, context);
+    }
+
+    /** The latest-snapshot pin of a table; also computed by the pin cache's background refresh. */
+    static IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(
+            Table table, IcebergCatalogProperties catalogProps, ConnectorContext context) {
         IcebergEncryptionRead.check(table, catalogProps, context);
         Snapshot current = table.currentSnapshot();
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)

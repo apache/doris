@@ -20,6 +20,8 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
+import org.apache.doris.connector.cache.ConnectorTableKey;
+import org.apache.doris.connector.cache.MetaCache;
 import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.hms.CachingHmsClient;
 import org.apache.doris.connector.hms.HmsClient;
@@ -32,6 +34,7 @@ import org.apache.doris.connector.metastore.spi.AbstractHmsMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
+import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
@@ -65,6 +68,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 /**
  * Hive connector implementation. Manages the lifecycle of
@@ -121,10 +125,28 @@ public class HiveConnector implements Connector {
         this.fileListingCache = new HiveFileListingCache(metaCache, props);
         // The derived view must inherit the partition-name TTL when no view TTL is specified. Otherwise
         // partition.cache.ttl-second=0 still leaves a 24h cached view, and batch scans miss new partitions.
+        // A hit never reads the partition names, so the view refreshes itself, from a fresh listing.
         this.partitionViewCache = new ConnectorMetadataCache<>(metaCache, "hive-partition-view",
                 "hive", "partition_view", partitionViewProperties(this.properties),
                 key -> ScopePath.partitionCollection(key.getDb(), key.getTable()),
-                HivePartitionViewSizeEstimator::estimateEntry);
+                HivePartitionViewSizeEstimator::estimateEntry, this::loadPartitionView);
+    }
+
+    /**
+     * The background refresh of {@link #partitionViewCache}: the view a query would build, from the table's
+     * partition keys and a FRESH partition-name listing. The cached names would be just as old as the view: a
+     * view hit never reads them, so they are not refreshed on its behalf.
+     */
+    private List<ConnectorPartitionInfo> loadPartitionView(ConnectorTableKey key) {
+        HmsClient client = getOrCreateClient();
+        List<String> partKeyNames = client.getTable(key.getDb(), key.getTable()).getPartitionKeys().stream()
+                .map(ConnectorColumn::getName)
+                .collect(Collectors.toList());
+        if (partKeyNames.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return HiveConnectorMetadata.buildPartitionView(
+                client.listPartitionNamesFresh(key.getDb(), key.getTable(), -1), partKeyNames);
     }
 
     private static Map<String, String> partitionViewProperties(Map<String, String> properties) {
@@ -363,6 +385,11 @@ public class HiveConnector implements Connector {
     /** The connector-owned directory-listing cache, exposed for unit tests (mirrors iceberg manifestCacheForTest). */
     HiveFileListingCache fileListingCacheForTest() {
         return fileListingCache;
+    }
+
+    /** Test-only: one of this catalog's metadata caches, by its name. */
+    MetaCache<?, ?> metaCacheEntryForTest(String name) {
+        return metaCache.entries().get(name);
     }
 
     /** Test-only: the derived listPartitions view cache (PERF-06). Never null (hive has no session=user gate). */

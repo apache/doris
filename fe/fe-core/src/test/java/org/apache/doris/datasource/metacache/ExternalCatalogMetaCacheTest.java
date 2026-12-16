@@ -215,9 +215,30 @@ public class ExternalCatalogMetaCacheTest {
                         Map.of(), Collections.emptySet(), null, List.of(),
                         new ConnectorTableSchema.Delegation("sibling", OptionalLong.of(ttl)));
                 entry.put(delegated, schema);
-                Assertions.assertSame(ttl > 0 ? schema : null, entry.getIfPresent(delegated));
+                // Only 0 declines retention; -1 keeps the schema without expiry, like a positive TTL keeps it.
+                Assertions.assertSame(ttl != 0 ? schema : null, entry.getIfPresent(delegated));
                 Assertions.assertSame(plain, entry.getIfPresent(ordinary));
             }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void noExpirationSchemaTtlTurnsTheRefreshOff() {
+        // An explicit ttl-second of -1 means no expiry and no refresh; a positive one keeps the refresh. Without an
+        // explicit TTL each value carries its own (a delegated -1 included), so the entry keeps the refresh and the
+        // cache skips those values one by one. MUTATION: ignoring the TTL -> the -1 catalog refreshes -> red.
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            TestExternalMetaCache cache = new TestExternalMetaCache(executor);
+            Map<Long, Boolean> expected = Map.of(1L, false, 2L, true, 3L, true);
+            cache.initCatalog(1L, Maps.newHashMap(Map.of("meta.cache.test_engine.schema.ttl-second", "-1")));
+            cache.initCatalog(2L, Maps.newHashMap(Map.of("meta.cache.test_engine.schema.ttl-second", "60")));
+            cache.initCatalog(3L, Maps.newHashMap());
+            expected.forEach((catalogId, refreshed) -> Assertions.assertEquals(refreshed, cache.entry(
+                    catalogId, "schema", SchemaCacheKey.class, SchemaCacheValue.class).isAutoRefresh(),
+                    "catalog " + catalogId));
         } finally {
             executor.shutdownNow();
         }

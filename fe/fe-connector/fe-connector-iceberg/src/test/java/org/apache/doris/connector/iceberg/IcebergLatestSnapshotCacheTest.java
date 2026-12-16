@@ -85,11 +85,9 @@ public class IcebergLatestSnapshotCacheTest {
     }
 
     @Test
-    public void negativeTtlDisablesCachingAlwaysLive() {
-        // ttl-second=-1 (or any negative) is still the no-cache catalog. This guards the CacheSpec trap where
-        // ttl == -1 means "no expiration (enabled)": the adapter must translate "<= 0" to disabled, NOT pass
-        // -1 through. MUTATION: passing ttlSeconds straight into CacheSpec -> -1 becomes a never-expiring cache
-        // -> loads==1 / second==1 -> red.
+    public void noExpirationTtlKeepsTheFirstLoad() {
+        // ttl-second=-1 means no expiration (and no background refresh), like every meta.cache ttl-second.
+        // MUTATION: folding -1 into "disabled" -> the second read loads again -> red.
         AtomicInteger loads = new AtomicInteger();
         IcebergLatestSnapshotCache c = new IcebergLatestSnapshotCache(-1, 1000);
         c.getOrLoad(id(), () -> {
@@ -100,9 +98,9 @@ public class IcebergLatestSnapshotCacheTest {
             loads.incrementAndGet();
             return new IcebergLatestSnapshotCache.CachedSnapshot(2L, 22L);
         });
-        Assertions.assertEquals(2L, second.snapshotId, "ttl-second=-1 must always read the live snapshot");
-        Assertions.assertEquals(2, loads.get());
-        Assertions.assertFalse(c.isEnabled());
+        Assertions.assertEquals(1L, second.snapshotId, "ttl-second=-1 keeps the pinned snapshot");
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertTrue(c.isEnabled());
     }
 
     @Test

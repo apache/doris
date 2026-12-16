@@ -17,10 +17,16 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
+
 import org.apache.paimon.catalog.Identifier;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Queue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -80,11 +86,9 @@ public class PaimonLatestSnapshotCacheTest {
     }
 
     @Test
-    public void negativeTtlDisablesCachingAlwaysLive() {
-        // ttl-second=-1 (or any negative) is still the no-cache catalog. Guards the CacheSpec trap where
-        // ttl == -1 means "no expiration (enabled)": the adapter must translate "<= 0" to disabled, NOT pass
-        // -1 through. MUTATION: passing ttlSeconds straight into CacheSpec -> -1 becomes a never-expiring cache
-        // -> loads==1 / second==1 -> red.
+    public void noExpirationTtlPinsTheIdUntilInvalidated() {
+        // ttl-second=-1 means no expiration (and no background refresh), like every meta.cache ttl-second: the pin
+        // stays until REFRESH. MUTATION: folding -1 into "disabled" -> second read is live (2) -> red.
         AtomicInteger loads = new AtomicInteger();
         PaimonLatestSnapshotCache c = new PaimonLatestSnapshotCache(-1, 1000);
         c.getOrLoad(id(), () -> {
@@ -95,9 +99,37 @@ public class PaimonLatestSnapshotCacheTest {
             loads.incrementAndGet();
             return 2L;
         });
-        Assertions.assertEquals(2L, second, "ttl-second=-1 must always read the live id");
-        Assertions.assertEquals(2, loads.get());
-        Assertions.assertFalse(c.isEnabled());
+        Assertions.assertEquals(1L, second, "ttl-second=-1 keeps the pinned id");
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertTrue(c.isEnabled());
+        c.invalidate(id());
+        Assertions.assertEquals(3L, c.getOrLoad(id(), () -> 3L), "REFRESH still moves it");
+    }
+
+    @Test
+    public void hotPinIsRefreshedByTheCatalogLoaderAfterTheInterval() throws Exception {
+        // A pinned id that keeps being read is reloaded in the background once it is older than FE's refresh
+        // interval, by the connector's catalog-level loader rather than the query's. -1 never refreshes.
+        // MUTATION: no autoRefresh on the definition -> nothing queued, id stays 1 -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        try {
+            PaimonLatestSnapshotCache hot = new PaimonLatestSnapshotCache(
+                    CatalogMetaCache.unmanaged(), 3600, 1000, identifier -> 42L);
+            PaimonLatestSnapshotCache pinned = new PaimonLatestSnapshotCache(
+                    CatalogMetaCache.unmanaged(), -1, 1000, identifier -> 42L);
+            Assertions.assertEquals(1L, hot.getOrLoad(id(), () -> 1L));
+            Assertions.assertEquals(1L, pinned.getOrLoad(id(), () -> 1L));
+            Thread.sleep(2);
+            Assertions.assertEquals(1L, hot.getOrLoad(id(), () -> 7L), "the stale pin serves while refreshing");
+            Assertions.assertEquals(1L, pinned.getOrLoad(id(), () -> 7L));
+            Assertions.assertEquals(1, refreshes.size(), "only the positive TTL schedules a refresh");
+            refreshes.poll().run();
+            Assertions.assertEquals(42L, hot.getOrLoad(id(), () -> 7L));
+            Assertions.assertEquals(1L, pinned.getOrLoad(id(), () -> 7L));
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
     }
 
     @Test

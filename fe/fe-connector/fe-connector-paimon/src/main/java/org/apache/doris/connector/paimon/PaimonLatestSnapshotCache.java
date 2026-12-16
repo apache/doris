@@ -27,6 +27,7 @@ import org.apache.doris.connector.cache.ScopePath;
 import org.apache.paimon.catalog.Identifier;
 
 import java.util.function.LongSupplier;
+import java.util.function.ToLongFunction;
 
 /**
  * Per-catalog cache of a paimon table's LATEST snapshot id, keyed by {@link Identifier} (db.table).
@@ -39,14 +40,15 @@ import java.util.function.LongSupplier;
  * {@code applySnapshot} -&gt; {@code scan.snapshot-id} -&gt; {@code Table.copy}, so an external write made
  * after the pin is not visible until refresh.
  *
- * <p>Backed by the shared {@link MetaCache} framework (independent-copy meta-cache migration): a
- * contextual, access-TTL entry whose per-query loader is supplied at {@link #getOrLoad}. TTL is
- * {@code meta.cache.paimon.table.ttl-second}: {@code <= 0} disables caching (every read goes live, matching
- * the legacy "no-cache" catalog); a positive value is Caffeine {@code expireAfterAccess} with a
- * {@code maxSize} capacity (real LRU eviction, replacing the former clear-on-overflow). Manual miss-load is
- * on so the loader runs OUTSIDE Caffeine's compute lock (single-flight per key). Lives on the long-lived
- * per-catalog {@link PaimonConnector}, mirroring {@link PaimonSchemaAtMemo}; a REFRESH CATALOG rebuilds the
- * connector and thus the cache.
+ * <p>Backed by the shared {@link MetaCache} framework (independent-copy meta-cache migration): an access-TTL
+ * entry whose miss loader is supplied per query at {@link #getOrLoad}. TTL is
+ * {@code meta.cache.paimon.table.ttl-second}: {@code 0} disables caching (every read goes live, matching the
+ * legacy "no-cache" catalog); a positive value is Caffeine {@code expireAfterAccess} with a {@code maxSize}
+ * capacity, and a pinned id that is read again after FE's refresh interval is reloaded in the background by the
+ * connector's catalog-level loader, so a hot table moves to the newest snapshot within that interval; {@code -1}
+ * keeps a pinned id without expiry or refresh until REFRESH. Manual miss-load is on so the loader runs OUTSIDE
+ * Caffeine's compute lock (single-flight per key). Lives on the long-lived per-catalog {@link PaimonConnector},
+ * mirroring {@link PaimonSchemaAtMemo}; a REFRESH CATALOG rebuilds the connector and thus the cache.
  */
 final class PaimonLatestSnapshotCache {
 
@@ -58,17 +60,31 @@ final class PaimonLatestSnapshotCache {
     }
 
     PaimonLatestSnapshotCache(CatalogMetaCache owner, long ttlSeconds, int maxSize) {
-        this.owner = owner;
-        // "<= 0 disables" connector TTL contract, folded to CacheSpec's disable sentinel (CacheSpec.ofConnectorTtl).
-        CacheSpec spec = CacheSpec.ofConnectorTtl(ttlSeconds, maxSize);
-        this.entry = owner.create(MetaCacheDefinition
-                .<Identifier, Long>builder("paimon-latest-snapshot", spec,
-                        id -> ScopePath.table(id.getDatabaseName(), id.getObjectName()))
-                .sizeEstimator(MetaCacheSizeEstimators.reflective())
-                .build());
+        this(owner, definition(ttlSeconds, maxSize));
     }
 
-    /** Caching is on only when the TTL is positive; ttl-second &lt;= 0 means "always read live". */
+    /**
+     * {@code refreshLoader} reads a table's latest snapshot id (-1 when it has none) from the identifier alone, at
+     * catalog level: it runs on a background thread after the query that cached the id has ended.
+     */
+    PaimonLatestSnapshotCache(CatalogMetaCache owner, long ttlSeconds, int maxSize,
+            ToLongFunction<Identifier> refreshLoader) {
+        this(owner, definition(ttlSeconds, maxSize).loader(refreshLoader::applyAsLong).autoRefresh());
+    }
+
+    private PaimonLatestSnapshotCache(CatalogMetaCache owner, MetaCacheDefinition.Builder<Identifier, Long> def) {
+        this.owner = owner;
+        this.entry = owner.create(def.build());
+    }
+
+    private static MetaCacheDefinition.Builder<Identifier, Long> definition(long ttlSeconds, int maxSize) {
+        return MetaCacheDefinition.<Identifier, Long>builder("paimon-latest-snapshot",
+                        CacheSpec.of(true, ttlSeconds, maxSize),
+                        id -> ScopePath.table(id.getDatabaseName(), id.getObjectName()))
+                .sizeEstimator(MetaCacheSizeEstimators.reflective());
+    }
+
+    /** Caching is off only for ttl-second = 0, meaning "always read live". */
     boolean isEnabled() {
         return entry.isEnabled();
     }

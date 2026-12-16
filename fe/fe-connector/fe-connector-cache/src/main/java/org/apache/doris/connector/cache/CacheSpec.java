@@ -47,7 +47,10 @@ import java.util.regex.Pattern;
  * <p>Semantics:
  * <ul>
  *   <li>enable=false disables cache</li>
- *   <li>ttlSecond=0 disables cache, ttlSecond=-1 means no expiration</li>
+ *   <li>ttlSecond=0 disables cache; ttlSecond=-1 means no expiration and no automatic refresh, so a value changes
+ *   only when it is invalidated; a positive ttlSecond expires a value that long after its last access, and a
+ *   definition that declares automatic refresh also reloads a value that is read again after FE's refresh
+ *   interval</li>
  *   <li>capacity=0 disables cache; a positive capacity remains the count safety limit</li>
  *   <li>max-weight is an optional estimated retained-byte admission limit</li>
  * </ul>
@@ -86,23 +89,6 @@ public final class CacheSpec {
             throw new IllegalArgumentException("maxWeight must be positive: " + maxWeight);
         }
         return new CacheSpec(enable, ttlSecond, capacity, OptionalLong.of(maxWeight));
-    }
-
-    /**
-     * Build an ENABLED spec from a connector-resolved TTL under the "{@code <= 0} disables" contract.
-     *
-     * <p>A connector that resolves its own single {@code ttl-second} knob (iceberg's shared
-     * {@code meta.cache.iceberg.table.ttl-second}, paimon's snapshot cache) treats any non-positive TTL as
-     * "disable caching, always read live". That is NOT the raw {@link CacheSpec} contract, which reads
-     * {@code ttlSecond == -1} as {@link #CACHE_NO_TTL} ("no expiration", still ENABLED) and only
-     * {@code ttlSecond == 0} as {@link #CACHE_TTL_DISABLE_CACHE} ("disabled"). This factory folds any
-     * non-positive TTL to the disable sentinel so a negative operator value disables the cache rather than
-     * silently becoming a never-expiring one. It is exactly the
-     * {@code ttlSecond > 0 ? of(true, ttlSecond, capacity) : of(true, CACHE_TTL_DISABLE_CACHE, capacity)}
-     * expression each per-catalog cache used to inline.
-     */
-    public static CacheSpec ofConnectorTtl(long ttlSecond, long capacity) {
-        return of(true, ttlSecond > 0 ? ttlSecond : CACHE_TTL_DISABLE_CACHE, capacity);
     }
 
     public static PropertySpec.Builder propertySpecBuilder() {
@@ -419,7 +405,7 @@ public final class CacheSpec {
 
     /**
      * Convert ttlSecond to the optional expiry used by the cache runtime.
-     * ttlSecond=-1 means no expiration; ttlSecond=0 disables cache.
+     * ttlSecond=-1 means no expiration (and no automatic refresh); ttlSecond=0 disables cache.
      */
     public static OptionalLong toExpireAfterAccess(long ttlSecond) {
         if (ttlSecond == CACHE_NO_TTL) {

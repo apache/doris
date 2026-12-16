@@ -79,6 +79,17 @@ public final class ConnectorMetadataCache<V> {
     public ConnectorMetadataCache(CatalogMetaCache owner, String cacheName, String engine, String entryName,
             Map<String, String> props, Function<ConnectorTableKey, ScopePath> scopeResolver,
             MetaCacheSizeEstimator<ConnectorTableKey, V> sizeEstimator) {
+        this(owner, cacheName, engine, entryName, props, scopeResolver, sizeEstimator, null);
+    }
+
+    /**
+     * {@code catalogLoader}, when not null, rebuilds a value from its key alone, at catalog level: a value that is
+     * read again after FE's refresh interval is then reloaded with it in the background (a value keyed by an
+     * immutable version, such as a snapshot id, never needs one).
+     */
+    public ConnectorMetadataCache(CatalogMetaCache owner, String cacheName, String engine, String entryName,
+            Map<String, String> props, Function<ConnectorTableKey, ScopePath> scopeResolver,
+            MetaCacheSizeEstimator<ConnectorTableKey, V> sizeEstimator, Function<ConnectorTableKey, V> catalogLoader) {
         this.owner = Objects.requireNonNull(owner, "owner can not be null");
         Objects.requireNonNull(engine, "engine can not be null");
         Objects.requireNonNull(entryName, "entryName can not be null");
@@ -91,12 +102,20 @@ public final class ConnectorMetadataCache<V> {
         if (sizeEstimator != null) {
             builder.sizeEstimator(sizeEstimator);
         }
+        if (catalogLoader != null) {
+            builder.loader(catalogLoader).autoRefresh();
+        }
         this.entry = owner.create(builder.build());
     }
 
     /** Caching is on only when the resolved {@link CacheSpec} is effectively enabled (see {@link #entry}'s spec). */
     public boolean isEnabled() {
         return entry.isEnabled();
+    }
+
+    /** Whether a value read again after FE's refresh interval is reloaded in the background. */
+    public boolean isAutoRefresh() {
+        return entry.isAutoRefresh();
     }
 
     public boolean isWeightBounded() {

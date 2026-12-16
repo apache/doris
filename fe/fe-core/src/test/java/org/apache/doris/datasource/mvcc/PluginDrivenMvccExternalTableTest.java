@@ -745,17 +745,18 @@ public class PluginDrivenMvccExternalTableTest {
 
     @Test
     public void testSchemaCacheDisabledByConnectorTtl() {
-        // ttl-second <= 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
-        // bypassed and the schema read fresh; an absent/positive override keeps the cached path.
+        // ttl-second = 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
+        // bypassed and the schema read fresh; an absent/positive override, or -1 (no expiration), keeps the cached
+        // path.
         Connector noCache = Mockito.mock(Connector.class);
         Mockito.when(noCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(0));
         Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(noCache),
                 "ttl-second=0 (no-cache catalog) must disable the schema cache");
 
-        Connector negative = Mockito.mock(Connector.class);
-        Mockito.when(negative.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
-        Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(negative),
-                "a negative ttl-second also disables the schema cache");
+        Connector noExpiry = Mockito.mock(Connector.class);
+        Mockito.when(noExpiry.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
+        Assertions.assertFalse(PluginDrivenMvccExternalTable.schemaCacheDisabled(noExpiry),
+                "ttl-second=-1 means no expiration, so the schema stays cached");
 
         Connector withCache = Mockito.mock(Connector.class);
         Mockito.when(withCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.empty());

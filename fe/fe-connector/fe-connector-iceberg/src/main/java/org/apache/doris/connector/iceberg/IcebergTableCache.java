@@ -54,8 +54,9 @@ import java.util.function.Supplier;
  * (single-flight per key) and propagates its exception verbatim (a concurrent-drop
  * {@code NoSuchTableException} reaches the caller unwrapped, preserving each read entry's own degradation).
  * TTL is {@code meta.cache.iceberg.table.ttl-second} — the same knob that governs the snapshot cache: a
- * value {@code <= 0} disables caching (every read goes live), a positive value is Caffeine
- * {@code expireAfterAccess} with a {@code maxSize} capacity. Lives on the long-lived per-catalog
+ * value {@code 0} disables caching (every read goes live), {@code -1} keeps a table without expiry or refresh,
+ * a positive value is Caffeine {@code expireAfterAccess} with a {@code maxSize} capacity, and a table read again
+ * after FE's refresh interval is reloaded in the background. Lives on the long-lived per-catalog
  * {@link IcebergConnector}; a REFRESH CATALOG rebuilds the connector and thus the cache.
  *
  * <p><b>Values own RAW tables.</b> The scan provider applies {@code wrapTableForScan} (the Kerberos
@@ -93,24 +94,39 @@ final class IcebergTableCache {
 
     IcebergTableCache(CatalogMetaCache owner, long ttlSeconds, int maxSize,
             Function<Table, Runnable> cleanupFactory, IcebergCatalogResourceTracker resourceTracker) {
-        this(owner, CacheSpec.ofConnectorTtl(ttlSeconds, maxSize), cleanupFactory, resourceTracker);
+        this(owner, CacheSpec.of(true, ttlSeconds, maxSize), cleanupFactory, resourceTracker);
     }
 
     IcebergTableCache(CatalogMetaCache owner, CacheSpec spec,
             Function<Table, Runnable> cleanupFactory, IcebergCatalogResourceTracker resourceTracker) {
+        this(owner, spec, cleanupFactory, resourceTracker, null);
+    }
+
+    /**
+     * {@code refreshLoader}, when not null, loads a table from its identifier alone, at catalog level: a cached
+     * table that is read again after FE's refresh interval is replaced in the background by a new owner built from
+     * it, and the replaced owner is released.
+     */
+    IcebergTableCache(CatalogMetaCache owner, CacheSpec spec, Function<Table, Runnable> cleanupFactory,
+            IcebergCatalogResourceTracker resourceTracker, Function<TableIdentifier, Table> refreshLoader) {
         this.owner = owner;
         this.cleanupFactory = cleanupFactory;
         this.resourceTracker = resourceTracker;
-        this.entry = owner.create(MetaCacheDefinition
+        MetaCacheDefinition.Builder<TableIdentifier, TableOwner> definition = MetaCacheDefinition
                 .<TableIdentifier, TableOwner>builder("iceberg-table", spec, IcebergTableCache::scope)
                 .removalListener((identifier, tableOwner, reason) -> tableOwner.release())
                 .discardListener((identifier, tableOwner) -> tableOwner.release())
                 .retainIf(tableOwner -> tableOwner.cacheable)
-                .sizeEstimator(IcebergCacheSizeEstimator::estimateTableEntry)
-                .build());
+                .sizeEstimator(IcebergCacheSizeEstimator::estimateTableEntry);
+        if (refreshLoader != null) {
+            // A refreshed owner has no borrower: it starts with the cache reference only.
+            definition.loader(identifier -> loadOwner(identifier, () -> refreshLoader.apply(identifier), false))
+                    .autoRefresh();
+        }
+        this.entry = owner.create(definition.build());
     }
 
-    /** Caching is on only when the TTL is positive; ttl-second &lt;= 0 means "always read live". */
+    /** Caching is off only for ttl-second = 0 (or a disabled entry), meaning "always read live". */
     boolean isEnabled() {
         return entry.isEnabled();
     }
@@ -137,43 +153,9 @@ final class IcebergTableCache {
             // A declined encrypted load still carries a live SDK manager. Keep that in-flight value
             // private to this borrow too, so concurrent statements cannot reuse its unwrapped keys.
             TableOwner owner = entry.getForLoadScope(identifier, loadedHere, ignored -> {
-                IcebergCatalogResourceTracker.LoadGuard guard =
-                        resourceTracker == null ? null : resourceTracker.beginLoad();
-                try {
-                    Table table = loader.get();
-                    Runnable tableCleanup = cleanupFactory.apply(table);
-                    IcebergCatalogResourceTracker.ResourceLease catalogLease =
-                            guard == null ? null : guard.promote();
-                    Runnable cleanup = () -> {
-                        try {
-                            tableCleanup.run();
-                        } finally {
-                            if (catalogLease != null) {
-                                catalogLease.close();
-                            }
-                        }
-                    };
-                    TableOwner loaded;
-                    try {
-                        // Reject before weight estimation/metadata serialization as well as snapshot conversion.
-                        IcebergScanPlanning.rejectServerSideScanPlanning(table, identifier.toString());
-                        loaded = new TableOwner(table, cleanup, true,
-                                entry.isEnabled() && entry.isWeightBounded());
-                    } catch (RuntimeException | Error failure) {
-                        try {
-                            cleanup.run();
-                        } catch (RuntimeException | Error cleanupFailure) {
-                            failure.addSuppressed(cleanupFailure);
-                        }
-                        throw failure;
-                    }
-                    loadedHere[0] = loaded;
-                    return loaded;
-                } finally {
-                    if (guard != null) {
-                        guard.close();
-                    }
-                }
+                TableOwner loaded = loadOwner(identifier, loader, true);
+                loadedHere[0] = loaded;
+                return loaded;
             });
             try {
                 if (closed.get()) {
@@ -191,6 +173,45 @@ final class IcebergTableCache {
                 if (loadedHere[0] != null) {
                     loadedHere[0].release();
                 }
+            }
+        }
+    }
+
+    /**
+     * Loads one table into a new owner, holding the catalog's resource generation across the load. A borrower's
+     * owner also carries the temporary loader reference that bridges publication to its first borrow; a refreshed
+     * owner carries the cache reference only.
+     */
+    private TableOwner loadOwner(TableIdentifier identifier, Supplier<Table> loader, boolean forBorrower) {
+        IcebergCatalogResourceTracker.LoadGuard guard = resourceTracker == null ? null : resourceTracker.beginLoad();
+        try {
+            Table table = loader.get();
+            Runnable tableCleanup = cleanupFactory.apply(table);
+            IcebergCatalogResourceTracker.ResourceLease catalogLease = guard == null ? null : guard.promote();
+            Runnable cleanup = () -> {
+                try {
+                    tableCleanup.run();
+                } finally {
+                    if (catalogLease != null) {
+                        catalogLease.close();
+                    }
+                }
+            };
+            try {
+                // Reject before weight estimation/metadata serialization as well as snapshot conversion.
+                IcebergScanPlanning.rejectServerSideScanPlanning(table, identifier.toString());
+                return new TableOwner(table, cleanup, forBorrower, entry.isEnabled() && entry.isWeightBounded());
+            } catch (RuntimeException | Error failure) {
+                try {
+                    cleanup.run();
+                } catch (RuntimeException | Error cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+                throw failure;
+            }
+        } finally {
+            if (guard != null) {
+                guard.close();
             }
         }
     }

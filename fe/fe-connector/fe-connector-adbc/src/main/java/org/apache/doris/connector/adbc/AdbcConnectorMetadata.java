@@ -182,7 +182,7 @@ public class AdbcConnectorMetadata implements ConnectorMetadata {
 
     // ========= internals =========
 
-    private List<AdbcNamespace> readNamespaces() {
+    List<AdbcNamespace> readNamespaces() {
         if (AdbcDorisMetadata.isDorisSource(client, dialect)) {
             return client.withConnection(AdbcDorisMetadata::readNamespaces);
         }
@@ -225,7 +225,7 @@ public class AdbcConnectorMetadata implements ConnectorMetadata {
                 || cache.reloadTableNames(namespace, () -> readTableNames(namespace)).contains(tableName);
     }
 
-    private List<String> readTableNames(AdbcNamespace namespace) {
+    List<String> readTableNames(AdbcNamespace namespace) {
         if (AdbcDorisMetadata.isDorisSource(client, dialect)) {
             return client.withConnection(connection -> AdbcDorisMetadata.readTableNames(connection, namespace));
         }
@@ -265,7 +265,7 @@ public class AdbcConnectorMetadata implements ConnectorMetadata {
      * integer type codes, not Arrow types, so it would answer with a different type system than the one BE
      * reads the data in.
      */
-    private Schema fetchArrowSchema(AdbcTableHandle handle) {
+    Schema fetchArrowSchema(AdbcTableHandle handle) {
         return client.withConnection(connection -> {
             if (schemaStrategy.get() == AdbcSchemaStrategy.Kind.EXECUTE_SCHEMA) {
                 return executeSchema(connection, handle);

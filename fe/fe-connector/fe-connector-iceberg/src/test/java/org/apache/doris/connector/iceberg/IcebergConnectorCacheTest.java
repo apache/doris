@@ -306,8 +306,8 @@ public class IcebergConnectorCacheTest {
     }
 
     @Test
-    public void nonPositiveTableTtlKeepsConnectorLoadsLiveWithAndWithoutQuota() throws Exception {
-        for (String ttl : new String[] {"-1", "0"}) {
+    public void zeroTableTtlKeepsConnectorLoadsLiveWithAndWithoutQuota() throws Exception {
+        for (String ttl : new String[] {"0"}) {
             for (String quotaKey : new String[] {"", "meta.cache.max-weight",
                     "meta.cache.iceberg.table.max-weight"}) {
                 Map<String, String> properties = props(IcebergConnector.TABLE_CACHE_TTL_SECOND, ttl);
@@ -339,13 +339,15 @@ public class IcebergConnectorCacheTest {
     }
 
     @Test
-    public void independentPartitionTtlKeepsItsNoExpirationSemantics() throws Exception {
-        Map<String, String> properties = props(IcebergConnector.TABLE_CACHE_TTL_SECOND, "-1");
-        properties.put("meta.cache.iceberg.partition.ttl-second", "-1");
-        try (IcebergConnector connector =
-                new IcebergConnector(properties, new RecordingConnectorContext())) {
-            Assertions.assertFalse(connector.tableCacheForTest().isEnabled());
+    public void noExpirationTableTtlKeepsEveryTableCacheOnLikeThePartitionTtl() throws Exception {
+        // -1 means no expiration on the table knob too, as on the partition entry and every meta.cache ttl-second.
+        // The partition entry inherits it when it has no TTL of its own. MUTATION: folding the table knob's -1 into
+        // "disabled" -> table / partition caches off and the schema read live -> red.
+        try (IcebergConnector connector = new IcebergConnector(
+                props(IcebergConnector.TABLE_CACHE_TTL_SECOND, "-1"), new RecordingConnectorContext())) {
+            Assertions.assertTrue(connector.tableCacheForTest().isEnabled());
             Assertions.assertTrue(connector.partitionCacheForTest().isEnabled());
+            Assertions.assertEquals(OptionalLong.of(-1L), connector.schemaCacheTtlSecondOverride());
         }
     }
 

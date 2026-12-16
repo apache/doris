@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
 
@@ -97,7 +98,7 @@ public final class ScopedMetaCacheRegistry implements AutoCloseable {
             MetaCacheSizeEstimator<K, V> sizeEstimator,
             MetaCacheBudgetManager.EntryBudget entryBudget) {
         return createCacheWithMetaRemovalListener(name, cacheSpec, removalListener, discardListener,
-                refreshAfterWrite, refreshExecutor, sizeEstimator, entryBudget, value -> true, null);
+                refreshAfterWrite, refreshExecutor, sizeEstimator, entryBudget, value -> true, null, null, null);
     }
 
     <K, V> ScopedMetaCache<K, V> createCacheWithMetaRemovalListener(
@@ -106,14 +107,14 @@ public final class ScopedMetaCacheRegistry implements AutoCloseable {
             Duration refreshAfterWrite, Executor refreshExecutor,
             MetaCacheSizeEstimator<K, V> sizeEstimator,
             MetaCacheBudgetManager.EntryBudget entryBudget, Predicate<V> retentionPredicate,
-            ToLongFunction<V> accessTtlSeconds) {
+            ToLongFunction<V> accessTtlSeconds, Function<K, V> refreshLoader, Duration expireAfterWrite) {
         RemovalListener<K, V> caffeineListener = removalListener == null ? null
                 : (key, value, cause) -> removalListener.onRemoval(
                         key, value, MetaCacheRemovalReason.valueOf(cause.name()));
         return createCacheWithRemovalListener(
                 name, cacheSpec, null, caffeineListener, discardListener,
                 refreshAfterWrite, refreshExecutor, NO_OP, NO_OP, NO_OP,
-                sizeEstimator, entryBudget, retentionPredicate, accessTtlSeconds);
+                sizeEstimator, entryBudget, retentionPredicate, accessTtlSeconds, refreshLoader, expireAfterWrite);
     }
 
     <K, V> ScopedMetaCache<K, V> createCache(
@@ -174,7 +175,7 @@ public final class ScopedMetaCacheRegistry implements AutoCloseable {
             MetaCacheBudgetManager.EntryBudget entryBudget) {
         return createCacheWithRemovalListener(name, cacheSpec, ticker, removalListener, discardListener,
                 refreshAfterWrite, refreshExecutor, afterLoadElection, afterBulkStage,
-                afterRefreshRegistration, sizeEstimator, entryBudget, value -> true, null);
+                afterRefreshRegistration, sizeEstimator, entryBudget, value -> true, null, null, null);
     }
 
     private <K, V> ScopedMetaCache<K, V> createCacheWithRemovalListener(
@@ -183,7 +184,7 @@ public final class ScopedMetaCacheRegistry implements AutoCloseable {
             Runnable afterLoadElection, Runnable afterBulkStage, Runnable afterRefreshRegistration,
             MetaCacheSizeEstimator<K, V> sizeEstimator,
             MetaCacheBudgetManager.EntryBudget entryBudget, Predicate<V> retentionPredicate,
-            ToLongFunction<V> accessTtlSeconds) {
+            ToLongFunction<V> accessTtlSeconds, Function<K, V> refreshLoader, Duration expireAfterWrite) {
         checkOpen();
         ScopedMetaCache<K, V> cache = new ScopedMetaCache<>(
                 this,
@@ -199,7 +200,7 @@ public final class ScopedMetaCacheRegistry implements AutoCloseable {
                 afterRefreshRegistration,
                 sizeEstimator,
                 entryBudget,
-                retentionPredicate, accessTtlSeconds);
+                retentionPredicate, accessTtlSeconds, refreshLoader, expireAfterWrite);
         caches.add(cache);
         if (closed.get()) {
             caches.remove(cache);

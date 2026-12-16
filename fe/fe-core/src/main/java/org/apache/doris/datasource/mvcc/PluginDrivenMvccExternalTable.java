@@ -767,17 +767,15 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * The LATEST (non-pinned) schema. For a no-cache catalog (the connector's {@code schemaCacheTtlSecondOverride}
-     * is {@code <= 0}, e.g. {@code meta.cache.paimon.table.ttl-second=0}) the schema is read FRESH via
-     * {@link #initSchema()}, bypassing the generic name-keyed schema cache.
+     * is {@code 0}) the schema is read FRESH via {@link #initSchema()}, bypassing the generic name-keyed schema
+     * cache.
      *
      * <p>Why bypass rather than rely on the cache TTL: the SPI routes the latest schema through the generic
-     * {@code DefaultExternalMetaCache} schema entry keyed by table NAME only (no schemaId, unlike master's
-     * {@code PaimonSchemaCacheKey(nameMapping, schemaId)}), and that entry's TTL spec is frozen at first build
-     * ({@code ExternalCatalogMetaCache.initCatalog} computeIfAbsent), so a {@code ttl-second=0} cannot reliably
-     * bust it after an external schema change. Reading fresh restores master's single-knob semantics
-     * ({@code meta.cache.paimon.table.ttl-second=0} -> always-fresh schema) and is cheap at ttl=0 by definition;
-     * {@code initSchema()} reloads via the connector's live {@code catalog.getTable} (master parity). The cached
-     * catalog (override absent or {@code > 0}) keeps the cached path; {@code REFRESH TABLE} still busts it.
+     * {@code DefaultExternalMetaCache} schema entry keyed by table NAME only (no schema id), and that entry's TTL
+     * spec is frozen at first build ({@code ExternalCatalogMetaCache.initCatalog} computeIfAbsent), so a
+     * {@code ttl-second=0} cannot reliably bust it after an external schema change. Reading fresh is cheap at
+     * ttl=0 by definition; {@code initSchema()} reloads through the connector. A catalog whose override is absent,
+     * {@code -1} or positive keeps the cached path; {@code REFRESH TABLE} still busts it.
      */
     protected Optional<SchemaCacheValue> getLatestSchemaCacheValue() {
         Connector localConnector = ((PluginDrivenExternalCatalog) catalog).getConnector();
@@ -797,16 +795,15 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * Whether the connector disables its schema cache (its {@code schemaCacheTtlSecondOverride()} is present
-     * and {@code <= 0} — the no-cache catalog, {@code meta.cache.paimon.table.ttl-second=0}). Such a catalog
-     * must serve a FRESH schema on every read, restoring master's single-knob semantics. A null/empty/positive
-     * override keeps the cached path.
+     * and {@code 0} — the no-cache catalog). Such a catalog must serve a FRESH schema on every read. A
+     * null/empty/positive override, or {@code -1} (no expiration), keeps the cached path.
      */
     static boolean schemaCacheDisabled(Connector connector) {
         if (connector == null) {
             return false;
         }
         OptionalLong override = connector.schemaCacheTtlSecondOverride();
-        return override != null && override.isPresent() && override.getAsLong() <= 0;
+        return override != null && override.isPresent() && override.getAsLong() == 0;
     }
 
     // ──────────────────── partition view (snapshot-aware) ────────────────────
