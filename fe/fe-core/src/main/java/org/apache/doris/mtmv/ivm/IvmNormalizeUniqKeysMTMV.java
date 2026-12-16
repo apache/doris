@@ -463,11 +463,12 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 ? identityKeysByNode.get(newChild) : null;
         List<Slot> projectKeys = ImmutableList.of();
         List<NamedExpression> finalOutputs = baseOutputs;
+        boolean unwrapSinkCast = isSinkAdapterProject(baseOutputs);
         if (childKeys != null && !childKeys.isEmpty()) {
             List<NamedExpression> extendedOutputs = new ArrayList<>(baseOutputs);
             List<Slot> survivingKeys = new ArrayList<>();
             for (Slot keySlot : childKeys) {
-                NamedExpression projected = findProjectedKey(baseOutputs, keySlot);
+                NamedExpression projected = findProjectedKey(baseOutputs, keySlot, unwrapSinkCast);
                 if (projected != null) {
                     survivingKeys.add(projected.toSlot());
                 } else if (IvmUtil.isIvmHiddenColumn(keySlot.getName())) {
@@ -501,13 +502,26 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         return result;
     }
 
+    private boolean isSinkAdapterProject(List<NamedExpression> outputs) {
+        return ivmRewriteContext != null && ivmRewriteContext.getMtmv() != null
+                && outputs.stream().anyMatch(o -> IvmUtil.isCommonHiddenSlot(o.getName()));
+    }
+
     private NamedExpression findProjectedKey(List<NamedExpression> outputs, Slot keySlot) {
+        return findProjectedKey(outputs, keySlot, false);
+    }
+
+    private NamedExpression findProjectedKey(List<NamedExpression> outputs, Slot keySlot, boolean unwrapSinkCast) {
         for (NamedExpression output : outputs) {
             if (output instanceof Slot && output.getExprId().equals(keySlot.getExprId())) {
                 return output;
             }
-            if (output instanceof Alias && ((Alias) output).child().equals(keySlot)) {
-                return output;
+            if (output instanceof Alias) {
+                Expression child = ((Alias) output).child();
+                if (child.equals(keySlot)
+                        || (unwrapSinkCast && child instanceof Cast && ((Cast) child).child().equals(keySlot))) {
+                    return output;
+                }
             }
         }
         return null;
@@ -1255,7 +1269,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // name for an unnamed aggregate (COUNT(*) becomes __count_0), while for a clamped key column it
         // renames the state to a project-local name and rebuilds the MV column by coercion, in which case
         // the MV's visible column carries the state.
-        NamedExpression projected = findProjectedKey(outputs, stateSlot);
+        NamedExpression projected = findProjectedKey(outputs, stateSlot, isSinkAdapterProject(outputs));
         return projected != null && mtmv.getColumn(projected.getName()) != null
                 ? projected.toSlot() : null;
     }
@@ -1379,7 +1393,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
-            return new Alias(alias.getExprId(), ImmutableList.of(ivmHiddenSlot), alias.getName(),
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
+            return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
                     alias.getQualifier(), alias.isNameFromChild());
         }
         throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,

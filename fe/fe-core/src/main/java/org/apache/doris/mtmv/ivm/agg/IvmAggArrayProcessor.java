@@ -24,6 +24,8 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExceptAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import java.util.Map;
 
@@ -65,8 +67,10 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
     @Override
     public void appendApplyExpressions(IvmAggTarget target, IvmAggApplyContext applyContext) {
         IvmAggExpressionBuilder ctx = applyContext.expressions();
-        Slot oldArray = applyContext.rawMvSlot(target.getValueStateColumnName());
-        Expression empty = ctx.emptyArrayLiteral(target.getVisibleSlot().getDataType());
+        DataType targetType = target.getVisibleSlot().getDataType();
+        Expression oldArray = TypeCoercionUtils.castIfNotSameType(
+                applyContext.rawMvSlot(target.getValueStateColumnName()), targetType);
+        Expression empty = ctx.emptyArrayLiteral(targetType);
         // The old MV side is genuinely NULL for groups that appear only in the delta (new groups).
         // The ins/del transient columns can never be NULL -- every delta group holds at least one
         // change row, and array_agg/collect_list yield an empty array (not NULL) for zero kept

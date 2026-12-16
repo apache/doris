@@ -45,12 +45,14 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
@@ -89,6 +91,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -293,7 +297,7 @@ class IvmNormalizeUniqKeysMTMVTest {
 
     @Test
     void testProjectReplacesRowIdPlaceholderAndKeepsExprId() {
-        Alias placeholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        Alias placeholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
         ExprId placeholderExprId = placeholder.getExprId();
         Slot slot = scan.getOutput().get(0);
         LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(placeholder, slot), scan);
@@ -315,7 +319,7 @@ class IvmNormalizeUniqKeysMTMVTest {
         // Simulate what BindSink produces for an incremental MTMV full-refresh:
         // a project child with user columns + a NULL placeholder for the IVM row-id at the end.
         Slot k1Slot = scan.getOutput().get(0);
-        Alias rowIdPlaceholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        Alias rowIdPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
         ExprId placeholderExprId = rowIdPlaceholder.getExprId();
         LogicalProject<Plan> projectWithPlaceholder = new LogicalProject<>(
                 ImmutableList.of(k1Slot, rowIdPlaceholder), scan);
@@ -1843,5 +1847,58 @@ class IvmNormalizeUniqKeysMTMVTest {
                 baseMeta.getSchemaVersion(), baseMeta.getSchemaHash(),
                 baseMeta.getShortKeyColumnCount(), baseMeta.getStorageType(), baseMeta.getKeysType());
         table.rebuildFullSchema();
+    }
+
+    @Test
+    void testRewriteIvmHiddenPlaceholderCoercesLegacyDateTimeType() {
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, "0", ""),
+                new Column("v", Type.INT, false, AggregateType.NONE, "0", ""),
+                new Column("dtv1", Type.DATETIME, false, AggregateType.NONE, true, null, ""));
+        Database database = new Database(1L, "test_db");
+        HashDistributionInfo distributionInfo = new HashDistributionInfo(1, ImmutableList.of(columns.get(0)));
+        OlapTable table = new OlapTable(500L, "t_dtv1", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), distributionInfo) {
+            @Override
+            public Database getDatabase() {
+                return database;
+            }
+        };
+        table.setIndexMeta(-1, "t_dtv1", table.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        table.setQualifiedDbName("test_db");
+        enableChangelog(table);
+
+        LogicalOlapScan dtv1Scan = new LogicalOlapScan(
+                StatementScopeIdGenerator.newRelationId(),
+                table, ImmutableList.of("test_db"));
+        Slot vSlot = dtv1Scan.getOutput().get(1);
+        Slot dtv1Slot = dtv1Scan.getOutput().get(2);
+        Alias sumV = new Alias(new Sum(vSlot), "s");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(dtv1Slot), ImmutableList.of(dtv1Slot, sumV), true, Optional.empty(), dtv1Scan);
+
+        Alias rowIdPlaceholder = new Alias(new NullLiteral(DateTimeV2Type.SYSTEM_DEFAULT), Column.IVM_ROW_ID_COL);
+        Alias dtv1Cast = new Alias(new Cast(dtv1Slot, DateTimeV2Type.SYSTEM_DEFAULT), "dtv1");
+        Alias sumAlias = new Alias(sumV.toSlot(), "s");
+        Alias countPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_AGG_COUNT_COL);
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> sinkAdapter = new LogicalProject<>(
+                ImmutableList.of(rowIdPlaceholder, dtv1Cast, sumAlias, countPlaceholder), agg);
+
+        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(sinkAdapter);
+        cascadesContext.getStatementContext().setIvmRewriteContext(
+                Optional.of(IvmRewriteContext.create("mv_dtv1")));
+        JobContext jobContext = new JobContext(cascadesContext, PhysicalProperties.ANY);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(sinkAdapter, jobContext);
+
+        LogicalProject<?> topProject = Assertions.assertInstanceOf(LogicalProject.class, normalized);
+        Alias rewrittenRowId = (Alias) topProject.getProjects().stream()
+                .filter(p -> Column.IVM_ROW_ID_COL.equals(p.getName()))
+                .findFirst()
+                .orElseThrow(AssertionError::new);
+        Assertions.assertEquals(rowIdPlaceholder.getExprId(), rewrittenRowId.getExprId());
+        Assertions.assertInstanceOf(Cast.class, rewrittenRowId.child());
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, rewrittenRowId.getDataType());
     }
 }

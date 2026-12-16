@@ -274,8 +274,11 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
 
         ArrayType valuesType = (ArrayType) stateSlot.getDataType();
         DataType valueType = valueTypeOf(valuesType);
-        Expression oldValues = nonNullArray(applyContext.rawMvSlot(stateSlot.getName()), valuesType);
-        Expression oldBound = applyContext.rawMvSlot(boundSlot.getName());
+        Expression oldValues = nonNullArray(
+                TypeCoercionUtils.castIfNotSameType(applyContext.rawMvSlot(stateSlot.getName()), valuesType),
+                valuesType);
+        Expression oldBound = TypeCoercionUtils.castIfNotSameType(
+                applyContext.rawMvSlot(boundSlot.getName()), valueType);
         Expression oldCount = ctx.zeroIfNull(applyContext.rawMvSlot(countSlot.getName()));
         Expression deltaCount = applyContext.deltaStateValue(target, IvmAggStateKey.COUNT);
         Expression newCount = applyContext.buildNewHiddenCount(target);

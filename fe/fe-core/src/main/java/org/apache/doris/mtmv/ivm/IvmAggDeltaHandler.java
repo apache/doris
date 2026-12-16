@@ -52,6 +52,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -436,12 +437,14 @@ class IvmAggDeltaHandler {
                 if (deltaKey == null) {
                     continue;
                 }
-                conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
+                conjuncts.add(new NullSafeEqual(mvKey,
+                        TypeCoercionUtils.castIfNotSameType(deltaKey, mvKey.getDataType())));
             }
         }
         // Row-id may be NULL (single key used directly as largeint), so match with null-safe
         // equality: a NULL row-id matches the MV row of the NULL-key group.
-        conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
+        conjuncts.add(new NullSafeEqual(mvRowId,
+                TypeCoercionUtils.castIfNotSameType(delta.rowIdSlot, mvRowId.getDataType())));
         return conjuncts.build();
     }
 
