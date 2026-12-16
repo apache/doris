@@ -30,12 +30,15 @@
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/mock_operator.h"
 #include "exec/operator/operator_helper.h"
+#include "exec/operator/spill_sort_test_helper.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exec/sort/sorter.h"
+#include "exec/spill/spill_file_reader.h"
+#include "exec/spill/spill_file_writer.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_slot_ref.h"
@@ -676,6 +679,59 @@ TEST_P(ExchangeRuntimeFilterTypeTest, SkipsBlocksWithMatchingBitByDefault) {
     auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
     ASSERT_NE(skipped, nullptr);
     EXPECT_EQ(skipped->value(), 3);
+}
+
+static void spill_and_restore_sorted_block(Block& sorted, Block& restored) {
+    SpillSortTestHelper spill;
+    spill.SetUp();
+    Defer teardown([&] { spill.TearDown(); });
+    auto* mgr = ExecEnv::GetInstance()->spill_file_mgr();
+    SpillFileSPtr file;
+    ASSERT_TRUE(mgr->create_spill_file("test_query/rf_full_sort", file).ok());
+    Defer cleanup([&] { mgr->delete_spill_file(file); });
+    SpillFileWriterSPtr writer;
+    ASSERT_TRUE(file->create_writer(spill.runtime_state.get(), spill.operator_profile.get(), writer)
+                        .ok());
+    ASSERT_TRUE(writer->write_block(spill.runtime_state.get(), sorted).ok());
+    ASSERT_TRUE(writer->close().ok());
+    auto reader = file->create_reader(spill.runtime_state.get(), spill.operator_profile.get());
+    ASSERT_TRUE(reader->open().ok());
+    bool eos = false;
+    ASSERT_TRUE(reader->read(&restored, &eos).ok());
+    EXPECT_FALSE(eos);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, SpilledFullSortKeepsAppliedFilters) {
+    auto* state = _runtime_states[0].get();
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, true, true));
+    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
+    ASSERT_NO_FATAL_FAILURE(publish_filter({1, 2}));
+    ASSERT_TRUE(_local_state->open(state).ok());
+    auto sorter = FullSorter::create_unique(
+            _local_state->ordering_expr_ctxs, -1, 0, &_pool, _op->_is_asc_order, _op->_nulls_first,
+            _op->operator_row_desc_before_projection(), state, nullptr);
+    sorter->init_profile(&_profile);
+    auto input = ColumnHelper::create_block<DataTypeInt64>({20, 10}, {2, 1});
+    input.set_applied_runtime_filters({1});
+    ASSERT_TRUE(sorter->append_block(&input).ok());
+    ASSERT_TRUE(sorter->prepare_for_read(true).ok());
+    Block sorted;
+    bool eos = false;
+    ASSERT_TRUE(sorter->merge_sort_read_for_spill(state, &sorted, state->batch_size(), &eos).ok());
+    ASSERT_EQ(sorted.rows(), 2);
+    Block restored;
+    ASSERT_NO_FATAL_FAILURE(spill_and_restore_sorted_block(sorted, restored));
+    ASSERT_EQ(restored.applied_runtime_filters().bits, 1);
+    _local_state->stream_recvr->add_block(&restored, 0, true);
+    _local_state->stream_recvr->remove_sender(0, 0, Status::OK());
+    Block output;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    EXPECT_EQ(output.rows(), 2);
+    ASSERT_TRUE(_local_state->close(state).ok());
+    auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
+    ASSERT_NE(skipped, nullptr);
+    EXPECT_EQ(skipped->value(), 2);
 }
 
 TEST_F(ExchangeRuntimeFilterTest, FullSortAndMergingExchangeKeepCommonFilters) {
