@@ -32,6 +32,7 @@
 #include "common/status.h"
 #include "core/block/block.h"
 #include "exec/operator/exchange_source_operator.h"
+#include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/rec_cte_source_operator.h"
 #include "exec/operator/scan_operator.h"
@@ -226,6 +227,14 @@ Status PipelineTask::_extract_dependencies() {
         } else {
             RETURN_IF_ERROR(exchange_state->init_runtime_filters(_state, prerequisites));
             rf_dependencies = &exchange_state->runtime_filter_dependencies();
+        }
+        // An empty join can finish this probe before any source filter arrives.
+        for (const auto& op : _operators) {
+            if (op->is_hash_join_probe()) {
+                _state->get_local_state(op->operator_id())
+                        ->cast<HashJoinProbeLocalState>()
+                        .register_probe_rf_dependencies(*rf_dependencies);
+            }
         }
         _execution_dependencies.insert(_execution_dependencies.end(), rf_dependencies->begin(),
                                        rf_dependencies->end());

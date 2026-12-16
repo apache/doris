@@ -56,6 +56,12 @@ public:
     Status open(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
 
+    void register_probe_rf_dependencies(const std::vector<DependencySPtr>& filters) {
+        auto& channels = _shared_state->probe_rf_dependencies;
+        auto& dependencies = channels[channels.size() == 1 ? 0 : _task_idx];
+        dependencies.assign(filters.begin(), filters.end());
+    }
+
     void prepare_for_next();
     Status filter_data_and_build_output(RuntimeState* state, Block* output_block, bool* eos,
                                         Block* temp_block, bool check_rows_count = true);

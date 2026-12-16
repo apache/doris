@@ -53,6 +53,7 @@ public:
     [[nodiscard]] virtual std::string name() const { return _name; }
     virtual std::string debug_string(int indentation_level = 0);
     bool ready() const { return _ready; }
+    bool always_ready() const { return _always_ready; }
     virtual bool must_finish_after_downstream_closes() const { return false; }
 
     [[nodiscard]] int64_t watcher_elapse_time() {
@@ -147,6 +148,7 @@ public:
     }
 
     bool ready_to_check_timeout();
+    bool wait_bypassed() const { return _parent->always_ready(); }
 
     bool force_wait_timeout() { return _force_wait_timeout; }
 
