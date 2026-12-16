@@ -123,8 +123,12 @@ void VExplodeTableFunction::process_close() {
 }
 
 void VExplodeTableFunction::get_same_many_values(MutableColumnPtr& column, int length) {
+    if (current_empty()) {
+        column->insert_many_defaults(length);
+        return;
+    }
     size_t pos = _array_offset + _cur_offset;
-    if (current_empty() || (_detail.nested_nullmap_data && _detail.nested_nullmap_data[pos])) {
+    if (_detail.nested_nullmap_data && _detail.nested_nullmap_data[pos]) {
         column->insert_many_defaults(length);
     } else {
         if (_is_nullable) {
@@ -142,11 +146,11 @@ void VExplodeTableFunction::get_same_many_values(MutableColumnPtr& column, int l
 
 int VExplodeTableFunction::get_value(MutableColumnPtr& column, int max_step) {
     max_step = std::min(max_step, (int)(_cur_size - _cur_offset));
-    size_t pos = _array_offset + _cur_offset;
     if (current_empty()) {
         column->insert_default();
         max_step = 1;
     } else {
+        size_t pos = _array_offset + _cur_offset;
         if (_is_nullable) {
             auto* nullable_column = assert_cast<ColumnNullable*>(column.get());
             auto nested_column = nullable_column->get_nested_column_ptr();

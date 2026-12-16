@@ -212,8 +212,8 @@ public:
     }
 
 private:
-    UInt32 scale;
-    typename PrimitiveTypeTraits<TResult>::CppType multiplier;
+    UInt32 scale = 0;
+    typename PrimitiveTypeTraits<TResult>::CppType multiplier {};
 };
 
 } // namespace doris

@@ -21,9 +21,11 @@
 #include <utility>
 #include <vector>
 
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/types.h"
+#include "exprs/aggregate/aggregate_function_product.h"
 #include "exprs/function/function_test_util.h"
 #include "testutil/any_type.h"
 
@@ -388,6 +390,65 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductNullable) {
             func_name, data_set, PrimitiveType::TYPE_FLOAT, PrimitiveType::TYPE_FLOAT, true));
     static_cast<void>(check_function_array_wrapper<DataTypeFloat64, DataTypeFloat64>(
             func_name, data_set, PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_DOUBLE, true));
+}
+
+TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
+    Arena arena;
+
+    {
+        AggregateFunctionProduct<TYPE_INT, TYPE_INT, AggregateFunctionProductData<TYPE_INT>> fn(
+                {std::make_shared<DataTypeInt32>()});
+        AggregateFunctionGuard state1(&fn);
+        AggregateFunctionGuard state2(&fn);
+        fn.reset(state1.data());
+        fn.reset(state2.data());
+
+        auto col1 = ColumnInt32::create();
+        col1->insert_value(2);
+        col1->insert_value(3);
+        const IColumn* cols1[] = {col1.get()};
+        fn.add(state1.data(), cols1, 0, arena);
+        fn.add(state1.data(), cols1, 1, arena);
+
+        auto col2 = ColumnInt32::create();
+        col2->insert_value(4);
+        const IColumn* cols2[] = {col2.get()};
+        fn.add(state2.data(), cols2, 0, arena);
+
+        fn.merge(state1.data(), state2.data(), arena);
+        auto out = ColumnInt32::create();
+        fn.insert_result_into(state1.data(), *out);
+        ASSERT_EQ(out->size(), 1u);
+        EXPECT_EQ(out->get_data()[0], 24);
+    }
+
+    {
+        AggregateFunctionProduct<TYPE_DECIMAL128I, TYPE_DECIMAL128I,
+                                 AggregateFunctionProductData<TYPE_DECIMAL128I>>
+                dec_fn({std::make_shared<DataTypeDecimal128>(10, 2)});
+        AggregateFunctionGuard dec_state1(&dec_fn);
+        AggregateFunctionGuard dec_state2(&dec_fn);
+        dec_fn.reset(dec_state1.data());
+        dec_fn.reset(dec_state2.data());
+
+        auto dec_col1 = ColumnDecimal128V3::create(0, 2);
+        dec_col1->insert_value(Decimal128V3::from_int_frac(2, 0, 2));
+        dec_col1->insert_value(Decimal128V3::from_int_frac(3, 0, 2));
+        const IColumn* dec_cols1[] = {dec_col1.get()};
+        dec_fn.add(dec_state1.data(), dec_cols1, 0, arena);
+        dec_fn.add(dec_state1.data(), dec_cols1, 1, arena);
+
+        auto dec_col2 = ColumnDecimal128V3::create(0, 2);
+        dec_col2->insert_value(Decimal128V3::from_int_frac(4, 0, 2));
+        const IColumn* dec_cols2[] = {dec_col2.get()};
+        dec_fn.add(dec_state2.data(), dec_cols2, 0, arena);
+
+        dec_fn.merge(dec_state1.data(), dec_state2.data(), arena);
+        auto dec_out = ColumnDecimal128V3::create(0, 2);
+        dec_fn.insert_result_into(dec_state1.data(), *dec_out);
+        ASSERT_EQ(dec_out->size(), 1u);
+        EXPECT_EQ(dec_out->get_data()[0].value, 2400);
+    }
 }
 
 } // namespace doris

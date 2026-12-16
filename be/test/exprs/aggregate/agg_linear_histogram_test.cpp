@@ -19,6 +19,8 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <cstring>
+
 #include "core/arena.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h"
@@ -362,6 +364,52 @@ TEST_F(AggLinearHistogramTest, test_with_data) {
     test_agg_linear_histogram<DataTypeDecimal64>(5, 0.5, 0.25);
     test_agg_linear_histogram<DataTypeDecimal128>(5, 0.5, 0.25);
     test_agg_linear_histogram<DataTypeDecimal256>(5, 0.5, 0.25);
+}
+
+TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
+    DataTypes data_types = {std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeFloat64>()};
+    AggregateFunctionSimpleFactory factory = AggregateFunctionSimpleFactory::instance();
+    auto agg_function =
+            factory.get("linear_histogram", data_types, nullptr, false, -1, {.column_names = {""}});
+    ASSERT_NE(agg_function, nullptr);
+
+    std::unique_ptr<char[]> memory(new char[agg_function->size_of_data()]);
+    AggregateDataPtr place = memory.get();
+    std::memset(place, 0xAA, agg_function->size_of_data());
+    agg_function->create(place);
+
+    auto assert_zero_serialized = [&](AggregateDataPtr state) {
+        ColumnString buf;
+        VectorBufferWriter buf_writer(buf);
+        agg_function->serialize(state, buf_writer);
+        buf_writer.commit();
+
+        VectorBufferReader buf_reader(buf.get_data_at(0));
+        double offset = 1.0;
+        double interval = 1.0;
+        double lower = 1.0;
+        double upper = 1.0;
+        size_t bucket_size = 1;
+        buf_reader.read_binary(offset);
+        buf_reader.read_binary(interval);
+        buf_reader.read_binary(lower);
+        buf_reader.read_binary(upper);
+        buf_reader.read_binary(bucket_size);
+
+        EXPECT_EQ(offset, 0.0);
+        EXPECT_EQ(interval, 0.0);
+        EXPECT_EQ(lower, 0.0);
+        EXPECT_EQ(upper, 0.0);
+        EXPECT_EQ(bucket_size, 0u);
+    };
+
+    assert_zero_serialized(place);
+
+    agg_linear_histogram_add_elements<DataTypeInt32>(agg_function, place, 1, 10, 0);
+    agg_function->reset(place);
+    assert_zero_serialized(place);
+
+    agg_function->destroy(place);
 }
 
 } // namespace doris

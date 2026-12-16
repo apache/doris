@@ -58,7 +58,7 @@ public:
 private:
     ColumnPtr _collection_column;
     ColumnMapExecutionData _map_detail;
-    size_t _collection_offset; // start offset of array[row_idx]
+    size_t _collection_offset = 0; // start offset of array[row_idx]
 };
 
 } // namespace doris

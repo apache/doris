@@ -53,7 +53,7 @@ private:
     Status _process_init_variant(Block* block, int value_column_idx);
     ColumnPtr _array_column;
     ColumnArrayExecutionData _detail;
-    size_t _array_offset; // start offset of array[row_idx]
+    size_t _array_offset = 0; // start offset of array[row_idx]
 };
 
 } // namespace doris
