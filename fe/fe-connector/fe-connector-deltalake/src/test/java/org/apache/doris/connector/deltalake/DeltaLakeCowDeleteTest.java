@@ -205,6 +205,38 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
                 receipt.verify(runtime.engine, 3, "other", DeltaKernelCompat.tableId(base)).verdict());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reclaimsOnlyUnreferencedRewriteOutputsAfterRetention(boolean expireCheckpointCommit) throws Exception {
+        fixture("p", true);
+        base.writeCheckpoint(runtime.engine);
+        var retained = change(1);
+        String relative = retained.getFilePath().substring(base.getPath().length() + 1);
+        log(2, Map.of("cdc", Map.of("path", relative, "size", retained.getFileSize(),
+                "partitionValues", Map.of("p", "p"), "dataChange", false)));
+        log(3, Map.of("commitInfo", Map.of("txnId", "after-cdc")));
+        if (expireCheckpointCommit) {
+            latest().writeCheckpoint(runtime.engine);
+        }
+        Files.delete(version(0));
+        if (expireCheckpointCommit) {
+            Files.delete(version(1));
+        }
+        base = latest();
+        Assertions.assertEquals(3, base.getVersion());
+        var data = survivor(2);
+        var orphan = change(3);
+        var txn = transaction(base);
+        txn.addCommitData(serialize(retained));
+        txn.addCommitData(serialize(data));
+        txn.addCommitData(serialize(orphan));
+        txn.rollback();
+        Assertions.assertTrue(Files.isRegularFile(table.resolve(relative)));
+        Assertions.assertFalse(Files.exists(table.resolve(dir + name(QUERY, 2))));
+        Assertions.assertFalse(Files.exists(table.resolve("_change_data/" + dir + name(QUERY, 3)
+                .replace("part-", "cdc-"))));
+    }
+
     @Test
     void historicalCdcReferencesSurviveRollbackEvenWithoutOrdinaryDataActions() throws Exception {
         fixture("p", true);

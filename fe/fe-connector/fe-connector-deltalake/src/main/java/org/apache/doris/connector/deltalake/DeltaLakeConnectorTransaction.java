@@ -60,6 +60,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -615,13 +616,22 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private Snapshot verifyTableIdentity() throws IOException {
         checkRegistration();
-        Snapshot latest = managed() ? table.reference().load(storage.engine(), runtime.resolver,
-                table.getDatabase(), table.getTable(), java.util.Optional.empty())
-                : TableManager.loadSnapshot(base.getPath()).build(storage.engine());
-        if (!DeltaKernelCompat.tableId(base).equals(DeltaKernelCompat.tableId(latest))) {
+        return loadSameTable(Optional.empty());
+    }
+
+    private Snapshot loadSameTable(Optional<Long> version) throws IOException {
+        Snapshot snapshot;
+        if (managed()) {
+            snapshot = table.reference().load(storage.engine(), runtime.resolver,
+                    table.getDatabase(), table.getTable(), version);
+        } else {
+            var builder = TableManager.loadSnapshot(base.getPath());
+            snapshot = version.map(builder::atVersion).orElse(builder).build(storage.engine());
+        }
+        if (!DeltaKernelCompat.tableId(base).equals(DeltaKernelCompat.tableId(snapshot))) {
             throw new IOException("The Delta table was replaced during " + operationName() + ": " + base.getPath());
         }
-        return latest;
+        return snapshot;
     }
 
     private void checkPhysicalLocation(String path, Set<Path> checkedDirectories) throws IOException {
@@ -766,10 +776,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     DeltaKernelCompat.excludeReferencedFiles(storage.engine(), latest, unreferenced);
                 }
                 if (deleteReports != null && !unreferenced.isEmpty()) {
-                    // A shared DV can disappear from the current snapshot and still be needed
-                    // for time travel. Gaps in the retained history must preserve the files.
-                    DeltaKernelCompat.excludeHistoricalFiles(storage.engine(), base.getPath(),
-                            commitRange(0, latest.getVersion()), latest.getVersion(), unreferenced);
+                    excludeRetainedDeleteFiles(latest, unreferenced);
                 }
                 Set<Path> checkedDirectories = new HashSet<>();
                 for (URI candidate : unreferenced) {
@@ -787,6 +794,32 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             });
         } catch (RuntimeException e) {
             LOG.warn("Could not reclaim files from aborted {}", operationName(), e);
+        }
+    }
+
+    private void excludeRetainedDeleteFiles(Snapshot latest, Set<URI> candidates) throws IOException {
+        Engine engine = storage.engine();
+        long end = latest.getVersion();
+        long first = DeltaKernelCompat.earliestHistoryVersion(engine, latest)
+                .orElseThrow(() -> new IOException("No retained Delta commits for " + base.getPath()));
+        if (first > end) {
+            throw new IOException("Missing Delta history through version " + end);
+        }
+        if (first > 0) {
+            long anchor = DeltaKernelCompat.earliestRecreatableVersion(engine, latest);
+            // A later checkpoint can hide a gap in the commits since we started writing.
+            // Neither the anchor nor the pinned base may be separated from the first retained JSON.
+            if (anchor > end || first - 1 > anchor || first - 1 > base.getVersion()) {
+                throw new IOException("Incomplete Delta history from version " + first + " for " + base.getPath());
+            }
+            if (anchor != base.getVersion() && anchor != end) {
+                DeltaKernelCompat.excludeReferencedFiles(engine, loadSameTable(Optional.of(anchor)), candidates);
+            }
+        }
+        // CDC and shared DVs can be referenced only by commits older than the write base.
+        if (!candidates.isEmpty()) {
+            DeltaKernelCompat.excludeHistoricalFiles(engine, base.getPath(), commitRange(first, end),
+                    first, end, candidates);
         }
     }
 

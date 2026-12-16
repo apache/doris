@@ -263,7 +263,7 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertFalse(Files.exists(version(3)));
         var candidates = new java.util.HashSet<>(Set.of(vector.toUri()));
         DeltaKernelCompat.excludeHistoricalFiles(runtime.engine, base.getPath(),
-                DeltaKernelCompat.filesystemCommitRange(runtime.engine, base.getPath(), 0, 2), 2, candidates);
+                DeltaKernelCompat.filesystemCommitRange(runtime.engine, base.getPath(), 0, 2), 0, 2, candidates);
         Assertions.assertTrue(candidates.isEmpty());
     }
 
@@ -305,7 +305,7 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void missingCommitAndMissingHistoryDoNotAuthorizeCleanup() throws Exception {
+    void unknownCommitDoesNotAuthorizeCleanup() throws Exception {
         fixture();
         var txn = transaction(withCommitter(base, (engine, actions, metadata) -> {
             throw unknown(metadata.getVersion());
@@ -315,10 +315,117 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(failure.getMessage().contains("state is unknown"));
         txn.rollback();
         Assertions.assertTrue(Files.exists(vector));
+    }
+
+    @Test
+    void missingHistoryWithoutCheckpointDoesNotAuthorizeCleanup() throws Exception {
+        fixture();
         var aborted = transaction(base);
         receive(aborted);
         Files.delete(version(0));
         aborted.rollback();
+        Assertions.assertTrue(Files.exists(vector));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reclaimsAbortedVectorAfterCheckpointRetention(boolean expireCheckpointCommit) throws Exception {
+        fixture();
+        base.writeCheckpoint(runtime.engine);
+        var pinned = latest();
+        Assertions.assertEquals(1L, pinned.getLogSegment().getCheckpointVersionOpt().orElseThrow());
+        log(2, Map.of("commitInfo", Map.of("txnId", "later")));
+        if (expireCheckpointCommit) {
+            // Kernel 4.4.1 needs the JSON at its selected checkpoint to open the latest snapshot.
+            latest().writeCheckpoint(runtime.engine);
+        }
+        Files.delete(version(0));
+        if (expireCheckpointCommit) {
+            Files.delete(version(1));
+        }
+        var reloaded = latest();
+        Assertions.assertEquals(2, reloaded.getVersion());
+        Assertions.assertEquals(expireCheckpointCommit ? 2 : 1,
+                DeltaKernelCompat.earliestHistoryVersion(runtime.engine, reloaded).orElseThrow());
+        var txn = transaction(expireCheckpointCommit ? pinned : reloaded);
+        receive(txn);
+        txn.rollback();
+        Assertions.assertFalse(Files.exists(vector));
+        Assertions.assertEquals(2, latest().getVersion());
+    }
+
+    @Test
+    void missingCheckpointCommitWithoutALoadableHeadRetainsVector() throws Exception {
+        fixture();
+        base.writeCheckpoint(runtime.engine);
+        var txn = transaction(latest());
+        receive(txn);
+        log(2, Map.of("commitInfo", Map.of("txnId", "later")));
+        Files.delete(version(0));
+        Files.delete(version(1));
+        txn.rollback();
+        Assertions.assertTrue(Files.exists(vector));
+    }
+
+    @Test
+    void expiredInterveningCommitDoesNotAuthorizeCleanup() throws Exception {
+        fixture();
+        base.writeCheckpoint(runtime.engine);
+        var txn = transaction(latest());
+        receive(txn);
+        log(2, Map.of("commitInfo", Map.of("txnId", "missing")));
+        log(3, Map.of("commitInfo", Map.of("txnId", "later")));
+        latest().writeCheckpoint(runtime.engine);
+        Files.delete(version(0));
+        Files.delete(version(1));
+        Files.delete(version(2));
+        Assertions.assertEquals(3, latest().getVersion());
+        txn.rollback();
+        Assertions.assertTrue(Files.exists(vector));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "empty", "malformed"})
+    void gapBeforeTheLatestCheckpointDoesNotAuthorizeCleanup(String problem) throws Exception {
+        fixture();
+        base.writeCheckpoint(runtime.engine);
+        log(2, Map.of("commitInfo", Map.of("txnId", "missing")));
+        log(3, Map.of("commitInfo", Map.of("txnId", "later")));
+        latest().writeCheckpoint(runtime.engine);
+        Files.delete(version(0));
+        if ("missing".equals(problem)) {
+            Files.delete(version(2));
+        } else {
+            Files.writeString(version(2), "empty".equals(problem) ? "" : "{");
+        }
+        var reloaded = latest();
+        Assertions.assertEquals(3, reloaded.getVersion());
+        var txn = transaction(reloaded);
+        receive(txn);
+        txn.rollback();
+        Assertions.assertTrue(Files.exists(vector));
+    }
+
+    @Test
+    void historicalFrameBeforeBaseProtectsTheWholeVectorAfterRetention() throws Exception {
+        fixture();
+        base.writeCheckpoint(runtime.engine);
+        var dv = Map.of("storageType", "p", "pathOrInlineDv", vector.toUri().toString(),
+                "sizeInBytes", 36, "offset", 1, "cardinality", 2);
+        log(2, Map.of("add", Map.of("path", "other.parquet", "size", 22, "partitionValues", Map.of(),
+                "modificationTime", 7, "dataChange", true, "stats", STATS, "deletionVector", dv)));
+        log(3, Map.of("remove", Map.of("path", "other.parquet", "deletionTimestamp", 1,
+                "dataChange", true, "deletionVector", dv)));
+        latest().writeCheckpoint(runtime.engine);
+        Files.delete(version(0));
+        var reloaded = latest();
+        // The expired tombstone is absent from the new checkpoint. Only history protects the shared bin.
+        var candidates = new java.util.HashSet<>(Set.of(vector.toUri()));
+        DeltaKernelCompat.excludeReferencedFiles(runtime.engine, reloaded, candidates);
+        Assertions.assertFalse(candidates.isEmpty());
+        var txn = transaction(reloaded);
+        receive(txn);
+        txn.rollback();
         Assertions.assertTrue(Files.exists(vector));
     }
 

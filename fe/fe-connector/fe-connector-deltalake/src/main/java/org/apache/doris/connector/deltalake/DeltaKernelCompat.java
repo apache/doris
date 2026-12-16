@@ -1303,10 +1303,10 @@ final class DeltaKernelCompat {
         }
     }
 
-    static void excludeHistoricalFiles(Engine engine, String path, CommitRange history, long latest,
+    static void excludeHistoricalFiles(Engine engine, String path, CommitRange history, long first, long latest,
             Set<URI> candidates) throws IOException {
         Path table = new Path(path);
-        long expected = 0;
+        long expected = first;
         for (FileStatus file : history.getDeltaFiles()) {
             if (candidates.isEmpty()) {
                 return;
