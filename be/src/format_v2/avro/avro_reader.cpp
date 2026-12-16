@@ -1298,7 +1298,9 @@ Status AvroReader::get_schema(std::vector<ColumnDefinition>* file_schema) const 
 std::unique_ptr<TableColumnMapper> AvroReader::create_column_mapper(
         TableColumnMapperOptions options) const {
     // Avro reads eagerly, but its decoder can skip unselected nested values independently.
-    return std::make_unique<MaterializedColumnMapper>(options, false);
+    // A missing defaulted field needs only its parent STRUCT's null map.
+    return std::make_unique<MaterializedColumnMapper>(options,
+                                                      NestedProjection::CHILDREN_OR_NULL_MAP);
 }
 
 // Range ownership and initialization update the same absolute row-position state.

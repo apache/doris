@@ -699,6 +699,9 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
         field->identifier = Field::create_field<TYPE_STRING>(column_schema.name);
     }
     field->local_id = column_schema.local_id;
+    if (column_schema.can_decode_uuid()) {
+        field->alternate_representation = format::FileValueRepresentation::UUID;
+    }
     field->name = column_schema.name;
     field->decoded_nullable =
             column_schema.type != nullptr
@@ -956,12 +959,6 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
     if (_global_rowid_context.has_value()) {
         file_schema->push_back(format::global_rowid_column_definition());
     }
-    return Status::OK();
-}
-
-Status ParquetReader::configure_uuid_decoding(format::ColumnDefinition* file_column) {
-    auto* schema = _state->file_schema.at(file_column->local_id).get();
-    parquet::apply_uuid_types(file_column, schema);
     return Status::OK();
 }
 

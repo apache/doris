@@ -332,8 +332,8 @@ Status IcebergTableReader::annotate_file_schema(
         format::TableColumnMapperOptions options;
         options.mode = mode;
         options.allow_idless_complex_wrapper_projection = allow_idless_wrappers;
-        RETURN_IF_ERROR(format::TableColumnMapper::bind_binary_outputs(_projected_columns,
-                                                                       file_schema, options));
+        RETURN_IF_ERROR(format::TableColumnMapper::bind_output_types(
+                format::FileValueRepresentation::BINARY, _projected_columns, file_schema, options));
         RETURN_IF_ERROR(_apply_equality_delete_data_binary_types(file_schema));
     }
     return _apply_table_timestamp_semantics(file_schema, mode);
@@ -2298,7 +2298,8 @@ Status IcebergTableReader::_append_equality_delete_column(const EqualityDeleteFi
     *root = path.front();
     // A missing leaf only needs its ancestors' null maps. Other readers need a full
     // parent value to distinguish a NULL parent from a present one.
-    const bool null_only = !complete && _mapper_options.enable_nullability_only_projection;
+    const bool null_only = !complete && _data_reader.column_mapper->nested_projection() ==
+                                                format::NestedProjection::CHILDREN_OR_NULL_MAP;
     auto projection = complete || null_only ? equality_delete_key_projection(path, null_only)
                                             : equality_delete_root_projection(*path.front());
     return format::FileScanRequestBuilder(request).add_predicate_column(std::move(projection));

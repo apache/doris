@@ -2334,12 +2334,12 @@ Status NativeTableReader::_prepare_file_mapping() {
     TableFileMappingPlan plan {.schema = std::move(file_schema), .options = _mapper_options};
     plan.options.mode = TableColumnMappingMode::BY_NAME;
     RETURN_IF_ERROR(plan_file_mapping(&plan));
+    if (_file_semantics.uuid == UuidRepresentation::FROM_TABLE) {
+        RETURN_IF_ERROR(TableColumnMapper::bind_output_types(
+                FileValueRepresentation::UUID, _projected_columns, &plan.schema, plan.options));
+    }
     _data_reader.file_schema = std::move(plan.schema);
     _mapper_options = plan.options;
-    // Ordinary default-only STRUCT outputs need the same parent-presence capability as
-    // missing delete keys. Derive it per reader so the next split cannot inherit it.
-    _mapper_options.enable_nullability_only_projection =
-            _data_reader.reader->supports_struct_null_map_only();
 
     {
         SCOPED_TIMER(_profile.file_reader_total_timer);

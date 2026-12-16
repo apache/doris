@@ -29,6 +29,7 @@ namespace doris::format::hudi {
 class HudiReader final : public format::NativeTableReader {
 public:
     ENABLE_FACTORY_CREATOR(HudiReader);
+    HudiReader() : NativeTableReader(FileReadSemantics::hudi()) {}
     ~HudiReader() final = default;
 
     Status init(format::TableReadOptions&& options) override;
@@ -54,9 +55,6 @@ protected:
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
 private:
-    static bool annotate_uuid_leaves(const format::ColumnDefinition& table_column,
-                                     format::ColumnDefinition* file_column,
-                                     format::TableColumnMappingMode mode);
     int64_t _split_schema_id = -1;
 };
 

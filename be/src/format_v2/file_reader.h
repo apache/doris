@@ -447,13 +447,6 @@ public:
     // The caller closes the reader even when inference fails.
     virtual Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
 
-    // Before open(), the table marks UUID leaves in a copy of the file schema. Configure
-    // binary decoding for matching physical leaves and restore the file type for the rest.
-    // A UUID stored as text must still go through the ordinary string-to-UUID cast.
-    virtual Status configure_uuid_decoding(ColumnDefinition* file_column) {
-        return Status::NotSupported("File reader does not support table-selected UUID types");
-    }
-
     // Create the mapper that matches this reader's scan-request capabilities. NativeTableReader still
     // owns table-format semantics such as BY_NAME/BY_FIELD_ID/BY_INDEX, partition values and
     // default expressions; the FileReader only chooses whether file-local requests support columnar
@@ -470,11 +463,6 @@ public:
     }
 
     virtual bool supports_rowid_fetch() const { return false; }
-
-    // Can the reader return a STRUCT's null map without materializing any child values?
-    // For a missing payload.k with default 7, a NULL payload still yields NULL. The file
-    // block carries a nullable UInt8 placeholder whose nested value must never be read.
-    virtual bool supports_struct_null_map_only() const { return false; }
 
     // Open the file reader with file-local scan request. The file reader should initialize its internal state according to the request, but does not need to interpret table/global schema semantics. For example, all schema change, filter localization, default/generated/partition columns should be handled in table reader layer. This method can only be called after init() successfully.
     virtual Status open(std::shared_ptr<FileScanRequest> request) {

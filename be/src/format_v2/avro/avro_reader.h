@@ -51,7 +51,6 @@ public:
     Status validate_reader_schema(const std::string& reader_schema,
                                   const std::string& projected_schema = {}) const override;
     bool supports_rowid_fetch() const override { return true; }
-    bool supports_struct_null_map_only() const override { return true; }
     Status open(std::shared_ptr<FileScanRequest> request) override;
     void set_batch_size(size_t batch_size) override;
     Status get_block(Block* file_block, size_t* rows, bool* eof) override;
