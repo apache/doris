@@ -59,15 +59,15 @@ Status VariantExternalMetaReader::init_from_footer(std::shared_ptr<const Segment
                                                    const io::FileReaderSPtr& file_reader,
                                                    int32_t root_uid, OlapReaderStatistics* stats,
                                                    const io::IOContext* source_io_ctx) {
-    _footer = std::move(footer);
-    _file_reader = file_reader;
-
     const MetadataPairPB* keys_meta_pair = nullptr;
-    RETURN_IF_ERROR(_find_key_meta(*_footer, root_uid, &keys_meta_pair));
+    RETURN_IF_ERROR(_find_key_meta(*footer, root_uid, &keys_meta_pair));
     // If keys meta is absent, external meta is considered unavailable.
     if (!keys_meta_pair) {
         return Status::OK();
     }
+
+    _footer = std::move(footer);
+    _file_reader = file_reader;
 
     // Parse external Column Meta Region pointers and uid->col_id map.
     RETURN_IF_ERROR(ExternalColMetaUtil::parse_external_meta_pointers(*_footer, &_meta_ptrs));
