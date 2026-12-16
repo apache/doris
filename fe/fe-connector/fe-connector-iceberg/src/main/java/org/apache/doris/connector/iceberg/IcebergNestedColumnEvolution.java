@@ -26,6 +26,7 @@ import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.encryption.EncryptionManager;
@@ -126,10 +127,17 @@ public final class IcebergNestedColumnEvolution {
             return;
         }
 
-        // Use Iceberg's standard commit so column-scoped writer properties and name mappings are transformed.
-        // Direct catalogs atomically reject any metadata change after the refresh through their metadata CAS.
-        new BaseTable(operations, table.name()).updateSchema()
-                .deleteColumn(resolvedPath.getFullPath()).commit();
+        // A shared handle can advance after refresh. Stage the SDK's property and schema changes
+        // against exactly the field IDs and partition history that we just validated.
+        CapturingTableOperations capture = new CapturingTableOperations(operations, base);
+        new BaseTable(capture, table.name()).updateSchema().deleteColumn(resolvedPath.getFullPath()).commit();
+        // Hadoop can reuse the same version and metadata path after a drop/recreate. Its refresh
+        // can then return the cached object even though the file belongs to another table.
+        TableMetadata persisted = TableMetadataParser.read(operations.io(), base.metadataFileLocation());
+        if (!Objects.equals(base.uuid(), persisted.uuid())) {
+            throw concurrentDropTargetChange(table.name(), path);
+        }
+        operations.commit(base, capture.committed());
     }
 
     private static void commitRestDropWithSpecFence(

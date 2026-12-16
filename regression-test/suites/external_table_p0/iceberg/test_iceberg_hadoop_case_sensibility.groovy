@@ -62,6 +62,18 @@ suite("test_iceberg_hadoop_case_sensibility", "p0,external") {
                 exception "database exists"
                 exception "iceberg_hadoop_case_db2"
             }
+            if (case_type.equals("0")) {
+                // The direct Hadoop commit must still preserve the other columns on an unchanged table.
+                def target = "iceberg_hadoop_case_db1.drop_column_check"
+                sql "CREATE TABLE ${target} (id INT, metric INT, payload STRING)"
+                try {
+                    sql "ALTER TABLE ${target} DROP COLUMN payload"
+                    assertEquals(["id", "metric"], sql("DESC ${target}").collect { it[0] })
+                } finally {
+                    sql "DROP TABLE IF EXISTS ${target}"
+                }
+            }
+
             // 2. drop database
             qt_sql4 """show databases like "%iceberg_hadoop_case_db1%";"""
             sql """drop database iceberg_hadoop_case_db1;"""

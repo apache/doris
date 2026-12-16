@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 
+import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -38,8 +39,11 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.UpdateRequirements;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
@@ -49,7 +53,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -589,7 +595,64 @@ public class IcebergNestedColumnEvolutionTest {
         }
     }
 
-    private static final class RefreshingTableOperations implements TableOperations {
+    @Test
+    public void dropPinsTheValidatedBaseAcrossSharedHandleUpdates() {
+        createTable("drop_race", flatNestedSchema());
+        Table table = ops.loadTable("db1", "drop_race");
+        TableOperations delegate = ((HasTableOperations) table).operations();
+        TableMetadata loaded = delegate.current();
+        TableOperations racing = new RefreshingTableOperations(loaded, loaded, delegate) {
+            @Override
+            public TableMetadata current() {
+                return delegate.current();
+            }
+
+            @Override
+            public TableMetadata refresh() {
+                TableMetadata checked = delegate.refresh();
+                // Publish a different field with the same path before the DROP starts staging its change.
+                Table writer = new BaseTable(delegate, "writer");
+                writer.updateSchema().deleteColumn("s.a").commit();
+                writer.updateSchema().addColumn("s", "a", Types.IntegerType.get()).commit();
+                return checked;
+            }
+
+            @Override
+            public void commit(TableMetadata base, TableMetadata metadata) {
+                delegate.commit(base, metadata);
+            }
+        };
+        Assertions.assertThrows(CommitFailedException.class, () -> IcebergNestedColumnEvolution.dropColumn(
+                new BaseTable(racing, table.name()), path("s", "a")));
+        Table current = ops.loadTable("db1", "drop_race");
+        Assertions.assertNotEquals(loaded.schema().findField("s.a").fieldId(),
+                current.schema().findField("s.a").fieldId());
+    }
+
+    @Test
+    public void hadoopRecreationReusesTheMetadataLocation(@TempDir Path warehouse) throws Exception {
+        try (HadoopCatalog hadoop = new HadoopCatalog(new Configuration(false), warehouse.toUri().toString())) {
+            hadoop.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "recreated");
+            Table stale = hadoop.createTable(id, flatNestedSchema());
+            TableMetadata loaded = ((HasTableOperations) stale).operations().current();
+            Assertions.assertTrue(hadoop.dropTable(id, true));
+            Table fresh = hadoop.createTable(id, flatNestedSchema());
+            TableMetadata replacement = ((HasTableOperations) fresh).operations().current();
+            Assertions.assertNotEquals(loaded.uuid(), replacement.uuid());
+            Assertions.assertEquals(loaded.metadataFileLocation(), replacement.metadataFileLocation());
+
+            assertFailsLoud(() -> IcebergNestedColumnEvolution.dropTopLevelColumn(stale, "arr"),
+                    "changed concurrently");
+            Assertions.assertNotNull(hadoop.loadTable(id).schema().findField("arr"));
+            IcebergNestedColumnEvolution.dropTopLevelColumn(fresh, "arr");
+            Table current = hadoop.loadTable(id);
+            Assertions.assertNull(current.schema().findField("arr"));
+            Assertions.assertEquals(replacement.uuid(), ((HasTableOperations) current).operations().current().uuid());
+        }
+    }
+
+    private static class RefreshingTableOperations implements TableOperations {
         private final TableMetadata loaded;
         private final TableMetadata refreshed;
         private final TableOperations delegate;
