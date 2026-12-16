@@ -25,8 +25,6 @@
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
-#include "storage/adaptive_thread_pool_controller.h"
-#include "util/threadpool.h"
 
 namespace doris {
 
@@ -101,21 +99,10 @@ Status CloudDeltaWriter::write(const Block* block, const TabletAddRowsPayload& r
     CHECK(_is_init || _is_cancelled);
     {
         SCOPED_TIMER(_wait_flush_limit_timer);
-        auto* obj_storage_upload_pool =
-                rowset_builder()->uses_object_storage()
-                        ? ExecEnv::GetInstance()->obj_storage_upload_thread_pool()
-                        : nullptr;
-        const auto need_backpressure = [this, obj_storage_upload_pool] {
-            if (obj_storage_upload_pool != nullptr) {
-                return obj_storage_upload_pool->get_queue_size() >
-                       AdaptiveThreadPoolController::kUploadQueueBusyThreshold;
-            }
-            const auto effective_flush_running_count_limit =
-                    config::memtable_flush_running_count_limit *
-                    (_req.write_req_type == WriteRequestType::GROUP ? 2 : 1);
-            return _memtable_writer->flush_running_count() >= effective_flush_running_count_limit;
-        };
-        while (need_backpressure()) {
+        const auto effective_flush_running_count_limit =
+                config::memtable_flush_running_count_limit *
+                (_req.write_req_type == WriteRequestType::GROUP ? 2 : 1);
+        while (_memtable_writer->flush_running_count() >= effective_flush_running_count_limit) {
             RETURN_IF_ERROR(_get_load_cancel_status());
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }

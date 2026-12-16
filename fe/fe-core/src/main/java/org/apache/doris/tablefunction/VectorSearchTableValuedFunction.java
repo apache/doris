@@ -18,6 +18,7 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.connector.spi.search.ConnectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
 
 import java.util.Collections;
@@ -35,5 +36,14 @@ public class VectorSearchTableValuedFunction extends ExternalSearchTableValuedFu
     public VectorSearchTableValuedFunction(Map<String, String> properties, Set<String> deferredArguments)
             throws AnalysisException {
         super(ConnectorSearchFunction.VECTOR_SEARCH, properties, deferredArguments);
+    }
+
+    private VectorSearchTableValuedFunction(VectorSearchTableValuedFunction source, ConnectorSearch search) {
+        super(source, search);
+    }
+
+    @Override
+    protected VectorSearchTableValuedFunction withSearch(ConnectorSearch search) {
+        return new VectorSearchTableValuedFunction(this, search);
     }
 }

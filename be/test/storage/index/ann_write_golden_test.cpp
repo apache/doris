@@ -43,6 +43,7 @@
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/golden_file.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/hash_util.hpp"
 
@@ -259,20 +260,20 @@ class AnnWriteGolden : public testing::Test {
 protected:
     void SetUp() override {
         test::ensure_tmp_file_dirs();
-        _saved_omp_threads_limit = config::omp_threads_limit;
-        config::omp_threads_limit = 1;
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(kTestDir).ok());
     }
 
     void TearDown() override {
-        config::omp_threads_limit = _saved_omp_threads_limit;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
 private:
-    int32_t _saved_omp_threads_limit = -1;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnWriteGolden) {
+    config::omp_threads_limit = 1;
+}
 
 TEST_F(AnnWriteGolden, MatchesTheFrozenDigests) {
     test::GoldenFile file(kGoldenFile);

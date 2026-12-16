@@ -63,7 +63,8 @@ class LanceScanPlanProviderTest {
     private static final String URI = "s3://warehouse/lance/all_types.lance";
     private static final Schema SCHEMA = new Schema(Arrays.asList(
             Field.nullable("id", new ArrowType.Int(32, true)),
-            Field.nullable("null_col", ArrowType.Null.INSTANCE)));
+            Field.nullable("null_col", ArrowType.Null.INSTANCE),
+            Field.nullable("uuid_col", org.apache.arrow.vector.extension.UuidType.INSTANCE)));
 
     private final LanceTestSession session = new LanceTestSession();
     private final LanceTableHandle handle = new LanceTableHandle("default", "all_types").withVersion(3);
@@ -204,6 +205,9 @@ class LanceScanPlanProviderTest {
         List<ConnectorColumnHandle> plain = Collections.singletonList(new NamedColumnHandle("id"));
         Assertions.assertNull(provider.getScanNodePropertiesResult(session, handle, plain, Optional.empty()).getProperties()
                 .get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+        List<ConnectorColumnHandle> withUuid = Collections.singletonList(new NamedColumnHandle("UUID_COL"));
+        Assertions.assertEquals("Additional Lance types", provider.getScanNodePropertiesResult(session, handle,
+                withUuid, Optional.empty()).getProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
         List<ConnectorColumnHandle> withNull = Arrays.asList(new NamedColumnHandle("id"),
                 new NamedColumnHandle("NULL_COL"));
         Assertions.assertEquals("Additional Lance types", provider.getScanNodePropertiesResult(session, handle,

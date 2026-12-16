@@ -48,6 +48,7 @@
 #include "exprs/function/simple_function_factory.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {

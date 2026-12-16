@@ -71,10 +71,7 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
     private static HiveConnectorMetadata metadataWithCache(CountingHmsClient client,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache) {
         return new HiveConnectorMetadata(client, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                () -> {
-                    throw new UnsupportedOperationException();
-                },
-                () -> {
+                type -> {
                     throw new UnsupportedOperationException();
                 },
                 handle -> {

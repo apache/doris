@@ -217,13 +217,14 @@ public:
     Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
                           MutableColumnPtr& dst) override {
         DCHECK(_parsed);
-        if (*n == 0 || _cur_index >= _num_elements) [[unlikely]] {
+        // Allow re-reading rows even when _cur_index reached _num_elements (e.g. repeated
+        // page-tail row IDs); returning *n = 0 here would stall FileColumnIterator's loop.
+        if (*n == 0 || _num_elements == 0) [[unlikely]] {
             *n = 0;
             return Status::OK();
         }
 
         auto total = *n;
-        bool result = false;
         size_t read_count = 0;
         CppType value;
         for (size_t i = 0; i < total; ++i) {
@@ -233,12 +234,17 @@ public:
                 return Status::OK();
             }
 
-            _rle_decoder.Skip(ord - _cur_index);
-            _cur_index = ord;
+            // Rewind on repeated or backward row IDs to avoid unsigned underflow in ord - _cur_index.
+            if (UNLIKELY(ord < _cur_index)) {
+                RETURN_IF_ERROR(seek_to_position_in_page(ord));
+            } else {
+                _rle_decoder.Skip(ord - _cur_index);
+            }
 
-            result = _rle_decoder.Get(&value);
-            _cur_index++;
-            DCHECK(result);
+            if (UNLIKELY(!_rle_decoder.Get(&value))) {
+                return Status::Corruption("Truncated RLE page at position {}", ord);
+            }
+            _cur_index = ord + 1;
             dst->insert_data((char*)(&value), SIZE_OF_TYPE);
             read_count++;
         }

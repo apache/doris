@@ -65,6 +65,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
         return ConnectorCreateTableRequest.builder()
                 .dbName(dbName)
                 .tableName(info.getTableName())
+                .engineName(info.getEngineName())
                 .columns(convertColumns(info.getColumnDefinitions()))
                 .partitionSpec(convertPartition(info.getPartitionTableInfo()))
                 .bucketSpec(convertBucket(info.getDistribution()))

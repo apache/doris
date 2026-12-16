@@ -28,6 +28,8 @@ suite("test_streaming_mysql_job_vector", "p0,external,mysql,external_docker,exte
     }
     def currentDb = (sql "select database()")[0][0]
     def mysqlDb = "test_cdc_db"
+    // 25 columns need four visibility bytes, but PolarDB writes three one-byte VECTOR dimensions.
+    def paddingColumns = (1..18).collect { "pad_${it} INT DEFAULT ${it}" }.join(", ")
     String mysqlPort = context.config.otherConfigs.get("mysql_57_port")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String jdbcUrl = "jdbc:mysql://${externalEnvIp}:${mysqlPort}?serverTimezone=UTC"
@@ -49,16 +51,18 @@ suite("test_streaming_mysql_job_vector", "p0,external,mysql,external_docker,exte
                 stored_vector VECTOR(4) GENERATED ALWAYS AS (TO_VECTOR(info ->> '\$.a1')) STORED,
                 marker INT,
                 plain_vector VECTOR(2),
-                tail VARCHAR(20)
+                tail VARCHAR(20),
+                ${paddingColumns}
             )"""
             sql """INSERT INTO ${mysqlDb}.mysql_vector_columns(id,info,marker,plain_vector,tail)
                 VALUES (1,'{"a1":[1.25,-2.5,0,4]}',42,TO_VECTOR('[0.5,-0.5]'),'tail'),
                        (2,NULL,42,NULL,'tail')"""
             sql "DROP TABLE IF EXISTS ${mysqlDb}.mysql_vector_add_columns"
             sql """CREATE TABLE ${mysqlDb}.mysql_vector_add_columns (
-                id INT PRIMARY KEY, info JSON, marker INT, tail VARCHAR(20)
+                id INT PRIMARY KEY, info JSON, marker INT, tail VARCHAR(20),
+                ${paddingColumns}
             )"""
-            sql """INSERT INTO ${mysqlDb}.mysql_vector_add_columns VALUES
+            sql """INSERT INTO ${mysqlDb}.mysql_vector_add_columns(id,info,marker,tail) VALUES
                 (1,'{"a1":[1.25,-2.5,0,4]}',42,'tail'),(2,NULL,42,'tail')"""
         }
 
@@ -79,7 +83,7 @@ suite("test_streaming_mysql_job_vector", "p0,external,mysql,external_docker,exte
 
         createJob("mysql_vector_columns_job", "mysql_vector_columns")
         waitFor {
-            def rows = sql "SELECT COUNT(*) FROM mysql_vector_columns"
+            def rows = sql "SELECT COUNT(*) FROM mysql_vector_columns WHERE pad_18=18"
             rows[0][0] == 2
         }
         qt_existing_column_types """SELECT column_name, column_type FROM information_schema.columns
@@ -123,7 +127,7 @@ suite("test_streaming_mysql_job_vector", "p0,external,mysql,external_docker,exte
         }
         waitFor {
             def names = (sql "DESC mysql_vector_add_columns").collect { it[0] }
-            names.containsAll(['virtual_vector', 'stored_vector', 'plain_vector'])
+            names.size() == 25 && names.containsAll(['virtual_vector', 'stored_vector', 'plain_vector'])
         }
         qt_added_column_types """SELECT column_name, column_type FROM information_schema.columns
             WHERE table_schema='${currentDb}' AND table_name='mysql_vector_add_columns'

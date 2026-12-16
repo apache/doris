@@ -168,6 +168,7 @@ public class JavaUdfPluginTest {
         // Named here so the two halves cannot drift: start_be.sh no longer puts these on any
         // class path, so this plugin reading them is the only thing that makes a function
         // created without a jar resolve at all.
+        // Preserve the existing BE selection when both preinstalled directories contain the class.
         Assertions.assertArrayEquals(new String[] {"plugins/java_extensions", "custom_lib"},
                 UserFunctionLoaders.preinstalledDirs());
     }

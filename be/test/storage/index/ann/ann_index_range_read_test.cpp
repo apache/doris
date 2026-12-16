@@ -58,6 +58,7 @@
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/debug/leak_annotations.h"
 
 namespace doris::segment_v2 {
@@ -342,12 +343,10 @@ protected:
         }
         // One OpenMP thread: k-means and the HNSW graph then come out the same on every build, and
         // so do the lists IVF_ON_DISK reads.
-        _saved_omp_threads_limit = config::omp_threads_limit;
-        config::omp_threads_limit = 1;
+        test::set_config(config::omp_threads_limit, 1);
         // Cold reads with the file cache bypassed: every reader then opens with NO_CACHE. These
         // are local files, which never go through the file cache in any case.
-        _saved_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = false;
+        test::set_config(config::enable_file_cache, false);
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(kTestDir).ok());
         _page_cache = std::make_unique<ScopedStoragePageCache>();
@@ -355,8 +354,6 @@ protected:
 
     void TearDown() override {
         _page_cache.reset();
-        config::omp_threads_limit = _saved_omp_threads_limit;
-        config::enable_file_cache = _saved_enable_file_cache;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -368,8 +365,6 @@ protected:
     }
 
 private:
-    int32_t _saved_omp_threads_limit = -1;
-    bool _saved_enable_file_cache = true;
     std::unique_ptr<ScopedStoragePageCache> _page_cache;
 };
 

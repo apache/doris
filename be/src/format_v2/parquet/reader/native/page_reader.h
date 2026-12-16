@@ -247,9 +247,21 @@ public:
     // Returns whether the current page's cache payload is decompressed
     bool is_cache_payload_decompressed() const { return _is_cache_payload_decompressed; }
 
+    size_t page_value_count() const {
+        return _cur_page_header.__isset.data_page_header_v2
+                       ? _cur_page_header.data_page_header_v2.num_values
+                       : _cur_page_header.data_page_header.num_values;
+    }
+
     size_t start_row() const { return _start_row; }
 
     size_t end_row() const { return _end_row; }
+
+    void set_sequential_row_start(size_t row) {
+        DCHECK(!has_active_offset_index());
+        _start_row = row;
+        _end_row = row;
+    }
 
     bool has_active_offset_index() const {
         if constexpr (OFFSET_INDEX) {
@@ -274,6 +286,9 @@ public:
 private:
     void _reset_page() {
         // Page advancement ends payload/level borrows; dictionary data has already been copied.
+        // Header lookup can be disabled for the next page, so it cannot clear the old handle.
+        _page_cache_handle = PageCacheHandle();
+        _is_cache_payload_decompressed = true;
         _state = INITIALIZED;
         // Keep initialized bytes for reuse: clearing size would make the next resize zero them.
         _decrypted_page_active = false;

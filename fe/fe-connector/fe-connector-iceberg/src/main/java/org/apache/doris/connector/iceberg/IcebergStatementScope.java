@@ -64,6 +64,9 @@ final class IcebergStatementScope {
     /** Separate namespace for mutable tables used by write planning and transaction creation. */
     static final String WRITABLE_TABLE_NAMESPACE = "iceberg.writable-table";
 
+    /** Namespace for the HMS entry a view lookup classifies in an Iceberg HMS catalog. */
+    static final String HMS_VIEW_RELATION_NAMESPACE = "iceberg.hms-view-relation";
+
     /**
      * Namespace for iceberg's per-statement rewritable-delete supply map (a per-statement singleton keyed by
      * catalog id + queryId, with no db/table — it aggregates across all touched data files). Source-prefixed

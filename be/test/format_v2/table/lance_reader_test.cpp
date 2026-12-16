@@ -24,6 +24,7 @@
 #include <arrow/builder.h>
 #include <arrow/c/bridge.h>
 #include <arrow/extension/json.h>
+#include <arrow/extension/uuid.h>
 #include <arrow/memory_pool.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
@@ -84,6 +85,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/utils.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/timezone_utils.h"
 #include "util/url_coding.h"
@@ -100,6 +102,7 @@ using Columns = std::vector<ColumnDefinition>;
 class LanceDataCacheEnvironment : public ::testing::Environment {
 public:
     void SetUp() override {
+        // A global environment: what it sets is part of the baseline every test starts from.
         config::lance_data_cache_path = "./ut_dir/lance_data_cache";
         config::lance_data_cache_disk_capacity_bytes = 64L * 1024 * 1024;
     }
@@ -2295,11 +2298,8 @@ TEST(LanceTableReaderFilterTest, CombinesStaticSubstraitFilterWithRuntimeFilter)
 }
 
 TEST(LanceTableReaderScalarSegmentTest, FiltersIndexedAndUncoveredDomainsWithoutLosingRows) {
-    const auto previous_auto_selection = config::enable_lance_scalar_index_auto_selection;
-    Defer restore_config {
-            [&] { config::enable_lance_scalar_index_auto_selection = previous_auto_selection; }};
     for (const bool auto_selection : {false, true}) {
-        config::enable_lance_scalar_index_auto_selection = auto_selection;
+        test::set_config(config::enable_lance_scalar_index_auto_selection, auto_selection);
         const auto unique_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
         for (const auto index_type : {LANCE_SCALAR_BTREE, LANCE_SCALAR_BITMAP}) {
             SCOPED_TRACE(index_type == LANCE_SCALAR_BTREE ? "BTREE" : "BITMAP");
@@ -3191,6 +3191,28 @@ TEST(LanceTableReaderSchemaTest, FetchesSchemaWithoutFragmentIdsOrScanInitializa
 }
 
 // Verifies the additional mappings and preserves unknown extensions as unsupported.
+TEST(LanceTableReaderSchemaTest, CanonicalUuidIsDistinctFromOrdinaryFixedBinary) {
+    auto metadata = arrow::key_value_metadata({"ARROW:extension:name"}, {"arrow.uuid"});
+    auto uuid = arrow::field("u", arrow::fixed_size_binary(16))->WithMetadata(metadata);
+    auto schema = arrow::schema(
+            {uuid, arrow::field("registered", arrow::extension::uuid()),
+             arrow::field("a", arrow::list(uuid)), arrow::field("s", arrow::struct_({uuid})),
+             arrow::field("raw", arrow::fixed_size_binary(16)),
+             arrow::field("bad_width", arrow::fixed_size_binary(15))->WithMetadata(metadata),
+             arrow::field("bad_storage", arrow::binary())->WithMetadata(metadata)});
+    std::vector<std::string> names;
+    std::vector<DataTypePtr> types;
+    ASSERT_TRUE(convert_arrow_schema_to_doris(schema, &names, &types).ok());
+    ASSERT_EQ(7, types.size());
+    EXPECT_EQ(TYPE_UUID, types[0]->get_primitive_type());
+    EXPECT_EQ(TYPE_UUID, types[1]->get_primitive_type());
+    EXPECT_EQ("Array(Nullable(UUID))", remove_nullable(types[2])->get_name());
+    EXPECT_EQ(TYPE_STRUCT, types[3]->get_primitive_type());
+    EXPECT_EQ(TYPE_VARBINARY, types[4]->get_primitive_type());
+    EXPECT_EQ(INVALID_TYPE, types[5]->get_primitive_type());
+    EXPECT_EQ(INVALID_TYPE, types[6]->get_primitive_type());
+}
+
 TEST(LanceTableReaderSchemaTest, MapsAdditionalTypesAndPreservesUnknownExtensions) {
     const auto unknown_extension_metadata =
             arrow::KeyValueMetadata::Make({"ARROW:extension:name"}, {"doris.test.extension"});
@@ -3404,6 +3426,63 @@ TEST(LanceTableReaderTypeTest, ReadsSlicedDurationAndJsonValues) {
     EXPECT_EQ(R"({"row":1})", columns[1].type->to_string(json, 0));
     EXPECT_EQ(R"({"row":2})", columns[1].type->to_string(json, 1));
     EXPECT_TRUE(reader.close().ok());
+}
+
+// UUID storage and validity offsets must survive both extension unwrapping and slicing.
+TEST(LanceTableReaderTypeTest, ReadsSlicedCanonicalUuidAndNestedNulls) {
+    const std::string low("\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
+    const std::string high("\xfe\xdc\xba\x98\x76\x54\x32\x10\x81\x23\x45\x67\x89\xab\xcd\xef", 16);
+    for (bool registered : {false, true}) {
+        arrow::FixedSizeBinaryBuilder builder(arrow::fixed_size_binary(16));
+        ASSERT_TRUE(builder.Append(std::string(16, '\0')).ok());
+        ASSERT_TRUE(builder.Append(low).ok());
+        ASSERT_TRUE(builder.AppendNull().ok());
+        ASSERT_TRUE(builder.Append(high).ok());
+        ASSERT_TRUE(builder.Append(std::string(16, '\xff')).ok());
+        std::shared_ptr<arrow::Array> values;
+        ASSERT_TRUE(builder.Finish(&values).ok());
+        if (registered) {
+            values = arrow::ExtensionType::WrapArray(arrow::extension::uuid(), values);
+        }
+        auto field = arrow::field("u", values->type())
+                             ->WithMetadata(arrow::key_value_metadata({"ARROW:extension:name"},
+                                                                      {"arrow.uuid"}));
+        arrow::Int32Builder offsets_builder;
+        ASSERT_TRUE(offsets_builder.AppendValues({0, 1, 2, 3, 4, 5}).ok());
+        std::shared_ptr<arrow::Array> offsets;
+        ASSERT_TRUE(offsets_builder.Finish(&offsets).ok());
+        auto lists = arrow::ListArray::FromArrays(arrow::list(field), *offsets, *values);
+        ASSERT_TRUE(lists.ok());
+        auto batch = arrow::RecordBatch::Make(
+                arrow::schema({field, arrow::field("a", arrow::list(field))}), 3,
+                {values->Slice(1, 3), lists.ValueUnsafe()->Slice(1, 3)});
+        auto uuid = nullable_type(TYPE_UUID);
+        const Columns columns {
+                projected_column("u", uuid),
+                projected_column("a", make_nullable(std::make_shared<DataTypeArray>(uuid)))};
+        TQueryGlobals globals;
+        RuntimeState state(TQueryOptions(), globals);
+        RuntimeProfile profile("sliced_uuid");
+        TFileScanRangeParams params;
+        LanceTableReader reader;
+        ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &params).ok());
+        Block block;
+        add_output_columns(&block, columns);
+        size_t rows = 0;
+        ASSERT_TRUE(convert_record_batch_for_test(&state, columns, batch, &block, &rows).ok());
+        ASSERT_EQ(3, rows);
+        const auto& scalar = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        EXPECT_EQ("00112233-4455-6677-8899-aabbccddeeff", uuid->to_string(scalar, 0));
+        EXPECT_TRUE(scalar.is_null_at(1));
+        EXPECT_EQ("fedcba98-7654-3210-8123-456789abcdef", uuid->to_string(scalar, 2));
+        const auto& array = assert_cast<const ColumnArray&>(
+                assert_cast<const ColumnNullable&>(*block.get_by_position(1).column)
+                        .get_nested_column());
+        EXPECT_EQ((ColumnArray::Offsets64 {1, 2, 3}), array.get_offsets());
+        EXPECT_TRUE(assert_cast<const ColumnNullable&>(array.get_data()).is_null_at(1));
+        EXPECT_EQ("fedcba98-7654-3210-8123-456789abcdef", uuid->to_string(array.get_data(), 2));
+        ASSERT_TRUE(reader.close().ok());
+    }
 }
 
 // Verifies sliced nested registered JSON arrays are unwrapped before parent compaction.
@@ -3975,10 +4054,11 @@ TEST(LanceTableReaderTypeTest, KeepsOrdinaryNestedArrayUnchangedDuringNormalizat
 // an offset, which the Doris SerDes reject under Arrow input validation. Lance's legacy decoder
 // returns this layout for a batch that starts mid-byte in a Boolean bitmap: rows 3..5 of
 // STRUCT<b: BOOLEAN> are a zero-offset struct over Booleans at offset 3.
-TEST(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
-    const bool old_validation = config::enable_arrow_input_validation;
+DORIS_TEST_CONFIG(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
     config::enable_arrow_input_validation = true;
-    Defer cleanup {[&] { config::enable_arrow_input_validation = old_validation; }};
+}
+
+TEST(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
     arrow::BooleanBuilder builder;
     ASSERT_TRUE(
             builder.AppendValues(std::vector<bool> {true, false, true, false, true, false}).ok());

@@ -70,7 +70,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -892,18 +891,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
             }
             if (destBackend == null || (!destBackend.isAlive() && destBackend.getLastUpdateMs() < needRehashDeadTime)) {
                 // dest backend not exist or dead too long, need remove all inflight tasks in this dest backend
-                List<InfightTablet> toRemove = new LinkedList<>();
-                for (InfightTask task : entry.getValue()) {
-                    for (InfightTablet key : tabletToInfightTask.keySet()) {
-                        toRemove.add(new InfightTablet(task.pickedTabletId, key.clusterId));
-                    }
-                }
-                for (InfightTablet key : toRemove) {
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("remove tablet {}-{}", key.getClusterId(), key.getTabletId());
-                    }
-                    tabletToInfightTask.remove(key);
-                }
+                removeInflightTasksForDestination(entry.getKey());
                 continue;
             }
             if (!destBackend.isAlive()) {
@@ -946,6 +934,20 @@ public class CloudTabletRebalancer extends MasterDaemon {
 
         for (Map.Entry<Long, List<InfightTask>> entry : beToInfightTasks.entrySet()) {
             LOG.info("after pre cache check dest be {} inflight task num {}", entry.getKey(), entry.getValue().size());
+        }
+    }
+
+    private void removeInflightTasksForDestination(long destBeId) {
+        // Match each task's recorded destination; reconstructing keys from tablet IDs can remove
+        // tasks for the same tablet in other clusters.
+        for (Map.Entry<InfightTablet, InfightTask> taskEntry : tabletToInfightTask.entrySet()) {
+            if (taskEntry.getValue().destBe == destBeId) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("remove tablet {}-{}", taskEntry.getKey().getClusterId(),
+                            taskEntry.getKey().getTabletId());
+                }
+                tabletToInfightTask.remove(taskEntry.getKey(), taskEntry.getValue());
+            }
         }
     }
 

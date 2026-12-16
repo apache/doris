@@ -17,14 +17,18 @@
 
 #include <gtest/gtest.h>
 
-#include "format_v2/table_reader.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_struct.h"
+#include "format_v2/native_table_reader.h"
+#include "format_v2/schema_projection.h"
 
 namespace doris::format {
 namespace {
 
-class TableReaderRequestTestHelper final : public TableReader {
+class TableReaderRequestTestHelper final : public NativeTableReader {
 public:
-    using TableReader::_append_file_scan_column;
+    using NativeTableReader::_append_file_scan_column;
 };
 
 // Scenario: FileScanRequestBuilder owns request-local block positions and merges repeated nested
@@ -53,7 +57,7 @@ TEST(FileScanRequestBuilderTest, MergesNestedProjectionAndKeepsStableBlockPositi
 }
 
 // Scenario: predicate scan columns dominate non-predicate columns because file readers return
-// predicate columns in the same file-local block and TableReader can reuse them for output.
+// predicate columns in the same file-local block and NativeTableReader can reuse them for output.
 TEST(FileScanRequestBuilderTest, PredicateColumnRemovesDuplicateNonPredicateColumn) {
     FileScanRequest request;
     FileScanRequestBuilder builder(&request);
@@ -97,7 +101,51 @@ TEST(FileScanRequestBuilderTest, DeferredComplexOutputSurvivesLaterPredicateMerg
     EXPECT_TRUE(request.is_predicate_only(LocalColumnId(5)));
 }
 
-// Scenario: TableReader's format-specific customization path delegates to FileScanRequestBuilder
+Status build_eager_shared_projection(FileScanRequest* request, bool predicate_first,
+                                     bool full_output) {
+    FileScanRequestBuilder builder(request);
+    auto key = LocalColumnIndex::partial_local(5);
+    key.children.push_back(LocalColumnIndex::local(2));
+    auto output = LocalColumnIndex::local(5);
+    if (!full_output) {
+        output = LocalColumnIndex::partial_local(5);
+        output.children.push_back(LocalColumnIndex::local(0));
+    }
+    if (predicate_first) {
+        RETURN_IF_ERROR(builder.add_predicate_column(std::move(key)));
+        RETURN_IF_ERROR(builder.add_non_predicate_column(std::move(output)));
+    } else {
+        RETURN_IF_ERROR(builder.add_non_predicate_column(std::move(output)));
+        RETURN_IF_ERROR(builder.add_predicate_column(std::move(key)));
+    }
+    return Status::OK();
+}
+
+void expect_eager_shared_projection(const FileScanRequest& request, bool full_output) {
+    ASSERT_EQ(request.predicate_columns.size(), 1);
+    EXPECT_TRUE(request.non_predicate_columns.empty());
+    ASSERT_EQ(request.local_positions.size(), 1);
+    EXPECT_EQ(request.local_positions.at(LocalColumnId(5)), LocalIndex(0));
+    const auto& projection = request.predicate_columns[0];
+    EXPECT_EQ(projection.project_all_children, full_output);
+    if (!full_output) {
+        ASSERT_EQ(projection.children.size(), 2);
+        EXPECT_EQ(projection.children[0].local_id(), 0);
+        EXPECT_EQ(projection.children[1].local_id(), 2);
+    }
+}
+
+TEST(FileScanRequestBuilderTest, EagerHiddenKeysAndOutputShareACompleteProjectionInEitherOrder) {
+    for (const bool predicate_first : {false, true}) {
+        for (const bool full_output : {false, true}) {
+            FileScanRequest request;
+            ASSERT_TRUE(build_eager_shared_projection(&request, predicate_first, full_output).ok());
+            ASSERT_NO_FATAL_FAILURE(expect_eager_shared_projection(request, full_output));
+        }
+    }
+}
+
+// Scenario: NativeTableReader's format-specific customization path delegates to FileScanRequestBuilder
 // and preserves the same predicate/non-predicate de-duplication rule.
 TEST(TableReaderRequestTest, AppendPredicateColumnKeepsOtherNonPredicateColumns) {
     TableReaderRequestTestHelper reader;
@@ -116,6 +164,71 @@ TEST(TableReaderRequestTest, AppendPredicateColumnKeepsOtherNonPredicateColumns)
 
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(2));
+}
+
+TEST(FileScanRequestBuilderTest, CountCarriersKeepOriginalDeferredAndResidualPredicateValues) {
+    FileScanRequest request;
+    FileScanRequestBuilder builder(&request);
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnId(0)).ok());
+    auto predicate = LocalColumnIndex::partial_local(1);
+    predicate.children.push_back(LocalColumnIndex::local(0));
+    ASSERT_TRUE(builder.add_predicate_column(std::move(predicate)).ok());
+    ASSERT_TRUE(builder.add_deferred_non_predicate_column(LocalColumnIndex::local(1)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnId(2)).ok());
+    request.residual_predicate_columns.emplace_back(2);
+    request.mark_count_star_placeholders();
+    EXPECT_EQ(request.count_star_placeholder_columns,
+              std::vector<LocalColumnId> {LocalColumnId(0)});
+    auto key = LocalColumnIndex::partial_local(0);
+    key.children.push_back(LocalColumnIndex::local(2));
+    ASSERT_TRUE(builder.add_predicate_column(std::move(key)).ok());
+    EXPECT_TRUE(request.is_count_star_placeholder(LocalColumnId(0)));
+    const auto& promoted = request.predicate_columns.back();
+    EXPECT_FALSE(promoted.project_all_children);
+    ASSERT_EQ(promoted.children.size(), 1);
+    EXPECT_EQ(promoted.children[0].local_id(), 2);
+}
+
+void expect_merged_presence_projection(const LocalColumnIndex& merged) {
+    EXPECT_FALSE(merged.read_null_only);
+    EXPECT_FALSE(merged.project_all_children);
+    ASSERT_EQ(merged.children.size(), 1);
+    EXPECT_FALSE(merged.children.front().read_null_only);
+    ASSERT_EQ(merged.children.front().children.size(), 1);
+    EXPECT_EQ(merged.children.front().children.front().local_id(), 2);
+}
+
+TEST(FileScanRequestBuilderTest, ValueProjectionDominatesOnlyTheSameNullabilityTerminal) {
+    for (const bool presence_first : {false, true}) {
+        auto presence = LocalColumnIndex::nullability_only(0);
+        auto nested = LocalColumnIndex::partial_local(0);
+        nested.children.push_back(LocalColumnIndex::nullability_only(1));
+        auto stored = LocalColumnIndex::partial_local(0);
+        stored.children.push_back(LocalColumnIndex::partial_local(1));
+        stored.children.front().children.push_back(LocalColumnIndex::local(2));
+        auto merged = presence_first ? presence : stored;
+        ASSERT_TRUE(merge_local_column_index(&merged, nested).ok());
+        ASSERT_TRUE(merge_local_column_index(&merged, presence_first ? stored : presence).ok());
+        ASSERT_NO_FATAL_FAILURE(expect_merged_presence_projection(merged));
+    }
+}
+
+TEST(TableReaderRequestTest, NullabilityProjectionUsesAnOpaqueNullableScalarAndDistinctLayout) {
+    ColumnDefinition field;
+    field.name = "payload";
+    field.type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"unused"}));
+    ColumnDefinition projected;
+    const auto presence = LocalColumnIndex::nullability_only(0);
+    ASSERT_TRUE(project_column_definition(field, presence, &projected).ok());
+    EXPECT_TRUE(projected.children.empty());
+    EXPECT_TRUE(projected.type->is_nullable());
+    EXPECT_EQ(remove_nullable(projected.type)->get_primitive_type(), TYPE_BOOLEAN);
+    // Empty partial projections predate presence reads and still request the original subtree.
+    EXPECT_FALSE(same_local_column_index(presence, LocalColumnIndex::partial_local(0)));
+    ASSERT_TRUE(
+            project_column_definition(field, LocalColumnIndex::partial_local(0), &projected).ok());
+    EXPECT_EQ(remove_nullable(projected.type)->get_primitive_type(), TYPE_STRUCT);
 }
 
 } // namespace
