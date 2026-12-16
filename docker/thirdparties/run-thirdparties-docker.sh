@@ -1609,14 +1609,19 @@ start_fluss() {
     # it to reach the object-store warehouse: fetched once into cache/ and bind
     # mounted into both server containers (fluss.env.tpl says why; the images
     # themselves are pulled by compose).
+    local jar_start=$SECONDS
     bash "${fluss_dir}/fetch-paimon-s3.sh"
+    echo "FLUSS_TIMING jar_prepare_s=$((SECONDS - jar_start))"
 
     reset_data_dirs "${FLUSS_REMOTE_DATA_DIR}" "${FLUSS_PAIMON_WAREHOUSE_DIR}"
     # The fluss and flink images run as uid 9999, mapped to a subordinate
     # host UID in rootless Docker. Let both images write the fixture paths.
     chmod 777 "${FLUSS_REMOTE_DATA_DIR}" "${FLUSS_PAIMON_WAREHOUSE_DIR}"
 
-    compose_up_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" -d --wait
+    FLUSS_SERVICES_START_EPOCH="$(date +%s)" \
+        compose_up_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" -d --wait
+    compose_cmd "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" logs --no-color --no-log-prefix \
+        "${CONTAINER_UID}fluss-sql-client" | awk '/^FLUSS_TIMING /'
 }
 
 dump_kerberos_container_state() {

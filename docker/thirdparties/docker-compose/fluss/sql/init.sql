@@ -923,6 +923,7 @@ INSERT INTO lake_pk_part_int VALUES
 
 CREATE TEMPORARY TABLE big_seq (id INT) WITH (
     'connector' = 'datagen',
+    'rows-per-second' = '200000',
     'fields.id.kind' = 'sequence',
     'fields.id.start' = '1',
     'fields.id.end' = '100000'

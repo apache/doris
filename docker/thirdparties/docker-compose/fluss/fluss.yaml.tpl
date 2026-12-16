@@ -337,6 +337,7 @@ services:
     entrypoint: ["/opt/flink/init_paimon.sh"]
     command: ["/opt/fluss-scripts/run-init-sql.sh"]
     environment:
+      - FLUSS_SERVICES_START_EPOCH=${FLUSS_SERVICES_START_EPOCH:-0}
       - FLUSS_BOOTSTRAP_SERVERS=doris--fluss-coordinator:9123
       - FLUSS_JOBMANAGER_HOST=doris--fluss-jobmanager
       # Read-only, and only so that init can wait for the kv snapshots to be
