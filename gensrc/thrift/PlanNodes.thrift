@@ -1111,10 +1111,21 @@ struct TPartitionsMetadataParams {
   3: optional string table
 }
 
+// Portable data and schema versions for a partition_values() metadata fetch.
+// The fingerprint distinguishes tables which reuse both IDs after replacement.
+struct TPartitionValuesSnapshot {
+  1: optional i64 snapshot_id
+  2: optional i64 schema_id
+  3: optional string fingerprint
+}
+
 struct TPartitionValuesMetadataParams {
   1: optional string catalog
   2: optional string database
   3: optional string table
+  // In BE scan slot order, aligned with columns_name in the metadata request.
+  4: optional list<Types.TTypeDesc> projected_types
+  5: optional TPartitionValuesSnapshot snapshot
 }
 
 struct TJobsMetadataParams {
