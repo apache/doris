@@ -42,6 +42,13 @@ AggregateFunctionPtr create_aggregate_function_uniq(const std::string& name,
         const DataTypePtr argument_type = remove_nullable(argument_types[0]);
         if (argument_type->get_primitive_type() == TYPE_VARIANT) {
             DORIS_CHECK(dynamic_cast<const DataTypeVariantV2*>(argument_type.get()) != nullptr);
+            // Window states stay local. Distributed partial aggregates must keep
+            // the canonical key format readable by older backends.
+            if (attr.is_window_function) {
+                return creator_without_type::create<
+                        AggregateFunctionUniq<TYPE_VARIANT, Data<TYPE_VARIANT>>>(
+                        argument_types, result_is_nullable, attr);
+            }
             return creator_without_type::create<AggregateFunctionUniqVariant>(
                     argument_types, result_is_nullable, attr);
         }

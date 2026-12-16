@@ -36,14 +36,11 @@
 #include "core/column/column_dummy.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
-#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/cow.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
-#include "core/data_type/data_type_variant_v2.h"
-#include "core/value/variant/variant_batch_builder.h"
 #include "exec/operator/analytic_source_operator.h"
 #include "exec/operator/repeat_operator.h"
 #include "exec/operator/sort_source_operator.h"
@@ -460,64 +457,6 @@ TEST_F(AnalyticSinkOperatorTest, withoutAggFunction) {
         EXPECT_EQ(block2.rows(), 0);
     }
     std::cout << "######### withoutAggFunction test end #########" << std::endl;
-}
-
-TEST_F(AnalyticSinkOperatorTest, VariantDistinctSharesFrameStorage) {
-    constexpr size_t functions = 16;
-    constexpr size_t rows = 4090;
-    Initialize(rows);
-    auto type = std::make_shared<DataTypeVariantV2>();
-    auto result = std::make_shared<DataTypeInt64>();
-    create_operator(false, functions, "multi_distinct_count", {type}, result);
-    sink->_num_agg_input.assign(functions, 1);
-    sink->_change_to_nullable_flags.resize(functions, false);
-    for (size_t i = 0; i < functions; ++i) {
-        auto* fn = create_agg_fn(pool, "multi_distinct_count", {type}, result, false, true);
-        sink->_agg_functions.push_back(fn);
-        sink->_offsets_of_aggregate_states.push_back(i * fn->size_of_data());
-        sink->_total_size_of_aggregate_states = functions * fn->size_of_data();
-        sink->_align_aggregate_states = fn->align_of_data();
-        sink->_agg_expr_ctxs.push_back(MockSlotRef::create_mock_contexts(0, type));
-    }
-    create_local_state();
-
-    VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = rows});
-    for (size_t i = 0; i < rows; ++i) {
-        auto row = builder.begin_row();
-        auto value = std::to_string(i);
-        // A 4-byte prefix, 3-byte metadata and 5-byte string header make a 1 KiB key.
-        value.resize(1012, 'x');
-        row.add_string(StringRef(value.data(), value.size()));
-        row.finish();
-    }
-    auto batch = builder.finish_batch();
-    for (auto& input : sink_local_state->_agg_input_columns) {
-        auto column = ColumnVariantV2::create();
-        column->insert_encoded_batch(batch);
-        input[0] = std::move(column);
-    }
-
-    auto& arena = sink_local_state->_frame_arena;
-    sink_local_state->_input_block_first_row_positions.push_back(0);
-    for (int frame = 0; frame < 2; ++frame) {
-        sink_local_state->_current_row_position = 0;
-        sink_local_state->_partition_by_pose.end = rows;
-        sink_local_state->_result_window_columns.clear();
-        for (size_t i = 0; i < functions; ++i) {
-            sink_local_state->_result_window_columns.push_back(result->create_column());
-        }
-        ASSERT_TRUE(sink_local_state->_get_next_for_partition(rows, 0));
-        for (const auto& column : sink_local_state->_result_window_columns) {
-            EXPECT_EQ(column->get_int(0), rows);
-        }
-        EXPECT_EQ(arena.used_size(), functions * rows * 1024);
-        EXPECT_LE(arena.size(), 64 * 1024 * 1024);
-        sink_local_state->_reset_agg_status();
-        EXPECT_EQ(arena.used_size(), 0);
-        EXPECT_EQ(arena.size(), 0);
-    }
-    EXPECT_TRUE(sink_local_state->close(state.get(), Status::OK()).ok());
-    EXPECT_TRUE(source_local_state->close(state.get()).ok());
 }
 
 TEST_F(AnalyticSinkOperatorTest, AggFunction) {

@@ -60,7 +60,7 @@ template <PrimitiveType T>
 struct AggregateFunctionUniqExactData {
     static constexpr bool is_string_key = is_string_type(T) || is_varbinary(T);
     using Key = std::conditional_t<
-            is_string_key, UInt128,
+            is_string_key || T == TYPE_VARIANT, UInt128,
             std::conditional_t<T == TYPE_ARRAY, UInt64,
                                std::conditional_t<T == TYPE_BOOLEAN, UInt8,
                                                   typename PrimitiveTypeTraits<T>::CppType>>>;
@@ -133,9 +133,7 @@ class AggregateFunctionUniq final
           VarargsExpression,
           NotNullableAggregateFunction {
 public:
-    using KeyType = std::conditional_t<
-            is_string_type(T) || is_varbinary(T), UInt128,
-            std::conditional_t<T == TYPE_ARRAY, UInt64, typename PrimitiveTypeTraits<T>::CppType>>;
+    using KeyType = typename Data::Key;
     AggregateFunctionUniq(const DataTypes& argument_types_)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionUniq<T, Data>>(argument_types_) {}
 
@@ -145,13 +143,28 @@ public:
 
     void reset(AggregateDataPtr __restrict place) const override { this->data(place).reset(); }
 
+    static UInt128 variant_key(const IColumn& column, size_t row, Arena& arena) {
+        const char* begin = nullptr;
+        const auto key = column.serialize_value_into_arena(row, arena, begin);
+        const auto hash = Data::get_key(key);
+        // Only the digest survives this row. Release the canonical bytes immediately.
+        const auto* rolled_back = static_cast<const char*>(arena.rollback(key.size));
+        DCHECK_EQ(rolled_back, key.data);
+        return hash;
+    }
+
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena&) const override {
-        detail::OneAdder<T, Data>::add(this->data(place), *columns[0], row_num);
+             Arena& arena) const override {
+        if constexpr (T == TYPE_VARIANT) {
+            this->data(place).set.insert(variant_key(*columns[0], row_num, arena));
+        } else {
+            detail::OneAdder<T, Data>::add(this->data(place), *columns[0], row_num);
+        }
     }
 
     static ALWAYS_INLINE const KeyType* get_keys(std::vector<KeyType>& keys_container,
-                                                 const IColumn& column, size_t batch_size) {
+                                                 const IColumn& column, size_t batch_size,
+                                                 Arena& arena) {
         if constexpr (is_string_type(T) || is_varbinary(T)) {
             keys_container.resize(batch_size);
             for (size_t i = 0; i != batch_size; ++i) {
@@ -159,10 +172,14 @@ public:
                 keys_container[i] = Data::get_key(value);
             }
             return keys_container.data();
-        } else if constexpr (T == TYPE_ARRAY) {
+        } else if constexpr (T == TYPE_ARRAY || T == TYPE_VARIANT) {
             keys_container.resize(batch_size);
             for (size_t i = 0; i != batch_size; ++i) {
-                keys_container[i] = Data::get_key(column, i);
+                if constexpr (T == TYPE_VARIANT) {
+                    keys_container[i] = variant_key(column, i, arena);
+                } else {
+                    keys_container[i] = Data::get_key(column, i);
+                }
             }
             return keys_container.data();
         } else {
@@ -173,9 +190,9 @@ public:
     }
 
     void add_batch(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
-                   const IColumn** columns, Arena&, bool /*agg_many*/) const override {
+                   const IColumn** columns, Arena& arena, bool /*agg_many*/) const override {
         std::vector<KeyType> keys_container;
-        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size);
+        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size, arena);
 
         std::vector<typename Data::Set*> array_of_data_set(batch_size);
 
@@ -213,9 +230,9 @@ public:
     }
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
-                                Arena&) const override {
+                                Arena& arena) const override {
         std::vector<KeyType> keys_container;
-        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size);
+        const KeyType* keys = get_keys(keys_container, *columns[0], batch_size, arena);
         auto& set = this->data(place).set;
 
         // Precompute hash values to avoid double computation in prefetch + insert
