@@ -968,6 +968,38 @@ TEST_F(DNSCacheTest, refresh_async_skips_hosts_that_are_not_cached) {
     EXPECT_EQ(1U, cache.negative_cache_size_for_test()) << "the eviction stands";
 }
 
+// refresh_async() keeps a host's time only to rate-limit it, and a time older than the interval
+// limits nothing. The refresh thread drops such times, so that the map does not keep every host
+// that ever failed, such as a peer that was then removed from DNS and evicted.
+TEST_F(DNSCacheTest, refresh_async_times_expire_after_the_interval) {
+    bool should_fail = false;
+    DNSCache cache(make_resolver(&should_fail));
+    std::string ip;
+    ASSERT_TRUE(cache.get("retired.test", &ip).ok());
+    ASSERT_TRUE(cache.get("live.test", &ip).ok());
+    cache.refresh_async("retired.test");
+    cache.refresh_async("live.test");
+    cache._erase("retired.test"); // what the periodic refresh does at the failure threshold
+    cache.refresh_pending_for_test();
+    {
+        std::lock_guard<std::mutex> lk(cache._cv_mutex);
+        EXPECT_EQ(2U, cache._last_on_demand_refresh.size())
+                << "a time inside the interval still limits its host";
+        cache._last_on_demand_refresh["retired.test"] -= 2 * DNSCache::kMinOnDemandRefreshInterval;
+    }
+
+    cache.refresh_pending_for_test();
+    {
+        std::lock_guard<std::mutex> lk(cache._cv_mutex);
+        EXPECT_FALSE(cache._last_on_demand_refresh.contains("retired.test"));
+        EXPECT_TRUE(cache._last_on_demand_refresh.contains("live.test"));
+    }
+
+    // Dropping the time changes nothing else: the host's next failure is queued again.
+    cache.refresh_async("retired.test");
+    EXPECT_EQ(1U, cache.pending_refresh_size_for_test());
+}
+
 // The background thread serves a queued hostname right away instead of at its next periodic
 // round (60 seconds by default).
 TEST_F(DNSCacheTest, refresh_thread_serves_queued_host_promptly) {

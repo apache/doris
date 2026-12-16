@@ -117,7 +117,8 @@ private:
     void _refresh_once();
 
     // look up every cached hostname queued by refresh_async(); only a successful lookup changes
-    // the cache, and it only updates the IP of a cached hostname
+    // the cache, and it only updates the IP of a cached hostname. Also drops the refresh_async()
+    // times that no longer limit anything.
     void _refresh_pending();
 
     // a function for refresh daemon thread
@@ -184,7 +185,8 @@ private:
     std::mutex _cv_mutex;
     // hostnames queued by refresh_async()
     std::unordered_set<std::string> _pending_refresh;
-    // hostname -> when refresh_async() last queued it
+    // hostname -> when refresh_async() last queued it. _refresh_pending(), which runs at least once
+    // per refresh period, drops the times older than kMinOnDemandRefreshInterval.
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> _last_on_demand_refresh;
     std::condition_variable _cv;
     std::atomic<bool> stop_refresh {false};

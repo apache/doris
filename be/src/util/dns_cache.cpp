@@ -384,6 +384,14 @@ void DNSCache::_refresh_pending() {
     {
         std::lock_guard<std::mutex> lk(_cv_mutex);
         hostnames.swap(_pending_refresh);
+        // A time older than the interval limits nothing: refresh_async() queues its host as if it
+        // had no time. Drop such times, or the map keeps every hostname that ever failed. Example:
+        // be-3 fails a call once, is then scaled in and removed from DNS, and the cache evicts it;
+        // without this, its time would stay for the life of the process.
+        auto now = std::chrono::steady_clock::now();
+        std::erase_if(_last_on_demand_refresh, [now](const auto& entry) {
+            return now - entry.second >= kMinOnDemandRefreshInterval;
+        });
     }
     for (const auto& hostname : hostnames) {
         if (stop_refresh.load(std::memory_order_acquire)) {
@@ -408,7 +416,10 @@ void DNSCache::_refresh_pending() {
             continue;
         }
         // Store the fresh IP the way _update() does for a successful lookup. Only this thread
-        // evicts, so the host is still cached, and get() only resolves hosts that are not cached.
+        // evicts, so the host is still cached. A get() that missed the cache before the host was
+        // added can still store its own lookup after this one, as it can after the periodic
+        // refresh: the last store wins, and if that is a stale IP, the next call that fails on it
+        // queues another lookup.
         std::unique_lock<std::shared_mutex> lock(mutex);
         auto it = cache.find(hostname);
         DORIS_CHECK(it != cache.end());

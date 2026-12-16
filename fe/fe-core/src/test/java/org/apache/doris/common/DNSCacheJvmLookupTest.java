@@ -37,7 +37,7 @@ import java.util.stream.Collectors;
 public class DNSCacheJvmLookupTest {
 
     @Test
-    public void testNewIpIsSeenAndFailedLookupKeepsJvmAnswer(@TempDir Path dir) throws Exception {
+    public void testLiteralsNewIpAndFailedLookup(@TempDir Path dir) throws Exception {
         Path hosts = dir.resolve("hosts");
         Path output = dir.resolve("output");
         Process process = new ProcessBuilder(
@@ -59,6 +59,8 @@ public class DNSCacheJvmLookupTest {
         List<String> steps = log.lines().filter(line -> line.startsWith("PROBE ")).collect(Collectors.toList());
         Assertions.assertEquals(List.of(
                 "PROBE first 10.0.0.1 10.0.0.1",
+                // IP literals are parsed, not looked up in the hosts file.
+                "PROBE literals 10.0.0.1 0:0:0:0:0:0:0:1",
                 // The JVM still answers with the old IP from its cache.
                 "PROBE moved 10.0.0.1",
                 // DNSCache sees the new IP, and the JVM drops its old answer for connections that dial by name.

@@ -26,8 +26,8 @@ import java.nio.file.Paths;
 /**
  * Runs in the JVM that {@link DNSCacheJvmLookupTest} starts with FE's launch flags and
  * -Djdk.net.hosts.file, so that rewriting the hosts file changes what the JVM resolves.
- * Prints one "PROBE ..." line per step: what DNSCache returns, then what a connection that dials the host
- * by name (an agent Thrift client) gets from the JVM.
+ * Prints one "PROBE ..." line per step: what DNSCache returns, then, for the BE's host name, what a connection
+ * that dials it by name (an agent Thrift client) gets from the JVM.
  */
 public class DNSCacheJvmLookupProbe {
     static final String HOST = "be-0.jvm-lookup.test";
@@ -37,6 +37,9 @@ public class DNSCacheJvmLookupProbe {
         Files.writeString(hosts, "10.0.0.1 " + HOST + "\n");
         DNSCache dnsCache = new DNSCache();
         System.out.println("PROBE first " + dnsCache.get(HOST) + " " + resolveByName());
+
+        // BEs added by IP. The hosts file maps names only: no line lists these as a name.
+        System.out.println("PROBE literals " + dnsCache.get("10.0.0.1") + " " + dnsCache.get("::1"));
 
         // The Pod is recreated with a new IP. The JVM's cached answer stays valid for 30 seconds.
         Files.writeString(hosts, "10.0.0.2 " + HOST + "\n");

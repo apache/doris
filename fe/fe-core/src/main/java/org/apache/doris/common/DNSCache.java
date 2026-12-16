@@ -21,6 +21,7 @@ import org.apache.doris.common.util.NetUtils;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
+import org.apache.commons.validator.routines.InetAddressValidator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -223,7 +224,13 @@ public class DNSCache {
     }
 
     private static String lookUp(String hostname) throws UnknownHostException {
-        return JVM_NAME_SERVICE != null ? JVM_NAME_SERVICE.lookUp(hostname) : NetUtils.getIpByHost(hostname, 0);
+        // An IP literal, such as the host of a BE added by IP, needs no lookup: InetAddress.getByName parses it without
+        // the name service and without its cache. The name service may not know it: with -Djdk.net.hosts.file, a line
+        // "10.0.0.1 be-0.example" resolves be-0.example but not 10.0.0.1.
+        if (JVM_NAME_SERVICE == null || InetAddressValidator.getInstance().isValid(hostname)) {
+            return NetUtils.getIpByHost(hostname, 0);
+        }
+        return JVM_NAME_SERVICE.lookUp(hostname);
     }
 
     /**
