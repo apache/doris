@@ -53,7 +53,7 @@ Usage: $0 <options>
      --stop             stop the specified components
      --reserve-ports    unsupported; configure host port reservations separately
      --no-load-data     do not load data into the components
-     --load-parallel <num>  set the parallel number to load data, default is the 50% of CPU cores
+     --load-parallel <num>  positive number of data-loading workers (default half the CPU count, minimum 1)
      --hive-mode <mode>     hive startup mode: fast, refresh, rebuild
      --hive-modules <list>  comma separated hive modules to refresh
 
@@ -69,7 +69,8 @@ HELP=0
 STOP=0
 NEED_RESERVE_PORTS=0
 export NEED_LOAD_DATA=1
-export LOAD_PARALLEL=$(( $(getconf _NPROCESSORS_ONLN) / 2 ))
+cpu_count=$(getconf _NPROCESSORS_ONLN)
+export LOAD_PARALLEL=$(( cpu_count > 1 ? cpu_count / 2 : 1 ))
 export START_PROGRESS_INTERVAL="${START_PROGRESS_INTERVAL:-60}"
 export HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL:-4}"
 export START_CLEANUP_ON_FAILURE="${START_CLEANUP_ON_FAILURE:-1}"
@@ -170,6 +171,12 @@ fi
 
 if [[ "${CONTAINER_UID}"x == "doris--"x ]]; then
     echo "Must set CONTAINER_UID to a unique name in custom_settings.env"
+    exit 1
+fi
+
+# A snapshot miss can reach the extraction pool after a volume reset.
+if [[ $STOP -ne 1 && ! $LOAD_PARALLEL =~ ^[1-9][0-9]*$ ]]; then
+    echo "Invalid --load-parallel '$LOAD_PARALLEL' (expected a positive integer)" >&2
     exit 1
 fi
 

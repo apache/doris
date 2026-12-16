@@ -27,13 +27,18 @@ cp "$root"/{run-thirdparties-docker.sh,docker-command.sh,docker-health.sh,custom
 cp "$root"/docker-compose/hive/{*.tpl,*_settings.env} docker-compose/hive/
 cp "$root"/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh docker-compose/hive/scripts/bootstrap/
 echo 'echo ./cache' >docker-compose/hive/scripts/prepare-hive-runtime.sh
-touch docker-compose/hive/scripts/prepare-hive-data.sh
+echo 'echo "prepare workers=$LOAD_PARALLEL" >>"$CALLS"' >docker-compose/hive/scripts/prepare-hive-data.sh
 mkdir -p docker-compose/minio
 touch docker-compose/minio/minio-RELEASE.2024-11-07.yaml.tpl
 export PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" MINIO_API_PORT=9001
 export HIVE_SHARED_ID=isolated IP_HOST=127.0.0.1 HIVE_HOST_ALIAS=localhost
 export JFS_CLUSTER_META=postgres://tester@localhost:5732/fixture JFS_BUCKET_DIR="$tmp/bucket"
 printf '#!/bin/sh\nexit 0\n' >bin/juicefs
+cat >bin/getconf <<'EOF'
+#!/bin/sh
+test "$1" = _NPROCESSORS_ONLN || exit 1
+echo "${TEST_CPUS:-8}"
+EOF
 cat >bin/docker <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$CALLS"
@@ -56,6 +61,37 @@ launch() {
 }
 
 grep -Fxq 'CONTAINER_UID="doris--"' custom_settings.env
+# Both host extraction and the container loader must receive the same positive count.
+for cores in 1 7; do
+    : >"$CALLS"
+    TEST_CPUS=$cores launch export -c hive2 --hive-mode rebuild
+    if [[ $cores == 1 ]]; then workers=1; else workers=3; fi
+    grep -Fxq "prepare workers=$workers" "$CALLS" || {
+        echo "FAIL: expected $workers workers on $cores CPU(s)" >&2
+        grep '^prepare workers=' "$CALLS" >&2
+        exit 1
+    }
+    grep -Fq " -e LOAD_PARALLEL=$workers " "$CALLS"
+done
+: >"$CALLS"
+TEST_CPUS=1 launch export -c hive2 --load-parallel 2 --hive-mode rebuild
+grep -Fxq 'prepare workers=2' "$CALLS"
+grep -Fq ' -e LOAD_PARALLEL=2 ' "$CALLS"
+
+# A snapshot attempt resets all four volumes before it can fall back to extraction.
+for invalid in 0 -1 1.5 ''; do
+    : >"$CALLS"
+    if THIRD_PARTY_PREBAKE_ENABLED=1 launch export -c hive2 --load-parallel "$invalid" --hive-mode rebuild; then
+        echo "FAIL: accepted invalid --load-parallel '$invalid'" >&2
+        exit 1
+    fi
+    grep -q 'Invalid --load-parallel' launcher.log
+    [[ ! -s "$CALLS" ]]
+done
+launch export -c hive2 --load-parallel 0 --stop
+grep -q '^compose -p test-hive2 .* down$' "$CALLS"
+echo "PASS: Hive worker counts, validation before reset and stop priority"
+
 for mode in shell export; do
     : >"$CALLS"
     launch "$mode" -c hive3 --hive-mode rebuild
