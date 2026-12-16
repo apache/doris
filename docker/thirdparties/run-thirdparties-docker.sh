@@ -1571,9 +1571,45 @@ start_mariadb() {
         "${ROOT}/docker-compose/mariadb/data"
 }
 
+reset_fluss_storage() {
+    # Scope deletion to this checkout. Never interpret the logical Fluss path
+    # as a host directory. An image restore requires an empty destination.
+    mkdir -p "$1/data" || return 70
+    rootless_fixture_cmd "$1/data" sh -ec '
+        cd /fixture
+        rm -rf state remote paimon minio-control zookeeper-control receipt.json
+        if [ "$1" = cold ]; then
+            mkdir -p state/zk-data state/zk-datalog state/tablet state/minio remote paimon
+            chown 1000:1000 state/zk-data state/zk-datalog
+            chown 9999:9999 state/tablet remote paimon
+        fi
+    ' sh "$2" || return 70
+}
+
+try_fluss_snapshot() {
+    local dir=$1
+    summary_reason=fingerprint
+    summary_fp=$(python3 -B "$dir/prebake.py" fingerprint) || return $?
+    reset_fluss_storage "$dir" empty || return 70
+    summary_reason=restore
+    time_prebake_step restore_s bash "$dir/prebake.sh" restore "${FLUSS_PREBAKE_CANDIDATE:-}" || return $?
+    summary_reason=up
+    time_prebake_step up_s compose_up_stack "$dir/fluss.yaml" "$dir/fluss.env" \
+        -d --wait --wait-timeout 120 "${CONTAINER_UID}fluss-zookeeper" "${CONTAINER_UID}fluss-minio" \
+        "${CONTAINER_UID}fluss-coordinator" "${CONTAINER_UID}fluss-tablet-server" || return $?
+    summary_reason=verify
+    time_prebake_step verify_s bash "$dir/scripts/verify-fixture.sh" --mode restore
+}
+
 start_fluss() {
     local fluss_dir="${ROOT}/docker-compose/fluss"
     local fluss_host_ip
+
+    if [[ $HOST_OS == Linux ]] && command -v flock >/dev/null; then
+        # An export passes the already locked directory to its cold launcher.
+        if [[ ! /proc/self/fd/8 -ef $fluss_dir ]]; then exec 8<"$fluss_dir"; fi
+        flock -n 8 || { echo "Fluss fixture is busy" >&2; return 70; }
+    fi
 
     if [[ "${STOP}" -ne 1 ]]; then
         . "${fluss_dir}/fluss-network.sh"
@@ -1583,9 +1619,10 @@ start_fluss() {
 
     # External mounts its runtime tree at /doris in the container running BE.
     # Native developers normally read the files at their checkout path.
+    local portable=/doris/docker/thirdparties/docker-compose/fluss/data/remote
     local remote_default="$fluss_dir/data/remote"
     if [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 ]]; then
-        remote_default=/doris/docker/thirdparties/docker-compose/fluss/data/remote
+        remote_default=$portable
     fi
     export FLUSS_REMOTE_DATA_DIR="${FLUSS_REMOTE_DATA_DIR:-$remote_default}"
     export FLUSS_COMPOSE_DIR="${fluss_dir}"
@@ -1612,25 +1649,36 @@ start_fluss() {
     # it to reach the object-store warehouse: fetched once into cache/ and bind
     # mounted into both server containers (fluss.env.tpl says why; the images
     # themselves are pulled by compose).
+    start_prebake_summary fluss
     local jar_start=$SECONDS
     bash "${fluss_dir}/fetch-paimon-s3.sh"
     echo "FLUSS_TIMING jar_prepare_s=$((SECONDS - jar_start))"
 
-    # Only reset our own host paths, never the logical path supplied by a caller.
-    # Change ownership inside the daemon namespace so subordinate UIDs map correctly.
-    mkdir -p "$fluss_dir/data"
-    rootless_fixture_cmd "$fluss_dir/data" sh -ec '
-        cd /fixture
-        rm -rf state remote paimon minio-control zookeeper-control
-        mkdir -p state/zk-data state/zk-datalog state/tablet state/minio remote paimon
-        chown 1000:1000 state/zk-data state/zk-datalog
-        chown 9999:9999 state/tablet remote paimon
-    '
+    if [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 && $FLUSS_REMOTE_DATA_DIR == "$portable" ]]; then
+        local status
+        if try_fluss_snapshot "$fluss_dir"; then
+            summary_result=hit
+            summary_reason=ok
+            prebake_summary
+            return 0
+        else
+            status=$?
+        fi
+        if (( status == 70 || status >= 128 )); then return "$status"; fi
+        summary_result=fallback
+        summary_reason="${summary_reason}_$status"
+        echo "Fluss snapshot failed ($summary_reason), rebuilding once from empty storage"
+        compose_down_stack "$fluss_dir/fluss.yaml" "$fluss_dir/fluss.env" --volumes --remove-orphans || return 70
+    elif [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 ]]; then
+        summary_reason=path
+    fi
 
+    reset_fluss_storage "$fluss_dir" cold
     FLUSS_SERVICES_START_EPOCH="$(date +%s)" \
-        compose_up_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" -d --wait
-    compose_cmd "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" logs --no-color --no-log-prefix \
+        time_prebake_step up_s compose_up_stack "$fluss_dir/fluss.yaml" "$fluss_dir/fluss.env" -d --wait
+    compose_cmd "$fluss_dir/fluss.yaml" "$fluss_dir/fluss.env" logs --no-color --no-log-prefix \
         "${CONTAINER_UID}fluss-sql-client" | awk '/^FLUSS_TIMING /'
+    prebake_summary
 }
 
 dump_kerberos_container_state() {

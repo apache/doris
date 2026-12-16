@@ -23,6 +23,7 @@ prebake_repository() {
         iceberg) path=${ICEBERG_PREBAKE_IMAGE_REPO:-} ;;
         hive3) path=${HIVE3_PREBAKE_IMAGE_REPO:-} ;;
         hive2) path=${HIVE2_PREBAKE_IMAGE_REPO:-} ;;
+        fluss) path=${FLUSS_PREBAKE_IMAGE_REPO:-} ;;
         *) return 1 ;;
     esac
     if [[ -z $path && -n $namespace ]]; then
