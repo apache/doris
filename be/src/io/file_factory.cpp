@@ -59,6 +59,17 @@
 namespace doris {
 #include "common/compile_check_begin.h"
 
+void io::FileDescription::set_cache_policy(const TFileRangeDesc& range, TFileType::type system_type,
+                                           bool tvf_schema_request) {
+    // Direct TVFs can supply their own storage endpoint. A path and modification time alone
+    // cannot identify their bytes across requests, even when file cache admission is enabled.
+    const bool is_tvf = tvf_schema_request || range.table_format_params.table_format_type == "tvf";
+    bypass_shared_cache =
+            is_tvf && (system_type == TFileType::FILE_S3 || system_type == TFileType::FILE_HTTP);
+    file_cache_admission = !bypass_shared_cache &&
+                           (!range.__isset.file_cache_admission || range.file_cache_admission);
+}
+
 constexpr std::string_view RANDOM_CACHE_BASE_PATH = "random";
 
 io::FileReaderOptions FileFactory::get_reader_options(const TQueryOptions& option,

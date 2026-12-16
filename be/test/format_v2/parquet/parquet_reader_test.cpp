@@ -83,6 +83,7 @@
 #include "format_v2/schema_reader.h"
 #include "format_v2/table_reader.h"
 #include "gen_cpp/Types_types.h"
+#include "io/file_factory.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/local_file_system.h"
@@ -4526,6 +4527,109 @@ TEST_F(NewParquetReaderTest, ReadMultipleRowGroups) {
 
     EXPECT_EQ(ids, std::vector<int32_t>({1, 2, 3, 4, 5}));
     EXPECT_EQ(values, std::vector<std::string>({"one", "two", "three", "four", "five"}));
+}
+
+TEST(TvfCachePolicyTest, AdmissionIsScopedToTheStorageAndRange) {
+    TFileRangeDesc range;
+    TTableFormatFileDesc format;
+    format.__set_table_format_type("tvf");
+    range.__set_table_format_params(format);
+    range.__set_file_cache_admission(true);
+    io::FileDescription file;
+    TQueryOptions options;
+    options.__set_enable_file_cache(true);
+    const bool previous = config::enable_file_cache;
+    Defer restore_config {[&] { config::enable_file_cache = previous; }};
+    config::enable_file_cache = true;
+    for (auto type : {TFileType::FILE_S3, TFileType::FILE_HTTP}) {
+        file.set_cache_policy(range, type);
+        EXPECT_TRUE(file.bypass_shared_cache);
+        EXPECT_EQ(FileFactory::get_reader_options(options, file).cache_type,
+                  io::FileCachePolicy::NO_CACHE);
+        file.set_cache_policy(TFileRangeDesc {}, type, /*tvf_schema_request=*/true);
+        EXPECT_TRUE(file.bypass_shared_cache);
+        EXPECT_FALSE(file.file_cache_admission);
+    }
+    for (auto type : {TFileType::FILE_LOCAL, TFileType::FILE_HDFS}) {
+        file.set_cache_policy(range, type);
+        EXPECT_FALSE(file.bypass_shared_cache);
+        EXPECT_TRUE(file.file_cache_admission);
+    }
+    format.__set_table_format_type("iceberg");
+    range.__set_table_format_params(format);
+    file.set_cache_policy(range, TFileType::FILE_S3);
+    EXPECT_FALSE(file.bypass_shared_cache);
+    EXPECT_EQ(FileFactory::get_reader_options(options, file).cache_type,
+              io::FileCachePolicy::FILE_BLOCK_CACHE);
+    range.__set_file_cache_admission(false);
+    file.set_cache_policy(range, TFileType::FILE_S3);
+    EXPECT_FALSE(file.bypass_shared_cache);
+    EXPECT_EQ(FileFactory::get_reader_options(options, file).cache_type,
+              io::FileCachePolicy::NO_CACHE);
+}
+
+TEST_F(NewParquetReaderTest, TvfCacheBypassesWarmPagesAndFooter) {
+    write_parquet_file(_file_path, 2);
+    TQueryOptions options;
+    options.__set_enable_parquet_file_page_cache(true);
+    RuntimeState state {options, TQueryGlobals()};
+    FileMetaCache metadata_cache(1024);
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_cache = env->_file_meta_cache;
+    env->_file_meta_cache = &metadata_cache;
+    Defer restore_cache {[&] { env->_file_meta_cache = previous_cache; }};
+    // Read a local fixture through both policies so the physical bytes and mtime stay identical.
+    for (int pass = 0; pass < 4; ++pass) {
+        const bool tvf = pass == 1 || pass == 2;
+        auto properties = std::make_shared<io::FileSystemProperties>();
+        properties->system_type = TFileType::FILE_LOCAL;
+        auto file = std::make_unique<io::FileDescription>();
+        file->path = _file_path;
+        file->file_size = static_cast<int64_t>(std::filesystem::file_size(_file_path));
+        file->mtime = 12345;
+        TTableFormatFileDesc format_desc;
+        format_desc.__set_table_format_type(tvf ? "tvf" : "iceberg");
+        TFileRangeDesc range;
+        range.__set_table_format_params(format_desc);
+        file->set_cache_policy(range, TFileType::FILE_S3);
+        RuntimeProfile profile("parquet_cache_policy");
+        format::parquet::ParquetReader reader(properties, file, nullptr, &profile, std::nullopt,
+                                              false, false);
+        ASSERT_TRUE(reader.init(&state).ok());
+        // A known version permits sibling splits to share this parent's freshly read footer.
+        std::vector<format::PhysicalFileSplit> children;
+        bool was_split = false;
+        ASSERT_TRUE(reader.build_physical_splits(&children, &was_split).ok());
+        ASSERT_TRUE(was_split);
+        ASSERT_EQ(children.size(), 3);
+        ASSERT_NE(children.front().file_context, nullptr);
+        EXPECT_EQ(children.front().file_context, children.back().file_context);
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader.get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->non_predicate_columns = {field_projection(0), field_projection(1)};
+        ASSERT_TRUE(reader.open(request).ok());
+        bool eof = false;
+        size_t total = 0;
+        while (!eof) {
+            Block block = build_file_block(schema);
+            size_t rows = 0;
+            ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
+            total += rows;
+        }
+        EXPECT_EQ(total, ROW_COUNT);
+        EXPECT_GT(profile.get_counter("PageReadCount")->value(), 0);
+        if (tvf) {
+            EXPECT_EQ(profile.get_counter("PageCacheHitCount")->value(), 0);
+            EXPECT_EQ(profile.get_counter("PageCacheMissingCount")->value(), 0);
+            EXPECT_EQ(profile.get_counter("PageCacheWriteCount")->value(), 0);
+            EXPECT_EQ(profile.get_counter("FileFooterHitCache")->value(), 0);
+            EXPECT_EQ(profile.get_counter("FileFooterReadCalls")->value(), 1);
+        } else if (pass == 3) {
+            EXPECT_GT(profile.get_counter("PageCacheHitCount")->value(), 0);
+            EXPECT_EQ(profile.get_counter("FileFooterHitCache")->value(), 1);
+        }
+    }
 }
 
 TEST_F(NewParquetReaderTest, UnknownMtimeSkipsPageCacheForMutableFile) {

@@ -358,7 +358,7 @@ Status ParquetReader::_open_file() {
         if (_file_description.mtime <= 0) {
             _file_description.mtime = _tracing_file_reader->mtime();
         }
-        if (_meta_cache == nullptr ||
+        if (_meta_cache == nullptr || _file_description.bypass_shared_cache ||
             (_file_description.mtime <= 0 && !_file_description.is_immutable)) {
             // wrap _file_metadata with unique ptr, so that it can be released finally.
             RETURN_IF_ERROR(parse_thrift_footer(_tracing_file_reader, &_file_metadata_ptr,
@@ -426,9 +426,7 @@ void ParquetReader::_init_file_description() {
     if (_scan_range.__isset.fs_name) {
         _file_description.fs_name = _scan_range.fs_name;
     }
-    if (_scan_range.__isset.file_cache_admission) {
-        _file_description.file_cache_admission = _scan_range.file_cache_admission;
-    }
+    _file_description.set_cache_policy(_scan_range, _system_properties.system_type);
 }
 
 Status ParquetReader::init_reader(
@@ -935,6 +933,7 @@ Status ParquetReader::_next_row_group_reader() {
     }
     _row_group_eof = false;
 
+    _current_group_reader->set_bypass_shared_cache(_file_description.bypass_shared_cache);
     _current_group_reader->set_preserve_binary_uuid(_preserve_binary_uuid);
     _current_group_reader->set_current_row_group_idx(_current_row_group_index);
     _current_group_reader->set_row_id_column_iterator(_row_id_column_iterator_pair);

@@ -80,6 +80,10 @@ struct FileDescription {
     // locations(or fs), so different files may have different fs.
     std::string fs_name;
     bool file_cache_admission = true;
+    bool bypass_shared_cache = false;
+
+    void set_cache_policy(const TFileRangeDesc& range, TFileType::type system_type,
+                          bool tvf_schema_request = false);
 };
 
 } // namespace io
