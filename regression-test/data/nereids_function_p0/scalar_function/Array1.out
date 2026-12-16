@@ -19366,8 +19366,8 @@ NaN
 \N
 \N
 \N
+[""]
 ["0"]
-[]
 
 -- !sql_split_by_string_Char_notnull --
 \N
@@ -19392,8 +19392,8 @@ NaN
 \N
 \N
 \N
+[""]
 ["0"]
-[]
 
 -- !sql_split_by_string_VarChar --
 \N
@@ -44534,8 +44534,8 @@ NaN
 \N
 \N
 \N
+[""]
 ["0"]
-[]
 
 -- !sql_split_by_string_Char_notnull --
 \N
@@ -44560,8 +44560,8 @@ NaN
 \N
 \N
 \N
+[""]
 ["0"]
-[]
 
 -- !sql_split_by_string_VarChar --
 \N
