@@ -1221,9 +1221,11 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 viewInfo.second)) {
             StatementContext statement = parentContext.getStatementContext();
             Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(null);
+            boolean wasExpandingDorisView = statement.exchangeExpandingDorisView(true);
             try {
                 analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext, false);
             } finally {
+                statement.exchangeExpandingDorisView(wasExpandingDorisView);
                 statement.exchangeExternalViewQualifier(previous);
             }
             if (!SessionVarGuardRewriter.checkSessionVariablesMatch(currentSessionVars, viewInfo.second)) {
