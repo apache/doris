@@ -554,7 +554,18 @@ public class InsertOverwriteTableCommand extends Command
             ConnectContext ctx, StmtExecutor executor) throws Exception {
         InsertIntoTableCommand insertCommand = new InsertIntoTableCommand(logicalQuery, labelName,
                 Optional.of(insertCtx), Optional.empty(), false, branchName);
-        insertCommand.run(ctx, executor);
+        // Re-enable authorization for the executing source plan (skipAuth only exempts internal
+        // temp-partition creation and atomic partition replacement on the target table).
+        boolean prevSkipAuth = ctx.isSkipAuth();
+        ctx.setSkipAuth(false);
+        if (ctx.getStatementContext() != null) {
+            ctx.getStatementContext().setPrivChecked(false);
+        }
+        try {
+            insertCommand.run(ctx, executor);
+        } finally {
+            ctx.setSkipAuth(prevSkipAuth);
+        }
         if (ctx.getState().getStateType() == MysqlStateType.ERR) {
             if (insertCtx.hasCommitted()) {
                 // The rows are durable and only their publication timed out, which the session's

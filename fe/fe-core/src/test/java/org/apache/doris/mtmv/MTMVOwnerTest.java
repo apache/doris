@@ -367,6 +367,12 @@ public class MTMVOwnerTest {
         Assertions.assertTrue(legacy.hasMaterializedPolicyBaseline());
         Assertions.assertTrue(legacy.isPolicySignatureMatched(""));
         Assertions.assertTrue(legacy.canBeCandidate());
+
+        // New-format MTMV JSON with explicit mpb=false preserves unbuilt baseline even when status is SUCCESS.
+        JsonObject unbuiltObj = JsonParser.parseString(json).getAsJsonObject();
+        unbuiltObj.addProperty("mpb", false);
+        MTMV unbuilt = GsonUtils.GSON.fromJson(unbuiltObj, MTMV.class);
+        Assertions.assertFalse(unbuilt.hasMaterializedPolicyBaseline());
     }
 
     @Test
