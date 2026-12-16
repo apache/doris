@@ -21,11 +21,13 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.journal.Journal;
+import org.apache.doris.journal.JournalBatch;
 import org.apache.doris.persist.EditLog.EditLogItem;
 
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.concurrent.BlockingQueue;
@@ -37,36 +39,54 @@ public class EditLogSubmitTest {
     @Test
     public void testQueueOrderAndAwaitCompletion() throws Exception {
         boolean batch = Config.enable_batch_editlog;
-        Config.enable_batch_editlog = true;
+        int maxItems = Config.batch_edit_log_max_item_num;
+        long maxBytes = Config.batch_edit_log_max_byte_size;
         try {
+            Config.enable_batch_editlog = true;
+            Config.batch_edit_log_max_item_num = 2;
+            Config.batch_edit_log_max_byte_size = 1024 * 1024;
             EditLog log = Mockito.mock(EditLog.class, Mockito.CALLS_REAL_METHODS);
+            Journal journal = Mockito.mock(Journal.class);
             BlockingQueue<EditLogItem> queue = new LinkedBlockingQueue<>();
             Deencapsulation.setField(log, "logEditQueue", queue);
+            Deencapsulation.setField(log, "journal", journal);
+            Deencapsulation.setField(log, "lastEditLogRollTimeMs", System.currentTimeMillis());
             Mockito.doReturn(1).when(log).getNumEditStreams();
+            Mockito.when(journal.write(Mockito.any(JournalBatch.class))).thenReturn(42L);
             EditLogItem first = log.submitEdit(OperationType.OP_ALTER_MTMV, new Text("first"));
             EditLogItem second = log.submitEdit(OperationType.OP_ALTER_MTMV, new Text("second"));
-            Assertions.assertSame(first, queue.remove());
-            Assertions.assertSame(second, queue.remove());
-            Assertions.assertTrue(queue.isEmpty());
-            FutureTask<Long> flushed = new FutureTask<>(first::await);
-            Thread waiter = new Thread(flushed, "edit-log-waiter");
-            waiter.setDaemon(true);
-            waiter.start();
+            FutureTask<Long> firstResult = new FutureTask<>(first::await);
+            FutureTask<Long> secondResult = new FutureTask<>(second::await);
+            Thread firstWaiter = startWaiter(firstResult, "first-edit-waiter");
+            Thread secondWaiter = startWaiter(secondResult, "second-edit-waiter");
             try {
-                // Wait until await() has actually blocked before simulating the journal flush.
-                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> waiter.getState() == Thread.State.WAITING);
+                // Block both callers before the real flusher assigns consecutive IDs and wakes them.
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() ->
+                        firstWaiter.getState() == Thread.State.WAITING
+                                && secondWaiter.getState() == Thread.State.WAITING);
             } finally {
-                synchronized (first.lock) {
-                    first.logId = 42L;
-                    first.finished = true;
-                    first.lock.notifyAll();
-                }
+                Deencapsulation.invoke(log, "flushEditLog");
             }
-            Assertions.assertEquals(Long.valueOf(42), flushed.get(10, TimeUnit.SECONDS));
-            Assertions.assertEquals(42L, first.await());
+            Assertions.assertEquals(42L, firstResult.get(10, TimeUnit.SECONDS));
+            Assertions.assertEquals(43L, secondResult.get(10, TimeUnit.SECONDS));
+            Assertions.assertTrue(queue.isEmpty());
+            ArgumentCaptor<JournalBatch> written = ArgumentCaptor.forClass(JournalBatch.class);
+            Mockito.verify(journal).write(written.capture());
+            Assertions.assertEquals(2, written.getValue().getJournalEntities().size());
+            Assertions.assertSame(first.entity, written.getValue().getJournalEntities().get(0));
+            Assertions.assertSame(second.entity, written.getValue().getJournalEntities().get(1));
         } finally {
             Config.enable_batch_editlog = batch;
+            Config.batch_edit_log_max_item_num = maxItems;
+            Config.batch_edit_log_max_byte_size = maxBytes;
         }
+    }
+
+    private static Thread startWaiter(FutureTask<Long> result, String name) {
+        Thread thread = new Thread(result, name);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
     }
 
     @Test

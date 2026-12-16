@@ -23,7 +23,6 @@ suite("test_information_schema_timezone", "p0,external") {
     def originalTimeZone = sql("select @@time_zone")[0][0]
     onFinish {
         sql """ SET time_zone = '${originalTimeZone}' """
-        sql """ DROP TABLE IF EXISTS ${table_name} """
     }
     sql """ SET time_zone = "Asia/Shanghai" """
     sql """ DROP TABLE IF EXISTS ${table_name} """
@@ -206,11 +205,8 @@ suite("test_information_schema_timezone", "p0,external") {
     logger.info("rowsets_res_2 = " + rowsets_res_2);
     assertEquals(rowsets_res_1[0][0..2], rowsets_res_2[0][0..2])
     assertEquals(true, isEightHoursDiff(rowsets_res_1[0][3], rowsets_res_2[0][3]))
-    if (rowsets_res_1[0][4] == null || rowsets_res_2[0][4] == null) {
-        assertEquals(rowsets_res_1[0][4], rowsets_res_2[0][4])
-    } else {
-        assertEquals(true, isEightHoursDiff(rowsets_res_1[0][4], rowsets_res_2[0][4]))
-    }
+    // A rowset from the fresh insert must report a write timestamp in both sessions.
+    assertEquals(true, isEightHoursDiff(rowsets_res_1[0][4], rowsets_res_2[0][4]))
 
     // 5. backend_kerberos_ticket_cache
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
