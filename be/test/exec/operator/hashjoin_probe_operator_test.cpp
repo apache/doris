@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -119,7 +120,8 @@ public:
         bool is_broadcast_join {false};
         bool null_safe_equal {false};
         bool has_other_join_conjuncts {false};
-        std::optional<uint32_t> expected_direct_mapping_range {};
+        std::optional<uint32_t> expected_direct_mapping_range = std::nullopt;
+        bool expect_packed_string32 {false};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -263,9 +265,12 @@ public:
         st = sink_operator->sink(_helper.runtime_state.get(), &empty_block, true);
         ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
+        auto& method =
+                sink_local_state->_shared_state->hash_table_variant_vector.front()->method_variant;
+        if (join_params.expect_packed_string32) {
+            EXPECT_TRUE(std::holds_alternative<PackedStringJoinContext<UInt32>>(method));
+        }
         if (join_params.expected_direct_mapping_range) {
-            auto& method = sink_local_state->_shared_state->hash_table_variant_vector.front()
-                                   ->method_variant;
             std::visit(
                     [&](auto& ctx) {
                         if constexpr (std::is_same_v<std::decay_t<decltype(ctx)>, std::monostate>) {
@@ -411,6 +416,36 @@ TEST_F(HashJoinProbeOperatorTest, DirectMappingIncludesRealZero) {
                                      {false}, {true}, build, probe, output));
     ASSERT_EQ(output.rows(), 1);
     check_column_value<Int32>(*output.get_by_position(1).column, 0, 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, PackedStringIgnoresHiddenLongKeys) {
+    // The hidden keys would widen the packed key to UInt64 or disable packing altogether.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"CN", "12345678", "abcdefghijklmnopq", "US"}, {0, 1, 1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"US", "12345678", "CN"}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expect_packed_string32 = true}, {TPrimitiveType::STRING},
+                                     {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(1).column,
+                        {Field::create_field<TYPE_STRING>("US")});
+}
+
+TEST_F(HashJoinProbeOperatorTest, PackedStringIgnoresHiddenTrailingZero) {
+    // A real trailing zero precludes packing. A masked one must not affect empty-string or NULL matches.
+    const std::string trailing_zero("a\0", 2);
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeString>({"", trailing_zero}, {0, 1})};
+    std::vector<Block> probe = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"", trailing_zero, ""}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.null_safe_equal = true, .expect_packed_string32 = true},
+                                     {TPrimitiveType::STRING}, {true}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 2);
+    check_column_values(*output.get_by_position(1).column,
+                        {Field::create_field<TYPE_STRING>(""), Field()});
 }
 
 TEST_F(HashJoinProbeOperatorTest, InnerJoinEmptyBuildSide) {

@@ -708,10 +708,12 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_pt
     }
 
     if (data_types.size() == 1 && is_string_type(data_types[0]->get_primitive_type())) {
-        const size_t max_length = with_join_string_column(*raw_ptrs[0], [](const auto& column) {
-            return packed_string_join::max_build_key_length(
-                    column.get_chars().data(), column.get_offsets().data() - 1, column.size());
-        });
+        const size_t max_length =
+                with_join_string_column(*raw_ptrs[0], [null_map](const auto& column) {
+                    return packed_string_join::max_build_key_length(column.get_chars().data(),
+                                                                    column.get_offsets().data() - 1,
+                                                                    column.size(), null_map);
+                });
         if (max_length != 0) {
             for (auto& variant_ptr : variant_ptrs) {
                 auto& variant = variant_ptr->method_variant;
