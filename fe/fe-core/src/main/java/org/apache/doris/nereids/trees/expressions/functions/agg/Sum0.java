@@ -57,7 +57,7 @@ import java.util.List;
 public class Sum0 extends NotNullableAggregateFunction
         implements UnaryExpression, ExplicitlyCastableSignature, ComputePrecisionForSum,
         SupportWindowAnalytic, RollUpTrait, SupportMultiDistinct, NeedSessionVarGuard,
-        NullIgnoringAggregateFunction {
+        NullIgnoringAggregateFunction, FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(DoubleType.INSTANCE).args(DoubleType.INSTANCE),

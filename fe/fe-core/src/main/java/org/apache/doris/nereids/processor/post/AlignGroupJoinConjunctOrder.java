@@ -26,7 +26,6 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.util.GroupJoinFusionUtils;
-import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 
@@ -61,13 +60,6 @@ public class AlignGroupJoinConjunctOrder extends PlanPostProcessor {
             return rewritten;
         }
         aggregate = (PhysicalHashAggregate<? extends Plan>) rewritten;
-
-        // Registered only when enable_group_join_fusion is on; fusion is additionally disabled
-        // when spill is on, so no reordering is needed in that case either.
-        ConnectContext connectContext = ConnectContext.get();
-        if (connectContext == null || connectContext.getSessionVariable().enableSpill) {
-            return aggregate;
-        }
 
         // Mirror the fusion shape: aggregate directly over a hash join (optionally through one
         // project).

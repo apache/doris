@@ -124,6 +124,7 @@ public:
     // Non-owning and initialized to a valid object by the constructor.
     OlapReaderStatistics* stats;
     bool use_page_cache = false;
+    bool skip_index_iterators = false;
     uint32_t block_row_max = 4096 - 32; // see https://github.com/apache/doris/pull/11816
     // Effective adaptive batch size byte budget.
     size_t preferred_block_size_bytes = 8388608UL;

@@ -36,6 +36,7 @@
 #include <sstream>
 
 #include "common/logging.h"
+#include "cpp/sync_point.h"
 #include "service/backend_options.h"
 #include "service/http/http_channel.h"
 #include "service/http/http_handler.h"
@@ -146,6 +147,7 @@ void EvHttpServer::start() {
                 std::lock_guard lock(_event_bases_lock);
                 base = _event_bases[i];
             }
+            TEST_SYNC_POINT("EvHttpServer::start:before_dispatch");
             event_base_dispatch(base.get());
         });
         CHECK(status.ok());
@@ -157,15 +159,24 @@ void EvHttpServer::stop() {
     close(_server_fd);
     _server_fd = -1;
 
-    // 2. Break all event loops to make dispatch return
+    // 2. Ask every event loop to exit, so that dispatch returns. A worker may not have entered
+    // its loop yet: start() -> stop() asks the loops to exit -> the pool runs the worker's task,
+    // which only then calls event_base_dispatch(), e.g. when a test stops the server it has just
+    // started. event_base_loopbreak() would be lost in that order, because event_base_loop()
+    // clears the break flag when it starts; the worker would wait for events forever, and
+    // _workers->shutdown() below for the worker. event_base_loopexit() activates an event
+    // instead, which ends the loop the next time the loop runs, whether it is running already
+    // or starts later.
     {
         std::lock_guard<std::mutex> lock(_event_bases_lock);
         for (int i = 0; i < _num_workers; ++i) {
             if (_event_bases[i]) {
-                event_base_loopbreak(_event_bases[i].get());
+                CHECK_EQ(event_base_loopexit(_event_bases[i].get(), nullptr), 0)
+                        << "Couldn't ask an event loop to exit.";
             }
         }
     }
+    TEST_SYNC_POINT("EvHttpServer::stop:loops_told_to_exit");
 
     // 3. Wait for all worker threads to finish event_base_dispatch
     _workers->shutdown();

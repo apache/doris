@@ -18,12 +18,16 @@
 package org.apache.doris.nereids.trees.expressions.functions.table;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Properties;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 import org.apache.doris.tablefunction.FullTextSearchTableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 
+import java.util.List;
 import java.util.Set;
 
 /** full_text_search: the rows of a plugin catalog's table that best match a text query. */
@@ -33,16 +37,38 @@ public class FullTextSearch extends ExternalSearch {
     }
 
     public FullTextSearch(Properties properties, Set<String> deferredArguments) {
-        super(FullTextSearchTableValuedFunction.NAME, properties, deferredArguments);
+        this(properties, deferredArguments, null);
+    }
+
+    private FullTextSearch(Properties properties, Set<String> deferredArguments,
+            ExternalSearchTableValuedFunction preparedFunction) {
+        super(FullTextSearchTableValuedFunction.NAME, properties, deferredArguments, preparedFunction);
     }
 
     @Override
     public FullTextSearch withDeferredArguments(Set<String> deferredArguments) {
-        return new FullTextSearch(getTVFProperties(), deferredArguments);
+        return new FullTextSearch(getTVFProperties(), deferredArguments,
+                this.deferredArguments.equals(deferredArguments) ? preparedFunction : null);
+    }
+
+    @Override
+    public FullTextSearch withSearchFunction(ExternalSearchTableValuedFunction function) {
+        return new FullTextSearch(getTVFProperties(), deferredArguments, function);
+    }
+
+    @Override
+    public FullTextSearch withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == 1);
+        Properties properties = (Properties) children.get(0);
+        return new FullTextSearch(properties, deferredArguments,
+                properties.equals(getTVFProperties()) ? preparedFunction : null);
     }
 
     @Override
     protected TableValuedFunctionIf toCatalogFunction() {
+        if (preparedFunction != null) {
+            return preparedFunction;
+        }
         try {
             return new FullTextSearchTableValuedFunction(getTVFProperties().getMap(), deferredArguments);
         } catch (Throwable t) {

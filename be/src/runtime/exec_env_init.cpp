@@ -64,6 +64,7 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/cache/partial_block_writeback_manager.h"
+#include "io/cache/tablet_cache_policy_registry.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_range_read_scheduler.h"
 #include "io/fs/hdfs_file_writer.h"
@@ -107,7 +108,6 @@
 #include "service/backend_service.h"
 #include "service/point_query_executor.h"
 #include "storage/adaptive_thread_pool_controller.h"
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/cache/page_cache.h"
 #include "storage/id_manager.h"
 #include "storage/index/ann/ann_index_result_cache/ann_index_result_cache.h"
@@ -527,6 +527,10 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     RETURN_IF_ERROR(_spill_file_mgr->init());
     RETURN_IF_ERROR(_runtime_query_statistics_mgr->start_report_thread());
     _dict_factory = new doris::DictionaryFactory();
+    // File caches open before the storage engine. Start metadata fetches only once it is ready.
+    if (config::enable_file_cache) {
+        io::TabletCachePolicyRegistry::instance()->start_refresh();
+    }
     _s_ready = true;
 
     init_simdjson_parser();
@@ -647,20 +651,6 @@ Status ExecEnv::init_mem_env() {
     LOG(INFO) << "Storage page cache memory limit: "
               << PrettyPrinter::print(storage_cache_limit, TUnit::BYTES)
               << ", origin config value: " << config::storage_page_cache_limit;
-
-    // Init ANN index IVF list cache (dedicated cache for IVF on disk)
-    {
-        int64_t ann_cache_limit = ParseUtil::parse_mem_spec(config::ann_index_ivf_list_cache_limit,
-                                                            MemInfo::mem_limit(),
-                                                            MemInfo::physical_mem(), &is_percent);
-        while (!is_percent && ann_cache_limit > MemInfo::mem_limit() / 2) {
-            ann_cache_limit = ann_cache_limit / 2;
-        }
-        _ann_index_ivf_list_cache = AnnIndexIVFListCache::create_global_cache(ann_cache_limit);
-        LOG(INFO) << "ANN index IVF list cache memory limit: "
-                  << PrettyPrinter::print(ann_cache_limit, TUnit::BYTES)
-                  << ", origin config value: " << config::ann_index_ivf_list_cache_limit;
-    }
 
     // Init row cache
     int64_t row_cache_mem_limit =
@@ -912,6 +902,11 @@ void ExecEnv::destroy() {
     // Memory barrier to prevent other threads from accessing destructed resources
     _s_ready = false;
 
+    // A refresh can still be fetching tablet metadata through the storage engine.
+    if (config::enable_file_cache) {
+        io::TabletCachePolicyRegistry::instance()->stop_refresh();
+    }
+
     SAFE_STOP(_wal_manager);
     _wal_manager.reset();
     SAFE_STOP(_load_channel_mgr);
@@ -1002,7 +997,6 @@ void ExecEnv::destroy() {
     SAFE_DELETE(_tablet_column_object_pool);
 
     // _storage_page_cache must be destoried before _cache_manager
-    SAFE_DELETE(_ann_index_ivf_list_cache);
     SAFE_DELETE(_storage_page_cache);
 
     SAFE_DELETE(_small_file_mgr);

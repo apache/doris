@@ -55,6 +55,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -125,7 +126,7 @@ public class Backend implements Writable {
     // this field is set by tablet report, and just for metric monitor, no need to persist.
     private volatile long tabletMaxCompactionScore = 0;
     // Bytes of query spill this BE currently holds in object storage, from its latest disk report
-    // (cloud mode, spill_storage_type=s3). Like the disk capacity, only the master FE keeps it.
+    // (cloud mode, spill_storage_type=remote). Like the disk capacity, only the master FE keeps it.
     private volatile long remoteSpillBytes = 0;
 
     // additional backendStatus information for BE, display in JSON format
@@ -157,6 +158,8 @@ public class Backend implements Writable {
     private volatile boolean supportsPaimonRustReader;
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
     private transient volatile long fileEncryptionHeartbeatTimeMs;
+    private transient volatile long lanceApproxModeHeartbeatTimeMs;
+    private transient volatile long nativeAvroHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -282,10 +285,31 @@ public class Backend implements Writable {
         return age <= 3_000L * Config.heartbeat_interval_second;
     }
 
+    public boolean isLanceApproxModeSupported() {
+        long heartbeatTimeMs = lanceApproxModeHeartbeatTimeMs;
+        if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
+            return false;
+        }
+        long age = Math.abs(System.currentTimeMillis() - heartbeatTimeMs);
+        return age <= 3_000L * Config.heartbeat_interval_second;
+    }
+
     /** Connector-facing capabilities reported by this backend. */
     public Set<String> getConnectorCapabilities() {
-        return supportsPaimonRustReader
-                ? Collections.singleton("paimon-rust-reader") : Collections.emptySet();
+        Set<String> capabilities = new HashSet<>();
+        if (supportsPaimonRustReader) {
+            capabilities.add("paimon-rust-reader");
+        }
+        if (isLanceApproxModeSupported()) {
+            capabilities.add("lance-approx-mode");
+        }
+        // A reserved enum or a restored image does not prove that the current BE can decode Avro.
+        long avroHeartbeat = nativeAvroHeartbeatTimeMs;
+        if (isAlive() && avroHeartbeat >= PROCESS_START_TIME_MS
+                && Math.abs(System.currentTimeMillis() - avroHeartbeat) <= 3_000L * Config.heartbeat_interval_second) {
+            capabilities.add("native-avro-reader");
+        }
+        return Collections.unmodifiableSet(capabilities);
     }
 
     public int getBePort() {
@@ -902,10 +926,23 @@ public class Backend implements Writable {
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
         long previousCapabilityTime = fileEncryptionHeartbeatTimeMs;
         fileEncryptionHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
-                && hbResponse.isNativeFileEncryptionSupported() ? hbResponse.getHbTime() : 0;
+                && hbResponse.isNativeFileEncryptionSupported()
+                && hbResponse.getNativeFileEncryptionVersion() >= 2 ? hbResponse.getHbTime() : 0;
+        // A boolean-only heartbeat proves the legacy subset, not AGS1 or extended Parquet execution.
         // Positive leases must reach followers every round. Missing/failed heartbeats must revoke them
         // immediately, even while the usual liveness grace still considers the backend alive.
         boolean isChanged = previousCapabilityTime != 0 || fileEncryptionHeartbeatTimeMs != 0;
+        long previousLanceCapabilityTime = lanceApproxModeHeartbeatTimeMs;
+        // Images and failed heartbeats cannot attest the current BE understands the selected search mode.
+        lanceApproxModeHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isLanceApproxModeSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousLanceCapabilityTime != 0 || lanceApproxModeHeartbeatTimeMs != 0;
+        long previousAvroCapabilityTime = nativeAvroHeartbeatTimeMs;
+        // Revoke Avro admission immediately on a legacy, failed or downgraded heartbeat, even
+        // while liveness grace still permits scheduling ordinary Parquet/ORC work on this BE.
+        nativeAvroHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isNativeAvroReaderSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousAvroCapabilityTime != 0 || nativeAvroHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
@@ -1027,6 +1064,7 @@ public class Backend implements Writable {
                     backendStatus.isShutdown, arrowFlightSqlPort, beMemory);
             snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
             snapshot.setNativeFileEncryptionSupported(false);
+            snapshot.setLanceApproxModeSupported(false);
             return snapshot;
         }
         return response;

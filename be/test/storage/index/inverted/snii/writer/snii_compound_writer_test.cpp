@@ -61,6 +61,7 @@
 #include "storage/index/inverted/snii/snii_query_oracle.h"
 #include "storage/index/inverted/snii/writer/logical_index_writer.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 using namespace doris::snii;
@@ -1502,15 +1503,15 @@ std::vector<uint8_t> WriteFixtureAtBlockSize(int64_t block_size, bool cloud_mode
     const bool saved_cache = doris::config::enable_file_cache;
     const std::string saved_deploy_mode = doris::config::deploy_mode;
     const std::string saved_cloud_unique_id = doris::config::cloud_unique_id;
-    doris::config::file_cache_each_block_size = block_size;
-    doris::config::enable_file_cache = true;
-    doris::config::deploy_mode = cloud_mode ? "cloud" : "";
-    doris::config::cloud_unique_id.clear();
+    doris::test::set_config(doris::config::file_cache_each_block_size, block_size);
+    doris::test::set_config(doris::config::enable_file_cache, true);
+    doris::test::set_config(doris::config::deploy_mode, cloud_mode ? "cloud" : "");
+    doris::test::set_config(doris::config::cloud_unique_id, "");
     doris::Defer restore {[&] {
-        doris::config::file_cache_each_block_size = saved_block;
-        doris::config::enable_file_cache = saved_cache;
-        doris::config::deploy_mode = saved_deploy_mode;
-        doris::config::cloud_unique_id = saved_cloud_unique_id;
+        doris::test::set_config(doris::config::file_cache_each_block_size, saved_block);
+        doris::test::set_config(doris::config::enable_file_cache, saved_cache);
+        doris::test::set_config(doris::config::deploy_mode, saved_deploy_mode);
+        doris::test::set_config(doris::config::cloud_unique_id, saved_cloud_unique_id);
     }};
 
     const std::string path = TempPath();
@@ -1643,17 +1644,13 @@ TEST(SniiCompoundWriter, SkipsPaddingOutsideCloudMode) {
 
 // Guards the arithmetic in the other direction: with the block size disabled the writer must not
 // consult it at all, rather than treating 0 as "align to everything".
-TEST(SniiCompoundWriter, AddsNoPaddingWhenBlockSizeIsDisabled) {
-    const int64_t saved_block = doris::config::file_cache_each_block_size;
-    const std::string saved_deploy_mode = doris::config::deploy_mode;
+DORIS_TEST_CONFIG(SniiCompoundWriter, AddsNoPaddingWhenBlockSizeIsDisabled) {
     doris::config::file_cache_each_block_size = 0;
     // Cloud mode, so that the disabled block size is the only thing that can turn padding off.
     doris::config::deploy_mode = "cloud";
-    doris::Defer restore {[&] {
-        doris::config::file_cache_each_block_size = saved_block;
-        doris::config::deploy_mode = saved_deploy_mode;
-    }};
+}
 
+TEST(SniiCompoundWriter, AddsNoPaddingWhenBlockSizeIsDisabled) {
     const std::string path = TempPath();
     {
         io::LocalFileWriter w;

@@ -498,7 +498,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanFragment planFragment = physicalResultSink.child().accept(this, context);
         TResultSinkType resultSinkType = context.getConnectContext() != null
                 ? context.getConnectContext().getResultSinkType() : null;
-        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType));
+        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType,
+                context.getConnectContext() != null && context.getSessionVariable().isArrowFlightSqlMapAsList()));
         return planFragment;
     }
 
@@ -858,6 +859,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 pluginScanNode.setTopnLazyMaterializedColumns(
                         lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));
             }
+            fileScan.getVectorSearch().ifPresent(pluginScanNode::setVectorSearch);
             // Forward TABLESAMPLE (mirrors the legacy Hive branch below). Whether it is actually applied
             // is decided in PluginDrivenScanNode by the connector's supportsTableSample() capability: a
             // connector whose split ranges carry byte lengths (Hive) samples; the others no-op with a
@@ -1165,14 +1167,23 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return exprs;
     }
 
+    static void populateSearchPrefilter(PhysicalTVFRelation relation, ScanNode node,
+            PlanTranslatorContext context) {
+        if (!relation.getSearchPrefilter().isEmpty()) {
+            ((PluginDrivenScanNode) node).setVectorPrefilter(relation.getSearchPrefilter().stream()
+                    .map(expression -> ExpressionTranslator.translate(expression, context))
+                    .collect(Collectors.toList()));
+        }
+    }
+
     @Override
     public PlanFragment visitPhysicalTVFRelation(PhysicalTVFRelation tvfRelation, PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (context.getRelationPushAggOp(tvfRelation.getRelationId()) == TPushAggOp.COUNT) {
             scanNode.setPushDownAggNoGrouping(TPushAggOp.COUNT);
             scanNode.setPushDownCountSlotIds(ImmutableList.of());
@@ -2938,12 +2949,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     @Override
     public PlanFragment visitPhysicalLazyMaterializeTVFScan(PhysicalLazyMaterializeTVFScan tvfRelation,
             PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (scanNode instanceof PluginDrivenScanNode) {
             ((PluginDrivenScanNode) scanNode).setTopnLazyMaterializedColumns(
                     lazyColumnNames(tvfRelation.getLazySlots()));
@@ -3081,6 +3092,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         SlotDescriptor smallest = getSmallestSlot(scanNode.getTupleDesc().getSlots());
         scanNode.getTupleDesc().getSlots().removeIf(s -> !requiredWithVirtualColumns.contains(s.getId()));
         if (scanNode.getTupleDesc().getSlots().isEmpty()) {
+            // COUNT(*) hides source types from expression checks, but BE still constructs this scan slot.
+            if (smallest == null) {
+                TableIf table = scanNode.getTupleDesc().getTable();
+                throw new AnalysisException("No supported columns available to scan "
+                        + (table == null ? "tuple " + scanNode.getTupleDesc().getId()
+                                : "table '" + table.getName() + "'"));
+            }
             scanNode.getTupleDesc().getSlots().add(smallest);
         }
         if (context.getSessionVariable() != null
@@ -3316,10 +3334,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     /**
-     * Get the smallest slot in the slot list.
+     * Get the smallest slot whose type has no unsupported fields.
      *
      * @param slots slot list
-     * @return the smallest slot
+     * @return the smallest eligible slot, or null if none is available
      */
     @VisibleForTesting
     @Nullable
@@ -3327,7 +3345,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (slots == null || slots.isEmpty()) {
             return null;
         }
-        return Collections.min(slots, new SlotSizeComparator());
+        // Scan tuples still expose unused schema columns after logical expression validation.
+        return slots.stream()
+                .filter(slot -> !slot.getType().typeContainsUnsupported())
+                .min(new SlotSizeComparator())
+                .orElse(null);
     }
 
     /**
@@ -3423,21 +3445,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private PlanFragment maybeTranslateToGroupJoin(
             Plan aggregate,
             PlanTranslatorContext context) {
-        // Gate: session variable. All queries use the Nereids distribute planner;
-        // the removed enable_nereids_distribute_planner switch no longer selects a planner.
         ConnectContext connectContext = ConnectContext.get();
-        if (connectContext == null
-                || !connectContext.getSessionVariable().isEnableGroupJoinFusion()) {
-            return null;
-        }
-        // Gate: spill not supported
-        if (connectContext.getSessionVariable().enableSpill) {
-            return null;
-        }
-        // Gate: backend capability. GROUP_JOIN_NODE is a new plan node type: a backend that does
-        // not know it rejects the whole fragment, so a rolling upgrade must stay on the regular
-        // HashJoin + Aggregate plan until every backend of the cluster can accept it.
-        if (!GroupJoinFusionUtils.isSupportedByCluster(connectContext)) {
+        if (connectContext == null || !GroupJoinFusionUtils.isEnabled(connectContext)) {
             return null;
         }
 

@@ -97,6 +97,29 @@ reachable by a gateway connector through
 `ConnectorContext.createSiblingConnector` (the hive connector owning a hudi
 sibling is the live example), but never a catalog of its own.
 
+**Mixed catalogs.** Hive reads the format from the HMS registration. Iceberg,
+Hudi and Paimon each run in their own plugin. An existing Hive catalog can read
+Paimon tables without an additional catalog. To create one, specify
+`ENGINE=paimon`. Omitting the engine still creates a Hive table. The Paimon
+sibling uses the Hive catalog's metastore and storage settings. Its metastore
+type is always HMS.
+
+A gateway creates at most one sibling of each type per catalog, through
+`ConnectorContext.createSiblingConnector`. Keep the returned plugin in a
+`SiblingConnector`. Use `forward` or `execute` for metadata so lookup and
+subsequent calls share a statement scope and run with the sibling's context
+classloader. Pass handles through unchanged. Check ownership when the handle
+is produced and route later calls with `ownsHandle` on already loaded plugins.
+Propagate invalidations and close the siblings with the gateway. Fluss uses
+the same mechanism, with its own lake configuration and table name mapping.
+
+For a new HMS format, add its registration markers to
+`HiveTableFormatDetector` and its property mapping to `HiveTableType`.
+Only table-scoped capabilities can be inherited by a mixed catalog. For a
+format that also supports creation, declare the delegated engine on the
+provider, route its explicit CREATE request, and carry the owning plugin's
+schema policy in the delegated schema.
+
 **A statement.** Every metadata acquisition in fe-core funnels through
 `PluginDrivenMetadata` — the single place allowed to call
 `Connector#getMetadata` (an architecture gate enforces this). It memoizes
@@ -140,8 +163,8 @@ producer count. A positive value caps producers per scan; a whole-scan streaming
 source uses one producer.
 
 **Iceberg encryption.** The [encrypted-read admission contract](docs/iceberg-encryption-read.md)
-defines the default-off configuration, initial scope and backend negotiation
-requirements. Encrypted scan execution remains unavailable at this stage.
+defines the default-off configuration, supported native read formats, independent
+column-key provider contract, metadata-table handling and backend negotiation requirements.
 
 **Classloading.** Plugins load child-first, each carrying its own runtime
 closure. Wherever engine code crosses into a plugin — or a bundled library
@@ -248,7 +271,11 @@ metastore/shade/cache). For a write path, the richest example is
    `ConnectorFileSourceOps` (example: `LanceFileFormatConnector`). The search
    table functions (`vector_search`, `full_text_search`) reach a catalog's
    tables through metadata that implements `ConnectorSearchOps` (example:
-   `LanceConnectorMetadata`).
+   `LanceConnectorMetadata`). `SHOW INDEX` lists a table's indexes through
+   metadata that implements `ConnectorIndexOps`, and a metadata table
+   function over one table is declared in
+   `ConnectorProvider#getMetadataTableFunctions` and served by metadata that
+   implements `ConnectorMetadataTableOps` (example: `lance_index_entries`).
 10. **Write path** (if any). Implement the write Ops and
     `Connector#getWritePlanProvider`; copy from `fe-connector-iceberg`.
 11. **Statement-scoped memos.** Follow the `ConnectorStatementScopes`

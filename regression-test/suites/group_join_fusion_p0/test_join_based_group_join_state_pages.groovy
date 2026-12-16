@@ -23,6 +23,7 @@ suite("test_join_based_group_join_state_pages") {
     sql "SET enable_bucketed_hash_agg=false"
     sql "SET enable_bucket_shuffle_join=false"
     sql "SET enable_spill=false"
+    sql "SET enable_force_spill=false"
     sql "SET runtime_filter_mode='OFF'"
     sql "DROP TABLE IF EXISTS gj_join_state_pages_left"
     sql "DROP TABLE IF EXISTS gj_join_state_pages_right"

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#pragma once
+
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
 

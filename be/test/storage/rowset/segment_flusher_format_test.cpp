@@ -53,6 +53,9 @@
 #include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_map.h"
 #include "core/field.h"
 #include "core/value/bitmap_value.h"
 #include "core/value/hll.h"
@@ -95,6 +98,8 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
@@ -766,23 +771,38 @@ TabletSchemaSPtr create_complex_value_schema(TabletStorageFormatPB storage_forma
         schema_pb.set_bf_fpp(0.01);
     }
     auto add_agg_state_column = [&](int32_t unique_id, std::string_view name,
-                                    std::string_view function_name) {
+                                    std::string_view function_name,
+                                    const DataTypePtr& result_type) {
         auto* column = add_column(&schema_pb, unique_id, name, agg_state_type, false, false,
                                   function_name);
         column->set_result_is_nullable(false);
+        result_type->to_protobuf(column->mutable_agg_state_result_type());
         column->set_be_exec_version(kGoldenBeExecVersion);
         return column;
     };
-    auto* count = add_agg_state_column(8, "v_agg_count", "count");
+    auto* count =
+            add_agg_state_column(8, "v_agg_count", "count",
+                                 DataTypeFactory::instance().create_data_type(TYPE_BIGINT, false));
     add_child_column(count, 801, "arg", kKeyTypes[3], false);
-    auto* hll_union = add_agg_state_column(9, "v_agg_hll_union", "hll_union");
+    auto* hll_union =
+            add_agg_state_column(9, "v_agg_hll_union", "hll_union",
+                                 DataTypeFactory::instance().create_data_type(TYPE_HLL, false));
     add_child_column(hll_union, 901, "arg", hll_type, false);
-    auto* array_agg = add_agg_state_column(10, "v_agg_array", "array_agg");
+    auto* array_agg = add_agg_state_column(
+            10, "v_agg_array", "array_agg",
+            std::make_shared<DataTypeArray>(
+                    DataTypeFactory::instance().create_data_type(TYPE_INT, true)));
     add_child_column(array_agg, 1001, "arg", kKeyTypes[3], true);
-    auto* map_agg = add_agg_state_column(11, "v_agg_map", "map_agg_v2");
+    auto* map_agg = add_agg_state_column(
+            11, "v_agg_map", "map_agg_v2",
+            std::make_shared<DataTypeMap>(
+                    DataTypeFactory::instance().create_data_type(TYPE_STRING, true),
+                    DataTypeFactory::instance().create_data_type(TYPE_INT, true)));
     add_child_column(map_agg, 1101, "key", kKeyTypes[12], true);
     add_child_column(map_agg, 1102, "value", kKeyTypes[3], true);
-    auto* bitmap_union = add_agg_state_column(12, "v_agg_bitmap_union", "bitmap_union");
+    auto* bitmap_union =
+            add_agg_state_column(12, "v_agg_bitmap_union", "bitmap_union",
+                                 DataTypeFactory::instance().create_data_type(TYPE_BITMAP, false));
     add_child_column(bitmap_union, 1201, "arg", bitmap_type, false);
 
     auto schema = std::make_shared<TabletSchema>();
@@ -2589,6 +2609,9 @@ Status compare_logical_segments(std::string_view case_name, uint32_t segment_id,
 }
 
 class SegmentFlusherFormatTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     Status verify_golden_segments(std::string_view case_name, const TabletSchemaSPtr& schema,
                                   const RowsetWriterContext& context,
@@ -2677,8 +2700,6 @@ protected:
     }
 
     void SetUp() override {
-        _saved_compression_threshold_kb = config::segment_compression_threshold_kb;
-        _saved_omp_threads_limit = config::omp_threads_limit;
         _saved_omp_max_threads = omp_get_max_threads();
         if (std::getenv(kGoldenOutputDirEnv.data()) == nullptr) {
             ASSERT_TRUE(verify_checked_in_golden_root_manifest().ok());
@@ -2689,14 +2710,12 @@ protected:
         store_paths.emplace_back(std::string(kTestDir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(store_paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {
-        config::segment_compression_threshold_kb = _saved_compression_threshold_kb;
-        config::omp_threads_limit = _saved_omp_threads_limit;
         omp_set_num_threads(_saved_omp_max_threads);
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -2736,7 +2755,7 @@ protected:
             configure_context(context);
         }
 
-        config::segment_compression_threshold_kb = compression_threshold_kb;
+        test::set_config(config::segment_compression_threshold_kb, compression_threshold_kb);
         std::vector<uint32_t> expected_segment_ids(blocks.size());
         std::iota(expected_segment_ids.begin(), expected_segment_ids.end(), 0);
 
@@ -2834,7 +2853,7 @@ protected:
         context.file_writer_creator = file_writer_creator;
         context.segment_collector = segment_collector;
 
-        config::segment_compression_threshold_kb = compression_threshold_kb;
+        test::set_config(config::segment_compression_threshold_kb, compression_threshold_kb);
         SegmentFileCollection segment_files;
         InvertedIndexFileCollection index_files;
         SegmentCreator creator(context, segment_files, index_files);
@@ -2952,8 +2971,6 @@ protected:
     }
 
 private:
-    int32_t _saved_compression_threshold_kb = 0;
-    int32_t _saved_omp_threads_limit = -1;
     int _saved_omp_max_threads = 1;
 };
 
@@ -2961,10 +2978,9 @@ class SegmentFlusherTransformFormatTest : public SegmentFlusherFormatTest {
 protected:
     void SetUp() override {
         SegmentFlusherFormatTest::SetUp();
-        _saved_storage_root_path = config::storage_root_path;
         _storage_root_path =
                 std::filesystem::absolute(fmt::format("{}/storage", kTestDir)).string();
-        config::storage_root_path = _storage_root_path;
+        test::set_config(config::storage_root_path, _storage_root_path);
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(_storage_root_path).ok());
 
         EngineOptions options;
@@ -2983,7 +2999,6 @@ protected:
         _data_dir.reset();
         _engine = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
-        config::storage_root_path = _saved_storage_root_path;
         SegmentFlusherFormatTest::TearDown();
     }
 
@@ -3192,7 +3207,13 @@ protected:
             source_tablet->tablet_schema()->to_schema_pb(&schema_pb);
             schema_pb.set_skip_bitmap_col_idx(
                     source_tablet->tablet_schema()->field_index(SKIP_BITMAP_COL));
-            source_tablet->tablet_meta()->mutable_tablet_schema()->init_from_pb(schema_pb);
+            // The tablet's schema object comes from the process-wide schema cache, shared by every
+            // tablet built from an identical TTabletSchema, so the tablet gets a schema object of
+            // its own instead of having that one rewritten.
+            auto schema = std::make_shared<TabletSchema>();
+            schema->init_from_pb(schema_pb);
+            source_tablet->tablet_meta()->_schema = schema;
+            source_tablet->_max_version_schema = schema;
         }
         EXPECT_TRUE(_engine->create_tablet(changelog_request, &profile).ok());
         auto changelog_tablet = _engine->tablet_manager()->get_tablet(changelog_request.tablet_id);
@@ -3358,15 +3379,12 @@ protected:
     StorageEngine* _engine = nullptr;
     std::unique_ptr<DataDir> _data_dir;
     std::vector<TabletSharedPtr> _tablets;
-    std::string _saved_storage_root_path;
     std::string _storage_root_path;
 };
 
 TEST_F(SegmentFlusherTransformFormatTest, HorizontalCompactionSealsIndexesAfterPostingsAreWritten) {
-    const auto saved_searcher_cache = config::enable_write_index_searcher_cache;
-    Defer restore_cache([&] { config::enable_write_index_searcher_cache = saved_searcher_cache; });
     // Verify the physical files even when cache population cannot expose a missing index.
-    config::enable_write_index_searcher_cache = false;
+    test::set_config(config::enable_write_index_searcher_cache, false);
     for (auto format : {InvertedIndexStorageFormatPB::V1, InvertedIndexStorageFormatPB::V2,
                         InvertedIndexStorageFormatPB::V3}) {
         SCOPED_TRACE(format);
@@ -3959,7 +3977,7 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
 
     // Faiss HNSW construction uses OpenMP above 100 vectors. Keep construction single-threaded so
     // the repeat semantic queries exercise a reproducible graph; raw index bytes are not compared.
-    config::omp_threads_limit = 1;
+    test::set_config(config::omp_threads_limit, 1);
     for (const auto& [storage_format, storage_format_name] :
          std::array {kInvertedIndexFormats[1], kInvertedIndexFormats[2]}) {
         auto schema = create_ann_index_schema(storage_format);

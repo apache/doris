@@ -89,17 +89,9 @@ public class PlanPostProcessors {
         }
         builder.add(new TopNScanOpt());
         builder.add(new FragmentProcessor());
-        // Align the equi-join conjunct order of group-join-fusable aggregates with their GROUP BY
-        // key order. Registered only when GroupJoin fusion is enabled: it must run before runtime
-        // filters are generated (and the plan is translated) - runtime-filter expr_order indexes
-        // the join's conjunct list, so it must observe the final order, and the GroupJoin fusion
-        // gate relies on the alignment as well. When the switch is off the plan must stay
-        // untouched, so the processor is not even added. Fusion also requires a cluster that can
-        // execute GROUP_JOIN_NODE, so unsupported clusters keep the plan untouched as well.
-        boolean groupJoinFusionEnabled = cascadesContext.getConnectContext().getSessionVariable()
-                .isEnableGroupJoinFusion()
-                && GroupJoinFusionUtils.isSupportedByCluster(cascadesContext.getConnectContext());
-        if (groupJoinFusionEnabled) {
+        // Runtime filter expr_order indexes the join conjuncts. Align them before generating
+        // filters, only when the translator can actually use GroupJoin.
+        if (GroupJoinFusionUtils.isEnabled(cascadesContext.getConnectContext())) {
             builder.add(new AlignGroupJoinConjunctOrder());
         }
         if (!cascadesContext.getConnectContext().getSessionVariable().getRuntimeFilterMode()

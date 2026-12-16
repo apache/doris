@@ -163,9 +163,10 @@ void BeExecVersionManager::check_function_compatibility(int current_be_exec_vers
 // 20: start from master
 //   a. read Lance dataset row locations (ROW_VERSION::LANCE_DATASET_ROW_ID) in Top-N lazy
 //      materialization; an older BE reads them as file-local row locations and fetches wrong rows.
-// 21: start from master
-//   a. execute the fused GROUP_JOIN_NODE.
 
+// 21: native nullable intermediate columns for both unary and variadic aggregation.
+//     Persisted nullable AGG_STATE keeps its String column representation and reads legacy bytes.
+// 22: execute the fused GROUP_JOIN_NODE.
 const int BeExecVersionManager::max_be_exec_version = SUPPORT_GROUP_JOIN_VERSION;
 const int BeExecVersionManager::min_be_exec_version = 0;
 std::map<std::string, std::set<int>> BeExecVersionManager::_function_change_map {};

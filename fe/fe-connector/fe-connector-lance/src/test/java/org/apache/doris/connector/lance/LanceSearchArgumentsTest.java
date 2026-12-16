@@ -26,6 +26,7 @@ import org.apache.doris.thrift.TFtsMatchOperator;
 import org.apache.doris.thrift.TFtsQueryType;
 import org.apache.doris.thrift.TFullTextSearchParams;
 import org.apache.doris.thrift.TSearchFilterFormat;
+import org.apache.doris.thrift.TVectorApproxMode;
 import org.apache.doris.thrift.TVectorMetric;
 import org.apache.doris.thrift.TVectorSearchOptions;
 import org.apache.doris.thrift.TVectorSearchParams;
@@ -116,6 +117,53 @@ class LanceSearchArgumentsTest {
         Assertions.assertTrue(request.isPrefilter());
         Assertions.assertFalse(LanceSearchArguments.parse(vector(map("column", "embedding", "query_vector", "[1, 2]",
                 "use_index", "false"))).searchesIndex());
+    }
+
+    @Test
+    void vectorApproximationModesAreAccepted() {
+        for (String mode : new String[] {"fast", "normal", "accurate", " FAST "}) {
+            Assertions.assertDoesNotThrow(() -> LanceSearchArguments.parse(vector(map(
+                    "column", "embedding", "query_vector", "[1, 2]", "approx_mode", mode))).bind(SCHEMA));
+        }
+        for (String mode : new String[] {"", "invalid", "1"}) {
+            assertParseFails(vector(map("column", "embedding", "query_vector", "[1, 2]",
+                    "approx_mode", mode)), "approx_mode");
+        }
+    }
+
+    @Test
+    void approximationModesSurviveThriftRoundTrips() throws Exception {
+        String[] names = {"fast", "normal", "accurate"};
+        TVectorApproxMode[] modes = {TVectorApproxMode.FAST, TVectorApproxMode.NORMAL, TVectorApproxMode.ACCURATE};
+        for (int i = 0; i < names.length; i++) {
+            TVectorSearchOptions options = LanceSearchArguments.parse(vector(map("column", "embedding",
+                    "query_vector", "[1, 2]", "approx_mode", names[i]))).bind(SCHEMA).getRequest()
+                    .getVectorSearchOptions();
+            TVectorSearchOptions decoded = new TVectorSearchOptions();
+            new TDeserializer().deserialize(decoded, new TSerializer().serialize(options));
+            Assertions.assertEquals(modes[i], decoded.getApproxMode());
+        }
+        for (Map<String, String> invalid : Arrays.asList(map("version", "0"), map("version", "-1"),
+                map("tag", "release", "branch", "dev"), map("version", "2", "timestamp", "2026-01-01 00:00:00"),
+                map("branch", ""))) {
+            Map<String, String> args = map("column", "embedding", "query_vector", "[1, 2]");
+            args.putAll(invalid);
+            Assertions.assertThrows(DorisConnectorException.class, () -> LanceSearchArguments.parse(vector(args)));
+        }
+    }
+
+    @Test
+    void searchSnapshotSelectorsAreAcceptedBeforeBinding() {
+        for (Map<String, String> selector : Arrays.asList(map("version", "1"), map("tag", "release"),
+                map("branch", "dev"), map("timestamp", "2026-01-01 00:00:00"),
+                map("branch", "dev", "version", "2"))) {
+            Map<String, String> vectorArgs = map("column", "embedding", "query_vector", "[1, 2]");
+            vectorArgs.putAll(selector);
+            Assertions.assertDoesNotThrow(() -> LanceSearchArguments.parse(vector(vectorArgs)).bind(SCHEMA));
+            Map<String, String> textArgs = map("column", "body", "query", "hello");
+            textArgs.putAll(selector);
+            Assertions.assertDoesNotThrow(() -> LanceSearchArguments.parse(fullText(textArgs)).bind(SCHEMA));
+        }
     }
 
     @Test

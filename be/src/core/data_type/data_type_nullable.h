@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -73,12 +72,7 @@ public:
     MutableColumnPtr create_column() const override;
     Status check_column(const IColumn& column) const override;
 
-    Field get_field(const TExprNode& node) const override {
-        if (node.node_type == TExprNodeType::NULL_LITERAL) {
-            return Field();
-        }
-        return nested_data_type->get_field(node);
-    }
+    Field get_field(const TExprNode& node) const override;
 
     bool equals(const IDataType& rhs) const override;
 
@@ -106,9 +100,8 @@ public:
     FieldWithDataType get_field_with_data_type(const IColumn& column,
                                                size_t row_num) const override;
 #ifdef BE_TEST
-    void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const override {
-        nested_data_type->to_thrift(thrift_type, node);
-    }
+    // Defined in the .cpp so the thrift headers stay out of this header.
+    void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const override;
 #endif
 
 private:

@@ -44,6 +44,18 @@ class OssHdfsPropertiesTest {
     }
 
     @Test
+    void canonicalDlfRegionReachesOssHdfsBinding() {
+        Map<String, String> raw = new HashMap<>();
+        raw.put("oss.hdfs.endpoint", "storage.example.test");
+        raw.put("dlf.catalog.region", "cn-hangzhou");
+        raw.put("dlf.catalog.accessKeyId", "test-access-key");
+        raw.put("dlf.catalog.accessKeySecret", "test-secret-key");
+        Map<String, String> resolved = resolve(raw);
+        Assertions.assertEquals("cn-hangzhou", resolved.get("fs.oss.region"));
+        Assertions.assertEquals("storage.example.test", resolved.get("fs.oss.endpoint"));
+    }
+
+    @Test
     void jindoImplAndCredentialsArePopulated() {
         Map<String, String> resolved = resolve(baseProps());
 

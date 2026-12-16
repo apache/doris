@@ -312,7 +312,9 @@ public class PlanFragment extends TreeNode<PlanFragment> {
                 return;
             }
             Preconditions.checkState(sink == null);
-            sink = new ResultSink(planRoot.getId(), resultSinkType);
+            ConnectContext context = ConnectContext.get();
+            sink = new ResultSink(planRoot.getId(), resultSinkType,
+                    context != null && context.getSessionVariable().isArrowFlightSqlMapAsList());
         }
     }
 

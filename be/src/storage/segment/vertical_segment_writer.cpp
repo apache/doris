@@ -70,6 +70,7 @@
 #include "storage/segment/page_pointer.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/segment/variant/variant_compaction_paths.h"
+#include "storage/segment/variant/variant_desc_fingerprint.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
 #include "storage/segment/variant_stats_calculator.h"
 #include "storage/storage_engine.h"
@@ -141,6 +142,9 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
     meta->set_result_is_nullable(column.get_result_is_nullable());
     meta->set_function_name(column.get_aggregation_name());
     meta->set_be_exec_version(column.get_be_exec_version());
+    if (column.get_agg_state_result_type()) {
+        column.get_agg_state_result_type()->to_protobuf(meta->mutable_agg_state_result_type());
+    }
 }
 
 Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
@@ -779,6 +783,10 @@ Status VerticalSegmentWriter::finalize_columns(uint64_t* index_size) {
 
     group_finalized = true;
     return Status::OK();
+}
+
+std::string VerticalSegmentWriter::variant_desc_fingerprint() const {
+    return variant_util::build_segment_desc_fingerprint(_footer, *_tablet_schema);
 }
 
 Status VerticalSegmentWriter::finalize_footer(uint64_t* segment_file_size,

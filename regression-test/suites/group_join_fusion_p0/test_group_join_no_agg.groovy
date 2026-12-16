@@ -31,6 +31,7 @@ suite("test_group_join_no_agg") {
     // Keep spill deterministic while verifying that no-aggregate queries are ineligible for
     // GroupJoin independently of session settings.
     sql "SET enable_spill=false"
+    sql "SET enable_force_spill=false"
     def query = """SELECT l.k FROM gj_no_agg_left l
         JOIN [shuffle] gj_no_agg_right r ON l.k=r.k GROUP BY l.k ORDER BY l.k"""
     for (serial in [false, true]) {

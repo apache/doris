@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 
@@ -68,6 +69,14 @@ import java.util.stream.Collectors;
 public final class GroupJoinFusionUtils {
 
     private GroupJoinFusionUtils() {}
+
+    /** Check the same session and cluster requirements before reordering join keys and before fusion. */
+    public static boolean isEnabled(ConnectContext connectContext) {
+        SessionVariable session = connectContext.getSessionVariable();
+        // GroupJoin cannot spill. RuntimeState::enable_spill() honors force spill independently.
+        return session.isEnableGroupJoinFusion() && !session.enableSpill && !session.enableForceSpill
+                && isSupportedByCluster(connectContext);
+    }
 
     /**
      * Backend capability gate for fusion: {@code TPlanNodeType.GROUP_JOIN_NODE} is a new plan node
@@ -124,8 +133,8 @@ public final class GroupJoinFusionUtils {
      * unsupported intermediate Project, volatile expressions, session-var-guarded expressions
      * (view/MV outputs bound under different result-affecting session variables), or intermediate
      * project slots) or when the
-     * group-by keys cannot be mapped one-to-one onto the conjuncts. Session-level gates
-     * (enable_group_join_fusion, enable_spill) are checked by the callers, not here.
+     * group-by keys cannot be mapped one-to-one onto the conjuncts. Callers check the session and cluster gates
+     * with {@link #isEnabled(ConnectContext)} before checking the plan shape.
      *
      * @param project the Project between the aggregate and the join, or null when the aggregate
      *        directly consumes the join. GroupJoin can inline deterministic computed

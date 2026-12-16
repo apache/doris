@@ -310,6 +310,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.IsIpv6String;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsNan;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsUuid;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsValidUtf8;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArrayIgnoreNull;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonContains;
@@ -1203,6 +1204,10 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitDatabase(Database database, C context) {
         return visitScalarFunction(database, context);
+    }
+
+    default R visitIvmPlanSignatureFunc(IvmPlanSignatureFunc ivmPlanSignatureFunc, C context) {
+        return visitScalarFunction(ivmPlanSignatureFunc, context);
     }
 
     default R visitDate(Date date, C context) {

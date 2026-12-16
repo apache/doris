@@ -29,6 +29,7 @@ import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
@@ -42,6 +43,7 @@ import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.SessionVariable;
@@ -79,6 +81,8 @@ public class ColumnDefinition {
     private Set<String> generatedColumnsThatReferToThis = new HashSet<>();
     // if add hidden column, must set enableAddHiddenColumn true
     private boolean enableAddHiddenColumn = false;
+    // nested VARBINARY is allowed only when the target connector declares SUPPORTS_NESTED_VARBINARY_TYPES
+    private boolean allowNestedVarbinary = false;
 
     public ColumnDefinition(String name, DataType type, boolean isKey, AggregateType aggType, boolean isNullable,
             Optional<DefaultValue> defaultValue, String comment) {
@@ -183,6 +187,10 @@ public class ColumnDefinition {
 
     public boolean containsNestedSpatialType() {
         return type.isComplexType() && containsSpatialType(type);
+    }
+
+    public boolean containsNestedVarBinaryType() {
+        return type.isComplexType() && TypeCoercionUtils.hasVarBinaryType(type);
     }
 
     public AggregateType getAggType() {
@@ -398,6 +406,20 @@ public class ColumnDefinition {
         return dataType.toCatalogDataType().typeContainsSpatialType();
     }
 
+    /** Persist the source column's effective signature in the new table, including for a legacy source. */
+    public void copyAggStateType(org.apache.doris.catalog.AggStateType source) {
+        AggStateType effective = (AggStateType) DataType.fromCatalogType(source);
+        type = new AggStateType(effective.getFunctionName(), effective.getSubTypes(), effective.getSubTypeNullables(),
+                source.getResultIsNullable(), effective.getResultType());
+    }
+
+    /** Bind newly declared aggregate state signatures before validating or persisting the column. */
+    public void analyzeType() {
+        if (type instanceof AggStateType) {
+            type = ((AggStateType) type).resolveDeclaration();
+        }
+    }
+
     /**
      * validate column definition and analyze
      */
@@ -456,11 +478,8 @@ public class ColumnDefinition {
             throw new AnalysisException(
                     "Cannot use `VARIANT` type column named with a `.` character: " + name);
         }
-        if (allowNestedSpatialTypes) {
-            type.validateDataTypeWithSpatialLeaves();
-        } else {
-            type.validateDataType();
-        }
+        analyzeType();
+        type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
         if (type.typeContainsFile()) {
             throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
                     + "': FILE and types containing FILE cannot be used as table columns");
@@ -862,6 +881,10 @@ public class ColumnDefinition {
 
     public void setEnableAddHiddenColumn(boolean enableAddHiddenColumn) {
         this.enableAddHiddenColumn = enableAddHiddenColumn;
+    }
+
+    public void setAllowNestedVarbinary(boolean allowNestedVarbinary) {
+        this.allowNestedVarbinary = allowNestedVarbinary;
     }
 
     private void validateGeneratedColumnInfo() {

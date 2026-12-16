@@ -148,7 +148,8 @@ private:
                                     const std::shared_ptr<VersionedProcessPool>& versioned_pool);
 
     /**
-     * Read resident set size (RSS) for a single process from /proc/{pid}/statm
+     * Read resident set size (RSS) for a single process from /proc/{pid}/statm (on macOS, from
+     * proc_pidinfo())
      */
     Status _read_process_memory(pid_t pid, size_t* rss_bytes);
 

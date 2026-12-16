@@ -17,7 +17,7 @@
 
 suite("test_lower_case_meta_with_lower_table_conf_auth", "p0,external") {
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = context.config.jdbcUser
     String jdbcPassword = context.config.jdbcPassword
     String s3_endpoint = getS3Endpoint()

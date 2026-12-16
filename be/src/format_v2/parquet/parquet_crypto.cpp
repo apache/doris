@@ -15,11 +15,13 @@
 
 #include "format_v2/parquet/parquet_crypto.h"
 
+#include <openssl/crypto.h>
 #include <thrift/protocol/TCompactProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -41,7 +43,7 @@ namespace crypto_detail {
 // reject their members with -Wsubobject-linkage when this file is included in a unity build.
 struct FileKey {
     ::arrow::util::SecureString key;
-    std::string file_aad;
+    std::shared_ptr<const std::string> file_aad;
 };
 } // namespace crypto_detail
 #endif
@@ -58,7 +60,7 @@ using apache::thrift::transport::TMemoryBuffer;
 
 constexpr size_t MAX_FOOTER_NATIVE_ELEMENT_BYTES =
         std::max({sizeof(tparquet::ColumnChunk), sizeof(tparquet::SchemaElement),
-                  sizeof(tparquet::RowGroup)});
+                  sizeof(tparquet::RowGroup), sizeof(tparquet::ColumnMetaData)});
 constexpr size_t MAX_INDEX_NATIVE_ELEMENT_BYTES =
         std::max({sizeof(std::string), sizeof(tparquet::PageLocation), sizeof(int64_t)});
 
@@ -267,6 +269,10 @@ Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* con
 }
 
 Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
+                                   tparquet::ColumnMetaData* metadata) {
+    return deserialize_bounded(bytes, consumed, metadata);
+}
+Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
                                    tparquet::ColumnIndex* metadata) {
     return deserialize_bounded(bytes, consumed, metadata);
 }
@@ -282,6 +288,8 @@ Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* con
 struct ParquetFileCrypto::Impl {
 #if __has_include(<parquet/encryption/encryption_internal.h>)
     std::shared_ptr<const crypto_detail::FileKey> key;
+    ::parquet::ParquetCipher::type cipher = ::parquet::ParquetCipher::AES_GCM_V1;
+    DorisMap<int32_t, std::shared_ptr<const crypto_detail::FileKey>> column_keys;
 #endif
 };
 struct ParquetColumnCrypto::Impl {
@@ -302,32 +310,60 @@ ParquetColumnCrypto::~ParquetColumnCrypto() = default;
 Status ParquetFileCrypto::create(const TFileEncryptionInfo& info,
                                  const tparquet::FileCryptoMetaData& metadata,
                                  std::shared_ptr<ParquetFileCrypto>* crypto) {
-    if (!info.__isset.version || info.version != 1 || !info.__isset.key ||
+    if (!info.__isset.version || (info.version != 1 && info.version != 2) || !info.__isset.key ||
         (info.key.size() != 16 && info.key.size() != 24 && info.key.size() != 32) ||
         !info.__isset.aad_prefix || info.aad_prefix.size() > 65536) {
         return Status::InvalidArgument("File encryption [INVALID_DESCRIPTOR]");
     }
+    if (info.__isset.column_keys) {
+        if (info.version != 2 || info.column_keys.size() > 65536) {
+            return Status::InvalidArgument("File encryption [INVALID_COLUMN_KEYS]");
+        }
+        for (const auto& [ordinal, key] : info.column_keys) {
+            if (ordinal < 0 || (ordinal & 65535) > 32767 ||
+                (key.size() != 16 && key.size() != 24 && key.size() != 32)) {
+                return Status::InvalidArgument("File encryption [INVALID_COLUMN_KEYS]");
+            }
+        }
+    }
     const auto& algorithm = metadata.encryption_algorithm;
-    if (!algorithm.__isset.AES_GCM_V1 || algorithm.__isset.AES_GCM_CTR_V1) {
+    if (algorithm.__isset.AES_GCM_V1 == algorithm.__isset.AES_GCM_CTR_V1) {
         return Status::NotSupported("File encryption [UNSUPPORTED_CIPHER]");
     }
-    const auto& aes = algorithm.AES_GCM_V1;
-    if (!aes.__isset.aad_file_unique || aes.aad_file_unique.size() != 8) {
-        return Status::Corruption("File encryption [INVALID_FILE_AAD]");
-    }
-    if (aes.supply_aad_prefix && info.aad_prefix.empty()) {
-        return Status::InvalidArgument("File encryption [MISSING_AAD]");
-    }
-    if ((!aes.aad_prefix.empty() && aes.aad_prefix != info.aad_prefix) ||
-        (aes.aad_prefix.empty() && !aes.supply_aad_prefix && !info.aad_prefix.empty())) {
-        return Status::InvalidArgument("File encryption [AAD_MISMATCH]");
-    }
+    std::string file_aad;
+    const auto validate_aad = [&](const auto& aes) -> Status {
+        if (!aes.__isset.aad_file_unique || aes.aad_file_unique.size() != 8) {
+            return Status::Corruption("File encryption [INVALID_FILE_AAD]");
+        }
+        if (aes.supply_aad_prefix && info.aad_prefix.empty()) {
+            return Status::InvalidArgument("File encryption [MISSING_AAD]");
+        }
+        if ((!aes.aad_prefix.empty() && aes.aad_prefix != info.aad_prefix) ||
+            (aes.aad_prefix.empty() && !aes.supply_aad_prefix && !info.aad_prefix.empty())) {
+            return Status::InvalidArgument("File encryption [AAD_MISMATCH]");
+        }
+        file_aad = info.aad_prefix + aes.aad_file_unique;
+        return Status::OK();
+    };
+    RETURN_IF_ERROR(algorithm.__isset.AES_GCM_V1 ? validate_aad(algorithm.AES_GCM_V1)
+                                                 : validate_aad(algorithm.AES_GCM_CTR_V1));
 #if __has_include(<parquet/encryption/encryption_internal.h>)
     auto impl = std::make_unique<Impl>();
     auto key = std::make_shared<crypto_detail::FileKey>();
     key->key = ::arrow::util::SecureString(std::string(info.key));
-    key->file_aad = info.aad_prefix + aes.aad_file_unique;
-    impl->key = std::move(key);
+    key->file_aad = std::make_shared<const std::string>(std::move(file_aad));
+    impl->cipher = algorithm.__isset.AES_GCM_CTR_V1 ? ::parquet::ParquetCipher::AES_GCM_CTR_V1
+                                                    : ::parquet::ParquetCipher::AES_GCM_V1;
+    impl->key = key;
+    if (info.__isset.column_keys) {
+        for (const auto& [ordinal, bytes] : info.column_keys) {
+            auto column_key = std::make_shared<crypto_detail::FileKey>();
+            column_key->key = ::arrow::util::SecureString(std::string(bytes));
+            // AAD can be 64 KiB: duplicating it per physical column would amplify a bounded key map into GiBs.
+            column_key->file_aad = key->file_aad;
+            impl->column_keys.emplace(ordinal, std::move(column_key));
+        }
+    }
     crypto->reset(new ParquetFileCrypto(std::move(impl)));
     return Status::OK();
 #else
@@ -345,7 +381,7 @@ Status ParquetFileCrypto::decrypt_footer(std::span<const uint8_t> bytes,
                 ::parquet::ParquetCipher::AES_GCM_V1, static_cast<int32_t>(_impl->key->key.size()),
                 true);
         return decrypt_module(decryptor.get(), *_impl->key,
-                              ::parquet::encryption::CreateFooterAad(_impl->key->file_aad), bytes,
+                              ::parquet::encryption::CreateFooterAad(*_impl->key->file_aad), bytes,
                               plaintext);
     } catch (const std::exception&) {
         return Status::NotSupported("File encryption [PME_DEPENDENCY_UNAVAILABLE]");
@@ -355,13 +391,89 @@ Status ParquetFileCrypto::decrypt_footer(std::span<const uint8_t> bytes,
 #endif
 }
 
+Status ParquetFileCrypto::verify_plaintext_footer(std::span<const uint8_t> bytes,
+                                                  std::span<const uint8_t> signature) const {
+    if (signature.size() != 28 || bytes.size() > MAX_ENCRYPTED_PARQUET_MODULE_BYTES - 28) {
+        return Status::Corruption("File encryption [INVALID_FOOTER_SIGNATURE]");
+    }
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+    try {
+        ::parquet::encryption::AesEncryptor signer(::parquet::ParquetCipher::AES_GCM_V1,
+                                                   static_cast<int32_t>(_impl->key->key.size()),
+                                                   true, false);
+        const std::string aad = ::parquet::encryption::CreateFooterAad(*_impl->key->file_aad);
+        DorisVector<uint8_t> signed_footer(bytes.size() + 28);
+        const int32_t written = signer.SignedFooterEncrypt(
+                bytes, _impl->key->key.as_span(),
+                {reinterpret_cast<const uint8_t*>(aad.data()), aad.size()}, signature.first(12),
+                signed_footer);
+        if (written != signed_footer.size() ||
+            CRYPTO_memcmp(signed_footer.data() + signed_footer.size() - 16, signature.data() + 12,
+                          16) != 0) {
+            return Status::Corruption("File encryption [FOOTER_AUTHENTICATION_FAILED]");
+        }
+        return Status::OK();
+    } catch (const Exception& failure) {
+        return failure.to_status();
+    } catch (const std::exception&) {
+        return Status::Corruption("File encryption [FOOTER_AUTHENTICATION_FAILED]");
+    }
+#else
+    return Status::NotSupported("File encryption [PME_DEPENDENCY_UNAVAILABLE]");
+#endif
+}
+
+Status ParquetFileCrypto::decrypt_column_metadata(tparquet::ColumnChunk* column, int row_group,
+                                                  int column_ordinal) const {
+    RETURN_IF_ERROR(validate_column(*column, row_group, column_ordinal));
+    if (!column->__isset.encrypted_column_metadata) {
+        return Status::OK();
+    }
+    std::shared_ptr<ParquetColumnCrypto> crypto;
+    RETURN_IF_ERROR(column_crypto(*column, row_group, column_ordinal, &crypto));
+    DORIS_CHECK(crypto != nullptr);
+    const auto& ciphertext = column->encrypted_column_metadata;
+    DorisVector<uint8_t> plaintext;
+    RETURN_IF_ERROR(crypto->decrypt_metadata(
+            ParquetMetadataModule::COLUMN_METADATA,
+            {reinterpret_cast<const uint8_t*>(ciphertext.data()), ciphertext.size()}, &plaintext));
+    tparquet::ColumnMetaData metadata;
+    uint32_t consumed = 0;
+    RETURN_IF_ERROR(deserialize_crypto_metadata(plaintext, &consumed, &metadata));
+    RETURN_IF_ERROR(validate_crypto_metadata_padding(plaintext, consumed));
+    if (column->crypto_metadata.__isset.ENCRYPTION_WITH_COLUMN_KEY &&
+        metadata.path_in_schema !=
+                column->crypto_metadata.ENCRYPTION_WITH_COLUMN_KEY.path_in_schema) {
+        return Status::Corruption("File encryption [COLUMN_PATH_MISMATCH]");
+    }
+    column->__set_meta_data(metadata);
+    return Status::OK();
+}
+
+Status ParquetFileCrypto::validate_column_key_count(size_t expected) const {
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+    if (expected != _impl->column_keys.size()) {
+        return Status::InvalidArgument("File encryption [INVALID_COLUMN_KEYS]");
+    }
+    return Status::OK();
+#else
+    return Status::NotSupported("File encryption [PME_DEPENDENCY_UNAVAILABLE]");
+#endif
+}
+
 Status ParquetFileCrypto::validate_column(const tparquet::ColumnChunk& column, int row_group,
                                           int column_ordinal) {
-    if (column.__isset.encrypted_column_metadata ||
+    if ((column.__isset.encrypted_column_metadata && !column.__isset.crypto_metadata) ||
         (column.__isset.crypto_metadata &&
-         (!column.crypto_metadata.__isset.ENCRYPTION_WITH_FOOTER_KEY ||
+         (column.crypto_metadata.__isset.ENCRYPTION_WITH_FOOTER_KEY ==
           column.crypto_metadata.__isset.ENCRYPTION_WITH_COLUMN_KEY))) {
-        return Status::NotSupported("File encryption [COLUMN_KEY_UNSUPPORTED]");
+        return Status::Corruption("File encryption [INVALID_COLUMN_METADATA]");
+    }
+    if (column.__isset.crypto_metadata &&
+        column.crypto_metadata.__isset.ENCRYPTION_WITH_COLUMN_KEY &&
+        (!column.__isset.encrypted_column_metadata ||
+         column.crypto_metadata.ENCRYPTION_WITH_COLUMN_KEY.path_in_schema.empty())) {
+        return Status::Corruption("File encryption [INVALID_COLUMN_METADATA]");
     }
     if (!column.__isset.crypto_metadata) {
         return Status::OK();
@@ -384,15 +496,23 @@ Status ParquetFileCrypto::column_crypto(const tparquet::ColumnChunk& column, int
 #if __has_include(<parquet/encryption/encryption_internal.h>)
     try {
         auto impl = std::make_unique<ParquetColumnCrypto::Impl>();
-        impl->key = _impl->key;
+        if (column.crypto_metadata.__isset.ENCRYPTION_WITH_COLUMN_KEY) {
+            const auto key = _impl->column_keys.find((row_group << 16) | column_ordinal);
+            if (key == _impl->column_keys.end()) {
+                return Status::InvalidArgument("File encryption [MISSING_COLUMN_KEY]");
+            }
+            impl->key = key->second;
+        } else {
+            impl->key = _impl->key;
+        }
         impl->row_group = static_cast<int16_t>(row_group);
         impl->column = static_cast<int16_t>(column_ordinal);
         impl->header = ::parquet::encryption::AesDecryptor::Make(
                 ::parquet::ParquetCipher::AES_GCM_V1, static_cast<int32_t>(impl->key->key.size()),
                 true);
+        // AES_GCM_CTR_V1 still authenticates every metadata module with GCM; only page payloads use CTR.
         impl->data = ::parquet::encryption::AesDecryptor::Make(
-                ::parquet::ParquetCipher::AES_GCM_V1, static_cast<int32_t>(impl->key->key.size()),
-                false);
+                _impl->cipher, static_cast<int32_t>(impl->key->key.size()), false);
         crypto->reset(new ParquetColumnCrypto(std::move(impl)));
         return Status::OK();
     } catch (const std::exception&) {
@@ -411,7 +531,7 @@ Status ParquetColumnCrypto::decrypt_metadata(ParquetMetadataModule module,
     // In particular, a ColumnIndex (6) cannot authenticate an OffsetIndex (7) for the same column.
     return decrypt_module(_impl->header.get(), *_impl->key,
                           ::parquet::encryption::CreateModuleAad(
-                                  _impl->key->file_aad, static_cast<int8_t>(module),
+                                  *_impl->key->file_aad, static_cast<int8_t>(module),
                                   _impl->row_group, _impl->column, -1),
                           bytes, plaintext);
 #else
@@ -446,7 +566,7 @@ Status ParquetColumnCrypto::decrypt_header(std::span<const uint8_t> bytes, bool 
                                    : ::parquet::encryption::kDataPageHeader;
     return decrypt_module(
             _impl->header.get(), *_impl->key,
-            ::parquet::encryption::CreateModuleAad(_impl->key->file_aad, module, _impl->row_group,
+            ::parquet::encryption::CreateModuleAad(*_impl->key->file_aad, module, _impl->row_group,
                                                    _impl->column, page),
             bytes, plaintext);
 #else
@@ -461,7 +581,7 @@ Status ParquetColumnCrypto::decrypt_page(std::span<const uint8_t> bytes, bool di
             dictionary ? ::parquet::encryption::kDictionaryPage : ::parquet::encryption::kDataPage;
     return decrypt_module(
             _impl->data.get(), *_impl->key,
-            ::parquet::encryption::CreateModuleAad(_impl->key->file_aad, module, _impl->row_group,
+            ::parquet::encryption::CreateModuleAad(*_impl->key->file_aad, module, _impl->row_group,
                                                    _impl->column, page),
             bytes, plaintext);
 #else

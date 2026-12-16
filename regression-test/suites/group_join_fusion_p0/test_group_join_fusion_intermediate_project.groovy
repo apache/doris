@@ -75,6 +75,7 @@ suite("test_group_join_fusion_intermediate_project") {
         sql "SET runtime_filter_mode = 'OFF'"
         sql "SET parallel_pipeline_task_num = 1"
         sql "SET enable_spill = false"
+        sql "SET enable_force_spill = false"
         sql "SET enable_aggregate_cse = true"
         sql "SET enable_sql_cache = false"
         sql "SET query_cache_force_refresh = true"

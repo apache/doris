@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include "agent/be_exec_version_manager.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -27,10 +28,10 @@
 namespace doris {
 namespace {
 
-void check_indexed_sum(const DataTypePtr& type, const ColumnPtr& input,
-                       AggregateFunctionAttr attr = {}, const std::string& name = "sum") {
-    auto function =
-            AggregateFunctionSimpleFactory::instance().get(name, {type}, nullptr, true, -1, attr);
+void check_indexed_aggregate(const DataTypePtr& type, const ColumnPtr& input,
+                             const std::string& name = "sum") {
+    auto function = AggregateFunctionSimpleFactory::instance().get(name, {type}, nullptr, true,
+                                                                   SUPPORT_GROUP_JOIN_VERSION);
     ASSERT_NE(function, nullptr);
     Arena arena;
     const auto offset = function->align_of_data();
@@ -78,26 +79,23 @@ void check_indexed_sum(const DataTypePtr& type, const ColumnPtr& input,
 }
 
 TEST(AggregateFunctionIndexedTest, SumRepeatedRowsAndPlaces) {
-    check_indexed_sum(std::make_shared<DataTypeInt32>(),
-                      ColumnHelper::create_column<DataTypeInt32>({2, 3, -5, 7, 11}));
+    check_indexed_aggregate(std::make_shared<DataTypeInt32>(),
+                            ColumnHelper::create_column<DataTypeInt32>({2, 3, -5, 7, 11}));
 }
 
 TEST(AggregateFunctionIndexedTest, GenericNullableAggregatesPreserveIndexedRows) {
     for (const auto& name : {"avg", "min", "max"}) {
-        for (const bool null_v2 : {false, true}) {
-            AggregateFunctionAttr attr;
-            attr.enable_aggregate_function_null_v2 = null_v2;
-            check_indexed_sum(
-                    std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>()),
-                    ColumnHelper::create_nullable_column<DataTypeFloat64>({2, 12345, -5, 7, 11},
-                                                                          {0, 1, 0, 0, 1}),
-                    attr, name);
-        }
+        ASSERT_NO_FATAL_FAILURE(check_indexed_aggregate(
+                std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>()),
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({2, 12345, -5, 7, 11},
+                                                                      {0, 1, 0, 0, 1}),
+                name));
     }
 }
 
 TEST(AggregateFunctionIndexedTest, CountStarAcceptsNoArgumentColumns) {
-    auto function = AggregateFunctionSimpleFactory::instance().get("count", {}, nullptr, false, -1);
+    auto function = AggregateFunctionSimpleFactory::instance().get("count", {}, nullptr, false,
+                                                                   SUPPORT_GROUP_JOIN_VERSION);
     ASSERT_NE(function, nullptr);
     Arena arena;
     auto* first = arena.aligned_alloc(function->size_of_data(), function->align_of_data());
@@ -118,8 +116,8 @@ TEST(AggregateFunctionIndexedTest, CountStarAcceptsNoArgumentColumns) {
 
 TEST(AggregateFunctionIndexedTest, MultiArgumentNullsUseSelectedSourceRows) {
     auto type = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>());
-    auto function = AggregateFunctionSimpleFactory::instance().get("covar_pop", {type, type},
-                                                                   nullptr, true, -1);
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "covar_pop", {type, type}, nullptr, true, SUPPORT_GROUP_JOIN_VERSION);
     ASSERT_NE(function, nullptr);
     auto left = ColumnHelper::create_nullable_column<DataTypeFloat64>({1, 999, 3, 4, 5},
                                                                       {0, 1, 0, 0, 0});
@@ -146,48 +144,30 @@ TEST(AggregateFunctionIndexedTest, MultiArgumentNullsUseSelectedSourceRows) {
 }
 
 TEST(AggregateFunctionIndexedTest, NullableSumPreservesAllNullGroups) {
-    check_indexed_sum(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>()),
-                      ColumnHelper::create_nullable_column<DataTypeInt32>({2, 12345, -5, 7, 11},
-                                                                          {0, 1, 0, 0, 1}));
+    check_indexed_aggregate(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>()),
+                            ColumnHelper::create_nullable_column<DataTypeInt32>(
+                                    {2, 12345, -5, 7, 11}, {0, 1, 0, 0, 1}));
 }
 
 TEST(AggregateFunctionIndexedTest, FloatingSumPreservesUpdateOrder) {
-    check_indexed_sum(std::make_shared<DataTypeFloat64>(),
-                      ColumnHelper::create_column<DataTypeFloat64>({1e16, 1, -1e16, 0.25, -0.5}));
-}
-
-TEST(AggregateFunctionIndexedTest, NullableSumV2PreservesAllNullGroups) {
-    AggregateFunctionAttr attr;
-    attr.enable_aggregate_function_null_v2 = true;
-    check_indexed_sum(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>()),
-                      ColumnHelper::create_nullable_column<DataTypeInt32>({2, 12345, -5, 7, 11},
-                                                                          {0, 1, 0, 0, 1}),
-                      attr);
+    check_indexed_aggregate(
+            std::make_shared<DataTypeFloat64>(),
+            ColumnHelper::create_column<DataTypeFloat64>({1e16, 1, -1e16, 0.25, -0.5}));
 }
 
 TEST(AggregateFunctionIndexedTest, NullableFloatingSumPreservesUpdateOrder) {
-    for (const bool null_v2 : {false, true}) {
-        AggregateFunctionAttr attr;
-        attr.enable_aggregate_function_null_v2 = null_v2;
-        check_indexed_sum(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>()),
-                          ColumnHelper::create_nullable_column<DataTypeFloat64>(
-                                  {1e16, 12345, -1e16, 0.25, -0.5}, {0, 1, 0, 0, 0}),
-                          attr);
-    }
+    check_indexed_aggregate(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>()),
+                            ColumnHelper::create_nullable_column<DataTypeFloat64>(
+                                    {1e16, 12345, -1e16, 0.25, -0.5}, {0, 1, 0, 0, 0}));
 }
 
 TEST(AggregateFunctionIndexedTest, NullableSumDenseAndSparseNullBatches) {
-    for (const bool null_v2 : {false, true}) {
-        AggregateFunctionAttr attr;
-        attr.enable_aggregate_function_null_v2 = null_v2;
-        for (const std::vector<uint8_t>& nulls :
-             {std::vector<uint8_t> {0, 0, 0, 0, 0}, std::vector<uint8_t> {1, 1, 1, 1, 0},
-              std::vector<uint8_t> {1, 1, 1, 1, 1}}) {
-            check_indexed_sum(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>()),
-                              ColumnHelper::create_nullable_column<DataTypeInt32>(
-                                      {2, 12345, -5, 7, 11}, nulls),
-                              attr);
-        }
+    for (const std::vector<uint8_t>& nulls :
+         {std::vector<uint8_t> {0, 0, 0, 0, 0}, std::vector<uint8_t> {1, 1, 1, 1, 0},
+          std::vector<uint8_t> {1, 1, 1, 1, 1}}) {
+        ASSERT_NO_FATAL_FAILURE(check_indexed_aggregate(
+                std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>()),
+                ColumnHelper::create_nullable_column<DataTypeInt32>({2, 12345, -5, 7, 11}, nulls)));
     }
 }
 

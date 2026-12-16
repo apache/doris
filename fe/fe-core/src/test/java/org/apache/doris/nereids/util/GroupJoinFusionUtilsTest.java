@@ -220,10 +220,9 @@ class GroupJoinFusionUtilsTest {
         Mockito.when(systemInfoService.getBackend(1L)).thenReturn(backend);
         Mockito.when(statementContext.hasBeExecVersion()).thenReturn(true);
 
-        // The cluster is still pinned to an exec version that predates GROUP_JOIN_NODE, e.g. an
-        // ordinary rolling upgrade before the operator raises be_exec_version.
+        // Backends with unified nullable aggregation can still predate GROUP_JOIN_NODE.
         Mockito.when(statementContext.getBeExecVersion())
-                .thenReturn(Config.GROUP_JOIN_MIN_BE_EXEC_VERSION - 1);
+                .thenReturn(Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION);
         Assertions.assertFalse(GroupJoinFusionUtils.isSupportedByCluster(connectContext));
 
         // New enough exec version and only upgraded backends.

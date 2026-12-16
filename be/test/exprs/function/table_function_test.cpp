@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"

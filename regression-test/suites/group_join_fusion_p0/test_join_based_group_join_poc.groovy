@@ -32,6 +32,7 @@ suite("test_join_based_group_join_poc") {
     sql "SET enable_bucketed_hash_agg=false"
     sql "SET enable_bucket_shuffle_join=false"
     sql "SET enable_spill=false"
+    sql "SET enable_force_spill=false"
     sql "SET runtime_filter_mode='OFF'"
     sql "SET enable_sql_cache=false"
     sql "SET enable_query_cache=false"
@@ -206,6 +207,13 @@ suite("test_join_based_group_join_poc") {
     }
     order_qt_spill_fallback query
     sql "SET enable_spill=false"
+    sql "SET enable_force_spill=true"
+    explain {
+        sql query
+        contains "VHASH JOIN"
+        notContains "VGROUP JOIN"
+    }
+    sql "SET enable_force_spill=false"
     sql "SET agg_phase=2"
     explain {
         sql query

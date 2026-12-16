@@ -71,15 +71,18 @@ public class VarAttrDef {
 
         int flag() default 0;
 
-        // TODO(zhaochun): min and max is not used.
-        String minValue() default "0";
+        // Empty bounds preserve variables with documented negative sentinels.
+        String minValue() default "";
 
-        String maxValue() default "0";
+        String maxValue() default "";
 
         // the function name that check the VarAttr before setting it to sessionVariable
-        // only support check function: 0 argument and 0 return value, if an error occurs, throw an exception.
-        // the checker function should be: public void checker(String value), value is the input string.
+        // The checker takes a String and returns void; it throws an exception for invalid input.
+        // Statement-only checkers are resolved on the field's declaring class and can be static.
         String checker() default "";
+
+        // Check new SET inputs only. Replay and historical restoration apply the accepted value.
+        boolean checkerOnSetOnly() default false;
 
         // could specify the setter method for a variable, not depend on reflect mechanism
         String setter() default "";

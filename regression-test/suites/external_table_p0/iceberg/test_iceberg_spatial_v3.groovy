@@ -2113,4 +2113,167 @@ public class CreateIcebergSpatialV3Table {
             """select max(id) + ${target.offset}, 1, array(cast(max(id) as string)), true
                 from geometry_values""")
     }
+
+    // Forwarded runtime constructors must retain ordinary values and NULL container boundaries.
+    sql "drop table if exists spatial_forwarded_nulls"
+    sql """create table spatial_forwarded_nulls (
+        id int, g struct<k:int,shape:geometry>, gg struct<k:int,shape:geography>,
+        gm map<string,geometry>, ggm map<string,geography>,
+        ga array<struct<k:int,shape:geometry>>, gga array<struct<k:int,shape:geography>>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+    ["derived", "cte", "chained", "outer_cte", "nested", "shadowed"].eachWithIndex { mode, index ->
+        String values = """select id,
+            named_struct('k',id,'shape',cast(null as int)) s,
+            map(cast(id as string),cast(null as int)) m,
+            array(named_struct('k',id,'shape',cast(null as int)),
+                cast(null as struct<k:int,shape:int>)) a
+            from (select cast(number + ${index * 10} as int) id from numbers('number'='3')) n"""
+        String query = mode == "derived"
+                ? "select id,s,s,m,m,a,a from (select * from (${values}) p) q order by id limit 3"
+                : mode == "cte"
+                ? "with source(row_id,payload,entries,items) as (${values}) " +
+                    "select row_id,payload,payload,entries,entries,items,items from source"
+                : "with source as (${values}), forwarded as (select a,m,id,s from source) " +
+                    "select id,s,s,m,m,a,a from forwarded where id >= 0"
+        if (mode == "shadowed") {
+            sql """with source as (${values}) insert into spatial_forwarded_nulls
+                with source as (select * from source) select id,s,s,m,m,a,a from source"""
+        } else if (mode == "outer_cte") {
+            sql """with source as (${values}) insert into spatial_forwarded_nulls
+                select id,s,s,m,m,a,a from source"""
+        } else if (mode == "nested") {
+            sql """insert into spatial_forwarded_nulls with source as (
+                with inner_source as (${values}) select * from inner_source)
+                select id,s,s,m,m,a,a from source"""
+        } else {
+            sql "insert into spatial_forwarded_nulls ${query}"
+        }
+    }
+    sql "refresh table spatial_forwarded_nulls"
+    order_qt_spatial_forwarded_nulls """select id,g is null,g.k,g.shape is null,gg is null,gg.k,gg.shape is null,
+            map_keys(gm),gm[cast(id as string)] is null,map_keys(ggm),ggm[cast(id as string)] is null,
+            size(ga),ga[1].k,ga[1].shape is null,ga[2] is null,
+            size(gga),gga[1].k,gga[1].shape is null,gga[2] is null
+            from spatial_forwarded_nulls order by id"""
+
+    // Keep one runtime key evaluation for spatial and ordinary outputs of a shared CTE.
+    sql "drop table if exists spatial_forwarded_shared_cte"
+    sql """create table spatial_forwarded_shared_cte (
+        id int, g map<string,geometry>, ordinary map<string,int>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+    def originalCteInlineMode = sql("show variables like 'cte_inline_mode'")[0][1]
+    def originalCteMaterialize = sql("show variables like 'enable_cte_materialize'")[0][1]
+    sql "set enable_cte_materialize = true"
+    sql "set cte_inline_mode = -1"
+    try {
+        sql """insert into spatial_forwarded_shared_cte with source as (
+            select cast(number as int) id,map(cast(rand() as string),cast(null as int)) m
+            from numbers('number'='3'))
+            select id,m,m from source union all select id,m,m from source"""
+    } finally {
+        sql "set cte_inline_mode = ${originalCteInlineMode}"
+        sql "set enable_cte_materialize = ${originalCteMaterialize}"
+    }
+    sql "refresh table spatial_forwarded_shared_cte"
+    qt_spatial_forwarded_shared_values """select count(*),sum(case when map_keys(g) = map_keys(ordinary)
+            and size(g) = 1 and element_at(map_values(g),1) is null then 1 else 0 end)
+            from spatial_forwarded_shared_cte"""
+    order_qt_spatial_forwarded_shared_evaluation """select id,count(*),count(distinct element_at(map_keys(g),1))
+            from spatial_forwarded_shared_cte group by id order by id"""
+    for (String invalid : ["1", "cast(cast(null as geometry) as int)"]) {
+        test {
+            sql """insert into spatial_forwarded_nulls(id,gm)
+                select id,m from (select cast(number as int) id,
+                    map(cast(number as string),${invalid}) m from numbers('number'='3')) q"""
+            exception (invalid == "1" ? "Spatial connector write cannot convert input column" : "can not cast")
+        }
+    }
+
+    sql "drop table if exists spatial_case_forwarding"
+    sql """create table spatial_case_forwarding (
+        id int, g struct<k:int,shape:geometry>, gg struct<k:int,shape:geography>,
+        g_repeat struct<k:int,shape:geometry>, ordinary struct<k:int,shape:int>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+
+    // Bound identities must survive folded names in plain WITH scopes and anchored INSERT sources.
+    for (int mode : [0, 1, 2]) {
+        String caseCatalog = "test_iceberg_cte_case_${mode}"
+        sql "drop catalog if exists ${caseCatalog}"
+        sql """create catalog ${caseCatalog} properties (
+            'type'='iceberg', 'iceberg.catalog.type'='rest',
+            'uri'='http://${externalEnvIp}:${restPort}',
+            's3.endpoint'='http://${externalEnvIp}:${minioPort}',
+            's3.access_key'='admin', 's3.secret_key'='password', 's3.region'='us-east-1',
+            'only_test_lower_case_table_names'='${mode}')"""
+        sql "switch ${caseCatalog}"
+        sql "use ${dbName}"
+        try {
+            "qt_case_colliding_producers_${mode}"("""with c as (select ${mode + 1} as x),
+                C as (select x + 1 as y from c) select y from C""")
+            "qt_case_colliding_chain_${mode}"("""with c as (select ${mode + 1} as x),
+                C as (select x + 1 as y from c), next_cte as (select y + 1 as z from C)
+                select z from next_cte""")
+            "order_qt_case_colliding_shared_${mode}"("""with c as (select ${mode + 1} as x),
+                C as (select x + 1 as y from c) select y from C union all select y from C""")
+
+            String definitions = """with c as (
+                select cast(number + ${mode * 100} as int) id,
+                    named_struct('k',cast(number + ${mode * 100} as int),'shape',cast(null as int)) s
+                from numbers('number'='3')), C as (select id,s from c)"""
+            sql """${definitions} insert into spatial_case_forwarding select id,s,s,s,s from C"""
+            definitions = """with c as (
+                select cast(number + ${mode * 100 + 10} as int) id,
+                    named_struct('k',cast(number + ${mode * 100 + 10} as int),'shape',cast(null as int)) s
+                from numbers('number'='3')), C as (select id,s from c)"""
+            sql """insert into spatial_case_forwarding ${definitions} select id,s,s,s,s from C"""
+            definitions = """with c as (
+                select cast(number + ${mode * 100 + 20} as int) id,
+                    named_struct('k',cast(number + ${mode * 100 + 20} as int),'shape',cast(null as int)) s
+                from numbers('number'='3')), C as (select id,s from c)"""
+            sql """insert into spatial_case_forwarding ${definitions}
+                select id,s,s,s,s from C union all select id,s,s,s,s from C"""
+            sql "refresh table spatial_case_forwarding"
+            "order_qt_case_forwarded_values_${mode}"("""select id,count(*),min(g.k),min(gg.k),
+                min(g_repeat.k),min(ordinary.k),sum(case when g is not null and gg is not null
+                    and g_repeat is not null and ordinary is not null and g.shape is null
+                    and gg.shape is null and g_repeat.shape is null and ordinary.shape is null then 1 else 0 end)
+                from spatial_case_forwarding where id between ${mode * 100} and ${mode * 100 + 99}
+                group by id order by id""")
+            for (String invalid : ["1", "cast(cast(null as geometry) as int)"]) {
+                test {
+                    sql """with c as (select named_struct('k',cast(number as int),'shape',${invalid}) s
+                        from numbers('number'='1')), C as (select s from c)
+                        insert into spatial_case_forwarding(g) select s from C"""
+                    exception (invalid == "1" ? "Spatial connector write cannot convert input column" : "can not cast")
+                }
+            }
+        } finally {
+            sql "switch ${catalogName}"
+            sql "use ${dbName}"
+        }
+    }
+
+    // Passthrough slots retain ExprIds across projects; same-typed aliases must stay in their own scope.
+    sql "drop table if exists spatial_project_cache_scope"
+    sql """create table spatial_project_cache_scope (
+        id int, g1 struct<k:int,shape:geometry>, g2 struct<k:int,shape:geometry>,
+        gg1 struct<k:int,shape:geography>, gg2 struct<k:int,shape:geography>,
+        ordinary struct<k:int,shape:int>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+    for (boolean aliasFirst : [false, true]) {
+        int offset = aliasFirst ? 10 : 0
+        String first = aliasFirst ? "renamed" : "s"
+        String second = aliasFirst ? "s" : "renamed"
+        sql """insert into spatial_project_cache_scope
+            select id,${first},${second},${first},${second},s from (
+                select id,s,s as renamed from (
+                    select cast(number + ${offset} as int) id,
+                        named_struct('k',cast(number + ${offset} as int),'shape',cast(null as int)) s
+                    from numbers('number'='3')) inner_q) outer_q"""
+    }
+    sql "refresh table spatial_project_cache_scope"
+    order_qt_spatial_project_cache_scope """select id,g1.k,g2.k,gg1.k,gg2.k,ordinary.k,
+        g1 is null,g2 is null,gg1 is null,gg2 is null,ordinary is null,
+        g1.shape is null,g2.shape is null,gg1.shape is null,gg2.shape is null,ordinary.shape is null
+        from spatial_project_cache_scope order by id"""
 }

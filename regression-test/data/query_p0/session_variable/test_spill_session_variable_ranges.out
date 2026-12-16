@@ -18,9 +18,6 @@
 2
 
 -- !spill_hash_join_partition_count_6 --
-2
-
--- !spill_hash_join_partition_count_7 --
 32
 
 -- !spill_hash_join_partition_count_show --
@@ -57,9 +54,6 @@ spill_hash_join_partition_count	32	4	1
 2
 
 -- !spill_aggregation_partition_count_6 --
-2
-
--- !spill_aggregation_partition_count_7 --
 32
 
 -- !spill_aggregation_partition_count_show --
@@ -96,9 +90,6 @@ spill_aggregation_partition_count	32	4	1
 1
 
 -- !spill_repartition_max_depth_6 --
-1
-
--- !spill_repartition_max_depth_7 --
 128
 
 -- !spill_repartition_max_depth_show --
@@ -137,9 +128,6 @@ spill_repartition_max_depth	128	8	1
 -- !spill_buffer_size_bytes_6 --
 1048576
 
--- !spill_buffer_size_bytes_7 --
-1048576
-
 -- !spill_buffer_size_bytes_show --
 spill_buffer_size_bytes	1048576	8388608	1
 
@@ -174,9 +162,6 @@ spill_buffer_size_bytes	1048576	8388608	1
 1048576
 
 -- !spill_aggregation_sink_mem_limit_bytes_6 --
-1048576
-
--- !spill_aggregation_sink_mem_limit_bytes_7 --
 4294967296
 
 -- !spill_aggregation_sink_mem_limit_bytes_show --
@@ -213,9 +198,6 @@ spill_aggregation_sink_mem_limit_bytes	4294967296	67108864	1
 1048576
 
 -- !spill_sort_merge_mem_limit_bytes_6 --
-1048576
-
--- !spill_sort_merge_mem_limit_bytes_7 --
 4294967296
 
 -- !spill_sort_merge_mem_limit_bytes_show --
@@ -232,3 +214,4 @@ spill_sort_merge_mem_limit_bytes	4294967296	67108864	1
 
 -- !spill_sort_merge_mem_limit_bytes_default --
 67108864
+

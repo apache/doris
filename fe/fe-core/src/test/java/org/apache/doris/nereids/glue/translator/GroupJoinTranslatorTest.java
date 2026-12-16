@@ -57,6 +57,19 @@ class GroupJoinTranslatorTest extends TestWithFeService {
     }
 
     @Test
+    void testForceSpillAloneDisablesGroupJoin() throws Exception {
+        String query = "EXPLAIN SELECT /*+ SET_VAR(experimental_enable_group_join_fusion=true, "
+                + "enable_spill=false, enable_force_spill=%s) */ l.k, SUM(l.v + r.v) "
+                + "FROM group_join_translator_test.t l "
+                + "JOIN [shuffle] group_join_translator_test.t r ON l.k = r.k GROUP BY l.k";
+        String fused = getSQLPlanOrErrorMsg(String.format(query, false));
+        Assertions.assertTrue(fused.contains("VGROUP JOIN"), fused);
+        String fallback = getSQLPlanOrErrorMsg(String.format(query, true));
+        Assertions.assertFalse(fallback.contains("VGROUP JOIN"), fallback);
+        Assertions.assertTrue(fallback.contains("VHASH JOIN"), fallback);
+    }
+
+    @Test
     void testEqualAggregatesAfterProjectInliningKeepBothOutputSlots() throws Exception {
         assertAggregateOutputAlignment(true);
     }

@@ -24,9 +24,15 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
+import org.apache.doris.connector.spi.index.ConnectorIndex;
+import org.apache.doris.connector.spi.index.ConnectorIndexOps;
+import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction;
+import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
@@ -41,6 +47,7 @@ import org.apache.doris.thrift.TTableType;
 import org.apache.arrow.vector.types.pojo.Field;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -59,7 +66,8 @@ import java.util.TreeSet;
  * <p>Created per statement by the engine's metadata funnel; it holds no cross-statement state. Reads of one
  * table version share one metadata read through {@link LanceStatementScope}.
  */
-final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearchOps {
+final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearchOps, ConnectorIndexOps,
+        ConnectorMetadataTableOps {
 
     /** Informational format name the engine records with the schema. */
     private static final String TABLE_FORMAT_TYPE = "LANCE";
@@ -78,10 +86,151 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     /** The pin property naming the branch a pinned version belongs to; absent on the main chain. */
     static final String BRANCH_PROPERTY = "lance.branch";
 
+    /**
+     * {@code lance_index_entries("table" = "ctl.db.tbl")}: one row per physical index entry (segment) of the newest
+     * version of the table, without the system indexes.
+     */
+    static final ConnectorMetadataTableFunction INDEX_ENTRIES = new ConnectorMetadataTableFunction(
+            "lance_index_entries", Arrays.asList(
+                    notNullColumn("CatalogName", "STRING"),
+                    notNullColumn("DatabaseName", "STRING"),
+                    notNullColumn("TableName", "STRING"),
+                    notNullColumn("IndexName", "STRING"),
+                    notNullColumn("IndexUuid", "STRING"),
+                    notNullColumn("DatasetVersion", "BIGINT")),
+            Collections.emptySet());
+    static final String SHOW_INDEX_REST_REJECTION = "SHOW INDEX is not supported for Lance REST catalogs";
+    static final String INDEX_ENTRIES_REST_REJECTION =
+            INDEX_ENTRIES.getName() + " is not supported for Lance REST catalogs";
+
     private final LanceCatalogClient client;
+    private final LanceDdl ddl;
 
     LanceConnectorMetadata(LanceCatalogClient client) {
         this.client = client;
+        this.ddl = new LanceDdl(client);
+    }
+
+    /**
+     * The user indexes of the newest version of the table. A REST catalog is refused: its namespace may manage the
+     * table's versions, which a read of the newest manifest in storage would bypass.
+     */
+    @Override
+    public List<ConnectorIndex> listIndexes(ConnectorSession session, ConnectorTableHandle table) {
+        if (client.isRest()) {
+            throw new DorisConnectorException(SHOW_INDEX_REST_REJECTION);
+        }
+        LanceTableHandle handle = (LanceTableHandle) table;
+        return client.loadIndexesForShow(handle.getDbName(), handle.getTableName(),
+                LanceMetadataMetrics.forTable(session, handle.getDbName(), handle.getTableName()));
+    }
+
+    /** {@link #INDEX_ENTRIES}, the only metadata table function this connector declares; REST refused as above. */
+    @Override
+    public List<List<Object>> listMetadataTableRows(ConnectorSession session, String function,
+            ConnectorTableHandle table, String databaseName, String tableName, Map<String, String> arguments) {
+        if (!INDEX_ENTRIES.getName().equals(function)) {
+            throw new IllegalArgumentException("Lance declares no metadata table function " + function);
+        }
+        if (client.isRest()) {
+            throw new DorisConnectorException(INDEX_ENTRIES_REST_REJECTION);
+        }
+        LanceTableHandle handle = (LanceTableHandle) table;
+        List<LancePhysicalIndexEntry> entries = client.loadIndexEntries(handle.getDbName(), handle.getTableName(),
+                LanceMetadataMetrics.forTable(session, handle.getDbName(), handle.getTableName()));
+        List<List<Object>> rows = new ArrayList<>(entries.size());
+        for (LancePhysicalIndexEntry entry : entries) {
+            rows.add(Arrays.asList(session.getCatalogName(), databaseName, tableName,
+                    entry.getName(), entry.getUuid(), entry.getDatasetVersion()));
+        }
+        return rows;
+    }
+
+    private static ConnectorColumn notNullColumn(String name, String type) {
+        return new ConnectorColumn(name, ConnectorType.of(type), null, false, null);
+    }
+
+    @Override
+    public String getTableComment(ConnectorSession session, String database, String table) {
+        LanceTableMetadata current = client.loadTableMetadata(database, table, LanceRefSelector.latest(),
+                LanceMetadataMetrics.forTable(session, database, table));
+        return tableProperties(database, table, current).getOrDefault("comment", "");
+    }
+
+    @Override
+    public Optional<String> renderShowCreateTableDdl(ConnectorSession session, ConnectorTableHandle handle) {
+        LanceTableHandle table = ((LanceTableHandle) handle).unpinned();
+        LanceTableMetadata current = client.loadTableMetadata(table.getDbName(), table.getTableName(),
+                LanceRefSelector.latest(), LanceMetadataMetrics.forTable(session, table.getDbName(),
+                        table.getTableName()));
+        return Optional.of(LanceShowCreate.render(table.getDbName(), table.getTableName(),
+                LanceTypeMapping.toColumns(current.getSchema()),
+                tableProperties(table.getDbName(), table.getTableName(), current)));
+    }
+
+    private Map<String, String> tableProperties(String database, String table, LanceTableMetadata metadata) {
+        Map<String, String> properties = new HashMap<>();
+        if (!client.isRest()) {
+            metadata.getSchema().getCustomMetadata().forEach((key, value) -> {
+                if (key.startsWith(LanceWriteSchema.TABLE_PROPERTY_PREFIX)) {
+                    properties.put(key.substring(LanceWriteSchema.TABLE_PROPERTY_PREFIX.length()), value);
+                }
+            });
+        }
+        properties.putAll(client.tableProperties(database, table));
+        return properties;
+    }
+
+    @Override
+    public void createDatabase(ConnectorSession session, String name, Map<String, String> properties) {
+        ddl.createDatabase(name, properties);
+    }
+
+    @Override
+    public void dropDatabase(ConnectorSession session, String name, boolean ifExists, boolean force) {
+        ddl.dropDatabase(name, ifExists, force);
+    }
+
+    @Override
+    public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
+        ddl.createTable(request);
+    }
+
+    @Override
+    public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
+        ddl.dropTable((LanceTableHandle) table);
+    }
+
+    @Override
+    public void renameTable(ConnectorSession session, ConnectorTableHandle table, String name) {
+        ddl.renameTable((LanceTableHandle) table, name);
+    }
+
+    @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle table, ConnectorColumn column,
+            ConnectorColumnPosition position) {
+        ddl.addColumns(session, (LanceTableHandle) table, Collections.singletonList(column), position);
+    }
+
+    @Override
+    public void addColumns(ConnectorSession session, ConnectorTableHandle table, List<ConnectorColumn> columns) {
+        ddl.addColumns(session, (LanceTableHandle) table, columns, null);
+    }
+
+    @Override
+    public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String name) {
+        ddl.dropColumn(session, (LanceTableHandle) table, name);
+    }
+
+    @Override
+    public void renameColumn(ConnectorSession session, ConnectorTableHandle table, String oldName, String newName) {
+        ddl.renameColumn(session, (LanceTableHandle) table, oldName, newName);
+    }
+
+    @Override
+    public void modifyColumn(ConnectorSession session, ConnectorTableHandle table, ConnectorColumn column,
+            ConnectorColumnPosition position) {
+        ddl.modifyColumn(session, (LanceTableHandle) table, column, position);
     }
 
     // ========= ConnectorSchemaOps =========
@@ -209,6 +358,11 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             ConnectorSearchRequest request) {
         LanceSearchArguments arguments = LanceSearchArguments.parse(request);
         LanceTableHandle lanceTable = (LanceTableHandle) table;
+        if (arguments.getTimeTravel().isPresent()) {
+            // Resolve before binding the search column: a historical version may have another schema or field ID.
+            lanceTable = pinned(lanceTable, resolveTimeTravel(session, lanceTable,
+                    arguments.getTimeTravel().get()).get());
+        }
         LanceTableMetadata metadata = metadata(session, lanceTable);
         LanceTableHandle pinned = lanceTable.withVersion(metadata.getVersion());
         LanceSearchArguments.Bound search = arguments.bind(metadata.getSchema());

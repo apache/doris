@@ -32,6 +32,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/field.h"
+#include "core/string_buffer.hpp"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
@@ -458,6 +459,68 @@ TEST(AggGroupArrayIntersectTest, string_test) {
     agg_function->destroy(place);
 }
 
+TEST(AggGroupArrayIntersectTest, string_serialize_round_trip) {
+    // ["a", "b", "c"] and ["aaaa", "b", "c"] intersect to {"b", "c"}.
+    auto nested_column = ColumnString::create();
+    for (const std::string& s : {"a", "b", "c", "aaaa", "b", "c"}) {
+        nested_column->insert_data(s.data(), s.size());
+    }
+    auto null_map_column = ColumnUInt8::create();
+    null_map_column->get_data().resize_fill(nested_column->size(), 0);
+    auto offsets_column = ColumnArray::ColumnOffsets::create();
+    offsets_column->insert(Field::create_field<TYPE_UINT64>(3));
+    offsets_column->insert(Field::create_field<TYPE_UINT64>(6));
+    auto column_array_string = ColumnArray::create(
+            ColumnNullable::create(std::move(nested_column), std::move(null_map_column)),
+            std::move(offsets_column));
+
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_group_array_set_op(factory);
+    DataTypes data_types = {std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>())};
+    auto agg_function = factory.get("group_array_intersect", data_types, nullptr, false, -1);
+    std::unique_ptr<char[]> memory(new char[agg_function->size_of_data()]);
+    AggregateDataPtr place = memory.get();
+    agg_function->create(place);
+    Arena arena;
+    const IColumn* column[1] = {column_array_string.get()};
+    for (int i = 0; i < agg_test_batch_size; i++) {
+        agg_function->add(place, column, i, arena);
+    }
+
+    // The set hands out StringRefs. The state still serializes the strings themselves:
+    // contain_null, init, the element count, then each element's length and bytes. A var-uint
+    // is a byte count followed by the value bytes. The set's iteration order is unspecified.
+    ColumnString buf;
+    VectorBufferWriter buf_writer(buf);
+    agg_function->serialize(place, buf_writer);
+    buf_writer.commit();
+    const std::string bytes = buf.get_data_at(0).to_string();
+    const std::string head {'\x00', '\x01', '\x01', '\x02'};
+    const std::string b {'\x01', '\x01', 'b'};
+    const std::string c {'\x01', '\x01', 'c'};
+    EXPECT_TRUE(bytes == head + b + c || bytes == head + c + b) << bytes.size() << " bytes";
+
+    std::unique_ptr<char[]> memory2(new char[agg_function->size_of_data()]);
+    AggregateDataPtr place2 = memory2.get();
+    agg_function->create(place2);
+    VectorBufferReader buf_reader(buf.get_data_at(0));
+    agg_function->deserialize(place2, buf_reader, arena);
+
+    ColumnArray ans(ColumnNullable::create(ColumnString::create(), ColumnUInt8::create()),
+                    ColumnArray::ColumnOffsets::create());
+    agg_function->insert_result_into(place2, ans);
+    Field actual_field;
+    ans.get(0, actual_field);
+    Array actual_result = actual_field.get<TYPE_ARRAY>();
+    sort_string_array(actual_result);
+    ASSERT_EQ(actual_result.size(), 2);
+    EXPECT_EQ(actual_result[0], Field::create_field<TYPE_STRING>("b"));
+    EXPECT_EQ(actual_result[1], Field::create_field<TYPE_STRING>("c"));
+
+    agg_function->destroy(place);
+    agg_function->destroy(place2);
+}
+
 TEST(AggGroupArrayIntersectTest, string_nullable_test) {
     // Prepare test data.
     auto nested_column = ColumnString::create();
@@ -582,10 +645,13 @@ void validate_outer_nullable_array(const std::string& function_name, const DataT
         AggregateFunctionSimpleFactory factory;
         register_aggregate_function_group_array_set_op(factory);
         AggregateFunctionAttr attr;
-        attr.enable_aggregate_function_null_v2 = enable_null_v2;
+        // Exercise both the native intermediate and the stable AGG_STATE codec.
         auto agg_function =
                 factory.get(function_name, data_types, nullptr, false, -1, std::move(attr));
         ASSERT_NE(agg_function, nullptr);
+        if (!enable_null_v2) {
+            agg_function = make_agg_state_compatible_function(std::move(agg_function));
+        }
         std::unique_ptr<char[]> memory(new char[agg_function->size_of_data()]);
         AggregateDataPtr place = memory.get();
         agg_function->create(place);

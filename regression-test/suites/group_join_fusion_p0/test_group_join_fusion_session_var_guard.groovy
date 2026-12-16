@@ -49,6 +49,7 @@ suite("test_group_join_fusion_session_var_guard") {
     sql "SET runtime_filter_mode = 'OFF'"
     sql "SET parallel_pipeline_task_num = 1"
     sql "SET enable_spill = false"
+    sql "SET enable_force_spill = false"
     sql "SET enable_group_join_fusion = true"
 
     // Positive control: the same query over base tables fuses, so the guard below - not the

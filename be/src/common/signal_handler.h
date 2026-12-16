@@ -34,6 +34,7 @@
 #pragma once
 
 #include <butil/macros.h> // ARRAYSIZE_UNSAFE
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
 
