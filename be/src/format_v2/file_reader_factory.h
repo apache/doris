@@ -71,13 +71,13 @@ struct TextFileReadOptions {
     TFileCompressType::type compression = TFileCompressType::UNKNOWN;
     std::optional<TUniqueId> load_id = std::nullopt;
 };
-struct FileFormatCapabilities {
-    bool physical_splits = false;
-};
 // Distinct from io::FileFactory: this dispatches decoding, not filesystem transport.
 class FileReaderFactory {
 public:
-    static FileFormatCapabilities capabilities(FileFormat format);
+    static constexpr bool supports_physical_splits(FileFormat format) {
+        return format == FileFormat::PARQUET || format == FileFormat::ORC;
+    }
+
     static Status create(FileFormat format, const FileReadResource& resource,
                          const FileReadSemantics& semantics, const FileReaderServices& services,
                          const FileDecodeOptions& decode, const TextFileReadOptions& text,

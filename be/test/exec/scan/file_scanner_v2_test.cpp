@@ -1441,6 +1441,7 @@ public:
     }
 
     Result<format::ScanSplitPlan> build_physical_splits(const FileScanSplit&) override {
+        ++plan_calls;
         RETURN_IF_ERROR_RESULT(split_status);
         return split_plan;
     }
@@ -1451,6 +1452,7 @@ public:
     format::ScanSplitPlan split_plan;
     Status read_status;
     int prepare_calls = 0;
+    int plan_calls = 0;
     int read_calls = 0;
     int* close_calls = nullptr;
     bool read_eof = false;
@@ -1532,19 +1534,12 @@ void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::
     EXPECT_EQ(warnings.messages(), expected_messages);
 }
 
-void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
-                            const TFileRangeDesc& range_template, const std::string& prefix,
-                            bool ignore, const Status& expected_status, int range_count,
-                            ExpectedScanObservation expected) {
-    SCOPED_TRACE(testing::Message()
-                 << "format=" << range_template.format_type << " table="
-                 << range_template.table_format_params.table_format_type << " ignore=" << ignore
-                 << " status=" << expected_status << " ranges=" << range_count);
-    test::set_config(config::ignore_not_found_file_in_external_table, ignore);
-
+void with_test_scanner(std::unique_ptr<format::ITableReader> reader,
+                       const TFileRangeDesc& range_template, const std::string& prefix,
+                       int range_count, bool same_path, auto check) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     state._query_id.__set_lo(0x1234);
-    RuntimeProfile profile("missing_file_observation");
+    RuntimeProfile profile("file_scan");
     ObjectPool pool;
     TDescriptorTable thrift_descriptors;
     TTupleDescriptor tuple;
@@ -1577,7 +1572,7 @@ void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
         auto range = range_template;
         range.__set_file_size(1024);
         range.__set_size(1024);
-        range.__set_path(prefix + std::to_string(expected.same_path ? 0 : i));
+        range.__set_path(prefix + std::to_string(same_path ? 0 : i));
         split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(std::move(range));
     }
     FileScannerV2 scanner(&state, &profile, std::move(reader));
@@ -1598,7 +1593,44 @@ void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
             ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
     scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
 
-    expect_scan_output(scanner, state, prefix, expected_status, expected);
+    check(scanner, state);
+}
+
+void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
+                            const TFileRangeDesc& range_template, const std::string& prefix,
+                            bool ignore, const Status& expected_status, int range_count,
+                            ExpectedScanObservation expected) {
+    SCOPED_TRACE(testing::Message()
+                 << "format=" << range_template.format_type << " table="
+                 << range_template.table_format_params.table_format_type << " ignore=" << ignore
+                 << " status=" << expected_status << " ranges=" << range_count);
+    test::set_config(config::ignore_not_found_file_in_external_table, ignore);
+
+    with_test_scanner(std::move(reader), range_template, prefix, range_count, expected.same_path,
+                      [&](FileScannerV2& scanner, RuntimeState& state) {
+                          expect_scan_output(scanner, state, prefix, expected_status, expected);
+                      });
+}
+
+void check_split_planning(const TFileRangeDesc& range, int scanners, bool expect_planning) {
+    SCOPED_TRACE(testing::Message()
+                 << "scanners=" << scanners << " target=" << range.target_split_size);
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    auto* observed = reader.get();
+    with_test_scanner(std::move(reader), range, "plan-input-", 1, false,
+                      [&](FileScannerV2& scanner, RuntimeState&) {
+                          // Start with a claimed split so the planning test needs no encrypted I/O.
+                          bool has_next = false;
+                          ASSERT_TRUE(scanner._split_source
+                                              ->get_next_split(&has_next, &scanner._current_split)
+                                              .ok());
+                          ASSERT_TRUE(has_next);
+                          scanner._current_range = scanner._current_split.materialize_range();
+                          scanner._constructed_scanners = scanners;
+                          const auto status = scanner._prepare_current_split();
+                          ASSERT_TRUE(status.ok()) << status;
+                          EXPECT_EQ(observed->plan_calls, expect_planning ? 1 : 0);
+                      });
 }
 
 class FileScannerMissingFileTest : public testing::TestWithParam<ReaderFailurePoint> {
@@ -3220,15 +3252,15 @@ TEST(FileScannerV2Test, EncryptedParquetCoarseRangeKeepsRefinementParallelism) {
     ASSERT_TRUE(can_refine);
     const int scanners = FileScanLocalState::TEST_adjust_scanner_count(16, 1, can_refine);
     EXPECT_EQ(scanners, 16);
-    EXPECT_TRUE(FileScannerV2::TEST_should_refine_source_split(range, scanners));
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, 1));
+    check_split_planning(range, scanners, true);
+    check_split_planning(range, 1, false);
     EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(true, params, range));
 
     TIcebergDeleteFileDesc delete_file;
     delete_file.__set_path("delete.parquet");
     range.table_format_params.iceberg_params.__set_delete_files({delete_file});
     EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, scanners));
+    check_split_planning(range, scanners, false);
 }
 
 TEST(FileScannerV2Test, NativePaimonOrcCanGeneratePhysicalSplits) {
@@ -3280,21 +3312,21 @@ TEST(FileScannerV2Test, FileReaderProfilePublishesOnlyNewScannerDeltas) {
 
 TEST(FileScannerV2Test, IcebergDeleteFilesDisablePhysicalSplitRefinement) {
     TFileRangeDesc range;
-    EXPECT_TRUE(FileScannerV2::TEST_can_refine_source_split(range));
+    EXPECT_TRUE(FileScannerV2::can_refine_source_split(range));
 
     TTableFormatFileDesc table_format;
     TIcebergFileDesc iceberg;
     iceberg.__set_delete_files({});
     table_format.__set_iceberg_params(iceberg);
     range.__set_table_format_params(table_format);
-    EXPECT_TRUE(FileScannerV2::TEST_can_refine_source_split(range));
+    EXPECT_TRUE(FileScannerV2::can_refine_source_split(range));
 
     TIcebergDeleteFileDesc delete_file;
     delete_file.__set_path("delete.parquet");
     iceberg.__set_delete_files({delete_file});
     table_format.__set_iceberg_params(iceberg);
     range.__set_table_format_params(table_format);
-    EXPECT_FALSE(FileScannerV2::TEST_can_refine_source_split(range));
+    EXPECT_FALSE(FileScannerV2::can_refine_source_split(range));
 }
 
 TEST(FileScannerV2Test, LoadRangesKeepTheirFeBoundaries) {
@@ -3307,22 +3339,20 @@ TEST(FileScannerV2Test, LoadRangesKeepTheirFeBoundaries) {
 }
 
 TEST(FileScannerV2Test, PhysicalSplitRefinementRequiresMultipleConstructedScanners) {
-    TFileRangeDesc range;
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, 1));
-    EXPECT_TRUE(FileScannerV2::TEST_should_refine_source_split(range, 2));
+    auto range = range_with_format("iceberg", TFileFormatType::FORMAT_PARQUET);
+    check_split_planning(range, 1, false);
+    check_split_planning(range, 2, true);
     for (int64_t target : {0, -1, 64 << 20}) {
         range.__set_target_split_size(target);
-        EXPECT_TRUE(FileScannerV2::TEST_should_refine_source_split(range, 2));
+        check_split_planning(range, 2, true);
     }
 
     TIcebergDeleteFileDesc delete_file;
     delete_file.__set_path("delete.parquet");
     TIcebergFileDesc iceberg;
     iceberg.__set_delete_files({delete_file});
-    TTableFormatFileDesc table_format;
-    table_format.__set_iceberg_params(iceberg);
-    range.__set_table_format_params(table_format);
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, 2));
+    range.table_format_params.__set_iceberg_params(iceberg);
+    check_split_planning(range, 2, false);
 }
 
 } // namespace doris

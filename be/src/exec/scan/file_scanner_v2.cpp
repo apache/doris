@@ -535,8 +535,9 @@ Status FileScannerV2::_prepare_current_split() {
         return _complete_current_split();
     }
     _update_file_counter(_file_counter, _current_split);
-    if (!_is_load && _current_split.is_source_split &&
-        _should_refine_source_split(_current_range, _constructed_scanners)) {
+    // With a single scanner, scheduling children only repeats reader setup.
+    if (!_is_load && _current_split.is_source_split && _constructed_scanners >= 2 &&
+        can_refine_source_split(_current_range)) {
         auto result = _table_reader->build_physical_splits(_current_split);
         if (!result) {
             return _handle_split_error(result.error());
@@ -848,13 +849,6 @@ bool FileScannerV2::can_refine_source_split(const TFileRangeDesc& range) {
     // Iceberg delete readers build split-local delete state. Refining the data file would rebuild
     // that state for every physical child, so keep the already prepared source reader instead.
     return !iceberg.__isset.delete_files || iceberg.delete_files.empty();
-}
-
-bool FileScannerV2::_should_refine_source_split(const TFileRangeDesc& range,
-                                                int constructed_scanners) {
-    // Row-group children only reduce wall time when another scanner can consume them. Keeping the
-    // source reader avoids repeated reader setup in serial and explicitly single-scanner scans.
-    return constructed_scanners >= 2 && can_refine_source_split(range);
 }
 
 void FileScannerV2::_update_file_counter(RuntimeProfile::Counter* counter,

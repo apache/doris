@@ -102,14 +102,6 @@ public:
         return _collect_file_reader_profile_deltas(stats, reported_bytes, reported_calls,
                                                    reported_time);
     }
-    static bool TEST_can_refine_source_split(const TFileRangeDesc& range) {
-        return can_refine_source_split(range);
-    }
-    static bool TEST_should_refine_source_split(const TFileRangeDesc& range,
-                                                int constructed_scanners) {
-        return _should_refine_source_split(range, constructed_scanners);
-    }
-
     static Status TEST_contextualize_output_filter_status(Status status,
                                                           TFileFormatType::type format_type) {
         return _contextualize_output_filter_status(std::move(status), format_type);
@@ -184,7 +176,6 @@ private:
     void _observe_not_found(const Status& status, bool ignored) const;
     static Status _contextualize_output_filter_status(Status status,
                                                       TFileFormatType::type format_type);
-    static bool _should_refine_source_split(const TFileRangeDesc& range, int constructed_scanners);
     static int64_t _cumulative_profile_delta(int64_t current, int64_t* reported);
     static void _update_file_counter(RuntimeProfile::Counter* counter, const FileScanSplit& split);
     static FileReaderProfileDeltas _collect_file_reader_profile_deltas(

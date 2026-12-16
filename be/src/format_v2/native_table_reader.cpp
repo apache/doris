@@ -1749,7 +1749,7 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
 // NOLINTNEXTLINE(readability-function-size)
 Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSplit& source_split) {
     SCOPED_TIMER(_profile.total_timer);
-    if (!FileReaderFactory::capabilities(_format).physical_splits || _current_split_pruned ||
+    if (!FileReaderFactory::supports_physical_splits(_format) || _current_split_pruned ||
         _current_split_uses_aggregate_pushdown || _current_task == nullptr) {
         return std::nullopt;
     }
