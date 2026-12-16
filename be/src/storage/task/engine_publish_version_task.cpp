@@ -273,10 +273,7 @@ Status EnginePublishVersionTask::execute() {
                     // The versions during the schema change period need to be also continuous
                     if (tablet_state == TabletState::TABLET_NOTREADY &&
                         !allow_discontinuous_version) {
-                        Version max_continuous_version = {-1, 0};
-                        tablet->max_continuous_version_from_beginning(&max_continuous_version);
-                        if (max_version > 1 && version.first > max_version &&
-                            max_continuous_version.second != max_version) {
+                        if (max_version > 1 && version.first > max_version) {
                             _handle_publish_version_not_continuous(
                                     partition_id, tablet_info, tablet, version,
                                     par_ver_info.commit_tso, max_version, first_time_update, res,

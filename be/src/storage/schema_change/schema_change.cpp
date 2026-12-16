@@ -937,9 +937,11 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
         return res;
     }
     _new_tablet->set_alter_failed(false);
-    Defer defer([this] {
+    Defer defer([this, &res] {
         // if tablet state is not TABLET_RUNNING when return, indicates that alter has failed.
-        if (_new_tablet->tablet_state() != TabletState::TABLET_RUNNING) {
+        // Skip marking alter_failed on retryable errors so tablet report won't mark the shadow bad.
+        if (_new_tablet->tablet_state() != TabletState::TABLET_RUNNING &&
+            !res.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>()) {
             _new_tablet->set_alter_failed(true);
         }
     });
@@ -998,6 +1000,12 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
             RowsetSharedPtr max_rowset;
             static constexpr auto kWaitBaseVersionTimeout = std::chrono::seconds(10);
             static constexpr auto kWaitBaseVersionInterval = std::chrono::milliseconds(50);
+            auto wait_timeout =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(kWaitBaseVersionTimeout);
+            DBUG_EXECUTE_IF(
+                    "SchemaChangeJob._do_process_alter_tablet.wait_base_version_timeout_ms", {
+                        wait_timeout = std::chrono::milliseconds(dp->param<int>("timeout_ms", 100));
+                    });
             std::optional<std::chrono::steady_clock::time_point> wait_deadline;
 
             while (true) {
@@ -1035,11 +1043,11 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                 // tablet locks for the in-flight base publish to land.
                 if (_new_tablet->enable_unique_key_merge_on_write() && max_rowset != nullptr &&
                     base_max_version >= request.alter_version && !_local_storage_engine.stopped()) {
+                    _new_tablet->set_schema_change_conversion_started_unlocked();
                     if (!wait_deadline.has_value()) {
-                        wait_deadline = std::chrono::steady_clock::now() + kWaitBaseVersionTimeout;
+                        wait_deadline = std::chrono::steady_clock::now() + wait_timeout;
                     }
                     if (std::chrono::steady_clock::now() < *wait_deadline) {
-                        _new_tablet->set_schema_change_conversion_started_unlocked();
                         new_tablet_wlock.unlock();
                         base_tablet_wlock.unlock();
                         new_tablet_lock.unlock();
@@ -1053,6 +1061,11 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                         new_tablet_wlock.lock();
                         continue;
                     }
+                    res = Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR>(
+                            "base tablet's max version={} is less than required version={} "
+                            "(request alter_version={}), wait timed out",
+                            base_max_version, required_version, request.alter_version);
+                    break;
                 }
 
                 res = Status::InternalError(

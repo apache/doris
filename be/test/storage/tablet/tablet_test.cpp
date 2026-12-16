@@ -46,6 +46,7 @@
 #include "storage/utils.h"
 #include "testutil/mock_rowset.h"
 #include "testutil/test_config.h"
+#include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 #include "util/uid_util.h"
@@ -113,6 +114,22 @@ public:
         return static_cast<TabletMetaSharedPtr>(new TabletMeta(
                 1, 2, 15673, 15674, 4, 5, schema, 6, {{7, 8}}, UniqueId(9, 10),
                 TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F, 0, enable_merge_on_write));
+    }
+
+    RowsetMetaSharedPtr make_empty_rs_meta(const TabletMetaSharedPtr& meta, Version version) {
+        RowsetMetaPB pb;
+        json2pb::JsonToProtoMessage(_json_rowset_meta, &pb);
+        pb.set_tablet_id(meta->tablet_id());
+        pb.set_rowset_id(meta->tablet_id() * 100 + version.first);
+        pb.set_start_version(version.first);
+        pb.set_end_version(version.second);
+        pb.set_num_rows(0);
+        pb.set_num_segments(0);
+        pb.set_empty(true);
+        auto rs = std::make_shared<RowsetMeta>();
+        rs->init_from_pb(pb);
+        rs->set_tablet_schema(meta->tablet_schema());
+        return rs;
     }
 
     void init_rs_meta(RowsetMetaSharedPtr& pb1, int64_t start, int64_t end) {
@@ -460,66 +477,27 @@ TEST_F(TestTablet, get_local_versions) {
 
 TEST_F(TestTablet, rebuild_schema_change_max_missing_version) {
     static_cast<void>(_data_dir->init());
-
-    auto make_tablet = [&](const std::vector<std::pair<int64_t, int64_t>>& versions) {
+    auto check_watermark = [&](const std::vector<Version>& versions, int64_t expected) {
         auto meta = new_tablet_meta(TTabletSchema(), true);
-        int64_t rs_id = 1000;
-        for (const auto& [start, end] : versions) {
-            auto ptr = std::make_shared<RowsetMeta>();
-            RowsetMetaPB pb;
-            json2pb::JsonToProtoMessage(_json_rowset_meta, &pb);
-            pb.set_rowset_id(rs_id++);
-            pb.set_start_version(start);
-            pb.set_end_version(end);
-            pb.set_num_rows(0);
-            pb.set_num_segments(0);
-            pb.set_empty(true);
-            ptr->init_from_pb(pb);
-            ptr->set_tablet_schema(meta->tablet_schema());
-            static_cast<void>(meta->add_rs_meta(ptr));
+        for (auto version : versions) {
+            ASSERT_TRUE(meta->add_rs_meta(make_empty_rs_meta(meta, version)).ok());
         }
-        TabletSharedPtr tablet(new Tablet(*k_engine, meta, _data_dir.get()));
-        static_cast<void>(tablet->init());
-        return tablet;
+        auto tablet = std::make_shared<Tablet>(*k_engine, meta, _data_dir.get());
+        ASSERT_TRUE(tablet->init().ok());
+        std::lock_guard wrlock(tablet->get_header_lock());
+        tablet->rebuild_schema_change_max_missing_version_unlocked();
+        EXPECT_EQ(expected, tablet->schema_change_max_missing_version_unlocked());
     };
 
-    // 1. Huge version span: [0, 1] and [10000001, 10000001] -> watermark 10000000 without
-    //    materializing per-version gaps.
-    {
-        auto tablet = make_tablet({{0, 1}, {10000001, 10000001}});
-        std::lock_guard wrlock(tablet->get_header_lock());
-        tablet->rebuild_schema_change_max_missing_version_unlocked();
-        EXPECT_EQ(tablet->schema_change_max_missing_version_unlocked(), 10000000);
-    }
-
-    // 2. Multiple gaps: [0, 1], [3, 3], [5, 5] -> watermark 4.
-    {
-        auto tablet = make_tablet({{0, 1}, {3, 3}, {5, 5}});
-        std::lock_guard wrlock(tablet->get_header_lock());
-        tablet->rebuild_schema_change_max_missing_version_unlocked();
-        EXPECT_EQ(tablet->schema_change_max_missing_version_unlocked(), 4);
-    }
-
-    // 3. Contiguous versions: [0, 1], [2, 2] -> watermark stays -1.
-    {
-        auto tablet = make_tablet({{0, 1}, {2, 2}});
-        std::lock_guard wrlock(tablet->get_header_lock());
-        tablet->rebuild_schema_change_max_missing_version_unlocked();
-        EXPECT_EQ(tablet->schema_change_max_missing_version_unlocked(), -1);
-    }
-
-    // 4. Empty rowsets -> watermark stays -1.
-    {
-        auto tablet = make_tablet({});
-        std::lock_guard wrlock(tablet->get_header_lock());
-        tablet->rebuild_schema_change_max_missing_version_unlocked();
-        EXPECT_EQ(tablet->schema_change_max_missing_version_unlocked(), -1);
-    }
+    // Rebuild from rowset intervals without enumerating the ten-million-version gap.
+    check_watermark({{0, 1}, {10000001, 10000001}}, 10000000);
+    check_watermark({{0, 1}, {3, 3}, {5, 5}}, 4);
+    check_watermark({{0, 1}, {2, 2}}, -1);
+    check_watermark({}, -1);
 }
 
 TEST_F(TestTablet, schema_change_waits_for_base_to_catch_up_watermark) {
     static_cast<void>(_data_dir->init());
-
     TTabletSchema tschema;
     tschema.__set_short_key_column_count(1);
     tschema.__set_schema_hash(567997577);
@@ -532,34 +510,15 @@ TEST_F(TestTablet, schema_change_waits_for_base_to_catch_up_watermark) {
     k_col.column_type.__set_type(TPrimitiveType::INT);
     tschema.columns.push_back(k_col);
 
-    auto make_empty_rs_meta = [&](int64_t tablet_id, int64_t rs_id, int64_t start, int64_t end,
-                                  const TabletSchemaSPtr& schema) {
-        auto ptr = std::make_shared<RowsetMeta>();
-        RowsetMetaPB pb;
-        json2pb::JsonToProtoMessage(_json_rowset_meta, &pb);
-        pb.set_tablet_id(tablet_id);
-        pb.set_rowset_id(rs_id);
-        pb.set_start_version(start);
-        pb.set_end_version(end);
-        pb.set_num_rows(0);
-        pb.set_num_segments(0);
-        pb.set_empty(true);
-        ptr->init_from_pb(pb);
-        ptr->set_tablet_schema(schema);
-        return ptr;
-    };
-
     auto register_tablet = [&](int64_t tablet_id, TabletState state,
-                               const std::vector<std::pair<int64_t, int64_t>>& versions) {
+                               const std::vector<Version>& versions, int64_t watermark = -1) {
         auto meta = TabletMetaSharedPtr(
                 new TabletMeta(1, 2, tablet_id, tablet_id + 1000, 4, 567997577, tschema, 6,
                                {{7, 8}}, UniqueId(tablet_id, 10), TTabletType::TABLET_TYPE_DISK,
                                TCompressionType::LZ4F, 0, true));
         meta->set_tablet_state(state);
-        int64_t rs_id = tablet_id * 100;
-        for (const auto& [start, end] : versions) {
-            static_cast<void>(meta->add_rs_meta(
-                    make_empty_rs_meta(tablet_id, rs_id++, start, end, meta->tablet_schema())));
+        for (auto version : versions) {
+            EXPECT_TRUE(meta->add_rs_meta(make_empty_rs_meta(meta, version)).ok());
         }
         std::string meta_binary;
         meta->serialize(&meta_binary);
@@ -569,85 +528,96 @@ TEST_F(TestTablet, schema_change_waits_for_base_to_catch_up_watermark) {
         EXPECT_TRUE(st.ok()) << st;
         auto tablet = k_engine->tablet_manager()->get_tablet(tablet_id);
         EXPECT_NE(tablet, nullptr);
+        if (tablet && watermark >= 0) {
+            std::lock_guard lock(tablet->get_header_lock());
+            tablet->update_schema_change_max_missing_version_unlocked(watermark);
+        }
         return tablet;
     };
+    auto base = register_tablet(20001, TABLET_RUNNING, {{0, 5}});
+    ASSERT_NE(base, nullptr);
+    auto publish = [&](int64_t version) {
+        auto meta = make_empty_rs_meta(base->tablet_meta(), {version, version});
+        RowsetSharedPtr rs;
+        auto st =
+                RowsetFactory::create_rowset(base->tablet_schema(), base->tablet_path(), meta, &rs);
+        ASSERT_TRUE(st.ok()) << st;
+        st = base->add_inc_rowset(rs);
+        ASSERT_TRUE(st.ok()) << st;
+    };
+    auto make_request = [&](const TabletSharedPtr& shadow, int64_t alter_version) {
+        TAlterTabletReqV2 req;
+        req.__set_base_tablet_id(base->tablet_id());
+        req.__set_new_tablet_id(shadow->tablet_id());
+        req.__set_alter_version(alter_version);
+        req.__set_alter_tablet_type(TAlterTabletType::SCHEMA_CHANGE);
+        req.__set_desc_tbl(TDescriptorTable());
+        return req;
+    };
+    auto alter = [&](const TAlterTabletReqV2& req) {
+        SchemaChangeJob job(*k_engine, req, "ut_wait_watermark");
+        return job.process_alter_tablet(req);
+    };
 
-    auto base_tablet = register_tablet(20001, TABLET_RUNNING, {{0, 5}});
-    auto new_tablet = register_tablet(20002, TABLET_NOTREADY, {{0, 1}, {4, 4}, {5, 5}});
-    {
-        std::lock_guard wrlock(new_tablet->get_header_lock());
-        new_tablet->update_schema_change_max_missing_version_unlocked(6);
-    }
-
-    // Case A: base(5) >= alter_version(5) but < required_version(6).
-    // ALTER should freeze conversion_started, wait outside tablet locks, and proceed once v6 lands.
-    std::atomic<bool> observed_frozen {false};
+    // Freeze the shadow watermark before publishing v6 on the base.
+    const std::vector<Version> history {{0, 1}, {4, 4}, {5, 5}};
+    auto shadow = register_tablet(20002, TABLET_NOTREADY, history, 6);
+    ASSERT_NE(shadow, nullptr);
+    bool observed_frozen = false;
     std::thread publisher([&]() {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline) {
             {
-                std::shared_lock rdlock(new_tablet->get_header_lock());
-                if (new_tablet->schema_change_conversion_started_unlocked()) {
-                    observed_frozen.store(true);
-                    break;
-                }
+                std::shared_lock lock(shadow->get_header_lock());
+                observed_frozen = shadow->schema_change_conversion_started_unlocked();
+            }
+            if (observed_frozen) {
+                publish(6);
+                return;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        auto rs6_meta = make_empty_rs_meta(20001, 2000199, 6, 6, base_tablet->tablet_schema());
-        RowsetSharedPtr rs6;
-        auto create_st = RowsetFactory::create_rowset(base_tablet->tablet_schema(),
-                                                      base_tablet->tablet_path(), rs6_meta, &rs6);
-        EXPECT_TRUE(create_st.ok()) << create_st;
-        auto add_st = base_tablet->add_inc_rowset(rs6);
-        EXPECT_TRUE(add_st.ok()) << add_st;
     });
-
-    TAlterTabletReqV2 req;
-    req.__set_base_tablet_id(20001);
-    req.__set_new_tablet_id(20002);
-    req.__set_alter_version(5);
-    req.__set_alter_tablet_type(TAlterTabletType::SCHEMA_CHANGE);
-    req.__set_desc_tbl(TDescriptorTable());
-
-    SchemaChangeJob job(*k_engine, req, "ut_wait_watermark");
-    Status st = job.process_alter_tablet(req);
+    auto st = alter(make_request(shadow, 5));
     publisher.join();
+    ASSERT_TRUE(observed_frozen);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(TABLET_RUNNING, shadow->tablet_state());
+    EXPECT_TRUE(shadow->check_version_integrity(Version(0, 6)).ok());
 
-    EXPECT_TRUE(observed_frozen.load());
-    EXPECT_EQ(st.to_string().find("is less than required version"), std::string::npos) << st;
-    // Historical preparation should have passed the version check and cleared shadow rowsets <= 6.
+    // A base below the requested alter version must fail without waiting for the watermark.
+    auto invalid = register_tablet(20003, TABLET_NOTREADY, {{0, 1}}, 9);
+    ASSERT_NE(invalid, nullptr);
+    auto start = std::chrono::steady_clock::now();
+    st = alter(make_request(invalid, 8));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+    EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st;
+    EXPECT_TRUE(invalid->is_alter_failed());
+
+    // Timeout keeps the watermark frozen and the same ALTER retryable once v7 arrives.
+    auto pending = register_tablet(20004, TABLET_NOTREADY, history, 7);
+    ASSERT_NE(pending, nullptr);
+    auto req = make_request(pending, 6);
     {
-        std::shared_lock rdlock(new_tablet->get_header_lock());
-        EXPECT_TRUE(new_tablet->schema_change_conversion_started_unlocked());
-        EXPECT_EQ(new_tablet->get_rowset_by_version(Version(4, 4)), nullptr);
-        EXPECT_EQ(new_tablet->get_rowset_by_version(Version(5, 5)), nullptr);
+        test::set_config(config::enable_debug_points, true);
+        const std::string point =
+                "SchemaChangeJob._do_process_alter_tablet.wait_base_version_timeout_ms";
+        DebugPoints::instance()->add_with_params(point, {{"timeout_ms", "150"}});
+        Defer cleanup([&]() { DebugPoints::instance()->remove(point); });
+        st = alter(req);
     }
-
-    // Case B: base(6) < request.alter_version(8) and < required_version(9).
-    // Must fail fast without waiting and report both required_version and request alter_version.
-    auto new_tablet_b = register_tablet(20003, TABLET_NOTREADY, {{0, 1}});
+    ASSERT_TRUE(st.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>()) << st;
+    EXPECT_FALSE(pending->is_alter_failed());
+    EXPECT_EQ(TABLET_NOTREADY, pending->tablet_state());
     {
-        std::lock_guard wrlock(new_tablet_b->get_header_lock());
-        new_tablet_b->update_schema_change_max_missing_version_unlocked(9);
+        std::shared_lock lock(pending->get_header_lock());
+        EXPECT_TRUE(pending->schema_change_conversion_started_unlocked());
     }
-    TAlterTabletReqV2 req_b;
-    req_b.__set_base_tablet_id(20001);
-    req_b.__set_new_tablet_id(20003);
-    req_b.__set_alter_version(8);
-    req_b.__set_alter_tablet_type(TAlterTabletType::SCHEMA_CHANGE);
-    req_b.__set_desc_tbl(TDescriptorTable());
-
-    auto t0 = std::chrono::steady_clock::now();
-    SchemaChangeJob job_b(*k_engine, req_b, "ut_fail_fast");
-    Status st_b = job_b.process_alter_tablet(req_b);
-    auto elapsed = std::chrono::steady_clock::now() - t0;
-
-    EXPECT_FALSE(st_b.ok());
-    EXPECT_LT(elapsed, std::chrono::seconds(2));
-    EXPECT_NE(st_b.to_string().find("max version=6"), std::string::npos) << st_b;
-    EXPECT_NE(st_b.to_string().find("required version=9"), std::string::npos) << st_b;
-    EXPECT_NE(st_b.to_string().find("request alter_version=8"), std::string::npos) << st_b;
+    publish(7);
+    st = alter(req);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(TABLET_RUNNING, pending->tablet_state());
+    EXPECT_TRUE(pending->check_version_integrity(Version(0, 7)).ok());
 }
 
 } // namespace doris
