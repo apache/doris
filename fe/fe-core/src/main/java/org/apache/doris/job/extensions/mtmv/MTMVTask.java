@@ -992,7 +992,7 @@ public class MTMVTask extends AbstractTask {
                 // still fail the attempt.
                 String detail = Util.getRootCauseMessage(e);
                 Optional<IvmFailureReason> reason = isPolicyMismatchFailure(e)
-                        ? Optional.of(IvmFailureReason.PLAN_SIGNATURE_MISMATCH)
+                        ? Optional.of(IvmFailureReason.POLICY_SIGNATURE_MISMATCH)
                         : IvmFailureClassifier.classifyExecutionFailure(detail)
                                 .filter(IvmFailureReason::requiresCompleteRefresh);
                 if (reason.isEmpty()) {
@@ -2009,7 +2009,7 @@ public class MTMVTask extends AbstractTask {
         while (cur != null) {
             if (cur instanceof org.apache.doris.mtmv.ivm.IvmException
                     && ((org.apache.doris.mtmv.ivm.IvmException) cur).getFailureReason()
-                            == IvmFailureReason.PLAN_SIGNATURE_MISMATCH) {
+                            == IvmFailureReason.POLICY_SIGNATURE_MISMATCH) {
                 return true;
             }
             cur = cur.getCause();
