@@ -237,6 +237,21 @@ TEST_F(RuntimeFilterConsumerHelperTest, late_arrival_without_wait) {
     EXPECT_EQ(non_waiting_conjuncts.size(), 1);
 }
 
+TEST_F(RuntimeFilterConsumerHelperTest, BypassedWaitDoesNotCountAsTimeout) {
+    auto desc = TRuntimeFilterDescBuilder().add_planId_to_target_expr(0).build();
+    RuntimeFilterConsumerHelper helper({desc});
+    ASSERT_TRUE(helper.register_consumers(_runtime_states[0].get(), true, 0).ok());
+    auto& consumer = helper._consumers.front();
+    auto filter = Dependency::create_shared(1, 1, "filter");
+    consumer->create_filter_timer(filter);
+    filter->set_always_ready();
+    std::vector<RuntimeFilterExprPtr> exprs;
+    ASSERT_TRUE(consumer->acquire_expr(exprs).ok());
+    EXPECT_TRUE(exprs.empty());
+    EXPECT_FALSE(consumer->_reached_timeout);
+    EXPECT_EQ(consumer->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+}
+
 TEST_F(RuntimeFilterConsumerHelperTest, FilterPublishedBeforeTimerCreation) {
     auto desc = TRuntimeFilterDescBuilder().add_planId_to_target_expr(0).build();
     RuntimeFilterConsumerHelper helper({desc});

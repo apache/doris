@@ -338,7 +338,7 @@ HashJoinSharedState::HashJoinSharedState() {
     hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
 }
 
-HashJoinSharedState::HashJoinSharedState(int num_instances) {
+HashJoinSharedState::HashJoinSharedState(int num_instances) : probe_rf_dependencies(num_instances) {
     source_deps.resize(num_instances, nullptr);
     hash_table_variant_vector.resize(num_instances, nullptr);
     for (int i = 0; i < num_instances; i++) {

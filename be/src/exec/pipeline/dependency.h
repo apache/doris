@@ -128,6 +128,7 @@ public:
     void set_shared_state(BasicSharedState* shared_state) { _shared_state = shared_state; }
     virtual std::string debug_string(int indentation_level = 0);
     bool ready() const { return _ready; }
+    bool always_ready() const { return _always_ready; }
     virtual bool must_finish_after_downstream_closes() const { return false; }
 
     // Start the watcher. We use it to count how long this dependency block the current pipeline task.
@@ -261,6 +262,7 @@ public:
     }
 
     bool ready_to_check_timeout();
+    bool wait_bypassed() const { return _parent->always_ready(); }
 
     bool force_wait_timeout() { return _force_wait_timeout; }
 
@@ -668,6 +670,8 @@ struct HashJoinSharedState : public JoinSharedState {
     // Defined in dependency.cpp (they materialize JoinDataVariants).
     HashJoinSharedState();
     HashJoinSharedState(int num_instances);
+    // Each probe channel can skip its own source waits when this join needs no input.
+    std::vector<std::vector<std::weak_ptr<Dependency>>> probe_rf_dependencies {1};
     std::shared_ptr<Arena> arena = std::make_shared<Arena>();
 
     const std::vector<TupleDescriptor*> build_side_child_desc;
