@@ -25,6 +25,8 @@ import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.OrcFileFormatProperties;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.datasource.storage.StorageTypeId;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.properties.HadoopClientOptions;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.thrift.TColumn;
@@ -37,7 +39,9 @@ import org.apache.doris.thrift.TTVFTableSink;
 import org.apache.doris.thrift.TTVFWriterType;
 
 import com.google.common.collect.Maps;
+import org.apache.commons.lang3.StringUtils;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -127,10 +131,15 @@ public class TVFTableSink extends DataSink {
             try {
                 propsCopy.remove("file_path");
                 StorageAdapter storageAdapter = bindRemoteStorage(tvfName, propsCopy, filePath);
-                if (fileType == TFileType.FILE_HDFS) {
-                    filePath = storageAdapter.validateAndNormalizeUri(filePath);
-                }
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
+                if (fileType == TFileType.FILE_HDFS) {
+                    filePath = normalizeSinkPath(storageAdapter, filePath);
+                    // OSS-HDFS expands the bucket authority. The native writer strips this exact prefix.
+                    if (storageAdapter.getType() == StorageTypeId.OSS_HDFS) {
+                        String root = HadoopClientOptions.defaultFsFromUri(URI.create(filePath));
+                        backendConnectProps.put("fs.defaultFS", root);
+                    }
+                }
             } catch (Exception e) {
                 throw new AnalysisException("Failed to parse storage properties: " + e.getMessage(), e);
             }
@@ -217,6 +226,17 @@ public class TVFTableSink extends DataSink {
         StorageAdapter adapter = StorageAdapter.of(properties);
         adapter.checkStorageKind("hdfs".equals(tvfName) ? StorageKind.HDFS_COMPATIBLE : StorageKind.OBJECT_STORAGE);
         return adapter;
+    }
+
+    /** Resolve absolute paths against the bound provider before both cleanup and writing. */
+    public static String normalizeSinkPath(StorageAdapter adapter, String filePath) {
+        if (filePath.startsWith("/") && adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
+            String defaultFs = adapter.getBackendConfigProperties().get("fs.defaultFS");
+            if (StringUtils.isNotBlank(defaultFs)) {
+                filePath = Location.of(defaultFs).resolve(filePath).uri();
+            }
+        }
+        return adapter.validateAndNormalizeUri(filePath);
     }
 
     private TFileType getFileType(String tvfName) throws AnalysisException {

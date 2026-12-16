@@ -20,6 +20,7 @@ package org.apache.doris.filesystem.properties;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
@@ -54,6 +55,37 @@ class HadoopClientOptionsTest {
         Assertions.assertEquals(Map.of(), HadoopClientOptions.forStatement(Map.of(
                 "fs.viewfs.overload.scheme.target.hdfs.impl", "org.apache.hadoop.hdfs.DistributedFileSystem",
                 "fs.viewfs.mount.links.as.symlinks", "false")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "link-cluster.homedir, /users",
+            "cluster.link-west.homedir, /users",
+            "cluster.one.link./data, 'hdfs://nn/data,2026'",
+            "cluster.linkFallback, 'hdfs://nn/fallback,2026'",
+            "cluster.linkMergeSlash, 'hdfs://nn/root,2026'",
+            "cluster.linkRegex.^/warehouse/(?<dir>[^/]+), hdfs://nn/data/${dir}",
+            "cluster.linkRegex.^/warehouse/(.*), hdfs://nn/data/$1",
+            "cluster.linkNfly.minReplication=2./data, 'hdfs://one/data,hdfs://two/data'"
+    })
+    void preservesViewFsMountSyntax(String suffix, String value) {
+        String key = "fs.viewfs.mounttable." + suffix;
+        Map<String, String> input = Map.of(key, value);
+        Assertions.assertEquals(input, HadoopClientOptions.forStatement(input));
+        Assertions.assertTrue(HadoopClientOptions.isHdfsOption(key, value));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "cluster.link./data.homedir, relative",
+            "cluster.linkRegex.^/warehouse/(.*), relative/$1",
+            "cluster.linkNfly.minReplication=2./data, 'hdfs://one/data,relative'",
+            "cluster.linkFallback, relative",
+            "cluster.linkMergeSlash, relative"
+    })
+    void rejectsInvalidViewFsTargets(String suffix, String value) {
+        String key = "fs.viewfs.mounttable." + suffix;
+        Assertions.assertThrows(IllegalArgumentException.class, () -> HadoopClientOptions.isHdfsOption(key, value));
     }
 
     @Test
