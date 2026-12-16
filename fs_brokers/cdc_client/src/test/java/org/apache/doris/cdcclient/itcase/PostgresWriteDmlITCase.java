@@ -27,7 +27,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -66,8 +67,6 @@ class PostgresWriteDmlITCase {
                 Statement st = conn.createStatement()) {
             st.execute("DROP TABLE IF EXISTS t_user");
             st.execute("CREATE TABLE t_user (id INT PRIMARY KEY, name VARCHAR(50))");
-            // emit full old image for updates/deletes
-            st.execute("ALTER TABLE t_user REPLICA IDENTITY FULL");
             st.execute("INSERT INTO t_user VALUES (1,'alice'), (2,'bob'), (3,'carol')");
         }
     }
@@ -77,8 +76,12 @@ class PostgresWriteDmlITCase {
         Env.getCurrentEnv().close(jobId);
     }
 
-    @Test
-    void walDmlStreamLoadsInsertUpdateDelete() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"FULL", "DEFAULT"})
+    void walDmlStreamLoadsInsertUpdateDelete(String identity) throws Exception {
+        try (Connection conn = connect(); Statement st = conn.createStatement()) {
+            st.execute("ALTER TABLE t_user REPLICA IDENTITY " + identity);
+        }
         try (MockDorisServer mock = new MockDorisServer();
                 CdcClientWriteHarness harness =
                         CdcClientWriteHarness.postgres(
@@ -105,6 +108,9 @@ class PostgresWriteDmlITCase {
             }
 
             List<String> binlog = harness.writeBinlogUntil(splits, 3, Duration.ofSeconds(90));
+            assertThat(binlog).hasSize(3);
+            // DEFAULT omits the before image for an update that keeps the primary key.
+            assertThat(mock.schemaRequestCount()).isEqualTo("FULL".equals(identity) ? 1 : 0);
 
             Map<Integer, JsonNode> byId = indexById(binlog);
             assertThat(byId).containsKeys(1, 2, 4);

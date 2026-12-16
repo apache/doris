@@ -36,7 +36,10 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Unit tests for the full {@link DebeziumJsonDeserializer#deserialize} path: operation handling
@@ -178,6 +181,55 @@ class DebeziumJsonDeserializeRecordTest {
         DeserializeResult result = deserializer.deserialize(new HashMap<>(), record);
 
         assertEquals(DeserializeResult.Type.EMPTY, result.getType());
+    }
+
+    @Test
+    void updateComparesAllTargetKeys() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of("table.t1.target_table", "dst"));
+        decoder.setTargetKeyProvider(
+                table -> {
+                    assertEquals("dst", table);
+                    return Set.of("id", "name");
+                });
+        Struct after = row(1, "new", "2.00");
+
+        var moved = decoder.deserialize(Map.of(), update(row(1, null, "1.00"), after)).getRecords();
+        assertEquals(2, moved.size());
+        assertTrue(MAPPER.readTree(moved.get(0)).get("name").isNull());
+        assertEquals(1, MAPPER.readTree(moved.get(0)).get(DELETE_SIGN).asInt());
+        assertEquals(0, MAPPER.readTree(moved.get(1)).get(DELETE_SIGN).asInt());
+        assertEquals(1, decoder.deserialize(Map.of(), update(row(1, "new", "1.00"), after))
+                .getRecords().size());
+    }
+
+    @Test
+    void incompleteUpdateSkipsTargetKeyLookup() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
+        decoder.setTargetKeyProvider(
+                table -> {
+                    throw new AssertionError("Unexpected target key lookup for " + table);
+                });
+        Struct row = row(1, "new", "2.00");
+        var rows = decoder.deserialize(Map.of(), update(null, row)).getRecords();
+        assertEquals(1, rows.size());
+        assertEquals(0, MAPPER.readTree(rows.get(0)).get(DELETE_SIGN).asInt());
+        assertTrue(decoder.deserialize(Map.of(), update(row, null)).getRecords().isEmpty());
+    }
+
+    @Test
+    void missingCompositeKeyColumnWritesOnlyAfterEvenIfFirstColumnChanged() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
+        decoder.setTargetKeyProvider(table -> new LinkedHashSet<>(List.of("name", "missing")));
+        var rows = decoder.deserialize(Map.of(), update(row(1, "old", "1.00"), row(1, "new", "2.00")))
+                .getRecords();
+        assertEquals(1, rows.size());
+        JsonNode after = MAPPER.readTree(rows.get(0));
+        assertEquals("new", after.get("name").asText());
+        assertEquals(0, after.get(DELETE_SIGN).asInt());
+    }
+
+    private SourceRecord update(Struct before, Struct after) {
+        return record(envelopeValue(Envelope.Operation.UPDATE, before, after));
     }
 
     // ─── helpers ───────────────────────────────────────────────────────────────
