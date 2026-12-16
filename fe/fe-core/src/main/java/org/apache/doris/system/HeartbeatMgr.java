@@ -251,13 +251,16 @@ public class HeartbeatMgr extends MasterDaemon {
                 Backend be = nodeMgr.getBackend(hbResponse.getBeId());
                 if (be != null) {
                     long oldStartTime = be.getLastStartTime();
+                    int oldBePort = be.getBePort();
                     boolean wasAlive = be.isAlive();
                     boolean isChanged = be.handleHbResponse(hbResponse, isReplay);
                     if (!Env.isCheckpointThread()) {
                         // A successful retry can reach a new process without a BAD heartbeat.
                         boolean restarted = oldStartTime > 0 && be.getLastStartTime() != oldStartTime;
                         if (restarted || hbResponse.getStatus() != HbStatus.OK) {
-                            ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), be.getBePort()));
+                            // The idle clients are keyed by the port of the previous process. A new process can
+                            // report another one, e.g. 9060 -> 9070, which handleHbResponse has already stored.
+                            ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), oldBePort));
                         }
                         // Serving followers replay heartbeats but never send their own.
                         if (Config.enable_fqdn_mode && (restarted || wasAlive != be.isAlive())) {

@@ -298,8 +298,41 @@ public class HeartbeatMgrTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testRestartOnAnotherPortClearsAgentClientsOfTheOldPort() throws Exception {
+        GenericPool<BackendService.Client> originalPool = ClientPool.backendPool;
+        ClientPool.backendPool = Mockito.mock(GenericPool.class);
+        try {
+            SystemInfoService nodeMgr = Mockito.mock(SystemInfoService.class);
+            Backend backend = new Backend(1L, "be-0.be.test", 9050);
+            backend.setAlive(true);
+            backend.setBePort(9060);
+            backend.setLastStartTime(1000L);
+            Mockito.when(nodeMgr.getBackend(1L)).thenReturn(backend);
+            HeartbeatMgr mgr = new HeartbeatMgr(nodeMgr, false);
+            Method handle = HeartbeatMgr.class.getDeclaredMethod(
+                    "handleHbResponse", HeartbeatResponse.class, boolean.class);
+            handle.setAccessible(true);
+            mockedEnvStatic.when(Env::isCheckpointThread).thenReturn(false);
+
+            // The retry reaches a new process that serves Thrift on another port.
+            handle.invoke(mgr, aliveResponse(9070, 2000L), false);
+            Assertions.assertEquals(9070, backend.getBePort());
+            Mockito.verify(ClientPool.backendPool).clearPool(new TNetworkAddress(backend.getHost(), 9060));
+            Mockito.verify(ClientPool.backendPool, Mockito.never())
+                    .clearPool(new TNetworkAddress(backend.getHost(), 9070));
+        } finally {
+            ClientPool.backendPool = originalPool;
+        }
+    }
+
     private static BackendHbResponse aliveResponse(long beStartTime) {
-        return new BackendHbResponse(1L, 9060, 8040, 8060, System.currentTimeMillis(), beStartTime,
+        return aliveResponse(9060, beStartTime);
+    }
+
+    private static BackendHbResponse aliveResponse(int bePort, long beStartTime) {
+        return new BackendHbResponse(1L, bePort, 8040, 8060, System.currentTimeMillis(), beStartTime,
                 "test", "mix", 0, 0, false, 8050, 0);
     }
 }

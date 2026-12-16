@@ -395,12 +395,12 @@ public class DNSCacheTest {
         netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(hostname, 0), Mockito.times(2));
 
         // Once the interval has passed, the host is looked up again.
-        Field field = DNSCache.class.getDeclaredField("lastOnDemandRefreshMs");
+        Field field = DNSCache.class.getDeclaredField("lastOnDemandRefreshNanos");
         field.setAccessible(true);
         @SuppressWarnings("unchecked")
-        Map<String, Long> lastOnDemandRefreshMs = (Map<String, Long>) field.get(dnsCache);
-        lastOnDemandRefreshMs.put(hostname,
-                System.currentTimeMillis() - 2 * DNSCache.MIN_ON_DEMAND_REFRESH_INTERVAL_MS);
+        Map<String, Long> lastOnDemandRefreshNanos = (Map<String, Long>) field.get(dnsCache);
+        lastOnDemandRefreshNanos.put(hostname,
+                System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(2 * DNSCache.MIN_ON_DEMAND_REFRESH_INTERVAL_MS));
         dnsCache.refreshNow(hostname);
         netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(hostname, 0), Mockito.times(3));
     }

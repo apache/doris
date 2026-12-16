@@ -389,6 +389,17 @@ void DNSCache::_refresh_pending() {
         if (stop_refresh.load(std::memory_order_acquire)) {
             break;
         }
+        {
+            std::shared_lock<std::shared_mutex> lock(mutex);
+            if (!cache.contains(hostname)) {
+                // Never resolved here, or evicted after its name stopped resolving. Its next get()
+                // resolves it on the caller's thread; publishing a lookup made here as well could
+                // overwrite that newer answer with an older one, and an evicted name whose lookups
+                // hang would hold this thread. Example: a writer's handshake to an evicted host
+                // fails and queues it while a query's get() resolves the host's new IP.
+                continue;
+            }
+        }
         std::string ip;
         int gai_err = 0;
         if (!_lookup(hostname, &ip, &gai_err).ok() || ip.empty()) {
@@ -396,13 +407,14 @@ void DNSCache::_refresh_pending() {
             // keep the cached IP, and leave the failure count and eviction to the periodic refresh.
             continue;
         }
-        // Store the fresh IP the way _update() does for a successful lookup.
+        // Store the fresh IP the way _update() does for a successful lookup. Only this thread
+        // evicts, so the host is still cached, and get() only resolves hosts that are not cached.
         std::unique_lock<std::shared_mutex> lock(mutex);
-        failure_count.erase(hostname);
-        _negative_cache.erase(hostname);
         auto it = cache.find(hostname);
-        if (it == cache.end() || it->second != ip) {
-            cache[hostname] = ip;
+        DORIS_CHECK(it != cache.end());
+        failure_count.erase(hostname);
+        if (it->second != ip) {
+            it->second = ip;
             LOG(INFO) << "update hostname " << hostname << "'s ip to " << ip;
         }
     }

@@ -943,6 +943,31 @@ TEST_F(DNSCacheTest, refresh_async_failure_keeps_ip_and_does_not_count) {
     EXPECT_EQ(0U, cache.size_for_test());
 }
 
+// An on-demand lookup only updates a cached hostname. One that is not cached is resolved by its
+// next get() on the caller's thread; publishing a lookup made here too could put back an older
+// answer than get()'s, and the eviction of a name that stopped resolving stands until then.
+TEST_F(DNSCacheTest, refresh_async_skips_hosts_that_are_not_cached) {
+    int resolver_calls = 0;
+    bool should_fail = false;
+    DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
+    cache.refresh_async("never-resolved.test");
+    EXPECT_EQ(1U, cache.pending_refresh_size_for_test());
+    cache.refresh_pending_for_test();
+    EXPECT_EQ(0, resolver_calls) << "no lookup for a host that is not cached";
+    EXPECT_EQ(0U, cache.size_for_test()) << "the host is not added";
+
+    std::string ip;
+    ASSERT_TRUE(cache.get("evicted.test", &ip).ok());
+    ASSERT_EQ(1, resolver_calls);
+    cache._erase("evicted.test"); // what the periodic refresh does at the failure threshold
+    ASSERT_EQ(1U, cache.negative_cache_size_for_test());
+    cache.refresh_async("evicted.test");
+    cache.refresh_pending_for_test();
+    EXPECT_EQ(1, resolver_calls) << "no lookup for an evicted host";
+    EXPECT_EQ(0U, cache.size_for_test());
+    EXPECT_EQ(1U, cache.negative_cache_size_for_test()) << "the eviction stands";
+}
+
 // The background thread serves a queued hostname right away instead of at its next periodic
 // round (60 seconds by default).
 TEST_F(DNSCacheTest, refresh_thread_serves_queued_host_promptly) {

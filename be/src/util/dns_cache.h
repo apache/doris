@@ -70,7 +70,8 @@ public:
     // Callers use it when a connection to the cached IP stops working; a backend Pod recreated
     // in Kubernetes keeps its hostname but gets a new IP. At most one such lookup per hostname
     // is queued per kMinOnDemandRefreshInterval. A failed lookup keeps the cached IP and, unlike
-    // a periodic one, does not count towards eviction.
+    // a periodic one, does not count towards eviction. Only a cached hostname is looked up: one
+    // that is not cached (never resolved, or evicted) is resolved by its next get().
     void refresh_async(const std::string& hostname);
 
     static constexpr std::chrono::milliseconds kMinOnDemandRefreshInterval {1000};
@@ -115,7 +116,8 @@ private:
     // one refresh cycle: update every cached hostname and evict if needed
     void _refresh_once();
 
-    // look up every hostname queued by refresh_async(); only a successful lookup changes the cache
+    // look up every cached hostname queued by refresh_async(); only a successful lookup changes
+    // the cache, and it only updates the IP of a cached hostname
     void _refresh_pending();
 
     // a function for refresh daemon thread

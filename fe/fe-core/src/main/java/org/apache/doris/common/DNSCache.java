@@ -19,10 +19,13 @@ package org.apache.doris.common;
 
 import org.apache.doris.common.util.NetUtils;
 
+import com.google.common.base.Throwables;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.List;
@@ -31,6 +34,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * DNSCache is a class that caches DNS lookups and periodically refreshes them.
@@ -40,6 +44,10 @@ import java.util.concurrent.ScheduledExecutorService;
  * <p>Callers that see a host stop answering can also ask for a lookup right away (refreshNow / refreshAsync):
  * a BE Pod recreated in Kubernetes keeps its host name but gets a new IP, and the periodic refresh would leave
  * every connection dialing the old IP for up to a minute.
+ *
+ * <p>Lookups bypass the JVM's own lookup cache, which keeps an answer for 30 seconds and a failure for 10, and
+ * leave that cache alone, except that a host whose IP changed is dropped from it: other FE connections that dial
+ * the host by name, such as agent Thrift clients, then resolve it again instead of reusing the old IP.
  */
 public class DNSCache {
     private static final Logger LOG = LogManager.getLogger(DNSCache.class);
@@ -47,11 +55,10 @@ public class DNSCache {
     // Failing requests can ask for a lookup on every call; one lookup per host per second is enough to see a new IP.
     static final long MIN_ON_DEMAND_REFRESH_INTERVAL_MS = 1000;
 
-    // The JVM's own cache of host name lookups. Its TTL (networkaddress.cache.ttl) is fixed at the first lookup of
-    // the process, which Log4j makes while DorisFE is loaded, before any FE code runs: it is the JDK default of 30
-    // seconds whatever FE sets afterwards. This class is the cache for its hosts, so its lookups skip the JVM's;
-    // otherwise a lookup made because a host moved would return the IP the JVM saw up to 30 seconds earlier.
-    private static final Map<String, ?> JVM_LOOKUP_CACHE = openJvmLookupCache();
+    // FE cannot shorten the JVM's cache times: the JVM fixes them at the first lookup of the process, which Log4j
+    // makes while DorisFE is loaded, before any FE code runs. So lookups go to the JVM's name service directly.
+    // Null without --add-opens=java.base/java.net=ALL-UNNAMED, which start_fe.sh adds.
+    private static final JvmNameService JVM_NAME_SERVICE = JvmNameService.open();
 
     /** Told about a host whose cached IP changed, after the cache holds the new IP. */
     public interface AddressChangeListener {
@@ -59,8 +66,9 @@ public class DNSCache {
     }
 
     private final ConcurrentHashMap<String, String> cache = new ConcurrentHashMap<>();
-    // hostname -> when the last on-demand lookup of it was claimed
-    private final ConcurrentHashMap<String, Long> lastOnDemandRefreshMs = new ConcurrentHashMap<>();
+    // hostname -> System.nanoTime() of its last on-demand lookup. A monotonic clock: after the wall clock is stepped
+    // back, now - last would stay negative and hold every on-demand lookup of the host until the clock caught up.
+    private final ConcurrentHashMap<String, Long> lastOnDemandRefreshNanos = new ConcurrentHashMap<>();
     // hostname -> lock that orders the lookups and cache updates of that host
     private final ConcurrentHashMap<String, Object> updateLocks = new ConcurrentHashMap<>();
     private final Set<String> pendingRefreshes = ConcurrentHashMap.newKeySet();
@@ -126,18 +134,61 @@ public class DNSCache {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static Map<String, ?> openJvmLookupCache() {
-        try {
-            Field field = InetAddress.class.getDeclaredField("cache");
-            field.setAccessible(true);
-            return (Map<String, ?>) field.get(null);
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            // The default fe.conf starts the JVM with --add-opens=java.base/java.net=ALL-UNNAMED, which allows this.
-            LOG.warn("DNSCache cannot skip the JVM's own DNS cache; a host's new IP can be seen up to 30 seconds late",
-                    e);
-            return null;
+    /**
+     * The JVM's name service and its lookup cache, members of java.net.InetAddress in JDK 17, the version start_fe.sh
+     * requires. A lookup here neither reads nor fills the cache, so its failure does not become the cached answer
+     * of other code that resolves the host, as InetAddress.getByName would make it for 10 seconds.
+     */
+    private static final class JvmNameService {
+        private final Object nameService;
+        private final Method lookupAllHostAddr;
+        private final Map<String, ?> lookupCache;
+
+        private JvmNameService(Object nameService, Method lookupAllHostAddr, Map<String, ?> lookupCache) {
+            this.nameService = nameService;
+            this.lookupAllHostAddr = lookupAllHostAddr;
+            this.lookupCache = lookupCache;
         }
+
+        @SuppressWarnings("unchecked")
+        static JvmNameService open() {
+            try {
+                Field nameServiceField = InetAddress.class.getDeclaredField("nameService");
+                nameServiceField.setAccessible(true);
+                Method lookup = Class.forName("java.net.InetAddress$NameService")
+                        .getDeclaredMethod("lookupAllHostAddr", String.class);
+                lookup.setAccessible(true);
+                Field cacheField = InetAddress.class.getDeclaredField("cache");
+                cacheField.setAccessible(true);
+                return new JvmNameService(nameServiceField.get(null), lookup, (Map<String, ?>) cacheField.get(null));
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                LOG.warn("DNSCache cannot bypass the JVM's own DNS cache; a host's new IP can be seen up to 30 seconds "
+                        + "late. Start FE with --add-opens=java.base/java.net=ALL-UNNAMED, as start_fe.sh does", e);
+                return null;
+            }
+        }
+
+        // The first address, as InetAddress.getByName picks it from the same name service.
+        String lookUp(String hostname) throws UnknownHostException {
+            try {
+                return ((InetAddress[]) lookupAllHostAddr.invoke(nameService, hostname))[0].getHostAddress();
+            } catch (InvocationTargetException e) {
+                Throwables.throwIfInstanceOf(e.getCause(), UnknownHostException.class);
+                Throwables.throwIfUnchecked(e.getCause());
+                throw new IllegalStateException(e.getCause());
+            } catch (IllegalAccessException e) {
+                // open() made the method accessible.
+                throw new IllegalStateException(e);
+            }
+        }
+
+        void forget(String hostname) {
+            lookupCache.remove(hostname);
+        }
+    }
+
+    private static String lookUp(String hostname) throws UnknownHostException {
+        return JVM_NAME_SERVICE != null ? JVM_NAME_SERVICE.lookUp(hostname) : NetUtils.getIpByHost(hostname, 0);
     }
 
     /**
@@ -149,11 +200,8 @@ public class DNSCache {
      */
     private String resolveHostname(String hostname) {
         String cachedIp = cache.get(hostname);
-        if (JVM_LOOKUP_CACHE != null) {
-            JVM_LOOKUP_CACHE.remove(hostname);
-        }
         try {
-            String ip = NetUtils.getIpByHost(hostname, 0);
+            String ip = lookUp(hostname);
             if (ip == null || ip.isEmpty()) {
                 if (cachedIp != null && !cachedIp.isEmpty()) {
                     LOG.warn("Failed to resolve hostname {}, use cached ip: {}", hostname, cachedIp);
@@ -183,12 +231,12 @@ public class DNSCache {
     private void update(String hostname, boolean onDemand) {
         synchronized (updateLocks.computeIfAbsent(hostname, host -> new Object())) {
             if (onDemand) {
-                long now = System.currentTimeMillis();
-                Long last = lastOnDemandRefreshMs.get(hostname);
-                if (last != null && now - last < MIN_ON_DEMAND_REFRESH_INTERVAL_MS) {
+                long now = System.nanoTime();
+                Long last = lastOnDemandRefreshNanos.get(hostname);
+                if (last != null && now - last < TimeUnit.MILLISECONDS.toNanos(MIN_ON_DEMAND_REFRESH_INTERVAL_MS)) {
                     return;
                 }
-                lastOnDemandRefreshMs.put(hostname, now);
+                lastOnDemandRefreshNanos.put(hostname, now);
             }
             String newIp = resolveHostname(hostname);
             String oldIp = cache.put(hostname, newIp);
@@ -205,6 +253,10 @@ public class DNSCache {
         if (oldIp == null || oldIp.isEmpty()) {
             // Nothing can be connected to a host that never resolved.
             return;
+        }
+        if (JVM_NAME_SERVICE != null) {
+            // The JVM may still hold the old IP for this name for up to 30 seconds.
+            JVM_NAME_SERVICE.forget(hostname);
         }
         for (AddressChangeListener listener : listeners) {
             try {

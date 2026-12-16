@@ -67,18 +67,51 @@ using StubMap = phmap::parallel_flat_hash_map<
         std::allocator<std::pair<const std::string, StubEntry<T>>>, 8, std::mutex>;
 
 namespace doris {
+// A recreated Pod keeps its hostname and comes back under a new IP. When a call to the IP that a
+// channel dials fails as if nobody were there, ask DNSCache to look the channel's hostname up again,
+// so that the next get_client() finds the new IP instead of waiting for the periodic refresh.
+// Errors that a busy but reachable peer returns (ERPCTIMEDOUT, EOVERCROWDED, ...) are left out:
+// they would send a lookup per peer per second to DNS while the cluster is overloaded.
+inline void request_dns_refresh_on_unreachable(const std::shared_ptr<const std::string>& hostname,
+                                               int error_code) {
+    if (hostname == nullptr) {
+        // The channel was created for an IP literal: there is no name to look up.
+        return;
+    }
+    switch (error_code) {
+    case EHOSTDOWN:    // brpc: the socket to this IP has failed and is not reconnected yet
+    case ECONNREFUSED: // nothing listens on the IP, e.g. it now belongs to another Pod
+    case ETIMEDOUT:    // the connect timed out: nobody answers on the IP
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+        if (auto* dns_cache = ExecEnv::GetInstance()->dns_cache()) {
+            dns_cache->refresh_async(*hostname);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 class FailureDetectClosure : public ::google::protobuf::Closure {
 public:
     FailureDetectClosure(std::shared_ptr<AtomicStatus>& channel_st,
+                         std::shared_ptr<const std::string> dns_hostname,
                          ::google::protobuf::RpcController* controller,
                          ::google::protobuf::Closure* done)
-            : _channel_st(channel_st), _controller(controller), _done(done) {}
+            : _channel_st(channel_st),
+              _dns_hostname(std::move(dns_hostname)),
+              _controller(controller),
+              _done(done) {}
 
     void Run() override {
         Defer defer {[&]() { delete this; }};
         // All brpc related API will use brpc::Controller, so that it is safe
         // to do static cast here.
         auto* cntl = static_cast<brpc::Controller*>(_controller);
+        if (cntl->Failed()) {
+            request_dns_refresh_on_unreachable(_dns_hostname, cntl->ErrorCode());
+        }
         if (cntl->Failed() && cntl->ErrorCode() == EHOSTDOWN) {
             Status error_st = Status::NetworkError(
                     "Failed to send brpc, error={}, error_text={}, client: {}, latency = {}",
@@ -97,6 +130,7 @@ public:
 
 private:
     std::shared_ptr<AtomicStatus> _channel_st;
+    std::shared_ptr<const std::string> _dns_hostname;
     ::google::protobuf::RpcController* _controller;
     ::google::protobuf::Closure* _done;
 };
@@ -110,6 +144,13 @@ public:
     FailureDetectChannel() : ::brpc::Channel() {
         _channel_st = std::make_shared<AtomicStatus>(); // default OK
     }
+
+    // The hostname whose resolved IP this channel dials. Set once by BrpcClientCache::get_client()
+    // before the stub is published; unset for a channel created for an IP literal.
+    void set_dns_hostname(const std::string& hostname) {
+        _dns_hostname = std::make_shared<const std::string>(hostname);
+    }
+
     void CallMethod(const google::protobuf::MethodDescriptor* method,
                     google::protobuf::RpcController* controller,
                     const google::protobuf::Message* request, google::protobuf::Message* response,
@@ -118,12 +159,16 @@ public:
         if (done != nullptr) {
             // If done == nullptr, then it means the call is sync call, so that should not
             // gen a failure detect closure for it. Or it will core.
-            failure_detect_closure = new FailureDetectClosure(_channel_st, controller, done);
+            failure_detect_closure =
+                    new FailureDetectClosure(_channel_st, _dns_hostname, controller, done);
         }
         ::brpc::Channel::CallMethod(method, controller, request, response, failure_detect_closure);
         // Done == nullptr, it is a sync call, should also deal with the bad channel.
         if (done == nullptr) {
             auto* cntl = static_cast<brpc::Controller*>(controller);
+            if (cntl->Failed()) {
+                request_dns_refresh_on_unreachable(_dns_hostname, cntl->ErrorCode());
+            }
             if (cntl->Failed() && cntl->ErrorCode() == EHOSTDOWN) {
                 Status error_st = Status::NetworkError(
                         "Failed to send brpc, error={}, error_text={}, client: {}, latency = {}",
@@ -139,6 +184,7 @@ public:
 
 private:
     std::shared_ptr<AtomicStatus> _channel_st;
+    std::shared_ptr<const std::string> _dns_hostname;
 };
 
 template <class T>
@@ -202,7 +248,6 @@ public:
 
         std::shared_ptr<T> stub_ptr;
         bool need_remove = false;
-        bool channel_failed = false;
 
         auto check_entry = [&](const auto& v) {
             const StubEntry<T>& entry = v.second;
@@ -220,7 +265,6 @@ public:
                 // In the worst case, it may take two minutes. But we can't stand the connection refused
                 // for two minutes, so rebuild the channel directly.
                 need_remove = true;
-                channel_failed = true;
             } else {
                 // Cache hit: IP matches and client is healthy
                 stub_ptr = entry.stub;
@@ -232,9 +276,7 @@ public:
                 return stub_ptr;
             }
             // IP changed or client unhealthy, need to remove old entry
-            if (channel_failed) {
-                erase(host, port, purpose);
-            } else if (need_remove) {
+            if (need_remove) {
                 stub_map.erase(host_port);
             }
         }
@@ -243,6 +285,10 @@ public:
         std::string real_host_port = get_host_port(realhost, port);
         auto stub = get_new_client_no_cache(real_host_port, "", "", "", 2000, 10, purpose);
         if (stub != nullptr) {
+            if (!is_valid_ip(host)) {
+                // A failed call to realhost can then ask DNSCache to look host up again.
+                static_cast<FailureDetectChannel*>(stub->channel())->set_dns_hostname(host);
+            }
             StubEntry<T> entry {realhost, stub};
             stub_map.try_emplace_l(
                     host_port, [&stub](const auto& v) { stub = v.second.stub; }, entry);
@@ -328,11 +374,6 @@ public:
         std::string host_port = fmt::format("{}:{}", host, port);
         auto& stub_map =
                 purpose == client::RpcPurpose::EXTERNAL_SERVICE ? _external_stub_map : _stub_map;
-        // Tablet writers and the fragment manager evict a failed peer directly after a
-        // failed handshake. The next get_client() misses the stub and cannot see its failure.
-        if (auto* dns_cache = ExecEnv::GetInstance()->dns_cache()) {
-            dns_cache->refresh_async(host);
-        }
         return stub_map.erase(host_port);
     }
 
