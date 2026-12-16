@@ -21,6 +21,7 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -36,10 +37,68 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/types.h"
+#include "exec/sort/hybrid_sorter.h"
 #include "testutil/column_helper.h"
 #include "util/hash_util.hpp"
 
 namespace doris {
+
+namespace {
+void check_nullable_limit(const ColumnNullable& col, bool reverse, int hint,
+                          bool expect_partial_sort) {
+    IColumn::Permutation expected;
+    col.get_permutation_default(reverse, 0, hint, expected);
+    for (size_t limit : {1, 4, 5, 8, 60, 64, 65}) {
+        SCOPED_TRACE(testing::Message()
+                     << "reverse=" << reverse << " hint=" << hint << " limit=" << limit);
+        HybridSorter sorter(true);
+        IColumn::Permutation actual;
+        col.get_permutation(reverse, limit, hint, sorter, actual);
+        ASSERT_EQ(col.size(), actual.size());
+        for (size_t i = 0; i < std::min(limit, col.size()); ++i) {
+            EXPECT_EQ(0, col.compare_at(actual[i], expected[i], col, hint));
+        }
+        // Int32 partial_sort bypasses HybridSorter for prefixes up to rows / 8.
+        if (limit == 4 && expect_partial_sort) {
+            EXPECT_EQ(0, sorter.block_cnt);
+        }
+    }
+}
+} // namespace
+
+TEST(ColumnNullableTest, PermutationWithLimit) {
+    constexpr size_t rows = 64;
+    // Hide both extremes behind NULLs so a naive partial sort loses candidates in either direction.
+    for (size_t nulls_per_end : {0, 2, 32}) {
+        SCOPED_TRACE(nulls_per_end);
+        auto values = ColumnInt32::create();
+        auto nulls = ColumnUInt8::create();
+        for (size_t i = 0; i < rows; ++i) {
+            const auto value = (i * 17) % rows;
+            values->insert_value(static_cast<Int32>(value));
+            nulls->insert_value(value < nulls_per_end || value >= rows - nulls_per_end);
+        }
+        auto col = ColumnNullable::create(std::move(values), std::move(nulls));
+        for (bool reverse : {false, true}) {
+            for (int hint : {-1, 1}) {
+                check_nullable_limit(*col, reverse, hint, nulls_per_end < rows / 2);
+            }
+        }
+    }
+}
+
+TEST(ColumnNullableTest, ReverseOrderedLimitKeepsFullSorter) {
+    auto values = ColumnInt32::create();
+    values->insert_range_of_integer(0, 64);
+    auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(64, 0));
+    HybridSorter sorter(true);
+    IColumn::Permutation perm;
+    col->get_permutation(true, 4, -1, sorter, perm);
+    EXPECT_EQ(1, sorter.block_cnt);
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(63 - i, perm[i]);
+    }
+}
 
 TEST(ColumnNullableTest, NullTest) {
     ColumnNullable::MutablePtr null_col = create_column_nullable<TYPE_BIGINT>(500, true);

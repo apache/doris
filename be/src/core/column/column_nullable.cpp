@@ -26,6 +26,7 @@
 #include "core/data_type/data_type.h"
 #include "exec/common/sip_hash.h"
 #include "exec/sort/sort_block.h"
+#include "util/simd/bits.h"
 
 namespace doris {
 namespace {
@@ -547,23 +548,68 @@ void ColumnNullable::compare_internal(size_t rhs_row_id, const IColumn& rhs, int
     }
 }
 
+namespace {
+// On monotone input the full sorter can run in linear time, while partial_sort may
+// replace the heap root for every row. Sampling only chooses the algorithm, never the result.
+bool has_ordered_sample(const ColumnNullable& column, int null_direction_hint) {
+    constexpr size_t MAX_SAMPLES = 16;
+    const auto& values = column.get_nested_column();
+    const auto& null_map = column.get_null_map_data();
+    const size_t step = null_map.size() / MAX_SAMPLES + 1;
+    size_t prev = null_map.size();
+    bool increasing = false;
+    bool decreasing = false;
+    for (size_t i = 0; i < null_map.size(); i += step) {
+        if (null_map[i]) {
+            continue;
+        }
+        if (prev != null_map.size()) {
+            const int cmp = values.compare_at(prev, i, values, null_direction_hint);
+            increasing |= cmp < 0;
+            decreasing |= cmp > 0;
+            if (increasing && decreasing) {
+                return false;
+            }
+        }
+        prev = i;
+    }
+    return true;
+}
+} // namespace
+
 void ColumnNullable::get_permutation(bool reverse, size_t limit, int null_direction_hint,
                                      HybridSorter& sorter, Permutation& res) const {
-    /// Cannot pass limit because of unknown amount of NULLs.
-    get_nested_column().get_permutation(reverse, 0, null_direction_hint, sorter, res);
+    const bool nulls_last = (null_direction_hint > 0) != reverse;
+    // Only probe fixed-width keys. In particular, strings and collections sort in full
+    // regardless of the nested limit, so scanning their null map would be wasted work.
+    size_t nested_limit = 0;
+    if (limit != 0 && limit < size() && !is_variable_length() &&
+        !has_ordered_sample(*this, null_direction_hint)) {
+        const auto& null_map = get_null_map_data();
+        const size_t non_nulls = simd::count_zero_num(
+                reinterpret_cast<const int8_t*>(null_map.data()), null_map.size());
+        if (non_nulls == null_map.size()) {
+            get_nested_column().get_permutation(reverse, limit, null_direction_hint, sorter, res);
+            return;
+        }
 
-    if ((null_direction_hint > 0) != reverse) {
+        // NULLS FIRST: moving NULLs to the front can only shrink the required non-NULL prefix.
+        // NULLS LAST: every NULL may occupy a slot in the sorted prefix before we move it out.
+        if (!nulls_last) {
+            nested_limit = limit;
+        } else if (limit < non_nulls) {
+            nested_limit = limit + (null_map.size() - non_nulls);
+        }
+    }
+    get_nested_column().get_permutation(reverse, nested_limit, null_direction_hint, sorter, res);
+
+    if (nulls_last) {
         /// Shift all NULL values to the end.
 
         size_t read_idx = 0;
         size_t write_idx = 0;
-        size_t end_idx = res.size();
-
-        if (!limit) {
-            limit = end_idx;
-        } else {
-            limit = std::min(end_idx, limit);
-        }
+        const size_t end_idx = res.size();
+        limit = limit == 0 ? end_idx : std::min(end_idx, limit);
 
         while (read_idx < limit && !is_null_at(res[read_idx])) {
             ++read_idx;
