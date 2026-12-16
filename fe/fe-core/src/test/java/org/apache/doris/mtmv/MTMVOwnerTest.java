@@ -46,6 +46,7 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.persist.AlterMTMV;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.tablefunction.MvInfosTableValuedFunction;
@@ -158,7 +159,12 @@ public class MTMVOwnerTest {
         UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
         AccessControllerManager originalAccess = Env.getCurrentEnv().getAccessManager();
         AccessControllerManager mockAccess = Mockito.mock(AccessControllerManager.class);
+        EditLog originalEditLog = Env.getCurrentEnv().getEditLog();
+        EditLog mockEditLog = Mockito.mock(EditLog.class);
+        EditLog.EditLogItem mockEditLogItem = Mockito.mock(EditLog.EditLogItem.class);
+        Mockito.when(mockEditLog.submitEdit(Mockito.anyShort(), Mockito.any())).thenReturn(mockEditLogItem);
         Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", mockAccess);
+        Deencapsulation.setField(Env.getCurrentEnv(), "editLog", mockEditLog);
         try {
             // Caller is ADMIN, but owner (alice) lacks USAGE on wg_restricted.
             ConnectContext adminCtx = new ConnectContext();
@@ -172,12 +178,18 @@ public class MTMVOwnerTest {
 
             Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_restricted", PrivPredicate.USAGE))
                     .thenAnswer(invocation -> {
-                        // Directory/privilege lookup must not run while holding the MV write lock.
+                        // Directory/privilege lookup must not run while holding the MV write lock,
+                        // and caller ConnectContext must be detached so session-only roles are not used.
                         Assertions.assertFalse(mvRwLock.isWriteLockedByCurrentThread());
+                        Assertions.assertNull(ConnectContext.get());
                         return false;
                     });
             Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_allowed", PrivPredicate.USAGE))
-                    .thenReturn(true);
+                    .thenAnswer(invocation -> {
+                        Assertions.assertFalse(mvRwLock.isWriteLockedByCurrentThread());
+                        Assertions.assertNull(ConnectContext.get());
+                        return true;
+                    });
 
             Map<String, String> deniedProps = Maps.newHashMap();
             deniedProps.put(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP, "wg_restricted");
@@ -185,12 +197,24 @@ public class MTMVOwnerTest {
             alterDenied.setMvProperties(deniedProps);
 
             Assertions.assertThrows(AnalysisException.class, () -> mtmv.alterMvProperties(alterDenied, false));
+            Assertions.assertSame(adminCtx, ConnectContext.get());
             Assertions.assertFalse(mtmv.getWorkloadGroup().isPresent());
+            Mockito.verify(mockAccess).checkWorkloadGroupPriv(alice, "wg_restricted", PrivPredicate.USAGE);
 
-            // Allowed workload group passes validation.
-            MTMVPropertyUtil.validateResourceBindingForOwner(alice, null, "wg_allowed", false);
+            // Allowed workload group also passes through mtmv.alterMvProperties using the owner overload.
+            Map<String, String> allowedProps = Maps.newHashMap();
+            allowedProps.put(PropertyAnalyzer.PROPERTIES_WORKLOAD_GROUP, "wg_allowed");
+            AlterMTMV alterAllowed = new AlterMTMV(new TableNameInfo("db", "mv"), MTMVAlterOpType.ALTER_PROPERTY);
+            alterAllowed.setMvProperties(allowedProps);
+
+            mtmv.alterMvProperties(alterAllowed, false);
+            Assertions.assertSame(adminCtx, ConnectContext.get());
+            Assertions.assertEquals("wg_allowed", mtmv.getWorkloadGroup().orElse(null));
+            Mockito.verify(mockAccess).checkWorkloadGroupPriv(alice, "wg_allowed", PrivPredicate.USAGE);
         } finally {
+            ConnectContext.remove();
             Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", originalAccess);
+            Deencapsulation.setField(Env.getCurrentEnv(), "editLog", originalEditLog);
         }
     }
 
@@ -257,6 +281,15 @@ public class MTMVOwnerTest {
         selfJoinDrift.recordTablePolicy(null, "internal", "db1", "t1",
                 Collections.emptyList(), Collections.emptyMap(), Collections.emptySet());
         Assertions.assertEquals(MTMVPolicySignature.MIXED_SIGNATURE, selfJoinDrift.toSignature());
+
+        // Policies referencing system variables are marked non-reusable.
+        MTMVPolicySignature sysVarSnap = new MTMVPolicySignature();
+        sysVarSnap.recordTablePolicy(null, "internal", "db1", "t1",
+                Collections.singletonList(RowFilterSpec.restrictive("1", "id > @@global.max_allowed_packet")),
+                Collections.emptyMap(), Collections.singleton("id"));
+        sysVarSnap.markNonReusable();
+        Assertions.assertFalse(sysVarSnap.isEmpty());
+        Assertions.assertEquals(MTMVPolicySignature.NON_REUSABLE_SIGNATURE, sysVarSnap.toSignature());
 
         StringBuilder longExpr = new StringBuilder("id IN (");
         for (int i = 0; i < 100; i++) {

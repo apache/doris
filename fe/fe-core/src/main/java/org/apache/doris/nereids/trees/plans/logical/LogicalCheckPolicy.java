@@ -25,6 +25,7 @@ import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalView;
+import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.CascadesContext;
@@ -32,6 +33,7 @@ import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -234,6 +236,7 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
 
         Optional<SqlCacheContext> sqlCacheContext = statementContext.getSqlCacheContext();
         boolean hasDataMask = false;
+        boolean hasSystemVariable = false;
         Map<String, String> appliedMasks = null;
         Set<String> policyReferencedCols = null;
         // One question for the whole relation rather than one per column: that is what the contract offers
@@ -282,6 +285,9 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
                 }
                 policyReferencedCols.add(slot.getName().toLowerCase(Locale.ROOT));
                 collectPolicyColumnNames(childOfAlias, policyReferencedCols);
+                if (childOfAlias.containsType(UnboundVariable.class)) {
+                    hasSystemVariable = true;
+                }
             } else {
                 dataMasks.add(slot);
             }
@@ -307,9 +313,16 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
                     policyReferencedCols = new LinkedHashSet<>();
                 }
                 collectPolicyColumnNames(mergedRowPolicy, policyReferencedCols);
+                if (mergedRowPolicy.containsType(UnboundVariable.class)) {
+                    hasSystemVariable = true;
+                }
             }
-            statementContext.getOrCreateAppliedDataPolicy().recordTablePolicy(
+            MTMVPolicySignature appliedDataPolicy = statementContext.getOrCreateAppliedDataPolicy();
+            appliedDataPolicy.recordTablePolicy(
                     table, ctlName, dbName, tableName, rowPolicies, appliedMasks, policyReferencedCols);
+            if (hasSystemVariable) {
+                appliedDataPolicy.markNonReusable();
+            }
         } else if (statementContext.getMtmvRefreshTargetId() != -1L || statementContext.isForceRecordTmpPlan()) {
             // Record empty observations on MTMV refresh/cache paths so self-joins that observe differing
             // policies across repeated scans of the same table are marked inconsistent (MIXED).
