@@ -61,6 +61,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.RenameColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.RenameTableOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.ConnectContext;
@@ -134,6 +135,12 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         }
         if (tableIf instanceof OlapTable) {
             rewriteAlterOpForOlapTable(ctx, (OlapTable) tableIf);
+            // Execution resolves the original table by name again, so this check also covers an MTMV snapshot.
+            for (AlterTableOp op : ops) {
+                if (op instanceof ReplaceTableOp) {
+                    ((ReplaceTableOp) op).checkReplacementTablePrivilege(ctx);
+                }
+            }
         } else {
             checkExternalTableOperationAllow(tableIf);
         }

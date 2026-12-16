@@ -19,12 +19,16 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
@@ -35,9 +39,15 @@ import org.apache.doris.nereids.trees.plans.commands.info.EnableFeatureOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReplacePartitionFieldOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.qe.SessionVariable;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -48,7 +58,83 @@ import java.util.List;
 import java.util.Map;
 
 public class AlterTableCommandTest {
+    private static final String REPLACE_TABLE_SQL = "ALTER TABLE replace_db.original REPLACE WITH TABLE replacement";
+
     private final NereidsParser parser = new NereidsParser();
+
+    @Test
+    void testReplaceTableAcceptsCaseInsensitiveSwapValuesAndDefault() throws Exception {
+        Map<String, Boolean> cases = Map.of(
+                "", true,
+                " PROPERTIES('swap' = 'TrUe')", true,
+                " PROPERTIES('swap' = 'FaLsE')", false);
+        for (Map.Entry<String, Boolean> testCase : cases.entrySet()) {
+            ReplaceTableOp op = (ReplaceTableOp) parseAlter(REPLACE_TABLE_SQL + testCase.getKey()).getOps().get(0);
+            op.validate(null);
+            Assertions.assertEquals(testCase.getValue(), op.isSwapTable(), testCase.getKey());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "1", " true ", "invalid"})
+    void testReplaceTableRejectsInvalidSwapValues(String swap) {
+        String sql = REPLACE_TABLE_SQL + " PROPERTIES('swap' = '" + swap + "')";
+        ReplaceTableOp op = (ReplaceTableOp) parseAlter(sql).getOps().get(0);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> op.validate(null));
+        Assertions.assertTrue(error.getMessage().contains("Expected 'true' or 'false'"), error.getMessage());
+    }
+
+    @Test
+    void testReplaceTableRejectsExternalTableBeforeCheckingReplacementPrivilege() throws Exception {
+        TableIf original = Mockito.mock(TableIf.class);
+        Mockito.when(original.getType()).thenReturn(TableIf.TableType.PLUGIN_EXTERNAL_TABLE);
+        Mockito.when(original.getName()).thenReturn("original");
+
+        AnalysisException error = replaceTableWithOnlyOriginalPrivilege("external_catalog", original);
+        Assertions.assertTrue(error.getMessage().contains("do not support REPLACE_TABLE clause"), error.getMessage());
+    }
+
+    @Test
+    void testReplaceTableChecksReplacementPrivilegeWithMaterializedViewSnapshot() throws Exception {
+        MTMV original = Mockito.mock(MTMV.class);
+        Mockito.when(original.getType()).thenReturn(TableIf.TableType.MATERIALIZED_VIEW);
+
+        AnalysisException error = replaceTableWithOnlyOriginalPrivilege("internal", original);
+        Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, error.getMysqlErrorCode());
+        Assertions.assertTrue(error.getMessage().contains("'replace_db: replacement'"), error.getMessage());
+    }
+
+    private AnalysisException replaceTableWithOnlyOriginalPrivilege(String catalogName, TableIf original)
+            throws Exception {
+        String sql = "ALTER TABLE " + catalogName + ".replace_db.original REPLACE WITH TABLE replacement";
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        Env env = Mockito.mock(Env.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
+        CatalogIf catalog = Mockito.mock(CatalogIf.class);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.when(ctx.getEnv()).thenReturn(env);
+        Mockito.when(ctx.getSessionVariable()).thenReturn(new SessionVariable());
+        Mockito.when(ctx.getState()).thenReturn(new QueryState());
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(accessManager.checkTblPriv(ctx, catalogName, "replace_db", "original", PrivPredicate.ALTER))
+                .thenReturn(true);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+        Mockito.when(catalogMgr.getCatalogOrException(Mockito.eq(catalogName), Mockito.any())).thenReturn(catalog);
+        Mockito.when(catalog.getDbOrDdlException("replace_db")).thenReturn(database);
+        Mockito.when(database.getTableOrDdlException("original")).thenReturn(original);
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedContext.when(ConnectContext::get).thenReturn(ctx);
+
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> parseAlter(sql).run(ctx, null));
+            Mockito.verify(env, Mockito.never()).alterTable(Mockito.any(AlterTableCommand.class));
+            return error;
+        }
+    }
 
     @Test
     void testEnableFeatureOp() {

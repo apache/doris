@@ -17,6 +17,7 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
@@ -35,8 +36,10 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -701,6 +704,58 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "changelog_replace_source PROPERTIES('swap' = 'true')";
         alterTable(alterStmt, connectContext);
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+    }
+
+    @Test
+    public void testReplaceTableRequiresAlterOnBothTables() throws Exception {
+        String tableDefinition = " (k1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1')";
+        createTable("CREATE TABLE test.replace_priv_target" + tableDefinition);
+        createTable("CREATE TABLE test.replace_priv_source" + tableDefinition);
+        addUser("replace_priv_user", false);
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        long targetId = db.getTableOrDdlException("replace_priv_target").getId();
+        long sourceId = db.getTableOrDdlException("replace_priv_source").getId();
+        String sql = "ALTER TABLE test.replace_priv_target REPLACE WITH TABLE replace_priv_source";
+
+        UserIdentity admin = connectContext.getCurrentUserIdentity();
+        try {
+            useUser("replace_priv_user");
+            AnalysisException originalDenied = Assertions.assertThrows(AnalysisException.class,
+                    () -> alterTable(sql, connectContext));
+            Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, originalDenied.getMysqlErrorCode());
+            Assertions.assertTrue(originalDenied.getMessage().contains("'test: replace_priv_target'"));
+
+            connectContext.setCurrentUserIdentity(admin);
+            grantPriv("GRANT ALTER_PRIV ON test.replace_priv_target TO 'replace_priv_user'@'%'");
+            useUser("replace_priv_user");
+
+            AnalysisException unknownProperty = Assertions.assertThrows(AnalysisException.class,
+                    () -> alterTable(sql + " PROPERTIES('unknown' = 'true')", connectContext));
+            Assertions.assertTrue(unknownProperty.getMessage().contains("Unknown properties: [unknown]"));
+            AnalysisException invalidSwap = Assertions.assertThrows(AnalysisException.class,
+                    () -> alterTable(sql + " PROPERTIES('swap' = 'invalid')", connectContext));
+            Assertions.assertTrue(invalidSwap.getMessage().contains("Expected 'true' or 'false'"));
+
+            for (String options : List.of("", " PROPERTIES('swap' = 'false') FORCE")) {
+                AnalysisException replacementDenied = Assertions.assertThrows(AnalysisException.class,
+                        () -> alterTable(sql + options, connectContext));
+                Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, replacementDenied.getMysqlErrorCode());
+                Assertions.assertTrue(replacementDenied.getMessage().contains("'test: replace_priv_source'"));
+            }
+            Assertions.assertEquals(targetId, db.getTableOrDdlException("replace_priv_target").getId());
+            Assertions.assertEquals(sourceId, db.getTableOrDdlException("replace_priv_source").getId());
+
+            connectContext.setCurrentUserIdentity(admin);
+            grantPriv("GRANT ALTER_PRIV ON test.replace_priv_source TO 'replace_priv_user'@'%'");
+            useUser("replace_priv_user");
+            alterTable(sql + " PROPERTIES('swap' = 'TrUe')", connectContext);
+            Assertions.assertEquals(sourceId, db.getTableOrDdlException("replace_priv_target").getId());
+            Assertions.assertEquals(targetId, db.getTableOrDdlException("replace_priv_source").getId());
+        } finally {
+            connectContext.setCurrentUserIdentity(admin);
+            connectContext.getState().reset();
+        }
     }
 
     // In this test we should cover this following cases:
