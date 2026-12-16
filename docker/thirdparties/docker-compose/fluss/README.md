@@ -19,7 +19,7 @@ under the License.
 
 # Fluss regression environment
 
-Stack: ZooKeeper, MinIO, a fluss coordinator server, one fluss tablet server,
+Stack: ZooKeeper, a read-only ZooKeeper probe, MinIO, a fluss coordinator server, one fluss tablet server,
 and a Flink cluster (jobmanager, taskmanager, sql-client). The sql-client
 container builds the fixtures once and then idles; its healthcheck only turns
 green after every statement succeeded, so `--wait` gates on the fixtures being
@@ -32,15 +32,15 @@ building the fixtures.
 
 ## Where the images come from
 
-Both images are the ones the fluss project publishes for its 1.0.0 release,
-pinned in `fluss.env.tpl` and pulled by compose:
+Compose pins the ZooKeeper, MinIO, Fluss and Flink image indexes by digest.
+The two Fluss images in `fluss.env.tpl` match the 1.0.0 release.
 
 - `apache/fluss:1.0.0` runs the coordinator and the tablet server. It carries
   `plugins/paimon` (fluss-lake-paimon, paimon-bundle, a shaded hadoop) but not
   `paimon-s3`, which the servers need to open the object-store warehouse the
   moment a datalake-enabled table is created. `fetch-paimon-s3.sh` downloads
-  the jar into `FLUSS_ARTIFACT_CACHE` (default `cache/`). It verifies the pinned SHA-256
-  for cached, local Maven and downloaded copies before use. Compose mounts
+  the jar into `FLUSS_ARTIFACT_CACHE` (default `cache/`). It verifies the SHA-256
+  in `fixture-jars.manifest` for every copy, including both local caches. Compose mounts
   the verified jar into both server containers.
 - `apache/fluss-quickstart-flink:1.20-1.0.0` runs the Flink cluster and the
   sql-client: stock Flink 1.20 plus the fluss connector, the lake tiering job
@@ -52,7 +52,7 @@ pinned in `fluss.env.tpl` and pulled by compose:
 The version is the same one `fe/pom.xml` pins `fluss.version` to, so the
 cluster the suites run against is the release the connector was compiled
 against. Moving it means editing the two image tags, and `FLUSS_PAIMON_VERSION`
-if the fluss parent pom's `paimon.version` moved with it.
+and its checksum in `fixture-jars.manifest` if the Fluss Paimon dependency changes.
 
 The Fluss image determines the Paimon version used to write the lake tables.
 Doris reads them with its own Paimon version from `fe/pom.xml`.
@@ -91,13 +91,28 @@ reachable from both Doris and the bridge containers; loopback and wildcard
 addresses are rejected. Other components can continue using `IP_HOST=127.0.0.1`.
 On Docker Desktop, set `FLUSS_HOST_IP` explicitly to a mutually reachable address.
 
-The remote-data directory is bind mounted at the same absolute path inside the
-containers and on the host because Doris reads those files directly and the path
-string is recorded rather than translated:
+Fluss stores absolute paths to remote log segments, KV snapshots and lake
+offsets. The launcher always keeps those files under this checkout's
+`data/remote`. By default Fluss sees the same path as a native Doris BE.
+With `THIRD_PARTY_PREBAKE_ENABLED=1`, the logical path defaults to
+`/doris/docker/thirdparties/docker-compose/fluss/data/remote`. Use that mode
+when the Doris container mounts this checkout at `/doris`. An explicit
+`FLUSS_REMOTE_DATA_DIR` overrides either default. The directory must be
+readable at that absolute path by BE. This switch only selects a path here.
+The launcher still builds the data from scratch.
 
-| Directory | Written by | Read by |
-|---|---|---|
-| `data/remote` (`remote.data.dir`) | fluss servers | Doris BE — kv snapshots, remote log segments |
+The launcher resets the following fixture directories on startup. Stopping
+the stack leaves the bind-mounted files in place.
+
+| Directory | Contents |
+|---|---|
+| `data/state/zk-data`, `data/state/zk-datalog` | ZooKeeper snapshots and transactions |
+| `data/state/tablet` | Local Fluss log, KV and checkpoint files |
+| `data/state/minio` | Paimon objects and MinIO metadata |
+| `data/remote` | Fluss files referenced by absolute path |
+
+MinIO has a stable network alias, `fluss-lake-minio`, independent of the
+container prefix. The control directories below are transient.
 
 Lake files are objects under `s3://fluss-lake/wh`, written by the tiering job and
 read by Doris FE/BE through the Paimon connector. `data/paimon` remains only as
@@ -110,7 +125,12 @@ published as readable.
 
 ## Fixtures
 
-The fixtures recreate database `fluss_test` from scratch on every start:
+The fixtures recreate database `fluss_test` on every start. Persistent tables
+use `table.log.ttl = 0ms` so stored log tails survive time-based retention.
+The tiering job polls for work every two seconds. Table freshness stays at
+30 seconds. See `logs/start_fluss.log` under the launcher for `FLUSS_TIMING`
+in seconds across attempts. Cancellation includes both job cleanup passes.
+ZooKeeper time is separate from the readable snapshot SQL check.
 
 | Table | Shape |
 |---|---|

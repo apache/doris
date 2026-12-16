@@ -33,7 +33,7 @@ mkdir -p "$FLUSS_ARTIFACT_CACHE" "${local_jar%/*}" "${remote%/*}"
 printf valid >"$tmp/good"
 sha=$(printf valid | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
 pin=a5f79d5c5d60e14e6da7366f3f34f65a489495644e44a205291611af56ce52f0
-sed "s/$pin/$sha/" "$fluss/fetch-paimon-s3.sh" >"$tmp/fetch-paimon-s3.sh"
+sed "s/$pin/$sha/" "$fluss/fixture-jars.manifest" >"$tmp/fixture-jars.manifest"
 fetch() { bash "$tmp/fetch-paimon-s3.sh"; }
 
 printf bad >"$cached"

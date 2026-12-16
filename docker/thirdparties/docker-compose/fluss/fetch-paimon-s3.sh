@@ -47,7 +47,11 @@ MAVEN_REPO="${MAVEN_REPO:-$HOME/.m2/repository}"
 MAVEN_REPOSITORY_URL="${MAVEN_REPOSITORY_URL:-https://repo1.maven.org/maven2}"
 file="paimon-s3-$FLUSS_PAIMON_VERSION.jar"
 path="org/apache/paimon/paimon-s3/$FLUSS_PAIMON_VERSION/$file"
-expected=a5f79d5c5d60e14e6da7366f3f34f65a489495644e44a205291611af56ce52f0
+read -r expected pinned_file <"$SCRIPT_DIR/fixture-jars.manifest"
+if [[ ! $expected =~ ^[0-9a-f]{64}$ || $pinned_file != "$file" || ${FLUSS_PAIMON_S3_JAR##*/} != "$file" ]]; then
+    echo "ERROR: missing or invalid SHA-256 pin for $file" >&2
+    exit 1
+fi
 
 verified() {
     local actual

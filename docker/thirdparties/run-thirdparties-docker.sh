@@ -1581,10 +1581,13 @@ start_fluss() {
         export FLUSS_HOST_IP="${fluss_host_ip}"
     fi
 
-    # The compose file bind mounts remote.data.dir and the paimon warehouse at
-    # the same absolute paths it uses inside the containers, so Doris (running on
-    # the host) can read the kv snapshots and remote log segments the servers
-    # write, and the lake files the tiering service writes.
+    # External mounts its runtime tree at /doris in the container running BE.
+    # Native developers normally read the files at their checkout path.
+    local remote_default="$fluss_dir/data/remote"
+    if [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 ]]; then
+        remote_default=/doris/docker/thirdparties/docker-compose/fluss/data/remote
+    fi
+    export FLUSS_REMOTE_DATA_DIR="${FLUSS_REMOTE_DATA_DIR:-$remote_default}"
     export FLUSS_COMPOSE_DIR="${fluss_dir}"
     export FLUSS_ARTIFACT_CACHE="${FLUSS_ARTIFACT_CACHE:-$fluss_dir/cache}"
     if [[ $FLUSS_ARTIFACT_CACHE != /* ]]; then
@@ -1599,7 +1602,7 @@ start_fluss() {
 
     render_uid_template "${fluss_dir}/fluss.yaml.tpl" "${fluss_dir}/fluss.yaml"
     register_stack_metadata "fluss" "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env"
-    compose_down_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" --remove-orphans
+    compose_down_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" --volumes --remove-orphans
 
     if [[ "${STOP}" -eq 1 ]]; then
         return 0
@@ -1613,10 +1616,16 @@ start_fluss() {
     bash "${fluss_dir}/fetch-paimon-s3.sh"
     echo "FLUSS_TIMING jar_prepare_s=$((SECONDS - jar_start))"
 
-    reset_data_dirs "${FLUSS_REMOTE_DATA_DIR}" "${FLUSS_PAIMON_WAREHOUSE_DIR}"
-    # The fluss and flink images run as uid 9999, mapped to a subordinate
-    # host UID in rootless Docker. Let both images write the fixture paths.
-    chmod 777 "${FLUSS_REMOTE_DATA_DIR}" "${FLUSS_PAIMON_WAREHOUSE_DIR}"
+    # Only reset our own host paths, never the logical path supplied by a caller.
+    # Change ownership inside the daemon namespace so subordinate UIDs map correctly.
+    mkdir -p "$fluss_dir/data"
+    rootless_fixture_cmd "$fluss_dir/data" sh -ec '
+        cd /fixture
+        rm -rf state remote paimon minio-control zookeeper-control
+        mkdir -p state/zk-data state/zk-datalog state/tablet state/minio remote paimon
+        chown 1000:1000 state/zk-data state/zk-datalog
+        chown 9999:9999 state/tablet remote paimon
+    '
 
     FLUSS_SERVICES_START_EPOCH="$(date +%s)" \
         compose_up_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" -d --wait
