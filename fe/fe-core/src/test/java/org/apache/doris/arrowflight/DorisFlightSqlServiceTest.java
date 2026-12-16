@@ -19,13 +19,52 @@ package org.apache.doris.arrowflight;
 
 import org.apache.doris.common.Config;
 
+import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.WireFormat;
+import io.grpc.KnownLength;
+import io.grpc.MethodDescriptor;
+import org.apache.arrow.flight.impl.Flight.FlightData;
+import org.apache.arrow.memory.BufferAllocator;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collections;
 
 public class DorisFlightSqlServiceTest {
+
+    @Test
+    public void rejectedFlightBodyReleasesDecodedMetadata() throws Exception {
+        try (BufferAllocator allocator = DorisFlightSqlService.inboundAllocator()) {
+            // Flight's package-private decoder owns the first buffer until the entire frame is decoded.
+            Method factory = Class.forName("org.apache.arrow.flight.ArrowMessage")
+                    .getDeclaredMethod("createMarshaller", BufferAllocator.class);
+            factory.setAccessible(true);
+            MethodDescriptor.Marshaller<?> marshaller = (MethodDescriptor.Marshaller<?>)
+                    factory.invoke(null, allocator);
+            int bodySize = 16 * 1024 * 1024 + 1;
+            byte[] frame = new byte[bodySize + 2048];
+            CodedOutputStream output = CodedOutputStream.newInstance(frame);
+            output.writeByteArray(FlightData.APP_METADATA_FIELD_NUMBER, new byte[1024]);
+            output.writeTag(FlightData.DATA_BODY_FIELD_NUMBER, WireFormat.WIRETYPE_LENGTH_DELIMITED);
+            output.writeUInt32NoTag(bodySize);
+            output.flush();
+            // Model an uncompressed gRPC stream. A truncated body would fail before allocator validation.
+            class FlightInput extends ByteArrayInputStream implements KnownLength {
+                FlightInput() {
+                    super(frame, 0, output.getTotalBytesWritten() + bodySize);
+                }
+            }
+
+            long baseline = allocator.getAllocatedMemory();
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                    () -> marshaller.parse(new FlightInput()));
+            Assertions.assertTrue(failure.toString().contains("Flight input buffer exceeds"), failure::toString);
+            Assertions.assertEquals(baseline, allocator.getAllocatedMemory());
+        }
+    }
 
     // The former token cache's settings are no longer read: a fe.conf that still tunes them is told so
     // at startup, by name and value, and one that leaves them alone is not.
