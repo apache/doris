@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.LockManager;
@@ -32,6 +33,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -46,7 +48,9 @@ public final class DorisHadoopCatalog extends HadoopCatalog {
     public void initialize(String name, Map<String, String> properties) {
         // Our table operations own the configured manager. Avoid opening a second distributed client.
         Map<String, String> catalogProperties = new HashMap<>(properties);
-        catalogProperties.remove(CatalogProperties.LOCK_IMPL);
+        // HadoopCatalog closes its manager on teardown, even on initialization failure. Closing
+        // Iceberg's singleton would discard other catalogs' in-flight locks and heartbeats.
+        catalogProperties.put(CatalogProperties.LOCK_IMPL, BorrowedLockManager.class.getName());
         super.initialize(name, catalogProperties);
         try {
             locks = LockManagers.from(properties);
@@ -60,15 +64,51 @@ public final class DorisHadoopCatalog extends HadoopCatalog {
         }
     }
 
+    /** Loaded by Iceberg via the no-argument constructor. Only the process owns this manager. */
+    public static final class BorrowedLockManager implements LockManager {
+        @Override
+        public void initialize(Map<String, String> properties) {
+        }
+
+        @Override
+        public boolean acquire(String key, String owner) {
+            return LockManagers.defaultLockManager().acquire(key, owner);
+        }
+
+        @Override
+        public boolean release(String key, String owner) {
+            return LockManagers.defaultLockManager().release(key, owner);
+        }
+
+        @Override
+        public void close() {
+            // The borrowed manager must outlive this catalog.
+        }
+    }
+
     @Override
     protected TableOperations newTableOps(TableIdentifier id) {
         FileIO io = super.newTableOps(id).io();
         return new HadoopTableOperations(new Path(defaultWarehouseLocation(id)), io, getConf(), locks) {
+            private String publicationKey(Path hint) {
+                FileSystem fs = getFileSystem(hint, getConf());
+                Path qualified = fs.makeQualified(hint);
+                URI uri = qualified.toUri();
+                if ("hdfs".equalsIgnoreCase(uri.getScheme())) {
+                    // HDFS canonicalizes the default RPC port and knows about logical HA nameservices.
+                    String service = fs.getCanonicalServiceName();
+                    if (service != null) {
+                        return "hdfs://" + service + uri.getRawPath();
+                    }
+                }
+                return qualified.toString();
+            }
+
             @Override
             public void commit(TableMetadata base, TableMetadata metadata) {
                 // Iceberg locks only the final filename. Two codecs can publish the same version
                 // under different names. Refresh all codecs under the same lock through the rename.
-                String key = metadataFileLocation("version-hint.text");
+                String key = publicationKey(new Path(metadataFileLocation("version-hint.text")));
                 String owner = UUID.randomUUID().toString();
                 if (!locks.acquire(key, owner)) {
                     throw new CommitFailedException("Cannot lock Hadoop metadata for %s", id);

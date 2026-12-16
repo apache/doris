@@ -32,6 +32,7 @@ import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.hadoop.HadoopTableOperations;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.transforms.Transforms;
@@ -135,15 +136,18 @@ public final class IcebergNestedColumnEvolution {
         // Hadoop can reuse the same version and metadata path after a drop/recreate. Its refresh
         // can then return the cached object even though the file belongs to another table.
         TableMetadata persisted = TableMetadataParser.read(operations.io(), base.metadataFileLocation());
-        // A UUID-less v1 file at a reusable Hadoop version path cannot prove table identity.
-        // Recognize the path as well as native operations because authenticated handles wrap them.
-        boolean versionedPath = base.metadataFileLocation()
-                .matches(".*/metadata/v[0-9]+[.](gz[.])?metadata[.]json([.]gz)?");
-        if ((versionedPath && base.uuid() == null) || !Objects.equals(base.uuid(), persisted.uuid())) {
+        // A metastore can register the same v1 filename but commits through its own metadata pointer.
+        TableOperations raw = operations;
+        while (raw instanceof IcebergAuthenticatedTableOperations) {
+            raw = ((IcebergAuthenticatedTableOperations) raw).delegate();
+        }
+        if ((raw instanceof HadoopTableOperations && base.uuid() == null)
+                || !Objects.equals(base.uuid(), persisted.uuid())) {
             throw concurrentDropTargetChange(table.name(), path);
         }
         // A stock Hadoop handle may also be supplied directly, outside the Doris catalog.
-        if (versionedPath && operations.refresh() != base) {
+        if (base.metadataFileLocation().matches(".*/metadata/v[0-9]+[.](gz[.])?metadata[.]json([.]gz)?")
+                && operations.refresh() != base) {
             throw new CommitFailedException("Hadoop metadata advanced for %s", table.name());
         }
         operations.commit(base, capture.committed());
