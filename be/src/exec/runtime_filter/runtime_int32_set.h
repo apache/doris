@@ -92,7 +92,7 @@ public:
                     return;
                 }
             }
-            if (!_prepare_bitmap(rows, short_probe)) {
+            if (!_prepare_bitmap(short_probe)) {
                 Base::find_batch_raw_fixed(values, rows, value_width, matches);
                 return;
             }
@@ -141,18 +141,16 @@ private:
         }
     }
 
-    bool _prepare_bitmap(size_t rows, bool short_probe) const {
+    bool _prepare_bitmap(bool short_probe) const {
         std::lock_guard lock(_bitmap_mutex);
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
-            // Parquet appends multiple spans to one projected column. The set sees only this
-            // span, so bound early admission by the scheduler's uint16_t selection limit,
-            // including a possible null map. The unused reservation is released immediately.
+            // Even a probe large enough to retry can be just one page of a projected column.
+            // Budget the scheduler's entire uint16_t batch and a possible null map on every
+            // attempt. Unused headroom is released as soon as the bitmap is built.
             constexpr size_t max_batch = std::numeric_limits<uint16_t>::max();
             const size_t output_bytes =
-                    short_probe ? PaddedPODArray<Key>::allocated_bytes_for_elements(max_batch) +
-                                          PaddedPODArray<uint8_t>::allocated_bytes_for_elements(
-                                                  max_batch)
-                                : PaddedPODArray<Key>::allocated_bytes_for_elements(rows);
+                    PaddedPODArray<Key>::allocated_bytes_for_elements(max_batch) +
+                    PaddedPODArray<uint8_t>::allocated_bytes_for_elements(max_batch);
             auto bitmap = _build_bitmap(output_bytes);
             if (!bitmap && short_probe) {
                 // Do not publish a transient failure. A full probe may try once more. This
