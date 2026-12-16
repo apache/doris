@@ -28,6 +28,9 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.mtmv.MTMVPlanUtil;
+import org.apache.doris.mtmv.MTMVRefreshHints;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -62,6 +65,7 @@ import org.mockito.Mockito;
 import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -865,6 +869,110 @@ public class RefreshMTMVCommandTest {
         } finally {
             ConnectContext.remove();
         }
+    }
+
+    @Test
+    public void testRefreshHintsPrecedenceAndLockedRewriteFlags() {
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.of("wg_mv_prop"));
+        Mockito.when(mtmv.getRefreshHints()).thenReturn(MTMVRefreshHints.parse(
+                "SET_VAR(query_timeout=600, workload_group='wg_refresh_hint', "
+                        + "parallel_pipeline_task_num=4, enable_materialized_view_rewrite=true, "
+                        + "enable_dml_materialized_view_rewrite=true)"));
+
+        // 1. Auto/scheduled refresh (no manual REFRESH hint): refresh_hints overrides MV defaults
+        //    and marks variables overridden so MV SQL SET_VAR cannot clobber them.
+        ConnectContext autoCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, null);
+        Assertions.assertEquals(600, autoCtx.getSessionVariable().getQueryTimeoutS());
+        Assertions.assertEquals("wg_refresh_hint", autoCtx.getSessionVariable().getWorkloadGroup());
+        Assertions.assertEquals(4, autoCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertFalse(autoCtx.getSessionVariable().isEnableMaterializedViewRewrite());
+        Assertions.assertFalse(autoCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+        Assertions.assertTrue(autoCtx.isSessionVarOverridden("query_timeout"));
+        Assertions.assertTrue(autoCtx.isSessionVarOverridden("workload_group"));
+
+        // Applying an MV query SQL SET_VAR must not override MV refresh_hints.
+        SelectHintSetVar mvSqlHint = new SelectHintSetVar("SET_VAR", ImmutableMap.of(
+                "query_timeout", Optional.of("100"),
+                "max_execution_time", Optional.of("50000"),
+                "parallel_pipeline_task_num", Optional.of("1")));
+        StatementContext stmtCtx = new StatementContext(autoCtx, null);
+        autoCtx.setStatementContext(stmtCtx);
+        mvSqlHint.setVarOnceInSql(stmtCtx);
+        Assertions.assertEquals(600, autoCtx.getSessionVariable().getQueryTimeoutS());
+        Assertions.assertEquals(4, autoCtx.getSessionVariable().parallelPipelineTaskNum);
+
+        // 2. Manual REFRESH SET_VAR overrides MV refresh_hints (including coupled timeout vars).
+        ConnectContext manualCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                ImmutableMap.of("max_execution_time", "10000", "workload_group", "wg_manual"));
+        Assertions.assertEquals(10_000, manualCtx.getSessionVariable().getMaxExecutionTimeMS());
+        Assertions.assertEquals(10, manualCtx.getSessionVariable().getQueryTimeoutS());
+        Assertions.assertEquals("wg_manual", manualCtx.getSessionVariable().getWorkloadGroup());
+        Assertions.assertEquals(4, manualCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertFalse(manualCtx.getSessionVariable().isEnableMaterializedViewRewrite());
+        Assertions.assertFalse(manualCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+    }
+
+    @Test
+    public void testRefreshHintsCloudComputeGroupPrecedence() {
+        enterCloudMode(Lists.newArrayList(ADMIN_CG, DECLARED_CG, SESSION_CG, "cg_hint", "cg_manual"));
+
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.of(DECLARED_CG));
+        Mockito.when(mtmv.getRefreshHints()).thenReturn(MTMVRefreshHints.parse("SET_VAR(compute_group='cg_hint')"));
+
+        // MV refresh_hints compute_group beats MV compute_group property.
+        ConnectContext autoCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, null);
+        Optional<String> boundAuto = MTMVPlanUtil.bindRefreshComputeGroup(autoCtx, mtmv.getComputeGroup(), SESSION_CG);
+        Assertions.assertEquals(Optional.of("cg_hint"), boundAuto);
+        Assertions.assertEquals("cg_hint", autoCtx.getSessionVariable().getCloudCluster());
+
+        // Manual REFRESH compute_group hint beats MV refresh_hints compute_group.
+        ConnectContext manualCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                ImmutableMap.of("compute_group", "cg_manual"));
+        Optional<String> boundManual = MTMVPlanUtil.bindRefreshComputeGroup(
+                manualCtx, mtmv.getComputeGroup(), SESSION_CG);
+        Assertions.assertEquals(Optional.of("cg_manual"), boundManual);
+        Assertions.assertEquals("cg_manual", manualCtx.getSessionVariable().getCloudCluster());
+    }
+
+    @Test
+    public void testMtmvGetRefreshHintsAndShowCreateEscaping() {
+        MTMV mtmv = new MTMV();
+        Map<String, String> mvProps = com.google.common.collect.Maps.newLinkedHashMap();
+        mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, "SET_VAR(workload_group=\"normal\", query_timeout=600)");
+        Deencapsulation.setField(mtmv, "mvProperties", mvProps);
+
+        MTMVRefreshHints first = mtmv.getRefreshHints();
+        Assertions.assertEquals(
+                ImmutableMap.of("workload_group", "normal", "query_timeout", "600"),
+                first.getSessionVariables());
+        // Repeated calls with unchanged raw property string hit the cache and return the same instance.
+        Assertions.assertSame(first, mtmv.getRefreshHints());
+
+        // Updating raw property string invalidates the cache automatically.
+        mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, "SET_VAR(query_timeout=300)");
+        MTMVRefreshHints updated = mtmv.getRefreshHints();
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "300"), updated.getSessionVariables());
+        Assertions.assertNotSame(first, updated);
+
+        StringBuilder sb = new StringBuilder();
+        mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, "SET_VAR(workload_group=\"normal\", query_timeout=600)");
+        Deencapsulation.invoke(Env.class, "addMTMVPropertyInfo", mtmv, sb);
+        Assertions.assertTrue(
+                sb.toString().contains("\"refresh_hints\" = \"SET_VAR(workload_group=\\\"normal\\\", query_timeout=600)\""),
+                sb.toString());
+
+        mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, "");
+        Assertions.assertSame(MTMVRefreshHints.EMPTY, mtmv.getRefreshHints());
+        Assertions.assertTrue(mtmv.getRefreshHints().isEmpty());
     }
 
     private static class TestRefreshMTMVCommand extends RefreshMTMVCommand {

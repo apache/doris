@@ -47,6 +47,7 @@ import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
+import org.apache.doris.mtmv.MTMVRefreshHints;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
 import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRefreshSnapshot;
@@ -95,6 +96,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 public class MTMV extends OlapTable {
     private static final Logger LOG = LogManager.getLogger(MTMV.class);
     private ReentrantReadWriteLock mvRwLock;
+    private transient volatile MTMVRefreshHints cachedRefreshHints;
 
     @SerializedName("ri")
     private MTMVRefreshInfo refreshInfo;
@@ -723,6 +725,31 @@ public class MTMV extends OlapTable {
         } finally {
             readMvUnlock();
         }
+    }
+
+    /**
+     * Parsed hints from the MV's {@code refresh_hints} property, or {@link MTMVRefreshHints#EMPTY}
+     * when unset or cleared. Cached by raw property string so repeated refreshes avoid re-parsing
+     * while ALTER/replay automatically invalidates the cache.
+     */
+    public MTMVRefreshHints getRefreshHints() {
+        String rawHints;
+        readMvLock();
+        try {
+            rawHints = mvProperties.get(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS);
+        } finally {
+            readMvUnlock();
+        }
+        if (StringUtils.isEmpty(rawHints)) {
+            return MTMVRefreshHints.EMPTY;
+        }
+        MTMVRefreshHints cached = cachedRefreshHints;
+        if (cached != null && rawHints.equals(cached.getRawHints())) {
+            return cached;
+        }
+        MTMVRefreshHints parsed = MTMVRefreshHints.parse(rawHints);
+        cachedRefreshHints = parsed;
+        return parsed;
     }
 
     public boolean isUseForRewrite() {

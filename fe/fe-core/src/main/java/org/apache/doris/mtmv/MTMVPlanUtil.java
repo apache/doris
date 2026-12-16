@@ -169,16 +169,20 @@ public class MTMVPlanUtil {
 
     /**
      * Create an internal MTMV context for refresh execution, dry run, or EXPLAIN REFRESH.
-     * Explicit REFRESH SET_VAR hints are applied on top of MTMV defaults so they take
-     * precedence over both MTMV defaults and MV query SQL SET_VAR hints. Materialized view
-     * rewrite remains forcibly disabled to prevent self-rewrite during refresh and keep
-     * REFRESH, DRY RUN, and EXPLAIN REFRESH behavior consistent.
+     * Session variable overrides are applied in precedence order:
+     * {@code explicit REFRESH SET_VAR hint > MV property refresh_hints > MV query SQL SET_VAR hint
+     * > MV defaults}. Materialized view rewrite remains forcibly disabled to prevent self-rewrite
+     * during refresh and keep REFRESH, DRY RUN, and EXPLAIN REFRESH behavior consistent.
      */
     public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
             @Nullable Map<String, String> refreshSessionVariables) {
         ConnectContext previousContext = ConnectContext.get();
         ConnectContext ctx = createMTMVContext(mtmv, disableRules);
         try {
+            MTMVRefreshHints mvRefreshHints = mtmv.getRefreshHints();
+            if (mvRefreshHints != null) {
+                applyRefreshSessionVariables(ctx, null, mvRefreshHints.getSessionVariables());
+            }
             applyRefreshSessionVariables(ctx, null, refreshSessionVariables);
             ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
             ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);

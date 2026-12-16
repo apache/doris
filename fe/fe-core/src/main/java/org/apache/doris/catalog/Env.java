@@ -4043,7 +4043,7 @@ public class Env {
         Map<String, String> mvProperties = mtmv.getMvProperties();
         for (Entry<String, String> entry : mvProperties.entrySet()) {
             sb.append(",\n\"").append(entry.getKey()).append("\" = \"");
-            sb.append(entry.getValue()).append("\"");
+            sb.append(entry.getValue().replace("\\", "\\\\").replace("\"", "\\\"")).append("\"");
         }
     }
 
