@@ -50,6 +50,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
@@ -136,6 +137,23 @@ class NativeGcsOperatorAdcTest {
     void preservesRegionalDestination(boolean serialized) {
         try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of(), serialized)) {
             Assertions.assertEquals(REGIONAL, new GCPProperties(delegate(io).properties()).serviceHost().orElseThrow());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void checksEffectiveAnalyticsCoreOptionBeforeOpeningInput(boolean serialized) {
+        String option = "gcs.analytics-core.enabled";
+        try (NativeGcsResolvingFileIO io = configuredResolver(configuration(), Map.of(option, "true"), serialized)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> io.newInputFile(LOCATION));
+            Assertions.assertTrue(error.getMessage().contains(option));
+            io.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/private/",
+                    Map.of(option, "false"))));
+            Assertions.assertEquals(LOCATION, io.newInputFile(LOCATION).location());
+            io.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/private/",
+                    Map.of(option, "true"))));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> io.newInputFile(LOCATION));
         }
     }
 
@@ -382,11 +400,15 @@ class NativeGcsOperatorAdcTest {
     }
 
     private static Configuration encryptedConfiguration() throws Exception {
+        return encryptedConfiguration(new byte[32]);
+    }
+
+    private static Configuration encryptedConfiguration(byte[] key) throws Exception {
         Configuration conf = configuration();
         conf.set("fs.gs.encryption.algorithm", "AES256");
-        conf.set("fs.gs.encryption.key", KEY);
+        conf.set("fs.gs.encryption.key", Base64.getEncoder().encodeToString(key));
         conf.set("fs.gs.encryption.key.hash", Base64.getEncoder().encodeToString(
-                MessageDigest.getInstance("SHA-256").digest(new byte[32])));
+                MessageDigest.getInstance("SHA-256").digest(key)));
         return conf;
     }
 
@@ -494,8 +516,8 @@ class NativeGcsOperatorAdcTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void cachedDecryptionOnlyScopeRemainsReadable(boolean billed) throws Exception {
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void cachedReadScopeRemainsReadable(boolean billed, boolean inheritDifferentWriteKey) throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put(CatalogProperties.CATALOG_IMPL, JdbcCatalog.class.getName());
         if (billed) {
@@ -511,7 +533,10 @@ class NativeGcsOperatorAdcTest {
             installStorage(writer, storage);
             operations(writer, location).commit(null, original);
         }
-        try (NativeGcsResolvingFileIO reader = configuredResolver(configuration(), options, true)) {
+        byte[] differentKey = new byte[32];
+        differentKey[0] = 1;
+        Configuration conf = inheritDifferentWriteKey ? encryptedConfiguration(differentKey) : configuration();
+        try (NativeGcsResolvingFileIO reader = configuredResolver(conf, options, true)) {
             reader.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/private/",
                     Map.of("gcs.decryption-key", KEY))));
             installStorage(reader, storage);
@@ -644,11 +669,39 @@ class NativeGcsOperatorAdcTest {
         String replacement = Base64.getEncoder().encodeToString(replacementBytes);
         try (NativeGcsResolvingFileIO io = configuredResolver(conf,
                 Map.of(CatalogProperties.CATALOG_IMPL, HadoopCatalog.class.getName(),
-                        "gcs.encryption-key", replacement), false)) {
+                        "gcs.encryption-key", replacement, "gcs.decryption-key", replacement), false)) {
+            Assertions.assertEquals(LOCATION, io.newInputFile(LOCATION).location());
             IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
-                    () -> delegate(io));
+                    () -> io.newOutputFile(LOCATION));
             Assertions.assertTrue(error.getMessage().contains("gcs.encryption-key"));
             Assertions.assertFalse(error.getMessage().contains(replacement));
+        }
+    }
+
+    @Test
+    void replacingScopeClearsCachedWriteFailure() {
+        String prefix = "gs://fixture-bucket/private/";
+        try (NativeGcsResolvingFileIO io = configuredResolver(configuration(), Map.of("gcs.decryption-key", KEY),
+                false)) {
+            io.setCredentials(List.of(StorageCredential.create(prefix, Map.of("gcs.encryption-key", "invalid-key"))));
+            Assertions.assertEquals(LOCATION, io.newInputFile(LOCATION).location());
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> io.newOutputFile(LOCATION));
+            Assertions.assertTrue(error.getMessage().contains("gcs.encryption-key"));
+            Assertions.assertFalse(error.getMessage().contains("invalid-key"));
+            io.setCredentials(List.of(StorageCredential.create(prefix, Map.of("gcs.encryption-key", KEY))));
+            Assertions.assertEquals(LOCATION, io.newOutputFile(LOCATION).location());
+        }
+    }
+
+    @Test
+    void rejectsInvalidSdkReadKeyBeforeOpeningInput() {
+        try (NativeGcsResolvingFileIO io = configuredResolver(configuration(),
+                Map.of("gcs.decryption-key", "invalid-key"), false)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> io.newInputFile(LOCATION));
+            Assertions.assertTrue(error.getMessage().contains("gcs.decryption-key"));
+            Assertions.assertFalse(error.getMessage().contains("invalid-key"));
         }
     }
 

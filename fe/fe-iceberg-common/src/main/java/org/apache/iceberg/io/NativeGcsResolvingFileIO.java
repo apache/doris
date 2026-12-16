@@ -64,6 +64,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
 
     // Clients are bounded by credential prefixes, not file locations, and are rebuilt after serialization.
     private transient Map<String, DelegateFileIO> scopedIos;
+    private transient Map<String, String> adcWriteErrors;
     private transient Map<String, Object> adcLoads;
     private volatile Boolean hadoopGcsConfigured;
     private transient Boolean operatorAdcConfigured;
@@ -210,6 +211,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
 
     private void closeScopedIos() {
         adcLoads = null;
+        adcWriteErrors = null;
         if (scopedIos == null) {
             return;
         }
@@ -250,8 +252,18 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         return effective;
     }
 
-    private static void preserveOperatorAdcStorage(Configuration conf, Map<String, String> effective,
-            boolean hadoopCatalog) {
+    private static byte[] preserveOperatorAdcStorage(Configuration conf, Map<String, String> effective) {
+        if (Boolean.parseBoolean(effective.get(GCPProperties.GCS_ANALYTICS_CORE_ENABLED))) {
+            // Iceberg links this optional dependency while constructing the input, before its stream fallback.
+            ClassLoader loader = GCPProperties.class.getClassLoader();
+            try {
+                Class.forName("com.google.cloud.gcs.analyticscore.core.GcsAnalyticsCoreOptions", false, loader);
+                Class.forName("com.google.cloud.gcs.analyticscore.client.GcsFileSystemImpl", false, loader);
+            } catch (ClassNotFoundException | LinkageError unavailable) {
+                throw new IllegalArgumentException(
+                        "GCS Analytics Core is unavailable. Disable gcs.analytics-core.enabled", unavailable);
+            }
+        }
         // An SDK user project cannot reproduce Hadoop's bucket-specific billing policies.
         if (!"DISABLED".equals(conf.getTrimmed("fs.gs.requester.pays.mode", "DISABLED"))) {
             throw new IllegalArgumentException("Cannot preserve Hadoop GCS Requester Pays setting in SDK ADC: "
@@ -289,8 +301,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         String key = hadoopEncryptionPassword(conf, "key");
         String hash = hadoopEncryptionPassword(conf, "key.hash");
         if (algorithm == null && key == null && hash == null) {
-            validateCommitKeys(effective, null, hadoopCatalog);
-            return;
+            return null;
         }
         // Hadoop sends all three CSEK fields; the SDK derives algorithm/hash from a 256-bit key.
         // Reject incomplete or inconsistent settings instead of silently changing storage encryption.
@@ -312,22 +323,28 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         }
         effective.putIfAbsent(GCPProperties.GCS_DECRYPTION_KEY, key);
         effective.putIfAbsent(GCPProperties.GCS_ENCRYPTION_KEY, key);
-        validateCommitKeys(effective, decoded, hadoopCatalog);
+        return decoded;
     }
 
-    private static void validateCommitKeys(Map<String, String> effective, byte[] hadoopKey, boolean hadoopCatalog) {
-        // A metastore can publish the new location before FileIO reads the metadata back.
-        byte[] writeKey = sdkKey(effective, GCPProperties.GCS_ENCRYPTION_KEY);
+    private static String adcWriteError(Map<String, String> effective, byte[] hadoopKey, boolean hadoopCatalog) {
+        // A valid read key can open older metadata even if the inherited write key has changed.
         byte[] readKey = sdkKey(effective, GCPProperties.GCS_DECRYPTION_KEY);
-        if (hadoopCatalog) {
-            // Hadoop rename must be able to read the temporary object and the SDK must reopen the final one.
-            if (!Arrays.equals(hadoopKey, writeKey) || !Arrays.equals(hadoopKey, readKey)) {
-                throw new IllegalArgumentException("gcs.encryption-key and gcs.decryption-key must match "
-                        + "the Hadoop GCS key for Hadoop catalog metadata commits");
-            }
-        } else if (writeKey != null && !Arrays.equals(writeKey, readKey)) {
-            throw new IllegalArgumentException("gcs.decryption-key must match gcs.encryption-key for metadata commits");
+        byte[] writeKey;
+        try {
+            writeKey = sdkKey(effective, GCPProperties.GCS_ENCRYPTION_KEY);
+        } catch (IllegalArgumentException invalidWriteKey) {
+            return invalidWriteKey.getMessage();
         }
+        // Hadoop rename uses its own key for the temporary object and the published metadata.
+        if (hadoopCatalog && (!Arrays.equals(hadoopKey, writeKey) || !Arrays.equals(hadoopKey, readKey))) {
+            return "gcs.encryption-key and gcs.decryption-key must match the Hadoop GCS key "
+                    + "for Hadoop catalog metadata commits";
+        }
+        // A metastore can publish a new location before FileIO attempts to read it back.
+        if (!Arrays.equals(writeKey, readKey)) {
+            return "gcs.decryption-key must match gcs.encryption-key for metadata commits";
+        }
+        return null;
     }
 
     private static byte[] sdkKey(Map<String, String> effective, String option) {
@@ -375,16 +392,6 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         return resolve(location, false);
     }
 
-    private static void validateAdcWrite(Map<String, String> effective) {
-        // GCS rejects a keyed download of an object written without a customer-supplied key.
-        // A decryption-only scope can still read existing objects, so check every write, including cache hits.
-        if (effective.get(GCPProperties.GCS_DECRYPTION_KEY) != null
-                && effective.get(GCPProperties.GCS_ENCRYPTION_KEY) == null && !hasSdkIdentity(effective)) {
-            throw new IllegalArgumentException(
-                    "Writing with gcs.decryption-key requires a matching gcs.encryption-key");
-        }
-    }
-
     private DelegateFileIO resolve(String location, boolean forWrite) {
         while (true) {
             String prefix;
@@ -406,8 +413,8 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
                 }
                 DelegateFileIO cached = scopedIos.get(prefix);
                 if (cached != null) {
-                    if (forWrite && hasHadoopGcsConfiguration()) {
-                        validateAdcWrite(cached.properties());
+                    if (forWrite && adcWriteErrors != null && adcWriteErrors.containsKey(prefix)) {
+                        throw new IllegalArgumentException(adcWriteErrors.get(prefix));
                     }
                     return cached;
                 }
@@ -432,17 +439,25 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
                         continue;
                     }
                 }
-                preserveOperatorAdcStorage(conf, effective, hadoopCatalog);
+                byte[] hadoopKey = preserveOperatorAdcStorage(conf, effective);
+                String writeError = adcWriteError(effective, hadoopKey, hadoopCatalog);
                 synchronized (this) {
                     // Close, reinitialization or credential replacement invalidates the pending load.
                     if (adcLoads == null || !adcLoads.remove(prefix, load)) {
                         continue;
                     }
-                    if (forWrite) {
-                        validateAdcWrite(effective);
+                    if (forWrite && writeError != null) {
+                        throw new IllegalArgumentException(writeError);
                     }
                     DelegateFileIO delegate = effective.get(GCPProperties.GCS_USER_PROJECT) != null
                             ? new RequesterPaysGcsFileIO(effective) : newSdkDelegate(effective, prefix, false);
+                    // Cache only the diagnostic with this scope, never another copy of its keys.
+                    if (writeError != null) {
+                        if (adcWriteErrors == null) {
+                            adcWriteErrors = new HashMap<>();
+                        }
+                        adcWriteErrors.put(prefix, writeError);
+                    }
                     scopedIos.put(prefix, delegate);
                     return delegate;
                 }
