@@ -25,7 +25,6 @@
 #include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/binary_cast.hpp"
-#include "core/block/block.h"
 #include "core/column/column_array.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_map.h"
@@ -34,18 +33,14 @@
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_decimal.h"
-#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/define_primitive_type.h"
-#include "core/field.h"
 #include "core/wide_integer_to_string.h"
 #include "exprs/function/function_helpers.h"
-#include "exprs/function/simple_function_factory.h"
 #include "runtime/runtime_state.h"
-#include "storage/olap_common.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -124,7 +119,7 @@ struct ValidationRows {
 Result<ColumnPtr> validate_column(const ColumnPtr& column, const DataTypePtr& type,
                                   TabletValidateContext& context, const ValidationRows& rows);
 
-Result<ColumnPtr> validate_string(ColumnPtr column, const DataTypePtr& type,
+Result<ColumnPtr> validate_string(const ColumnPtr& column, const DataTypePtr& type,
                                   TabletValidateContext& context, const ValidationRows& rows) {
     int limit = config::string_type_length_soft_limit_bytes;
     int len = -1;
@@ -144,91 +139,45 @@ Result<ColumnPtr> validate_string(ColumnPtr column, const DataTypePtr& type,
         return column;
     }
 
-    // substring() truncates in characters, but the tablet limit is in bytes.
-    // In non-strict mode, rows that still exceed the byte limit are truncated at a valid
-    // UTF-8 boundary below. For example, two Chinese characters can still exceed a
-    // VARCHAR(2) byte limit after substring().
-    const bool non_strict_string = type_str && !context.state->enable_insert_strict();
-    if (non_strict_string) {
-        auto int_type =
-                DataTypeFactory::instance().create_data_type(FieldType::OLAP_FIELD_TYPE_INT, 0, 0);
-        ColumnsWithTypeAndName arguments {{nullptr, type, "string column"},
-                                          {nullptr, int_type, "pos"},
-                                          {nullptr, int_type, "len"}};
-        auto function = SimpleFunctionFactory::instance().get_function(
-                "substring", arguments, type, {}, context.state->be_exec_version());
-        if (!function) {
-            return ResultError(Status::InternalError("get function substring failed"));
+    const auto byte_limit = static_cast<size_t>(limit);
+    if (type_str && !context.state->enable_insert_strict()) {
+        auto truncated = ColumnString::create();
+        truncated->reserve(strings.size());
+        for (size_t i = 0; i < strings.size(); ++i) {
+            auto value = strings.get_data_at(i);
+            if (value.size > byte_limit && rows.should_validate(i, context)) {
+                value.size = byte_limit;
+                while (value.size > 0 &&
+                       (static_cast<uint8_t>(value.data[value.size]) & 0xC0) == 0x80) {
+                    --value.size;
+                }
+            }
+            truncated->insert_data(value.data, value.size);
         }
-        ColumnPtr result;
-        {
-            const auto size = column->size();
-            auto pos = int_type->create_column_const(size, to_field<TYPE_INT>(1));
-            auto length = int_type->create_column_const(size, to_field<TYPE_INT>(limit));
-            Block block({{column->get_ptr(), type, "string column"},
-                         {pos, int_type, "pos"},
-                         {length, int_type, "len"},
-                         {nullptr, type, "result"}});
-            RETURN_IF_ERROR_RESULT(function->execute(nullptr, block, {0, 1, 2}, 3, size));
-            result = std::move(block.get_by_position(3).column);
-        }
-        column = std::move(result);
+        return ColumnPtr(std::move(truncated));
     }
 
-    const auto& checked = assert_cast<const ColumnString&>(*column);
-    bool need_manual_truncation = false;
-    for (size_t i = 0; i < checked.size(); ++i) {
+    for (size_t i = 0; i < strings.size(); ++i) {
         if (!rows.should_validate(i, context)) {
             continue;
         }
-        auto value = checked.get_data_at(i);
-        if (std::cmp_greater(value.size, static_cast<size_t>(limit))) {
-            if (non_strict_string) {
-                need_manual_truncation = true;
+        auto value = strings.get_data_at(i);
+        if (value.size > byte_limit) {
+            fmt::memory_buffer message;
+            if (std::cmp_greater(value.size, static_cast<size_t>(len))) {
+                fmt::format_to(message, "the length of input is too long than schema. ");
+                fmt::format_to(message, "first 32 bytes of input str: [{}] ", value.to_prefix(32));
+                fmt::format_to(message, "schema length: {}; actual length: {}; ", len, value.size);
             } else {
-                fmt::memory_buffer message;
-                if (std::cmp_greater(value.size, static_cast<size_t>(len))) {
-                    fmt::format_to(message, "the length of input is too long than schema. ");
-                    fmt::format_to(message, "first 32 bytes of input str: [{}] ",
-                                   value.to_prefix(32));
-                    fmt::format_to(message, "schema length: {}; actual length: {}; ", len,
-                                   value.size);
-                } else {
-                    fmt::format_to(message,
-                                   "the length of input string is too long than vec schema. ");
-                    fmt::format_to(message, "first 32 bytes of input str: [{}] ",
-                                   value.to_prefix(32));
-                    fmt::format_to(message,
-                                   "schema length: {}; limit length: {}; actual length: {}; ", len,
-                                   limit, value.size);
-                }
-                RETURN_IF_ERROR_RESULT(context.reject(rows.original_row(i), message));
+                fmt::format_to(message, "the length of input string is too long than vec schema. ");
+                fmt::format_to(message, "first 32 bytes of input str: [{}] ", value.to_prefix(32));
+                fmt::format_to(message, "schema length: {}; limit length: {}; actual length: {}; ",
+                               len, limit, value.size);
             }
+            RETURN_IF_ERROR_RESULT(context.reject(rows.original_row(i), message));
         }
     }
-    if (!need_manual_truncation) {
-        return column;
-    }
-
-    auto truncated = ColumnString::create();
-    truncated->reserve(checked.size());
-    for (size_t i = 0; i < checked.size(); ++i) {
-        auto value = checked.get_data_at(i);
-        size_t new_size = value.size;
-        if (std::cmp_greater(new_size, static_cast<size_t>(limit))) {
-            // Find the largest prefix no longer than limit that ends at a UTF-8 boundary.
-            // value.data[limit] is the first byte outside the prefix; if it is a continuation
-            // byte, the prefix ends in the middle of a character and must be shortened.
-            size_t truncate_pos = static_cast<size_t>(limit);
-            while (truncate_pos > 0 &&
-                   (static_cast<uint8_t>(value.data[truncate_pos]) & 0xC0) == 0x80) {
-                --truncate_pos;
-            }
-            new_size = truncate_pos;
-        }
-        truncated->insert_data(value.data, new_size);
-    }
-    return ColumnPtr(std::move(truncated));
+    return column;
 }
 
 Status validate_jsonb(const ColumnString& column, TabletValidateContext& context,
@@ -357,26 +306,25 @@ Result<ColumnPtr> validate_array(const ColumnArray& column, const DataTypeArray&
 
 Result<ColumnPtr> validate_map(const ColumnMap& input, const DataTypeMap& type,
                                TabletValidateContext& context, const ValidationRows& rows) {
-    // Deduplication changes only this new shell. The existing implementation
-    // detaches child data only when duplicate keys require filtering.
-    auto result = ColumnMap::create(input.get_keys_ptr(), input.get_values_ptr(),
-                                    input.get_offsets_ptr());
-    RETURN_IF_ERROR_RESULT(result->deduplicate_keys(false));
-    const auto& column = *result;
-    NestedRows nested(column.get_offsets(), rows);
+    NestedRows nested(input.get_offsets(), rows);
     const auto prefix_size = context.error_prefix.size();
     Defer restore_prefix {[&] { context.error_prefix.resize(prefix_size); }};
     fmt::format_to(context.error_prefix, "MAP type failed: ");
-    auto keys = validate_column(column.get_keys_ptr(), type.get_key_type(), context, nested.view());
+    auto keys = validate_column(input.get_keys_ptr(), type.get_key_type(), context, nested.view());
     if (!keys) {
         return unexpected(std::move(keys.error()));
+    }
+    auto result = ColumnMap::create(keys.value(), input.get_values_ptr(), input.get_offsets_ptr());
+    RETURN_IF_ERROR_RESULT(result->deduplicate_keys(false));
+    const auto& column = *result;
+    if (column.get_keys().size() != nested.rows.size()) {
+        nested = NestedRows(column.get_offsets(), rows);
     }
     auto values =
             validate_column(column.get_values_ptr(), type.get_value_type(), context, nested.view());
     if (!values) {
         return unexpected(std::move(values.error()));
     }
-    result->get_keys_ptr() = std::move(keys.value());
     result->get_values_ptr() = std::move(values.value());
     return ColumnPtr(std::move(result));
 }
