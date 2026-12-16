@@ -80,7 +80,7 @@ public:
     void set_batch_size(size_t batch_size) override;
     Result<PhysicalSplitPlan> build_physical_splits() const override;
     Status get_schema(std::vector<format::ColumnDefinition>* const file_schema) const override;
-    Status apply_uuid_types(format::ColumnDefinition* file_column) override;
+    Status configure_uuid_decoding(format::ColumnDefinition* file_column) override;
     std::unique_ptr<format::TableColumnMapper> create_column_mapper(
             format::TableColumnMapperOptions options) const override;
     bool supports_rowid_fetch() const override { return true; }

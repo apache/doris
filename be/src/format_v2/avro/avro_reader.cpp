@@ -1271,10 +1271,10 @@ Status AvroReader::init(RuntimeState* state) {
     }
 }
 
-Status AvroReader::validate_read_schema(const std::string& schema,
-                                        const std::string& projected_schema) const {
+Status AvroReader::validate_reader_schema(const std::string& reader_schema,
+                                          const std::string& projected_schema) const {
     try {
-        _impl->reader->validate_read_schema(schema, projected_schema);
+        _impl->reader->validate_read_schema(reader_schema, projected_schema);
         return Status::OK();
     } catch (const doris::Exception& e) {
         return e.to_status();

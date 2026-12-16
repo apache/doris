@@ -1831,7 +1831,7 @@ bool OrcReader::_apply_uuid_types(const ::orc::Type& type, format::ColumnDefinit
     return true;
 }
 
-Status OrcReader::apply_uuid_types(format::ColumnDefinition* file_column) {
+Status OrcReader::configure_uuid_decoding(format::ColumnDefinition* file_column) {
     _apply_uuid_types(*_state->root_type->getSubtype(file_column->local_id), file_column);
     return Status::OK();
 }

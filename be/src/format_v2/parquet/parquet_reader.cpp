@@ -959,7 +959,7 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
     return Status::OK();
 }
 
-Status ParquetReader::apply_uuid_types(format::ColumnDefinition* file_column) {
+Status ParquetReader::configure_uuid_decoding(format::ColumnDefinition* file_column) {
     auto* schema = _state->file_schema.at(file_column->local_id).get();
     parquet::apply_uuid_types(file_column, schema);
     return Status::OK();

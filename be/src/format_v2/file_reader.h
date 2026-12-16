@@ -440,13 +440,16 @@ public:
     // This method can only be called after init() successfully, but does not require open() to be
     // called.
     virtual Status get_schema(std::vector<ColumnDefinition>* file_schema) const = 0;
-    // Schema discovery shares construction and semantics with scans. Text readers override this
-    // because inference precedes FE physical-slot planning.
+
+    // Schema discovery starts with a fresh reader, before the FE has planned any slots.
+    // The default calls init() and get_schema(). Text and JSON sample the input instead.
+    // The caller closes the reader even when inference fails.
     virtual Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
 
-    // Resolve table-selected UUID leaves to supported physical binary carriers before open().
-    // Text carriers must retain their file type so the normal UUID text cast still runs.
-    virtual Status apply_uuid_types(ColumnDefinition*) {
+    // Before open(), the table marks UUID leaves in a copy of the file schema. Configure
+    // binary decoding for matching physical leaves and restore the file type for the rest.
+    // A UUID stored as text must still go through the ordinary string-to-UUID cast.
+    virtual Status configure_uuid_decoding(ColumnDefinition* file_column) {
         return Status::NotSupported("File reader does not support table-selected UUID types");
     }
 
@@ -457,22 +460,20 @@ public:
     virtual std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const;
 
-    // Validate an optional reader schema in this file format's dialect after init(), before
-    // mapping or filter localization. This checks physical compatibility only; the mapper remains
-    // authoritative for projection, defaults and materialization. The format dialect owns
-    // named-type compatibility rather than a table-layer record-name matching flag.
-    // An optional projected schema, also in the file dialect, requires direct materialization
-    // to preserve the intermediate reader's value types for every projected field.
-    virtual Status validate_read_schema(const std::string& schema,
-                                        const std::string& projected_schema = {}) const {
+    // After init() and before column mapping, check that the file can be read using the
+    // supplied schema in this format's dialect. An optional projection must preserve the
+    // reader schema's value conversions. The mapper still owns defaults and SQL casts.
+    virtual Status validate_reader_schema(const std::string& reader_schema,
+                                          const std::string& projected_schema = {}) const {
         return Status::NotSupported("File reader schema validation is unsupported");
     }
 
     virtual bool supports_rowid_fetch() const { return false; }
 
-    // A nullability-only STRUCT projection returns an opaque UInt8 plus the real parent null map.
-    // Callers must retain value projections for readers without this physical capability.
-    virtual bool supports_nullability_only_projection() const { return false; }
+    // Can the reader return a STRUCT's null map without materializing any child values?
+    // For a missing payload.k with default 7, a NULL payload still yields NULL. The file
+    // block carries a nullable UInt8 placeholder whose nested value must never be read.
+    virtual bool supports_struct_null_map_only() const { return false; }
 
     // Open the file reader with file-local scan request. The file reader should initialize its internal state according to the request, but does not need to interpret table/global schema semantics. For example, all schema change, filter localization, default/generated/partition columns should be handled in table reader layer. This method can only be called after init() successfully.
     virtual Status open(std::shared_ptr<FileScanRequest> request) {

@@ -2296,13 +2296,11 @@ Status IcebergTableReader::_append_equality_delete_column(const EqualityDeleteFi
         }
     }
     *root = path.front();
-    auto projection = equality_delete_key_projection(
-            path, !complete && _data_reader.reader->supports_nullability_only_projection());
-    // Readers without presence-only decoding retain their existing complete-ancestor path.
-    // Avro can skip an unsupported nanos sibling when only payload's NULL is used.
-    if (!complete && !_data_reader.reader->supports_nullability_only_projection()) {
-        projection = equality_delete_root_projection(*path.front());
-    }
+    // A missing leaf only needs its ancestors' null maps. Other readers need a full
+    // parent value to distinguish a NULL parent from a present one.
+    const bool null_only = !complete && _mapper_options.enable_nullability_only_projection;
+    auto projection = complete || null_only ? equality_delete_key_projection(path, null_only)
+                                            : equality_delete_root_projection(*path.front());
     return format::FileScanRequestBuilder(request).add_predicate_column(std::move(projection));
 }
 

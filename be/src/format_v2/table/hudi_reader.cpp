@@ -116,7 +116,7 @@ Status HudiReader::annotate_file_schema(std::vector<format::ColumnDefinition>* f
         }
         auto* file_column = &(*file_schema)[matched - file_schema->data()];
         if (annotate_uuid_leaves(table_column, file_column, mode)) {
-            RETURN_IF_ERROR(_data_reader.reader->apply_uuid_types(file_column));
+            RETURN_IF_ERROR(_data_reader.reader->configure_uuid_decoding(file_column));
         }
     }
     return Status::OK();
