@@ -94,8 +94,7 @@ public:
 
     Status init(format::TableReadOptions&& options) override;
     Status prepare_split(const format::SplitReadOptions& options) override;
-    Status build_physical_splits(const FileScanSplit& source_split,
-                                 std::vector<FileScanSplit>* splits, bool* was_split) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
     Status refresh_conjuncts(
             VExprContextSPtrs conjuncts,
             std::optional<uint64_t> condition_cache_digest = std::nullopt,

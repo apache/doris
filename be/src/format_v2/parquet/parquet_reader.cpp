@@ -847,23 +847,18 @@ Status ParquetReader::init(RuntimeState* state) {
     return Status::OK();
 }
 
-Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                            bool* was_split) const {
-    DORIS_CHECK(splits != nullptr);
-    DORIS_CHECK(was_split != nullptr);
-    splits->clear();
-    *was_split = false;
+Result<PhysicalSplitPlan> ParquetReader::build_physical_splits() const {
     if (_state == nullptr || _state->file_context.native_metadata == nullptr ||
         _state->file_context.shared_file_context == nullptr) {
-        return Status::Uninitialized("ParquetReader is not open");
+        return ResultError(Status::Uninitialized("ParquetReader is not open"));
     }
     if (!_state->file_context.shared_file_context->has_stable_identity) {
         // A path and size do not identify a mutable remote object. Keep the initialized parent
         // reader instead of publishing children whose shared footer could become stale.
-        return Status::OK();
+        return std::nullopt;
     }
     if (!_state->file_context.can_refine_physical_splits()) {
-        return Status::OK();
+        return std::nullopt;
     }
 
     ParquetScanRange scan_range {
@@ -878,7 +873,7 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
             selected_row_groups.push_back(row_group_plan.row_group_id);
         }
     } else {
-        RETURN_IF_ERROR(detail::select_native_row_groups_by_scan_range(
+        RETURN_IF_ERROR_RESULT(detail::select_native_row_groups_by_scan_range(
                 _state->file_context.native_metadata->to_thrift(), scan_range,
                 _state->file_context.native_metadata->row_group_first_rows(),
                 &selected_row_groups));
@@ -887,7 +882,8 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
     const auto compat = native::parquet_reader_compat(
             metadata.__isset.created_by ? metadata.created_by : std::string {});
     const size_t file_size = _state->file_context.native_file->size();
-    splits->reserve(selected_row_groups.size());
+    std::vector<PhysicalFileSplit> splits;
+    splits.reserve(selected_row_groups.size());
     for (const int row_group_id : selected_row_groups) {
         const auto& row_group = metadata.row_groups[row_group_id];
         if (row_group.num_rows == 0) {
@@ -899,8 +895,7 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
             // A root-only schema can still carry rows for metadata COUNT(*), but it has no byte
             // envelope that can identify a child. Keep the initialized source reader so those
             // rows are not turned into a corruption error or discarded after tentative children.
-            splits->clear();
-            return Status::OK();
+            return std::nullopt;
         }
         size_t group_start = std::numeric_limits<size_t>::max();
         size_t group_end = 0;
@@ -910,32 +905,28 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
                 // Scheduling envelopes span every chunk, including columns the current request
                 // does not read. If an unused chunk cannot prove a safe envelope, retain the
                 // initialized source reader so projected-column validation remains authoritative.
-                splits->clear();
-                return Status::OK();
+                return std::nullopt;
             }
             native::ColumnChunkRange chunk_range;
             const auto range_status = native::compute_column_chunk_range(
                     chunk.meta_data, file_size, compat.parquet_816_padding, &chunk_range);
             if (!range_status.ok()) {
-                splits->clear();
-                return Status::OK();
+                return std::nullopt;
             }
             group_start = std::min(group_start, chunk_range.offset);
             group_end = std::max(group_end, chunk_range.offset + chunk_range.length);
         }
         if (group_end <= group_start) {
-            splits->clear();
-            return Status::OK();
+            return std::nullopt;
         }
         PhysicalFileSplit child;
         child.start_offset = cast_set<int64_t>(group_start);
         child.size = cast_set<int64_t>(group_end - group_start);
         child.file_context = _state->file_context.shared_file_context;
         child.format_split_id = row_group_id;
-        splits->push_back(std::move(child));
+        splits.push_back(std::move(child));
     }
-    *was_split = true;
-    return Status::OK();
+    return splits;
 }
 
 void ParquetReader::set_batch_size(size_t batch_size) {
