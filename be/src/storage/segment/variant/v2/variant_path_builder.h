@@ -31,6 +31,10 @@
 #include "core/value/variant/variant_value.h"
 #include "util/json/path_in_data.h"
 
+namespace doris {
+class RuntimeState;
+}
+
 namespace doris::segment_v2 {
 
 struct VariantPathColumn {
@@ -51,8 +55,7 @@ bool variant_path_type_contains_nothing(const DataTypePtr& type);
 
 // An incrementally promotable builder for one flattened Variant path. Present leaves are stored
 // compactly beside their ordered logical row ids; a storage writer fills row-id gaps with SQL NULL
-// only when it consumes a selected physical subcolumn. The builder owns every byte after append
-// returns.
+// only when it consumes a selected physical subcolumn.
 class VariantPathBuilder final {
 public:
     // Resolve inferred widening against values held outside this builder, before either side
@@ -67,8 +70,17 @@ public:
     VariantPathBuilder(const VariantPathBuilder&) = delete;
     VariantPathBuilder& operator=(const VariantPathBuilder&) = delete;
 
-    Status append(VariantRef value, size_t row, const InferredPromotion& on_promotion = {});
+    // Inferred paths own their values on return. Declared paths may borrow input bytes,
+    // so call flush_declared() or discard_declared() before releasing the input batch.
+    // queued is set when a path first needs flushing.
+    Status append(VariantRef value, size_t row, const InferredPromotion& on_promotion = {},
+                  bool* queued = nullptr);
+    Status flush_declared();
+    void discard_declared();
     Status complete_rows(size_t rows);
+    Status bind_declared_type(const DataTypePtr& storage_type,
+                              std::unique_ptr<RuntimeState>* cast_state = nullptr);
+    bool is_declared() const;
     // Inferred conversions preserve values through JSONB fallback; explicit storage coercion
     // retains the default cast-null filtering.
     Status convert_to(const DataTypePtr& storage_type, bool filter_cast_nulls = true);
@@ -101,7 +113,7 @@ private:
 };
 
 struct VariantPathSelectionCandidate {
-    const VariantPathBuilder* builder = nullptr;
+    VariantPathBuilder* builder = nullptr;
     bool is_typed_path = false;
 };
 

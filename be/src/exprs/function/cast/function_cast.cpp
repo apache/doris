@@ -355,8 +355,7 @@ WrapperType prepare_impl(const CastOptions& options, const DataTypePtr& origin_f
     }
 
     if (from_type->get_primitive_type() == PrimitiveType::TYPE_JSONB) {
-        return create_cast_from_jsonb_wrapper(static_cast<const DataTypeJsonb&>(*from_type),
-                                              to_type, options);
+        return create_cast_from_jsonb_wrapper(options);
     }
 
     switch (to_type->get_primitive_type()) {

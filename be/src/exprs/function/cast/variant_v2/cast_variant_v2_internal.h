@@ -49,6 +49,10 @@ Status cast_array_to_variant(const ColumnPtr& source, const DataTypePtr& source_
 Status cast_typed_variant_to_scalar(RuntimeState* state, const ColumnVariantV2& source,
                                     const DataTypePtr& target_type, size_t rows,
                                     ForcedNulls forced_nulls, ColumnPtr* output);
+using AppendVariantJsonb = void (*)(VariantRef, IColumn*);
+Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> values,
+                            const DataTypePtr& target, AppendVariantJsonb append_jsonb,
+                            ColumnPtr* output);
 Status cast_variant_refs_to_scalar(RuntimeState* state, std::span<const VariantRef> values,
                                    const DataTypePtr& target_type, ForcedNulls forced_nulls,
                                    ColumnPtr* output);
@@ -58,6 +62,11 @@ Status cast_encoded_variant_to_scalar(RuntimeState* state, const ColumnVariantV2
 Status cast_variant_values_to_scalar(RuntimeState* state, const ColumnVariantV2& source,
                                      const DataTypePtr& target_type, size_t rows,
                                      ForcedNulls forced_nulls, ColumnPtr* output);
+using VariantArrayScalarCast = Status (*)(RuntimeState*, std::span<const VariantRef>,
+                                          const DataTypePtr&, ColumnPtr*);
+Status cast_variant_array_refs(RuntimeState* state, std::span<const VariantRef> values,
+                               const DataTypePtr& target_type, VariantArrayScalarCast cast_scalar,
+                               ColumnPtr* output);
 Status cast_variant_to_array(RuntimeState* state, const ColumnVariantV2& source,
                              const DataTypePtr& target_type, size_t rows, ForcedNulls forced_nulls,
                              ColumnPtr* output);

@@ -35,6 +35,7 @@
 #include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
@@ -53,9 +54,12 @@
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
+#include "core/value/variant/variant_batch_builder.h"
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
+#include "exprs/function/cast/variant_v2/cast_variant_v2_internal.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
+#include "runtime/runtime_state.h"
 #include "storage/segment/variant/v2/variant_shredder.h"
 #ifdef BE_TEST
 #include "util/debug_points.h"
@@ -129,33 +133,10 @@ bool date_fits_doris_range(int32_t days) {
     return civil.year() >= 1 && civil.year() <= 9999;
 }
 
-std::pair<int64_t, uint32_t> split_epoch_micros(int64_t micros) {
-    constexpr int64_t MICROS_PER_SECOND = 1'000'000;
-    int64_t seconds = micros / MICROS_PER_SECOND;
-    int64_t fraction = micros % MICROS_PER_SECOND;
-    if (fraction < 0) {
-        --seconds;
-        fraction += MICROS_PER_SECOND;
-    }
-    return {seconds, static_cast<uint32_t>(fraction)};
-}
-
-bool epoch_micros_to_civil(int64_t micros, cctz::civil_second* civil, uint32_t* fraction) {
-    const auto [seconds, micros_fraction] = split_epoch_micros(micros);
-    const auto lookup =
-            cctz::utc_time_zone().lookup(cctz::time_point<cctz::seconds>(cctz::seconds(seconds)));
-    if (lookup.cs.year() < 1 || lookup.cs.year() > 9999) {
-        return false;
-    }
-    *civil = lookup.cs;
-    *fraction = micros_fraction;
-    return true;
-}
-
 bool timestamp_fits_doris_range(int64_t micros) {
     cctz::civil_second civil;
     uint32_t fraction = 0;
-    return epoch_micros_to_civil(micros, &civil, &fraction);
+    return epoch_micros_to_utc_civil(micros, &civil, &fraction);
 }
 
 // Keep the exhaustive primitive-id mapping in one switch so newly added ids cannot bypass the
@@ -467,6 +448,7 @@ bool try_rescale_decimal_value(VariantRef value, const DataTypePtr& target_type,
     return *result >= -max_value && *result <= max_value;
 }
 
+template <bool Declared = false>
 bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     const ValueKind kind = value_kind(value);
     switch (target_type->get_primitive_type()) {
@@ -488,7 +470,8 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     case TYPE_FLOAT:
         return kind == ValueKind::FLOAT;
     case TYPE_DOUBLE:
-        return kind == ValueKind::DOUBLE || kind == ValueKind::FLOAT || kind == ValueKind::INT64;
+        return kind == ValueKind::DOUBLE ||
+               (!Declared && (kind == ValueKind::FLOAT || kind == ValueKind::INT64));
     case TYPE_DECIMAL128I: {
         __int128 converted = 0;
         return try_rescale_decimal_value(value, target_type, &converted);
@@ -496,7 +479,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     case TYPE_DATEV2:
         return kind == ValueKind::DATE && date_fits_doris_range(value.get_date());
     case TYPE_DATETIMEV2:
-        return kind == ValueKind::TIMESTAMP_NTZ &&
+        return kind == ValueKind::TIMESTAMP_NTZ && (!Declared || target_type->get_scale() == 6) &&
                timestamp_fits_doris_range(value.get_timestamp_ntz_micros());
     case TYPE_TIMESTAMP_NS: {
         if (kind == ValueKind::TIMESTAMP_NTZ_NANOS) {
@@ -508,7 +491,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
                                        TimeStampNsValue::NANOS_PER_MICROSECOND, &nanos);
     }
     case TYPE_TIMESTAMPTZ:
-        return kind == ValueKind::TIMESTAMP_TZ &&
+        return kind == ValueKind::TIMESTAMP_TZ && (!Declared || target_type->get_scale() == 6) &&
                timestamp_fits_doris_range(value.get_timestamp_micros());
     case TYPE_STRING:
         return kind == ValueKind::STRING;
@@ -525,7 +508,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
         const uint32_t count = value.num_elements();
         for (uint32_t index = 0; index < count; ++index) {
             const VariantRef element = value.array_at(index);
-            if (!element.is_null() && !value_is_representable(element, element_type)) {
+            if (!element.is_null() && !value_is_representable<Declared>(element, element_type)) {
                 return false;
             }
         }
@@ -595,7 +578,7 @@ void write_path_jsonb(VariantRef value, JsonbWriter* writer) {
     }
 }
 
-void append_jsonb(VariantRef value, ColumnString* column) {
+void append_jsonb(VariantRef value, IColumn* column) {
     JsonbWriter writer;
     switch (value_kind(value)) {
     case ValueKind::NULL_VALUE:
@@ -621,7 +604,8 @@ void append_jsonb(VariantRef value, ColumnString* column) {
         write_path_jsonb(value, &writer);
         break;
     }
-    column->insert_data(writer.getOutput()->getBuffer(), writer.getOutput()->getSize());
+    assert_cast<ColumnString&>(*column).insert_data(writer.getOutput()->getBuffer(),
+                                                    writer.getOutput()->getSize());
 }
 
 void append_integer(VariantRef value, PrimitiveType target_type, IColumn* target) {
@@ -741,9 +725,8 @@ void append_timestamp(VariantRef value, PrimitiveType target_type, IColumn* targ
     DORIS_CHECK(kind != ValueKind::TIMESTAMP_NTZ_NANOS);
     const int64_t micros = kind == ValueKind::TIMESTAMP_NTZ ? value.get_timestamp_ntz_micros()
                                                             : value.get_timestamp_micros();
-    cctz::civil_second civil;
-    uint32_t fraction = 0;
-    if (!epoch_micros_to_civil(micros, &civil, &fraction)) {
+    DateV2Value<DateTimeV2ValueType> converted;
+    if (!datetime_v2_from_epoch_micros(micros, &converted)) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Variant timestamp is outside the Doris datetime range");
     }
@@ -753,12 +736,6 @@ void append_timestamp(VariantRef value, PrimitiveType target_type, IColumn* targ
                             "Cannot append timezone-adjusted Variant timestamp to DATETIMEV2 "
                             "path builder");
         }
-        DateV2Value<DateTimeV2ValueType> converted;
-        converted.unchecked_set_time(
-                static_cast<uint16_t>(civil.year()), static_cast<uint8_t>(civil.month()),
-                static_cast<uint8_t>(civil.day()), static_cast<uint8_t>(civil.hour()),
-                static_cast<uint8_t>(civil.minute()), static_cast<uint8_t>(civil.second()),
-                fraction);
         assert_cast<ColumnDateTimeV2&>(*target).insert_value(converted);
         return;
     }
@@ -766,12 +743,7 @@ void append_timestamp(VariantRef value, PrimitiveType target_type, IColumn* targ
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Cannot append Variant timestamp to TIMESTAMPTZ path builder");
     }
-    TimestampTzValue converted;
-    converted.unchecked_set_time(
-            static_cast<uint16_t>(civil.year()), static_cast<uint8_t>(civil.month()),
-            static_cast<uint8_t>(civil.day()), static_cast<uint8_t>(civil.hour()),
-            static_cast<uint8_t>(civil.minute()), static_cast<uint8_t>(civil.second()), fraction);
-    assert_cast<ColumnTimeStampTz&>(*target).insert_value(converted);
+    assert_cast<ColumnTimeStampTz&>(*target).insert_value(TimestampTzValue(converted));
 }
 
 template <typename Value>
@@ -917,7 +889,7 @@ void append_value(VariantRef value, const DataTypePtr& target_type, IColumn* tar
         return;
     }
     case TYPE_JSONB:
-        append_jsonb(value, &assert_cast<ColumnString&>(*target));
+        append_jsonb(value, target);
         return;
     case TYPE_ARRAY:
         append_array(value, target_type, target);
@@ -1045,6 +1017,30 @@ bool cast_introduced_null(const IColumn& source, const IColumn& target) {
     return false;
 }
 
+namespace variant_cast = CastWrapper::variant_v2_internal;
+
+Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> values,
+                            const DataTypePtr& target, ColumnPtr* output) {
+    return variant_cast::cast_declared_scalar(state, values, target, append_jsonb, output);
+}
+
+Status cast_declared_array_leaf(RuntimeState* state, std::span<const VariantRef> values,
+                                const DataTypePtr& type, ColumnPtr* output) {
+    if (type->get_primitive_type() == TYPE_VARIANT) {
+        VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
+        for (const auto value : values) {
+            auto row = builder.begin_row();
+            row.add_value(value);
+            row.finish();
+        }
+        auto column = ColumnVariantV2::create();
+        column->insert_encoded_batch(builder.finish_batch());
+        *output = make_nullable(std::move(column));
+        return Status::OK();
+    }
+    return cast_declared_scalar(state, values, type, output);
+}
+
 } // namespace
 
 DataTypePtr variant_path_least_common_type(const DataTypePtr& left, const DataTypePtr& right) {
@@ -1089,6 +1085,13 @@ struct VariantPathBuilder::Impl {
         column = nullable_type->create_column();
         binary_serde.reset();
         return Status::OK();
+    }
+
+    void append_direct(VariantRef value, uint32_t row) {
+        auto& nullable = assert_cast<ColumnNullable&>(*column);
+        append_value(value, type, &nullable.get_nested_column());
+        nullable.get_null_map_data().push_back(0);
+        rowids.push_back(row);
     }
 
     Status cast_to_type(const DataTypePtr& target, ColumnPtr* promoted) const {
@@ -1174,6 +1177,17 @@ struct VariantPathBuilder::Impl {
     MutableColumnPtr column;
     DorisVector<uint32_t> rowids;
     size_t logical_rows = 0;
+    struct PendingValue {
+        VariantRef value;
+        uint32_t row;
+        bool direct;
+    };
+    struct DeclaredPath {
+        DorisVector<PendingValue> pending;
+        std::unique_ptr<RuntimeState> local_state;
+        std::unique_ptr<RuntimeState>* shared_state = nullptr;
+    };
+    std::unique_ptr<DeclaredPath> declared;
 #ifdef BE_TEST
     size_t promotions = 0;
 #endif
@@ -1189,7 +1203,7 @@ VariantPathBuilder::VariantPathBuilder(VariantPathBuilder&&) noexcept = default;
 VariantPathBuilder& VariantPathBuilder::operator=(VariantPathBuilder&&) noexcept = default;
 
 Status VariantPathBuilder::append(VariantRef value, size_t row,
-                                  const InferredPromotion& on_promotion) {
+                                  const InferredPromotion& on_promotion, bool* queued) {
     try {
         const ScalarPhysical physical = scalar_physical(value);
         if (physical.kind == ScalarPhysicalKind::NULL_VALUE) {
@@ -1203,6 +1217,26 @@ Status VariantPathBuilder::append(VariantRef value, size_t row,
         if (row > std::numeric_limits<uint32_t>::max()) {
             return Status::InvalidArgument("Variant path builder {} row {} exceeds uint32 limit",
                                            _impl->path.get_path(), row);
+        }
+        if (_impl->declared) {
+            auto& pending = _impl->declared->pending;
+            const bool direct = value_is_representable<true>(value, _impl->type);
+            _impl->logical_rows = row + 1;
+            const auto rowid = static_cast<uint32_t>(row);
+            if (pending.empty() && direct) {
+                _impl->append_direct(value, rowid);
+                return Status::OK();
+            }
+            const bool first = pending.empty();
+            pending.push_back({value, rowid, direct});
+            constexpr size_t max_pending_values = 4096;
+            if (pending.size() == max_pending_values) {
+                return flush_declared();
+            }
+            if (queued != nullptr && first) {
+                *queued = true;
+            }
+            return Status::OK();
         }
         _impl->logical_rows = row;
 
@@ -1270,6 +1304,71 @@ Status VariantPathBuilder::complete_rows(size_t rows) {
     return Status::OK();
 }
 
+Status VariantPathBuilder::flush_declared() {
+    auto& path = *_impl;
+    if (!path.declared || path.declared->pending.empty()) {
+        return Status::OK();
+    }
+    auto pending = std::exchange(path.declared->pending, {});
+    try {
+        DorisVector<VariantRef> needs_cast;
+        for (const auto& entry : pending) {
+            if (!entry.direct) {
+                needs_cast.push_back(entry.value);
+            }
+        }
+        ColumnPtr converted;
+        // A pending batch starts with a value that needs CAST. Initialize lazily so
+        // same-type writes never register a conversion memory tracker.
+        auto& state = path.declared->shared_state ? *path.declared->shared_state
+                                                  : path.declared->local_state;
+        if (!state) {
+            state = RuntimeState::create_unique();
+        }
+        if (path.type->get_primitive_type() == TYPE_ARRAY) {
+            RETURN_IF_ERROR(variant_cast::cast_variant_array_refs(
+                    state.get(), needs_cast, path.type, cast_declared_array_leaf, &converted));
+        } else {
+            RETURN_IF_ERROR(cast_declared_scalar(state.get(), needs_cast, path.type, &converted));
+        }
+        DORIS_CHECK_EQ(converted->size(), needs_cast.size());
+        const auto& nullable = assert_cast<const ColumnNullable&>(*converted);
+        size_t converted_row = 0;
+        for (const auto& entry : pending) {
+            if (entry.direct) {
+                path.append_direct(entry.value, entry.row);
+                continue;
+            }
+            if (!nullable.is_null_at(converted_row)) {
+                path.column->insert_from(nullable, converted_row);
+                path.rowids.push_back(entry.row);
+            }
+            ++converted_row;
+        }
+        return Status::OK();
+    } catch (const Exception& exception) {
+        return exception.to_status();
+    }
+}
+
+void VariantPathBuilder::discard_declared() {
+    if (_impl->declared) {
+        _impl->declared->pending = {};
+    }
+}
+
+Status VariantPathBuilder::bind_declared_type(const DataTypePtr& storage_type,
+                                              std::unique_ptr<RuntimeState>* cast_state) {
+    DORIS_CHECK(!_impl->column);
+    _impl->declared = std::make_unique<Impl::DeclaredPath>();
+    _impl->declared->shared_state = cast_state;
+    return _impl->initialize(storage_type);
+}
+
+bool VariantPathBuilder::is_declared() const {
+    return _impl->declared != nullptr;
+}
+
 Status VariantPathBuilder::convert_to(const DataTypePtr& storage_type, bool filter_cast_nulls) {
     if (!_impl->column) {
         return _impl->initialize(storage_type);
@@ -1331,7 +1430,10 @@ size_t VariantPathBuilder::stable_scalar_append_count() const {
 size_t VariantPathBuilder::byte_size() const {
     return sizeof(Impl) + path_allocated_bytes(_impl->path) +
            _impl->rowids.capacity() * sizeof(uint32_t) +
-           (_impl->column ? _impl->column->allocated_bytes() : 0);
+           (_impl->column ? _impl->column->allocated_bytes() : 0) +
+           (_impl->declared ? sizeof(*_impl->declared) + _impl->declared->pending.capacity() *
+                                                                 sizeof(Impl::PendingValue)
+                            : 0);
 }
 
 #ifdef BE_TEST

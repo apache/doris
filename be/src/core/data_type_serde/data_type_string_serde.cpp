@@ -888,7 +888,7 @@ Status DataTypeStringSerDeBase<ColumnType>::deserialize_column_from_jsonb_vector
             continue;
         }
         const auto& val = col_from_json.get_data_at(i);
-        auto* jsonb_value = handle_jsonb_value(val);
+        const auto* jsonb_value = handle_jsonb_value(val, castParms.json_null_as_string);
         if (!jsonb_value) {
             null_map[i] = true;
             col_str.insert_default();

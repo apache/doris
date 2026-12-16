@@ -23,5 +23,6 @@ namespace doris {
 struct CastParameters {
     Status status = Status::OK();
     bool is_strict = false;
+    bool json_null_as_string = false;
 };
 } // namespace doris

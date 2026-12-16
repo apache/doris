@@ -101,18 +101,21 @@ TEST_F(FunctionCastTest, jsonb_source_string_skips_null_rows) {
         auto ctx = FunctionContext::create_context(&state, to_type, {from_type});
         ctx->set_jsonb_string_as_string(string_as_string);
         auto fn = get_cast_wrapper(ctx.get(), from_type, to_type);
-        Block block {
-                {make_nullable_jsonb_column({R"("bad")", R"("ok")"}, {1, 0}), from_type, "from"},
-                {nullptr, to_type, "to"}};
+        Block block {{make_nullable_jsonb_column({R"("bad")", R"("ok")", "null"}, {1, 0, 0}),
+                      from_type, "from"},
+                     {nullptr, to_type, "to"}};
         ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
                        nullptr)
                             .ok());
         const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
-        ASSERT_EQ(result.size(), 2);
+        ASSERT_EQ(result.size(), 3);
         EXPECT_TRUE(result.is_null_at(0));
         EXPECT_FALSE(result.is_null_at(1));
         EXPECT_EQ(result.get_nested_column().get_data_at(0).size, 0);
         EXPECT_EQ(result.get_nested_column().get_data_at(1).to_string(), "ok");
+        EXPECT_EQ(result.is_null_at(2), !string_as_string);
+        EXPECT_EQ(result.get_nested_column().get_data_at(2).to_string(),
+                  string_as_string ? "null" : "");
     }
 }
 
