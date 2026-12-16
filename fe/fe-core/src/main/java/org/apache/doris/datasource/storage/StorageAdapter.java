@@ -560,8 +560,7 @@ public final class StorageAdapter {
             // supplied by the filesystem plugin when no static or native credentials are present.
             aligned.remove("AWS_ROLE_ARN");
             aligned.remove("AWS_EXTERNAL_ID");
-            if (s3.hasStaticCredentials()
-                    || resolveAuthentication(aligned).map(ObjectStorageAuthentication::isNative).orElse(false)) {
+            if (s3.hasStaticCredentials() || s3.hasNativeCredentials()) {
                 aligned.remove("AWS_CREDENTIALS_PROVIDER_TYPE");
             } else {
                 aligned.putIfAbsent("AWS_CREDENTIALS_PROVIDER_TYPE", AwsCredentialsProviderMode.ANONYMOUS.name());

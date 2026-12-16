@@ -161,4 +161,9 @@ public interface S3CompatibleFileSystemProperties extends FileSystemProperties {
         String arn = getRoleArn();
         return arn != null && !arn.isBlank();
     }
+
+    /** Returns true when provider-native authentication (e.g. GCP ADC, VM identity, or OAuth token) is active. */
+    default boolean hasNativeCredentials() {
+        return false;
+    }
 }

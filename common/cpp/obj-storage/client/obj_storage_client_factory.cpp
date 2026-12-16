@@ -20,6 +20,7 @@
 #include <glog/logging.h>
 
 #include <exception>
+#include <iterator>
 #include <type_traits>
 #include <utility>
 
@@ -57,13 +58,29 @@ ObjStorageClientBuildResult ObjStorageClientFactory::create(const ObjStorageClie
     }
 #endif
 
+    const auto* gcp = std::get_if<GcpObjStorageConfig>(&config);
+    const auto* native = gcp ? std::get_if<GcpNativeObjStorageAuth>(&gcp->auth) : nullptr;
+    const bool vended = native && native->source == GcpCredentialSource::AccessToken;
     if (use_cache) {
         std::lock_guard l(_lock);
-        auto bucket_cache = _cache.find(bucket);
-        if (bucket_cache != _cache.end()) {
-            auto it = bucket_cache->second.find(config);
-            if (it != bucket_cache->second.end()) {
-                return {.client = it->second};
+        if (vended) {
+            auto bucket_it = _vended_cache.find(bucket);
+            if (bucket_it != _vended_cache.end()) {
+                auto it = bucket_it->second.find(config);
+                if (it != bucket_it->second.end()) {
+                    if (auto client = it->second.lock()) {
+                        return {.client = std::move(client)};
+                    }
+                    bucket_it->second.erase(it);
+                }
+            }
+        } else {
+            auto bucket_cache = _cache.find(bucket);
+            if (bucket_cache != _cache.end()) {
+                auto it = bucket_cache->second.find(config);
+                if (it != bucket_cache->second.end()) {
+                    return {.client = it->second};
+                }
             }
         }
     }
@@ -109,6 +126,24 @@ ObjStorageClientBuildResult ObjStorageClientFactory::create(const ObjStorageClie
 
     if (use_cache) {
         std::lock_guard l(_lock);
+        if (vended) {
+            // Prune expired weak entries on cache miss so rotating query tokens stay bounded
+            // without penalizing cache hits under the shared factory lock.
+            for (auto bucket_it = _vended_cache.begin(); bucket_it != _vended_cache.end();) {
+                auto& entries = bucket_it->second;
+                for (auto it = entries.begin(); it != entries.end();) {
+                    it = it->second.expired() ? entries.erase(it) : std::next(it);
+                }
+                bucket_it = entries.empty() ? _vended_cache.erase(bucket_it) : std::next(bucket_it);
+            }
+            auto& entry = _vended_cache[bucket][config];
+            // Another query may have constructed this same token's client while the lock was released.
+            if (auto existing = entry.lock()) {
+                return {.client = std::move(existing)};
+            }
+            entry = result.client;
+            return result;
+        }
         auto [it, _] = _cache[bucket].emplace(config, std::move(result.client));
         return {.client = it->second};
     }

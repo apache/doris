@@ -17,16 +17,21 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.iceberg.auth.GcsVendedCredentials;
 import org.apache.doris.filesystem.gcs.GcpAuth;
 import org.apache.doris.filesystem.gcs.GcsFileSystemProperties;
+import org.apache.doris.filesystem.gcs.auth.GcpCredential;
+import org.apache.doris.filesystem.gcs.auth.GcpCredentialProviderType;
 
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.GoogleCredentials;
 import org.apache.iceberg.aws.s3.S3FileIOAwsClientFactory;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.HashMap;
+import java.util.Date;
 import java.util.Map;
 
 /** Supplies Iceberg S3FileIO clients configured with native GCP bearer authentication. */
@@ -40,13 +45,14 @@ public class GcpS3FileIOAwsClientFactory implements S3FileIOAwsClientFactory {
 
     @Override
     public void initialize(Map<String, String> properties) {
-        this.properties = new HashMap<>(properties);
+        this.properties = GcsVendedCredentials.applyVendedGcsProperties(properties);
     }
 
     @Override
     public S3Client s3() {
         try {
-            return GcpAuth.createS3Client(gcsProperties());
+            GcsFileSystemProperties storageProperties = gcsProperties();
+            return GcpAuth.createS3Client(storageProperties, credentials(storageProperties));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -55,10 +61,22 @@ public class GcpS3FileIOAwsClientFactory implements S3FileIOAwsClientFactory {
     @Override
     public S3AsyncClient s3Async() {
         try {
-            return GcpAuth.createS3AsyncClient(gcsProperties());
+            GcsFileSystemProperties storageProperties = gcsProperties();
+            return GcpAuth.createS3AsyncClient(storageProperties, credentials(storageProperties));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    private GoogleCredentials credentials(GcsFileSystemProperties storageProperties) throws IOException {
+        GcpCredential credential = storageProperties.getAuth().getNativeCredential().orElseThrow();
+        if (credential.getCredentialProviderType() == GcpCredentialProviderType.ACCESS_TOKEN
+                && credential.getExpiresAtMillis() > 0
+                && GcsVendedCredentials.isRefreshEnabled(properties)) {
+            return GcsVendedCredentials.createCredentials(new AccessToken(credential.getAccessToken(),
+                    new Date(credential.getExpiresAtMillis())), properties);
+        }
+        return GcpAuth.createCredentials(credential);
     }
 
     private GcsFileSystemProperties gcsProperties() {

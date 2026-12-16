@@ -17,12 +17,13 @@
 
 package org.apache.doris.filesystem.gcs.auth;
 
+import java.util.Objects;
 import java.util.Optional;
 
 /** Immutable authentication choice shared by GCS clients, cache identity and protocol builders. */
 public final class GcsAuth {
     public enum Mode {
-        HMAC, ADC, COMPUTE_ENGINE, ANONYMOUS
+        HMAC, ADC, COMPUTE_ENGINE, ANONYMOUS, ACCESS_TOKEN
     }
 
     private final Mode mode;
@@ -34,6 +35,20 @@ public final class GcsAuth {
                 ? new GcpCredential(mode == Mode.ADC ? GcpCredentialProviderType.DEFAULT
                         : GcpCredentialProviderType.COMPUTE_ENGINE, impersonationServiceAccount)
                 : null;
+    }
+
+    private GcsAuth(Mode mode, GcpCredential credential) {
+        this.mode = mode;
+        this.nativeCredential = credential;
+    }
+
+    static GcsAuth accessToken(GcpCredential credential) {
+        Objects.requireNonNull(credential, "credential");
+        if (credential.getCredentialProviderType() != GcpCredentialProviderType.ACCESS_TOKEN) {
+            throw new IllegalArgumentException("Expected ACCESS_TOKEN credential, got: "
+                    + credential.getCredentialProviderType());
+        }
+        return new GcsAuth(Mode.ACCESS_TOKEN, credential);
     }
 
     public Mode getMode() {

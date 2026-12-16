@@ -67,10 +67,20 @@ public final class GcsAuthResolver {
             return Optional.empty();
         }
 
-        String providerType = getPropertyIgnoreCase(properties, CREDENTIAL_PROVIDER_TYPE);
+        String providerType = trim(getPropertyIgnoreCase(properties, CREDENTIAL_PROVIDER_TYPE));
         String impersonation = getPropertyIgnoreCase(properties, IMPERSONATION_SERVICE_ACCOUNT);
+        String accessToken = firstProperty(properties, GcpCredential.OAUTH2_TOKEN, GcpCredential.ICEBERG_OAUTH2_TOKEN);
+        String expiration = firstProperty(properties, GcpCredential.OAUTH2_TOKEN_EXPIRES_AT,
+                GcpCredential.ICEBERG_OAUTH2_TOKEN_EXPIRES_AT);
+        boolean isAccessToken = accessToken != null || expiration != null
+                || "ACCESS_TOKEN".equalsIgnoreCase(providerType);
         GcsAuth.Mode mode;
-        if (hasNativeProperties) {
+        if (isAccessToken) {
+            if (isNotBlank(providerType) && !"ACCESS_TOKEN".equalsIgnoreCase(providerType)) {
+                throw new IllegalArgumentException("GCS access token conflicts with " + CREDENTIAL_PROVIDER_TYPE);
+            }
+            mode = GcsAuth.Mode.ACCESS_TOKEN;
+        } else if (hasNativeProperties) {
             GcpCredentialProviderType type = providerType == null ? GcpCredentialProviderType.DEFAULT
                     : GcpCredentialProviderType.fromString(CREDENTIAL_PROVIDER_TYPE, providerType);
             mode = type == GcpCredentialProviderType.ANONYMOUS ? GcsAuth.Mode.ANONYMOUS
@@ -100,15 +110,40 @@ public final class GcsAuthResolver {
                         + "AWS role, external ID, or credentials provider properties.");
             }
         }
+        if (mode == GcsAuth.Mode.ACCESS_TOKEN) {
+            return Optional.of(GcsAuth.accessToken(new GcpCredential(
+                    GcpCredentialProviderType.ACCESS_TOKEN, impersonation, accessToken,
+                    parseExpirationMillis(expiration))));
+        }
         if (mode == GcsAuth.Mode.ANONYMOUS && impersonation != null && !impersonation.isEmpty()) {
             throw new IllegalArgumentException("ANONYMOUS cannot be used with " + IMPERSONATION_SERVICE_ACCOUNT);
         }
         return Optional.of(new GcsAuth(mode, impersonation));
     }
 
+    private static long parseExpirationMillis(String expiration) {
+        if (expiration == null) {
+            return 0;
+        }
+        try {
+            long expiresAt = Long.parseLong(expiration);
+            if (expiresAt <= 0) {
+                throw new NumberFormatException();
+            }
+            return expiresAt;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "GCS access token expiration must be positive epoch milliseconds", e);
+        }
+    }
+
     public static boolean hasNativeCredentialProperties(Map<String, String> properties) {
         return properties.keySet().stream().anyMatch(key -> CREDENTIAL_PROVIDER_TYPE.equalsIgnoreCase(key)
-                || IMPERSONATION_SERVICE_ACCOUNT.equalsIgnoreCase(key));
+                || IMPERSONATION_SERVICE_ACCOUNT.equalsIgnoreCase(key)
+                || GcpCredential.OAUTH2_TOKEN.equalsIgnoreCase(key)
+                || GcpCredential.ICEBERG_OAUTH2_TOKEN.equalsIgnoreCase(key)
+                || GcpCredential.OAUTH2_TOKEN_EXPIRES_AT.equalsIgnoreCase(key)
+                || GcpCredential.ICEBERG_OAUTH2_TOKEN_EXPIRES_AT.equalsIgnoreCase(key));
     }
 
     // Storage selection also uses these signals, before authentication is resolved.
@@ -120,6 +155,10 @@ public final class GcsAuthResolver {
                 return true;
             }
             if (CREDENTIAL_PROVIDER_TYPE.equals(key) || IMPERSONATION_SERVICE_ACCOUNT.equals(key)) {
+                return true;
+            }
+            if ((GcpCredential.OAUTH2_TOKEN.equals(key) || GcpCredential.ICEBERG_OAUTH2_TOKEN.equals(key))
+                    && value != null) {
                 return true;
             }
             if (("uri".equals(key) || "warehouse".equals(key))
@@ -161,6 +200,11 @@ public final class GcsAuthResolver {
             }
         }
         return false;
+    }
+
+    private static String firstProperty(Map<String, String> properties, String canonical, String alias) {
+        String value = getPropertyIgnoreCase(properties, canonical);
+        return value != null ? value : getPropertyIgnoreCase(properties, alias);
     }
 
     private static String getPropertyIgnoreCase(Map<String, String> properties, String name) {

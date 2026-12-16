@@ -400,4 +400,25 @@ class GcsFileSystemPropertiesTest {
         Assertions.assertEquals(implicit.matchedProperties(), explicit.matchedProperties());
         Assertions.assertEquals(implicit.toMap(), explicit.toMap());
     }
+
+    @Test
+    public void testVendedTokenBackendSnapshotAndCacheIdentity() {
+        GcsFileSystemProperties first = GcsFileSystemProperties.of(Map.of(
+                "gcs.oauth2.token", "first-token", "gcs.oauth2.token-expires-at", "4102444800000"));
+        GcsFileSystemProperties gsAlias = GcsFileSystemProperties.of(Map.of(
+                "gs.oauth2.token", "first-token", "gs.oauth2.token-expires-at", "4102444800000"));
+        GcsFileSystemProperties second = GcsFileSystemProperties.of(Map.of(
+                "gcs.oauth2.token", "second-token", "gcs.oauth2.token-expires-at", "4102444800000"));
+        GcsFileSystemProperties noExpiry = GcsFileSystemProperties.of(Map.of("gcs.oauth2.token", "first-token"));
+
+        Assertions.assertTrue(first.hasNativeCredentials());
+        Assertions.assertEquals("ACCESS_TOKEN", first.toMap().get("gs.credential_provider_type"));
+        Assertions.assertEquals("first-token", first.toMap().get("gs.oauth2.token"));
+        Assertions.assertEquals(first.matchedProperties(), gsAlias.matchedProperties());
+        Assertions.assertNotEquals(first.matchedProperties(), second.matchedProperties());
+        Assertions.assertFalse(noExpiry.matchedProperties().containsKey("gs.oauth2.token-expires-at"));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new GcsFileSystemProvider().resolveAuthentication(Map.of("gcs.oauth2.token", "token")));
+    }
+
 }

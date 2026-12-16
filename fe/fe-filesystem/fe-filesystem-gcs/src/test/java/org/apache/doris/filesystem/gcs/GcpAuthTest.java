@@ -24,6 +24,7 @@ import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
+import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -33,7 +34,9 @@ import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
 import software.amazon.awssdk.http.SdkHttpMethod;
 import software.amazon.awssdk.http.SdkHttpRequest;
 
+import java.io.IOException;
 import java.net.URI;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.Date;
 
@@ -128,4 +131,27 @@ public class GcpAuthTest {
         }
         Mockito.verifyNoInteractions(credentials);
     }
+
+    @Test
+    public void testExpiredVendedTokenFailsWithoutRefreshingFromGoogle() throws Exception {
+        GoogleCredentials credentials = GcpAuth.createCredentials(new GcpCredential(
+                GcpCredentialProviderType.ACCESS_TOKEN, "", "expired-token", 1));
+        Assertions.assertThrows(IOException.class, credentials::getRequestMetadata);
+    }
+
+    @Test
+    public void testHadoopVendedTokenProviderKeepsCatalogIdentity() throws Exception {
+        Configuration conf = new Configuration(false);
+        conf.set(GcpCredential.OAUTH2_TOKEN, "hadoop-token");
+        conf.setLong(GcpCredential.OAUTH2_TOKEN_EXPIRES_AT, 4102444800000L);
+        GcsVendedAccessTokenProvider provider = new GcsVendedAccessTokenProvider();
+        provider.setConf(conf);
+        provider.refresh();
+        Assertions.assertEquals("hadoop-token", provider.getAccessToken().getToken());
+        Assertions.assertEquals(Instant.ofEpochMilli(4102444800000L),
+                provider.getAccessToken().getExpirationTime());
+        conf.setLong(GcpCredential.OAUTH2_TOKEN_EXPIRES_AT, 1);
+        Assertions.assertThrows(IOException.class, provider::refresh);
+    }
+
 }
