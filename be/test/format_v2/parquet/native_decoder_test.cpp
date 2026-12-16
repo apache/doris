@@ -3165,6 +3165,18 @@ TEST(ParquetV2NativeDecoderTest, LiteralRunsPreserveCursorAcrossUnpackAndRepeatB
     EXPECT_FALSE(decoder.has_levels());
 }
 
+TEST(ParquetV2NativeDecoderTest, LiteralRunStopsBeforeMatchingPagePadding) {
+    // One packed group contains two zero levels followed by six identical padding bits.
+    std::vector<uint8_t> encoded {3, 0};
+    Slice data(encoded.data(), encoded.size());
+    LevelDecoder decoder;
+    ASSERT_TRUE(decoder.init_v2(data, 1, 2).ok());
+    level_t value = -1;
+    EXPECT_EQ(decoder.get_next_run(&value, 8), 2);
+    EXPECT_EQ(value, 0);
+    EXPECT_FALSE(decoder.has_levels());
+}
+
 TEST(ParquetV2NativeDecoderTest, LiteralLookaheadHonorsLimitAndRejectsInvalidLevels) {
     // Two-bit levels 1, 1, 3, ... . The schema maximum is 2.
     std::vector<uint8_t> encoded {3, 0x35, 0};
