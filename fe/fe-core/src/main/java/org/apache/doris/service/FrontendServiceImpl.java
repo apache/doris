@@ -2539,6 +2539,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             httpStreamParams.getParams().setLoadStreamPerNode(loadStreamPerNode);
             httpStreamParams.getParams().setTotalLoadStreams(loadStreamPerNode);
             httpStreamParams.getParams().setNumLocalSink(1);
+            // The requesting BE runs this fragment directly, so Coordinator.sendPipelineCtx()
+            // never assigns buckets for load_sql plans such as the Group Commit internal insert.
+            StreamLoadHandler.assignAdaptiveRandomBucket(httpStreamParams.getParams(),
+                    request.isSetBackendId() ? request.getBackendId() : -1L,
+                    httpStreamParams.getDb().getFullName(), httpStreamParams.getTable().getName());
 
             TransactionState txnState = Env.getCurrentGlobalTransactionMgr().getTransactionState(
                     httpStreamParams.getDb().getId(), httpStreamParams.getTxnId());
