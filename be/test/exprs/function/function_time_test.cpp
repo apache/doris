@@ -2117,6 +2117,45 @@ TEST(VTimestampFunctionsTest, seconds_sub_v2_test) {
     }
 }
 
+TEST(VTimestampFunctionsTest, millisecond_interval_overflow) {
+    MockRuntimeState state;
+    FunctionContext context;
+    context._state = &state;
+    using DateTime = DateV2Value<DateTimeV2ValueType>;
+    using Add = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime,
+                           AddMillisecondsImpl<TYPE_DATETIMEV2>>;
+    using Sub = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime,
+                           SubtractMillisecondsImpl<TYPE_DATETIMEV2>>;
+
+    DateTime input;
+    input.unchecked_set_time(2020, 2, 2, 0, 0, 0, 0);
+    constexpr Int64 wrapped = (Int64 {1} << 61) + 1000;
+    for (Int64 delta : {wrapped, -wrapped, std::numeric_limits<Int64>::min(),
+                        std::numeric_limits<Int64>::max()}) {
+        SCOPED_TRACE(delta);
+        EXPECT_THROW(Add::execute(input, delta, &context), Exception);
+        EXPECT_THROW(Sub::execute(input, delta, &context), Exception);
+    }
+
+    DateTime before;
+    before.unchecked_set_time(2020, 2, 29, 23, 59, 59, 123456);
+    DateTime after;
+    after.unchecked_set_time(2020, 3, 1, 0, 0, 0, 123456);
+    EXPECT_EQ(Add::execute(before, 1000, &context), after);
+    EXPECT_EQ(Sub::execute(after, 1000, &context), before);
+
+    // The largest valid offset spans the whole range and must preserve the fraction.
+    DateTime first;
+    first.unchecked_set_time(0, 1, 1, 0, 0, 0, 456);
+    DateTime last;
+    last.unchecked_set_time(9999, 12, 31, 23, 59, 59, 999456);
+    constexpr Int64 milliseconds = 315569433599999LL;
+    EXPECT_EQ(Add::execute(first, milliseconds, &context), last);
+    EXPECT_EQ(Sub::execute(last, milliseconds, &context), first);
+    EXPECT_THROW(Add::execute(first, milliseconds + 1, &context), Exception);
+    EXPECT_THROW(Sub::execute(last, milliseconds + 1, &context), Exception);
+}
+
 TEST(VTimestampFunctionsTest, year_of_week_test) {
     std::string func_name = "year_of_week";
     {
