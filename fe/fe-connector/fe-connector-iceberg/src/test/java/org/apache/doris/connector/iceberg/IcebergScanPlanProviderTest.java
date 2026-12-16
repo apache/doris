@@ -3188,6 +3188,12 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals(2, carrier.size(), "the dropped equality key must stay resolvable: " + carrier);
         Assertions.assertEquals(keyId, carrier.get(1).fieldId());
         Assertions.assertEquals("k", carrier.get(1).name());
+
+        List<ConnectorScanRange> ranges = providerOver(table).planScan(null,
+                ConnectorScanRequest.builder(
+                        new IcebergTableHandle("db1", "reused_schema_id_expired_parent"),
+                        List.of(new IcebergColumnHandle("id", 1))).build());
+        Assertions.assertEquals(1, ranges.stream().mapToInt(IcebergScanPlanProviderTest::deleteCount).sum());
     }
 
     @Test
@@ -3280,7 +3286,8 @@ public class IcebergScanPlanProviderTest {
     public void loadsHistoricalEqualityKeySnapshotsOnlyWhenNeeded() {
         NestedField recentKey = Types.NestedField.optional(2, "recent_key", Types.IntegerType.get());
         NestedField olderKey = Types.NestedField.optional(3, "older_key", Types.IntegerType.get());
-        Schema older = new Schema(1, List.of(olderKey));
+        NestedField secondOlderKey = Types.NestedField.optional(4, "second_older_key", Types.IntegerType.get());
+        Schema older = new Schema(1, List.of(olderKey, secondOlderKey));
         Schema recent = new Schema(2, List.of(recentKey));
         Snapshot scanSnapshot = snapshotOf(200L, 100L, recent);
         Table delegate = tableWithHistory(List.of(older, recent), scanSnapshot, snapshotOf(100L, null, older));
@@ -3297,6 +3304,8 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
         Assertions.assertEquals(0, snapshotLoads.get());
         Assertions.assertEquals(olderKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 3));
+        Assertions.assertEquals(1, snapshotLoads.get());
+        Assertions.assertEquals(secondOlderKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 4));
         Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
         Assertions.assertEquals(1, snapshotLoads.get());
     }
