@@ -32,6 +32,7 @@ import org.apache.doris.planner.normalize.Normalizer;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TExprNodeType;
+import org.apache.doris.thrift.TFunctionBinaryType;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.MoreObjects;
@@ -107,6 +108,11 @@ public class FunctionCallExpr extends Expr {
 
     public Function getFn() {
         return fn;
+    }
+
+    public boolean isNonBuiltinFunction() {
+        // A resolved UDF can share a builtin name even when it has no local library path.
+        return fn != null && fn.getBinaryType() != TFunctionBinaryType.BUILTIN;
     }
 
     public FunctionName getFnName() {
