@@ -58,9 +58,9 @@ public class IvmAggFunctionRegistry {
 
     private IvmAggFunctionRegistry() {
         processors = ImmutableList.of(
-                new IvmAggCountProcessor(),
-                new IvmAggCountProcessor.BoolProcessor(IvmAggFunctionKind.BOOL_AND),
-                new IvmAggCountProcessor.BoolProcessor(IvmAggFunctionKind.BOOL_OR),
+                new IvmAggSignedCountProcessor.CountProcessor(),
+                new IvmAggSignedCountProcessor.BoolAndProcessor(),
+                new IvmAggSignedCountProcessor.BoolOrProcessor(),
                 new IvmAggSumProcessor(),
                 new IvmAggAvgProcessor(),
                 new IvmAggMinProcessor(),
