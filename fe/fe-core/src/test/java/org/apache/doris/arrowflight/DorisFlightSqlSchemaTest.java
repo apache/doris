@@ -860,6 +860,8 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     void directUpdateAcceptsCommandsWithoutResultSets() {
         for (String sql : Arrays.asList("BEGIN", "COMMIT", "ROLLBACK", "USE schema_test", "SET @n = 7",
                 "SET SESSION query_timeout=71", "ANALYZE TABLE schema_input WITH SYNC",
+                "ANALYZE TABLE schema_input PROPERTIES('use.auto.analyzer'='TRUE')",
+                "ANALYZE DATABASE schema_test WITH SYNC",
                 "DROP DICTIONARY IF EXISTS missing_dictionary",
                 "RECOVER TABLE schema_input",
                 "ALTER TABLE schema_input ADD CONSTRAINT flight_uk UNIQUE (id)",
@@ -938,8 +940,10 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         FlightStream input = Mockito.mock(FlightStream.class);
         StreamListener<PutResult> output = Mockito.mock(StreamListener.class);
         try (MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class)) {
-            for (String sql : Arrays.asList("SELECT name AS StatusResult FROM schema_input", "SHOW DATABASES",
+            for (String sql : Arrays.asList("", "SELECT name AS StatusResult FROM schema_input", "SHOW DATABASES",
                     "EXPLAIN SELECT 1", "SHOW FRONTEND CONFIG", "ANALYZE TABLE schema_input",
+                    "ANALYZE TABLE schema_input PROPERTIES('use.auto.analyzer'='false')",
+                    "ANALYZE DATABASE schema_test PROPERTIES('use.auto.analyzer'='true')",
                     "COPY INTO schema_input FROM @~", "WARM UP CLUSTER target WITH CLUSTER source",
                     "ALTER TABLE schema_input EXECUTE rollback_to_snapshot('snapshot_id' = '1')",
                     "WARM UP SELECT * FROM schema_input", "SET @n = 7; SELECT @n",

@@ -25,6 +25,14 @@ suite("test_flight_jdbc_update", "arrow_flight_sql") {
 
     def connection = context.getArrowFlightSqlConnection()
     connection.createStatement().withCloseable { statement ->
+        test {
+            sql("") { query ->
+                [[statement.executeUpdate(query)]]
+            }
+            exception "Statement update SQL cannot be empty"
+        }
+        // A nonempty request with no statements remains a valid no-op.
+        statement.executeUpdate("/* comment */;")
         statement.executeUpdate("USE information_schema")
         statement.executeUpdate("USE ${context.dbName}")
         def count = statement.executeUpdate("INSERT INTO flight_jdbc_update VALUES (1), (2)")
@@ -44,7 +52,7 @@ suite("test_flight_jdbc_update", "arrow_flight_sql") {
                     "/*+ SET_VAR(max_execution_time=17000, no_such_flight_variable=1) */ 10") { query ->
                 [[statement.executeUpdate(query)]]
             }
-            exception "no_such_flight_variable"
+            exception "Can not set session variable 'no_such_flight_variable'"
         }
         statement.executeQuery("SELECT @@session.query_timeout").withCloseable { result ->
             result.next()
@@ -71,6 +79,9 @@ suite("test_flight_jdbc_update", "arrow_flight_sql") {
         qt_transaction "SELECT k FROM flight_jdbc_update WHERE k IN (11, 22) ORDER BY k"
 
         statement.executeUpdate("ANALYZE TABLE flight_jdbc_update WITH SYNC")
+        def autoAnalyze = statement.executeUpdate(
+                "ANALYZE TABLE flight_jdbc_update PROPERTIES('use.auto.analyzer'='true')")
+        qt_auto_analyze "SELECT ${autoAnalyze}"
         test {
             sql("ANALYZE TABLE flight_jdbc_update") { query ->
                 [[statement.executeUpdate(query)]]

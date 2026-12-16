@@ -14,6 +14,9 @@
 -- !transaction --
 22
 
+-- !auto_analyze --
+0
+
 -- !policy --
 flight_jdbc_update_policy	false
 

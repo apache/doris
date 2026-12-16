@@ -715,6 +715,10 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                 throw CallStatus.UNIMPLEMENTED.withDescription("Flight SQL transactions are not supported")
                         .toRuntimeException();
             }
+            if (command.getQuery().isEmpty()) {
+                throw CallStatus.INVALID_ARGUMENT.withDescription("Statement update SQL cannot be empty")
+                        .toRuntimeException();
+            }
             ConnectContext ctx = flightSessionsManager.getConnectContext(context.peerIdentity());
             FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
             long count = adapter.callCommand(ctx, () -> {

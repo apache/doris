@@ -183,10 +183,10 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
             return true;
         }
         // These commands can submit a job or mutate data before returning rows without declaring
-        // their schema. Reject them before the side effect. Synchronous ANALYZE only returns OK.
+        // their schema. Reject them before the side effect.
         if (command instanceof CopyIntoCommand || command instanceof ExecuteActionCommand
                 || command instanceof WarmUpClusterCommand || command instanceof WarmupSelectCommand
-                || (command instanceof AnalyzeCommand analyze && !analyze.isSync())) {
+                || (command instanceof AnalyzeCommand analyze && analyze.mayReturnJobId())) {
             return true;
         }
         ResultSetMetaData metadata = command.getResultSetMetaData();
