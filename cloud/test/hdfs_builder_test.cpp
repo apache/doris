@@ -18,15 +18,40 @@
 #include <gen_cpp/cloud.pb.h>
 #include <gtest/gtest.h>
 
+#ifdef USE_HADOOP_HDFS
+#include <hadoop_hdfs_3_4/hdfs.h>
+#else
+#include <hdfs/hdfs.h>
+#endif
+
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common/config.h"
 #include "cpp/sync_point.h"
-// The builder is local to this translation unit. Exercise its native option emission
-// without the identity setters and connect call, which would start a JVM and require a KDC.
+
+namespace {
+
+void set_hdfs_identity_without_jni(hdfsBuilder*, const char*) {}
+
+} // namespace
+
+// The builder is local to this translation unit. Stub only JNI identity setters so
+// init() still derives authentication from credentials without starting a JVM.
+#define hdfsBuilderSetPrincipal set_hdfs_identity_without_jni
+#define hdfsBuilderSetUserName set_hdfs_identity_without_jni
+#ifdef USE_HADOOP_HDFS
+#define hdfsBuilderSetKerb5Conf set_hdfs_identity_without_jni
+#define hdfsBuilderSetKeyTabFile set_hdfs_identity_without_jni
+#endif
 #include "recycler/hdfs_accessor.cpp"
+#undef hdfsBuilderSetPrincipal
+#undef hdfsBuilderSetUserName
+#ifdef USE_HADOOP_HDFS
+#undef hdfsBuilderSetKerb5Conf
+#undef hdfsBuilderSetKeyTabFile
+#endif
 
 namespace doris::cloud {
 namespace {
@@ -92,12 +117,7 @@ TEST_P(CloudHdfsBuilderRenewalTest, ResolvesNativeRenewalOptions) {
 
     HDFSBuilder builder;
     ASSERT_EQ(builder.init_hdfs_builder(), 0);
-    builder.set_hdfs_confs(conf, test_case.kerberos_login);
-    if (test_case.kerberos_login) {
-        ASSERT_EQ(builder.check_krb_params(conf.hdfs_kerberos_principal(),
-                                           conf.hdfs_kerberos_keytab()),
-                  0);
-    }
+    ASSERT_EQ(builder.init(conf), 0);
 
     std::vector<std::string> renewal_values;
     std::vector<std::string> ticket_cache_values;
