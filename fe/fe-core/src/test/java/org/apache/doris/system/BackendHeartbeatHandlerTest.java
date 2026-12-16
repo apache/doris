@@ -168,14 +168,14 @@ class BackendHeartbeatHandlerTest {
         // The BE Pod was recreated: DNS already has its new IP, DNSCache still the old one.
         AtomicReference<String> resolvedIp = new AtomicReference<>(OLD_IP);
         Mockito.when(dnsCache.get(HOST)).thenAnswer(invocation -> resolvedIp.get());
-        Mockito.when(dnsCache.refreshNow(HOST)).thenAnswer(invocation -> {
+        Mockito.doAnswer(invocation -> {
             resolvedIp.set(NEW_IP);
-            return NEW_IP;
-        });
+            return null;
+        }).when(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
         backend.setAlive(false);
         Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
         InOrder inOrder = Mockito.inOrder(dnsCache, pool);
-        inOrder.verify(dnsCache).refreshNow(HOST);
+        inOrder.verify(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
         inOrder.verify(pool).borrowObject(new TNetworkAddress(NEW_IP, 9050), HOST);
         Mockito.verify(pool, Mockito.never()).borrowObject(new TNetworkAddress(OLD_IP, 9050), HOST);
     }
@@ -184,17 +184,17 @@ class BackendHeartbeatHandlerTest {
     void testFailedPingLooksTheBackendUpBeforeRetrying() throws Exception {
         AtomicReference<String> resolvedIp = new AtomicReference<>(OLD_IP);
         Mockito.when(dnsCache.get(HOST)).thenAnswer(invocation -> resolvedIp.get());
-        Mockito.when(dnsCache.refreshNow(HOST)).thenAnswer(invocation -> {
+        Mockito.doAnswer(invocation -> {
             resolvedIp.set(NEW_IP);
-            return NEW_IP;
-        });
+            return null;
+        }).when(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
         Mockito.when(client.heartbeat(Mockito.any())).thenThrow(new TException("connect timed out"))
                 .thenReturn(success(123L));
         backend.setAlive(true);
         Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
         InOrder inOrder = Mockito.inOrder(dnsCache, pool);
         inOrder.verify(pool).borrowObject(new TNetworkAddress(OLD_IP, 9050), HOST);
-        inOrder.verify(dnsCache).refreshNow(HOST);
+        inOrder.verify(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
         inOrder.verify(pool).borrowObject(new TNetworkAddress(NEW_IP, 9050), HOST);
     }
 
@@ -202,7 +202,7 @@ class BackendHeartbeatHandlerTest {
     void testHealthyBackendIsNotLookedUpAgain() throws Exception {
         backend.setAlive(true);
         Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
-        Mockito.verify(dnsCache, Mockito.never()).refreshNow(Mockito.anyString());
+        Mockito.verify(dnsCache, Mockito.never()).refreshAndWait(Mockito.anyString(), Mockito.anyLong());
     }
 
     @Test

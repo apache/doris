@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -441,8 +442,11 @@ public class DNSCacheTest {
         Assertions.assertEquals(Collections.singletonList("be-0.be.test 10.0.0.1 10.0.0.2"), changes);
     }
 
+    /**
+     * A heartbeat shares the queued lookup of its host and waits for it at most its bound; the lookup still runs.
+     */
     @Test
-    public void testQueuedRefreshIsCoalescedAndRateLimitedAtExecution() throws Exception {
+    public void testQueuedLookupIsSharedAndWaitedForAtMostTheBound() throws Exception {
         String host = "be-0.be.test";
         ScheduledThreadPoolExecutor executor = Mockito.mock(ScheduledThreadPoolExecutor.class);
         try (MockedStatic<ThreadPoolManager> pools = Mockito.mockStatic(ThreadPoolManager.class)) {
@@ -450,14 +454,97 @@ public class DNSCacheTest {
                     .thenReturn(executor);
             DNSCache cache = new DNSCache();
             netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(host, 0)).thenReturn("10.0.0.2");
-            cache.refreshAsync(host);
-            cache.refreshAsync(host);
+            CompletableFuture<Void> lookup = cache.refreshAsync(host);
+            Assertions.assertSame(lookup, cache.refreshAsync(host));
             ArgumentCaptor<Runnable> queued = ArgumentCaptor.forClass(Runnable.class);
             Mockito.verify(executor).execute(queued.capture());
-            // A heartbeat can refresh immediately even if the worker is busy with a different host.
-            Assertions.assertEquals("10.0.0.2", cache.refreshNow(host));
+
+            // The worker is busy with other hosts: the heartbeat gives up after its wait, without a lookup of its own.
+            long start = System.nanoTime();
+            cache.refreshAndWait(host, 50);
+            Assertions.assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(50));
+            Assertions.assertFalse(lookup.isDone());
+            Mockito.verify(executor, Mockito.times(1)).execute(Mockito.any());
+            netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(host, 0), Mockito.never());
+
             queued.getValue().run();
-            netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(host, 0), Mockito.times(1));
+            Assertions.assertTrue(lookup.isDone());
+            Assertions.assertEquals("10.0.0.2", cache.get(host));
+            // A finished lookup is unlisted, so the next request queues a new one.
+            Assertions.assertNotSame(lookup, cache.refreshAsync(host));
+            Mockito.verify(executor, Mockito.times(2)).execute(Mockito.any());
+        }
+    }
+
+    /**
+     * A resolver that answers at once gives the heartbeat the new IP within the same call.
+     */
+    @Test
+    public void testRefreshAndWaitReturnsOnceTheLookupIsDone() throws Exception {
+        String host = "be-0.be.test";
+        ScheduledThreadPoolExecutor executor = Mockito.mock(ScheduledThreadPoolExecutor.class);
+        Mockito.doAnswer(invocation -> {
+            ((Runnable) invocation.getArgument(0)).run();
+            return null;
+        }).when(executor).execute(Mockito.any());
+        try (MockedStatic<ThreadPoolManager> pools = Mockito.mockStatic(ThreadPoolManager.class)) {
+            pools.when(() -> ThreadPoolManager.newDaemonScheduledThreadPool(1, "dns_cache_pool", true))
+                    .thenReturn(executor);
+            DNSCache cache = new DNSCache();
+            netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(host, 0)).thenReturn("10.0.0.1", "10.0.0.2");
+            Assertions.assertEquals("10.0.0.1", cache.get(host));
+            long start = System.nanoTime();
+            cache.refreshAndWait(host, 60_000);
+            Assertions.assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(30));
+            Assertions.assertEquals("10.0.0.2", cache.get(host));
+        }
+    }
+
+    /**
+     * Another lookup holds the host's lock, as a periodic refresh does while the resolver hangs. The heartbeat's wait
+     * still ends at its bound, and its lookup completes once the lock is free.
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testRefreshAndWaitIsBoundedWhileTheHostIsLocked() throws Exception {
+        // The lookup runs on the cache's own thread, which the static mock of this thread does not reach: use real DNS.
+        netUtilsMockedStatic.close();
+        netUtilsMockedStatic = null;
+        DNSCache realDnsCache = new DNSCache();
+        String host = "localhost";
+        String realIp = realDnsCache.get(host);
+        Field field = DNSCache.class.getDeclaredField("updateLocks");
+        field.setAccessible(true);
+        Object hostLock = ((Map<String, Object>) field.get(realDnsCache)).get(host);
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            synchronized (hostLock) {
+                locked.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        holder.start();
+        try {
+            Assertions.assertTrue(locked.await(30, TimeUnit.SECONDS));
+            long start = System.nanoTime();
+            realDnsCache.refreshAndWait(host, 100);
+            long waited = System.nanoTime() - start;
+            Assertions.assertTrue(waited >= TimeUnit.MILLISECONDS.toNanos(100));
+            // Waiting for the lock would have taken until the holder gives up, 30 seconds.
+            Assertions.assertTrue(waited < TimeUnit.SECONDS.toNanos(10), "waited " + waited + " ns");
+            CompletableFuture<Void> lookup = realDnsCache.refreshAsync(host);
+            Assertions.assertFalse(lookup.isDone());
+            release.countDown();
+            lookup.get(30, TimeUnit.SECONDS);
+            Assertions.assertEquals(realIp, realDnsCache.get(host));
+        } finally {
+            release.countDown();
+            holder.join(30_000);
         }
     }
 

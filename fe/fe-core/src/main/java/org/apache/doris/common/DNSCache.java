@@ -19,6 +19,7 @@ package org.apache.doris.common;
 
 import org.apache.doris.common.util.NetUtils;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -30,18 +31,21 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * DNSCache is a class that caches DNS lookups and periodically refreshes them.
  * It uses a ConcurrentHashMap to store the hostname to IP address mappings and a ScheduledExecutorService
  * to periodically refresh these mappings.
  *
- * <p>Callers that see a host stop answering can also ask for a lookup right away (refreshNow / refreshAsync):
+ * <p>Callers that see a host stop answering can also ask for a lookup right away (refreshAsync, or refreshAndWait
+ * with a bounded wait):
  * a BE Pod recreated in Kubernetes keeps its host name but gets a new IP, and the periodic refresh would leave
  * every connection dialing the old IP for up to a minute.
  *
@@ -71,7 +75,8 @@ public class DNSCache {
     private final ConcurrentHashMap<String, Long> lastOnDemandRefreshNanos = new ConcurrentHashMap<>();
     // hostname -> lock that orders the lookups and cache updates of that host
     private final ConcurrentHashMap<String, Object> updateLocks = new ConcurrentHashMap<>();
-    private final Set<String> pendingRefreshes = ConcurrentHashMap.newKeySet();
+    // hostname -> its queued or running on-demand lookup, which later requests share instead of queuing another
+    private final ConcurrentHashMap<String, CompletableFuture<Void>> pendingRefreshes = new ConcurrentHashMap<>();
     private final List<AddressChangeListener> listeners = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService executor = ThreadPoolManager.newDaemonScheduledThreadPool(1,
             "dns_cache_pool", true);
@@ -110,27 +115,57 @@ public class DNSCache {
     }
 
     /**
-     * Look the hostname up now instead of waiting for the periodic refresh, and return the cached IP afterwards.
-     * A failed lookup keeps the cached IP, as the periodic refresh does. At most one on-demand lookup of a host
-     * runs per {@link #MIN_ON_DEMAND_REFRESH_INTERVAL_MS}; other calls in that window just return the cached IP.
-     * The lookup blocks the caller, so RPC paths use {@link #refreshAsync(String)}.
+     * Look the hostname up on the calling thread, then return the cached IP. A failed lookup keeps the cached IP, as
+     * the periodic refresh does, and at most one on-demand lookup of a host runs per
+     * {@link #MIN_ON_DEMAND_REFRESH_INTERVAL_MS}. Tests use it so that their static mocks apply; production callers
+     * use {@link #refreshAsync(String)} or {@link #refreshAndWait(String, long)}, which never block on the resolver.
      */
-    public String refreshNow(String hostname) {
+    @VisibleForTesting
+    String refreshNow(String hostname) {
         update(hostname, true);
         return get(hostname);
     }
 
-    /** Same as {@link #refreshNow(String)}, but the lookup runs on the cache's own thread. */
-    public void refreshAsync(String hostname) {
-        // Keep one job per host, including while the resolver is blocked.
-        if (pendingRefreshes.add(hostname)) {
-            executor.execute(() -> {
-                try {
-                    update(hostname, true);
-                } finally {
-                    pendingRefreshes.remove(hostname);
-                }
-            });
+    /**
+     * Look the hostname up on the cache's own thread instead of waiting for the periodic refresh, and return at once.
+     * While a lookup of the host is queued or running, later calls share it. A failed lookup keeps the cached IP, and
+     * at most one on-demand lookup of a host runs per {@link #MIN_ON_DEMAND_REFRESH_INTERVAL_MS}.
+     *
+     * @return the lookup, completed once the cache holds its result
+     */
+    public CompletableFuture<Void> refreshAsync(String hostname) {
+        CompletableFuture<Void> lookup = new CompletableFuture<>();
+        CompletableFuture<Void> pending = pendingRefreshes.putIfAbsent(hostname, lookup);
+        if (pending != null) {
+            return pending;
+        }
+        executor.execute(() -> {
+            try {
+                update(hostname, true);
+            } finally {
+                // Unlist the lookup before completing it, so that a caller woken by it can queue a new one.
+                pendingRefreshes.remove(hostname, lookup);
+                lookup.complete(null);
+            }
+        });
+        return lookup;
+    }
+
+    /**
+     * {@link #refreshAsync(String)}, then wait for the lookup at most maxWaitMs. A heartbeat uses this: a resolver
+     * that does not answer, or another lookup holding the host's lock, must not hold the heartbeat round, which waits
+     * for every handler before journaling. When the wait times out the lookup goes on, and later calls see its result.
+     */
+    public void refreshAndWait(String hostname, long maxWaitMs) {
+        try {
+            refreshAsync(hostname).get(maxWaitMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            LOG.info("DNS lookup of {} did not finish within {} ms, keep using the cached IP", hostname, maxWaitMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            // refreshAsync() completes the lookup normally, also when update() throws.
+            throw new IllegalStateException(e);
         }
     }
 

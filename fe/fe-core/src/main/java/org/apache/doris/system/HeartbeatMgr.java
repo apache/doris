@@ -78,6 +78,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * For now, it will send heartbeat to all Frontends, Backends and Brokers
  */
 public class HeartbeatMgr extends MasterDaemon {
+    // How long a BE heartbeat waits for the DNS lookup it asks for. A resolver answers in milliseconds, and one that
+    // does not must not hold the round, which waits for every handler before journaling. The lookup goes on.
+    static final long BE_DNS_REFRESH_WAIT_MS = 1000;
+
     private static final Logger LOG = LogManager.getLogger(HeartbeatMgr.class);
 
     private final ExecutorService executor;
@@ -210,7 +214,8 @@ public class HeartbeatMgr extends MasterDaemon {
         for (Future<HeartbeatResponse> future : hbResponses) {
             boolean isChanged = false;
             try {
-                // the heartbeat rpc's timeout is 5 seconds, so we will not be blocked here very long.
+                // Heartbeat RPCs use heartbeat_interval_second as their socket timeout, and a BE handler waits for
+                // each of its DNS lookups at most BE_DNS_REFRESH_WAIT_MS.
                 HeartbeatResponse response = future.get();
                 if (response.getStatus() != HbStatus.OK) {
                     LOG.warn("get bad heartbeat response: {}", response);
@@ -379,7 +384,7 @@ public class HeartbeatMgr extends MasterDaemon {
 
         private void refreshAddress() {
             if (Config.enable_fqdn_mode && !FeConstants.runningUnitTest) {
-                Env.getCurrentEnv().getDnsCache().refreshNow(backend.getHost());
+                Env.getCurrentEnv().getDnsCache().refreshAndWait(backend.getHost(), BE_DNS_REFRESH_WAIT_MS);
             }
         }
 
