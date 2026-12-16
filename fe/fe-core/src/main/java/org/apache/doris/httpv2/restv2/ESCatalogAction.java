@@ -63,14 +63,7 @@ public class ESCatalogAction extends RestBaseController {
             return redirectToHttps(request);
         }
 
-        Map<String, Object> resultMap = Maps.newHashMap();
-        Env env = Env.getCurrentEnv();
-        String catalogName = request.getParameter(CATALOG);
-        String tableName = request.getParameter(TABLE);
-        if (Strings.isNullOrEmpty(catalogName)) {
-            throw new BadRequestException("catalog is required");
-        }
-        String indexPath = encodeIndexName(tableName);
+        // Read the raw DSL before getParameter() can consume a form-typed POST body.
         String body = null;
         if ("_search".equals(operation)) {
             try {
@@ -79,6 +72,14 @@ public class ESCatalogAction extends RestBaseController {
                 return ResponseEntityBuilder.okWithCommonError(e.getMessage());
             }
         }
+        Map<String, Object> resultMap = Maps.newHashMap();
+        Env env = Env.getCurrentEnv();
+        String catalogName = request.getParameter(CATALOG);
+        String tableName = request.getParameter(TABLE);
+        if (Strings.isNullOrEmpty(catalogName)) {
+            throw new BadRequestException("catalog is required");
+        }
+        String indexPath = encodeIndexName(tableName);
         CatalogIf catalog = env.getCatalogMgr().getCatalog(catalogName);
         if (!(catalog instanceof PluginDrivenExternalCatalog)
                 || !"es".equals(((PluginDrivenExternalCatalog) catalog).getType())) {

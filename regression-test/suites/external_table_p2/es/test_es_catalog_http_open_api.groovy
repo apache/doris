@@ -121,6 +121,8 @@ suite("test_es_catalog_http_open_api", "p2,external") {
                         assertEquals(0, deniedCode, deniedErr)
                         def denied = new groovy.json.JsonSlurper().parseText(deniedOut)
                         assertEquals(401, denied.code)
+                        assertEquals("Access denied; you need (at least one of) the Admin_priv"
+                                + " privilege(s) for this operation", denied.data)
                     }
                 }
             } finally {

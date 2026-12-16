@@ -33,8 +33,14 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 
 import com.sun.net.httpserver.HttpServer;
+import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
+import org.eclipse.jetty.ee11.servlet.ServletHolder;
+import org.eclipse.jetty.http.HttpTester;
+import org.eclipse.jetty.server.LocalConnector;
+import org.eclipse.jetty.server.Server;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +54,7 @@ import org.mockito.Mockito;
 import org.springframework.http.ResponseEntity;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.StringReader;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -148,7 +155,9 @@ class ESCatalogActionTest {
         Mockito.when(accessManager.checkTblPriv(Mockito.any(UserIdentity.class), Mockito.eq("es_prod"),
                 Mockito.eq("default_db"), Mockito.eq("orders"), Mockito.eq(PrivPredicate.SELECT))).thenReturn(true);
 
-        Assertions.assertThrows(UnauthorizedException.class, () -> invoke(search));
+        UnauthorizedException denied = Assertions.assertThrows(UnauthorizedException.class, () -> invoke(search));
+        Assertions.assertEquals("Access denied; you need (at least one of) the Admin_priv"
+                + " privilege(s) for this operation", denied.getMessage());
         Mockito.verify(accessManager).checkGlobalPriv(Mockito.argThat((ConnectContext ctx) ->
                 "alice".equals(ctx.getCurrentUserIdentity().getQualifiedUser())
                         && "127.0.0.1".equals(ctx.getRemoteIP())), Mockito.eq(PrivPredicate.ADMIN));
@@ -160,12 +169,11 @@ class ESCatalogActionTest {
 
     @ParameterizedTest
     @NullAndEmptySource
-    void rejectsMissingCatalogBeforeReadingBody(String catalogName) throws Exception {
+    void rejectsMissingCatalogBeforeInitializingCatalog(String catalogName) throws Exception {
         Mockito.when(request.getParameter("catalog")).thenReturn(catalogName);
         for (boolean search : List.of(false, true)) {
             Assertions.assertThrows(BadRequestException.class, () -> invoke(search));
         }
-        Mockito.verify(request, Mockito.never()).getReader();
         Mockito.verify(catalog, Mockito.never()).makeSureInitialized();
         Assertions.assertTrue(upstreamRequests.isEmpty());
     }
@@ -217,6 +225,48 @@ class ESCatalogActionTest {
                 .encodeToString("elastic:catalog-secret".getBytes(StandardCharsets.UTF_8));
         Assertions.assertEquals(List.of("GET /" + encodedIndex + "/_mapping " + credentials + " ",
                 "POST /" + encodedIndex + "/_search " + credentials + " " + QUERY), upstreamRequests);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application/json", "application/x-www-form-urlencoded"})
+    void preservesSearchFilterBeforeServletParameterParsing(String contentType) throws Exception {
+        Env env = Env.getCurrentEnv();
+        Server servletServer = new Server();
+        LocalConnector connector = new LocalConnector(servletServer);
+        servletServer.addConnector(connector);
+        ServletContextHandler handler = new ServletContextHandler();
+        handler.setContextPath("/");
+        handler.addServlet(new ServletHolder(new HttpServlet() {
+            @Override
+            protected void doPost(HttpServletRequest servletRequest, HttpServletResponse servletResponse)
+                    throws IOException {
+                // Static mocks and the request context belong to the servlet worker thread.
+                try (MockedStatic<Env> workerEnvironments = Mockito.mockStatic(Env.class)) {
+                    workerEnvironments.when(Env::getCurrentEnv).thenReturn(env);
+                    assertSuccess(action.search(servletRequest, servletResponse));
+                } finally {
+                    ConnectContext.remove();
+                }
+            }
+        }), "/search");
+        servletServer.setHandler(handler);
+        String filter = "{\"query\":{\"term\":{\"id\":123}}}";
+        String authorization = request.getHeader("Authorization");
+        try {
+            servletServer.start();
+            String rawRequest = "POST /search?catalog=es_prod&table=orders HTTP/1.1\r\n"
+                    + "Host: localhost\r\nAuthorization: " + authorization + "\r\n"
+                    + "Content-Type: " + contentType + "\r\n"
+                    + "Content-Length: " + filter.getBytes(StandardCharsets.UTF_8).length + "\r\n"
+                    + "Connection: close\r\n\r\n" + filter;
+            Assertions.assertEquals(200, HttpTester.parseResponse(connector.getResponse(rawRequest)).getStatus());
+            String credentials = "Basic " + Base64.getEncoder()
+                    .encodeToString("elastic:catalog-secret".getBytes(StandardCharsets.UTF_8));
+            Assertions.assertEquals(List.of("POST /orders/_search " + credentials + " " + filter),
+                    upstreamRequests);
+        } finally {
+            servletServer.stop();
+        }
     }
 
     private Object invoke(boolean search) throws Exception {
