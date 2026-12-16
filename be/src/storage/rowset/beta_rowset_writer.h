@@ -257,7 +257,7 @@ protected:
     std::vector<uint32_t> _segment_num_rows;
     std::vector<std::pair<int64_t, std::string>> _vertical_desc_fingerprints;
 
-    // Bounds from linked rowsets or the key group of a vertical writer.
+    // for unique key table with merge-on-write
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
     std::optional<bool> _segments_key_bounds_truncated;
     bool _segments_key_bounds_aggregated = false;

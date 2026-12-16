@@ -1135,8 +1135,13 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
         if (!overlapping && _context.tablet_schema->cluster_key_uids().empty()) {
             rowset_meta->set_segments_overlap(NONOVERLAPPING);
         } else if (overlapping && _rowset_meta->is_changelog()) {
-            // A forced segment boundary in a horizontal changelog merge can split a
-            // user key. Override the compaction default so MIN_DELTA reads merge it.
+            // A changelog horizontal merge output can hold the same user key in more than
+            // one output segment (a forced segment boundary splits a key range), so the
+            // segments genuinely overlap. The compaction ctx default is NONOVERLAPPING for
+            // the non-quick-merge path, and the branch above only ever downgrades, so upgrade
+            // here. Otherwise RowsetMeta::is_segments_overlapping() and
+            // BetaRowsetReader::is_merge_iterator() would pick a segment union instead of a
+            // merge and break downstream MIN_DELTA reads.
             rowset_meta->set_segments_overlap(OVERLAPPING);
         }
     }
