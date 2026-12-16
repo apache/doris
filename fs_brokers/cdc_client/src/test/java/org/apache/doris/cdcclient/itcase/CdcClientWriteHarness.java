@@ -216,8 +216,10 @@ final class CdcClientWriteHarness implements AutoCloseable {
         return this;
     }
 
-    CdcClientWriteHarness withBinlogOptions(int eventParserThreads, boolean parseOnlyIncludedTables) {
+    CdcClientWriteHarness withBinlogOptions(
+            int eventParserThreads, int queueCapacity, boolean parseOnlyIncludedTables) {
         config.put(DataSourceConfigKeys.EVENT_PARSER_THREADS, Integer.toString(eventParserThreads));
+        config.put(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY, Integer.toString(queueCapacity));
         config.put(
                 DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES,
                 Boolean.toString(parseOnlyIncludedTables));

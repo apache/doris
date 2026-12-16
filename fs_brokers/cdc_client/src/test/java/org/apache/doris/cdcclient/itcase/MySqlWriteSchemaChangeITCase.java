@@ -27,7 +27,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -87,8 +88,9 @@ class MySqlWriteSchemaChangeITCase {
         }
     }
 
-    @Test
-    void replaysOldBinlogWithOldSchemaAfterCommitOffsetFailure() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 4})
+    void replaysOldBinlogWithOldSchemaAfterCommitOffsetFailure(int threads) throws Exception {
         try (MockDorisServer mock = new MockDorisServer();
                 CdcClientWriteHarness harness =
                         CdcClientWriteHarness.mysql(
@@ -103,6 +105,9 @@ class MySqlWriteSchemaChangeITCase {
                                 "doris_target_db",
                                 mock)) {
 
+            if (threads > 1) {
+                harness.withBinlogOptions(threads, 2, true);
+            }
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             harness.writeSnapshot(splits);
             harness.enterBinlog(splits);
@@ -113,27 +118,35 @@ class MySqlWriteSchemaChangeITCase {
 
             try (Connection conn = rootConnection(database);
                     Statement st = conn.createStatement()) {
+                st.execute("UPDATE t_user SET name=CONCAT(name, '_v2') ORDER BY id");
                 st.execute("ALTER TABLE t_user ADD COLUMN city VARCHAR(50)");
                 st.execute("INSERT INTO t_user (id, name, city) VALUES (3, 'carol', 'beijing')");
             }
 
+            int snapshotRows = mock.loadedRecords().size();
             mock.failCommitOffset();
             assertThatThrownBy(() -> harness.continueBinlog(1, Duration.ofSeconds(90)))
                     .isInstanceOf(Exception.class);
             assertThat(mock.failedCommitOffsetCount()).isPositive();
+            assertThat(mock.loadedRecords()).hasSizeGreaterThan(snapshotRows);
             assertThat(harness.committedOffset()).isEqualTo(committedOffsetBeforeSchemaChange);
             assertThat(harness.committedTableSchemas()).isEqualTo(tableSchemasBeforeSchemaChange);
 
             mock.allowCommitOffset();
             harness.rebuildReaderOnNextWrite();
-            List<String> retriedRecords = harness.continueBinlog(1, Duration.ofSeconds(90));
+            List<String> retriedRecords = harness.continueBinlog(3, Duration.ofSeconds(90));
 
             assertThat(mock.executedDdls()).hasSize(2);
             assertThat(mock.executedDdls().get(0)).contains("ADD COLUMN").contains("city");
             assertThat(mock.executedDdls().get(1)).contains("ADD COLUMN").contains("city");
             assertThat(mock.ddlResponses().get(1)).contains("Can not add column which already exists");
-            assertThat(retriedRecords).isNotEmpty();
-            JsonNode row = MAPPER.readTree(retriedRecords.get(retriedRecords.size() - 1));
+            assertThat(retriedRecords).hasSize(3);
+            for (int i = 0; i < 2; i++) {
+                JsonNode update = MAPPER.readTree(retriedRecords.get(i));
+                assertThat(update.get("id").asInt()).isEqualTo(i + 1);
+                assertThat(update.get("name").asText()).isEqualTo(i == 0 ? "alice_v2" : "bob_v2");
+            }
+            JsonNode row = MAPPER.readTree(retriedRecords.get(2));
             assertThat(row.get("id").asInt()).isEqualTo(3);
             assertThat(row.get("city").asText()).isEqualTo("beijing");
             assertThat(harness.committedOffset()).isNotEqualTo(committedOffsetBeforeSchemaChange);
