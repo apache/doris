@@ -130,25 +130,28 @@ public class CreateMTMVCommand extends Command implements ForwardWithSync {
     }
 
     /**
-     * Creates a stream for a single base table of an IVM MTMV.
-     * Drops any existing stream first, then creates a fresh one.
+     * Creates a stream for a single base table of an IVM MTMV if one is not already usable.
+     * Drops any stale/unusable stream first, then creates a fresh one.
      *
      * @param ctx connection context
      * @param mvDb database containing the MTMV
      * @param mtmv the MTMV
      * @param baseTable the base table to create stream for
+     * @return {@code true} if a new stream was created under the DB write lock,
+     *         {@code false} if an existing usable stream was kept
      */
-    public static void createTableStream(ConnectContext ctx, Database mvDb, MTMV mtmv, TableIf baseTable)
+    public static boolean createTableStream(ConnectContext ctx, Database mvDb, MTMV mtmv, TableIf baseTable)
             throws UserException {
-        createTableStream(ctx, mvDb, mtmv, baseTable, null);
+        return createTableStream(ctx, mvDb, mtmv, baseTable, null);
     }
 
     /**
      * Creates a stream and records its name for CREATE MTMV rollback.
      *
      * @param createdStreamNames output list to collect created stream names (for rollback)
+     * @return {@code true} if a new stream was created, {@code false} if an existing usable stream was kept
      */
-    private static void createTableStream(ConnectContext ctx, Database mvDb, MTMV mtmv, TableIf baseTable,
+    private static boolean createTableStream(ConnectContext ctx, Database mvDb, MTMV mtmv, TableIf baseTable,
             List<String> createdStreamNames) throws UserException {
         String mvDbName = mvDb.getFullName();
         long mvId = mtmv.getId();
@@ -182,7 +185,7 @@ public class CreateMTMVCommand extends Command implements ForwardWithSync {
                     // but stale/disabled stream still falls through to the drop-recreate below.
                     LOG.info("IVM: stream {} for MTMV {} base table {} already usable, skip recreation",
                             streamName, mvId, baseTable.getName());
-                    return;
+                    return false;
                 }
                 Env.getCurrentInternalCatalog().dropTableWithoutCheck(
                         mvDb, (Table) oldStream, false, true /* forceDrop */);
@@ -203,6 +206,7 @@ public class CreateMTMVCommand extends Command implements ForwardWithSync {
             }
             LOG.info("IVM: auto-created stream {} for MTMV {} base table {}",
                     streamName, mvId, baseTable.getName());
+            return true;
         } finally {
             mvDb.writeUnlock();
         }

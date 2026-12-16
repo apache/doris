@@ -79,6 +79,10 @@ public class AlterMTMV implements Writable {
     // Base-table columns referenced by the applied owner data policies (empty when no policies or MIXED).
     @SerializedName("pcol")
     private Map<BaseTableInfo, Set<String>> materializedPolicyColumns;
+    // Records whether the MV has an established policy baseline at the time of this ADD_TASK journal entry.
+    // Null in journals written by older leaders that did not track policy baselines.
+    @SerializedName("mpb")
+    private Boolean hasMaterializedPolicyBaseline;
 
     public AlterMTMV(TableNameInfo mvName, MTMVRefreshInfo refreshInfo, MTMVAlterOpType opType) {
         this.mvName = Objects.requireNonNull(mvName, "require mvName object");
@@ -208,6 +212,14 @@ public class AlterMTMV implements Writable {
 
     public void setMaterializedPolicyColumns(Map<BaseTableInfo, Set<String>> materializedPolicyColumns) {
         this.materializedPolicyColumns = materializedPolicyColumns;
+    }
+
+    public Boolean getHasMaterializedPolicyBaseline() {
+        return hasMaterializedPolicyBaseline;
+    }
+
+    public void setHasMaterializedPolicyBaseline(Boolean hasMaterializedPolicyBaseline) {
+        this.hasMaterializedPolicyBaseline = hasMaterializedPolicyBaseline;
     }
 
     @Override
