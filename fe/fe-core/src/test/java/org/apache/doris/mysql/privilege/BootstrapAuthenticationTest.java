@@ -37,7 +37,9 @@ import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlPassword;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.Forward;
+import org.apache.doris.nereids.trees.plans.commands.info.AlterUserInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.PrivInfo;
@@ -331,6 +333,20 @@ class BootstrapAuthenticationTest {
         Assertions.assertEquals(UserIdentity.ADMIN, mv.getCurrentUserIdentity());
         Assertions.assertFalse(mv.isPasswordResetRequired());
         BootstrapPasswordGuard.check(mv, new NereidsParser().parseSingle("SELECT * FROM internal_mtmv_table"));
+    }
+
+    @Test
+    void testForwardedAlterUserSkipsBootstrapCleanupForUnrestrictedSession() {
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        AlterUserInfo alterUserInfo = Mockito.mock(AlterUserInfo.class);
+        Mockito.when(alterUserInfo.getUserIdent()).thenReturn(UserIdentity.ROOT);
+        context.setExecutor(executor);
+
+        // The follower skips bootstrap validation for an ordinary session.
+        new AlterUserCommand(alterUserInfo).afterForwardToMaster(context);
+
+        Assertions.assertFalse(context.isPasswordResetRequired());
+        Mockito.verifyNoInteractions(alterUserInfo);
     }
 
     @Test

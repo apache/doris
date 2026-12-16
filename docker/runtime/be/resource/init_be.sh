@@ -51,6 +51,16 @@ log_error() {
     exit 1
 }
 
+# MySQL reads the credentials from the option file without putting them on the command line.
+MYSQL_CLIENT_OPTIONS=(-uroot)
+if [[ -n "${DORIS_MYSQL_DEFAULTS_FILE:-}" ]]; then
+    if [[ ! -f "$DORIS_MYSQL_DEFAULTS_FILE" || ! -r "$DORIS_MYSQL_DEFAULTS_FILE" ]]; then
+        log_error "DORIS_MYSQL_DEFAULTS_FILE must name a readable MySQL option file"
+    fi
+    MYSQL_CLIENT_OPTIONS=("--defaults-file=$DORIS_MYSQL_DEFAULTS_FILE")
+fi
+readonly -a MYSQL_CLIENT_OPTIONS
+
 # Check whether it is a source file call
 is_sourced() {
     [ "${#FUNCNAME[@]}" -ge 2 ] && 
@@ -71,7 +81,7 @@ check_be_registered() {
     # First, ensure that the FE node is available
     local retry_count=0
     while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
-        if mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+        if mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
             -N -e "SHOW FRONTENDS" 2>/dev/null | grep -w "${MASTER_FE_IP}" &>/dev/null; then
             log_info "Master FE is ready"
             break
@@ -90,7 +100,7 @@ check_be_registered() {
 
     # Check if BE is registered
     local query_result
-    query_result=$(mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+    query_result=$(mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
         -N -e "SHOW BACKENDS" 2>/dev/null | grep -w "${CURRENT_BE_IP}" | grep -w "${CURRENT_BE_PORT}" )
     
     if [ -n "$query_result" ]; then
@@ -111,13 +121,13 @@ register_be() {
     # Try to register BE node
     local retry_count=0
     while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
-        if mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+        if mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
             -e "ALTER SYSTEM ADD BACKEND '${CURRENT_BE_IP}:${CURRENT_BE_PORT}'" 2>/dev/null; then
             
             # Wait for the BE node to become registered
             local check_count=0
             while [ $check_count -lt 30 ]; do
-                if mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+                if mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
                     -N -e "SHOW BACKENDS" 2>/dev/null | grep -w "${CURRENT_BE_IP}" | grep -w "${CURRENT_BE_PORT}" &>/dev/null; then
                     log_info "Successfully registered BE node"
                     return 0

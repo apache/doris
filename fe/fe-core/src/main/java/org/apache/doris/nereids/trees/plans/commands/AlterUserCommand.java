@@ -60,7 +60,7 @@ public class AlterUserCommand extends AlterCommand implements NeedAuditEncryptio
 
     @Override
     public void afterForwardToMaster(ConnectContext ctx) {
-        if (ctx.getExecutor().getProxyStatusCode() != 0) {
+        if (!ctx.isPasswordResetRequired() || ctx.getExecutor().getProxyStatusCode() != 0) {
             return;
         }
         byte[] password = alterUserInfo.getPassword();
