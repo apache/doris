@@ -86,6 +86,27 @@ class OutFileClauseFileTest {
     }
 
     @Test
+    void orcRejectsEmptyAndMalformedExplicitNames() {
+        for (String name : Arrays.asList("", "``", "`unclosed", "`bad`name`", "`closed`extra")) {
+            OutFileClause clause = new OutFileClause("hdfs://nn/export/schema_", "orc",
+                    Map.of("hadoop.username", "doris", "schema", name + ",int"));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> clause.analyze(Collections.singletonList(new SlotRef(Type.INT, true)),
+                            Collections.singletonList("amount"), true), name);
+            Assertions.assertEquals("Invalid ORC schema field name", error.getDetailMessage(), name);
+        }
+    }
+
+    @Test
+    void orcPreservesLiteralBackticksInExplicitNames() throws Exception {
+        OutFileClause clause = new OutFileClause("hdfs://nn/export/schema_", "orc",
+                Map.of("hadoop.username", "doris", "schema", "````,int;item`code,int"));
+        clause.analyze(Arrays.asList(new SlotRef(Type.INT, true), new SlotRef(Type.INT, true)),
+                Arrays.asList("amount", "code"), true);
+        Assertions.assertEquals("struct<````:int,`item``code`:int>", clause.toSinkOptions().getOrcSchema());
+    }
+
+    @Test
     void parquetRetainsOrdinaryNestedTypes() throws Exception {
         OutFileClause clause = new OutFileClause("hdfs://nn/export/ordinary_", "parquet",
                 Collections.singletonMap("hadoop.username", "doris"));

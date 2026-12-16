@@ -712,9 +712,14 @@ public class OutFileClause {
                     throw new AnalysisException(errorMsg);
                 }
             }
-            // Only the schema property can contain ORC syntax. SQL labels already contain literal names.
+            // Only explicit schema names use ORC syntax. Re-quoting malformed identifiers would
+            // silently turn their delimiters into literal backticks in the file.
             String name = fields[0];
-            if (QUOTED_ORC_NAME.matcher(name).matches()) {
+            boolean quoted = name.startsWith("`");
+            if (name.isEmpty() || (quoted && !QUOTED_ORC_NAME.matcher(name).matches())) {
+                throw new AnalysisException("Invalid ORC schema field name");
+            }
+            if (quoted) {
                 name = name.substring(1, name.length() - 1).replace("``", "`");
             }
             orcSchemas.add(Pair.of(name, fields[1]));
