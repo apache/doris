@@ -175,11 +175,9 @@ Status HudiHybridReader::prepare_split(const format::SplitReadOptions& options) 
     return _current_split_reader->prepare_split(options);
 }
 
-Status HudiHybridReader::build_physical_splits(const FileScanSplit& source_split,
-                                               std::vector<FileScanSplit>* splits,
-                                               bool* was_split) {
+Result<ScanSplitPlan> HudiHybridReader::build_physical_splits(const FileScanSplit& source_split) {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->build_physical_splits(source_split, splits, was_split);
+    return _current_split_reader->build_physical_splits(source_split);
 }
 
 Status HudiHybridReader::refresh_conjuncts(

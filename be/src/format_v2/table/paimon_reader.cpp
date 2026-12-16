@@ -400,11 +400,9 @@ Status PaimonHybridReader::prepare_split(const format::SplitReadOptions& options
     return _current_split_reader->prepare_split(native_options);
 }
 
-Status PaimonHybridReader::build_physical_splits(const FileScanSplit& source_split,
-                                                 std::vector<FileScanSplit>* splits,
-                                                 bool* was_split) {
+Result<ScanSplitPlan> PaimonHybridReader::build_physical_splits(const FileScanSplit& source_split) {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->build_physical_splits(source_split, splits, was_split);
+    return _current_split_reader->build_physical_splits(source_split);
 }
 
 Status PaimonHybridReader::refresh_conjuncts(

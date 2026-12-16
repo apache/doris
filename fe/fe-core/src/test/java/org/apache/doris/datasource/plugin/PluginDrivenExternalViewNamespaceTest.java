@@ -103,7 +103,7 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
                 (PluginDrivenExternalCatalog) store.getCatalog(), store);
         Mockito.doReturn(true).when(inner).isView();
         Mockito.doReturn(ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, STORE, "inner_v",
-                new ConnectorViewDefinition("SELECT x FROM t", "hive", List.of()))).when(inner).getViewMetadata();
+                new ConnectorViewDefinition("SELECT x FROM t", "hive", List.of()))).when(inner).getViewMetadata(true);
         tables.put(List.of(CATALOG, STORE, "inner_v"), inner);
 
         List<LogicalFileScan> scans = checker.analyze().getPlan().collectToList(LogicalFileScan.class::isInstance);
@@ -173,7 +173,7 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
         PluginDrivenMvccExternalTable view = relation(10003L, "v", catalog, store);
         Mockito.doReturn(true).when(view).isView();
         Mockito.doReturn(ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, STORE, "v", definition))
-                .when(view).getViewMetadata();
+                .when(view).getViewMetadata(Mockito.anyBoolean());
         PlanChecker checker = PlanChecker.from(connectContext).parse("SELECT x FROM " + CATALOG + "." + STORE + ".v");
         Map<List<String>, TableIf> tables = checker.getCascadesContext().getStatementContext().getTables();
         tables.put(ImmutableList.of(CATALOG, STORE, "v"), view);

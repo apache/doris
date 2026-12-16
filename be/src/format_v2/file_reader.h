@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,6 +63,9 @@ struct PhysicalFileSplit {
     int64_t format_split_id = -1;
     int64_t format_split_id_end = -1;
 };
+
+// No plan keeps the original range. An empty plan means no physical units survived pruning.
+using PhysicalSplitPlan = std::optional<std::vector<PhysicalFileSplit>>;
 
 struct FileColumnReadBinding {
     std::vector<LocalColumnId> path;
@@ -414,16 +418,8 @@ public:
     // Initialize file reader and parse file metadata.
     virtual Status init(RuntimeState* state);
 
-    // Optionally refine the prepared file range into format-specific physical children after
-    // metadata initialization. The default keeps non-columnar formats on their original range.
-    virtual Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                         bool* was_split) const {
-        DORIS_CHECK(splits != nullptr);
-        DORIS_CHECK(was_split != nullptr);
-        splits->clear();
-        *was_split = false;
-        return Status::OK();
-    }
+    // Formats without physical split support keep the prepared range.
+    virtual Result<PhysicalSplitPlan> build_physical_splits() const { return std::nullopt; }
 
     // Set the maximum row count for the next physical read batch. Readers that do not batch by
     // rows may ignore it.

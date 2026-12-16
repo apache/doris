@@ -652,13 +652,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     @Override
     public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
         if (!viewDialectMode) {
-            HmsTableInfo tableInfo = hmsClient.getTable(dbName, viewName);
-            String sql = HmsViewText.resolveViewText(tableInfo);
-            if (sql == null) {
-                throw new DorisConnectorException(
-                        "Hive view " + dbName + "." + viewName + " has no view definition text");
-            }
-            return new ConnectorViewDefinition(sql, HIVE_VIEW_DIALECT, buildColumns(tableInfo));
+            return readHiveViewDefinition(hmsClient.getTable(dbName, viewName));
         }
         HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
         return switch (relation.getRelationKind()) {

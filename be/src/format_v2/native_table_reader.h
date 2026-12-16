@@ -143,8 +143,7 @@ public:
 
     // Refine a prepared source using physical reader capabilities. A planning reader is closed
     // on failure; when refinement is unavailable, the original split remains readable.
-    Status build_physical_splits(const FileScanSplit& source_split,
-                                 std::vector<FileScanSplit>* splits, bool* was_split) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
 
     // Close any partially opened physical reader and discard the active task and incomplete
     // cache state, so a subsequent prepare_split() cannot reuse the failed split.

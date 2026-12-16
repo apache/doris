@@ -84,7 +84,7 @@ public:
         return _current_split_uses_aggregate_pushdown;
     }
     // Default to no refinement without I/O. Native implementations or wrappers can override it.
-    Status build_physical_splits(const FileScanSplit&, std::vector<FileScanSplit>*, bool*) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
     // Reset shared split flags/count state only; derived implementations release their resources.
     Status abort_split() override;
     // Apply the shared abort reset only. This cannot close a JNI/Arrow/native resource it does not own.

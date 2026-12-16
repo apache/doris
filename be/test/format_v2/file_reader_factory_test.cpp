@@ -92,9 +92,17 @@ TEST(FileReaderFactoryTest, EncryptionAndUnsupportedFormatsFailBeforeIo) {
     EXPECT_FALSE(
             FileReaderFactory::create(FileFormat::JNI, resource, {}, {}, {}, {}, &reader).ok());
     EXPECT_EQ(reader, nullptr);
-    EXPECT_TRUE(FileReaderFactory::capabilities(FileFormat::PARQUET).physical_splits);
-    EXPECT_TRUE(FileReaderFactory::capabilities(FileFormat::ORC).physical_splits);
-    EXPECT_FALSE(FileReaderFactory::capabilities(FileFormat::AVRO).physical_splits);
+}
+
+TEST(FileReaderFactoryTest, OnlyParquetAndOrcSupportPhysicalSplits) {
+    EXPECT_TRUE(FileReaderFactory::supports_physical_splits(FileFormat::PARQUET));
+    EXPECT_TRUE(FileReaderFactory::supports_physical_splits(FileFormat::ORC));
+    for (const auto format : {FileFormat::AVRO, FileFormat::CSV, FileFormat::JSON, FileFormat::TEXT,
+                              FileFormat::JNI, FileFormat::ARROW, FileFormat::WAL,
+                              FileFormat::ES_HTTP, FileFormat::MONGODB, FileFormat::LANCE}) {
+        EXPECT_FALSE(FileReaderFactory::supports_physical_splits(format))
+                << static_cast<int>(format);
+    }
 }
 
 TEST(FileLocalReadBindingTest, MapperUsesFieldIdentityBeforePhysicalTypeBinding) {

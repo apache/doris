@@ -5124,11 +5124,8 @@ TEST_F(NewOrcReaderTest, MetadataAggregatesKeepTablePlanningReader) {
         FileScanSplit source;
         source.range = options.current_range;
         source.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        ASSERT_TRUE(reader.build_physical_splits(source, &children, &was_split).ok());
-        EXPECT_FALSE(was_split);
-        EXPECT_TRUE(children.empty());
+        const auto plan = TEST_TRY(reader.build_physical_splits(source));
+        EXPECT_FALSE(plan.has_value());
         ASSERT_NE(reader._data_reader.reader, nullptr);
         ASSERT_TRUE(reader._metadata_aggregate_result.has_value());
         EXPECT_EQ(reader._metadata_aggregate_result->count, 400);
@@ -5187,10 +5184,9 @@ TEST_F(NewOrcReaderTest, PhysicalSplitPlanningReturnsOwnedStripes) {
     ASSERT_TRUE(reader->init(&state).ok());
     ASSERT_TRUE(reader->open(std::make_shared<format::FileScanRequest>()).ok());
 
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), layout.size());
     for (size_t stripe_id = 0; stripe_id < layout.size(); ++stripe_id) {
         EXPECT_EQ(splits[stripe_id].start_offset, cast_set<int64_t>(layout[stripe_id].offset));
@@ -5205,21 +5201,17 @@ TEST_F(NewOrcReaderTest, PhysicalSplitPlanningReturnsOwnedStripes) {
                                      cast_set<int64_t>(layout[1].length), nullptr, TEST_MTIME);
     ASSERT_TRUE(partial_reader->init(&state).ok());
     ASSERT_TRUE(partial_reader->open(std::make_shared<format::FileScanRequest>()).ok());
-    splits.clear();
-    was_split = false;
-    ASSERT_TRUE(partial_reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
-    ASSERT_EQ(splits.size(), 1);
-    EXPECT_EQ(splits[0].format_split_id, 1);
+    const auto partial_plan = TEST_TRY(partial_reader->build_physical_splits());
+    ASSERT_TRUE(partial_plan.has_value());
+    const auto& partial_splits = *partial_plan;
+    ASSERT_EQ(partial_splits.size(), 1);
+    EXPECT_EQ(partial_splits[0].format_split_id, 1);
 
     auto mutable_reader = create_reader_with_range(multi_stripe_file_path, 0, -1);
     ASSERT_TRUE(mutable_reader->init(&state).ok());
     ASSERT_TRUE(mutable_reader->open(std::make_shared<format::FileScanRequest>()).ok());
-    splits.clear();
-    was_split = true;
-    ASSERT_TRUE(mutable_reader->build_physical_splits(&splits, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(splits.empty());
+    const auto mutable_plan = TEST_TRY(mutable_reader->build_physical_splits());
+    EXPECT_FALSE(mutable_plan.has_value());
 }
 
 TEST_F(NewOrcReaderTest, PhysicalStripeChildrenReuseOnlyParentTailAndReadExactRows) {
@@ -5234,11 +5226,11 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenReuseOnlyParentTailAndReadExactRo
         auto reader = create_reader_with_range(multi_stripe_file_path, 0, -1, nullptr, TEST_MTIME);
         RETURN_IF_ERROR(reader->init(&state));
         RETURN_IF_ERROR(reader->open(std::make_shared<format::FileScanRequest>()));
-        bool was_split = false;
-        RETURN_IF_ERROR(reader->build_physical_splits(splits, &was_split));
-        if (!was_split) {
+        auto plan = DORIS_TRY(reader->build_physical_splits());
+        if (!plan) {
             return Status::InternalError("ORC reader did not refine the source split");
         }
+        *splits = std::move(*plan);
         return Status::OK();
     };
 
@@ -5358,12 +5350,9 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
                 FileScanSplit source;
                 source.range = options.current_range;
                 source.is_source_split = true;
-                std::vector<FileScanSplit> children;
-                bool was_split = false;
-                const auto split_status =
-                        source_reader.build_physical_splits(source, &children, &was_split);
-                ASSERT_TRUE(split_status.ok()) << split_status;
-                ASSERT_TRUE(was_split);
+                const auto plan = TEST_TRY(source_reader.build_physical_splits(source));
+                ASSERT_TRUE(plan.has_value());
+                const auto& children = *plan;
                 ASSERT_GT(children.size(), 1);
                 if (target == 1) {
                     ASSERT_EQ(children.size(), STRIPES);
@@ -5460,10 +5449,9 @@ TEST_F(NewOrcReaderTest, PhysicalChildrenBoundSdkSetupWithoutPredicates) {
         FileScanSplit source;
         source.range = options.current_range;
         source.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        ASSERT_TRUE(source_reader.build_physical_splits(source, &children, &was_split).ok());
-        ASSERT_TRUE(was_split);
+        const auto plan = TEST_TRY(source_reader.build_physical_splits(source));
+        ASSERT_TRUE(plan.has_value());
+        const auto& children = *plan;
         ASSERT_GT(children.size(), 1);
         // Children must retain parsed metadata even after their planning reader is closed.
         ASSERT_TRUE(source_reader.close().ok());
@@ -5658,10 +5646,8 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
             FileScanSplit source;
             source.range = options.current_range;
             source.is_source_split = true;
-            std::vector<FileScanSplit> children;
-            bool was_split = false;
-            ASSERT_TRUE(reader.build_physical_splits(source, &children, &was_split).ok());
-            EXPECT_FALSE(was_split);
+            const auto plan = TEST_TRY(reader.build_physical_splits(source));
+            EXPECT_FALSE(plan.has_value());
             EXPECT_EQ(reader._metadata_aggregate_result.has_value(), !include_nan);
             Block block = build_file_block({column});
             bool eos = false;
@@ -11498,10 +11484,9 @@ TEST_F(NewOrcReaderTest, SargConjunctReadsNonAdjacentStripeRangesAfterPruning) {
             VExprContext::create_shared(std::make_shared<NullableInt32LessThanExpr>(0, 500)));
     ASSERT_TRUE(reader->open(request).ok());
 
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), 2);
     EXPECT_EQ(splits[0].format_split_id, 0);
     EXPECT_EQ(splits[1].format_split_id, 2);
@@ -12135,10 +12120,9 @@ TEST_F(NewOrcReaderTest, PhysicalTimestampChildrenUseSharedRowPrefixes) {
     auto parent = create_reader_with_range(path, 0, -1, nullptr, 17);
     ASSERT_TRUE(parent->init(&state).ok());
     ASSERT_TRUE(parent->open(std::make_shared<format::FileScanRequest>()).ok());
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(parent->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(parent->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), STRIPES);
     const auto context = splits[0].file_context;
     ASSERT_TRUE(parent->close().ok());

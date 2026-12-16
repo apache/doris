@@ -2203,27 +2203,23 @@ Status OrcReader::_collect_selected_stripes(std::vector<uint64_t>* stripe_indice
     return Status::OK();
 }
 
-Status OrcReader::build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                        bool* was_split) const {
-    DORIS_CHECK(splits != nullptr);
-    DORIS_CHECK(was_split != nullptr);
-    splits->clear();
-    *was_split = false;
+Result<PhysicalSplitPlan> OrcReader::build_physical_splits() const {
     if (_state == nullptr || _state->reader == nullptr || _state->file_context == nullptr) {
-        return Status::Uninitialized("OrcReader is not open");
+        return ResultError(Status::Uninitialized("OrcReader is not open"));
     }
     if (!_state->file_context->has_stable_identity) {
         // Generated readers outlive the planning reader. Without a versioned identity, sharing a
         // serialized tail could pair stale stripe metadata with bytes from an overwritten object.
-        return Status::OK();
+        return std::nullopt;
     }
 
     std::vector<uint64_t> selected_stripes;
-    RETURN_IF_ERROR(_collect_selected_stripes(&selected_stripes));
-    splits->reserve(selected_stripes.size());
+    RETURN_IF_ERROR_RESULT(_collect_selected_stripes(&selected_stripes));
+    std::vector<PhysicalFileSplit> splits;
+    splits.reserve(selected_stripes.size());
     for (const auto stripe_id : selected_stripes) {
         if (stripe_id >= _state->file_context->stripes.size()) {
-            return Status::InternalError("Invalid ORC physical stripe {}", stripe_id);
+            return ResultError(Status::InternalError("Invalid ORC physical stripe {}", stripe_id));
         }
         const auto& stripe = _state->file_context->stripes[stripe_id];
         if (stripe_id > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -2235,18 +2231,16 @@ Status OrcReader::build_physical_splits(std::vector<PhysicalFileSplit>* splits,
                     static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
             // A malformed envelope must stay on the initialized reader, whose ORC validation is
             // authoritative and cannot accidentally publish an overlapping child range.
-            splits->clear();
-            return Status::OK();
+            return std::nullopt;
         }
         PhysicalFileSplit split;
         split.start_offset = static_cast<int64_t>(stripe.offset);
         split.size = static_cast<int64_t>(stripe.length);
         split.file_context = _state->file_context;
         split.format_split_id = static_cast<int64_t>(stripe_id);
-        splits->push_back(std::move(split));
+        splits.push_back(std::move(split));
     }
-    *was_split = true;
-    return Status::OK();
+    return splits;
 }
 
 void OrcReader::_apply_split_range() {

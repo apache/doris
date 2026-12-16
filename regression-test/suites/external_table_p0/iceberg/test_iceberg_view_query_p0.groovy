@@ -24,7 +24,7 @@ import groovy.json.JsonSlurper
 //   h: iceberg.hms.hive-view.enabled        (default false; Iceberg HMS catalogs only)
 //   c: iceberg.view.catalog-mapping.<name>  (default none)
 //   d: iceberg.view.compatible-dialects     (default spark; d1 sets it empty)
-// With every property at its default a view reads exactly as it did before the properties existed.
+// Both modes expose declared column names, even when the chosen SQL uses a different alias.
 suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,external_docker_iceberg") {
     def config = context.config.otherConfigs
     if (!"true".equalsIgnoreCase(config.get("enableIcebergTest"))) {
@@ -220,16 +220,21 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
     def restProbes = { String c, Map k ->
         String v = "${c}.${viewDb}"
         probe("${c}_standard", "SELECT * FROM ${v}.dialect_standard", null)
-        probe("${c}_declared_name", "SELECT declared_col FROM ${v}.dialect_standard",
-                k.m ? null : "Unknown column 'declared_col'")
+        String declared = "SELECT declared_col FROM ${v}.dialect_standard"
+        if (k.m) {
+            probe("${c}_declared_name", declared, null)
+        }
         probe("${c}_spark_only", "SELECT * FROM ${v}.dialect_spark_only",
                 k.m ? "no executable SQL representation" : null)
         probe("${c}_spark_only_desc", "DESC ${v}.dialect_spark_only", null)
         probe("${c}_drift", "SELECT * FROM ${v}.dialect_drift",
                 k.m ? "returns VARCHAR(5), which does not widen to its declared type INT" : null)
-        probe("${c}_nested", "SELECT * FROM ${c}.${nestedDb}.dialect_nested",
-                k.m ? null : "Unknown column 'declared_col'")
-        if (k.m) {
+        String nested = "SELECT * FROM ${c}.${nestedDb}.dialect_nested"
+        if (!k.m) {
+            quickTest("${c}_declared_name", declared, "SELECT * FROM ${v}.dialect_standard")
+            quickTest("${c}_nested", nested, declared)
+        } else {
+            probe("${c}_nested", nested, null)
             // Without dialect mode a view that reads itself still recurses as it always did, so it is not probed.
             probe("${c}_cycle", "SELECT * FROM ${v}.dialect_cycle", "Circular external view reference")
         }
