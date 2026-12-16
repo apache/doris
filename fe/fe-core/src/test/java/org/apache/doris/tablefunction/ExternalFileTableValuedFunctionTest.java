@@ -248,8 +248,6 @@ public class ExternalFileTableValuedFunctionTest {
         Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(env.getResourceMgr().getResource(resourceName).getCopiedProperties())
                 .thenReturn(Maps.newHashMap(resource));
-        Mockito.when(env.getAccessManager().checkResourcePriv(context, resourceName, PrivPredicate.USAGE))
-                .thenReturn(true);
 
         boolean previousRunningUnitTest = FeConstants.runningUnitTest;
         FeConstants.runningUnitTest = true;
@@ -267,6 +265,9 @@ public class ExternalFileTableValuedFunctionTest {
             Assertions.assertEquals("false", tvf.getBackendConnectProperties().get("fs.viewfs.mount.links.as.symlinks"));
             Assertions.assertEquals("warehouse", tvf.getBackendConnectProperties().get(selector));
             Assertions.assertEquals("hdfs://nn/warehouse", tvf.getBackendConnectProperties().get(mount));
+            // Building the view body must succeed. Direct access is checked by the planner.
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> tvf.checkAuth(context));
             Mockito.verify(env.getAccessManager()).checkResourcePriv(context, resourceName, PrivPredicate.USAGE);
         } finally {
             FeConstants.runningUnitTest = previousRunningUnitTest;

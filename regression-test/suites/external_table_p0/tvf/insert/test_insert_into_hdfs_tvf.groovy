@@ -491,6 +491,23 @@ suite("test_insert_into_hdfs_tvf", "p0,external") {
         ) ORDER BY c1;
     """
 
+    // Use the default ViewFS mount table for writes, then read the physical HDFS target.
+    sql """
+        INSERT INTO hdfs(
+            "file_path" = "viewfs:///warehouse/viewfs/data_",
+            "format" = "csv",
+            "hadoop.username" = "${hdfsUserName}",
+            "fs.viewfs.mounttable.default.link./warehouse" = "${defaultFS}${hdfsBasePath}",
+            "delete_existing_files" = "true"
+        ) SELECT 1;
+    """
+
+    order_qt_default_viewfs_mount """
+        SELECT * FROM hdfs(
+            ${hdfsReadProps("viewfs/*", "csv")}
+        ) ORDER BY c1;
+    """
+
     // ============ 23. Error: missing file_path ============
 
     test {

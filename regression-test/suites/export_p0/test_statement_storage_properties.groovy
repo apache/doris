@@ -30,8 +30,7 @@ suite("test_statement_storage_properties") {
             def cluster = (sql "SHOW CLUSTERS")[0][0]
             sql """GRANT USAGE_PRIV ON CLUSTER `${cluster}` TO ${user}"""
         }
-        connect(user, password, context.config.jdbcUrl) {
-            sql """USE ${db}"""
+        connect(user, password, getCurDbConnectUrl()) {
             sql """EXPLAIN SELECT 1 INTO OUTFILE 'hdfs://nn/data'
                    PROPERTIES ("hadoop.username"="doris", "dfs.replication"="2")"""
             test {
@@ -47,6 +46,12 @@ suite("test_statement_storage_properties") {
             test {
                 sql """EXPORT TABLE statement_storage_fixture TO 'hdfs://nn/data'
                        WITH HDFS ("fs.defaultFS"="relative")"""
+                exception "Default filesystem must have a remote scheme and authority"
+            }
+            test {
+                sql """LOAD LABEL statement_storage_invalid (
+                           DATA INFILE("hdfs://nn/data") INTO TABLE statement_storage_fixture
+                       ) WITH HDFS ("fs.defaultFS"="relative")"""
                 exception "Default filesystem must have a remote scheme and authority"
             }
         }

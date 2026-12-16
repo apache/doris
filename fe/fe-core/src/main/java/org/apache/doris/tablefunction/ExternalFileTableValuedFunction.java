@@ -313,7 +313,7 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
                 throw new AnalysisException("Can not find resource: " + properties.get("resource"));
             }
             this.resourceName = Optional.of(properties.get("resource"));
-            checkAuth(ConnectContext.get());
+            // CheckPrivileges checks USAGE on direct TVFs and SELECT on the enclosing view.
             mergedProperties = resource.getCopiedProperties();
         }
         mergedProperties.putAll(properties);

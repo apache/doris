@@ -187,6 +187,8 @@ suite("test_s3_tvf_with_resource", "p0,external") {
     String viewName = "test_s3_tvf_with_resource_view"
     try_sql("DROP USER ${user}")
     sql """CREATE USER '${user}' IDENTIFIED BY '${pwd}'"""
+    String nestedView = "test_s3_tvf_with_resource_nested_view"
+    sql "drop view if exists ${nestedView}"
     sql "drop view if exists ${viewName}"
     sql """
         create view ${viewName} as
@@ -225,6 +227,19 @@ suite("test_s3_tvf_with_resource", "p0,external") {
             sql """SELECT * FROM ${viewName};"""
     }
 
+    // Only the outer view is granted. Its reader needs neither the inner view nor the resource.
+    sql "CREATE VIEW ${nestedView} AS SELECT * FROM ${viewName}"
+    sql "REVOKE SELECT_PRIV ON ${db}.${viewName} FROM ${user}"
+    sql "GRANT SELECT_PRIV ON ${db}.${nestedView} TO ${user}"
+    connect(user, pwd, url) {
+        test {
+            sql "SELECT * FROM ${viewName}"
+            exception "denied"
+        }
+        sql "SELECT * FROM ${nestedView}"
+    }
+
     try_sql("DROP USER ${user}")
+    sql "drop view if exists ${nestedView}"
     sql "drop view if exists ${viewName}"
 }
