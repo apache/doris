@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_factory.hpp"
@@ -142,28 +143,44 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
                                            OlapReaderStatistics* stats,
                                            const io::IOContext* source_io_ctx) {
     DCHECK(available());
-    auto key_it = segment_v2::IndexedColumnIterator(_key_reader.get(), stats, source_io_ctx);
-    RETURN_IF_ERROR(key_it.seek_to_ordinal(0));
-    auto total = static_cast<size_t>(_key_reader->num_values());
-    size_t built = 0;
+    // VariantExtMetaWriter puts the subcolumns immediately after their root in key
+    // ordinal order. The path is in ColumnMetaPB, so we only need the key count.
+    const auto total = _key_reader->num_values();
+    const uint32_t first = _root_col_id + 1;
+    if (total < 0 || total > static_cast<int64_t>(_meta_ptrs.num_columns) - first) {
+        return Status::Corruption("invalid variant meta count {} for root {}", total, _root_col_id);
+    }
+    const uint32_t end = first + static_cast<uint32_t>(total);
+    uint64_t pos = _meta_ptrs.region_start;
+    for (uint32_t i = 0; i < first; ++i) {
+        pos += _footer->column_meta_entries(i).length();
+    }
 
-    while (built < total) {
-        size_t n = total - built;
-        auto col = ColumnString::create();
-        MutableColumnPtr dst = std::move(col);
-        RETURN_IF_ERROR(key_it.next_batch(&n, dst));
-        if (n == 0) {
-            break;
+    // Bound temporary memory without splitting a single oversized protobuf.
+    constexpr uint64_t max_batch_bytes = 1 << 20;
+    std::string buf;
+    for (uint32_t col_id = first; col_id < end;) {
+        uint32_t next = col_id;
+        uint64_t bytes = 0;
+        while (next < end) {
+            const auto& entry = _footer->column_meta_entries(next);
+            if (bytes != 0 && bytes + entry.length() > max_batch_bytes) {
+                break;
+            }
+            bytes += entry.length();
+            ++next;
         }
-        for (size_t i = 0; i < n; ++i) {
-            // Derive column id for this key by its global ordinal.
-            auto ordinal = static_cast<uint32_t>(built + i);
-            auto col_id = _root_col_id + 1 + ordinal;
-
+        RETURN_IF_CATCH_EXCEPTION(RETURN_IF_ERROR(ExternalColMetaUtil::read_meta_range(
+                _file_reader, _meta_ptrs, col_id, pos, bytes, &buf, stats, source_io_ctx)));
+        pos += bytes;
+        size_t offset = 0;
+        for (; col_id < next; ++col_id) {
+            const auto length = _footer->column_meta_entries(col_id).length();
             ColumnMetaPB meta;
-            RETURN_IF_ERROR(ExternalColMetaUtil::read_col_meta(
-                    _file_reader, *_footer, _meta_ptrs, col_id, &meta, stats, source_io_ctx));
-
+            if (!meta.ParseFromArray(buf.data() + offset, static_cast<int>(length))) {
+                return Status::Corruption("failed to parse ColumnMetaPB, col_id={}", col_id);
+            }
+            offset += length;
             if (!meta.has_column_path_info()) {
                 continue;
             }
@@ -184,7 +201,6 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             out_meta_tree->add(relative_path,
                                SubcolumnMeta {.file_column_type = file_type, .footer_ordinal = -1});
         }
-        built += n;
     }
     return Status::OK();
 }

@@ -424,7 +424,7 @@ private:
             PathToBinaryColumnCache* binary_column_cache_ptr, const std::string& path,
             std::shared_ptr<ColumnReader> binary_column_reader);
 
-    // Protect the external meta load guard, subcolumn metadata and statistics.
+    // Protect subcolumn metadata and statistics during external metadata loading.
     mutable std::shared_mutex _subcolumns_meta_mutex;
     DorisCallOnce<Status> _external_meta_load_once;
     std::unique_ptr<SubcolumnColumnMetaInfo> _subcolumns_meta_info;

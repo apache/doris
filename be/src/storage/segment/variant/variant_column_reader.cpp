@@ -1529,13 +1529,11 @@ Status VariantColumnReader::load_external_meta_once(OlapReaderStatistics* stats,
     if (!_ext_meta_reader || !_ext_meta_reader->available()) {
         return Status::OK();
     }
-    // Ensure only one writer can populate `_subcolumns_meta_info` / `_statistics`
-    // while readers of these structures hold shared locks.
-    std::unique_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
-    // A partial merge may already have modified the tree/statistics. Rebuild the
-    // cached reader after any failure instead of retrying that shared state.
-    return _load_with_health_check([&] {
-        return _external_meta_load_once.call([&] {
+    return _external_meta_load_once.call([&] {
+        // Only the initial merge mutates the tree and statistics. Publish reader
+        // health before releasing the lock, even if the merge fails partway.
+        std::unique_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
+        return _load_with_health_check([&] {
             const auto& root_col = _tablet_schema->column_by_uid(_root_unique_id);
             VariantStatistics* variant_stats =
                     variant_util::should_record_variant_path_stats(root_col) ? _statistics.get()
