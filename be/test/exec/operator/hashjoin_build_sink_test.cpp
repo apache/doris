@@ -743,6 +743,67 @@ TEST_F(SharedHashTableSignalTest, UnbuiltHashTableDoesNotSignal) {
     ASSERT_TRUE(st.ok()) << st.to_string();
 }
 
+TEST_F(SharedHashTableSignalTest, EmptyUpperBuildReleasesOnlyItsProbeChannel) {
+    auto setup = setup_broadcast_join(2);
+    auto* state = setup.builder_state;
+    auto* shared = setup.shared_state->cast<HashJoinSharedState>();
+    LocalStateInfo info {_helper.runtime_profile.get(),
+                         {},
+                         nullptr,
+                         {{setup.probe_op->operator_id(), {setup.shared_state, {}}}},
+                         0};
+    ASSERT_TRUE(setup.probe_op->setup_local_state(state, info).ok());
+    auto& probe =
+            state->get_local_state(setup.probe_op->operator_id())->cast<HashJoinProbeLocalState>();
+    auto lower_build = Dependency::create_shared(1, 1, "lower build");
+    auto filter = Dependency::create_shared(1, 1, "source RF");
+    auto other_filter = Dependency::create_shared(1, 1, "other source RF");
+    probe.register_probe_rf_dependencies({filter});
+    auto* other_state = setup.non_builder_states.front().get();
+    LocalStateInfo other_info {info.parent_profile, {}, nullptr, info.shared_state_map, 1};
+    ASSERT_TRUE(setup.probe_op->setup_local_state(other_state, other_info).ok());
+    other_state->get_local_state(setup.probe_op->operator_id())
+            ->cast<HashJoinProbeLocalState>()
+            .register_probe_rf_dependencies({other_filter});
+
+    auto& task = _helper.pipeline_task;
+    task->_task_profile = std::make_unique<RuntimeProfile>("probe");
+    task->_operators.insert(task->_operators.begin(), std::make_shared<DummyOperator>());
+    task->_read_dependencies = {{lower_build.get()}, {shared->source_deps[0].get()}};
+    task->_execution_dependencies.push_back(filter.get());
+    task->_exec_state = PipelineTask::State::RUNNABLE;
+    state->get_query_ctx()->get_execution_dependency()->set_ready();
+    ASSERT_TRUE(task->_wait_to_start());
+    ASSERT_EQ(task->_blocked_dep, filter.get());
+    auto other = std::make_shared<PipelineTask>(task->_pipeline, 1, other_state, nullptr, nullptr,
+                                                task->_shared_state_map, 1);
+    other->_task_profile = std::make_unique<RuntimeProfile>("other probe");
+    other->_exec_state = PipelineTask::State::RUNNABLE;
+    other->_execution_dependencies.push_back(other_filter.get());
+    ASSERT_TRUE(other->_wait_to_start());
+    ASSERT_EQ(other->_blocked_dep, other_filter.get());
+
+    Block empty;
+    ASSERT_TRUE(setup.sink_op->sink(state, &empty, true).ok());
+    ASSERT_TRUE(shared->short_circuit_for_probe);
+    ASSERT_EQ(task->_exec_state, PipelineTask::State::RUNNABLE);
+    EXPECT_FALSE(task->_wait_to_start());
+    ASSERT_TRUE(probe.open(state).ok());
+    EXPECT_FALSE(task->_is_blocked());
+    bool eos = false;
+    ASSERT_TRUE(setup.probe_op->pull(state, &empty, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_FALSE(lower_build->ready());
+    EXPECT_EQ(other->_exec_state, PipelineTask::State::BLOCKED);
+    EXPECT_FALSE(other_filter->ready());
+    EXPECT_FALSE(shared->source_deps[1]->ready());
+    ASSERT_TRUE(setup.sink_op->close(state, Status::OK()).ok());
+    ASSERT_TRUE(setup.sink_op->sink(setup.non_builder_states[0].get(), &empty, true).ok());
+    EXPECT_TRUE(other_filter->ready());
+    EXPECT_EQ(other->_exec_state, PipelineTask::State::RUNNABLE);
+    ASSERT_TRUE(setup.sink_op->close(other_state, Status::OK()).ok());
+}
+
 // Test the normal path: when the builder completes normally (not terminated),
 // close() should set _signaled=true, and non-builder tasks should proceed
 // to share the hash table successfully.

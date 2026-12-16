@@ -479,6 +479,8 @@ struct HashJoinSharedState : public JoinSharedState {
     // Defined in shared_state.cpp (they materialize JoinDataVariants).
     HashJoinSharedState();
     HashJoinSharedState(int num_instances);
+    // Each probe channel can skip its own source waits when this join needs no input.
+    std::vector<std::vector<std::weak_ptr<Dependency>>> probe_rf_dependencies {1};
     std::shared_ptr<Arena> arena = std::make_shared<Arena>();
 
     const std::vector<TupleDescriptor*> build_side_child_desc;

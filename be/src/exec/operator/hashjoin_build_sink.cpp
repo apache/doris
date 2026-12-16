@@ -976,8 +976,17 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
         // If a shared hash table is used, states are shared by all tasks.
         // Sink and source has n-n relationship If a shared hash table is used otherwise 1-1 relationship.
         // So we should notify the `_task_idx` source task if a shared hash table is used.
-        local_state._shared_state->set_ready_to_read(_use_shared_hash_table ? local_state._task_idx
-                                                                            : 0);
+        const int channel = _use_shared_hash_table ? local_state._task_idx : 0;
+        local_state._shared_state->set_ready_to_read(channel);
+        if (local_state._shared_state->short_circuit_for_probe) {
+            // Wake the probe even if it is still waiting for another join's RF before open().
+            // This only releases local waits. Producers must still publish to other consumers.
+            for (const auto& weak_dep : local_state._shared_state->probe_rf_dependencies[channel]) {
+                if (auto dep = weak_dep.lock()) {
+                    dep->set_always_ready();
+                }
+            }
+        }
     }
 
     return Status::OK();

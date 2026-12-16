@@ -66,7 +66,10 @@ Status RuntimeFilterConsumer::acquire_expr(std::vector<RuntimeFilterExprPtr>& pu
     if (_rf_state == State::READY) {
         RETURN_IF_ERROR(_apply_ready_expr(push_exprs));
     }
-    if (_rf_state != State::APPLIED && _rf_state != State::TIMEOUT) {
+    // A short-circuited probe opens its source without waiting for publication.
+    if (_rf_state != State::APPLIED && _rf_state != State::TIMEOUT &&
+        (_filter_timer.empty() ||
+         !std::ranges::all_of(_filter_timer, &RuntimeFilterTimer::wait_bypassed))) {
         _set_state(State::TIMEOUT);
     }
     return Status::OK();
