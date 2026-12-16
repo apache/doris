@@ -207,14 +207,41 @@ double finalize_serialized_state(StringRef serialized) {
 
 } // namespace vertical_block_reader_tdigest_test
 
-class VerticalBlockReaderAggStatePercentileTrackingTest : public testing::Test {};
+class VerticalBlockReaderAggStatePercentileTrackingTest : public testing::Test {
+protected:
+    static void init_reader(VerticalBlockReader& reader, const AggregateFunctionPtr& union_fn) {
+        auto* place = new char[union_fn->size_of_data()];
+        union_fn->create(place);
+        reader._agg_functions.push_back(union_fn);
+        reader._agg_places.push_back(place);
+        reader._stored_data_columns.emplace_back(ColumnString::create());
+        reader._stored_has_null_tag.push_back(false);
+    }
+
+    static void assert_live_digest_tracked(const VerticalBlockReader& reader,
+                                           const std::shared_ptr<MemTrackerLimiter>& tracker) {
+        const auto& live_state =
+                *reinterpret_cast<const PercentileApproxState*>(reader._agg_places[0]);
+        ASSERT_NE(live_state.digest, nullptr);
+        ASSERT_NE(live_state.digest->unprocessed().data(), nullptr);
+        EXPECT_TRUE(tracker->_address_sanitizers.contains(
+                const_cast<Centroid*>(live_state.digest->unprocessed().data())));
+    }
+
+    static void assert_tracker_clean(const std::shared_ptr<MemTrackerLimiter>& tracker) {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+        EXPECT_TRUE(tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    }
+};
 
 DORIS_TEST_SUITE_CONFIG(VerticalBlockReaderAggStatePercentileTrackingTest) {
     config::crash_in_memory_tracker_inaccurate = true;
 }
 
 TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
-       CompactionTrackerTracksCrossBatchGroupAndEarlyExit) {
+       CompactionTrackerTracksCrossBatchGroupAndClose) {
     SCOPED_INIT_THREAD_CONTEXT();
     constexpr size_t kSamplesPerRow = 128;
     const std::string p0 =
@@ -233,22 +260,12 @@ TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
             MemTrackerLimiter::Type::COMPACTION, "VerticalBlockReaderPercentileApproxCompaction");
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(compaction_tracker);
 
-    auto init_reader = [&](VerticalBlockReader& reader) {
-        auto* place = new char[union_fn->size_of_data()];
-        union_fn->create(place);
-        reader._agg_functions.push_back(union_fn);
-        reader._agg_places.push_back(place);
-        reader._stored_data_columns.push_back(ColumnString::create());
-        reader._stored_has_null_tag.push_back(false);
-    };
-
-    // 1. Cross-batch group: first batch accumulates (is_close=false), second closes and resets.
     std::string merged_bytes;
     {
         VerticalBlockReader reader(nullptr);
-        init_reader(reader);
+        init_reader(reader, union_fn);
         MutableColumns target_columns;
-        target_columns.push_back(ColumnString::create());
+        target_columns.emplace_back(ColumnString::create());
 
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
         const int64_t baseline = compaction_tracker->consumption();
@@ -259,12 +276,7 @@ TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
 
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
         EXPECT_GT(compaction_tracker->consumption(), baseline);
-        const auto& live_state =
-                *reinterpret_cast<const PercentileApproxState*>(reader._agg_places[0]);
-        ASSERT_NE(live_state.digest, nullptr);
-        ASSERT_NE(live_state.digest->unprocessed().data(), nullptr);
-        EXPECT_TRUE(compaction_tracker->_address_sanitizers.contains(
-                const_cast<Centroid*>(live_state.digest->unprocessed().data())));
+        assert_live_digest_tracked(reader, compaction_tracker);
 
         reader._stored_data_columns[0]->clear();
         reader._stored_data_columns[0]->insert_data(p2.data(), p2.size());
@@ -274,35 +286,40 @@ TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
         ASSERT_EQ(target_columns[0]->size(), 1);
         merged_bytes = target_columns[0]->get_data_at(0).to_string();
     }
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(compaction_tracker->consumption(), 0);
-    EXPECT_TRUE(compaction_tracker->_address_sanitizers.empty());
-    EXPECT_TRUE(compaction_tracker->_error_address_sanitizers.empty());
+    assert_tracker_clean(compaction_tracker);
     EXPECT_NEAR(vertical_block_reader_tdigest_test::finalize_serialized_state(
                         StringRef(merged_bytes.data(), merged_bytes.size())),
                 static_cast<double>(4 * kSamplesPerRow - 1) / 2.0, 2.0);
+}
 
-    // 2. Early exit mid-group: ~VerticalBlockReader() destroys unfinished TrackedTDigest cleanly.
+TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
+       CompactionTrackerCleansUpDigestOnEarlyExit) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    constexpr size_t kSamplesPerRow = 128;
+    const std::string p0 =
+            vertical_block_reader_tdigest_test::serialize_partial(0.0, kSamplesPerRow);
+    const std::string p1 = vertical_block_reader_tdigest_test::serialize_partial(
+            static_cast<double>(kSamplesPerRow), kSamplesPerRow);
+
+    auto union_fn = vertical_block_reader_tdigest_test::make_percentile_approx_union_fn();
+    ASSERT_NE(union_fn, nullptr);
+
+    auto compaction_tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::COMPACTION, "VerticalBlockReaderPercentileApproxEarlyExit");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(compaction_tracker);
+
     {
         VerticalBlockReader reader(nullptr);
-        init_reader(reader);
+        init_reader(reader, union_fn);
         MutableColumns target_columns;
-        target_columns.push_back(ColumnString::create());
+        target_columns.emplace_back(ColumnString::create());
 
         reader._stored_data_columns[0]->insert_data(p0.data(), p0.size());
         reader._stored_data_columns[0]->insert_data(p1.data(), p1.size());
         reader._update_agg_value(target_columns, 0, 1, /*is_close=*/false);
-        const auto& live_state =
-                *reinterpret_cast<const PercentileApproxState*>(reader._agg_places[0]);
-        ASSERT_NE(live_state.digest, nullptr);
-        ASSERT_NE(live_state.digest->unprocessed().data(), nullptr);
-        EXPECT_TRUE(compaction_tracker->_address_sanitizers.contains(
-                const_cast<Centroid*>(live_state.digest->unprocessed().data())));
+        assert_live_digest_tracked(reader, compaction_tracker);
     }
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(compaction_tracker->consumption(), 0);
-    EXPECT_TRUE(compaction_tracker->_address_sanitizers.empty());
-    EXPECT_TRUE(compaction_tracker->_error_address_sanitizers.empty());
+    assert_tracker_clean(compaction_tracker);
 }
 
 } // namespace doris

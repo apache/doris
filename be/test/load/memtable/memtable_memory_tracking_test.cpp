@@ -761,6 +761,36 @@ protected:
         worker.join();
     }
 
+    static std::vector<std::string> make_three_partials(size_t samples_per_partial) {
+        return {
+                memtable_tdigest_test::serialize_percentile_approx_partial(0.0, samples_per_partial,
+                                                                           0.5),
+                memtable_tdigest_test::serialize_percentile_approx_partial(
+                        static_cast<double>(samples_per_partial), samples_per_partial, 0.5),
+                memtable_tdigest_test::serialize_percentile_approx_partial(
+                        static_cast<double>(2 * samples_per_partial), samples_per_partial, 0.5),
+        };
+    }
+
+    static void destroy_and_assert_clean(MemTableBundle& bundle) {
+        destroy_on_worker_thread(std::move(bundle.memtable));
+        EXPECT_EQ(bundle.mem_tracker->consumption(), 0);
+        EXPECT_TRUE(bundle.write_tracker->_address_sanitizers.empty());
+        EXPECT_TRUE(bundle.write_tracker->_error_address_sanitizers.empty());
+    }
+
+    int64_t measure_unique_key_usage(const std::vector<std::string>& partials,
+                                     const TabletAddRowsPayload& rows) {
+        auto bundle = create_memtable("MemTableAggStateUnique", {1, 2, 3}, partials);
+        EXPECT_TRUE(bundle.memtable->insert(&bundle.input, rows).ok());
+        bundle.memtable->shrink_memtable_by_agg();
+        EXPECT_EQ(bundle.memtable->_row_in_blocks->size(), 3);
+        EXPECT_FALSE(bundle.memtable->_row_in_blocks->front()->has_init_agg());
+        const int64_t usage = bundle.memtable->memory_usage();
+        destroy_and_assert_clean(bundle);
+        return usage;
+    }
+
     std::unique_ptr<ScopedInitThreadContext> _thread_context;
     ObjectPool _pool;
 };
@@ -770,122 +800,94 @@ DORIS_TEST_SUITE_CONFIG(MemTableAggStatePercentileTrackingTest) {
     config::enable_address_sanitizers_with_stack_trace = true;
 }
 
-TEST_F(MemTableAggStatePercentileTrackingTest,
-       DuplicateKeyAggTracksDigestBuffersAcrossShrinkFlushCancelAndFailure) {
-    // Prepare serialized percentile_approx partials on the test thread outside write_tracker.
+TEST_F(MemTableAggStatePercentileTrackingTest, DuplicateKeyAggTracksDigestBuffersAndFlushes) {
     constexpr size_t kSamplesPerPartial = 512;
-    const std::string p0 = memtable_tdigest_test::serialize_percentile_approx_partial(
-            0.0, kSamplesPerPartial, 0.5);
-    const std::string p1 = memtable_tdigest_test::serialize_percentile_approx_partial(
-            static_cast<double>(kSamplesPerPartial), kSamplesPerPartial, 0.5);
-    const std::string p2 = memtable_tdigest_test::serialize_percentile_approx_partial(
-            static_cast<double>(2 * kSamplesPerPartial), kSamplesPerPartial, 0.5);
-
+    const auto partials = make_three_partials(kSamplesPerPartial);
     TabletAddRowsPayload rows;
     rows.row_idxs = {0, 1, 2};
 
-    // 1. Unique-key control: shrink_memtable_by_agg() does not initialize AggregateStateUnion.
-    int64_t unique_usage = 0;
-    {
-        auto unique_bundle = create_memtable("MemTableAggStateUnique", {1, 2, 3}, {p0, p1, p2});
-        ASSERT_TRUE(unique_bundle.memtable->insert(&unique_bundle.input, rows).ok());
-        unique_bundle.memtable->shrink_memtable_by_agg();
-        ASSERT_EQ(unique_bundle.memtable->_row_in_blocks->size(), 3);
-        EXPECT_FALSE(unique_bundle.memtable->_row_in_blocks->front()->has_init_agg());
-        unique_usage = unique_bundle.memtable->memory_usage();
-        destroy_on_worker_thread(std::move(unique_bundle.memtable));
-        EXPECT_EQ(unique_bundle.mem_tracker->consumption(), 0);
-        EXPECT_TRUE(unique_bundle.write_tracker->_address_sanitizers.empty());
-        EXPECT_TRUE(unique_bundle.write_tracker->_error_address_sanitizers.empty());
-    }
+    const int64_t unique_usage = measure_unique_key_usage(partials, rows);
 
-    // 2. Duplicate keys: shrink_memtable_by_agg() creates PercentileApproxState (TrackedTDigest),
-    //    registers its DorisVector buffers in write_tracker, and flushes cleanly on a worker thread.
-    {
-        auto dup_bundle = create_memtable("MemTableAggStateDuplicate", {7, 7, 7}, {p0, p1, p2});
-        ASSERT_TRUE(dup_bundle.memtable->insert(&dup_bundle.input, rows).ok());
-        dup_bundle.memtable->shrink_memtable_by_agg();
-        ASSERT_EQ(dup_bundle.memtable->_row_in_blocks->size(), 1);
-        auto* row = dup_bundle.memtable->_row_in_blocks->front().get();
-        ASSERT_TRUE(row->has_init_agg());
+    auto dup_bundle = create_memtable("MemTableAggStateDuplicate", {7, 7, 7}, partials);
+    ASSERT_TRUE(dup_bundle.memtable->insert(&dup_bundle.input, rows).ok());
+    dup_bundle.memtable->shrink_memtable_by_agg();
+    ASSERT_EQ(dup_bundle.memtable->_row_in_blocks->size(), 1);
+    auto* row = dup_bundle.memtable->_row_in_blocks->front().get();
+    ASSERT_TRUE(row->has_init_agg());
 
-        const auto& state = *reinterpret_cast<const PercentileApproxState*>(row->agg_places(1));
-        ASSERT_NE(state.digest, nullptr);
-        ASSERT_NE(state.digest->unprocessed().data(), nullptr);
-        EXPECT_TRUE(dup_bundle.write_tracker->_address_sanitizers.contains(
-                const_cast<Centroid*>(state.digest->unprocessed().data())));
-        EXPECT_GT(dup_bundle.memtable->memory_usage(), unique_usage);
-        EXPECT_GE(dup_bundle.memtable->memory_usage(),
-                  static_cast<int64_t>(dup_bundle.memtable->_input_mutable_block.allocated_bytes() +
-                                       state.digest->unprocessed().capacity() * sizeof(Centroid)));
+    const auto& state = *reinterpret_cast<const PercentileApproxState*>(row->agg_places(1));
+    ASSERT_NE(state.digest, nullptr);
+    ASSERT_NE(state.digest->unprocessed().data(), nullptr);
+    EXPECT_TRUE(dup_bundle.write_tracker->_address_sanitizers.contains(
+            const_cast<Centroid*>(state.digest->unprocessed().data())));
+    EXPECT_GT(dup_bundle.memtable->memory_usage(), unique_usage);
+    EXPECT_GE(dup_bundle.memtable->memory_usage(),
+              static_cast<int64_t>(dup_bundle.memtable->_input_mutable_block.allocated_bytes() +
+                                   state.digest->unprocessed().capacity() * sizeof(Centroid)));
 
-        // Flush on a separate thread matching FlushToken::_flush_memtable_impl tracker context.
-        Status flush_st;
-        std::string merged_serialized;
-        std::thread flusher([&]() {
-            SCOPED_ATTACH_TASK(dup_bundle.resource_ctx);
-            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(dup_bundle.write_tracker);
-            SCOPED_CONSUME_MEM_TRACKER(dup_bundle.mem_tracker);
-            std::unique_ptr<Block> output;
-            flush_st = dup_bundle.memtable->to_block(&output);
-            if (flush_st.ok() && output != nullptr && output->rows() == 1) {
-                merged_serialized = output->get_by_position(1).column->get_data_at(0).to_string();
-                dup_bundle.memtable->_is_flush_success = true;
-            }
-            output.reset();
-        });
-        flusher.join();
-        ASSERT_TRUE(flush_st.ok()) << flush_st;
-        ASSERT_FALSE(merged_serialized.empty());
-        EXPECT_NEAR(memtable_tdigest_test::read_serialized_percentile_approx(
-                            StringRef(merged_serialized.data(), merged_serialized.size())),
-                    static_cast<double>(3 * kSamplesPerPartial - 1) / 2.0, 2.0);
-
-        destroy_on_worker_thread(std::move(dup_bundle.memtable));
-        EXPECT_EQ(dup_bundle.mem_tracker->consumption(), 0);
-        EXPECT_TRUE(dup_bundle.write_tracker->_address_sanitizers.empty());
-        EXPECT_TRUE(dup_bundle.write_tracker->_error_address_sanitizers.empty());
-    }
-
-    // 3. Cancel before flush with live TrackedTDigest in agg_places destroys cleanly on another thread.
-    {
-        auto cancel_bundle = create_memtable("MemTableAggStateCancel", {9, 9, 9}, {p0, p1, p2});
-        ASSERT_TRUE(cancel_bundle.memtable->insert(&cancel_bundle.input, rows).ok());
-        cancel_bundle.memtable->shrink_memtable_by_agg();
-        ASSERT_TRUE(cancel_bundle.memtable->_row_in_blocks->front()->has_init_agg());
-        destroy_on_worker_thread(std::move(cancel_bundle.memtable));
-        EXPECT_EQ(cancel_bundle.mem_tracker->consumption(), 0);
-        EXPECT_TRUE(cancel_bundle.write_tracker->_address_sanitizers.empty());
-        EXPECT_TRUE(cancel_bundle.write_tracker->_error_address_sanitizers.empty());
-    }
-
-    // 4. Allocation failure specifically on the 2nd duplicate partial merge inside TrackedTDigest
-    //    leaves a live half-merged state that ~MemTable() must destroy cleanly under write_tracker.
-    {
-        auto fail_bundle = create_memtable("MemTableAggStateFail", {11, 11, 11}, {p0, p1, p2});
-        ASSERT_TRUE(fail_bundle.memtable->insert(&fail_bundle.input, rows).ok());
-        auto orig_union = std::dynamic_pointer_cast<AggregateStateUnion>(
-                fail_bundle.memtable->_agg_functions[1]);
-        ASSERT_NE(orig_union, nullptr);
-        auto fault_union = std::make_shared<memtable_tdigest_test::FaultOnNthUnionAdd>(
-                orig_union->_function, orig_union->get_argument_types(),
-                orig_union->get_return_type(), /*fail_on_call=*/2);
-        fail_bundle.memtable->_agg_functions[1] = fault_union;
-
-        Status fail_st;
-        {
-            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fail_bundle.write_tracker);
-            SCOPED_CONSUME_MEM_TRACKER(fail_bundle.mem_tracker);
-            std::unique_ptr<Block> output;
-            fail_st = fail_bundle.memtable->to_block(&output);
+    Status flush_st;
+    std::string merged_serialized;
+    std::thread flusher([&]() {
+        SCOPED_ATTACH_TASK(dup_bundle.resource_ctx);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(dup_bundle.write_tracker);
+        SCOPED_CONSUME_MEM_TRACKER(dup_bundle.mem_tracker);
+        std::unique_ptr<Block> output;
+        flush_st = dup_bundle.memtable->to_block(&output);
+        if (flush_st.ok() && output != nullptr && output->rows() == 1) {
+            merged_serialized = output->get_by_position(1).column->get_data_at(0).to_string();
+            dup_bundle.memtable->_is_flush_success = true;
         }
-        EXPECT_EQ(fault_union->add_calls(), 2);
-        EXPECT_EQ(fail_st.code(), ErrorCode::MEM_LIMIT_EXCEEDED);
-        destroy_on_worker_thread(std::move(fail_bundle.memtable));
-        EXPECT_EQ(fail_bundle.mem_tracker->consumption(), 0);
-        EXPECT_TRUE(fail_bundle.write_tracker->_address_sanitizers.empty());
-        EXPECT_TRUE(fail_bundle.write_tracker->_error_address_sanitizers.empty());
+        output.reset();
+    });
+    flusher.join();
+    ASSERT_TRUE(flush_st.ok()) << flush_st;
+    ASSERT_FALSE(merged_serialized.empty());
+    EXPECT_NEAR(memtable_tdigest_test::read_serialized_percentile_approx(
+                        StringRef(merged_serialized.data(), merged_serialized.size())),
+                static_cast<double>(3 * kSamplesPerPartial - 1) / 2.0, 2.0);
+
+    destroy_and_assert_clean(dup_bundle);
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest, CancelWithLiveDigestCleansUpOnWorkerThread) {
+    constexpr size_t kSamplesPerPartial = 512;
+    const auto partials = make_three_partials(kSamplesPerPartial);
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1, 2};
+
+    auto cancel_bundle = create_memtable("MemTableAggStateCancel", {9, 9, 9}, partials);
+    ASSERT_TRUE(cancel_bundle.memtable->insert(&cancel_bundle.input, rows).ok());
+    cancel_bundle.memtable->shrink_memtable_by_agg();
+    ASSERT_TRUE(cancel_bundle.memtable->_row_in_blocks->front()->has_init_agg());
+    destroy_and_assert_clean(cancel_bundle);
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest, AllocationFailureMidMergeCleansUpOnWorkerThread) {
+    constexpr size_t kSamplesPerPartial = 512;
+    const auto partials = make_three_partials(kSamplesPerPartial);
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1, 2};
+
+    auto fail_bundle = create_memtable("MemTableAggStateFail", {11, 11, 11}, partials);
+    ASSERT_TRUE(fail_bundle.memtable->insert(&fail_bundle.input, rows).ok());
+    auto orig_union =
+            std::dynamic_pointer_cast<AggregateStateUnion>(fail_bundle.memtable->_agg_functions[1]);
+    ASSERT_NE(orig_union, nullptr);
+    auto fault_union = std::make_shared<memtable_tdigest_test::FaultOnNthUnionAdd>(
+            orig_union->_function, orig_union->get_argument_types(), orig_union->get_return_type(),
+            /*fail_on_call=*/2);
+    fail_bundle.memtable->_agg_functions[1] = fault_union;
+
+    Status fail_st;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fail_bundle.write_tracker);
+        SCOPED_CONSUME_MEM_TRACKER(fail_bundle.mem_tracker);
+        std::unique_ptr<Block> output;
+        fail_st = fail_bundle.memtable->to_block(&output);
     }
+    EXPECT_EQ(fault_union->add_calls(), 2);
+    EXPECT_EQ(fail_st.code(), ErrorCode::MEM_LIMIT_EXCEEDED);
+    destroy_and_assert_clean(fail_bundle);
 }
 
 } // namespace doris

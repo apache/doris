@@ -504,86 +504,117 @@ constexpr std::string_view kBaselineArrayC2048Hex =
         "000074420000803f00000000";
 
 template <typename Digest>
+void verify_scalar_baseline() {
+    const auto baseline_bytes = decode_hex(kBaselineScalarC2048Hex);
+    Digest d1(2048);
+    Digest d2(2048);
+    for (int i = 0; i < 64; ++i) {
+        d1.add(static_cast<float>((i * 37) % 101) - 25.5F);
+        d2.add(static_cast<float>((i * 53) % 97) + 10.25F);
+    }
+    d1.compress();
+    d1.merge(&d2);
+    EXPECT_EQ(serialize_digest(d1), baseline_bytes);
+
+    Digest restored(2048);
+    restored.unserialize(baseline_bytes.data());
+    EXPECT_EQ(serialize_digest(restored), baseline_bytes);
+
+    const std::vector<std::pair<float, uint32_t>> expected {
+            {0.0F, 0xc1cc0000U}, {0.25F, 0x416e0000U}, {0.5F, 0x42238000U},
+            {0.9F, 0x42a9e666U}, {1.0F, 0x42ce8000U},
+    };
+    for (const auto& [q, bits] : expected) {
+        EXPECT_EQ(std::bit_cast<uint32_t>(d1.quantile(q)), bits) << "q=" << q;
+        EXPECT_EQ(std::bit_cast<uint32_t>(restored.quantile(q)), bits) << "q=" << q;
+    }
+}
+
+template <typename Digest>
+void verify_weighted_baseline() {
+    const auto baseline_bytes = decode_hex(kBaselineWeightedC2048Hex);
+    Digest dw(2048);
+    for (int i = 0; i < 40; ++i) {
+        dw.add(static_cast<float>(i * 3 - 20), static_cast<float>((i % 7) + 1));
+    }
+    EXPECT_EQ(serialize_digest(dw), baseline_bytes);
+
+    Digest restored(2048);
+    restored.unserialize(baseline_bytes.data());
+    EXPECT_EQ(serialize_digest(restored), baseline_bytes);
+
+    const std::vector<std::pair<float, uint32_t>> expected {
+            {0.0F, 0xc1a00000U},
+            {0.5F, 0x421a7627U},
+            {0.95F, 0x42bab6dbU},
+            {1.0F, 0x42c20000U},
+    };
+    for (const auto& [q, bits] : expected) {
+        EXPECT_EQ(std::bit_cast<uint32_t>(dw.quantile(q)), bits) << "q=" << q;
+        EXPECT_EQ(std::bit_cast<uint32_t>(restored.quantile(q)), bits) << "q=" << q;
+    }
+}
+
+template <typename Digest>
+void verify_array_baseline() {
+    const auto baseline_bytes = decode_hex(kBaselineArrayC2048Hex);
+    Digest da(2048);
+    for (int i = 0; i < 120; ++i) {
+        da.add(static_cast<float>((i * 29) % 113));
+    }
+    EXPECT_EQ(serialize_digest(da), baseline_bytes);
+
+    Digest restored(2048);
+    restored.unserialize(baseline_bytes.data());
+    EXPECT_EQ(serialize_digest(restored), baseline_bytes);
+
+    const std::vector<double> levels {0.9, 0.0, 0.5, 0.1, 1.0, 0.99};
+    const std::vector<size_t> perm {1, 3, 2, 0, 5, 4};
+    const std::vector<uint64_t> expected_bits {0x4059200000000000ULL, 0x0000000000000000ULL,
+                                               0x404bc00000000000ULL, 0x4023000000000000ULL,
+                                               0x405c000000000000ULL, 0x405bd33340000000ULL};
+    std::vector<double> out_live(levels.size());
+    std::vector<double> out_restored(levels.size());
+    da.quantiles(levels.data(), perm.data(), levels.size(), out_live.data());
+    restored.quantiles(levels.data(), perm.data(), levels.size(), out_restored.data());
+    for (size_t i = 0; i < levels.size(); ++i) {
+        EXPECT_EQ(std::bit_cast<uint64_t>(out_live[i]), expected_bits[i]) << "i=" << i;
+        EXPECT_EQ(std::bit_cast<uint64_t>(out_restored[i]), expected_bits[i]) << "i=" << i;
+    }
+}
+
+template <typename Digest>
 void verify_baseline_compatibility() {
-    // 1. Scalar digest with processed + unprocessed merge.
-    {
-        const auto baseline_bytes = decode_hex(kBaselineScalarC2048Hex);
-        Digest d1(2048);
-        Digest d2(2048);
-        for (int i = 0; i < 64; ++i) {
-            d1.add(static_cast<float>((i * 37) % 101) - 25.5f);
-            d2.add(static_cast<float>((i * 53) % 97) + 10.25f);
-        }
-        d1.compress();
-        d1.merge(&d2);
-        EXPECT_EQ(serialize_digest(d1), baseline_bytes);
+    verify_scalar_baseline<Digest>();
+    verify_weighted_baseline<Digest>();
+    verify_array_baseline<Digest>();
+}
 
-        Digest restored(2048);
-        restored.unserialize(baseline_bytes.data());
-        EXPECT_EQ(serialize_digest(restored), baseline_bytes);
+void assert_tracker_clean(const std::shared_ptr<MemTrackerLimiter>& tracker, int64_t baseline) {
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), baseline);
+    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+}
 
-        const std::vector<std::pair<float, uint32_t>> expected {
-                {0.0f, 0xc1cc0000U}, {0.25f, 0x416e0000U}, {0.5f, 0x42238000U},
-                {0.9f, 0x42a9e666U}, {1.0f, 0x42ce8000U},
-        };
-        for (const auto& [q, bits] : expected) {
-            EXPECT_EQ(std::bit_cast<uint32_t>(d1.quantile(q)), bits) << "q=" << q;
-            EXPECT_EQ(std::bit_cast<uint32_t>(restored.quantile(q)), bits) << "q=" << q;
-        }
+template <typename Fn>
+void expect_mem_alloc_failed(const Fn& fn) {
+    bool caught = false;
+    try {
+        fn();
+    } catch (const Exception& e) {
+        caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
     }
+    EXPECT_TRUE(caught);
+}
 
-    // 2. Weighted digest.
-    {
-        const auto baseline_bytes = decode_hex(kBaselineWeightedC2048Hex);
-        Digest dw(2048);
-        for (int i = 0; i < 40; ++i) {
-            dw.add(static_cast<float>(i * 3 - 20), static_cast<float>((i % 7) + 1));
-        }
-        EXPECT_EQ(serialize_digest(dw), baseline_bytes);
-
-        Digest restored(2048);
-        restored.unserialize(baseline_bytes.data());
-        EXPECT_EQ(serialize_digest(restored), baseline_bytes);
-
-        const std::vector<std::pair<float, uint32_t>> expected {
-                {0.0f, 0xc1a00000U},
-                {0.5f, 0x421a7627U},
-                {0.95f, 0x42bab6dbU},
-                {1.0f, 0x42c20000U},
-        };
-        for (const auto& [q, bits] : expected) {
-            EXPECT_EQ(std::bit_cast<uint32_t>(dw.quantile(q)), bits) << "q=" << q;
-            EXPECT_EQ(std::bit_cast<uint32_t>(restored.quantile(q)), bits) << "q=" << q;
-        }
+std::vector<uint8_t> build_large_compressed_payload() {
+    TDigest donor(2048.0F);
+    for (int i = 0; i < 4096; ++i) {
+        donor.add(static_cast<float>(i));
     }
-
-    // 3. Batch quantiles (percentile_approx_array).
-    {
-        const auto baseline_bytes = decode_hex(kBaselineArrayC2048Hex);
-        Digest da(2048);
-        for (int i = 0; i < 120; ++i) {
-            da.add(static_cast<float>((i * 29) % 113));
-        }
-        EXPECT_EQ(serialize_digest(da), baseline_bytes);
-
-        Digest restored(2048);
-        restored.unserialize(baseline_bytes.data());
-        EXPECT_EQ(serialize_digest(restored), baseline_bytes);
-
-        const std::vector<double> levels {0.9, 0.0, 0.5, 0.1, 1.0, 0.99};
-        const std::vector<size_t> perm {1, 3, 2, 0, 5, 4};
-        const std::vector<uint64_t> expected_bits {0x4059200000000000ULL, 0x0000000000000000ULL,
-                                                   0x404bc00000000000ULL, 0x4023000000000000ULL,
-                                                   0x405c000000000000ULL, 0x405bd33340000000ULL};
-        std::vector<double> out_live(levels.size());
-        std::vector<double> out_restored(levels.size());
-        da.quantiles(levels.data(), perm.data(), levels.size(), out_live.data());
-        restored.quantiles(levels.data(), perm.data(), levels.size(), out_restored.data());
-        for (size_t i = 0; i < levels.size(); ++i) {
-            EXPECT_EQ(std::bit_cast<uint64_t>(out_live[i]), expected_bits[i]) << "i=" << i;
-            EXPECT_EQ(std::bit_cast<uint64_t>(out_restored[i]), expected_bits[i]) << "i=" << i;
-        }
-    }
+    donor.compress();
+    return serialize_digest(donor);
 }
 
 } // namespace tdigest_tracking_test
@@ -594,7 +625,7 @@ DORIS_TEST_SUITE_CONFIG(TrackedTDigestTest) {
     config::crash_in_memory_tracker_inaccurate = true;
 }
 
-TEST_F(TrackedTDigestTest, TracksBuffersAndMatchesPreChangeBaseline) {
+TEST_F(TrackedTDigestTest, BaselineCompatibilityAndUntrackedIsolation) {
     SCOPED_INIT_THREAD_CONTEXT();
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
                                                     "TrackedTDigestTest_Baseline");
@@ -604,20 +635,24 @@ TEST_F(TrackedTDigestTest, TracksBuffersAndMatchesPreChangeBaseline) {
 
     // Untracked TDigest keeps baseline compatibility and does not touch QUERY tracker.
     tdigest_tracking_test::verify_baseline_compatibility<TDigest>();
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(tracker->consumption(), baseline);
-    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    tdigest_tracking_test::assert_tracker_clean(tracker, baseline);
 
     // TrackedTDigest keeps exact baseline compatibility and accounts its buffers.
     tdigest_tracking_test::verify_baseline_compatibility<TrackedTDigest>();
+    tdigest_tracking_test::assert_tracker_clean(tracker, baseline);
+}
+
+TEST_F(TrackedTDigestTest, TracksAllCoreBuffersAndBoundedMerge) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "TrackedTDigestTest_CoreBuffers");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
     thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(tracker->consumption(), baseline);
-    EXPECT_TRUE(tracker->_address_sanitizers.empty());
-    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    const int64_t baseline = tracker->consumption();
 
     {
-        auto d1 = TrackedTDigest::create_unique(2048.0f);
-        auto d2 = TrackedTDigest::create_unique(2048.0f);
+        auto d1 = TrackedTDigest::create_unique(2048.0F);
+        auto d2 = TrackedTDigest::create_unique(2048.0F);
         for (int i = 0; i < 4096; ++i) {
             d1->add(static_cast<float>(i));
             d2->add(static_cast<float>(i + 4096));
@@ -626,16 +661,15 @@ TEST_F(TrackedTDigestTest, TracksBuffersAndMatchesPreChangeBaseline) {
         d1->merge(d2.get());
         d1->compress();
 
-        auto bounded = TrackedTDigest::create_unique(128.0f);
+        auto bounded = TrackedTDigest::create_unique(128.0F);
         bounded->merge_bounded(d1.get());
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
 
-        const int64_t expected_min_bytes =
+        const auto expected_min_bytes =
                 static_cast<int64_t>(tdigest_tracking_test::vector_capacity_bytes(*d1) +
                                      tdigest_tracking_test::vector_capacity_bytes(*d2) +
                                      tdigest_tracking_test::vector_capacity_bytes(*bounded));
         EXPECT_GE(tracker->consumption() - baseline, expected_min_bytes);
-        EXPECT_FALSE(tracker->_address_sanitizers.empty());
         ASSERT_NE(d1->processed().data(), nullptr);
         EXPECT_TRUE(tracker->_address_sanitizers.contains(
                 const_cast<Centroid*>(d1->processed().data())));
@@ -649,10 +683,7 @@ TEST_F(TrackedTDigestTest, TracksBuffersAndMatchesPreChangeBaseline) {
                 const_cast<Centroid*>(bounded->processed().data())));
     }
 
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(tracker->consumption(), baseline);
-    EXPECT_TRUE(tracker->_address_sanitizers.empty());
-    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    tdigest_tracking_test::assert_tracker_clean(tracker, baseline);
 }
 
 TEST_F(TrackedTDigestTest, WorkloadMemoryProfiles) {
@@ -669,7 +700,7 @@ TEST_F(TrackedTDigestTest, WorkloadMemoryProfiles) {
         std::vector<std::unique_ptr<TrackedTDigest>> groups;
         groups.reserve(kGroups);
         for (size_t i = 0; i < kGroups; ++i) {
-            auto d = TrackedTDigest::create_unique(10000.0f);
+            auto d = TrackedTDigest::create_unique(10000.0F);
             d->add(static_cast<float>(i));
             groups.push_back(std::move(d));
         }
@@ -678,14 +709,12 @@ TEST_F(TrackedTDigestTest, WorkloadMemoryProfiles) {
         EXPECT_GT(tracked, 0);
         EXPECT_LT(tracked, static_cast<int64_t>(kGroups * 1024));
     }
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(tracker->consumption(), baseline);
-    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    tdigest_tracking_test::assert_tracker_clean(tracker, baseline);
 
     // 2. Few large groups track hundreds of KiB of digest buffers.
     {
-        auto g1 = TrackedTDigest::create_unique(10000.0f);
-        auto g2 = TrackedTDigest::create_unique(10000.0f);
+        auto g1 = TrackedTDigest::create_unique(10000.0F);
+        auto g2 = TrackedTDigest::create_unique(10000.0F);
         for (int i = 0; i < 20000; ++i) {
             g1->add(static_cast<float>(i));
             g2->add(static_cast<float>(i * 2));
@@ -693,22 +722,28 @@ TEST_F(TrackedTDigestTest, WorkloadMemoryProfiles) {
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
         EXPECT_GT(tracker->consumption() - baseline, 256 * 1024);
     }
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(tracker->consumption(), baseline);
-    EXPECT_TRUE(tracker->_address_sanitizers.empty());
+    tdigest_tracking_test::assert_tracker_clean(tracker, baseline);
+}
 
-    // 3. Skewed groups + two-phase merge tracks _merge_processed temporary vector and releases cleanly.
+TEST_F(TrackedTDigestTest, TwoPhaseMergeTracksTemporaryVectorAndReleasesCleanly) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "TrackedTDigestTest_TwoPhaseMerge");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    const int64_t baseline = tracker->consumption();
+
     {
         std::vector<std::unique_ptr<TrackedTDigest>> partials;
         for (int p = 0; p < 4; ++p) {
-            auto d = TrackedTDigest::create_unique(2048.0f);
+            auto d = TrackedTDigest::create_unique(2048.0F);
             for (int i = 0; i < 2048; ++i) {
                 d->add(static_cast<float>(p * 2048 + i));
             }
             d->compress();
             partials.push_back(std::move(d));
         }
-        auto merged = TrackedTDigest::create_unique(2048.0f);
+        auto merged = TrackedTDigest::create_unique(2048.0F);
         std::vector<const TrackedTDigest*> ptrs;
         for (const auto& p : partials) {
             ptrs.push_back(p.get());
@@ -717,109 +752,80 @@ TEST_F(TrackedTDigestTest, WorkloadMemoryProfiles) {
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
         EXPECT_GT(tracker->consumption() - baseline,
                   static_cast<int64_t>(tdigest_tracking_test::vector_capacity_bytes(*merged)));
-        EXPECT_NEAR(merged->quantile(0.5f), 4095.5f, 16.0f);
+        EXPECT_NEAR(merged->quantile(0.5F), 4095.5F, 16.0F);
     }
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-    EXPECT_EQ(tracker->consumption(), baseline);
-    EXPECT_TRUE(tracker->_address_sanitizers.empty());
-    EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
+    tdigest_tracking_test::assert_tracker_clean(tracker, baseline);
 }
 
-TEST_F(TrackedTDigestTest, DirectLimitFailureCleansUpTrackedMemory) {
+TEST_F(TrackedTDigestTest, DirectLimitFailureOnAddAndUnserializeCleansUp) {
     SCOPED_INIT_THREAD_CONTEXT();
-    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
-                                                    "TrackedTDigestTest_OOM", 1024 * 1024);
+    auto tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::QUERY, "TrackedTDigestTest_OOM_AddUnserialize", 1024 * 1024);
     tracker->set_enable_check_limit(true);
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
     ++enable_thread_catch_bad_alloc;
     Defer restore_catch {[] { --enable_thread_catch_bad_alloc; }};
 
-    auto assert_clean = [&]() {
-        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-        EXPECT_EQ(tracker->consumption(), 0);
-        EXPECT_TRUE(tracker->_address_sanitizers.empty());
-        EXPECT_TRUE(tracker->_error_address_sanitizers.empty());
-    };
-
     // 1. add() hits direct limit on unprocessed vector growth.
     tracker->set_limit(4 * 1024);
     {
-        TrackedTDigest digest(10000.0f);
-        bool caught = false;
-        try {
+        TrackedTDigest digest(10000.0F);
+        tdigest_tracking_test::expect_mem_alloc_failed([&]() {
             for (int i = 0; i < 4096; ++i) {
                 digest.add(static_cast<float>(i));
             }
-        } catch (const Exception& e) {
-            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
-        }
-        EXPECT_TRUE(caught);
+        });
     }
-    assert_clean();
+    tdigest_tracking_test::assert_tracker_clean(tracker, 0);
 
-    // 2. merge() hits direct limit during _merge_processed / _merge_unprocessed.
-    std::vector<uint8_t> large_payload;
-    {
-        TDigest donor(2048.0f);
-        for (int i = 0; i < 4096; ++i) {
-            donor.add(static_cast<float>(i));
-        }
-        donor.compress();
-        large_payload = tdigest_tracking_test::serialize_digest(donor);
-    }
-    {
-        tracker->set_limit(1024 * 1024);
-        TrackedTDigest src(2048.0f);
-        src.unserialize(large_payload.data());
-        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-        // Tighten limit to just above src so merging into dst must exceed the budget.
-        tracker->set_limit(tracker->consumption() + 1024);
-        TrackedTDigest dst(2048.0f);
-        bool caught = false;
-        try {
-            dst.merge(&src);
-        } catch (const Exception& e) {
-            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
-        }
-        EXPECT_TRUE(caught);
-    }
-    assert_clean();
-
-    // 3. unserialize() hits direct limit on buffer resize.
+    // 2. unserialize() hits direct limit on buffer resize.
+    const auto large_payload = tdigest_tracking_test::build_large_compressed_payload();
     tracker->set_limit(1024);
     {
-        TrackedTDigest digest(2048.0f);
-        bool caught = false;
-        try {
-            digest.unserialize(large_payload.data());
-        } catch (const Exception& e) {
-            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
-        }
-        EXPECT_TRUE(caught);
+        TrackedTDigest digest(2048.0F);
+        tdigest_tracking_test::expect_mem_alloc_failed(
+                [&]() { digest.unserialize(large_payload.data()); });
     }
-    assert_clean();
+    tdigest_tracking_test::assert_tracker_clean(tracker, 0);
+}
 
-    // 4. Lazy _process() triggered by quantile() hits direct limit and destroys cleanly.
+TEST_F(TrackedTDigestTest, DirectLimitFailureOnMergeAndLazyQuantileCleansUp) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::QUERY, "TrackedTDigestTest_OOM_MergeQuantile", 1024 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore_catch {[] { --enable_thread_catch_bad_alloc; }};
+
+    // 1. merge() hits direct limit during _merge_processed / _merge_unprocessed.
+    const auto large_payload = tdigest_tracking_test::build_large_compressed_payload();
     {
         tracker->set_limit(1024 * 1024);
-        TrackedTDigest digest(2048.0f);
+        TrackedTDigest src(2048.0F);
+        src.unserialize(large_payload.data());
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        tracker->set_limit(tracker->consumption() + 1024);
+        TrackedTDigest dst(2048.0F);
+        tdigest_tracking_test::expect_mem_alloc_failed([&]() { dst.merge(&src); });
+    }
+    tdigest_tracking_test::assert_tracker_clean(tracker, 0);
+
+    // 2. Lazy _process() triggered by quantile() hits direct limit and destroys cleanly.
+    {
+        tracker->set_limit(1024 * 1024);
+        TrackedTDigest digest(2048.0F);
         for (int i = 0; i < 2048; ++i) {
             digest.add(static_cast<float>(i));
         }
         ASSERT_TRUE(digest.have_unprocessed());
         ASSERT_TRUE(digest.processed().empty());
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-        // Tight limit blocks allocating _processed / _cumulative during lazy _process().
         tracker->set_limit(tracker->consumption() + 512);
-        bool caught = false;
-        try {
-            static_cast<void>(digest.quantile(0.5f));
-        } catch (const Exception& e) {
-            caught = (e.code() == ErrorCode::MEM_ALLOC_FAILED);
-        }
-        EXPECT_TRUE(caught);
+        tdigest_tracking_test::expect_mem_alloc_failed(
+                [&]() { static_cast<void>(digest.quantile(0.5F)); });
     }
-    assert_clean();
+    tdigest_tracking_test::assert_tracker_clean(tracker, 0);
 }
 
 } // namespace doris
