@@ -136,8 +136,6 @@ public:
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
 
-    // Expose shared pruning state through the native execution model.
-    bool current_split_pruned() const override;
     // Report shared COUNT, a retained planning aggregate, or successfully materialized COUNT/MINMAX.
     bool current_split_uses_aggregate_pushdown() const override;
 

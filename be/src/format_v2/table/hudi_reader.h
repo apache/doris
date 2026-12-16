@@ -77,7 +77,6 @@ public:
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
     Status get_block(Block* block, bool* eos) override;
-    bool current_split_pruned() const override;
     bool current_split_uses_aggregate_pushdown() const override;
     Status abort_split() override;
     Status close() override;

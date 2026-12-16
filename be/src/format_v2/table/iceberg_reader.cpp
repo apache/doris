@@ -1716,9 +1716,6 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
     RETURN_IF_ERROR(NativeTableReader::prepare_split(resource_options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // Iceberg data files are immutable once referenced by a snapshot; updates create new data files
     // at new paths instead of overwriting existing files. This lets the Parquet V2 reader use page
     // cache when the scan range does not carry an mtime, without extending V1's path::0 behavior to

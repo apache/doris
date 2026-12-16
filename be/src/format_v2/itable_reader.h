@@ -141,6 +141,8 @@ public:
 
     // Replace the previous split's state with this split's range, partitions and predicate snapshot.
     // Reset EOF/count state and perform safe pruning; preparation need not open a physical reader.
+    // Return SPLIT_PRUNED when partition predicates reject the entire split. The scanner then
+    // completes the range without aborting, planning children or reading rows.
     virtual Status prepare_split(const SplitReadOptions& options) = 0;
 
     // Replace predicates for the current split, including before lazy reader creation. An optional
@@ -151,9 +153,6 @@ public:
             std::optional<uint64_t> condition_cache_digest = std::nullopt,
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr) = 0;
-
-    // Report that preparation rejected the whole split without producing rows.
-    virtual bool current_split_pruned() const = 0;
 
     // Report an aggregate path actually selected for this split, not eligibility or an opcode.
     // COUNT carriers and MIN/MAX candidates must not train the scanner's physical row-width

@@ -136,6 +136,7 @@ namespace ErrorCode {
     E(WORKLOAD_GROUP_MEMORY_EXCEEDED, -258, false);          \
     E(PROCESS_MEMORY_EXCEEDED, -259, false);                 \
     E(INVALID_INPUT_SYNTAX, -260, false);                    \
+    E(SPLIT_PRUNED, -261, false);                            \
     E(CE_CMD_PARAMS_ERROR, -300, true);                      \
     E(CE_BUFFER_TOO_SMALL, -301, true);                      \
     E(CE_CMD_NOT_VALID, -302, true);                         \
@@ -454,6 +455,13 @@ public:
 
     static Status OK() { return {}; }
 
+    // Pruning is a normal prepare_split outcome. Propagate it without allocating an error message.
+    static Status SplitPruned() {
+        Status status;
+        status._code = ErrorCode::SPLIT_PRUNED;
+        return status;
+    }
+
     template <bool stacktrace = true, typename... Args>
     static Status FatalError(std::string_view msg, Args&&... args) {
 #ifndef NDEBUG
@@ -563,7 +571,9 @@ public:
 
     std::string_view msg() const { return _err_msg ? _err_msg->_msg : std::string_view(""); }
 
-    std::pair<int, std::string> retrieve_error_msg() { return {_code, std::move(_err_msg->_msg)}; }
+    std::pair<int, std::string> retrieve_error_msg() {
+        return {_code, _err_msg ? std::move(_err_msg->_msg) : std::string {}};
+    }
 
 private:
     int _code;

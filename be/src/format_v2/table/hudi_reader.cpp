@@ -60,9 +60,6 @@ Status HudiReader::prepare_split(const format::SplitReadOptions& options) {
     RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // This native reader only receives Hudi base-file splits that do not require merging delta
     // logs. Hudi creates a new versioned base file for updates and compaction instead of modifying
     // an existing Parquet/ORC base file in place, so missing mtime does not make its page-cache key
@@ -202,11 +199,6 @@ Status HudiHybridReader::refresh_conjuncts(
 Status HudiHybridReader::get_block(Block* block, bool* eos) {
     DORIS_CHECK(_current_split_reader != nullptr);
     return _current_split_reader->get_block(block, eos);
-}
-
-bool HudiHybridReader::current_split_pruned() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
 }
 
 bool HudiHybridReader::current_split_uses_aggregate_pushdown() const {

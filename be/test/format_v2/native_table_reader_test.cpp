@@ -1933,8 +1933,7 @@ TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     pruned_split.partition_values.emplace("part", Field::create_field<TYPE_INT>(7));
     pruned_split.partition_prune_conjuncts.push_back(VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 10))));
-    ASSERT_TRUE(reader.prepare_split(pruned_split).ok());
-    EXPECT_TRUE(reader.current_split_pruned());
+    EXPECT_TRUE(reader.prepare_split(pruned_split).is<ErrorCode::SPLIT_PRUNED>());
     ASSERT_NE(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum"), nullptr);
     EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 1);
 
@@ -1944,7 +1943,7 @@ TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     retained_split.partition_prune_conjuncts.push_back(VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 10))));
     ASSERT_TRUE(reader.prepare_split(retained_split).ok());
-    EXPECT_FALSE(reader.current_split_pruned());
+    EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 1);
 }
 
 TEST(NativeTableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartitionPredicate) {
@@ -1981,7 +1980,6 @@ TEST(NativeTableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartition
 
     ASSERT_TRUE(reader.prepare_split(split).ok());
     EXPECT_FALSE(predicate_executed);
-    EXPECT_FALSE(reader.current_split_pruned());
     ASSERT_NE(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum"), nullptr);
     EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 0);
 }

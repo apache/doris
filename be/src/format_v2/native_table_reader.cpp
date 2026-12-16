@@ -1628,7 +1628,6 @@ std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDes
 Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    _current_split_pruned = false;
     _all_runtime_filters_applied_for_split = options.all_runtime_filters_applied;
     _condition_cache_digest_covers_current_split = options.condition_cache_digest.has_value();
     if (options.condition_cache_digest.has_value()) {
@@ -1654,11 +1653,12 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     _row_ids = options.row_ids;
     _remaining_table_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
-    RETURN_IF_ERROR(_evaluate_partition_prune_conjuncts(options.partition_prune_conjuncts,
-                                                        &_current_split_pruned));
-    if (_current_split_pruned) {
+    bool pruned = false;
+    RETURN_IF_ERROR(
+            _evaluate_partition_prune_conjuncts(options.partition_prune_conjuncts, &pruned));
+    if (pruned) {
         COUNTER_UPDATE(_profile.runtime_filter_partition_pruned_range_counter, 1);
-        return Status::OK();
+        return Status::SplitPruned();
     }
     // A table-level row count is only equivalent to scanning the split when no row predicate is
     // active and no predicate can arrive later. The metadata path can return several batches for
@@ -1713,9 +1713,6 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
     RETURN_IF_ERROR(TableReaderRuntime::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (_current_split_pruned) {
-        return Status::OK();
-    }
     auto system_type = TFileType::FILE_LOCAL;
     if (_scan_params != nullptr && _scan_params->__isset.file_type) {
         system_type = _scan_params->file_type;
@@ -1749,7 +1746,7 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
 // NOLINTNEXTLINE(readability-function-size)
 Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSplit& source_split) {
     SCOPED_TIMER(_profile.total_timer);
-    if (!FileReaderFactory::supports_physical_splits(_format) || _current_split_pruned ||
+    if (!FileReaderFactory::supports_physical_splits(_format) ||
         _current_split_uses_aggregate_pushdown || _current_task == nullptr) {
         return std::nullopt;
     }
@@ -2137,7 +2134,6 @@ Status TableReaderRuntime::abort_split() {
     SCOPED_TIMER(_profile.close_timer);
     _remaining_table_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
-    _current_split_pruned = false;
     return Status::OK();
 }
 Status TableReaderRuntime::close() {
@@ -2159,10 +2155,6 @@ void NativeTableReader::set_batch_size(size_t batch_size) {
     }
 }
 
-bool NativeTableReader::current_split_pruned() const {
-    return _current_split_pruned;
-}
-
 bool NativeTableReader::current_split_uses_aggregate_pushdown() const {
     return _current_split_uses_aggregate_pushdown || _metadata_aggregate_result.has_value();
 }
@@ -2182,7 +2174,6 @@ Status NativeTableReader::abort_split() {
     _remaining_table_level_count = -1;
     _remaining_file_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
-    _current_split_pruned = false;
     return Status::OK();
 }
 

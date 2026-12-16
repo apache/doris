@@ -528,11 +528,11 @@ Status FileScannerV2::_prepare_current_split() {
     std::map<std::string, Field> partition_values;
     RETURN_IF_ERROR(_generate_partition_values(_current_range, &partition_values));
     const auto status = _prepare_table_reader_split(_current_range, std::move(partition_values));
+    if (status.is<ErrorCode::SPLIT_PRUNED>()) {
+        return _complete_current_split();
+    }
     if (!status.ok()) {
         return _handle_split_error(status);
-    }
-    if (_table_reader->current_split_pruned()) {
-        return _complete_current_split();
     }
     _update_file_counter(_file_counter, _current_split);
     // With a single scanner, scheduling children only repeats reader setup.
