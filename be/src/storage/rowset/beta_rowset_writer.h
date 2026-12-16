@@ -260,7 +260,7 @@ protected:
     // Bounds from linked rowsets or the key group of a vertical writer.
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
     std::optional<bool> _segments_key_bounds_truncated;
-    bool _linked_key_bounds_aggregated = false;
+    bool _segments_key_bounds_aggregated = false;
 
     // counters and statistics maintained during add_rowset
     std::atomic<int64_t> _num_rows_written;

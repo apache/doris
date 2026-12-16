@@ -895,7 +895,7 @@ Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
     RETURN_IF_ERROR(rowset->get_segments_key_bounds(&_segments_encoded_key_bounds));
     rowset->get_num_segment_rows(&_segment_num_rows);
     _segments_key_bounds_truncated = rowset_meta->is_segments_key_bounds_truncated();
-    _linked_key_bounds_aggregated = rowset_meta->is_segments_key_bounds_aggregated();
+    _segments_key_bounds_aggregated = rowset_meta->is_segments_key_bounds_aggregated();
 
     // TODO update zonemap
     if (rowset->rowset_meta()->has_delete_predicate()) {
@@ -1129,7 +1129,7 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     // Clone and linked schema change inherit the source overlap. A rowset-wide [a,d]
     // can represent overlapping segments [a,c] and [b,d]. Only compare complete
     // per-segment bounds; old rowsets may have no bounds at all.
-    if (!_linked_key_bounds_aggregated && bounds_count > 0 && bounds_count == segment_num) {
+    if (!_segments_key_bounds_aggregated && bounds_count > 0 && bounds_count == segment_num) {
         const bool overlapping = is_segment_overlapping(segments_encoded_key_bounds);
         // With cluster keys, the stored primary-key bounds describe a different order.
         if (!overlapping && _context.tablet_schema->cluster_key_uids().empty()) {
@@ -1143,7 +1143,7 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
 
     if (check_segment_num && config::check_segment_when_build_rowset_meta) {
         // Linked inputs may already be aggregated. Fresh writes aggregate only below.
-        const auto expected_bounds = _linked_key_bounds_aggregated ? 1 : segment_num;
+        const auto expected_bounds = _segments_key_bounds_aggregated ? 1 : segment_num;
         if (bounds_count != expected_bounds) {
             return Status::InternalError(
                     "expected {} key bounds, got {} for {} segments, tablet={}, rowset={}",
@@ -1176,7 +1176,7 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     rowset_meta->set_index_disk_size(total_index_size + _total_index_size);
     // Turning aggregation off on the destination cannot recover per-segment bounds.
     const bool aggregate_key_bounds =
-            _linked_key_bounds_aggregated ||
+            _segments_key_bounds_aggregated ||
             (config::enable_aggregate_non_mow_key_bounds &&
              !_context.enable_unique_key_merge_on_write && !_rowset_meta->is_changelog());
     rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
