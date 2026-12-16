@@ -62,18 +62,6 @@ suite("test_iceberg_hadoop_case_sensibility", "p0,external") {
                 exception "database exists"
                 exception "iceberg_hadoop_case_db2"
             }
-            if (case_type.equals("0")) {
-                // The direct Hadoop commit must still preserve the other columns on an unchanged table.
-                def target = "iceberg_hadoop_case_db1.drop_column_check"
-                sql "CREATE TABLE ${target} (id INT, metric INT, payload STRING)"
-                try {
-                    sql "ALTER TABLE ${target} DROP COLUMN payload"
-                    assertEquals(["id", "metric"], sql("DESC ${target}").collect { it[0] })
-                } finally {
-                    sql "DROP TABLE IF EXISTS ${target}"
-                }
-            }
-
             // 2. drop database
             qt_sql4 """show databases like "%iceberg_hadoop_case_db1%";"""
             sql """drop database iceberg_hadoop_case_db1;"""
@@ -99,6 +87,14 @@ suite("test_iceberg_hadoop_case_sensibility", "p0,external") {
             sql """create database iceberg_hadoop_case_db1;"""
             sql """create database iceberg_hadoop_case_db2;"""
             sql """create database ICEBERG_HADOOP_CASE_DB2;"""
+
+            if (case_type.equals("0")) {
+                // Run after the empty-database checks so a failed DROP or DESC leaves the table intact.
+                sql "DROP TABLE IF EXISTS iceberg_hadoop_case_db1.drop_column_check"
+                sql "CREATE TABLE iceberg_hadoop_case_db1.drop_column_check (id INT, metric INT, payload STRING)"
+                sql "ALTER TABLE iceberg_hadoop_case_db1.drop_column_check DROP COLUMN payload"
+                qt_desc_drop_column "DESC iceberg_hadoop_case_db1.drop_column_check"
+            }
 
             sql """use iceberg_hadoop_case_db1"""
             sql """use iceberg_hadoop_case_db2"""
