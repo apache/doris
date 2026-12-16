@@ -35,6 +35,13 @@ final class IcebergEncryptionRead {
     private IcebergEncryptionRead() {
     }
 
+    private static TableMetadata readMetadata(Table table) {
+        if (table instanceof IcebergServerPlannedReadView) {
+            return ((IcebergServerPlannedReadView) table).metadata();
+        }
+        return table instanceof HasTableOperations ? ((HasTableOperations) table).operations().current() : null;
+    }
+
     static boolean isEncrypted(Table table) {
         if (hasEncryptionMetadata(table)) {
             return true;
@@ -74,8 +81,7 @@ final class IcebergEncryptionRead {
     }
 
     private static boolean hasEncryptionMetadata(Table table) {
-        TableMetadata metadata = table instanceof HasTableOperations
-                ? ((HasTableOperations) table).operations().current() : null;
+        TableMetadata metadata = readMetadata(table);
         return table.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
                 || hasEncryptionMetadata(metadata);
     }
@@ -96,8 +102,7 @@ final class IcebergEncryptionRead {
 
     private static void check(Table table, IcebergCatalogProperties catalog, ConnectorContext context,
             boolean fileEncrypted) {
-        TableMetadata metadata = table instanceof HasTableOperations
-                ? ((HasTableOperations) table).operations().current() : null;
+        TableMetadata metadata = readMetadata(table);
         // Removing the current write key does not make old snapshots plaintext. Retained table keys must
         // fence metadata-only COUNT and system tables before either path can bypass native reader admission.
         boolean declared = table.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)

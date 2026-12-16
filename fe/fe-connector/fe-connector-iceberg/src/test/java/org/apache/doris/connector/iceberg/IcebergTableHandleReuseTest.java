@@ -72,15 +72,20 @@ class IcebergTableHandleReuseTest {
                     if (method.getName().equals("allowDistributedPlanning")) {
                         return false;
                     }
+                    if (method.getName().equals("properties")) {
+                        return Collections.emptyMap();
+                    }
+                    if (method.getName().equals("encryption")) {
+                        return null;
+                    }
                     throw new AssertionError("DDL must not read scan metadata: " + method.getName());
                 });
         ops.table = serverPlanned;
         IcebergConnectorMetadata metadata = metadata(ops, null);
         ConnectorSession session = session("ddl", new TestStatementScope());
 
-        RuntimeException scanFailure = Assertions.assertThrows(RuntimeException.class,
-                () -> metadata.getTableHandle(session, "db1", "t1"));
-        Assertions.assertTrue(scanFailure.getMessage().contains("server-side scan planning"));
+        ConnectorTableHandle scanHandle = metadata.getTableHandle(session, "db1", "t1").orElseThrow();
+        Assertions.assertNotNull(scanHandle);
         Assertions.assertTrue(metadata.tableExists(session, "db1", "t1"));
         int loads = (int) ops.log.stream().filter(s -> s.startsWith("loadTable:")).count();
         ConnectorTableHandle handle = metadata.getTableHandleForDdl(session, "db1", "t1").orElseThrow();

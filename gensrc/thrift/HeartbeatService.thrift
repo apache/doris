@@ -77,6 +77,8 @@ struct TBackendInfo {
     14: optional i32 native_file_encryption_version
     // FORMAT_AVRO was reserved before native Avro data/delete reads were implemented.
     15: optional bool supports_native_avro_reader
+    // Advertises BE support for Iceberg server-side per-file residual expression evaluation.
+    16: optional bool supports_iceberg_scan_residual
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

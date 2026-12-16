@@ -10160,6 +10160,339 @@ TEST(IcebergEncryptionTest, EncryptedAggregatesCannotUseTableLevelRowCounts) {
 }
 #endif
 
+TIcebergResidualLiteral make_int_residual_literal(int32_t value) {
+    TIcebergResidualLiteral lit;
+    lit.__set_type(TIcebergResidualLiteralType::INT);
+    lit.__set_int_val(value);
+    return lit;
+}
+
+TIcebergResidualExpr make_int_cmp_residual(TIcebergResidualOp::type op, int32_t field_id,
+                                           int32_t value) {
+    TIcebergResidualNode node;
+    node.__set_op(op);
+    node.__set_field_id(field_id);
+    node.__set_literals({make_int_residual_literal(value)});
+    node.__set_num_children(0);
+    TIcebergResidualExpr expr;
+    expr.__set_nodes({std::move(node)});
+    return expr;
+}
+
+static void check_residual_values(const std::string& path, FileFormat format,
+                                  TFileScanRangeParams& params,
+                                  const std::vector<ColumnDefinition>& columns, int id_index,
+                                  int field_id, TIcebergResidualOp::type op,
+                                  const TIcebergResidualLiteral& literal,
+                                  const std::vector<int32_t>& expected) {
+    TIcebergResidualNode node;
+    node.__set_op(op);
+    node.__set_field_id(field_id);
+    node.__set_literals({literal});
+    TIcebergResidualExpr residual;
+    residual.__set_nodes({node});
+    auto desc = make_iceberg_table_format_desc(path, {}, 3);
+    desc.iceberg_params.__set_residual_expr(residual);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("typed_residual");
+    io::FileReaderStats stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&stats, &cache_stats);
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile, format);
+    auto split = build_split_options(path);
+    split.current_split_format = format;
+    split.current_range.__set_table_format_params(desc);
+    auto status = reader.prepare_split(split);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<int32_t> actual;
+    bool eof = false;
+    while (!eof) {
+        auto block = build_table_block(columns);
+        status = reader.get_block(&block, &eof);
+        ASSERT_TRUE(status.ok()) << status;
+        for (size_t row = 0; row < block.rows(); ++row) {
+            actual.push_back((*block.get_by_position(id_index).column)[row].get<TYPE_INT>());
+        }
+    }
+    EXPECT_EQ(actual, expected);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergResidualTest, UuidUsesSignedHighAndLowHalves) {
+    test::ScopedTempDirectory directory("iceberg-residual-uuid");
+    std::string zero(16, '\0');
+    auto high = zero;
+    auto low = zero;
+    high[0] = low[8] = '\x80';
+    TIcebergResidualLiteral literal;
+    literal.__set_type(TIcebergResidualLiteralType::UUID);
+    literal.__set_binary_val(zero);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>()),
+            make_table_column(1, "u", std::make_shared<DataTypeUUID>())};
+    for (auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        auto path = (directory.path() / (format == FileFormat::PARQUET ? "u.parquet" : "u.orc"))
+                            .string();
+        ASSERT_NO_FATAL_FAILURE(
+                write_iceberg_uuid_file(path, format, {zero, high, low, std::nullopt}, true));
+        auto params = make_local_scan_params(format);
+        params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+        ASSERT_NO_FATAL_FAILURE(check_residual_values(path, format, params, columns, 0, 1,
+                                                      TIcebergResidualOp::LT, literal, {1, 2, 3}));
+    }
+}
+
+TEST(IcebergResidualTest, MissingTimeDefaultAndFarFutureTimestamp) {
+    test::ScopedTempDirectory directory("iceberg-residual-temporal");
+    const auto data_path = (directory.path() / "data.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(data_path, "id", {0, 1}, 0));
+    TColumnType placeholder;
+    placeholder.__set_type(TPrimitiveType::STRING);
+    auto params = make_local_parquet_scan_params();
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 0),
+                  external_schema_field("tm", 99, {}, "00:00", placeholder, false, true)})});
+    TIcebergResidualLiteral literal;
+    literal.__set_type(TIcebergResidualLiteralType::TIME);
+    literal.__set_long_val(0);
+    ASSERT_NO_FATAL_FAILURE(
+            check_residual_values(data_path, FileFormat::PARQUET, params,
+                                  {make_table_column(0, "id", std::make_shared<DataTypeInt32>())},
+                                  0, 99, TIcebergResidualOp::EQ, literal, {0, 1}));
+
+    const auto ts_path = (directory.path() / "ts.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(
+            write_timestamp_int_parquet_file(ts_path, {0, 1700000000000000LL}, {1, 2}));
+    auto ts_params = make_local_parquet_scan_params();
+    ts_params.__set_enable_mapping_timestamp_tz(true);
+    literal.__set_type(TIcebergResidualLiteralType::TIMESTAMPTZ);
+    literal.__set_long_val(10413792000000000LL); // 2300-01-01 UTC, outside int64 nanoseconds.
+    ASSERT_NO_FATAL_FAILURE(check_residual_values(
+            ts_path, FileFormat::PARQUET, ts_params,
+            {make_table_column(0, "event_time", std::make_shared<DataTypeTimeStampTz>(6)),
+             make_table_column(1, "id", std::make_shared<DataTypeInt32>())},
+            1, 0, TIcebergResidualOp::LT, literal, {1, 2}));
+}
+
+TEST(IcebergResidualTest, FiltersRowsIncludingHiddenUnprojectedColumn) {
+    test::ScopedTempDirectory directory("iceberg-residual-hidden");
+    const auto data_path = (directory.path() / "data.parquet").string();
+    write_int_pair_parquet_file(data_path, {1, 2, 3, 4}, {10, 20, 30, 40},
+                                {"v1", "v2", "v3", "v4"});
+
+    auto params = make_local_parquet_scan_params();
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 0), external_schema_field("score", 1),
+                  external_schema_field("value", 2)})});
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("iceberg_residual_hidden");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+
+    // Project ONLY `value` (field_id=2); filter by hidden `id <= 2` (field_id=0).
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(2, "value", std::make_shared<DataTypeString>())};
+
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+
+    auto split = build_split_options(data_path);
+    auto desc = make_iceberg_table_format_desc(data_path, {}, 2);
+    desc.iceberg_params.__set_residual_expr(make_int_cmp_residual(TIcebergResidualOp::LT_EQ, 0, 2));
+    split.current_range.__set_table_format_params(desc);
+
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    std::vector<std::string> values;
+    bool eof = false;
+    while (!eof) {
+        auto block = build_table_block(columns);
+        const auto status = reader.get_block(&block, &eof);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(block.columns(), 1);
+        for (size_t row = 0; row < block.rows(); ++row) {
+            values.push_back((*block.get_by_position(0).column)[row].get<TYPE_STRING>());
+        }
+    }
+    EXPECT_EQ(values, (std::vector<std::string> {"v1", "v2"}));
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergResidualTest, DistinctPerSplitResidualsAndPlainSplitDoNotLeak) {
+    test::ScopedTempDirectory directory("iceberg-residual-multi-split");
+    const auto data_path = (directory.path() / "data.parquet").string();
+    write_int_pair_parquet_file(data_path, {1, 2, 3, 4}, {10, 20, 30, 40},
+                                {"v1", "v2", "v3", "v4"});
+
+    auto params = make_local_parquet_scan_params();
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 0), external_schema_field("score", 1),
+                  external_schema_field("value", 2)})});
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("iceberg_residual_multi_split");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+
+    auto run_split = [&](std::optional<TIcebergResidualExpr> residual) {
+        auto split = build_split_options(data_path);
+        auto desc = make_iceberg_table_format_desc(data_path, {}, 2);
+        if (residual.has_value()) {
+            desc.iceberg_params.__set_residual_expr(*residual);
+        }
+        split.current_range.__set_table_format_params(desc);
+        EXPECT_TRUE(reader.prepare_split(split).ok());
+        std::vector<int32_t> ids;
+        bool eof = false;
+        while (!eof) {
+            auto block = build_table_block(columns);
+            const auto status = reader.get_block(&block, &eof);
+            EXPECT_TRUE(status.ok()) << status;
+            for (size_t row = 0; row < block.rows(); ++row) {
+                ids.push_back((*block.get_by_position(0).column)[row].get<TYPE_INT>());
+            }
+        }
+        return ids;
+    };
+
+    EXPECT_EQ(run_split(make_int_cmp_residual(TIcebergResidualOp::LT_EQ, 0, 2)),
+              (std::vector<int32_t> {1, 2}));
+    EXPECT_EQ(run_split(make_int_cmp_residual(TIcebergResidualOp::GT_EQ, 0, 4)),
+              (std::vector<int32_t> {4}));
+    EXPECT_EQ(run_split(std::nullopt), (std::vector<int32_t> {1, 2, 3, 4}));
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergResidualTest, MissingColumnUsesInitialDefaultAndInvalidResidualFails) {
+    test::ScopedTempDirectory directory("iceberg-residual-missing-col");
+    const auto data_path = (directory.path() / "data.parquet").string();
+    write_int_pair_parquet_file(data_path, {1, 2, 3}, {10, 20, 30}, {"v1", "v2", "v3"});
+
+    TColumnType extra_type;
+    extra_type.__set_type(TPrimitiveType::INT);
+    auto missing_field = external_schema_field("extra", 99, {}, "7", extra_type, false, true);
+
+    auto params = make_local_parquet_scan_params();
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info(
+            {external_schema(100, {external_schema_field("id", 0), missing_field})});
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("iceberg_residual_missing");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+
+    // extra == 7 matches initial default -> all 3 rows survive.
+    auto split_match = build_split_options(data_path);
+    auto desc_match = make_iceberg_table_format_desc(data_path, {}, 3);
+    desc_match.iceberg_params.__set_residual_expr(
+            make_int_cmp_residual(TIcebergResidualOp::EQ, 99, 7));
+    split_match.current_range.__set_table_format_params(desc_match);
+    ASSERT_TRUE(reader.prepare_split(split_match).ok());
+    std::vector<int32_t> matched_ids;
+    bool eof = false;
+    while (!eof) {
+        auto block = build_table_block(columns);
+        ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+        for (size_t row = 0; row < block.rows(); ++row) {
+            matched_ids.push_back((*block.get_by_position(0).column)[row].get<TYPE_INT>());
+        }
+    }
+    EXPECT_EQ(matched_ids, (std::vector<int32_t> {1, 2, 3}));
+
+    // extra == 8 does not match initial default 7 -> 0 rows survive.
+    auto split_miss = build_split_options(data_path);
+    auto desc_miss = make_iceberg_table_format_desc(data_path, {}, 3);
+    desc_miss.iceberg_params.__set_residual_expr(
+            make_int_cmp_residual(TIcebergResidualOp::EQ, 99, 8));
+    split_miss.current_range.__set_table_format_params(desc_miss);
+    ASSERT_TRUE(reader.prepare_split(split_miss).ok());
+    std::vector<int32_t> missed_ids;
+    eof = false;
+    while (!eof) {
+        auto block = build_table_block(columns);
+        ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+        for (size_t row = 0; row < block.rows(); ++row) {
+            missed_ids.push_back((*block.get_by_position(0).column)[row].get<TYPE_INT>());
+        }
+    }
+    EXPECT_TRUE(missed_ids.empty());
+
+    // Unknown field id fails explicitly when opening the split's file scan request.
+    auto split_bad = build_split_options(data_path);
+    auto desc_bad = make_iceberg_table_format_desc(data_path, {}, 2);
+    desc_bad.iceberg_params.__set_residual_expr(
+            make_int_cmp_residual(TIcebergResidualOp::EQ, 777, 1));
+    split_bad.current_range.__set_table_format_params(desc_bad);
+    ASSERT_TRUE(reader.prepare_split(split_bad).ok());
+    auto bad_block = build_table_block(columns);
+    bool bad_eof = false;
+    const auto bad_status = reader.get_block(&bad_block, &bad_eof);
+    EXPECT_FALSE(bad_status.ok());
+    EXPECT_NE(bad_status.to_string().find("777"), std::string::npos) << bad_status;
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergResidualTest, ResidualDisablesCountPushdown) {
+    test::ScopedTempDirectory directory("iceberg-residual-no-agg");
+    const auto data_path = (directory.path() / "data.parquet").string();
+    write_int_pair_parquet_file(data_path, {1, 2, 3, 4}, {10, 20, 30, 40},
+                                {"v1", "v2", "v3", "v4"});
+
+    auto params = make_local_parquet_scan_params();
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 0), external_schema_field("score", 1),
+                  external_schema_field("value", 2)})});
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("iceberg_residual_no_agg");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    reader._push_down_agg_type = TPushAggOp::type::COUNT;
+    reader._push_down_count_columns = std::vector<GlobalIndex>();
+
+    auto split = build_split_options(data_path);
+    auto desc = make_iceberg_table_format_desc(data_path, {}, 2);
+    desc.iceberg_params.__set_residual_expr(make_int_cmp_residual(TIcebergResidualOp::LT_EQ, 0, 2));
+    split.current_range.__set_table_format_params(desc);
+
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    size_t row_count = 0;
+    bool eof = false;
+    while (!eof) {
+        auto block = build_table_block(columns);
+        ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+        row_count += block.rows();
+    }
+    EXPECT_EQ(row_count, 2);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 } // namespace
 TEST(IcebergV2ReaderTest, AvroEqualityDeletesPreserveInstantsAcrossDstFold) {
     test::ScopedTempDirectory temp("iceberg_avro_dst");
