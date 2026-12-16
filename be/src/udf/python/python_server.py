@@ -941,14 +941,25 @@ class InlineUDFLoader(UDFLoader):
         return AdaptivePythonUDF(self.python_udf_meta, func)
 
 
-def configure_udf_module_path(location: str) -> None:
+def _is_regular_package_dir(dir_path: str) -> bool:
+    return any(
+        os.path.isfile(os.path.join(dir_path, f"__init__{suffix}"))
+        for suffix in importlib.machinery.all_suffixes()
+    )
+
+
+def configure_udf_module_path(location: str, symbol: str = "") -> None:
     location = os.path.abspath(location)
+    parts = symbol.split(".") if symbol else []
+    declared_package = parts[0].strip() if len(parts) > 2 and parts[0].strip() else None
     module_names = set()
     with os.scandir(location) as entries:
         for entry in entries:
             if entry.is_dir():
-                # Earlier workers may have generated this bytecode cache directory.
-                if entry.name != "__pycache__":
+                # Skip resource-only directories (no __init__.* unless _ensure_package_init() promotes it).
+                if entry.name != "__pycache__" and (
+                    entry.name == declared_package or _is_regular_package_dir(entry.path)
+                ):
                     module_names.add(entry.name)
             else:
                 for suffix in importlib.machinery.all_suffixes():
@@ -1736,7 +1747,7 @@ class FlightServer(flight.FlightServerBase):
             if self._bound_function_id is None:
                 # Keep the original module names cached for lazy imports and UDAF pickle.
                 if python_udf_meta.udf_load_type == 1:
-                    configure_udf_module_path(python_udf_meta.location)
+                    configure_udf_module_path(python_udf_meta.location, python_udf_meta.symbol)
                 self._bound_runtime_version = python_udf_meta.runtime_version
                 self._bound_function_id = python_udf_meta.id
                 return

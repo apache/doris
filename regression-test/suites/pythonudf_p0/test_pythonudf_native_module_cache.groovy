@@ -16,6 +16,7 @@
 // under the License.
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 suite("test_pythonudf_native_module_cache") {
     def runtime_version = getPythonUdfRuntimeVersion()
@@ -62,9 +63,9 @@ suite("test_pythonudf_native_module_cache") {
         def ready = new CountDownLatch(4)
         def start = new CountDownLatch(1)
         def workers = (0..<4).collect { worker ->
-            thread("native-module-cache-${worker}") {
+            extraThread("native-module-cache-${worker}") {
                 ready.countDown()
-                start.await()
+                assertTrue(start.await(60, TimeUnit.SECONDS))
                 3.times {
                     sql """INSERT INTO test_pythonudf_native_module_cache_results
                            SELECT split_part(res, ':', 1), CAST(split_part(res, ':', 2) AS INT)
@@ -75,9 +76,12 @@ suite("test_pythonudf_native_module_cache") {
                 }
             }
         }
-        ready.await()
-        start.countDown()
-        workers.each { it.get() }
+        try {
+            assertTrue(ready.await(60, TimeUnit.SECONDS))
+        } finally {
+            start.countDown()
+        }
+        workers.each { it.get(120, TimeUnit.SECONDS) }
         // All concurrent calls must reuse the same BE worker PID and import modules only once.
         qt_concurrent_import """SELECT COUNT(*), COUNT(DISTINCT pid), MIN(value), MAX(value)
                                 FROM test_pythonudf_native_module_cache_results"""
