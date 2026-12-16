@@ -89,6 +89,15 @@ class HadoopClientOptionsTest {
     }
 
     @Test
+    void usesViewFsAuthorityToSeparateTableAndEntry() {
+        Map<String, String> input = Map.of(
+                "fs.defaultFS", "viewfs://team.linkNfly.prod/",
+                "fs.viewfs.mounttable.team.linkNfly.prod.link./warehouse", "hdfs://nn/data,2026",
+                "fs.viewfs.mounttable.team.linkNfly.prod.homedir", "/users");
+        Assertions.assertEquals(input, HadoopClientOptions.forStatement(input));
+    }
+
+    @Test
     void checksEachMountTarget() {
         String key = "fs.viewfs.mounttable.cluster.one.linkMerge./warehouse";
         Assertions.assertTrue(HadoopClientOptions.isHdfsOption(key, "hdfs://one/data,hdfs://two/data"));

@@ -41,7 +41,6 @@ import org.apache.doris.thrift.TTVFWriterType;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
 
-import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -136,8 +135,7 @@ public class TVFTableSink extends DataSink {
                     filePath = normalizeSinkPath(storageAdapter, filePath);
                     // OSS-HDFS expands the bucket authority. The native writer strips this exact prefix.
                     if (storageAdapter.getType() == StorageTypeId.OSS_HDFS) {
-                        String root = HadoopClientOptions.defaultFsFromUri(URI.create(filePath));
-                        backendConnectProps.put("fs.defaultFS", root);
+                        backendConnectProps.put("fs.defaultFS", ossHdfsRoot(filePath));
                     }
                 }
             } catch (Exception e) {
@@ -236,7 +234,18 @@ public class TVFTableSink extends DataSink {
                 filePath = Location.of(defaultFs).resolve(filePath).uri();
             }
         }
+        if (adapter.getType() == StorageTypeId.OSS_HDFS) {
+            // Only the authority needs endpoint normalization. Hadoop paths can contain literal
+            // spaces, percent signs and other characters that a URI parser would reject or reinterpret.
+            String root = ossHdfsRoot(filePath);
+            return adapter.validateAndNormalizeUri(root) + filePath.substring(root.length());
+        }
         return adapter.validateAndNormalizeUri(filePath);
+    }
+
+    private static String ossHdfsRoot(String filePath) {
+        int pathStart = filePath.indexOf('/', "oss://".length());
+        return pathStart < 0 ? filePath : filePath.substring(0, pathStart);
     }
 
     private TFileType getFileType(String tvfName) throws AnalysisException {

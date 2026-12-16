@@ -130,7 +130,7 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         });
     }
 
-    private static boolean isHdfsProviderOption(String key, String value) {
+    private boolean isHdfsProviderOption(String key, String value) {
         Set<String> implementations = HDFS_IMPLEMENTATIONS.get(key);
         if (implementations != null) {
             if (!implementations.contains(StringUtils.trimToEmpty(value))) {
@@ -138,7 +138,7 @@ public class HdfsProperties extends HdfsCompatibleProperties {
             }
             return true;
         }
-        return VIEWFS_SETTINGS.contains(key) || HadoopClientOptions.isHdfsOption(key, value);
+        return VIEWFS_SETTINGS.contains(key) || HadoopClientOptions.isHdfsOption(key, value, origProps);
     }
 
     private void initBackendConfigProperties() {

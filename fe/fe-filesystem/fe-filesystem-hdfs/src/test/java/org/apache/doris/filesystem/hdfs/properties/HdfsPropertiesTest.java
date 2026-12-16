@@ -44,6 +44,24 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void recognizesCompleteViewFsTableNameBeforeParsingLinkTypes() {
+        for (String table : new String[] {"team.linkRegex.prod", "team.linkNfly.prod"}) {
+            String prefix = "fs.viewfs.mounttable." + table + ".";
+            Map<String, String> resource = Map.of(
+                    "fs.defaultFS", "viewfs:///",
+                    "fs.viewfs.mounttable.default.name.key", table,
+                    prefix + "homedir", "/users",
+                    prefix + "link./warehouse", "hdfs://nn/data,2026",
+                    prefix + "linkRegex.^/dir.linkNfly.(.*)", "hdfs://nn/data/$1,2026");
+            Map<String, String> resolved = resolve(resource);
+            resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                    "fs.viewfs.mounttable.default.name.key", table,
+                    prefix + "linkMerge./dir.linkRegex.test", "hdfs://one/data,relative")));
+        }
+    }
+
+    @Test
     void rejectsUnrecognizedViewFsImplementations() {
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> resolve(Map.of("fs.hdfs.impl", "test.Unconfigured")));

@@ -92,7 +92,7 @@ public class JfsProperties extends HdfsCompatibleProperties {
         }
         userOverriddenConfig = new HashMap<>();
         origProps.forEach((key, value) -> {
-            if (HadoopClientOptions.isHdfsOption(key, value)) {
+            if (HadoopClientOptions.isHdfsOption(key, value, origProps)) {
                 userOverriddenConfig.put(key, value);
             }
         });

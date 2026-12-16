@@ -57,7 +57,10 @@ class TVFTableSinkTest {
             "jfs://volume/, /data/out_, jfs://volume/",
             "viewfs:///, /data/out_, viewfs:///",
             "oss://bucket, /data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
-            "oss://bucket, oss://bucket/data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com"
+            "oss://bucket, oss://bucket/data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com, /data/my report_, "
+                    + "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket, oss://bucket/data/report #1_%, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com"
     })
     void writerPathMatchesResolvedFileSystem(String root, String path, String expectedRoot) throws AnalysisException {
         Map<String, String> props = new HashMap<>(Map.of("file_path", path, "format", "csv"));
@@ -77,7 +80,8 @@ class TVFTableSinkTest {
         Assertions.assertEquals(expectedRoot, thrift.getHadoopConfig().get("fs.defaultFS"));
         // The native writer strips the filesystem root, then ensures a leading slash.
         String prefix = expectedRoot.endsWith("/") ? expectedRoot : expectedRoot + "/";
-        Assertions.assertEquals(prefix + "data/out_", thrift.getFilePath());
+        String fileName = path.substring(path.lastIndexOf('/') + 1);
+        Assertions.assertEquals(prefix + "data/" + fileName, thrift.getFilePath());
     }
 
     @Test
