@@ -35,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalView;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -149,6 +150,65 @@ public class PluginDrivenExternalViewBindingTest extends TestWithFeService {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> reordered.query("SELECT * FROM " + VIEW_DB + ".v").analyze());
         Assertions.assertTrue(error.getMessage().contains("changes position"));
+    }
+
+    @Test
+    public void forwardedViewNameCannotMoveToAnotherPosition() throws Exception {
+        String star = "SELECT * FROM inner_v";
+        assertMovedColumn(forwardingView(star, "c", "a"));
+        assertMovedColumn(forwardingView("SELECT /*+ ORDERED */ * FROM inner_v", "c", "a"));
+        assertMovedColumn(forwardingView("SELECT * FROM inner_v /*+ PREAGGOPEN */", "c", "a"));
+        Assertions.assertEquals(List.of("a", "e"), names(forwardingView(star, "a", "e").analyze().getPlan()));
+        for (String sql : List.of("SELECT c, d FROM inner_v", "SELECT * FROM (SELECT c, d FROM inner_v) s")) {
+            Assertions.assertEquals(List.of("c", "a"), names(forwardingView(sql, "c", "a").analyze().getPlan()));
+        }
+        try (ViewReader user = new ViewReader()) {
+            UserIdentity reader = connectContext.getCurrentUserIdentity();
+            Mockito.when(user.access.evalDataMaskPolicies(reader, "internal", VIEW_DB, "inner_v",
+                    ImmutableSet.of("a", "b", "c", "d")))
+                    .thenReturn(Collections.singletonMap("c", new DataMaskSpec("mask-c", "c + 1")));
+            assertMovedColumn(forwardingView("SELECT i.* FROM inner_v i WHERE d > 0", "c", "a"));
+            Mockito.verify(user.access).evalDataMaskPolicies(reader, "internal", VIEW_DB, "inner_v",
+                    ImmutableSet.of("a", "b", "c", "d"));
+        }
+    }
+
+    @Test
+    public void wildcardIgnoresViewNamesInWhereSubquery() {
+        PlanChecker outer = forwardingView("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM inner_v)", "x", "a");
+        Assertions.assertEquals(List.of("x", "a"), names(outer.analyze().getPlan()));
+    }
+
+    @Test
+    public void forwardedRepeatedLabelKeepsItsOriginalPosition() {
+        PlanChecker outer = new Fixture("SELECT * FROM inner_v", "a", "e").query("SELECT * FROM " + VIEW_DB + ".v");
+        outer.getCascadesContext().getStatementContext().getTables()
+                .put(List.of("internal", VIEW_DB, "inner_v"), view(10004L, "inner_v",
+                        definition("SELECT x AS a, x AS a FROM t", "c", "d")));
+        Assertions.assertEquals(List.of("a", "e"), names(outer.analyze().getPlan()));
+    }
+
+    private static void assertMovedColumn(PlanChecker checker) {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, checker::analyze);
+        Assertions.assertTrue(error.getMessage().contains("'a' changes position"), error::getMessage);
+    }
+
+    private PlanChecker forwardingView(String sql, String... names) {
+        PlanChecker outer = new Fixture(sql, names).query("SELECT * FROM " + VIEW_DB + ".v");
+        outer.getCascadesContext().getStatementContext().getTables()
+                .put(List.of("internal", VIEW_DB, "inner_v"), view(10004L, "inner_v",
+                        definition("SELECT x AS a, y AS b FROM t", "c", "d")));
+        return outer;
+    }
+
+    @Test
+    public void projectionOnlyDropsUnboundedViewSort() {
+        Fixture sorted = new Fixture("SELECT x FROM t ORDER BY x", "a");
+        Plan plan = sorted.query("SELECT a FROM " + VIEW_DB + ".v").analyze().getPlan();
+        Assertions.assertFalse(plan.anyMatch(LogicalSort.class::isInstance), plan::treeString);
+        Fixture limited = new Fixture("SELECT x FROM t ORDER BY x LIMIT 1", "a");
+        Plan top = limited.query("SELECT a FROM " + VIEW_DB + ".v").analyze().getPlan();
+        Assertions.assertTrue(top.anyMatch(LogicalSort.class::isInstance), top::treeString);
     }
 
     @Test

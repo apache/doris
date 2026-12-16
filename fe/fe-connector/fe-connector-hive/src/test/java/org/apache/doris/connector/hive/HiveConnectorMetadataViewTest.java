@@ -261,6 +261,18 @@ public class HiveConnectorMetadataViewTest {
     }
 
     @Test
+    public void partitionedViewIncludesTrailingPartitionColumns() {
+        FakeHmsClient client = new FakeHmsClient();
+        client.put(HmsTableInfo.builder().dbName(DB).tableName("v").tableType(VIRTUAL_VIEW)
+                .viewExpandedText("SELECT id, p FROM base")
+                .columns(List.of(col("id", "INT")))
+                .partitionKeys(List.of(col("p", "STRING"))).build());
+
+        ConnectorViewDefinition def = metadataOf(client).getViewDefinition(null, DB, "v");
+        Assertions.assertEquals(List.of("id", "p"), def.getColumns().stream().map(ConnectorColumn::getName).toList());
+    }
+
+    @Test
     public void getViewDefinitionDecodesPrestoBase64OriginalSql() {
         FakeHmsClient client = new FakeHmsClient();
         client.put(prestoView("pv", "SELECT * FROM employees"));
