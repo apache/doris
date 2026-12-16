@@ -34,10 +34,12 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/vertical_segment_writer.h"
+#include "storage/snapshot/snapshot_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_reader.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/creators.h"
 #include "testutil/test_config.h"
 
 namespace doris {
@@ -389,6 +391,50 @@ TEST_F(SegmentsKeyBoundsTruncationTest, CompareFuncTest) {
     }
     std::cout << fmt::format("count1={}, count2={}, count1/count2={}, total={}\n", count1, count2,
                              double(count1) / count2, total);
+}
+
+TEST_F(SegmentsKeyBoundsTruncationTest, ClonePreservesOverlapWithAggregatedBounds) {
+    disable_segments_key_bounds_truncation();
+    test::set_config(config::enable_aggregate_non_mow_key_bounds, true);
+    auto schema = create_schema(100);
+    auto blocks = generate_blocks(schema, {{"a", "c"}, {"b", "d"}});
+    auto source = create_rowset(schema, OVERLAPPING, blocks, 4, false);
+    const auto& meta = *source->rowset_meta();
+    ASSERT_EQ(2, meta.num_segments());
+    ASSERT_TRUE(meta.is_segments_overlapping());
+    ASSERT_TRUE(meta.is_segments_key_bounds_aggregated());
+    ASSERT_EQ(1, meta.get_segments_key_bounds().size());
+
+    auto header = testutil::create_tablet_meta_pb(10006, 12346, 1, 1000, 100);
+    schema->to_schema_pb(header.mutable_schema());
+    meta.to_rowset_pb(header.add_rs_metas());
+    const auto path = kSegmentDir + "/10006.hdr";
+    ASSERT_TRUE(TabletMeta::save(path, header).ok());
+
+    // Clone the same files twice. The second destination checks segment counts and
+    // disables aggregation, but cannot recover the original two bounds from [a,d].
+    for (bool check_counts : {false, true}) {
+        SCOPED_TRACE(check_counts);
+        test::set_config(config::check_segment_when_build_rowset_meta, check_counts);
+        test::set_config(config::enable_aggregate_non_mow_key_bounds, !check_counts);
+        const auto old_id = header.rs_metas(0).rowset_id_v2();
+        auto result = engine_ref->snapshot_mgr()->convert_rowset_ids(kSegmentDir, 10006, 2, 1000,
+                                                                     100, 12346);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        ASSERT_TRUE(TabletMeta::load_from_file(path, &header).ok());
+        ASSERT_EQ(1, header.rs_metas_size());
+        const auto& cloned = header.rs_metas(0);
+        EXPECT_NE(old_id, cloned.rowset_id_v2());
+        EXPECT_EQ(OVERLAPPING, cloned.segments_overlap_pb());
+        EXPECT_TRUE(cloned.segments_key_bounds_aggregated());
+        ASSERT_EQ(1, cloned.segments_key_bounds_size());
+        const auto& original = meta.get_segments_key_bounds().Get(0);
+        EXPECT_EQ(original.min_key(), cloned.segments_key_bounds(0).min_key());
+        EXPECT_EQ(original.max_key(), cloned.segments_key_bounds(0).max_key());
+        RowsetMeta restored;
+        ASSERT_TRUE(restored.init_from_pb(cloned));
+        EXPECT_EQ(2, restored.get_merge_way_num());
+    }
 }
 
 TEST_F(SegmentsKeyBoundsTruncationTest, BasicTruncationTest) {

@@ -894,7 +894,8 @@ Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
     // append key_bounds to current rowset
     RETURN_IF_ERROR(rowset->get_segments_key_bounds(&_segments_encoded_key_bounds));
     rowset->get_num_segment_rows(&_segment_num_rows);
-    _segments_key_bounds_truncated = rowset->rowset_meta()->is_segments_key_bounds_truncated();
+    _segments_key_bounds_truncated = rowset_meta->is_segments_key_bounds_truncated();
+    _linked_key_bounds_aggregated = rowset_meta->is_segments_key_bounds_aggregated();
 
     // TODO update zonemap
     if (rowset->rowset_meta()->has_delete_predicate()) {
@@ -1123,36 +1124,31 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
         rowset_meta->set_segments_key_bounds_truncated(segments_key_bounds_truncated.value());
     }
     rowset_meta->set_num_segment_rows(segment_rows);
-    // segment key bounds are empty in old version(before version 1.2.x). So we should not modify
-    // the overlap property when key bounds are empty.
-    // for mow table with cluster keys, the overlap is used for cluster keys,
-    // the key_bounds is primary keys
-    if (!segments_encoded_key_bounds.empty() &&
-        !is_segment_overlapping(segments_encoded_key_bounds) &&
-        _context.tablet_schema->cluster_key_uids().empty()) {
-        rowset_meta->set_segments_overlap(NONOVERLAPPING);
-    } else if (!segments_encoded_key_bounds.empty() &&
-               is_segment_overlapping(segments_encoded_key_bounds) &&
-               _rowset_meta->is_changelog()) {
-        // A changelog horizontal merge output can hold the same user key in more than
-        // one output segment (a forced segment boundary splits a key range), so the
-        // segments genuinely overlap. The compaction ctx default is NONOVERLAPPING for
-        // the non-quick-merge path, and the branch above only ever downgrades, so upgrade
-        // here. Otherwise RowsetMeta::is_segments_overlapping() and
-        // BetaRowsetReader::is_merge_iterator() would pick a segment union instead of a
-        // merge and break downstream MIN_DELTA reads.
-        rowset_meta->set_segments_overlap(OVERLAPPING);
+    const auto segment_num = _num_seg();
+    const auto bounds_count = cast_set<int64_t>(segments_encoded_key_bounds.size());
+    // Clone and linked schema change inherit the source overlap. A rowset-wide [a,d]
+    // can represent overlapping segments [a,c] and [b,d]. Only compare complete
+    // per-segment bounds; old rowsets may have no bounds at all.
+    if (!_linked_key_bounds_aggregated && bounds_count > 0 && bounds_count == segment_num) {
+        const bool overlapping = is_segment_overlapping(segments_encoded_key_bounds);
+        // With cluster keys, the stored primary-key bounds describe a different order.
+        if (!overlapping && _context.tablet_schema->cluster_key_uids().empty()) {
+            rowset_meta->set_segments_overlap(NONOVERLAPPING);
+        } else if (overlapping && _rowset_meta->is_changelog()) {
+            // A forced segment boundary in a horizontal changelog merge can split a
+            // user key. Override the compaction default so MIN_DELTA reads merge it.
+            rowset_meta->set_segments_overlap(OVERLAPPING);
+        }
     }
 
-    auto segment_num = _num_seg();
     if (check_segment_num && config::check_segment_when_build_rowset_meta) {
-        auto segments_encoded_key_bounds_size = segments_encoded_key_bounds.size();
-        if (segments_encoded_key_bounds_size != segment_num) {
+        // Linked inputs may already be aggregated. Fresh writes aggregate only below.
+        const auto expected_bounds = _linked_key_bounds_aggregated ? 1 : segment_num;
+        if (bounds_count != expected_bounds) {
             return Status::InternalError(
-                    "segments_encoded_key_bounds_size should  equal to _num_seg, "
-                    "segments_encoded_key_bounds_size "
-                    "is: {}, _num_seg is: {}",
-                    segments_encoded_key_bounds_size, segment_num);
+                    "expected {} key bounds, got {} for {} segments, tablet={}, rowset={}",
+                    expected_bounds, bounds_count, segment_num, _context.tablet_id,
+                    _context.rowset_id.to_string());
         }
         if (segment_rows.size() != segment_num) {
             return Status::InternalError(
@@ -1178,9 +1174,11 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
                                      _total_index_size);
     rowset_meta->set_data_disk_size(total_data_size + _total_data_size);
     rowset_meta->set_index_disk_size(total_index_size + _total_index_size);
-    bool aggregate_key_bounds = config::enable_aggregate_non_mow_key_bounds &&
-                                !_context.enable_unique_key_merge_on_write &&
-                                !_rowset_meta->is_changelog();
+    // Turning aggregation off on the destination cannot recover per-segment bounds.
+    const bool aggregate_key_bounds =
+            _linked_key_bounds_aggregated ||
+            (config::enable_aggregate_non_mow_key_bounds &&
+             !_context.enable_unique_key_merge_on_write && !_rowset_meta->is_changelog());
     rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
     // TODO write zonemap to meta
     rowset_meta->set_empty((num_rows_written + _num_rows_written) == 0);
