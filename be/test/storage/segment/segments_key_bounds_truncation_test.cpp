@@ -32,6 +32,8 @@
 #include "storage/compaction/cumulative_compaction.h"
 #include "storage/iterator/block_reader.h"
 #include "storage/rowset/rowset_factory.h"
+#include "storage/rowset/rowset_reader_context.h"
+#include "storage/schema.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/snapshot/snapshot_manager.h"
@@ -322,15 +324,38 @@ public:
         return rowsets;
     }
 
-    static void check_cloned_overlap(const RowsetMetaPB& cloned, const KeyBoundsPB& original) {
+    void check_cloned_overlap(const RowsetMetaPB& cloned, const KeyBoundsPB& original,
+                              const TabletSchemaSPtr& schema) {
         EXPECT_EQ(OVERLAPPING, cloned.segments_overlap_pb());
         EXPECT_TRUE(cloned.segments_key_bounds_aggregated());
         ASSERT_EQ(1, cloned.segments_key_bounds_size());
         EXPECT_EQ(original.min_key(), cloned.segments_key_bounds(0).min_key());
         EXPECT_EQ(original.max_key(), cloned.segments_key_bounds(0).max_key());
-        RowsetMeta restored;
-        ASSERT_TRUE(restored.init_from_pb(cloned));
-        EXPECT_EQ(2, restored.get_merge_way_num());
+        auto restored = std::make_shared<RowsetMeta>();
+        ASSERT_TRUE(restored->init_from_pb(cloned));
+        EXPECT_EQ(2, restored->get_merge_way_num());
+
+        // Read the cloned files as compaction input. Concatenating the segments yields a,c,b,d.
+        RowsetSharedPtr rowset;
+        ASSERT_TRUE(RowsetFactory::create_rowset(schema, kSegmentDir, restored, &rowset).ok());
+        RowsetReaderContext context;
+        context.reader_type = ReaderType::READER_BASE_COMPACTION;
+        context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+        ASSERT_TRUE(context.read_schema->init_from_tablet_schema(*schema, false).ok());
+        RowsetReaderSharedPtr reader;
+        create_and_init_rowset_reader(rowset.get(), context, &reader);
+
+        std::vector<std::string> keys;
+        Status st;
+        do {
+            auto block = context.read_schema->create_read_block();
+            st = reader->next_batch(&block);
+            for (size_t i = 0; i < block.rows(); ++i) {
+                keys.emplace_back(block.get_by_position(0).column->get_data_at(i).to_string());
+            }
+        } while (st.ok());
+        ASSERT_TRUE(st.is<ErrorCode::END_OF_FILE>()) << st;
+        EXPECT_EQ((std::vector<std::string> {"a", "b", "c", "d"}), keys);
     }
 
     TabletReader::ReaderParams create_reader_params(
@@ -441,7 +466,7 @@ TEST_F(SegmentsKeyBoundsTruncationTest, ClonePreservesOverlapWithAggregatedBound
         ASSERT_EQ(1, header.rs_metas_size());
         const auto& cloned = header.rs_metas(0);
         EXPECT_NE(old_id, cloned.rowset_id_v2());
-        check_cloned_overlap(cloned, meta.get_segments_key_bounds().Get(0));
+        check_cloned_overlap(cloned, meta.get_segments_key_bounds().Get(0), schema);
     }
 }
 
