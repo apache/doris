@@ -29,25 +29,15 @@ import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.commands.AddConstraintCommand;
-import org.apache.doris.nereids.trees.plans.commands.AlterStorageVaultCommand;
-import org.apache.doris.nereids.trees.plans.commands.AlterSystemRenameComputeGroupCommand;
+import org.apache.doris.nereids.trees.plans.commands.AnalyzeCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
-import org.apache.doris.nereids.trees.plans.commands.CreateCatalogCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateIndexAnalyzerCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateIndexCharFilterCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateIndexNormalizerCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateIndexTokenFilterCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateIndexTokenizerCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateStorageVaultCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateStreamCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateWorkloadPolicyCommand;
-import org.apache.doris.nereids.trees.plans.commands.DropCatalogRecycleBinCommand;
-import org.apache.doris.nereids.trees.plans.commands.DropConstraintCommand;
+import org.apache.doris.nereids.trees.plans.commands.CopyIntoCommand;
+import org.apache.doris.nereids.trees.plans.commands.ExecuteActionCommand;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
-import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTVFCommand;
+import org.apache.doris.nereids.trees.plans.commands.ShowCommand;
+import org.apache.doris.nereids.trees.plans.commands.WarmUpClusterCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.WarmupSelectCommand;
-import org.apache.doris.nereids.trees.plans.commands.load.CreateRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.use.SwitchCommand;
 import org.apache.doris.nereids.trees.plans.commands.use.UseCommand;
 import org.apache.doris.proto.InternalService;
@@ -77,7 +67,6 @@ import org.apache.logging.log4j.Logger;
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -91,15 +80,7 @@ import java.util.concurrent.TimeoutException;
 public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(FlightSqlConnectProcessor.class);
 
-    // These no-result commands inherit StmtType.OTHER. Keep their classification local to DoPut:
-    // OTHER also includes commands that produce results only at execution time.
-    private static final Set<Class<? extends Command>> UNTYPED_UPDATES = Set.of(
-            AddConstraintCommand.class, AlterStorageVaultCommand.class, AlterSystemRenameComputeGroupCommand.class,
-            CreateCatalogCommand.class, CreateIndexAnalyzerCommand.class, CreateIndexCharFilterCommand.class,
-            CreateIndexNormalizerCommand.class, CreateIndexTokenFilterCommand.class, CreateIndexTokenizerCommand.class,
-            CreateRoutineLoadCommand.class, CreateStorageVaultCommand.class, CreateStreamCommand.class,
-            CreateWorkloadPolicyCommand.class, DropCatalogRecycleBinCommand.class, DropConstraintCommand.class,
-            InsertIntoTVFCommand.class);
+    static final String UPDATE_RESULT_ERROR = "Statement updates cannot return a result set";
 
     private Schema arrowSchema;
     private FlightSqlQuerySchema.ExecutionBinding binding;
@@ -174,41 +155,40 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         }
     }
 
-    // Validate the whole parsed request before executing even the first SET. Schema discovery cannot
-    // account for a preceding SET, and a query can name its own result column StatusResult.
-    private static boolean isDirectUpdate(List<StatementBase> statements) {
+    // A DoPut has one count. Validate the entire request before running a prefix or committing a write.
+    private static void validateUpdate(List<StatementBase> statements) {
         for (int i = 0; i < statements.size(); i++) {
             if (!(statements.get(i) instanceof LogicalPlanAdapter statement)
                     || !statement.getStatementContext().getPlaceholders().isEmpty()) {
-                return false;
+                throw new IllegalArgumentException("Statement updates require SQL without parameters");
             }
             Plan plan = statement.getLogicalPlan();
-            if (i == statements.size() - 1) {
-                return plan instanceof Command command && isUpdateCommand(command);
+            if (i < statements.size() - 1) {
+                if (!(plan instanceof UseCommand || plan instanceof SwitchCommand
+                        || (plan instanceof SetOptionsCommand set && !set.toRedirectStatus().isForwardToMaster()))) {
+                    throw new IllegalArgumentException("Only local session settings may precede a statement update");
+                }
+                continue;
             }
-            if (!(plan instanceof UseCommand || plan instanceof SwitchCommand
-                    || (plan instanceof SetOptionsCommand set && !set.toRedirectStatus().isForwardToMaster()))) {
-                return false;
+            if (mayReturnResultSet(plan)) {
+                throw new IllegalArgumentException(UPDATE_RESULT_ERROR);
             }
         }
-        return false;
     }
 
-    static boolean isUpdateCommand(Command command) {
-        // WARM UP SELECT inherits INSERT's type but can return statistics.
-        if (command instanceof WarmupSelectCommand) {
-            return false;
+    static boolean mayReturnResultSet(Plan plan) {
+        if (!(plan instanceof Command command) || plan instanceof ShowCommand || plan instanceof ExplainCommand) {
+            return true;
         }
-        boolean update = switch (command.stmtType()) {
-            case INSERT, UPDATE, DELETE, MERGE_INTO, CREATE, ALTER, DROP, TRUNCATE, RECOVER, DDL -> true;
-            case OTHER -> UNTYPED_UPDATES.contains(command.getClass());
-            default -> false;
-        };
-        if (!update) {
-            return false;
+        // These commands can submit a job or mutate data before returning rows without declaring
+        // their schema. Reject them before the side effect. Synchronous ANALYZE only returns OK.
+        if (command instanceof CopyIntoCommand || command instanceof ExecuteActionCommand
+                || command instanceof WarmUpClusterCommand || command instanceof WarmupSelectCommand
+                || (command instanceof AnalyzeCommand analyze && !analyze.isSync())) {
+            return true;
         }
         ResultSetMetaData metadata = command.getResultSetMetaData();
-        return metadata != null && metadata.getColumnCount() == 0;
+        return metadata != null && metadata.getColumnCount() > 0;
     }
 
     @Override
@@ -220,10 +200,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         }
         try {
             if (directUpdate) {
-                if (!isDirectUpdate(statements)) {
-                    rejectedUpdate = true;
-                    throw new IllegalArgumentException("Expected a DML or DDL statement for DoPut");
-                }
+                validateUpdate(statements);
                 return statements;
             }
             if (statements.size() != 1 || !(statements.get(0) instanceof LogicalPlanAdapter)
@@ -234,6 +211,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
             binding.bind((LogicalPlanAdapter) statements.get(0));
             return statements;
         } catch (RuntimeException e) {
+            rejectedUpdate = directUpdate;
             for (StatementBase statement : statements) {
                 if (statement instanceof LogicalPlanAdapter) {
                     StatementContext statementContext = ((LogicalPlanAdapter) statement).getStatementContext();

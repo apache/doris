@@ -25,7 +25,8 @@ suite("test_flight_jdbc_update", "arrow_flight_sql") {
 
     def connection = context.getArrowFlightSqlConnection()
     connection.createStatement().withCloseable { statement ->
-        statement.execute("USE ${context.dbName}")
+        statement.executeUpdate("USE information_schema")
+        statement.executeUpdate("USE ${context.dbName}")
         def count = statement.executeUpdate("INSERT INTO flight_jdbc_update VALUES (1), (2)")
         def large = statement.executeLargeUpdate("INSERT INTO flight_jdbc_update VALUES (3)")
         def empty = statement.executeUpdate("INSERT INTO flight_jdbc_update SELECT 4 WHERE 1 = 0")
@@ -34,6 +35,30 @@ suite("test_flight_jdbc_update", "arrow_flight_sql") {
 
         def prefixed = statement.executeUpdate("SET @flight_key = 8; INSERT INTO flight_jdbc_update VALUES (@flight_key)")
         qt_prefixed "SELECT ${prefixed}, k FROM flight_jdbc_update WHERE k = 8 ORDER BY k"
+
+        // Reuse the connection so that a missed rollback would also commit the first row.
+        statement.executeUpdate("SET @flight_txn_key = 22")
+        statement.execute("BEGIN")
+        statement.executeUpdate("INSERT INTO flight_jdbc_update VALUES (11)")
+        statement.executeUpdate("ROLLBACK")
+        statement.executeUpdate("BEGIN")
+        statement.executeUpdate("INSERT INTO flight_jdbc_update VALUES (@flight_txn_key)")
+        statement.executeUpdate("COMMIT")
+        qt_transaction "SELECT k FROM flight_jdbc_update WHERE k IN (11, 22) ORDER BY k"
+
+        statement.executeUpdate("ANALYZE TABLE flight_jdbc_update WITH SYNC")
+        test {
+            sql("ANALYZE TABLE flight_jdbc_update") { query ->
+                [[statement.executeUpdate(query)]]
+            }
+            exception "Statement updates cannot return a result set"
+        }
+        test {
+            sql("INSERT INTO flight_jdbc_update VALUES (12); SELECT 1") { query ->
+                [[statement.executeUpdate(query)]]
+            }
+            exception "Only local session settings may precede a statement update"
+        }
 
         statement.executeUpdate("DROP WORKLOAD POLICY IF EXISTS flight_jdbc_update_policy")
         try {

@@ -744,6 +744,17 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             if (ctx.getState().getStateType() == MysqlStateType.ERR) {
                 throw queryFailure(ctx.getState(), ctx.getState().getErrorMessage(), null);
             }
+            // Some commands only reveal their result at execution time. DoPut cannot issue a DoGet
+            // ticket, so release both local rows and any backend results before returning an error.
+            FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
+            if (adapter.hasResultSet()) {
+                String message = FlightSqlConnectProcessor.UPDATE_RESULT_ERROR;
+                Status reason = new Status(TStatusCode.CANCELLED, message);
+                FlightSqlQueryCancellation.INSTANCE.cancelFailedRequest(ctx,
+                        ctx.cancelFlightSqlDeferredExecutors(reason), reason);
+                adapter.beginRequest();
+                throw CallStatus.INVALID_ARGUMENT.withDescription(message).toRuntimeException();
+            }
             return ctx.getState().getAffectedRowsOrUnknown();
         } catch (FlightRuntimeException e) {
             throw e;
