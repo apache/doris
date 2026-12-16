@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -50,8 +51,10 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_query_context.h"
 #include "storage/index/index_writer.h"
+#include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
+#include "storage/index/inverted/reader/predicate_collector.h"
 #include "storage/index/inverted/snii/snii_index_reader.h"
 #include "storage/olap_common.h"
 #include "storage/schema.h"
@@ -85,6 +88,45 @@ TEST(VMatchPredicateTest, ExplicitNoneKeepsSelectionKeyWithoutAnalyzer) {
     EXPECT_FALSE(analyzer_ctx->requires_analysis());
     EXPECT_EQ(analyzer_ctx->analyzer, nullptr);
     EXPECT_EQ(analyzer_ctx->analyzer_provider, nullptr);
+}
+
+TEST(VMatchPredicateTest, QueryOverrideKeepsIndexAnalysisAndReaderIdentity) {
+    using segment_v2::inverted_index::InvertedIndexAnalyzer;
+    auto node = make_match_node("standard", "standard");
+    node.match_predicate.__set_parser_lowercase(false);
+    node.match_predicate.__set_char_filter_map({{"char_filter_type", "char_replace"},
+                                                {"char_filter_pattern", "X"},
+                                                {"char_filter_replacement", " "}});
+    auto original = VMatchPredicate::create_shared(node);
+    TSearchAnalyzer query;
+    query.__set_name("standard");
+    node.match_predicate.__set_search_analyzer(query);
+    auto overridden = VMatchPredicate::create_shared(node);
+    EXPECT_EQ(original->get_analyzer_key(), overridden->get_analyzer_key());
+    EXPECT_NE(original->get_digest(42), overridden->get_digest(42));
+    const auto* ctx = overridden->query_analyzer_ctx();
+    const std::string value = "RedXBlue";
+    auto written = InvertedIndexAnalyzer::get_analyse_result(value, *ctx->get_analyzer());
+    ASSERT_EQ(2, written.size());
+    EXPECT_EQ("Red", written[0].get_single_term());
+    EXPECT_EQ("Blue", written[1].get_single_term());
+    auto scored = scoring_collection_detail::analyze_plain_query(value, *ctx);
+    ASSERT_TRUE(scored.has_value());
+    ASSERT_EQ(1, scored->size());
+    EXPECT_EQ("redxblue", scored->front().get_single_term());
+    EXPECT_TRUE(
+            InvertedIndexAnalyzer::get_analyse_result("!!!", *ctx->get_query_analyzer()).empty());
+
+    // Concurrent predicates for the same field must not change the index's filter or each other.
+    auto analyze = [&value](const InvertedIndexAnalyzerCtx* analyzer) {
+        return InvertedIndexAnalyzer::get_analyse_result(value, *analyzer->get_query_analyzer());
+    };
+    auto first = std::async(std::launch::async, analyze, original->query_analyzer_ctx());
+    auto second = std::async(std::launch::async, analyze, ctx);
+    EXPECT_EQ(2, first.get().size());
+    auto result = second.get();
+    ASSERT_EQ(1, result.size());
+    EXPECT_EQ("redxblue", result[0].get_single_term());
 }
 
 TEST(VMatchPredicateTest, ResolvesBuiltinAndFallbackExecutionModes) {

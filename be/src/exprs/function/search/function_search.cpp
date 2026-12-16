@@ -26,7 +26,6 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
-#include <optional>
 #include <roaring/roaring.hh>
 #include <string>
 #include <unordered_map>
@@ -174,8 +173,11 @@ namespace logical = index_query::logical;
 // index analyzes values.
 class SearchFieldCatalog final : public logical::FieldCatalog {
 public:
-    SearchFieldCatalog(FieldReaderResolver& resolver, std::shared_ptr<IndexQueryContext> context)
-            : _resolver(resolver), _context(std::move(context)) {}
+    SearchFieldCatalog(FieldReaderResolver& resolver, std::shared_ptr<IndexQueryContext> context,
+                       const InvertedIndexAnalyzerCtx* search_analyzer)
+            : _resolver(resolver),
+              _context(std::move(context)),
+              _search_analyzer(search_analyzer) {}
 
     Status resolve(const std::string& field, InvertedIndexQueryType query_type,
                    logical::FieldProps* out) override {
@@ -209,6 +211,10 @@ public:
         SCOPED_RAW_TIMER(_context != nullptr && _context->stats != nullptr
                                  ? &_context->stats->inverted_index_analyzer_timer
                                  : &unused_timer);
+        if (_search_analyzer) {
+            return inverted_index::InvertedIndexAnalyzer::analyze(value, _search_analyzer,
+                                                                  binding->index_properties, out);
+        }
         InvertedIndexAnalyzerCtxSPtr analyzer_ctx;
         RETURN_IF_ERROR(_resolver.analyzer_context_for(props.binding, &analyzer_ctx));
         return inverted_index::InvertedIndexAnalyzer::analyze(value, analyzer_ctx.get(),
@@ -235,6 +241,7 @@ public:
 private:
     FieldReaderResolver& _resolver;
     std::shared_ptr<IndexQueryContext> _context;
+    const InvertedIndexAnalyzerCtx* _search_analyzer;
 };
 
 query_v2::Occur to_query_occur(logical::Occur occur) {
@@ -443,19 +450,28 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param(
         std::unordered_map<std::string, IndexIterator*> iterators, uint32_t num_rows,
         InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
         const IndexExecContext* index_exec_ctx, const TabletColumn* nested_column,
-        const std::shared_ptr<IndexQueryContext>& index_query_context) const {
+        const std::shared_ptr<IndexQueryContext>& index_query_context,
+        const InvertedIndexAnalyzerCtx* search_analyzer) const {
     // VSearchExpr enters here directly, outside IFunction::execute() and its exception boundary,
     // so this is where a failure inside the search, such as an analyzer whose first token
     // stream throws, has to become a Status.
     try {
         RETURN_IF_ERROR_OR_CATCH_EXCEPTION(_evaluate_search_param(
                 search_param, data_type_with_names, std::move(iterators), num_rows, bitmap_result,
-                enable_cache, index_exec_ctx, nested_column, index_query_context));
+                enable_cache, index_exec_ctx, nested_column, index_query_context, search_analyzer));
     } catch (const CLuceneError& e) {
         return Status::Error<ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>("search failed: {}",
                                                                        e.what());
     }
     return Status::OK();
+}
+
+std::shared_ptr<const InvertedIndexAnalyzerCtx> FunctionSearch::bind_search_analyzer(
+        const TSearchAnalyzer& binding) {
+    auto ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
+    ctx->analyzer_name = binding.name;
+    ctx->analyzer_provider = inverted_index::InvertedIndexAnalyzer::create_search_analyzer(binding);
+    return ctx;
 }
 
 // The evaluation keeps its result cache, the tree's compile and the collection in one path.
@@ -466,7 +482,14 @@ Status FunctionSearch::_evaluate_search_param(
         std::unordered_map<std::string, IndexIterator*> iterators, uint32_t num_rows,
         InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
         const IndexExecContext* index_exec_ctx, const TabletColumn* nested_column,
-        const std::shared_ptr<IndexQueryContext>& index_query_context) const {
+        const std::shared_ptr<IndexQueryContext>& index_query_context,
+        const InvertedIndexAnalyzerCtx* search_analyzer) const {
+    // Direct callers have no VSearchExpr to pin the provider for them.
+    std::shared_ptr<const InvertedIndexAnalyzerCtx> local_analyzer;
+    if (search_param.__isset.search_analyzer && search_analyzer == nullptr) {
+        local_analyzer = bind_search_analyzer(search_param.search_analyzer);
+        search_analyzer = local_analyzer.get();
+    }
     const bool is_nested_query = search_param.root.clause_type == "NESTED";
     if (is_nested_query && !is_nested_group_search_supported()) {
         return Status::NotSupported(
@@ -611,9 +634,9 @@ Status FunctionSearch::_evaluate_search_param(
     {
         int64_t init_dummy = 0;
         SCOPED_RAW_TIMER(stats ? &stats->inverted_index_searcher_search_init_timer : &init_dummy);
-        RETURN_IF_ERROR(build_query_recursive(search_param.root, context, resolver, &root_query,
-                                              &root_binding_key, default_operator,
-                                              minimum_should_match, num_rows, enable_scoring));
+        RETURN_IF_ERROR(build_query_recursive(
+                search_param.root, context, resolver, &root_query, &root_binding_key,
+                default_operator, minimum_should_match, num_rows, enable_scoring, search_analyzer));
     }
     if (root_query == nullptr) {
         LOG(INFO) << "search: Query tree resolved to empty query, dsl:"
@@ -696,13 +719,13 @@ Status FunctionSearch::build_query_recursive(
         const TSearchClause& clause, const std::shared_ptr<IndexQueryContext>& context,
         FieldReaderResolver& resolver, inverted_index::query_v2::QueryPtr* out,
         std::string* binding_key, const std::string& default_operator, int32_t minimum_should_match,
-        uint32_t num_rows, bool scoring) const {
+        uint32_t num_rows, bool scoring, const InvertedIndexAnalyzerCtx* search_analyzer) const {
     DCHECK(out != nullptr);
     *out = nullptr;
     if (binding_key != nullptr) {
         binding_key->clear();
     }
-    SearchFieldCatalog catalog(resolver, context);
+    SearchFieldCatalog catalog(resolver, context, search_analyzer);
     logical::NodePtr root;
     RETURN_IF_ERROR(logical::lower_search_clause(
             clause,

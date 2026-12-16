@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.analysis.ColumnDef;
 import org.apache.doris.analysis.DataSortInfo;
+import org.apache.doris.analysis.InvertedIndexProperties;
 import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.backup.Status;
 import org.apache.doris.backup.Status.ErrCode;
@@ -4220,6 +4221,27 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         List<Index> candidates = filterIndexesByAnalyzer(getInvertedIndexes(column).stream()
                 .filter(Index::isVariantValuesIndex).collect(Collectors.toList()), analyzer);
         return candidates.size() == 1 ? candidates.get(0) : null;
+    }
+
+    /** Return every eligible text index before the legacy lookup chooses the first one. */
+    public List<Index> getMatchingTextIndexes(Column column, String analyzer) {
+        if (indexes == null) {
+            return Collections.emptyList();
+        }
+        List<Index> textIndexes = getInvertedIndexes(column).stream()
+                .filter(Index::isAnalyzedInvertedIndex)
+                .filter(index -> !index.getProperties().containsKey(
+                        InvertedIndexProperties.INVERTED_INDEX_NORMALIZER_NAME_KEY))
+                .filter(index -> {
+                    Map<String, String> properties = index.getProperties();
+                    String name = InvertedIndexProperties.getPreferredAnalyzer(properties);
+                    if (name.isEmpty()) {
+                        name = InvertedIndexProperties.getInvertedIndexParser(properties);
+                    }
+                    return !name.isEmpty() && !InvertedIndexProperties.INVERTED_INDEX_PARSER_NONE.equalsIgnoreCase(name)
+                            && !Env.getCurrentEnv().getIndexPolicyMgr().resolveGramTokenizerMode(name).isPresent();
+                }).collect(Collectors.toList());
+        return filterIndexesByAnalyzer(textIndexes, analyzer);
     }
 
     /** Look up an index using logical key components, encoding only at the storage metadata boundary. */

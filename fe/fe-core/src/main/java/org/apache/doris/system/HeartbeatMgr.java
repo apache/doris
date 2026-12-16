@@ -466,6 +466,8 @@ public class HeartbeatMgr extends MasterDaemon {
                             && tBackendInfo.isSupportsPaimonRustReader());
                     response.setNativeFileEncryptionSupported(tBackendInfo.isSetSupportsNativeFileEncryption()
                             && tBackendInfo.isSupportsNativeFileEncryption());
+                    response.setSearchAnalyzerSupported(tBackendInfo.isSetSupportsSearchAnalyzer()
+                            && tBackendInfo.isSupportsSearchAnalyzer());
                     response.setLanceApproxModeSupported(tBackendInfo.isSetSupportsLanceApproxMode()
                             && tBackendInfo.isSupportsLanceApproxMode());
                     response.setNativeFileEncryptionVersion(tBackendInfo.isSetNativeFileEncryptionVersion()

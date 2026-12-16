@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions;
 
 import org.apache.doris.analysis.InvertedIndexProperties;
+import org.apache.doris.analysis.MatchOptions;
 import org.apache.doris.analysis.MatchPredicate.Operator;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
@@ -28,6 +29,7 @@ import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
+import org.apache.doris.nereids.util.SqlLiteralUtils;
 
 import com.google.common.base.Preconditions;
 
@@ -41,6 +43,7 @@ import java.util.Optional;
 public abstract class Match extends BinaryOperator implements PropagateNullable, PreferPushDownProject {
 
     private final Optional<String> analyzer;
+    private final MatchOptions options;
 
     public Match(List<Expression> children, String symbol) {
         this(children, symbol, null);
@@ -53,7 +56,12 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
      * @param analyzer the analyzer name, retaining the exact spelling of legacy policies
      */
     public Match(List<Expression> children, String symbol, String analyzer) {
+        this(children, symbol, analyzer, null);
+    }
+
+    protected Match(List<Expression> children, String symbol, String analyzer, MatchOptions options) {
         super(children, symbol);
+        this.options = options;
         this.analyzer = Optional.ofNullable(analyzer)
                 .map(String::trim)
                 .filter(s -> !s.isEmpty());
@@ -111,20 +119,29 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
 
     @Override
     public String computeToSql() {
-        return "(" + left().toSql() + " " + symbol + " " + right().toSql()
-                + analyzerSqlFragment() + ")";
+        return formatMatch(left().toSql(), right().toSql());
     }
 
     @Override
     public String shapeInfo() {
-        return "(" + left().shapeInfo() + " " + symbol + " " + right().shapeInfo()
-                + analyzerSqlFragment() + ")";
+        return formatMatch(left().shapeInfo(), right().shapeInfo());
     }
 
     @Override
     public String toString() {
-        return "(" + left().toString() + " " + symbol + " " + right().toString()
-                + analyzerSqlFragment() + ")";
+        return formatMatch(left().toString(), right().toString());
+    }
+
+    private String formatMatch(String left, String right) {
+        if (options != null) {
+            return symbol + "(" + left + ", " + right + ", "
+                    + SqlLiteralUtils.quoteStringLiteral(options.toJson()) + ")";
+        }
+        return "(" + left + " " + symbol + " " + right + analyzerSqlFragment() + ")";
+    }
+
+    public MatchOptions getOptions() {
+        return options;
     }
 
     public <R, C> R accept(ExpressionVisitor<R, C> visitor, C context) {
@@ -169,11 +186,11 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
             return false;
         }
         Match other = (Match) obj;
-        return Objects.equals(analyzer, other.analyzer);
+        return Objects.equals(analyzer, other.analyzer) && Objects.equals(options, other.options);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), analyzer);
+        return Objects.hash(super.hashCode(), analyzer, options);
     }
 }
