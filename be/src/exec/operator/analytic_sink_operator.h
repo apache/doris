@@ -173,7 +173,8 @@ private:
     AggregateDataPtr _fn_place_ptr = nullptr;
     // All functions in this sink reset together. Their frame allocations can be
     // recycled independently of the aggregate states at _fn_place_ptr.
-    Arena _frame_arena;
+    static constexpr size_t FRAME_ARENA_INITIAL_SIZE = 4096;
+    Arena _frame_arena {FRAME_ARENA_INITIAL_SIZE};
     std::vector<AggFnEvaluator*> _agg_functions;
     std::vector<size_t> _offsets_of_aggregate_states;
     std::vector<bool> _result_column_nullable_flags;
