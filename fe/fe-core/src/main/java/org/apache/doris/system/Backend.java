@@ -148,6 +148,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
+    @SerializedName("supportsIcebergInt96Instant")
+    private volatile boolean supportsIcebergInt96Instant;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -258,6 +260,10 @@ public class Backend implements Writable {
 
     public String getVersion() {
         return version;
+    }
+
+    public boolean isIcebergInt96InstantSupported() {
+        return supportsIcebergInt96Instant;
     }
 
     public boolean isPaimonRustReaderSupported() {
@@ -879,6 +885,10 @@ public class Backend implements Writable {
         boolean isChanged = false;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
+            if (supportsIcebergInt96Instant != hbResponse.isIcebergInt96InstantSupported()) {
+                isChanged = true;
+                supportsIcebergInt96Instant = hbResponse.isIcebergInt96InstantSupported();
+            }
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
                 isChanged = true;
                 supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
@@ -961,6 +971,10 @@ public class Backend implements Writable {
                 this.nextForceEditlogHeartbeatTime = System.currentTimeMillis() + delaySecond * 1000L;
             }
         } else {
+            if (supportsIcebergInt96Instant) {
+                supportsIcebergInt96Instant = false;
+                isChanged = true;
+            }
             // for a bad BackendHbResponse, its hbTime is last succ hbTime, not this hbTime
             if (hbResponse.getHbTime() > 0) {
                 this.lastUpdateMs = hbResponse.getHbTime();

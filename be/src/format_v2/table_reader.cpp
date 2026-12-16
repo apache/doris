@@ -486,7 +486,11 @@ DataTypePtr restore_current_primitive_type(const schema::external::TField& field
         return fallback_type;
     }
     DORIS_CHECK(fallback_type != nullptr);
-    const auto primitive_type = thrift_to_type(field.type.type);
+    // Legacy hidden TIME fields use UNSUPPORTED. Keep the placeholder until both
+    // file types are available for choosing the physical comparison domain.
+    const auto primitive_type = field.type.type == TPrimitiveType::UNSUPPORTED
+                                        ? TYPE_STRING
+                                        : thrift_to_type(field.type.type);
     if (primitive_type == TYPE_VARIANT) {
         // TColumnType predates the execution-only variant_is_v2 marker. Reconstructing from its
         // primitive enum would silently replace an Iceberg compute-V2 carrier with legacy VARIANT.
