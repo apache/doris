@@ -232,6 +232,36 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     }
 
     @Test
+    void testCteKeepsDistinctExchangeAboveAggregate() {
+        SessionVariable session = connectContext.getSessionVariable();
+        boolean materialize = session.enableCTEMaterialize;
+        int phase = session.aggPhase;
+        boolean useParentKey = session.aggShuffleUseParentKey;
+        boolean prune = session.enableShuffleKeyPrune;
+        try {
+            session.enableCTEMaterialize = true;
+            session.aggPhase = 1;
+            session.aggShuffleUseParentKey = false;
+            session.enableShuffleKeyPrune = false;
+            TranslatedPlan plan = translate("with t as (select lo_custkey as k, lo_orderkey as g from lineorder)"
+                    + " select a.k from (select k, g from t group by k, g) a"
+                    + " join [shuffle] customer on a.k = c_custkey union all select k from t");
+            Assertions.assertEquals(1, plan.exchangeTargets().size());
+            ExchangeTarget upper = plan.exchangeTargets().get(0);
+            Assertions.assertEquals(2, upper.filter.planId_to_target_expr.size());
+            Assertions.assertTrue(plan.filters.getPlanNodeIdToCTEDataSinkMap().keySet().stream()
+                    .anyMatch(id -> !id.equals(upper.exchange.getId())
+                            && upper.filter.planId_to_target_expr.containsKey(id.asInt())));
+            plan.checkExchangeBindings();
+        } finally {
+            session.enableCTEMaterialize = materialize;
+            session.aggPhase = phase;
+            session.aggShuffleUseParentKey = useParentKey;
+            session.enableShuffleKeyPrune = prune;
+        }
+    }
+
+    @Test
     void testGroupingSetsKeepExistingPushdownBarrier() {
         TranslatedPlan plan = translate("select t.k from (select lo_custkey as k from lineorder"
                 + " group by grouping sets ((lo_custkey), ())) t"
