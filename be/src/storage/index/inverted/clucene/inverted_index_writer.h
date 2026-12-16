@@ -110,6 +110,11 @@ private:
     IndexFileWriter* _index_file_writer;
     uint32_t _ignore_above;
     bool _should_analyzer = false;
+
+    // Whether a string value gets terms: an analyzed index skips an empty value, a keyword index
+    // one over ignore_above or, except for CHAR, holding a NUL byte. A skipped value is a row
+    // without terms, not a NULL row.
+    bool _is_indexable(const Slice& value) const;
 };
 
 /// Instantiated once in inverted_index_writer.cpp; suppresses per-TU implicit instantiation.

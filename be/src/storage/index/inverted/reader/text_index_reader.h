@@ -32,6 +32,8 @@ struct LeafRequest {
     const index_query::logical::Node* leaf = nullptr;
     // The longest value the STRING_TYPE ignore_above limit applies to.
     size_t longest_value_bytes = 0;
+    // Whether a value holds a NUL byte, which no term of a CLucene STRING_TYPE index holds.
+    bool has_nul_byte = false;
     // The value messages quote, and the pattern a gram query compiles.
     std::string_view text;
     // The analyzer that cuts a MATCH value; null when the index's own does, and for a leaf.
