@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans.algebra;
 
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.PartitionPrunablePredicate;
@@ -30,6 +31,10 @@ public interface OlapScan {
     OlapTable getTable();
 
     long getSelectedIndexId();
+
+    default boolean isBaseTableScan() {
+        return getSelectedIndexId() == getTable().getBaseIndexId() && !(getTable() instanceof MTMV);
+    }
 
     List<Slot> getOutput();
 

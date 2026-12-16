@@ -591,10 +591,11 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         Statistics scanStats = computeVirtualColumnStats(scan, builder.build());
         // A table-level row estimate covers all permanent partitions.
         return scan.getPartitionPrunablePredicates()
-                .filter(proof -> useSelectedPartitions || proof.coversPartitions(scan.getTable().getPartitionIds()))
+                .filter(proof -> useSelectedPartitions || (explicitScanEstimate && scan.isBaseTableScan())
+                        || proof.coversPartitions(scan.getTable().getPartitionIds()))
                 .map(proof -> proof.getPrunableConjunctsForScan(scan))
                 .filter(conjuncts -> !conjuncts.isEmpty())
-                .map(conjuncts -> withPartitionPredicateProof(scanStats, conjuncts))
+                .map(conjuncts -> withPartitionPredicateProof(scan, scanStats, conjuncts))
                 .orElse(scanStats);
     }
 
@@ -1353,21 +1354,35 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
      * computeFilter
      */
     public Statistics computeFilter(Filter filter, Statistics inputStats) {
-        if (inputStats instanceof PartitionScanStatistics) {
-            PartitionScanStatistics partitionStats = (PartitionScanStatistics) inputStats;
-            Set<Expression> residual = Sets.difference(filter.getConjuncts(), partitionStats.provenConjuncts);
-            Statistics filterInput = new Statistics(inputStats);
-            if (residual.isEmpty()) {
-                filterInput.enforceValid();
-                return filterInput;
-            }
-            return new FilterEstimation().estimate(ExpressionUtils.and(residual), filterInput);
+        Set<Expression> residual;
+        if (inputStats.arePartitionPredicatesApplied()) {
+            residual = filter.getResidualConjuncts();
+        } else if (inputStats instanceof MvScanStatistics) {
+            MvScanStatistics partitionStats = (MvScanStatistics) inputStats;
+            residual = Sets.difference(filter.getConjuncts(), partitionStats.provenConjuncts);
+        } else {
+            return new FilterEstimation().estimate(filter.getPredicate(), inputStats);
         }
-        return new FilterEstimation().estimate(filter.getPredicate(), inputStats);
+        Statistics filterInput = new Statistics(inputStats);
+        if (residual.isEmpty()) {
+            filterInput.enforceValid();
+            return filterInput;
+        }
+        Statistics result = new FilterEstimation().estimate(ExpressionUtils.and(residual), filterInput);
+        result.setPartitionPredicatesApplied(inputStats.arePartitionPredicatesApplied());
+        return result;
     }
 
-    private static Statistics withPartitionPredicateProof(Statistics statistics, Set<Expression> provenConjuncts) {
-        PartitionScanStatistics scanStats = new PartitionScanStatistics(statistics, provenConjuncts);
+    private static Statistics withPartitionPredicateProof(OlapScan scan, Statistics statistics,
+            Set<Expression> provenConjuncts) {
+        Statistics scanStats;
+        if (scan.isBaseTableScan()) {
+            scanStats = new Statistics(statistics);
+            scanStats.setPartitionPredicatesApplied(true);
+        } else {
+            // Keep MV estimates local to the scan. Reading an MV trait can itself invoke MV plan derivation.
+            scanStats = new MvScanStatistics(statistics, provenConjuncts);
+        }
         for (Expression conjunct : provenConjuncts) {
             if (conjunct instanceof EqualTo && conjunct.child(0) instanceof SlotReference
                     && conjunct.child(1) instanceof Literal && !conjunct.child(1).isNullLiteral()) {
@@ -1385,11 +1400,11 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         return scanStats;
     }
 
-    /** Proof follows the estimate that actually used the selected partition population. */
-    private static final class PartitionScanStatistics extends Statistics {
+    /** Preserve the original scan-local proof lifetime for MV scans. */
+    private static final class MvScanStatistics extends Statistics {
         private final Set<Expression> provenConjuncts;
 
-        private PartitionScanStatistics(Statistics statistics, Set<Expression> provenConjuncts) {
+        private MvScanStatistics(Statistics statistics, Set<Expression> provenConjuncts) {
             super(statistics);
             this.provenConjuncts = provenConjuncts;
         }
@@ -1399,7 +1414,7 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             // Memo recomputation preserves proof when the originating scan estimate is unchanged.
             Statistics result = withRowCount(rowCount);
             result.enforceValid();
-            return rowCount == getRowCount() ? new PartitionScanStatistics(result, provenConjuncts) : result;
+            return rowCount == getRowCount() ? new MvScanStatistics(result, provenConjuncts) : result;
         }
     }
 
@@ -1689,7 +1704,13 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             ColumnStatistic columnStatistic = ExpressionEstimation.estimate(projection, childStats);
             projectionStats.putIfAbsent(projection.toSlot(), columnStatistic);
         }
-        return new Statistics(childStats.getRowCount(), childStats.getWidthInJoinCluster(), projectionStats);
+        Statistics result = new Statistics(childStats.getRowCount(), childStats.getWidthInJoinCluster(),
+                projectionStats);
+        if (childStats.arePartitionPredicatesApplied()) {
+            result.setPartitionPredicatesApplied(true);
+            result.setDeltaRowCount(childStats.getDeltaRowCount());
+        }
+        return result;
     }
 
     /**
