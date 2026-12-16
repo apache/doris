@@ -70,7 +70,9 @@ private:
     bool _can_use_block_fast_path() const;
     void _reset_block_fast_path_state();
     Status _prepare_block_fast_path(RuntimeState* state);
-    bool _has_contiguous_block_fast_path_suffix() const;
+    std::optional<size_t> _contiguous_element_count() const;
+    bool _can_share_elements(RuntimeState* state, size_t visible_rows) const;
+    void _finish_child_block();
     Status _get_expanded_block_block_fast_path(RuntimeState* state,
                                                std::vector<MutableColumnPtr>& columns);
 
@@ -88,8 +90,8 @@ private:
     bool _child_eos = false;
     DorisVector<bool> _child_rows_has_output;
 
-    bool _block_fast_path_prepared = false;
-    bool _block_fast_path_enabled = false;
+    enum class Expansion { UNPREPARED, ROW_WISE, COPY_RANGES, SHARE_ELEMENTS };
+    Expansion _expansion = Expansion::UNPREPARED;
     TableFunction::BlockFastPathContext _block_fast_path_ctx;
     int64_t _block_fast_path_row = 0;
     uint64_t _block_fast_path_in_row_offset = 0;
@@ -97,6 +99,8 @@ private:
     RuntimeProfile::Counter* _init_function_timer = nullptr;
     RuntimeProfile::Counter* _process_rows_timer = nullptr;
     RuntimeProfile::Counter* _filter_timer = nullptr;
+    RuntimeProfile::Counter* _zero_copy_blocks = nullptr;
+    RuntimeProfile::Counter* _zero_copy_rows = nullptr;
 };
 
 class TableFunctionOperatorX MOCK_REMOVE(final)
