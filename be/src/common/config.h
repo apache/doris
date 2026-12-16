@@ -1574,7 +1574,9 @@ DECLARE_mBool(inverted_index_ram_dir_enable_when_base_compaction);
 // BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DECLARE_mBool(inverted_index_skip_norms_for_variant);
 // This setting affects only new writes to V3 inverted indexes on VARIANT paths. When enabled,
-// only rows that hold the path need a norm byte. This saves space without changing scores.
+// only rows that hold the path need a norm byte. Scores stay the same.
+// Sparse norms can save space when few rows contain the path. When most rows contain it,
+// the bitmap can make sparse norms larger than dense norms.
 // Turning it off does not rewrite existing indexes. BEs that support sparse norms use the
 // on-disk flag to read them even with the setting off. Older BEs without sparse norms support
 // see no norms for the field. MATCH still works, but score() fails. Enable only after all BEs
