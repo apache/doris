@@ -114,6 +114,8 @@ final class DeltaLakeDeleteScan {
                 }
             });
             files = union;
+            // A second locator scan can be a self-read, even if one scan was pruned to empty.
+            recordAdditionalRead();
         }
         candidates = Collections.unmodifiableMap(files);
         if (filter == null) {

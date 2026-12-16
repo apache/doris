@@ -33,14 +33,22 @@ import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.Scope;
+import org.apache.doris.nereids.analyzer.UnboundOneRowRelation;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.LogicalProperties;
+import org.apache.doris.nereids.properties.OrderKey;
+import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Exists;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.ScalarSubquery;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -55,6 +63,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDelet
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalQualify;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -264,13 +274,7 @@ public class PositionDeleteRowLevelDmlTransformTest {
         }
     }
 
-    @Test
-    public void synthesizeDeleteOnPluginTableBuildsSinkTargetingIt() {
-        // Post-flip: synthesize must accept a PluginDrivenExternalTable (instead of CCE on the legacy
-        // (IcebergExternalTable) cast) and build a re-parameterized LogicalExternalRowLevelDeleteSink that targets it.
-        // Pins the synthesize cast widening + the Iceberg*Command synthesis-entry widening + the logical-sink
-        // re-parameterization; the full plan execution is flip-e2e-gated. (Reverting the cast/param back to
-        // IcebergExternalTable would not even compile against this plugin-typed argument.)
+    private static PluginDrivenExternalTable deleteTarget() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
                 Mockito.mock(PluginDrivenExternalTable.WriteSchemaSnapshot.class);
@@ -282,6 +286,12 @@ public class PositionDeleteRowLevelDmlTransformTest {
         Mockito.doReturn(writeSchema).when(table).getWriteSchemaSnapshot();
         Mockito.when(table.getId()).thenReturn(TARGET_ID);
 
+        return table;
+    }
+
+    @Test
+    public void synthesizeDeleteOnPluginTableBuildsSinkTargetingIt() {
+        PluginDrivenExternalTable table = deleteTarget();
         LogicalPlan query = (LogicalPlan) filterOver(table, "id");
         RowLevelDmlArgs args = RowLevelDmlArgs.forDelete(table, ImmutableList.of("db", "t"), null,
                 false, ImmutableList.of(), query);
@@ -304,6 +314,67 @@ public class PositionDeleteRowLevelDmlTransformTest {
                 RowLevelDmlOp.DELETE).child(0);
         Assertions.assertEquals(ImmutableList.of("victim", Column.ICEBERG_ROWID_COL),
                 ((UnboundSlot) aliasProject.getProjects().get(1)).getNameParts());
+    }
+
+    @Test
+    public void selfJoinDeleteTargetsOnlyTheNamedAliasAndRejectsDebugMode() {
+        DeleteFromUsingCommand command = (DeleteFromUsingCommand) new NereidsParser()
+                .parseSingle("DELETE FROM t a USING t b WHERE a.id = b.id + 1");
+        RowLevelDmlArgs args = command.rowLevelDmlArgs(deleteTarget());
+        Assertions.assertTrue(args.shouldDeduplicateTargetRows());
+        ConnectContext context = new ConnectContext();
+        context.setStatementContext(new StatementContext());
+        LogicalPlan sink = transform.synthesize(context, args, RowLevelDmlOp.DELETE);
+        LogicalProject<?> project = (LogicalProject<?>) sink.child(0);
+        Assertions.assertEquals(ImmutableList.of("a", Column.ICEBERG_ROWID_COL),
+                ((UnboundSlot) project.getProjects().get(1)).getNameParts());
+
+        context.getSessionVariable().setShowHiddenColumns(true);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> command.run(context, null));
+        Assertions.assertTrue(error.getMessage().contains("debug mode"), error::getMessage);
+    }
+
+    @Test
+    public void rejectOnlyBoundHiddenLocatorsInUserExpressions() {
+        PluginDrivenExternalTable table = deleteTarget();
+        Column hidden = new Column(Column.ICEBERG_ROWID_COL, ScalarType.BIGINT);
+        hidden.setIsVisible(false);
+        SlotReference locator = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                hidden, ImmutableList.of("b"));
+        SlotReference visible = slot(table, Column.ICEBERG_ROWID_COL).withQualifier(ImmutableList.of("b"));
+        LogicalEmptyRelation input = new LogicalEmptyRelation(new RelationId(0), ImmutableList.of(locator));
+        UnboundSlot user = new UnboundSlot("b", Column.ICEBERG_ROWID_COL);
+        LogicalPlan projection = new LogicalProject<>(ImmutableList.of(user), input);
+        LogicalPlan subquery = new LogicalFilter<>(ImmutableSet.of(new EqualTo(
+                new IntegerLiteral(1), new ScalarSubquery(projection))), input);
+        CascadesContext context = Mockito.mock(CascadesContext.class);
+        Mockito.when(context.getStatementContext()).thenReturn(new StatementContext());
+        Mockito.when(context.getConnectContext()).thenReturn(new ConnectContext());
+        ExpressionAnalyzer hiddenScope = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(locator)),
+                context, true, true);
+        ExpressionAnalyzer visibleScope = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(visible)),
+                context, true, true);
+        UnboundOneRowRelation noFrom = new UnboundOneRowRelation(StatementScopeIdGenerator.newRelationId(),
+                ImmutableList.of(user));
+        for (Plan plan : ImmutableList.of(projection, subquery,
+                new LogicalFilter<>(ImmutableSet.of(new Exists(noFrom, false)), input),
+                new LogicalQualify<>(ImmutableSet.of(new EqualTo(user, new IntegerLiteral(1))), input),
+                new LogicalFilter<>(ImmutableSet.of(new EqualTo(user, new IntegerLiteral(1))), input),
+                new LogicalSort<>(ImmutableList.of(new OrderKey(user, true, true)), input))) {
+            Plan guarded = ExternalRowLevelDeletePlanBuilder.guardUserQuery(plan, context);
+            Expression expression = guarded.getExpressions().get(0);
+            if (expression instanceof Exists exists) {
+                expression = exists.getQueryPlan().getExpressions().get(0);
+            } else if (plan == subquery) {
+                expression = ((ScalarSubquery) expression.child(1)).getQueryPlan().getExpressions().get(0);
+            }
+            Expression reference = expression instanceof EqualTo ? expression.child(0) : expression;
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> hiddenScope.analyze(reference));
+            Assertions.assertTrue(error.getMessage().contains(Column.ICEBERG_ROWID_COL), error::getMessage);
+            Assertions.assertEquals(visible, visibleScope.analyze(reference));
+        }
+        Assertions.assertEquals(locator, hiddenScope.analyze(user));
     }
 
     @Test

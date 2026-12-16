@@ -150,9 +150,11 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
                     .partitionsPrunedToEmpty(true).build()).isEmpty());
             var target = DeltaLakeStatementScope.deleteScan(session, table, runtime);
             Assertions.assertTrue(target.candidates().isEmpty());
+            Assertions.assertFalse(target.readSet().additionalRead());
             Assertions.assertEquals(1, scan.planScan(session,
                     scanRequest.partitionsPrunedToEmpty(false).build()).size());
             Assertions.assertEquals(1, target.candidates().size());
+            Assertions.assertTrue(target.readSet().additionalRead());
             var file = target.candidates().values().iterator().next();
             var conflicting = Map.of(file.getOriginalFilePath(), file.deepCopy().setFileSize(file.getFileSize() + 1));
             Assertions.assertThrows(DorisConnectorException.class, () -> target.complete(conflicting, null));

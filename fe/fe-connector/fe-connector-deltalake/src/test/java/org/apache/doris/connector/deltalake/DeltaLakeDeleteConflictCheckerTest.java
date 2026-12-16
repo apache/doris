@@ -189,6 +189,22 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(1, actions(4, "commitInfo").get(0).get("readVersion").asLong());
     }
 
+    @Test
+    void repeatedTargetScanCannotRetryAcrossAnUnrelatedPartitionCommit() throws Exception {
+        seed(false);
+        scan.complete(Map.of(), filter("a"));
+        var reads = scan.readSet();
+        Assertions.assertTrue(reads.paths().contains(A));
+        Assertions.assertTrue(reads.partitions().test(Map.of("p", "a")));
+        Assertions.assertFalse(reads.partitions().test(Map.of("p", "b")));
+
+        var txn = metadata(base);
+        log(2, info(2), add(OTHER, "b", true));
+        var failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertTrue(failure.getMessage().contains("additional self-read"), failure::getMessage);
+        Assertions.assertFalse(Files.exists(version(3)));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"blind", "missingBlindTag", "oldDv", "optimize", "absolute", "read", "domain",
             "transientSchema", "protocol", "selfRead", "unfiltered", "or", "union", "missingPartition", "empty"})
@@ -207,6 +223,13 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
                 scan.recordPredicate(new DeltaLakeMetadataDelete(base, ZoneOffset.UTC, predicate));
             }
             default -> { }
+        }
+        if (List.of("read", "union", "unfiltered").contains(scenario)) {
+            var reads = scan.readSet();
+            Assertions.assertTrue(reads.partitions().test(Map.of("p", "a")));
+            Assertions.assertTrue(reads.partitions().test(Map.of("p", "b")));
+            Assertions.assertEquals("unfiltered".equals(scenario), reads.partitions().test(Map.of("p", "c")));
+            Assertions.assertEquals("read".equals(scenario), reads.paths().contains(B));
         }
         var txn = metadata(base);
         switch (scenario) {
