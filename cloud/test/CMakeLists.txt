@@ -55,6 +55,7 @@ add_executable(meta_reader_test meta_reader_test.cpp)
 
 add_executable(meta_service_test
    meta_service_test.cpp
+   meta_service_large_bitmap_test.cpp
    meta_service_helper_test.cpp
    meta_service_job_test.cpp
    meta_service_http_test.cpp
@@ -80,6 +81,8 @@ add_executable(metric_test metric_test.cpp)
 add_executable(log_test log_test.cpp)
 
 add_executable(resource_test resource_test.cpp)
+
+add_executable(obj_credential_test obj_credential_test.cpp)
 
 add_executable(rpc_kv_bvar_test rpc_kv_bvar_test.cpp)
 
@@ -107,11 +110,16 @@ option(ENABLE_HDFS_STORAGE_VAULT "Enable HDFS storage support" ON)
 if (ENABLE_HDFS_STORAGE_VAULT)
     add_compile_definitions(ENABLE_HDFS_STORAGE_VAULT)
     add_executable(hdfs_accessor_test hdfs_accessor_test.cpp)
+    add_executable(hdfs_builder_test hdfs_builder_test.cpp)
+    set_target_properties(hdfs_builder_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
 endif()
 
 add_executable(stopwatch_test stopwatch_test.cpp)
 
 add_executable(util_test util_test.cpp)
+
+add_executable(thread_name_test thread_name_test.cpp)
+target_link_libraries(thread_name_test gtest_main gtest)
 
 add_executable(network_util_test network_util_test.cpp)
 
@@ -176,6 +184,8 @@ target_link_libraries(log_test ${TEST_LINK_LIBS})
 
 target_link_libraries(resource_test ${TEST_LINK_LIBS})
 
+target_link_libraries(obj_credential_test ${TEST_LINK_LIBS})
+
 target_link_libraries(rpc_kv_bvar_test ${TEST_LINK_LIBS})
 
 target_link_libraries(http_encode_key_test ${TEST_LINK_LIBS})
@@ -189,6 +199,7 @@ target_link_libraries(s3_accessor_mock_test ${TEST_LINK_LIBS})
 option(ENABLE_HDFS_STORAGE_VAULT "Enable HDFS storage support" ON)
 if (ENABLE_HDFS_STORAGE_VAULT)
     target_link_libraries(hdfs_accessor_test ${TEST_LINK_LIBS})
+    target_link_libraries(hdfs_builder_test ${TEST_LINK_LIBS})
 endif()
 
 target_link_libraries(stopwatch_test ${TEST_LINK_LIBS})
@@ -290,7 +301,7 @@ install(FILES
     DESTINATION ${BUILD_DIR}/test)
 
 install(FILES
-    ${THIRDPARTY_DIR}/lib/libfdb_c.so
+    ${THIRDPARTY_DIR}/lib/${FDB_LIBRARY_NAME}
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
     GROUP_READ GROUP_WRITE GROUP_EXECUTE
     WORLD_READ WORLD_EXECUTE

@@ -47,6 +47,23 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
             id INT, name STRING
         ) USING paimon;
 
+        DROP TABLE IF EXISTS paimon.${dbName}.t_overwrite_dynamic_bucket;
+        CREATE TABLE paimon.${dbName}.t_overwrite_dynamic_bucket (
+            id INT, name STRING
+        ) USING paimon
+        TBLPROPERTIES (
+            'primary-key' = 'id'
+        );
+
+        DROP TABLE IF EXISTS paimon.${dbName}.t_overwrite_dynamic_bucket_part;
+        CREATE TABLE paimon.${dbName}.t_overwrite_dynamic_bucket_part (
+            id INT, name STRING, region STRING
+        ) USING paimon
+        PARTITIONED BY (region)
+        TBLPROPERTIES (
+            'primary-key' = 'id,region'
+        );
+
         DROP TABLE IF EXISTS paimon.${dbName}.t_overwrite_part;
         CREATE TABLE paimon.${dbName}.t_overwrite_part (
             id INT, name STRING, region STRING
@@ -90,6 +107,18 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
             'dynamic-partition-overwrite' = 'true',
             'partition.default-name' = '__CUSTOM_DEFAULT_PARTITION__'
         );
+
+        DROP TABLE IF EXISTS paimon.${dbName}.t_static_cast;
+        CREATE TABLE paimon.${dbName}.t_static_cast (
+            id INT, name STRING, p INT, dt DATE
+        ) USING paimon
+        PARTITIONED BY (p, dt);
+
+        DROP TABLE IF EXISTS paimon.${dbName}.t_static_ltz;
+        CREATE TABLE paimon.${dbName}.t_static_ltz (
+            id INT, ts TIMESTAMP
+        ) USING paimon
+        PARTITIONED BY (ts);
 
         DROP TABLE IF EXISTS paimon.${dbName}.t_dynamic_multi;
         CREATE TABLE paimon.${dbName}.t_dynamic_multi (
@@ -159,8 +188,11 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
     """
     sql """switch ${catalogName}"""
     sql """use ${dbName}"""
+    def originalRustWriter = sql "SELECT @@enable_paimon_rust_writer"
 
     try {
+        // Spill and oversized-record failures below exercise the Java sort buffer.
+        sql "SET enable_paimon_rust_writer=false"
         def assertTableEquals = { String tableName, String orderBy ->
             def sparkRows = spark_paimon """SELECT * FROM paimon.${dbName}.${tableName} ${orderBy}"""
             def dorisRows = sql """SELECT * FROM ${tableName} ${orderBy}"""
@@ -196,11 +228,42 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
         qt_txn_empty_overwrite """SELECT COUNT(*) FROM t_overwrite"""
         assertTableEquals("t_overwrite", "ORDER BY id")
 
-        // A direct PhysicalEmptyRelation must still publish the empty overwrite snapshot.
+        // A source that LIMIT 0 folds to an empty relation must still publish the empty overwrite snapshot. An
+        // append-only table is written through an exchange, so the writers run and report nothing.
         sql """INSERT INTO t_overwrite VALUES (30, 'old_for_limit_zero')"""
         sql """INSERT OVERWRITE TABLE t_overwrite SELECT 1, 'unused' LIMIT 0"""
         qt_txn_empty_overwrite_limit_zero """SELECT COUNT(*) FROM t_overwrite"""
         assertTableEquals("t_overwrite", "ORDER BY id")
+
+        // A primary-key table without a fixed bucket count has a single writer, so the sink of an overwrite
+        // whose source the planner proves empty sits directly on the empty relation, and no writer runs. Such an
+        // insert of nothing skips its transaction, but an overwrite still replaces the table, or the static
+        // partition, with nothing.
+        sql """INSERT INTO t_overwrite_dynamic_bucket VALUES (1, 'old1'), (2, 'old2')"""
+        qt_txn_dynamic_bucket_empty_overwrite_plan """
+            EXPLAIN SHAPE PLAN INSERT OVERWRITE TABLE t_overwrite_dynamic_bucket SELECT 1, 'unused' LIMIT 0
+        """
+        sql """INSERT OVERWRITE TABLE t_overwrite_dynamic_bucket SELECT 1, 'unused' LIMIT 0"""
+        qt_txn_dynamic_bucket_empty_overwrite """SELECT COUNT(*) FROM t_overwrite_dynamic_bucket"""
+        order_qt_txn_dynamic_bucket_empty_overwrite_snapshots """
+            SELECT snapshot_id, commit_kind FROM t_overwrite_dynamic_bucket\$snapshots
+        """
+        assertTableEquals("t_overwrite_dynamic_bucket", "ORDER BY id")
+
+        sql """INSERT INTO t_overwrite_dynamic_bucket_part VALUES
+            (1, 'east_old', 'east'), (2, 'west_old', 'west')"""
+        qt_txn_dynamic_bucket_empty_static_overwrite_plan """
+            EXPLAIN SHAPE PLAN INSERT OVERWRITE TABLE t_overwrite_dynamic_bucket_part
+            PARTITION (region = 'east') SELECT 1, 'unused' LIMIT 0
+        """
+        sql """INSERT OVERWRITE TABLE t_overwrite_dynamic_bucket_part
+            PARTITION (region = 'east') SELECT 1, 'unused' LIMIT 0"""
+        order_qt_txn_dynamic_bucket_empty_static_overwrite """SELECT id, name, region
+            FROM t_overwrite_dynamic_bucket_part ORDER BY id"""
+        order_qt_txn_dynamic_bucket_empty_static_overwrite_snapshots """
+            SELECT snapshot_id, commit_kind FROM t_overwrite_dynamic_bucket_part\$snapshots
+        """
+        assertTableEquals("t_overwrite_dynamic_bucket_part", "ORDER BY id")
 
         // FT-015: Static partition overwrite replaces only the requested partition.
         sql """INSERT INTO t_overwrite_part VALUES
@@ -272,6 +335,43 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
             IF(region = '', '<EMPTY>', region) AS region
             FROM t_static_default ORDER BY id"""
         assertTableEquals("t_static_default", "ORDER BY id")
+
+        // Paimon's static overwrite reads partition.default-name as the NULL
+        // partition, so the same string as a value cannot be overwritten.
+        test {
+            sql """INSERT OVERWRITE TABLE t_static_default
+                PARTITION (region = '__CUSTOM_DEFAULT_PARTITION__') SELECT 1, 'unused' LIMIT 0"""
+            exception "cannot be represented in a static overwrite"
+        }
+        assertTableEquals("t_static_default", "ORDER BY id")
+
+        // A static partition value is cast to its column type, as the written
+        // rows are: PARTITION (p = true) names p = 1 and dt = 20240101 names
+        // 2024-01-01.
+        sql """INSERT INTO t_static_cast VALUES
+            (1, 'p1_d1', 1, '2024-01-01'),
+            (2, 'p1_d2', 1, '2024-01-02'),
+            (3, 'p2_d1', 2, '2024-01-01')"""
+        sql """INSERT OVERWRITE TABLE t_static_cast
+            PARTITION (p = true) VALUES (10, 'p1_new', '2024-01-01')"""
+        assertEquals([[3], [10]], sql("""SELECT id FROM t_static_cast ORDER BY id"""))
+        sql """INSERT OVERWRITE TABLE t_static_cast
+            PARTITION (p = 2, dt = 20240101) VALUES (20, 'p2_new')"""
+        assertEquals([[10], [20]], sql("""SELECT id FROM t_static_cast ORDER BY id"""))
+        assertTableEquals("t_static_cast", "ORDER BY id")
+
+        // An LTZ static partition value is local time in the session zone,
+        // while Paimon parses the overwrite value in the FE JVM zone; keep the
+        // session zone away from the JVM zone so a value left unconverted
+        // names another partition.
+        sql """set time_zone = 'Asia/Kolkata'"""
+        sql """INSERT INTO t_static_ltz VALUES
+            (1, '2024-01-15 08:30:45'), (2, '2024-01-15 16:30:45')"""
+        sql """INSERT OVERWRITE TABLE t_static_ltz
+            PARTITION (ts = '2024-01-15 08:30:45') VALUES (10)"""
+        def staticLtzIds = sql """SELECT id FROM t_static_ltz ORDER BY id"""
+        sql """set time_zone = default"""
+        assertEquals([[2], [10]], staticLtzIds)
 
         // A partial static specification must use typed partition identity.
         // NULL, blank, the literal "null", escaped path characters, and DATE
@@ -457,7 +557,7 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
             sql """INSERT INTO t_failed_write VALUES
                 (2, 'accepted_before_error'),
                 (3, repeat('x', 1048576))"""
-            exception "The record exceeds the maximum size of a sort buffer"
+            exception "The record exceeds the maximum size of a Paimon write sort buffer"
         }
         qt_txn_failed_write_after """SELECT id, payload FROM t_failed_write ORDER BY id"""
         qt_txn_failed_snapshot_after """SELECT COUNT(*) FROM t_failed_write\$snapshots"""
@@ -474,6 +574,7 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
         order_qt_txn_multi """SELECT id, name, score FROM t_multi ORDER BY id"""
         assertTableEquals("t_multi", "ORDER BY id")
     } finally {
+        sql "SET enable_paimon_rust_writer=${originalRustWriter[0][0]}"
         sql """drop catalog if exists ${catalogName}"""
     }
 }

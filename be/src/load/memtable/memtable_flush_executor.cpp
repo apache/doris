@@ -33,7 +33,7 @@
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_management/resource_context.h"
-#include "storage/binlog.h"
+#include "storage/changelog.h"
 #include "storage/rowset/group_rowset_writer.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/storage_engine.h"
@@ -133,26 +133,18 @@ SharedMemtable::~SharedMemtable() {
 Status FlushToken::_submit_sub_tasks(ThreadPool* pool,
                                      std::vector<std::shared_ptr<Runnable>> sub_tasks) {
     for (int i = 0; i < sub_tasks.size(); ++i) {
-        {
-            std::shared_lock rdlk(_flush_status_lock);
-            DBUG_EXECUTE_IF("FlushToken.submit_sub_task_error", {
-                if (i != 0) {
-                    // only affect flush binlog task
-                    _flush_status = Status::IOError<false>("dbug_be_memtable_submit_flush_error");
-                }
-            });
-            if (!_flush_status.ok()) {
-                return _flush_status;
+        DBUG_EXECUTE_IF("FlushToken.submit_sub_task_error", {
+            if (i != 0) {
+                // only affect flush changelog task
+                _flush_status.update(Status::IOError<false>("dbug_be_memtable_submit_flush_error"));
             }
+        });
+        if (!_flush_status.ok()) {
+            return _flush_status.status();
         }
         Status submit_st = pool->submit(std::move(sub_tasks[i]));
         if (UNLIKELY(!submit_st.ok())) {
-            {
-                std::lock_guard wrlk(_flush_status_lock);
-                if (_flush_status.ok()) {
-                    _flush_status = submit_st;
-                }
-            }
+            _flush_status.update(submit_st);
             _shutdown_flush_token();
             return submit_st;
         }
@@ -161,15 +153,17 @@ Status FlushToken::_submit_sub_tasks(ThreadPool* pool,
     return Status::OK();
 }
 
+Status FlushToken::_get_load_cancel_status() const {
+    return _load_cancel_status && !_load_cancel_status->ok() ? _load_cancel_status->status()
+                                                             : Status::OK();
+}
+
 Status FlushToken::submit(std::shared_ptr<MemTable> mem_table) {
-    {
-        std::shared_lock rdlk(_flush_status_lock);
-        DBUG_EXECUTE_IF("FlushToken.submit_flush_error", {
-            _flush_status = Status::IOError<false>("dbug_be_memtable_submit_flush_error");
-        });
-        if (!_flush_status.ok()) {
-            return _flush_status;
-        }
+    DBUG_EXECUTE_IF("FlushToken.submit_flush_error", {
+        _flush_status.update(Status::IOError<false>("dbug_be_memtable_submit_flush_error"));
+    });
+    if (!_flush_status.ok()) {
+        return _flush_status.status();
     }
 
     if (mem_table == nullptr || mem_table->empty()) {
@@ -181,23 +175,23 @@ Status FlushToken::submit(std::shared_ptr<MemTable> mem_table) {
     std::vector<std::shared_ptr<Runnable>> tasks;
     if (group_rowset_writer != nullptr) {
         auto data_writer = group_rowset_writer->data_writer();
-        auto binlog_writer = group_rowset_writer->row_binlog_writer();
+        auto changelog_writer = group_rowset_writer->changelog_writer();
         DCHECK(data_writer != nullptr);
-        DCHECK(binlog_writer != nullptr);
+        DCHECK(changelog_writer != nullptr);
 
         shared_memtable = std::make_shared<SharedMemtable>();
         shared_memtable->memtable = mem_table;
         shared_memtable->allocated_lsn_map = group_rowset_writer->context().allocated_lsn_map;
-        // Keep data/binlog segment_id allocators in sync.
+        // Keep data/changelog segment_id allocators in sync.
         auto segment_id = DORIS_TRY(data_writer->allocate_segment_id());
-        auto binlog_segment_id = DORIS_TRY(binlog_writer->allocate_segment_id());
-        DCHECK_EQ(segment_id, binlog_segment_id);
+        auto changelog_segment_id = DORIS_TRY(changelog_writer->allocate_segment_id());
+        DCHECK_EQ(segment_id, changelog_segment_id);
         shared_memtable->segment_id = segment_id;
 
         tasks.emplace_back(PartOfGroupMemtableFlushTask::create_shared(
                 shared_from_this(), shared_memtable, WriteRequestType::DATA, submit_task_time));
         tasks.emplace_back(PartOfGroupMemtableFlushTask::create_shared(
-                shared_from_this(), shared_memtable, WriteRequestType::ROW_BINLOG,
+                shared_from_this(), shared_memtable, WriteRequestType::CHANGELOG,
                 submit_task_time));
     } else {
         auto segment_id = DORIS_TRY(_rowset_writer->allocate_segment_id());
@@ -222,13 +216,13 @@ void FlushToken::_flush_group_memtable(std::shared_ptr<SharedMemtable> shared_me
     DCHECK(shared_memtable != nullptr);
     DCHECK(shared_memtable->memtable != nullptr);
     DCHECK(write_req_type == WriteRequestType::DATA ||
-           write_req_type == WriteRequestType::ROW_BINLOG);
+           write_req_type == WriteRequestType::CHANGELOG);
 
     auto* group_rowset_writer = typeid_cast<GroupRowsetWriter*>(_rowset_writer.get());
     DCHECK(group_rowset_writer != nullptr);
     auto flush_writer = write_req_type == WriteRequestType::DATA
                                 ? group_rowset_writer->data_writer()
-                                : group_rowset_writer->row_binlog_writer();
+                                : group_rowset_writer->changelog_writer();
     DCHECK(flush_writer != nullptr);
     _flush_memtable_impl(flush_writer.get(), shared_memtable->memtable.get(),
                          shared_memtable->segment_id, submit_task_time, shared_memtable.get());
@@ -253,13 +247,10 @@ void FlushToken::cancel() {
 
 Status FlushToken::wait() {
     _wait_submit_task_finish();
-    {
-        std::shared_lock rdlk(_flush_status_lock);
-        if (!_flush_status.ok()) {
-            return _flush_status;
-        }
+    if (!_flush_status.ok()) {
+        return _flush_status.status();
     }
-    return Status::OK();
+    return _get_load_cancel_status();
 }
 
 Status FlushToken::_try_reserve_memory(const std::shared_ptr<ResourceContext>& resource_context,
@@ -356,7 +347,7 @@ void FlushToken::_flush_memtable_impl(RowsetWriter* flush_writer, MemTable* memt
     }};
     DBUG_EXECUTE_IF("FlushToken.flush_memtable.wait_before_first_shutdown",
                     { std::this_thread::sleep_for(std::chrono::milliseconds(10 * 1000)); });
-    if (_is_shutdown()) {
+    if (_is_shutdown() || !_get_load_cancel_status().ok()) {
         return;
     }
     DBUG_EXECUTE_IF("FlushToken.flush_memtable.wait_after_first_shutdown",
@@ -370,11 +361,8 @@ void FlushToken::_flush_memtable_impl(RowsetWriter* flush_writer, MemTable* memt
     uint64_t flush_wait_time_ns = MonotonicNanos() - submit_task_time;
     _stats.flush_wait_time_ns += flush_wait_time_ns;
     // If previous flush has failed, return directly
-    {
-        std::shared_lock rdlk(_flush_status_lock);
-        if (!_flush_status.ok()) {
-            return;
-        }
+    if (!_flush_status.ok()) {
+        return;
     }
 
     MonotonicStopWatch timer;
@@ -406,6 +394,7 @@ void FlushToken::_flush_memtable_impl(RowsetWriter* flush_writer, MemTable* memt
             // }};
             std::shared_ptr<Block> flush_block;
             RETURN_IF_ERROR(_memtable2block(memtable, shared_memtable, flush_block));
+            RETURN_IF_ERROR(_get_load_cancel_status());
             RETURN_IF_ERROR(
                     flush_writer->flush_memtable(flush_block.get(), segment_id, &flush_size));
             memtable->set_flush_success();
@@ -428,18 +417,14 @@ void FlushToken::_flush_memtable_impl(RowsetWriter* flush_writer, MemTable* memt
         }
     }
 
-    {
-        std::shared_lock rdlk(_flush_status_lock);
-        if (!_flush_status.ok()) {
-            return;
-        }
+    if (!_flush_status.ok()) {
+        return;
     }
     if (!s.ok()) {
-        std::lock_guard wrlk(_flush_status_lock);
-        if (_flush_status.ok()) {
+        // Concurrent flush failures must retain the first error, including injected failures.
+        if (_flush_status.update(s)) {
             LOG(WARNING) << "Flush memtable failed with res = " << s
                          << ", load_id: " << print_id(flush_writer->load_id());
-            _flush_status = s;
         }
         _shutdown_flush_token();
         return;
@@ -518,7 +503,8 @@ void MemTableFlushExecutor::update_memtable_flush_threads() {
 Status MemTableFlushExecutor::create_flush_token(
         std::shared_ptr<FlushToken>& flush_token, std::shared_ptr<RowsetWriter> rowset_writer,
         bool is_high_priority, std::shared_ptr<WorkloadGroup> wg_sptr,
-        std::shared_ptr<OlapTableSchemaParam> table_schema_param) {
+        std::shared_ptr<OlapTableSchemaParam> table_schema_param,
+        std::shared_ptr<AtomicStatus> load_cancel_status) {
     switch (rowset_writer->type()) {
     case ALPHA_ROWSET:
         // alpha rowset do not support flush in CONCURRENT.  and not support alpha rowset now.
@@ -526,7 +512,7 @@ Status MemTableFlushExecutor::create_flush_token(
     case BETA_ROWSET: {
         // beta rowset can be flush in CONCURRENT, because each memtable using a new segment writer.
         ThreadPool* pool = is_high_priority ? _high_prio_flush_pool.get() : _flush_pool.get();
-        flush_token = FlushToken::create_shared(pool, wg_sptr);
+        flush_token = FlushToken::create_shared(pool, wg_sptr, std::move(load_cancel_status));
         flush_token->set_rowset_writer(rowset_writer);
         flush_token->set_table_schema_param(std::move(table_schema_param));
         return Status::OK();

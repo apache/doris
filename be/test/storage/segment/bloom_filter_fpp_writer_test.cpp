@@ -34,6 +34,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris::segment_v2 {
@@ -47,14 +48,14 @@ class ScopedBloomFilterFppDebugPoint {
 public:
     explicit ScopedBloomFilterFppDebugPoint(double expected_fpp)
             : _old_enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_params(std::string(kBloomFilterCreateDebugPoint),
                                                  {{"fpp", std::to_string(expected_fpp)}});
     }
 
     ~ScopedBloomFilterFppDebugPoint() {
         DebugPoints::instance()->remove(std::string(kBloomFilterCreateDebugPoint));
-        config::enable_debug_points = _old_enable_debug_points;
+        test::set_config(config::enable_debug_points, _old_enable_debug_points);
     }
 
 private:
@@ -138,7 +139,7 @@ std::vector<ScalarBloomFilterTypeCase> create_segment_writer_compatible_type_cas
     std::vector<ScalarBloomFilterTypeCase> compatible_type_cases;
     compatible_type_cases.reserve(kScalarBloomFilterTypeCases.size());
     for (const auto& type_case : kScalarBloomFilterTypeCases) {
-        // BF itself supports UNSIGNED_INT, but the current block/convertor stack used by
+        // BF itself supports UNSIGNED_INT, but the Block path used by
         // VerticalSegmentWriter still does not materialize that type end-to-end.
         // Keep its coverage at direct ColumnWriter level instead of failing these integration tests
         // for an unrelated legacy limitation.
@@ -213,7 +214,6 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         DebugPoints::instance()->remove(std::string(kBloomFilterCreateDebugPoint));
         DebugPoints::instance()->clear();
-        config::enable_debug_points = false;
     }
 };
 
@@ -317,7 +317,7 @@ TEST_P(AllScalarBloomFilterFppWriterTest, column_writer_uses_bloom_filter_fpp) {
     ASSERT_TRUE(ColumnWriter::create(writer_opts, &column, file_writer.get(), &writer).ok());
 
     // Cover the full scalar BF type matrix directly at ColumnWriter level, including
-    // UNSIGNED_INT which cannot currently flow through the segment writer block/convertor stack.
+    // UNSIGNED_INT which cannot currently flow through the segment writer's Block path.
     ScopedBloomFilterFppDebugPoint debug_point(kExpectedFpp);
     auto st = writer->init();
     ASSERT_TRUE(st.ok()) << st;

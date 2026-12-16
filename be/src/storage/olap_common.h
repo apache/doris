@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
 #include <netinet/in.h>
 
 #include <atomic>
@@ -41,8 +40,8 @@
 #include "core/extended_types.h"
 #include "io/io_common.h"
 #include "storage/field_type.h"
-#include "storage/index/inverted/inverted_index_stats.h"
-#include "storage/index/snii/snii_query_stats.h"
+#include "storage/index/inverted/common/inverted_index_stats.h"
+#include "storage/index/inverted/common/snii_query_stats.h"
 #include "storage/olap_define.h"
 #include "storage/rowset/rowset_fwd.h"
 #include "storage/rowset_id.h"
@@ -51,17 +50,30 @@
 #include "util/uid_util.h"
 
 namespace doris {
+namespace io {
+struct ReadAheadStatistics;
+}
+
 using SchemaHash = int32_t;
 
 using TabletUid = UniqueId;
 
-enum CompactionType {
+enum class CompactionType {
     BASE_COMPACTION = 1,
     CUMULATIVE_COMPACTION = 2,
     FULL_COMPACTION = 3,
-    // Only used by scheduler to route row-binlog tablets to the binlog thread pool.
-    CUMU_BINLOG_COMPACTION = 4
+    // Only used by scheduler to route changelog tablets to the changelog thread pool.
+    CHANGELOG_COMPACTION = 4
 };
+
+inline constexpr CompactionType BASE_COMPACTION = CompactionType::BASE_COMPACTION;
+inline constexpr CompactionType CUMULATIVE_COMPACTION = CompactionType::CUMULATIVE_COMPACTION;
+inline constexpr CompactionType FULL_COMPACTION = CompactionType::FULL_COMPACTION;
+inline constexpr CompactionType CHANGELOG_COMPACTION = CompactionType::CHANGELOG_COMPACTION;
+
+inline std::ostream& operator<<(std::ostream& os, CompactionType type) {
+    return os << static_cast<int>(type);
+}
 
 struct CompactionScoreStats {
     int64_t max_score = 0;
@@ -70,35 +82,14 @@ struct CompactionScoreStats {
     bool scanned = false;
 };
 
-enum DataDirType {
+enum class DataDirType {
     SPILL_DISK_DIR,
     OLAP_DATA_DIR,
     DATA_CACHE_DIR,
 };
 
-struct DataDirInfo {
-    std::string path;
-    size_t path_hash = 0;
-    int64_t disk_capacity = 1; // actual disk capacity
-    int64_t available = 0;     // available space, in bytes unit
-    int64_t local_used_capacity = 0;
-    int64_t remote_used_capacity = 0;
-    int64_t trash_used_capacity = 0;
-    bool is_used = false;                                      // whether available mark
-    TStorageMedium::type storage_medium = TStorageMedium::HDD; // Storage medium type: SSD|HDD
-    DataDirType data_dir_type = DataDirType::OLAP_DATA_DIR;
-    std::string metric_name;
-};
-
-// Sort DataDirInfo by available space.
-struct DataDirInfoLessAvailability {
-    bool operator()(const DataDirInfo& left, const DataDirInfo& right) const {
-        return left.available < right.available;
-    }
-};
-
 struct TabletInfo {
-    TabletInfo(TTabletId in_tablet_id, UniqueId in_uid)
+    TabletInfo(int64_t in_tablet_id, UniqueId in_uid)
             : tablet_id(in_tablet_id), tablet_uid(in_uid) {}
 
     bool operator<(const TabletInfo& right) const {
@@ -115,15 +106,15 @@ struct TabletInfo {
         return ss.str();
     }
 
-    TTabletId tablet_id;
+    int64_t tablet_id;
     UniqueId tablet_uid;
 };
 
 struct TabletSize {
-    TabletSize(TTabletId in_tablet_id, size_t in_tablet_size)
+    TabletSize(int64_t in_tablet_id, size_t in_tablet_size)
             : tablet_id(in_tablet_id), tablet_size(in_tablet_size) {}
 
-    TTabletId tablet_id;
+    int64_t tablet_id;
     size_t tablet_size;
 };
 
@@ -241,10 +232,6 @@ struct OlapReaderStatistics {
     int64_t block_fetch_ns = 0; // time of rowset reader's `next_batch()` call
     int64_t block_load_ns = 0;
     int64_t blocks_load = 0;
-    // Not used any more, will be removed after non-vectorized code is removed
-    int64_t block_seek_num = 0;
-    // Not used any more, will be removed after non-vectorized code is removed
-    int64_t block_seek_ns = 0;
 
     // block_load_ns
     //      block_init_ns
@@ -289,8 +276,8 @@ struct OlapReaderStatistics {
     int64_t in_zonemap_range_only_count = 0;
     int64_t rows_bf_filtered = 0;
     int64_t segment_dict_filtered = 0;
-    // Including the number of rows filtered out according to the Delete information in the Tablet,
-    // and the number of rows filtered for marked deleted rows under the unique key model.
+    // Including rows filtered by Tablet delete information, unique-key delete signs, and the
+    // conditional row TTL delete sign.
     // This metric is mainly used to record the number of rows filtered by the delete condition in Segment V1,
     // and it is also used to record the replaced rows in the Unique key model in the "Reader" class.
     // In segmentv2, if you want to get all filtered rows, you need the sum of "rows_del_filtered" and "rows_conditions_filtered".
@@ -389,6 +376,8 @@ struct OlapReaderStatistics {
     int64_t total_segment_number = 0;
 
     io::FileCacheStatistics file_cache_stats;
+    // Shared with range tasks so asynchronous completion never writes into this reader's lifetime.
+    std::shared_ptr<io::ReadAheadStatistics> read_ahead_stats;
     int64_t load_segments_timer = 0;
 
     int64_t collect_iterator_merge_next_timer = 0;

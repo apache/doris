@@ -38,6 +38,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/short_circuit_evaluation_expr.h"
@@ -51,14 +52,25 @@
 #include "exprs/vslot_ref.h"
 #include "format_v2/column_mapper_nested.h"
 #include "format_v2/expr/cast.h"
+#include "format_v2/expr/evolution_cast.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/schema_projection.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Exprs_types.h"
 
 namespace doris::format {
 
 namespace {
+
+bool requires_paimon_datetime_precision_conversion(const DataTypePtr& source_type,
+                                                   const DataTypePtr& target_type) {
+    const auto source = remove_nullable(source_type);
+    const auto target = remove_nullable(target_type);
+    const auto primitive = source->get_primitive_type();
+    return primitive == target->get_primitive_type() &&
+           (primitive == TYPE_DATETIMEV2 || primitive == TYPE_TIMESTAMPTZ) &&
+           source->get_scale() > target->get_scale();
+}
 
 bool has_shared_descendant_field_id(const ColumnDefinition& table, const ColumnDefinition& file) {
     const auto& table_children =
@@ -442,6 +454,12 @@ std::string TableColumnMapperOptions::debug_string() const {
     return out.str();
 }
 
+bool ColumnMapping::reads_nullability_only() const {
+    return original_file_type != nullptr && file_type != nullptr &&
+           remove_nullable(original_file_type)->get_primitive_type() == TYPE_STRUCT &&
+           remove_nullable(file_type)->get_primitive_type() == TYPE_BOOLEAN;
+}
+
 std::string ColumnDefinition::debug_string() const {
     std::ostringstream out;
     out << "ColumnDefinition{name=" << name << ", identifier=" << field_debug_string(identifier)
@@ -473,7 +491,7 @@ std::string ColumnDefinition::debug_string() const {
 std::string LocalColumnIndex::debug_string() const {
     std::ostringstream out;
     out << "LocalColumnIndex{index=" << index << ", project_all_children=" << project_all_children
-        << ", timestamp_is_adjusted_to_utc="
+        << ", read_null_only=" << read_null_only << ", timestamp_is_adjusted_to_utc="
         << (timestamp_is_adjusted_to_utc.has_value()
                     ? (*timestamp_is_adjusted_to_utc ? "true" : "false")
                     : "unset")
@@ -941,25 +959,32 @@ static bool collect_struct_element_chain(const VExprSPtr& expr, std::vector<VExp
         // result has already been reshaped by scan projection and may have a different child order
         // from the table expression. Partially rewriting that expression against the file block can
         // silently evaluate the wrong struct child and filter out valid rows. Those predicates must
-        // remain as table-level conjuncts and be evaluated after TableReader materialization.
+        // remain as table-level conjuncts and be evaluated after NativeTableReader materialization.
         return false;
     }
     chain->push_back(expr);
     return true;
 }
 
-static bool can_filter_before_table_nullability_alignment(const DataTypePtr& file_type,
-                                                          const DataTypePtr& table_type) {
+static bool can_filter_before_table_nullability_alignment(
+        const DataTypePtr& file_type, const DataTypePtr& table_type,
+        std::optional<bool> decoded_nullable = std::nullopt) {
     DORIS_CHECK(file_type != nullptr);
     DORIS_CHECK(table_type != nullptr);
-    // File-local conjuncts run before TableReader validates the materialized table schema. A
+    // File-local conjuncts run before NativeTableReader validates the materialized table schema. A
     // nullable file value mapped to a required table value must therefore reach
     // _align_column_nullability(). For example, with file STRUCT<a: Nullable(INT)>, table
     // STRUCT<a: BIGINT>, rows [NULL, 20], and `s.a > 10`, filtering in the file domain would drop
     // NULL first and hide the table-contract violation. The reverse direction is safe: a required
     // file value can always be wrapped as a nullable table value after filtering.
-    return !file_type->is_nullable() || table_type->is_nullable();
+    // Parquet exposes a Nullable runtime carrier even when the file field is REQUIRED.
+    return !decoded_nullable.value_or(file_type->is_nullable()) || table_type->is_nullable();
 }
+
+static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping,
+                                                    const LocalColumnIndex* projection,
+                                                    bool required_only = false,
+                                                    bool strict_cast = false);
 
 static const ColumnMapping* find_projected_child_mapping(const ColumnMapping& mapping,
                                                          int32_t file_local_id) {
@@ -971,8 +996,10 @@ static const ColumnMapping* find_projected_child_mapping(const ColumnMapping& ma
 }
 
 static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping,
-                                                    const LocalColumnIndex* projection) {
-    if (!can_filter_before_table_nullability_alignment(mapping.file_type, mapping.table_type)) {
+                                                    const LocalColumnIndex* projection,
+                                                    bool required_only, bool strict_cast) {
+    if (!can_filter_before_table_nullability_alignment(mapping.file_type, mapping.table_type,
+                                                       mapping.decoded_nullable)) {
         return false;
     }
     const auto file_type = remove_nullable(mapping.file_type);
@@ -985,6 +1012,13 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
 
     const auto file_primitive_type = file_type->get_primitive_type();
     const auto table_primitive_type = table_type->get_primitive_type();
+    // Even a nullable UUID rejects malformed text in strict mode. Filtering another column
+    // first could hide a conversion error from this projected value.
+    if (strict_cast && is_string_type(file_primitive_type) && table_primitive_type == TYPE_UUID) {
+        return false;
+    }
+    const bool preserve_cast = !required_only || (mapping.file_type->is_nullable() &&
+                                                  !mapping.table_type->is_nullable());
     if (is_complex_type(file_primitive_type) || is_complex_type(table_primitive_type)) {
         if (file_primitive_type != table_primitive_type) {
             return false;
@@ -992,18 +1026,20 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
         if (mapping.child_mappings.empty()) {
             return file_type->equals(*table_type);
         }
-    } else if (!file_type->equals(*table_type) &&
+    } else if (preserve_cast && !file_type->equals(*table_type) &&
                !is_lossless_file_to_table_numeric_cast(mapping.file_type, mapping.table_type)) {
-        // A file-local filter can discard a row before TableReader casts a projected sibling.
-        // Require every projected scalar cast to preserve all source values so filtering cannot
-        // hide overflow or other materialization errors in that sibling.
+        // A file-local filter must not hide a projected sibling's required-value conversion error.
+        // Full subtree rewrites require every cast to be lossless. The scan-wide barrier preserves
+        // NULL-producing nullable carriers only for required targets; nonnullable carriers keep
+        // the existing slot-cast fallback, and nullable targets can accept conversion NULLs.
         return false;
     }
 
     if (is_full_projection(projection)) {
         for (const auto& child : mapping.child_mappings) {
             if (child.file_local_id.has_value() &&
-                !projected_mapping_allows_file_filtering(child, nullptr)) {
+                !projected_mapping_allows_file_filtering(child, nullptr, required_only,
+                                                         strict_cast)) {
                 return false;
             }
         }
@@ -1011,8 +1047,8 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
     }
     for (const auto& child_projection : projection->children) {
         const auto* child = find_projected_child_mapping(mapping, child_projection.local_id());
-        if (child == nullptr ||
-            !projected_mapping_allows_file_filtering(*child, &child_projection)) {
+        if (child == nullptr || !projected_mapping_allows_file_filtering(
+                                        *child, &child_projection, required_only, strict_cast)) {
             return false;
         }
     }
@@ -1049,7 +1085,7 @@ static bool rewrite_struct_element_path_to_file_expr(
 
     DORIS_CHECK(rewrite_it->second.root_mapping != nullptr);
     // File-local filtering cannot discard rows before every physically projected mapped child has
-    // reached TableReader's schema validation and casts. ARRAY access uses a full element
+    // reached NativeTableReader's schema validation and casts. ARRAY access uses a full element
     // projection on this branch, so validating only the selected STRUCT chain can miss an invalid
     // required or narrowing sibling.
     if (!projected_mapping_allows_file_filtering(*rewrite_it->second.root_mapping,
@@ -1102,7 +1138,16 @@ static VExprSPtr cast_file_expr_to_table_type(const VExprSPtr& file_expr,
     DORIS_CHECK(file_expr != nullptr);
     DORIS_CHECK(table_type != nullptr);
     DORIS_CHECK(rewrite_context != nullptr);
-    auto cast_expr = Cast::create_shared(table_type);
+    // REQUIRED file fields still use nullable runtime carriers. Keep that wrapper during value
+    // conversion; required table validation belongs after decoding, not in a nullable-to-required CAST.
+    const auto cast_type =
+            file_expr->data_type()->is_nullable() ? make_nullable(table_type) : table_type;
+    if (file_expr->data_type()->equals(*cast_type)) {
+        return file_expr;
+    }
+    // Localized filters perform the same evolution as projection; SQL non-strict casts must
+    // not replace an overflowing retained DATE with NULL and filter it out before materialization.
+    auto cast_expr = EvolutionCast::create_shared(cast_type, false, false);
     cast_expr->add_child(file_expr);
     rewrite_context->add_created_expr(cast_expr);
     return cast_expr;
@@ -1163,9 +1208,9 @@ static bool rewrite_binary_struct_literal_predicate(
         children[literal_child_idx] = std::move(file_literal);
     } else {
         if (!is_lossless_file_to_table_numeric_cast(file_leaf_type, table_leaf_type)) {
-            // A narrowing or otherwise lossy cast can fail or produce NULL while TableReader
+            // A narrowing or otherwise lossy cast can fail or produce NULL while NativeTableReader
             // materializes the table schema. Evaluating it here could filter the offending row
-            // before that validation, so keep the complete predicate above TableReader.
+            // before that validation, so keep the complete predicate above NativeTableReader.
             *can_localize = false;
             return true;
         }
@@ -1246,6 +1291,10 @@ static bool rewrite_in_struct_literal_predicate(
     return true;
 }
 
+// Defined with the other mapping-shape helpers below; needed when rewriting table expressions to
+// file-local expressions (a slot with unmapped children cannot stand in for the table value).
+static bool mapping_slot_has_unmapped_child(const ColumnMapping& mapping);
+
 static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
         const VExprSPtr& expr,
         const std::map<GlobalIndex, FileSlotRewriteInfo>& global_to_file_slot,
@@ -1255,7 +1304,7 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
         const auto table_leaf_type = expr->data_type();
         if (!rewrite_struct_element_path_to_file_expr(expr, filter_mappings, global_to_file_slot,
                                                       rewrite_context)) {
-            // The scanner still evaluates the original table-level conjunct after TableReader
+            // The scanner still evaluates the original table-level conjunct after NativeTableReader
             // finalizes the output block. Skipping an unlocalizable file conjunct is therefore
             // safer than preparing a partially rewritten expression against the wrong struct
             // layout. In particular, do not generate file-local conjuncts for computed complex
@@ -1288,6 +1337,15 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
         return expr;
     }
     const auto& rewrite_info = rewrite_it->second;
+    DORIS_CHECK(rewrite_info.root_mapping != nullptr);
+    if (mapping_slot_has_unmapped_child(*rewrite_info.root_mapping)) {
+        // Final materialization substitutes a default/NULL for every child the projection left
+        // unmapped, so the file slot carries only a partial value: any file-local evaluation under
+        // this slot (whole-root casts included) would use a different value than the user sees.
+        // Keep such predicates above NativeTableReader instead of filtering on the physical row.
+        *can_localize = false;
+        return expr;
+    }
     auto file_slot = create_file_slot_ref(*slot_ref, rewrite_info, rewrite_context);
     if (rewrite_info.file_type->equals(*rewrite_info.table_type)) {
         return file_slot;
@@ -1296,7 +1354,7 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
         // Generic file-local expressions cannot safely cast an evolved complex file slot back to
         // the table type. For example, ARRAY_CONTAINS(MAP_KEYS(m), 'person5') only reads map keys,
         // but CAST(file_m AS table_m) first forces an incompatible old value struct into the new
-        // layout. Keep such predicates at table level, after TableReader materializes evolution.
+        // layout. Keep such predicates at table level, after NativeTableReader materializes evolution.
         *can_localize = false;
         return expr;
     }
@@ -1328,18 +1386,19 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
         runtime_filter->set_impl(std::move(localized_impl));
         return expr;
     }
-    if (rewrite_binary_slot_literal_predicate(expr, global_to_file_slot, rewrite_context)) {
-        return expr;
-    }
-    if (rewrite_in_slot_literal_predicate(expr, global_to_file_slot, rewrite_context)) {
-        return expr;
-    }
-    if (rewrite_binary_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
-                                                rewrite_context, can_localize)) {
-        return expr;
-    }
-    if (rewrite_in_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
+    if (rewrite_binary_slot_literal_predicate(expr, global_to_file_slot, rewrite_context) ||
+        rewrite_in_slot_literal_predicate(expr, global_to_file_slot, rewrite_context) ||
+        rewrite_binary_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
+                                                rewrite_context, can_localize) ||
+        rewrite_in_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
                                             rewrite_context, can_localize)) {
+        // The vectorized fallback for comparisons and IN propagates nullable file operands too.
+        if (!expr->data_type()->is_nullable() && expr->op() != TExprOpcode::EQ_FOR_NULL &&
+            std::ranges::any_of(expr->children(), [](const auto& child) {
+                return child->data_type()->is_nullable();
+            })) {
+            expr->data_type() = make_nullable(expr->data_type());
+        }
         return expr;
     }
     if (is_struct_element_expr(expr) || expr->is_slot_ref()) {
@@ -1355,10 +1414,13 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
             const auto* slot_ref = assert_cast<const VSlotRef*>(child.get());
             const auto rewrite_it = global_to_file_slot.find(slot_ref_global_index(*slot_ref));
             if (rewrite_it != global_to_file_slot.end() &&
-                expr->data_type()->equals(*rewrite_it->second.table_type)) {
+                remove_nullable(expr->data_type())
+                        ->equals(*remove_nullable(rewrite_it->second.table_type))) {
                 auto rewritten_child =
                         create_file_slot_ref(*slot_ref, rewrite_it->second, rewrite_context);
-                if (rewrite_it->second.file_type->equals(*rewrite_it->second.table_type)) {
+                // A runtime nullable wrapper may change between splits without adding a value cast.
+                if (remove_nullable(rewrite_it->second.file_type)
+                            ->equals(*remove_nullable(rewrite_it->second.table_type))) {
                     return rewritten_child;
                 }
                 if (needs_complex_file_slot_cast(rewrite_it->second.file_type,
@@ -1375,8 +1437,19 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
     VExprSPtrs rewritten_children;
     rewritten_children.reserve(expr->children().size());
     for (const auto& child : expr->children()) {
-        rewritten_children.push_back(rewrite_table_expr_to_file_expr(
-                child, global_to_file_slot, filter_mappings, rewrite_context, can_localize));
+        const bool child_was_required = !child->data_type()->is_nullable();
+        auto rewritten = rewrite_table_expr_to_file_expr(
+                child, global_to_file_slot, filter_mappings, rewrite_context, can_localize);
+        // A function such as ABS returns a Nullable column when handed a Nullable file slot.
+        // Keep its bound return type and evaluate after table alignment. Null tests consume the wrapper.
+        const auto& name = expr->fn().name.function_name;
+        if (!expr->data_type()->is_nullable() && child_was_required &&
+            rewritten->data_type()->is_nullable() && name != "is_null_pred" &&
+            name != "is_not_null_pred") {
+            *can_localize = false;
+            return expr;
+        }
+        rewritten_children.push_back(std::move(rewritten));
     }
     expr->set_children(std::move(rewritten_children));
     return expr;
@@ -1425,7 +1498,7 @@ static TableVirtualColumnType row_lineage_virtual_column_type(const ColumnDefini
 }
 
 // Returns true when the current file type is not the exact nested type the scan should expose.
-// This is about building the projected file-side type/projection, not about whether TableReader
+// This is about building the projected file-side type/projection, not about whether NativeTableReader
 // later needs to rematerialize the complex value back to table layout.
 static bool needs_projected_file_type_rebuild(const ColumnMapping& mapping) {
     if (!is_complex_type(mapping.file_type->get_primitive_type())) {
@@ -1500,8 +1573,23 @@ static bool needs_complex_rematerialize(const ColumnMapping& mapping) {
     return false;
 }
 
+// The physical slot is only a partial carrier of the table value when the projection left at least
+// one descendant without a file mapping: final materialization substitutes a default/NULL for that
+// child, so a predicate rooted at this slot must not be evaluated on the file value (DORIS-29685).
+// Scalar type promotion and struct renaming keep their existing localization paths.
+static bool mapping_slot_has_unmapped_child(const ColumnMapping& mapping) {
+    return std::ranges::any_of(mapping.child_mappings, [](const ColumnMapping& child) {
+        return !child.file_local_id.has_value() || mapping_slot_has_unmapped_child(child);
+    });
+}
+
 static bool mapping_can_use_file_column_directly(const ColumnMapping& mapping) {
     if (mapping.table_type == nullptr || mapping.file_type == nullptr) {
+        return false;
+    }
+    // A historical .600000 timestamp narrowed to p0 must be materialized through the
+    // truncating cast; reusing its file column directly would retain the fraction.
+    if (mapping.truncate_datetimev2_precision) {
         return false;
     }
     const auto table_type = remove_nullable(mapping.table_type);
@@ -1510,6 +1598,9 @@ static bool mapping_can_use_file_column_directly(const ColumnMapping& mapping) {
             table_type->get_primitive_type() == TYPE_TIMESTAMPTZ &&
             file_type->get_primitive_type() == TYPE_TIMESTAMPTZ;
     if (!mapping.table_type->equals(*mapping.file_type) && !same_timestamptz_with_different_scale) {
+        return false;
+    }
+    if (mapping_slot_has_unmapped_child(mapping)) {
         return false;
     }
     return !needs_complex_rematerialize(mapping);
@@ -1547,6 +1638,11 @@ static FilterConversionType direct_filter_conversion(const ColumnMapping& mappin
     // Apply the same rule to a complex root because generic array/map/struct expressions rewrite
     // the root slot and can otherwise expose a nested VARBINARY child to the reader.
     if (type_contains_varbinary(mapping.table_type)) {
+        return FilterConversionType::FINALIZE_ONLY;
+    }
+    // Filtering the historical .600000 value before p0 truncation can reject a row
+    // that equals the whole-second literal after repair. Keep that predicate above materialization.
+    if (mapping.truncate_datetimev2_precision) {
         return FilterConversionType::FINALIZE_ONLY;
     }
     const auto table_type = remove_nullable(mapping.table_type);
@@ -1694,6 +1790,33 @@ static void align_struct_child_types_with_parent(const DataTypePtr& parent_type,
     }
 }
 
+// Both representation binding and final mapping must assign each synthesized child once.
+// For file [shape, age] and table [age, renamed_shape], the second child owns the unused shape.
+static const ColumnDefinition* resolve_file_child_for_mapping(
+        const ColumnDefinition& table_child, const ColumnDefinition& file_parent,
+        const TableColumnMapperOptions& options, size_t index, bool synthesized,
+        std::vector<int32_t>* used) {
+    const auto* child =
+            find_file_child_for_mapping(table_child, file_parent, options.mode, index, synthesized);
+    if (child == nullptr && !synthesized && options.mode == TableColumnMappingMode::BY_FIELD_ID &&
+        options.allow_idless_complex_wrapper_projection) {
+        child = find_column_by_field_id(table_child, file_parent.children, true);
+    }
+    if (synthesized && child != nullptr) {
+        if (std::ranges::find(*used, child->file_local_id()) != used->end()) {
+            const auto available =
+                    std::ranges::find_if(file_parent.children, [&](const auto& candidate) {
+                        return std::ranges::find(*used, candidate.file_local_id()) == used->end();
+                    });
+            child = available == file_parent.children.end() ? nullptr : &*available;
+        }
+        if (child != nullptr) {
+            used->push_back(child->file_local_id());
+        }
+    }
+    return child;
+}
+
 static bool has_table_child_named(const std::vector<ColumnDefinition>& children,
                                   std::string_view name) {
     return std::ranges::any_of(children, [&](const ColumnDefinition& child) {
@@ -1716,7 +1839,7 @@ static void complete_required_complex_children_from_type(const DataTypePtr& type
         //
         // In that shape the scanner keeps the value stream readable, but the table projection can
         // carry only the key child. Add the missing value child so recursive mapping can evolve the
-        // value type instead of letting TableReader cast old/new value structs directly.
+        // value type instead of letting NativeTableReader cast old/new value structs directly.
         if (has_table_child_named(children, "key") && !has_table_child_named(children, "value")) {
             children.push_back(synthetic_child_definition("value", map_type->get_value_type(), 1));
         }
@@ -1816,6 +1939,10 @@ static bool has_projected_file_children(const ColumnMapping& mapping) {
 
 static bool needs_nested_file_projection(const ColumnMapping& mapping,
                                          bool include_variant_access_paths = false) {
+    // An all-default STRUCT has no projected children, but still needs its parent NULL state.
+    if (mapping.reads_nullability_only()) {
+        return true;
+    }
     if (has_projected_file_children(mapping)) {
         // Return True if the projected child column is missing / re-ordered
         return true;
@@ -1833,16 +1960,32 @@ static bool build_variant_projection(const ColumnMapping& mapping, LocalColumnIn
 static Status build_complex_projection(const ColumnMapping& mapping, LocalColumnIndex* projection,
                                        bool enable_variant_leaf_projection = false);
 
+static bool needs_full_map_shape_for_null_value(const DataTypePtr& file_type,
+                                                const std::vector<ColumnMapping>& children) {
+    // A physical MAP must retain its value stream to preserve a valid key/value shape, even
+    // when its table value is UNKNOWN. Materialization replaces that stream with NULLs.
+    return remove_nullable(file_type)->get_primitive_type() == TYPE_MAP &&
+           std::ranges::any_of(children, [](const ColumnMapping& child) {
+               return !child.file_local_id.has_value() && child.table_type->is_null_literal();
+           });
+}
+
 // Build the projected file children/type according to the pruned complex projection. For example,
 // if we have a struct column `s` with children `id` and `name`, and the projection only keeps
 // `s.name`, then the file reader should expose `STRUCT<name ...>`.
 static Status rebuild_projected_file_children_and_type(
         const DataTypePtr& file_type, const std::vector<ColumnDefinition>& original_file_children,
         const std::vector<ColumnMapping>& child_mappings,
-        std::vector<ColumnDefinition>* projected_file_children, DataTypePtr* projected_type) {
+        std::vector<ColumnDefinition>* projected_file_children, DataTypePtr* projected_type,
+        bool enable_nullability_only_projection) {
     DORIS_CHECK(file_type != nullptr);
     DORIS_CHECK(projected_file_children != nullptr);
     DORIS_CHECK(projected_type != nullptr);
+    if (needs_full_map_shape_for_null_value(file_type, child_mappings)) {
+        *projected_file_children = original_file_children;
+        *projected_type = file_type;
+        return Status::OK();
+    }
     ColumnDefinition field;
     field.type = file_type;
     field.children = original_file_children;
@@ -1855,6 +1998,12 @@ static Status rebuild_projected_file_children_and_type(
         projection.children.push_back(std::move(child_projection));
     }
 
+    // SELECT payload can require only new defaulted children. Reading its historical subtree
+    // would interpret dropped/unsupported siblings instead of just the parent NULL state.
+    if (enable_nullability_only_projection && projection.children.empty() &&
+        remove_nullable(file_type)->get_primitive_type() == TYPE_STRUCT) {
+        projection = LocalColumnIndex::nullability_only(-1);
+    }
     ColumnDefinition projected_field;
     RETURN_IF_ERROR(project_column_definition(field, projection, &projected_field));
     *projected_file_children = std::move(projected_field.children);
@@ -1875,6 +2024,11 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
         return Status::InvalidArgument("projection is null");
     }
     DORIS_CHECK(mapping.file_local_id.has_value());
+    // The projected carrier already excludes every unrequested historical child.
+    if (mapping.reads_nullability_only()) {
+        *projection = LocalColumnIndex::nullability_only(*mapping.file_local_id);
+        return Status::OK();
+    }
     if (enable_variant_leaf_projection && build_variant_projection(mapping, projection)) {
         return Status::OK();
     }
@@ -1882,10 +2036,14 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
     projection->timestamp_is_adjusted_to_utc = mapping.timestamp_is_adjusted_to_utc;
     projection->project_all_children = mapping.child_mappings.empty();
     projection->children.clear();
+    if (needs_full_map_shape_for_null_value(mapping.file_type, mapping.child_mappings)) {
+        projection->project_all_children = true;
+        return Status::OK();
+    }
     const auto present_children = present_child_mappings_in_file_order(mapping.child_mappings);
     if (!projection->project_all_children && present_children.empty()) {
         // All requested table children under this complex node are missing/default-only. The file
-        // reader cannot expose an empty complex projection, but TableReader can still rematerialize
+        // reader cannot expose an empty complex projection, but NativeTableReader can still rematerialize
         // the table shape from a full file subtree and fill the missing children with defaults.
         projection->project_all_children = true;
         return Status::OK();
@@ -1908,9 +2066,9 @@ static bool has_timestamp_semantics(const ColumnDefinition& column) {
            std::ranges::any_of(column.children, has_timestamp_semantics);
 }
 
-static void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted_to_utc,
-                                       const std::vector<ColumnDefinition>& file_children,
-                                       LocalColumnIndex* projection) {
+void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted_to_utc,
+                                const std::vector<ColumnDefinition>& file_children,
+                                LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     projection->timestamp_is_adjusted_to_utc = timestamp_is_adjusted_to_utc;
     for (const auto& file_child : file_children) {
@@ -1936,6 +2094,7 @@ static Status apply_projected_file_definition_to_mapping(const ColumnDefinition&
                                                          ColumnMapping* mapping) {
     DORIS_CHECK(mapping != nullptr);
     mapping->file_type = projected_field.type;
+    mapping->decoded_nullable = projected_field.decoded_nullable;
     mapping->projected_file_children = projected_field.children;
     for (auto& child_mapping : mapping->child_mappings) {
         if (!child_mapping.file_local_id.has_value()) {
@@ -1973,6 +2132,7 @@ static Status apply_projection_to_mapping_file_type(const LocalColumnIndex& proj
     }
     ColumnDefinition field;
     field.type = mapping->original_file_type;
+    field.decoded_nullable = mapping->decoded_nullable;
     field.children = mapping->original_file_children;
     ColumnDefinition projected_field;
     RETURN_IF_ERROR(project_column_definition(field, projection, &projected_field));
@@ -1986,27 +2146,15 @@ static const ColumnDefinition* find_file_child_by_name(
     return child_it == children.end() ? nullptr : &*child_it;
 }
 
-static bool variant_leaf_type_preserves_physical_identity(const ColumnDefinition& leaf) {
+static bool variant_leaf_is_projectable_scalar(const ColumnDefinition& leaf) {
     if (!leaf.children.empty() || leaf.type == nullptr) {
         return false;
     }
-    // ColumnDefinition does not transport Parquet's raw-binary/UUID and timestamp-unit tags.
-    // Limit direct leaves to identities fully described by the Doris scalar type; every ambiguous
-    // identity must retain the complete wrapper so reconstruction can inspect its physical schema.
-    switch (remove_nullable(leaf.type)->get_primitive_type()) {
-    case TYPE_BOOLEAN:
-    case TYPE_TINYINT:
-    case TYPE_SMALLINT:
-    case TYPE_INT:
-    case TYPE_BIGINT:
-    case TYPE_FLOAT:
-    case TYPE_DOUBLE:
-    case TYPE_DECIMAL128I:
-    case TYPE_DATEV2:
-        return true;
-    default:
-        return false;
-    }
+    // Physical identity - raw binary versus UTF-8, UUID, timestamp units - is resolved by the
+    // reader from ParquetColumnSchema::type_descriptor, which the projected schema copies verbatim.
+    // The mapper only decides which columns to read, so every scalar leaf is projectable. Complex
+    // leaves keep the complete wrapper because reconstruction still needs their full shape.
+    return !is_complex_type(remove_nullable(leaf.type)->get_primitive_type());
 }
 
 static bool build_variant_leaf_path_projection(const ColumnMapping& mapping,
@@ -2022,15 +2170,23 @@ static bool build_variant_leaf_path_projection(const ColumnMapping& mapping,
                std::ranges::all_of(value.substr(digits_begin),
                                    [](unsigned char c) { return std::isdigit(c); });
     };
-    if (path.size() != 1 || path[0].empty() || path[0] == "NULL" ||
-        path[0].find('.') != std::string::npos || is_numeric_selector(path[0]) ||
-        !mapping.file_local_id.has_value()) {
-        // Thrift currently carries access paths as strings without segment-kind or escaping
-        // metadata. Signed numeric tokens are therefore also ambiguous between an array selector
-        // and an object key, so only a single unambiguous key can be mapped losslessly to a leaf.
+    if (path.empty() || !mapping.file_local_id.has_value() ||
+        std::ranges::any_of(path, is_numeric_selector)) {
+        // The legacy path cannot distinguish a numeric object key from an array index. Preserve
+        // correctness by falling back for the whole path until typed array-index segments exist.
+        // TODO: Support numeric array indexes with an explicitly typed access-path protocol.
         return false;
     }
     *root_projection = LocalColumnIndex::partial_local(*mapping.file_local_id);
+    // Decoding a residual needs the root key dictionary. The root `value` itself stays unprojected:
+    // it holds every unshredded field, so reading it would give back all the pruned I/O. Shredding
+    // keeps a present typed object's residual keys disjoint from its shredded fields, and a null
+    // typed object means the value is not an object, so the requested path is absent either way.
+    const auto* root_metadata = find_file_child_by_name(mapping.original_file_children, "metadata");
+    if (root_metadata == nullptr) {
+        return false;
+    }
+    root_projection->children.push_back(LocalColumnIndex::local(root_metadata->file_local_id()));
     const auto* root_typed = find_file_child_by_name(mapping.original_file_children, "typed_value");
     if (root_typed == nullptr || root_typed->children.empty() || root_typed->type == nullptr ||
         remove_nullable(root_typed->type)->get_primitive_type() != TYPE_STRUCT) {
@@ -2057,10 +2213,22 @@ static bool build_variant_leaf_path_projection(const ColumnMapping& mapping,
         if (leaf) {
             // Only primitive typed values can be returned as a direct vector. Complex shredded
             // values still need their wrapper shape and therefore keep the full Variant fallback.
-            if (!variant_leaf_type_preserves_physical_identity(*typed)) {
+            if (!variant_leaf_is_projectable_scalar(*typed)) {
                 return false;
             }
+            // The residual beside the leaf carries the rows whose value did not match the shredded
+            // type. Reading it lets the reader merge those rows instead of rejecting the batch.
+            if (const auto* residual = find_file_child_by_name(wrapper->children, "value");
+                residual != nullptr) {
+                current_projection->children.push_back(
+                        LocalColumnIndex::local(residual->file_local_id()));
+            }
             typed_projection.project_all_children = true;
+        } else if (typed->type == nullptr ||
+                   remove_nullable(typed->type)->get_primitive_type() != TYPE_STRUCT) {
+            // Every intermediate typed_value must be an object. This prevents a legacy untyped
+            // path produced through an array/explode operation from crossing a repeated node.
+            return false;
         }
         current_projection->children.push_back(std::move(typed_projection));
         current_projection = &current_projection->children.back();
@@ -2154,18 +2322,13 @@ static bool same_projected_file_shape(const std::vector<ColumnDefinition>& lhs,
     return true;
 }
 
-// Apply the final scan projection of one root file column back to its ColumnMapping. This updates
-// mapping.file_type/projected_file_children from the original file schema to the exact shape that
-// FileReader will return.
-//
-// Applying the selected projection changes a mapping's file type to the exact nested shape exposed
-// by FileReader, so later filter rewrite and TableReader materialization agree with the file block.
-static Status apply_scan_projection_to_mapping_file_type(const FileScanRequest& file_request,
-                                                         ColumnMapping* mapping,
-                                                         bool predicate_mapping = false) {
-    DORIS_CHECK(mapping != nullptr);
-    DORIS_CHECK(mapping->file_local_id.has_value());
-    const auto file_column_id = LocalColumnId(*mapping->file_local_id);
+// Validation and materialization must inspect the same eager/deferred projection: predicate and
+// output views can read different children of one physical STRUCT.
+static const LocalColumnIndex* find_mapping_scan_projection(const FileScanRequest& file_request,
+                                                            const ColumnMapping& mapping,
+                                                            bool predicate_mapping) {
+    DORIS_CHECK(mapping.file_local_id.has_value());
+    const auto file_column_id = LocalColumnId(*mapping.file_local_id);
     const LocalColumnIndex* projection = nullptr;
     if (!predicate_mapping && file_request.has_deferred_non_predicate_column(file_column_id)) {
         projection = find_scan_projection(file_request.non_predicate_columns, file_column_id);
@@ -2177,6 +2340,21 @@ static Status apply_scan_projection_to_mapping_file_type(const FileScanRequest& 
         projection = find_scan_projection(file_request.non_predicate_columns, file_column_id);
     }
     DORIS_CHECK(projection != nullptr);
+    return projection;
+}
+
+// Apply the final scan projection of one root file column back to its ColumnMapping. This updates
+// mapping.file_type/projected_file_children from the original file schema to the exact shape that
+// FileReader will return.
+//
+// Applying the selected projection changes a mapping's file type to the exact nested shape exposed
+// by FileReader, so later filter rewrite and NativeTableReader materialization agree with the file block.
+static Status apply_scan_projection_to_mapping_file_type(const FileScanRequest& file_request,
+                                                         ColumnMapping* mapping,
+                                                         bool predicate_mapping = false) {
+    DORIS_CHECK(mapping != nullptr);
+    const auto* projection =
+            find_mapping_scan_projection(file_request, *mapping, predicate_mapping);
     return apply_projection_to_mapping_file_type(*projection, mapping);
 }
 
@@ -2189,7 +2367,8 @@ static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position
         return;
     }
 
-    auto expr = Cast::create_shared(mapping->table_type);
+    auto expr = EvolutionCast::create_shared(mapping->table_type,
+                                             mapping->truncate_datetimev2_precision, false);
     expr->add_child(VSlotRef::create_shared(cast_set<int>(block_position.value()),
                                             cast_set<int>(block_position.value()), -1,
                                             mapping->file_type, mapping->file_column_name));
@@ -2291,6 +2470,14 @@ Status TableColumnMapper::_create_mapping_for_column(const ColumnDefinition& tab
     mapping->table_column_name = table_column.name;
     mapping->table_type = table_column.type;
     mapping->variant_access_paths = table_column.variant_access_paths;
+    if (table_column.type->is_null_literal()) {
+        // Iceberg V3 unknown is NULL even if a physical field with the same ID/name exists.
+        // Resolve it before partition/physical matching so file values and statistics cannot leak in.
+        DORIS_CHECK(table_column.type->is_nullable());
+        _set_constant_mapping(mapping, VExprContext::create_shared(VLiteral::create_shared(
+                                               table_column.type, Field {})));
+        return Status::OK();
+    }
     const auto iceberg_metadata_type = [&] {
         if (!_options.enable_iceberg_metadata_virtual_columns || !table_column.is_synthesized) {
             return TableVirtualColumnType::INVALID;
@@ -2437,6 +2624,73 @@ Status TableColumnMapper::_build_hidden_filter_mappings(
     return Status::OK();
 }
 
+Status TableColumnMapper::bind_binary_outputs(const std::vector<ColumnDefinition>& table_columns,
+                                              std::vector<ColumnDefinition>* file_columns,
+                                              const TableColumnMapperOptions& options) {
+    TableColumnMapper matcher(options);
+    const auto bind = [&](auto&& self, const ColumnDefinition& table, ColumnDefinition* file,
+                          bool* changed) -> Status {
+        const auto primitive = remove_nullable(file->type)->get_primitive_type();
+        if (remove_nullable(table.type)->get_primitive_type() == TYPE_VARBINARY &&
+            (primitive == TYPE_GEOMETRY || primitive == TYPE_GEOGRAPHY)) {
+            // A declared BINARY field may contain WKB that a typed spatial decoder rejects.
+            // Bind raw bytes before both predicate localization and physical reader opening.
+            file->type = file->type->is_nullable() ? make_nullable(remove_nullable(table.type))
+                                                   : remove_nullable(table.type);
+            file->read_representation = FileValueRepresentation::BINARY;
+            *changed = true;
+            return Status::OK();
+        }
+        auto [children, synthesized] = prepare_table_children_for_mapping(table, file->type);
+        std::vector<int32_t> used;
+        for (size_t i = 0; i < children.size(); ++i) {
+            const auto* child = resolve_file_child_for_mapping(children[i], *file, options, i,
+                                                               synthesized, &used);
+            if (child != nullptr) {
+                bool child_changed = false;
+                RETURN_IF_ERROR(self(self, children[i],
+                                     &file->children[child - file->children.data()],
+                                     &child_changed));
+                *changed |= child_changed;
+            }
+        }
+        if (*changed && !file->children.empty()) {
+            RETURN_IF_ERROR(
+                    rebuild_semantic_column_type(file->type, file->children, &file->type, false));
+        }
+        return Status::OK();
+    };
+    for (const auto& table : table_columns) {
+        const auto* field = matcher._find_file_field(table, *file_columns);
+        if (field != nullptr) {
+            bool changed = false;
+            RETURN_IF_ERROR(
+                    bind(bind, table, &(*file_columns)[field - file_columns->data()], &changed));
+        }
+    }
+    return Status::OK();
+}
+
+void TableColumnMapper::collect_output_bindings(const std::vector<ColumnDefinition>& file_columns,
+                                                FileScanRequest* request) {
+    request->output_bindings.clear();
+    std::vector<LocalColumnId> path;
+    const auto collect = [&](auto&& self, const ColumnDefinition& field) -> void {
+        path.emplace_back(field.file_local_id());
+        if (field.read_representation != FileValueRepresentation::ANNOTATED) {
+            request->output_bindings.push_back(
+                    {.path = path, .representation = field.read_representation});
+        }
+        for (const auto& child : field.children) {
+            self(self, child);
+        }
+        path.pop_back();
+    };
+    for (const auto& field : file_columns) {
+        collect(collect, field);
+    }
+}
+
 Status TableColumnMapper::create_mapping(const std::vector<ColumnDefinition>& projected_columns,
                                          const std::map<std::string, Field>& partition_values,
                                          const std::vector<ColumnDefinition>& file_schema) {
@@ -2524,6 +2778,7 @@ Status TableColumnMapper::create_scan_request(
         file_request->non_predicate_positions = *fixed_non_predicate_positions;
     }
     file_request->conjuncts.clear();
+    file_request->residual_predicate_columns.clear();
     file_request->metadata_pruning_safe_conjunct_count = 0;
     file_request->constant_pruning_safe_table_filter_count = 0;
     file_request->delete_conjuncts.clear();
@@ -2570,7 +2825,7 @@ Status TableColumnMapper::create_scan_request(
             continue;
         }
         // File-local filtering is an optimization; Scanner still evaluates the original
-        // table-level conjunct after TableReader returns. Only truly hidden mappings are absent
+        // table-level conjunct after NativeTableReader returns. Only truly hidden mappings are absent
         // from that scanner-visible block and may safely discard their payload here.
         if (std::ranges::any_of(file_request->predicate_columns,
                                 [local_id](const LocalColumnIndex& projection) {
@@ -2600,24 +2855,37 @@ Status TableColumnMapper::create_scan_request(
 Status TableColumnMapper::reconcile_scan_request_after_customization(
         FileScanRequest* file_request) {
     DORIS_CHECK(file_request != nullptr);
-    bool output_shape_changed = false;
-    for (auto& mapping : _mappings) {
-        if (!mapping.file_local_id.has_value() ||
-            !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
-            continue;
+    bool bound_shape_changed = false;
+    for (auto* mappings : {&_mappings, &_predicate_mappings, &_hidden_mappings}) {
+        const bool is_output = mappings == &_mappings;
+        for (auto& mapping : *mappings) {
+            if (!mapping.file_local_id.has_value() ||
+                !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
+                continue;
+            }
+            if (is_output &&
+                file_request->is_count_star_placeholder(LocalColumnId(*mapping.file_local_id))) {
+                // The table output is synthesized after filtering. Its original full child tree
+                // must not be rebound to the narrower physical equality-key projection.
+                continue;
+            }
+            const auto previous_file_type = mapping.file_type;
+            const auto previous_file_children = mapping.projected_file_children;
+            RETURN_IF_ERROR(apply_scan_projection_to_mapping_file_type(
+                    *file_request, &mapping, /*predicate_mapping=*/!is_output));
+            bound_shape_changed |= previous_file_type == nullptr || mapping.file_type == nullptr ||
+                                   !previous_file_type->equals(*mapping.file_type) ||
+                                   !same_projected_file_shape(previous_file_children,
+                                                              mapping.projected_file_children);
+            if (is_output) {
+                rebuild_projection(&mapping, file_request->non_predicate_position(
+                                                     LocalColumnId(*mapping.file_local_id)));
+            }
         }
-        const auto previous_file_type = mapping.file_type;
-        const auto previous_file_children = mapping.projected_file_children;
-        RETURN_IF_ERROR(apply_scan_projection_to_mapping_file_type(*file_request, &mapping));
-        output_shape_changed |=
-                previous_file_type == nullptr || mapping.file_type == nullptr ||
-                !previous_file_type->equals(*mapping.file_type) ||
-                !same_projected_file_shape(previous_file_children, mapping.projected_file_children);
-        rebuild_projection(&mapping, file_request->non_predicate_position(
-                                             LocalColumnId(*mapping.file_local_id)));
     }
-    if (output_shape_changed) {
-        // Localized conjuncts embed nested child ordinals from the pre-hook projection. Scanner
+    if (bound_shape_changed) {
+        // Deferred output may stay full while its eager predicate subtree widens. Localized
+        // selectors embed both child types and ordinals from that pre-hook projection. Scanner
         // still evaluates the original table conjuncts, so discard stale file-local copies rather
         // than allowing a late equality-delete dependency to reinterpret another child.
         file_request->conjuncts.clear();
@@ -2725,6 +2993,28 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
     filter_mappings = _filter_visible_mappings();
     const auto global_to_file_slot =
             build_file_slot_rewrite_map(filter_mappings, _mappings, _filter_entries, *file_request);
+    // SELECT id, u WHERE id=2 must not hide NULL in required u, including a required child of
+    // a nullable struct. FINALIZE_ONLY outputs (e.g. VARBINARY) have no rewrite entry, so inspect
+    // every actual scan mapping with the same projection used for final materialization.
+    const auto mappings_allow_filtering = [&](const std::vector<ColumnMapping>& mappings,
+                                              bool predicate_mapping) {
+        return std::ranges::all_of(mappings, [&](const ColumnMapping& mapping) {
+            // Unread columns do not impose validation or force additional file payload reads.
+            if (!mapping.file_local_id.has_value() ||
+                !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
+                return true;
+            }
+            return projected_mapping_allows_file_filtering(
+                    mapping,
+                    find_mapping_scan_projection(*file_request, mapping, predicate_mapping),
+                    /*required_only=*/true,
+                    runtime_state != nullptr && runtime_state->enable_strict_mode());
+        });
+    };
+    const bool roots_allow_file_filtering =
+            table_filters.empty() || (mappings_allow_filtering(_mappings, false) &&
+                                      mappings_allow_filtering(_predicate_mappings, true) &&
+                                      mappings_allow_filtering(_hidden_mappings, false));
     std::vector<bool> localized_table_filters(table_filters.size(), false);
     for (size_t table_filter_idx = 0; table_filter_idx < table_filters.size(); ++table_filter_idx) {
         const auto& table_filter = table_filters[table_filter_idx];
@@ -2734,6 +3024,10 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             const auto predicate = impl != nullptr ? impl : root;
             if (!predicate->is_deterministic() ||
                 !table_filter_has_only_local_entries(table_filter, _filter_entries)) {
+                continue;
+            }
+            // Comparison/IN fast paths must honor the same scan-wide validation barrier.
+            if (!roots_allow_file_filtering) {
                 continue;
             }
             // Scanner evaluates the original conjunct after final materialization. Only predicates
@@ -2748,7 +3042,7 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
                 // `element_at(MAP_VALUES(m)[1], 'age') > 30`. The current file-local rewrite only
                 // understands top-level slots and struct-element paths rooted at top-level slots;
                 // cloning such expressions can hit the generic TExpr complex-type limitation.
-                // Leave them above TableReader, where Scanner evaluates the original table-level
+                // Leave them above NativeTableReader, where Scanner evaluates the original table-level
                 // conjunct after final materialization.
 #ifndef NDEBUG
                 return Status::InternalError(
@@ -2797,7 +3091,7 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
     }
 
     bool in_metadata_pruning_safe_prefix = true;
-    bool in_constant_pruning_safe_prefix = true;
+    bool in_constant_pruning_safe_prefix = roots_allow_file_filtering;
     for (size_t table_filter_idx = 0; table_filter_idx < table_filters.size(); ++table_filter_idx) {
         const auto& table_filter = table_filters[table_filter_idx];
         const bool constant_filter =
@@ -2823,6 +3117,24 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             in_constant_pruning_safe_prefix = false;
         }
     }
+
+    // Scanner re-evaluates localized predicates too. Eager readers keep their inputs in the
+    // non-predicate list, so every original dependency must retain real COUNT carrier values.
+    std::set<LocalColumnId> table_value_predicate_columns = localized_predicate_columns;
+    for (size_t table_filter_idx = 0; table_filter_idx < table_filters.size(); ++table_filter_idx) {
+        if (localized_table_filters[table_filter_idx]) {
+            continue;
+        }
+        for (const auto global_index : table_filters[table_filter_idx].global_indices) {
+            const auto* mapping = _find_filter_mapping(global_index);
+            if (mapping == nullptr || !mapping->file_local_id.has_value()) {
+                continue;
+            }
+            table_value_predicate_columns.emplace(*mapping->file_local_id);
+        }
+    }
+    file_request->residual_predicate_columns.assign(table_value_predicate_columns.begin(),
+                                                    table_value_predicate_columns.end());
 
     // Candidate columns are added before expression rewriting because their file-block positions
     // are needed to localize slot refs. If rewriting rejects every filter that references a visible
@@ -2862,7 +3174,7 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
         RETURN_IF_ERROR(builder.add_non_predicate_column(std::move(demoted_projection)));
     }
     // Predicate demotion can widen a nested projection after mappings were localized. Reapply the
-    // final shape so TableReader interprets the same child ordinals that FileReader returns.
+    // final shape so NativeTableReader interprets the same child ordinals that FileReader returns.
     for (auto& mapping : _mappings) {
         if (mapping.file_local_id.has_value() &&
             file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
@@ -2900,10 +3212,16 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
     mapping->table_column_name = table_column.name;
     mapping->file_column_name = file_field.name;
     mapping->original_file_type = file_field.type;
+    mapping->decoded_nullable = file_field.decoded_nullable;
     mapping->original_file_children = file_field.children;
     mapping->projected_file_children = file_field.children;
     mapping->timestamp_is_adjusted_to_utc = file_field.timestamp_is_adjusted_to_utc;
     mapping->file_type = file_field.type;
+    const auto file_type = remove_nullable(mapping->file_type);
+    const auto table_type = remove_nullable(mapping->table_type);
+    mapping->truncate_datetimev2_precision =
+            _options.truncate_datetimev2_precision_for_paimon &&
+            requires_paimon_datetime_precision_conversion(file_type, table_type);
     // Access paths are relative to the Variant terminal, so recursive complex mappings must carry
     // them instead of leaving them only on the top-level table column.
     mapping->variant_access_paths = table_column.variant_access_paths;
@@ -2927,33 +3245,14 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
         for (size_t table_child_idx = 0; table_child_idx < table_children.size();
              ++table_child_idx) {
             const auto& table_child = table_children[table_child_idx];
-            const auto* file_child =
-                    find_file_child_for_mapping(table_child, file_field, _options.mode,
-                                                table_child_idx, synthesized_table_children);
-            if (file_child == nullptr && !synthesized_table_children &&
-                _options.mode == TableColumnMappingMode::BY_FIELD_ID &&
-                _options.allow_idless_complex_wrapper_projection) {
-                // Parquet can retain an ID-less wrapper at any depth when a selected descendant
-                // has an ID; apply the same opt-in fallback used for root lookup recursively.
-                file_child = _find_file_field(table_child, file_field.children);
-            }
-            if (synthesized_table_children && file_child != nullptr) {
-                const auto file_child_id = file_child->file_local_id();
-                if (std::ranges::find(synthesized_used_file_child_ids, file_child_id) !=
-                    synthesized_used_file_child_ids.end()) {
-                    file_child = nullptr;
-                    for (const auto& candidate : file_field.children) {
-                        const auto candidate_id = candidate.file_local_id();
-                        if (std::ranges::find(synthesized_used_file_child_ids, candidate_id) ==
-                            synthesized_used_file_child_ids.end()) {
-                            file_child = &candidate;
-                            break;
-                        }
-                    }
-                }
-                if (file_child != nullptr) {
-                    synthesized_used_file_child_ids.push_back(file_child->file_local_id());
-                }
+            const auto* file_child = resolve_file_child_for_mapping(
+                    table_child, file_field, _options, table_child_idx, synthesized_table_children,
+                    &synthesized_used_file_child_ids);
+            if (table_child.type->is_null_literal()) {
+                // An unknown child is always synthesized. Keep the physical parent for its null
+                // map and ARRAY/MAP offsets, but never decode this child's value into the result.
+                DORIS_CHECK(table_child.type->is_nullable());
+                file_child = nullptr;
             }
             if (file_child == nullptr) {
                 if (table_child.default_expr == nullptr &&
@@ -2987,7 +3286,8 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
             // If complex projection prunes some children, we have to rebuild the projected file type to make sure the reader expression can find the correct child types by name.
             RETURN_IF_ERROR(rebuild_projected_file_children_and_type(
                     mapping->file_type, mapping->original_file_children, mapping->child_mappings,
-                    &mapping->projected_file_children, &mapping->file_type));
+                    &mapping->projected_file_children, &mapping->file_type,
+                    _options.enable_nullability_only_projection));
             DCHECK(mapping->table_type != nullptr);
             mapping->is_trivial = mapping_can_use_file_column_directly(*mapping);
             mapping->filter_conversion = projected_filter_conversion(*mapping);

@@ -25,6 +25,7 @@
 #include <exception>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 
 #include "common/cast_set.h"
@@ -47,6 +48,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type_serde/orc_serde_utils.h"
 #include "core/pod_array.h"
 #include "core/string_ref.h"
 #include "core/types.h"
@@ -54,7 +56,7 @@
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "format/arrow/arrow_block_convertor.h"
-#include "format/orc/vorc_reader.h"
+#include "format_v2/orc/orc_file_input_stream.h"
 #include "io/fs/file_writer.h"
 #include "orc/Int128.hh"
 #include "orc/MemoryPool.hh"
@@ -67,6 +69,89 @@
 #include "util/timezone_utils.h"
 
 namespace doris {
+
+// ORC exposes no field renaming API. Rebuild the parsed containers in schema order so that
+// even a quoted name nested under a list or map is restored before the writer sees the type.
+static std::unique_ptr<orc::Type> restore_orc_field_names(const orc::Type& type,
+                                                          const std::vector<std::string>& names,
+                                                          size_t& next_name) {
+    auto child = [&](uint64_t i) {
+        return restore_orc_field_names(*type.getSubtype(i), names, next_name);
+    };
+    switch (type.getKind()) {
+    case orc::STRUCT: {
+        auto result = orc::createStructType();
+        for (uint64_t i = 0; i < type.getSubtypeCount(); ++i) {
+            // A colon cannot be an unquoted name. All quoted names, including a literal
+            // colon, have a corresponding entry in names.
+            const auto& field = type.getFieldName(i);
+            const auto& name = field == ":" ? names.at(next_name++) : field;
+            result->addStructField(name, child(i));
+        }
+        return result;
+    }
+    case orc::LIST:
+        return orc::createListType(child(0));
+    case orc::MAP: {
+        // Consume names in the key before the value regardless of argument evaluation order.
+        auto key = child(0);
+        return orc::createMapType(std::move(key), child(1));
+    }
+    case orc::UNION: {
+        auto result = orc::createUnionType();
+        for (uint64_t i = 0; i < type.getSubtypeCount(); ++i) {
+            result->addUnionChild(child(i));
+        }
+        return result;
+    }
+    case orc::DECIMAL:
+        return orc::createDecimalType(type.getPrecision(), type.getScale());
+    case orc::CHAR:
+    case orc::VARCHAR:
+        return orc::createCharType(type.getKind(), type.getMaximumLength());
+    default:
+        return orc::createPrimitiveType(type.getKind());
+    }
+}
+
+static std::unique_ptr<orc::Type> parse_orc_schema(const std::string& schema) {
+    // ORC counts angle brackets before parsing quotes, so even `x>y` can close a struct.
+    // Keep the library parser for the type grammar and hide quoted identifiers from it.
+    size_t start = schema.find('`');
+    if (start == std::string::npos) {
+        return orc::Type::buildTypeFromString(schema);
+    }
+    std::string masked;
+    std::vector<std::string> names;
+    size_t pos = 0;
+    while (start != std::string::npos) {
+        masked.append(schema, pos, start - pos);
+        masked += "`:`";
+        pos = start + 1;
+        auto& name = names.emplace_back();
+        while (true) {
+            const auto end = schema.find('`', pos);
+            if (end == std::string::npos) {
+                throw std::logic_error("Invalid ORC field name: unmatched quote");
+            }
+            name.append(schema, pos, end - pos);
+            pos = end + 1;
+            // A doubled backtick is part of the name, as in `item``id`.
+            if (pos == schema.size() || schema[pos] != '`') {
+                break;
+            }
+            name += '`';
+            ++pos;
+        }
+        if (name.empty()) {
+            throw std::logic_error("Empty quoted ORC field name");
+        }
+        start = schema.find('`', pos);
+    }
+    masked.append(schema, pos);
+    size_t next_name = 0;
+    return restore_orc_field_names(*orc::Type::buildTypeFromString(masked), names, next_name);
+}
 
 static Status annotate_orc_uuid(const DataTypePtr& data_type, orc::Type* orc_type) {
     const auto nested_type = remove_nullable(data_type);
@@ -213,7 +298,7 @@ VOrcTransformer::VOrcTransformer(RuntimeState* state, doris::io::FileWriter* fil
 Status VOrcTransformer::open() {
     if (!_schema_str.empty()) {
         try {
-            _schema = orc::Type::buildTypeFromString(_schema_str);
+            _schema = parse_orc_schema(_schema_str);
             DORIS_CHECK_EQ(_schema->getSubtypeCount(), _output_vexpr_ctxs.size());
             for (size_t index = 0; index < _output_vexpr_ctxs.size(); ++index) {
                 RETURN_IF_ERROR(
@@ -243,6 +328,11 @@ Status VOrcTransformer::open() {
         }
     }
 
+    if (orc_serde_utils::has_nanosecond_timestamp(*_schema)) {
+        // ORC and cctz use different ancient local offsets. A UTC wall-clock carrier avoids
+        // shifting nanosecond boundary dates when another session reads the file.
+        _write_options->setTimezoneName("GMT");
+    }
     _output_stream = std::make_unique<VOrcOutputStream>(_file_writer);
     try {
         _write_options->setMemoryPool(ExecEnv::GetInstance()->orc_memory_pool());
@@ -347,6 +437,11 @@ std::unique_ptr<orc::Type> VOrcTransformer::_build_orc_type(
     }
     case TYPE_DATEV2: {
         type = orc::createPrimitiveType(orc::DATE);
+        break;
+    }
+    case TYPE_TIMESTAMP_NS: {
+        type = orc::createPrimitiveType(orc::TIMESTAMP);
+        type->setAttribute("iceberg.timestamp-unit", "NANOS");
         break;
     }
     case TYPE_DATETIMEV2: {
@@ -491,9 +586,9 @@ Status VOrcTransformer::collect_file_statistics_after_close(TIcebergColumnStats*
         io::FileReaderSPtr file_reader;
         io::FileReaderOptions reader_options;
         RETURN_IF_ERROR(_fs->open_file(_file_writer->path(), &file_reader, &reader_options));
-        auto input_stream = std::make_unique<ORCFileInputStream>(
-                _file_writer->path().native(), file_reader, nullptr, nullptr, 8L * 1024L * 1024L,
-                1L * 1024L * 1024L);
+        auto input_stream = std::make_unique<format::orc::OrcFileInputStream>(
+                _file_writer->path().native(), file_reader, nullptr, nullptr,
+                format::orc::OrcFileInputStreamOptions {});
         std::unique_ptr<orc::Reader> reader =
                 orc::createReader(std::move(input_stream), orc::ReaderOptions());
         std::unique_ptr<orc::Statistics> file_stats = reader->getStatistics();
@@ -637,6 +732,10 @@ bool VOrcTransformer::_collect_column_bounds(const orc::ColumnStatistics* col_st
         }
     } else if (const auto* ts_stats =
                        dynamic_cast<const orc::TimestampColumnStatistics*>(col_stats)) {
+        if (remove_nullable(data_type)->get_primitive_type() == TYPE_TIMESTAMP_NS) {
+            // Omit bounds rather than publish microseconds as Iceberg nanoseconds.
+            return false;
+        }
         if (ts_stats->hasMinimum() && ts_stats->hasMaximum()) {
             // ORC stores milliseconds plus a sub-millisecond nanos tail. Dropping that tail
             // makes Iceberg's upper bound smaller than real rows and causes false-negative pruning.
@@ -662,32 +761,27 @@ bool VOrcTransformer::_collect_column_bounds(const orc::ColumnStatistics* col_st
                        dynamic_cast<const orc::DecimalColumnStatistics*>(col_stats)) {
         if (decimal_stats->hasMinimum() && decimal_stats->hasMaximum()) {
             has_bounds = true;
-            (*lower_bounds)[field_id] = _decimal_to_bytes(decimal_stats->getMinimum());
-            (*upper_bounds)[field_id] = _decimal_to_bytes(decimal_stats->getMaximum());
+            const auto scale = static_cast<int32_t>(remove_nullable(data_type)->get_scale());
+            (*lower_bounds)[field_id] = _decimal_to_bytes(decimal_stats->getMinimum(), scale);
+            (*upper_bounds)[field_id] = _decimal_to_bytes(decimal_stats->getMaximum(), scale);
         }
     }
 
     return has_bounds;
 }
 
-std::string VOrcTransformer::_decimal_to_bytes(const orc::Decimal& decimal) {
-    orc::Int128 val = decimal.value;
-    if (val == 0) {
-        char zero = 0;
-        return std::string(&zero, 1);
-    }
+std::string VOrcTransformer::_decimal_to_bytes(const orc::Decimal& decimal, int32_t scale) {
+    // ORC footer statistics trim trailing zeros: -1.00 becomes value=-1, scale=0.
+    // Iceberg requires the unscaled value at the column's declared scale, which is -100 here.
+    DORIS_CHECK_GE(scale, decimal.scale);
+    bool overflow = false;
+    auto val = orc::scaleUpInt128ByPowerOfTen(decimal.value, scale - decimal.scale, overflow);
+    DORIS_CHECK(!overflow);
 
-    // Convert Int128 -> signed big-endian minimal bytes
-    bool negative = val < 0;
-    auto high = static_cast<uint64_t>(val.getHighBits());
-    auto low = val.getLowBits();
-
-    // If negative, convert to two's complement explicitly
-    if (negative) {
-        // two's complement for 128-bit
-        low = ~low + 1;
-        high = ~high + (low == 0 ? 1 : 0);
-    }
+    // Int128 already exposes two's-complement bits; negating -1 again would encode +1.
+    const bool negative = val < 0;
+    const auto high = static_cast<uint64_t>(val.getHighBits());
+    const auto low = val.getLowBits();
 
     // Serialize to big-endian bytes
     uint8_t buf[16];
@@ -696,9 +790,10 @@ std::string VOrcTransformer::_decimal_to_bytes(const orc::Decimal& decimal) {
         buf[i + 8] = static_cast<uint8_t>(low >> (56 - i * 8));
     }
 
-    // Strip leading sign-extension bytes (Iceberg minimal encoding)
+    // Strip redundant sign extension, retaining one byte for zero and the sign prefix
+    // when the next byte has the opposite sign: 128 -> 00 80, -129 -> FF 7F.
     int start = 0;
-    uint8_t sign_byte = negative ? 0xFF : 0x00;
+    const uint8_t sign_byte = negative ? 0xFF : 0x00;
     while (start < 15 && buf[start] == sign_byte &&
            ((buf[start + 1] & 0x80) == (sign_byte & 0x80))) {
         ++start;
@@ -741,9 +836,9 @@ Status VOrcTransformer::write(const Block& block) {
             normalized_columns.push_back(std::move(raw_column));
             const auto& write_column = normalized_columns.back();
             RETURN_IF_ERROR(_resize_row_batch(col.type, *write_column, root->fields[i]));
-            RETURN_IF_ERROR(_serdes[i]->write_column_to_orc(_state->timezone(), *write_column,
-                                                            nullptr, root->fields[i], 0, sz, arena,
-                                                            options));
+            RETURN_IF_ERROR(_serdes[i]->write_column_to_orc(_write_options->getTimezoneName(),
+                                                            *write_column, nullptr, root->fields[i],
+                                                            0, sz, arena, options));
         }
         root->numElements = sz;
         _writer->add(*row_batch);
@@ -775,9 +870,8 @@ static Status normalize_iceberg_nullable_column(const ColumnPtr& column, const D
     RETURN_IF_ERROR(normalize_iceberg_binary_column(nullable_column.get_nested_column_ptr(),
                                                     remove_nullable(type), nested_field,
                                                     &nested_column, combined_skipped_rows));
-    *normalized_column = ColumnNullable::create(
-            IColumn::mutate(std::move(nested_column)),
-            IColumn::mutate(nullable_column.get_null_map_column_ptr()->clone()));
+    *normalized_column =
+            ColumnNullable::create(nested_column, nullable_column.get_null_map_column_ptr());
     return Status::OK();
 }
 
@@ -876,8 +970,7 @@ static Status normalize_iceberg_array_column(const ColumnPtr& column, const Data
             array_column.get_data_ptr(), array_type.get_nested_type(),
             nested_field.field_type()->as_list_type()->element_field(), &elements,
             expanded_skipped_rows));
-    *normalized_column = ColumnArray::create(IColumn::mutate(std::move(elements)),
-                                             array_column.get_offsets_ptr()->clone());
+    *normalized_column = ColumnArray::create(elements, array_column.get_offsets_ptr());
     return Status::OK();
 }
 
@@ -899,9 +992,7 @@ static Status normalize_iceberg_map_column(const ColumnPtr& column, const DataTy
     RETURN_IF_ERROR(normalize_iceberg_binary_column(
             map_column.get_values_ptr(), map_type.get_value_type(), iceberg_map->value_field(),
             &values, expanded_skipped_rows));
-    *normalized_column =
-            ColumnMap::create(IColumn::mutate(std::move(keys)), IColumn::mutate(std::move(values)),
-                              map_column.get_offsets_ptr()->clone());
+    *normalized_column = ColumnMap::create(keys, values, map_column.get_offsets_ptr());
     return Status::OK();
 }
 

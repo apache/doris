@@ -28,12 +28,29 @@ import java.util.function.Supplier;
 
 /**
  * Tests for {@link ConnectorStatementScopes#resolveInStatement}: the shared per-statement resolver whose key is
- * {@code keyNamespace + ":" + catalogId + ":" + db + ":" + table + ":" + queryId}. It proves the memo collapses
+ * a namespace, catalog ID, escaped database and table names, and query ID. It proves the memo collapses
  * repeat resolves within a statement, that each key axis (namespace / catalog id / db / table / queryId) isolates,
  * that a null session or {@link ConnectorStatementScope#NONE} degrades to load-every-time, and that the emitted
  * key is exactly the documented string (the byte contract every connector consumer depends on).
  */
 public class ConnectorStatementScopesTest {
+
+    @Test
+    public void lookupUsesTheSameCoordinateWithoutLoadingOnMiss() {
+        RecordingMemoScope scope = new RecordingMemoScope();
+        TestSession session = new TestSession(7L, "q1", scope);
+        Assertions.assertNull(ConnectorStatementScopes.getIfPresent(session, "x.table", "db", "t"));
+        Assertions.assertTrue(scope.cache.isEmpty());
+        Object table = ConnectorStatementScopes.resolveInStatement(session, "x.table", "db", "t", Object::new);
+        Assertions.assertSame(table, ConnectorStatementScopes.getIfPresent(session, "x.table", "db", "t"));
+        Assertions.assertNull(ConnectorStatementScopes.getIfPresent(
+                new TestSession(8L, "q1", scope), "x.table", "db", "t"));
+        Assertions.assertNull(ConnectorStatementScopes.getIfPresent(
+                new TestSession(7L, "q2", scope), "x.table", "db", "t"));
+        Assertions.assertNull(ConnectorStatementScopes.getIfPresent(session, "x.table", "other", "t"));
+        Assertions.assertNull(ConnectorStatementScopes.getIfPresent(session, "other.table", "db", "t"));
+        Assertions.assertNull(ConnectorStatementScopes.getIfPresent(null, "x.table", "db", "t"));
+    }
 
     @Test
     public void sameCoordinateResolvesOncePerStatement() {
@@ -85,6 +102,26 @@ public class ConnectorStatementScopesTest {
         Object t3 = ConnectorStatementScopes.resolveInStatement(session, "x.table", "db2", "t", Object::new);
         Assertions.assertNotSame(t1, t2, "different table -> isolated load");
         Assertions.assertNotSame(t1, t3, "different db -> isolated load");
+    }
+
+    @Test
+    public void identifiersContainingDelimitersHaveDistinctKeys() {
+        RecordingMemoScope scope = new RecordingMemoScope();
+        TestSession session = new TestSession(7L, "q1", scope);
+        Object left = ConnectorStatementScopes.resolveInStatement(session, "iceberg.table", "a:b", "c", Object::new);
+        Object right = ConnectorStatementScopes.resolveInStatement(session, "iceberg.table", "a", "b:c", Object::new);
+        Assertions.assertNotSame(left, right);
+        Assertions.assertSame(left, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a:b", "c"));
+        Assertions.assertSame(right, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a", "b:c"));
+        // Escaping only colons would give both pairs the same key.
+        Object first = ConnectorStatementScopes.resolveInStatement(
+                session, "iceberg.table", "a\\", "b:c", Object::new);
+        Object second = ConnectorStatementScopes.resolveInStatement(
+                session, "iceberg.table", "a:b\\", "c", Object::new);
+        Assertions.assertNotSame(first, second);
+        Assertions.assertSame(first, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a\\", "b:c"));
+        Assertions.assertSame(second, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a:b\\", "c"));
+        Assertions.assertEquals(4, scope.cache.size());
     }
 
     @Test
@@ -148,6 +185,12 @@ public class ConnectorStatementScopesTest {
     private static final class RecordingMemoScope implements ConnectorStatementScope {
         private final ConcurrentHashMap<String, Object> cache = new ConcurrentHashMap<>();
         private String lastKey;
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T getIfPresent(String key) {
+            return (T) cache.get(key);
+        }
 
         @Override
         @SuppressWarnings("unchecked")

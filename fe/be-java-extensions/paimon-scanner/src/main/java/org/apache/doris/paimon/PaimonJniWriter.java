@@ -64,6 +64,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 
 /**
  * JNI entry point for Paimon write operations.
@@ -138,13 +139,13 @@ public class PaimonJniWriter extends JniWriter {
      *
      * <p>This method:
      * <ol>
-     *   <li>Deserializes the target Paimon {@link FileStoreTable} selected by FE.</li>
+     *   <li>Reconstructs the target Paimon {@link FileStoreTable} from metadata pinned by FE.</li>
      *   <li>Creates a {@link PaimonWriteSchema} which normalizes Doris input
      *       columns to the table-schema row layout.</li>
      *   <li>Opens one Paimon SDK writer session.</li>
      * </ol>
      *
-     * @param serializedTable serialized Paimon table selected by FE
+     * @param tableDescriptor Thrift table descriptor pinned by FE
      * @param hadoopConfig   filesystem and authentication configuration
      * @param columnNames    output column names in the order produced by BE
      * @param transactionId  Doris external transaction identifier
@@ -156,7 +157,7 @@ public class PaimonJniWriter extends JniWriter {
      * @param nativeMemoryManager opaque BE manager used to allocate tracked native pages
      * @param nativeSpillSession opaque managed spill session used for capacity and I/O accounting
      */
-    public void open(String serializedTable, Map<String, String> hadoopConfig,
+    public void open(byte[] tableDescriptor, Map<String, String> hadoopConfig,
                      String[] columnNames, long transactionId, String commitUser,
                      boolean overwrite, boolean changelogWrite, String timeZone,
                      long nativePageMemoryLimitBytes, long nativeMemoryManager,
@@ -174,7 +175,7 @@ public class PaimonJniWriter extends JniWriter {
             this.preExecutionAuthenticator = PreExecutionAuthenticatorCache.getAuthenticator(hadoopConfig);
             preExecutionAuthenticator.execute(() -> {
                 try {
-                    FileStoreTable table = PaimonUtils.deserialize(serializedTable);
+                    FileStoreTable table = PaimonTableDescriptor.resolve(tableDescriptor, hadoopConfig);
                     LOG.info("PaimonJniWriter opening: table={}, columns={}",
                             table.fullName(), columnNames != null ? columnNames.length : 0);
                     this.commitIdentifier = transactionId;
@@ -183,8 +184,10 @@ public class PaimonJniWriter extends JniWriter {
                     this.bucketMode = table.bucketMode();
 
                     CoreOptions coreOptions = CoreOptions.fromMap(table.options());
-                    this.writeSchema = PaimonWriteSchema.create(
-                            table.rowType(), columnNames, changelogWrite);
+                    this.writeSchema = PaimonWriteSchema.create(table.rowType(), columnNames, changelogWrite,
+                            PaimonWriteSchema.charPadding(table.options()), coreOptions.rowkindField().orElse(null),
+                            table.primaryKeys(), table.partitionKeys(), PaimonWriteSchema.orcFiles(table.options()),
+                            overwrite);
                     this.arrowAdapter = new PaimonArrowBatchAdapter(
                             writeSchema.inputType(), ZoneId.of(timeZone), allocator);
                     validateWriteColumnsForMergeEngine(
@@ -469,8 +472,10 @@ public class PaimonJniWriter extends JniWriter {
             long writerMemoryLimitBytes) throws Exception {
         globalIndexAssigner = new GlobalIndexAssigner(table, writerMemoryLimitBytes);
         globalIndexAssigner.open(1, 0, this::writeAssignedRow);
+        // The index has to hold the stored keys as the rows written carry them, which ORC does not give back.
+        UnaryOperator<InternalRow> bootstrapKeyPadder = writeSchema.bootstrapKeyPadder(table.schema());
         new IndexBootstrap(table).bootstrap(
-                1, 0, this::bootstrapGlobalIndexKey);
+                1, 0, row -> bootstrapGlobalIndexKey(bootstrapKeyPadder.apply(row)));
         globalIndexAssigner.finishBootstrap();
     }
 

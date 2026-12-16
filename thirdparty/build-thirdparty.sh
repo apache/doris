@@ -468,6 +468,21 @@ build_openssl() {
     remove_all_dylib
 }
 
+# Apache Avro C++ uses Doris' codec libraries and a controlled build description.
+build_avro() {
+    check_if_source_exist "${AVRO_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${AVRO_SOURCE}/lang/c++"
+    cp "${TP_PATCH_DIR}/avro-cpp-CMakeLists.txt" CMakeLists.txt
+    # Avro only formats literal exception messages; retain compatibility with Doris' fmt headers.
+    sed -i.bak 's/fmt::format_string<Args\.\.\.> fmt/const char* fmt/' include/avro/Exception.hh
+    sed -i.bak 's/ctx) const {/ctx) {/' include/avro/Node.hh include/avro/Types.hh
+    ${CMAKE_CMD} -S . -B doris-build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_CXX_COMPILER="${CXX}" -DCMAKE_CXX_FLAGS="${CXXFLAGS} -fPIC"
+    ${CMAKE_CMD} --build doris-build --parallel "${PARALLEL}"
+    ${CMAKE_CMD} --install doris-build
+}
+
 # thrift
 build_thrift() {
     check_if_source_exist "${THRIFT_SOURCE}"
@@ -488,7 +503,8 @@ build_thrift() {
     fi
 
     # NOTE(amos): libtool discard -static. --static works.
-    ./configure CFLAGS="${cflags}" CXXFLAGS="${cxxflags}" LDFLAGS="${ldflags}" LIBS="-lcrypto -ldl -lssl" \
+    ./configure CFLAGS="-O3 -DNDEBUG ${cflags}" CXXFLAGS="-O3 -DNDEBUG ${cxxflags}" \
+        LDFLAGS="${ldflags}" LIBS="-lcrypto -ldl -lssl" \
         --prefix="${TP_INSTALL_DIR}" --docdir="${TP_INSTALL_DIR}/doc" --enable-static --disable-shared --disable-tests \
         --disable-tutorial --without-qt5 --without-c_glib --without-java --without-kotlin --without-erlang --without-nodejs --without-nodets \
         --without-lua --without-python --without-py3 --without-perl --without-php --without-php_extension \
@@ -600,7 +616,8 @@ build_gtest() {
 
     rm -rf CMakeCache.txt CMakeFiles/
     "${CMAKE_CMD}" ../ -G "${GENERATOR}" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-      -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" -DCMAKE_POSITION_INDEPENDENT_CODE=On
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" -DCMAKE_POSITION_INDEPENDENT_CODE=On
     # -DCMAKE_CXX_FLAGS="$warning_uninitialized"
 
     "${BUILD_SYSTEM}" -j "${PARALLEL}"
@@ -684,9 +701,14 @@ build_gperftools() {
         ./autogen.sh
     fi
 
-    CPPFLAGS="-I${TP_INCLUDE_DIR}" \
-        LDFLAGS="-L${TP_LIB_DIR}" \
-        LD_LIBRARY_PATH="${TP_LIB_DIR}" \
+    local cppflags="-I${TP_INCLUDE_DIR}"
+    if [[ "${KERNEL}" == "Linux" && "$(uname -m)" == "aarch64" ]]; then
+        # --enable-frame-pointers only selects the FP unwinder on x86 in 2.18.1.
+        # Keep ARM64 SIGPROF callbacks out of libgcc and its loader locks.
+        cppflags+=" -DTCMALLOC_DONT_PREFER_LIBUNWIND=1"
+    fi
+
+    CPPFLAGS="${cppflags}" \
         LDFLAGS="-L${TP_LIB_DIR}" \
         LD_LIBRARY_PATH="${TP_LIB_DIR}" \
         ./configure --prefix="${TP_INSTALL_DIR}/gperftools" --disable-shared --enable-static --disable-libunwind --with-pic --enable-frame-pointers
@@ -739,6 +761,7 @@ build_crc32c() {
     cd "${BUILD_DIR}"
 
     "${CMAKE_CMD}" -G "${GENERATOR}" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DCMAKE_BUILD_TYPE=Release \
         -DCRC32C_BUILD_TESTS=0 -DCRC32C_BUILD_BENCHMARKS=0 -DCRC32C_USE_GLOG=OFF \
         -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" ..
 
@@ -766,7 +789,7 @@ build_bzip() {
     check_if_source_exist "${BZIP_SOURCE}"
     cd "${TP_SOURCE_DIR}/${BZIP_SOURCE}"
 
-    make -j "${PARALLEL}" install PREFIX="${TP_INSTALL_DIR}" CFLAGS="-fPIC"
+    make -j "${PARALLEL}" install PREFIX="${TP_INSTALL_DIR}" CFLAGS="-fPIC -O2"
 }
 
 # lzo2
@@ -935,6 +958,7 @@ build_leveldb() {
     rm -rf CMakeCache.txt CMakeFiles/
 
     CXXFLAGS="-fPIC" "${CMAKE_CMD}" -G "${GENERATOR}" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" -DLEVELDB_BUILD_BENCHMARKS=OFF \
         -DLEVELDB_BUILD_TESTS=OFF ..
     "${BUILD_SYSTEM}" -j "${PARALLEL}" install
@@ -1014,7 +1038,7 @@ build_cyrus_sasl() {
     check_if_source_exist "${CYRUS_SASL_SOURCE}"
     cd "${TP_SOURCE_DIR}/${CYRUS_SASL_SOURCE}"
 
-    CFLAGS="-fPIC -std=gnu89 -Wno-implicit-function-declaration" \
+    CFLAGS="-O2 -fPIC -std=gnu89 -Wno-implicit-function-declaration" \
         CPPFLAGS="-I${TP_INCLUDE_DIR}" \
         LDFLAGS="-L${TP_LIB_DIR}" \
         LIBS="-lcrypto" \
@@ -1027,6 +1051,40 @@ build_cyrus_sasl() {
         make -j "${PARALLEL}"
         make framedir="${TP_INCLUDE_DIR}/sasl" install
     fi
+}
+
+# MongoDB C Driver: keep libbson and libmongoc at the same release and ABI.
+build_mongo_c_driver() {
+    check_if_source_exist "${MONGO_C_DRIVER_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${MONGO_C_DRIVER_SOURCE}"
+    rm -rf "${BUILD_DIR}"
+    mkdir -p "${BUILD_DIR}"
+    cd "${BUILD_DIR}"
+
+    # Re-root relocatable pkg-config files from prebuilt archives, and exclude host packages.
+    PKG_CONFIG_PATH="${TP_LIB_DIR}/pkgconfig" \
+        PKG_CONFIG_LIBDIR="${TP_LIB_DIR}/pkgconfig" \
+        "${CMAKE_CMD}" -G "${GENERATOR}" \
+        -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -C "${TP_DIR}/cmake/mongo-c-driver-cache.cmake" \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DCMAKE_INSTALL_LIBDIR=lib64 \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DPKG_CONFIG_ARGN="--define-variable=prefix=${TP_INSTALL_DIR}" \
+        -DENABLE_STATIC=ON -DENABLE_SHARED=OFF -DENABLE_PIC=ON \
+        -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF \
+        -DENABLE_MAN_PAGES=OFF -DENABLE_HTML_DOCS=OFF -DENABLE_UNINSTALL=OFF \
+        -DENABLE_SSL=OPENSSL -DENABLE_SASL=CYRUS -DENABLE_SRV=ON \
+        -DENABLE_SNAPPY=ON -DENABLE_ZSTD=ON -DENABLE_ZLIB=SYSTEM \
+        -DUSE_BUNDLED_UTF8PROC=ON \
+        -DENABLE_CLIENT_SIDE_ENCRYPTION=OFF -DENABLE_MONGODB_AWS_AUTH=OFF \
+        -DENABLE_SHM_COUNTERS=OFF -DENABLE_MAINTAINER_FLAGS=OFF \
+        -DBSON_INSTALL_INCLUDEDIR=include/bson-2.0 \
+        -DMONGOC_INSTALL_INCLUDEDIR=include/mongoc-2.0 ..
+    "${CMAKE_CMD}" --build . --parallel "${PARALLEL}"
+    "${CMAKE_CMD}" --install .
+    strip_lib libbson2.a
+    strip_lib libmongoc2.a
 }
 
 # librdkafka
@@ -1058,7 +1116,7 @@ build_odbc() {
 
     cd "${TP_SOURCE_DIR}/${ODBC_SOURCE}"
 
-    CFLAGS="-I${TP_INCLUDE_DIR} -Wno-int-conversion -std=gnu89 -Wno-implicit-function-declaration" \
+    CFLAGS="-O2 -I${TP_INCLUDE_DIR} -Wno-int-conversion -std=gnu89 -Wno-implicit-function-declaration" \
         LDFLAGS="-L${TP_LIB_DIR}" \
         ./configure --prefix="${TP_INSTALL_DIR}" --with-included-ltdl --enable-static=yes --enable-shared=no
 
@@ -1085,6 +1143,7 @@ build_flatbuffers() {
     LDFLAGS="${ldflags}" \
         "${CMAKE_CMD}" -G "${GENERATOR}" \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DCMAKE_BUILD_TYPE=Release \
         -DFLATBUFFERS_CXX_FLAGS="${warning_class_memaccess} ${warning_unused_but_set_variable}" \
         -DFLATBUFFERS_BUILD_TESTS=OFF \
         ..
@@ -1160,6 +1219,16 @@ build_arrow() {
     check_if_source_exist "${ARROW_SOURCE}"
     cd "${TP_SOURCE_DIR}/${ARROW_SOURCE}/cpp"
 
+    # CMake otherwise accepts a host OpenSSL when this dependency is missing.
+    # Keep both headers and static libraries in the same Doris third-party prefix.
+    local openssl_file
+    for openssl_file in include/openssl/ssl.h lib/libssl.a lib/libcrypto.a; do
+        if [[ ! -f "${TP_INSTALL_DIR}/${openssl_file}" ]]; then
+            echo "Missing Arrow OpenSSL dependency: ${TP_INSTALL_DIR}/${openssl_file}"
+            exit 1
+        fi
+    done
+
     mkdir -p release
     cd release
 
@@ -1182,10 +1251,17 @@ build_arrow() {
         ldflags="-L${TP_LIB_DIR}"
     fi
 
+    # Without this option Parquet links encryption stubs that throw at runtime,
+    # even when the BE itself already links OpenSSL.
     LDFLAGS="${ldflags}" \
         "${CMAKE_CMD}" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_CXX_STANDARD="${TP_CXX_STANDARD}" \
         -G "${GENERATOR}" -DARROW_PARQUET=ON -DARROW_IPC=ON -DARROW_BUILD_SHARED=OFF \
+        -DPARQUET_REQUIRE_ENCRYPTION=ON -DARROW_OPENSSL_USE_SHARED=OFF \
+        -DOPENSSL_ROOT_DIR="${TP_INSTALL_DIR}" \
+        -DOPENSSL_INCLUDE_DIR="${TP_INSTALL_DIR}/include" \
+        -DOPENSSL_SSL_LIBRARY="${TP_INSTALL_DIR}/lib/libssl.a" \
+        -DOPENSSL_CRYPTO_LIBRARY="${TP_INSTALL_DIR}/lib/libcrypto.a" \
         -DARROW_BUILD_STATIC=ON -DARROW_WITH_BROTLI=ON -DARROW_WITH_LZ4=ON -DARROW_USE_GLOG=ON \
         -DARROW_WITH_SNAPPY=ON -DARROW_WITH_ZLIB=ON -DARROW_WITH_ZSTD=ON -DARROW_JSON=ON \
         -DARROW_WITH_UTF8PROC=OFF -DARROW_WITH_RE2=ON -DARROW_ORC=ON \
@@ -1235,6 +1311,12 @@ build_arrow() {
     "${BUILD_SYSTEM}" -j "${PARALLEL}"
     "${BUILD_SYSTEM}" install
 
+    # Arrow excludes internal headers from installation, but the native Parquet
+    # reader needs these module decryptors instead of replacing its scan path.
+    install -m 644 ../src/parquet/encryption/encryption_internal.h \
+        ../src/parquet/encryption/internal_file_decryptor.h \
+        "${TP_INSTALL_DIR}/include/parquet/encryption/"
+
     #copy dep libs
     cp -rf ./brotli_ep/src/brotli_ep-install/lib/libbrotlienc-static.a "${TP_INSTALL_DIR}/lib64/libbrotlienc.a"
     cp -rf ./brotli_ep/src/brotli_ep-install/lib/libbrotlidec-static.a "${TP_INSTALL_DIR}/lib64/libbrotlidec.a"
@@ -1247,12 +1329,11 @@ build_arrow() {
 }
 
 # arrow-adbc
-# Produces three artifacts from one source tree:
+# Produces three artifacts from one source tree and installs a binary companion:
 #   libadbc_driver_manager.a  -- statically linked into doris_be
 #   libadbc_driver_jni.so     -- loaded by the FE adbc connector
 #   libadbc_driver_sqlite.so  -- BE unit tests only, not shipped
-# and installs a fourth that is not built here:
-#   libadbc_driver_flightsql.so -- prebuilt, adbc tests only, not shipped
+#   libadbc_driver_flightsql.so -- patched prebuilt driver, adbc tests only, not shipped
 build_arrow_adbc() {
     check_if_source_exist "${ARROW_ADBC_SOURCE}"
 
@@ -1318,14 +1399,22 @@ build_arrow_adbc() {
         -o "${TP_INSTALL_DIR}/lib64/libadbc_driver_jni.so" \
         "${TP_INSTALL_DIR}/lib64/libadbc_driver_manager.a"
 
-    # (3) Flight SQL driver. Not built: upstream implements it in Go, so it comes
-    #     prebuilt out of the release wheel that download-thirdparty.sh unpacked
-    #     (see vars.sh). Nothing links against it; the FE and BE dlopen it at run
-    #     time, and only the adbc tests ask for it.
-    if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE}" ]]; then
+    # (3) Installing the patched binary must not require a Go toolchain. Check the extracted
+    # library as well as its archive: a cached source directory may still hold an old release wheel.
+    if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE:-}" ]]; then
         check_if_source_exist "${ARROW_ADBC_FLIGHTSQL_SOURCE}"
-        cp -f "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}/libadbc_driver_flightsql.so" \
-            "${TP_INSTALL_DIR}/lib64/libadbc_driver_flightsql.so"
+        local flight_src="${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}"
+        if ! printf '%s  %s\n' "${ARROW_ADBC_FLIGHTSQL_SHA256}" \
+            "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_NAME}" | sha256sum -c -; then
+            echo "arrow-adbc: prebuilt Flight SQL archive checksum failed" >&2
+            exit 1
+        fi
+        if ! printf '%s  %s\n' "${ARROW_ADBC_FLIGHTSQL_LIBRARY_SHA256}" \
+            "${flight_src}/libadbc_driver_flightsql.so" | sha256sum -c -; then
+            echo "arrow-adbc: prebuilt Flight SQL library checksum failed" >&2
+            exit 1
+        fi
+        cp -f "${flight_src}/libadbc_driver_flightsql.so" "${TP_INSTALL_DIR}/lib64/libadbc_driver_flightsql.so"
     fi
 
     rm -rf "${sqlite_host}"
@@ -1602,6 +1691,22 @@ build_tsan_header() {
     cp "${TSAN_HEADER_FILE}" "${TP_INSTALL_DIR}/include/sanitizer/"
 }
 
+build_oss_sdk() {
+    check_if_source_exist "${OSS_SDK_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${OSS_SDK_SOURCE}"
+    "${CMAKE_CMD}" -G "${GENERATOR}" -S . -B "${BUILD_DIR}" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_INSTALL_LIBDIR=lib64 -DCMAKE_PREFIX_PATH="${TP_INSTALL_DIR}" \
+        -DCMAKE_FIND_ROOT_PATH="${TP_INSTALL_DIR}" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+        -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+        -DUSE_SYSTEM_CURL=ON -DCURL_NO_CURL_CMAKE=ON -DCURL_INCLUDE_DIR="${TP_INSTALL_DIR}/include" \
+        -DCURL_LIBRARY_RELEASE="${TP_INSTALL_DIR}/lib/libcurl.a" -DUSE_SYSTEM_OPENSSL=ON \
+        -DOPENSSL_INCLUDE_DIR="${TP_INSTALL_DIR}/include" -DOPENSSL_SSL_LIBRARY="${TP_INSTALL_DIR}/lib/libssl.a" \
+        -DOPENSSL_CRYPTO_LIBRARY="${TP_INSTALL_DIR}/lib/libcrypto.a" -DENABLE_RTTI=ON
+    "${CMAKE_CMD}" --build "${BUILD_DIR}" -j "${PARALLEL}"
+    "${CMAKE_CMD}" --install "${BUILD_DIR}"
+}
+
 # aws_sdk
 build_aws_sdk() {
     check_if_source_exist "${AWS_SDK_SOURCE}"
@@ -1716,7 +1821,7 @@ build_gsasl() {
     cd "${BUILD_DIR}"
 
     KRB5_CONFIG="${TP_INSTALL_DIR}/bin/krb5-config" \
-        CFLAGS="-I${TP_INCLUDE_DIR} -Wno-implicit-function-declaration" \
+        CFLAGS="-O2 -I${TP_INCLUDE_DIR} -Wno-implicit-function-declaration" \
         ../configure --prefix="${TP_INSTALL_DIR}" --with-gssapi-impl=mit --enable-shared=no --with-pic --with-libidn-prefix="${TP_INSTALL_DIR}"
 
     make -j "${PARALLEL}"
@@ -1735,7 +1840,7 @@ build_krb5() {
         with_crypto_impl='--with-crypto-impl=openssl'
     fi
 
-    CFLAGS="-fcommon -fPIC -I${TP_INSTALL_DIR}/include -std=gnu89" LDFLAGS="-L${TP_INSTALL_DIR}/lib" \
+    CFLAGS="-O2 -fcommon -fPIC -I${TP_INSTALL_DIR}/include -std=gnu89" LDFLAGS="-L${TP_INSTALL_DIR}/lib" \
         ../configure --prefix="${TP_INSTALL_DIR}" --disable-shared --enable-static \
         --without-keyutils ${with_crypto_impl:+${with_crypto_impl}}
 
@@ -2115,7 +2220,7 @@ build_libuuid() {
     check_if_source_exist "${LIBUUID_SOURCE}"
     cd "${TP_SOURCE_DIR}/${LIBUUID_SOURCE}"
     CC=gcc ./configure --prefix="${TP_INSTALL_DIR}" --disable-shared --enable-static
-    make -j "${PARALLEL}" CFLAGS="-fPIC"
+    make -j "${PARALLEL}" CFLAGS="-fPIC -O2"
     make install
 }
 
@@ -2444,7 +2549,7 @@ build_lance_c() {
 
     local cargo_bin="${LANCE_C_CARGO:-${CARGO:-cargo}}"
     if ! command -v "${cargo_bin}" >/dev/null 2>&1; then
-        echo "cargo is required to build lance-c. Install Rust 1.94.0 or set LANCE_C_CARGO."
+        echo "cargo is required to build lance-c. Install Rust 1.95.0 or set LANCE_C_CARGO."
         exit 1
     fi
     if [[ ! -x "${TP_INSTALL_DIR}/bin/protoc" ]]; then
@@ -2452,7 +2557,7 @@ build_lance_c() {
         exit 1
     fi
 
-    local required_rust_version="1.94.0"
+    local required_rust_version="1.95.0"
     local cargo_env=(
         "CARGO_BUILD_JOBS=${PARALLEL}"
         "CARGO_TARGET_DIR=${PWD}/${BUILD_DIR}"
@@ -2476,7 +2581,7 @@ build_lance_c() {
         echo "failed to get cargo version for lance-c. Install Rust ${required_rust_version} or set LANCE_C_CARGO/RUSTUP_TOOLCHAIN."
         exit 1
     fi
-    # Rust 1.94.0 is the minimum supported version. Allow newer toolchains when
+    # Use Paimon's Rust 1.95.0 baseline for both static libraries. Allow newer toolchains when
     # callers explicitly select one or rustup is unavailable on the system.
     if ! awk -v required="${required_rust_version}" -v actual="${cargo_version}" 'BEGIN {
             split(required, r, ".");
@@ -2521,14 +2626,15 @@ build_paimon_rust() {
 
     local cargo_bin="${PAIMON_RUST_CARGO:-${CARGO:-cargo}}"
     if ! command -v "${cargo_bin}" >/dev/null 2>&1; then
-        echo "cargo is required to build paimon-rust. Install Rust 1.94.0 or set PAIMON_RUST_CARGO."
+        echo "cargo is required to build paimon-rust. Install Rust 1.95.0 or set PAIMON_RUST_CARGO."
         exit 1
     fi
 
-    local required_rust_version="1.94.0"
+    local required_rust_version="1.95.0"
     local cargo_env=(
         "CARGO_BUILD_JOBS=${PARALLEL}"
         "CARGO_TARGET_DIR=${PWD}/${BUILD_DIR}"
+        "OPENSSL_DIR=${TP_INSTALL_DIR}"
     )
     if command -v rustup >/dev/null 2>&1 && [[ -z "${RUSTUP_TOOLCHAIN}" ]]; then
         # The presence check must look for the toolchain the minimum actually
@@ -2548,7 +2654,7 @@ build_paimon_rust() {
         echo "failed to get cargo version for paimon-rust. Install Rust ${required_rust_version} or set PAIMON_RUST_CARGO/RUSTUP_TOOLCHAIN."
         exit 1
     fi
-    # Rust 1.94.0 is the minimum supported version. Allow newer toolchains when
+    # Rust 1.95.0 is the minimum supported version. Allow newer toolchains when
     # callers explicitly select one or rustup is unavailable on the system.
     # NOTE: paimon_c and lance_c are both Rust staticlibs linked into the same
     # BE binary; they must be built with the SAME rustc toolchain so the linker
@@ -2667,6 +2773,7 @@ if [[ "${#packages[@]}" -eq 0 ]]; then
         rocksdb
         krb5 # before cyrus_sasl
         cyrus_sasl
+        mongo_c_driver # after OpenSSL, zlib, zstd, Snappy and Cyrus SASL
         librdkafka
         flatbuffers
         orc
@@ -2687,6 +2794,7 @@ if [[ "${#packages[@]}" -eq 0 ]]; then
         tsan_header
         mysql
         aws_sdk
+        oss_sdk
         js_and_css
         xml2
         idn
@@ -2713,6 +2821,7 @@ if [[ "${#packages[@]}" -eq 0 ]]; then
         mecab_ipadic
         pugixml
         paimon_rust
+        avro
     )
     if [[ "$(uname -s)" == 'Darwin' ]]; then
         read -r -a packages <<<"binutils gettext ${packages[*]}"
@@ -2740,6 +2849,7 @@ cleanup_package_source() {
         gtest)           src_var="GTEST_SOURCE" ;;
         rapidjson)       src_var="RAPIDJSON_SOURCE" ;;
         snappy)          src_var="SNAPPY_SOURCE" ;;
+        avro)            src_var="AVRO_SOURCE" ;;
         gperftools)      src_var="GPERFTOOLS_SOURCE" ;;
         zlib)            src_var="ZLIB_SOURCE" ;;
         crc32c)          src_var="CRC32C_SOURCE" ;;
@@ -2765,15 +2875,13 @@ cleanup_package_source() {
         brpc)            src_var="BRPC_SOURCE" ;;
         rocksdb)         src_var="ROCKSDB_SOURCE" ;;
         cyrus_sasl)      src_var="CYRUS_SASL_SOURCE" ;;
+        mongo_c_driver)  src_var="MONGO_C_DRIVER_SOURCE" ;;
         librdkafka)      src_var="LIBRDKAFKA_SOURCE" ;;
         flatbuffers)     src_var="FLATBUFFERS_SOURCE" ;;
         arrow)           src_var="ARROW_SOURCE" ;;
         arrow_adbc)
-            # arrow_adbc also unpacks the prebuilt flightsql driver, clean both
-            if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE}" && -d "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}" ]]; then
-                echo "Cleaning up source: ${ARROW_ADBC_FLIGHTSQL_SOURCE}"
-                rm -rf "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}" \
-                    "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}"-*.dist-info
+            if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE:-}" ]]; then
+                rm -rf "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}"
             fi
             src_var="ARROW_ADBC_SOURCE"
             ;;
@@ -2824,6 +2932,7 @@ cleanup_package_source() {
         pugixml)         src_var="PUGIXML_SOURCE" ;;
         lance_c)         src_var="LANCE_C_SOURCE" ;;
         paimon_rust)     src_var="PAIMON_RUST_SOURCE" ;;
+        oss_sdk)         src_var="OSS_SDK_SOURCE" ;;
         aws_sdk)         src_var="AWS_SDK_SOURCE" ;;
         lzma)            src_var="LZMA_SOURCE" ;;
         xml2)            src_var="XML2_SOURCE" ;;

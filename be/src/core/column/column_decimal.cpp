@@ -25,12 +25,12 @@
 
 #include <limits>
 
+#include "common/compare.h"
 #include "core/arena.h"
 #include "core/assert_cast.h"
 #include "core/column/columns_common.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_decimal.h"
-#include "core/decimal12.h"
 #include "core/value/decimalv2_value.h"
 #include "exec/common/int_exp.h"
 #include "exec/common/sip_hash.h"
@@ -44,6 +44,28 @@ template <typename T>
 bool decimal_less(T x, T y, doris::UInt32 x_scale, doris::UInt32 y_scale);
 
 namespace doris {
+
+template <PrimitiveType T>
+void ColumnDecimal<T>::update_equal_flags(EqualFlags& flags,
+                                          const uint8_t* __restrict null_map) const {
+    const size_t rows = size();
+    DCHECK_EQ(flags.size(), rows);
+    // Restricted pointers: a write to `flags` cannot change them, so the loops vectorize.
+    const auto* __restrict values = data.data();
+    uint8_t* __restrict equal = flags.data();
+    if (null_map == nullptr) {
+        for (size_t row = 1; row < rows; ++row) {
+            equal[row] &= Compare::compare(values[row - 1], values[row]) == 0;
+        }
+        return;
+    }
+    for (size_t row = 1; row < rows; ++row) {
+        const uint8_t previous_null = null_map[row - 1] != 0;
+        const uint8_t null = null_map[row] != 0;
+        equal[row] &= (previous_null == null) &
+                      (null | (Compare::compare(values[row - 1], values[row]) == 0));
+    }
+}
 
 template <PrimitiveType T>
 int ColumnDecimal<T>::compare_at(size_t n, size_t m, const IColumn& rhs_, int) const {
@@ -388,24 +410,6 @@ void ColumnDecimal<T>::insert_data(const char* src, size_t /*length*/) {
     value_type tmp;
     memcpy(&tmp, src, sizeof(value_type));
     data.emplace_back(tmp);
-}
-
-template <PrimitiveType T>
-void ColumnDecimal<T>::insert_many_fix_len_data(const char* data_ptr, size_t num) {
-    size_t old_size = data.size();
-    data.resize(old_size + num);
-
-    if constexpr (T == TYPE_DECIMALV2) {
-        DecimalV2Value* target = (DecimalV2Value*)(data.data() + old_size);
-        for (int i = 0; i < num; i++) {
-            const char* cur_ptr = data_ptr + sizeof(decimal12_t) * i;
-            auto int_value = unaligned_load<int64_t>(cur_ptr);
-            auto frac_value = unaligned_load<int32_t>(cur_ptr + sizeof(int64_t));
-            target[i].from_olap_decimal(int_value, frac_value);
-        }
-    } else {
-        memcpy(data.data() + old_size, data_ptr, num * sizeof(value_type));
-    }
 }
 
 template <PrimitiveType T>

@@ -1,0 +1,49 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+---
+name: PR license headers
+description: Check license headers using the pinned Apache SkyWalking Eyes release.
+runs:
+  using: composite
+  steps:
+    - name: Cache the Apache release archive
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/skywalking-license-eye-0.8.0-bin.tgz
+        key: license-eye-dist-0.8.0-8493745585a39e24
+
+    - name: Verify and extract license-eye
+      shell: bash
+      env:
+        LICENSE_EYE_SHA512: 8493745585a39e2464a71a4187fddef5b02c539725fba598d97cf7e37755a2e00f2b58cbc83de4995232787450dac4b43d22f2f80fe82e4f45dd9f4dceb8d43a
+      run: |
+        cd "$RUNNER_TEMP"
+        archive=skywalking-license-eye-0.8.0-bin.tgz
+        if [[ ! -f "$archive" ]]; then
+          curl -fsSL --retry 2 -o "$archive" "https://dlcdn.apache.org/skywalking/eyes/0.8.0/$archive" ||
+            curl -fsSL --retry 2 -o "$archive" "https://archive.apache.org/dist/skywalking/eyes/0.8.0/$archive"
+        fi
+        echo "$LICENSE_EYE_SHA512  $archive" | sha512sum -c -
+        tar -xzf "$archive" --strip-components=3 skywalking-license-eye-0.8.0-bin/bin/linux/license-eye
+
+    - name: Check license headers
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: python3 -I "$GITHUB_ACTION_PATH/check.py" "$RUNNER_TEMP/license-eye"

@@ -25,9 +25,10 @@
 
 #include <climits>
 
-#include "cloud/cloud_cumulative_compaction_binlog_policy.h"
+#include "cloud/cloud_cumulative_compaction_changelog_policy.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
+#include "cloud/pb_convert.h"
 #include "common/config.h"
 #include "gtest/gtest_pred_impl.h"
 #include "json2pb/json_to_pb.h"
@@ -35,6 +36,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/time.h"
 #include "util/uid_util.h"
 
@@ -49,11 +51,6 @@ public:
             : _engine(CloudStorageEngine(EngineOptions {})) {}
 
     void SetUp() {
-        config::compaction_promotion_size_mbytes = 1024;
-        config::compaction_promotion_ratio = 0.05;
-        config::compaction_promotion_min_size_mbytes = 64;
-        config::compaction_min_size_mbytes = 64;
-
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
                                           TCompressionType::LZ4F));
@@ -124,6 +121,13 @@ private:
     CloudStorageEngine _engine;
 };
 
+DORIS_TEST_SUITE_CONFIG(TestCloudSizeBasedCumulativeCompactionPolicy) {
+    config::compaction_promotion_size_mbytes = 1024;
+    config::compaction_promotion_ratio = 0.05;
+    config::compaction_promotion_min_size_mbytes = 64;
+    config::compaction_min_size_mbytes = 64;
+}
+
 static RowsetSharedPtr create_rowset(Version version, int num_segments, bool overlapping,
                                      int64_t data_size) {
     auto rs_meta = std::make_shared<RowsetMeta>();
@@ -165,28 +169,26 @@ static std::vector<RowsetSharedPtr> create_max_score_trim_candidates(bool includ
     return candidate_rowsets;
 }
 
-class TestCloudBinlogCumulativeCompactionPolicy : public testing::Test {
+class TestCloudChangelogCumulativeCompactionPolicy : public testing::Test {
 public:
-    TestCloudBinlogCumulativeCompactionPolicy() : _engine(CloudStorageEngine(EngineOptions {})) {}
+    TestCloudChangelogCumulativeCompactionPolicy()
+            : _engine(CloudStorageEngine(EngineOptions {})) {}
 
     void SetUp() override {
-        config::binlog_compaction_file_count_threshold = 3;
-        config::binlog_compaction_time_threshold_seconds = INT32_MAX;
-
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
                                           TCompressionType::LZ4F));
-        _tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_ROW_BINLOG);
-        _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_BINLOG_POLICY));
+        _tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+        _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_CHANGELOG_POLICY));
     }
 
-    RowsetSharedPtr create_binlog_rowset(Version version, int num_segments, bool overlapping,
-                                         int data_size, int8_t compaction_level) {
+    RowsetSharedPtr create_changelog_rowset(Version version, int num_segments, bool overlapping,
+                                            int data_size, int8_t compaction_level) {
         auto rowset = create_rowset(version, num_segments, overlapping, data_size);
         rowset->rowset_meta()->set_data_disk_size(data_size);
         rowset->rowset_meta()->set_compaction_level(compaction_level);
         rowset->rowset_meta()->set_newest_write_timestamp(UnixSeconds());
-        rowset->rowset_meta()->mark_row_binlog();
+        rowset->rowset_meta()->mark_changelog();
         return rowset;
     }
 
@@ -194,6 +196,11 @@ protected:
     CloudStorageEngine _engine;
     TabletMetaSharedPtr _tablet_meta;
 };
+
+DORIS_TEST_SUITE_CONFIG(TestCloudChangelogCumulativeCompactionPolicy) {
+    config::changelog_compaction_file_count_threshold = 3;
+    config::changelog_compaction_time_threshold_seconds = INT32_MAX;
+}
 
 TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, new_cumulative_point) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
@@ -210,6 +217,19 @@ TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, new_cumulative_point) {
     RowsetSharedPtr output_rowset = create_rowset(Version(3, 5), 5, false, 100 * 1024 * 1024);
     Version version(1, 1);
     EXPECT_EQ(policy.new_cumulative_point(&_tablet, output_rowset, version, 2), 6);
+}
+
+TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy,
+       new_cumulative_point_does_not_promote_small_mow_rowset_with_default_version_limit) {
+    CloudTablet tablet(_engine, _tablet_meta);
+    tablet._tablet_meta->_enable_unique_key_merge_on_write = true;
+    tablet._base_size = kGiB;
+
+    CloudSizeBasedCumulativeCompactionPolicy policy;
+    RowsetSharedPtr output_rowset = create_rowset(Version(2, 1003), 1, false, kMiB);
+    Version last_delete_version {-1, -1};
+
+    EXPECT_EQ(2, policy.new_cumulative_point(&tablet, output_rowset, last_delete_version, 2));
 }
 
 TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy,
@@ -416,17 +436,17 @@ TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy,
     EXPECT_EQ(192, compaction_score);
 }
 
-TEST_F(TestCloudBinlogCumulativeCompactionPolicy, pick_level_from_candidate_rowsets) {
+TEST_F(TestCloudChangelogCumulativeCompactionPolicy, pick_level_from_candidate_rowsets) {
     CloudTablet tablet(_engine, _tablet_meta);
     tablet.set_last_cumu_compaction_success_time(UnixMillis());
 
     std::vector<RowsetSharedPtr> candidate_rowsets {
-            create_binlog_rowset(Version(2, 2), 1, false, 1, 0),
-            create_binlog_rowset(Version(3, 3), 1, false, 1, 0),
-            create_binlog_rowset(Version(4, 4), 4, true, 1, 1),
-            create_binlog_rowset(Version(5, 5), 1, false, 1, 1)};
+            create_changelog_rowset(Version(2, 2), 1, false, 1, 0),
+            create_changelog_rowset(Version(3, 3), 1, false, 1, 0),
+            create_changelog_rowset(Version(4, 4), 4, true, 1, 1),
+            create_changelog_rowset(Version(5, 5), 1, false, 1, 1)};
 
-    CloudBinlogCumulativeCompactionPolicy policy;
+    CloudChangelogCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> input_rowsets;
     Version last_delete_version {-1, -1};
     size_t compaction_score = 0;
@@ -442,11 +462,11 @@ TEST_F(TestCloudBinlogCumulativeCompactionPolicy, pick_level_from_candidate_rows
     tablet.set_cumulative_layer_point(2);
     input_rowsets.clear();
     compaction_score = 0;
-    int8_t max_level = BinlogCumulativeCompactionPolicy::kBinlogCompactionMaxLevel - 1;
-    candidate_rowsets = {create_binlog_rowset(Version(0, 0), 1, false, 1, max_level),
-                         create_binlog_rowset(Version(1, 1), 1, false, 1, max_level),
-                         create_binlog_rowset(Version(2, 2), 2, true, 1, max_level),
-                         create_binlog_rowset(Version(3, 3), 1, false, 1, max_level)};
+    int8_t max_level = ChangelogCumulativeCompactionPolicy::kChangelogCompactionMaxLevel - 1;
+    candidate_rowsets = {create_changelog_rowset(Version(0, 0), 1, false, 1, max_level),
+                         create_changelog_rowset(Version(1, 1), 1, false, 1, max_level),
+                         create_changelog_rowset(Version(2, 2), 2, true, 1, max_level),
+                         create_changelog_rowset(Version(3, 3), 1, false, 1, max_level)};
     picked = policy.pick_input_rowsets(&tablet, candidate_rowsets, 100, 1, &input_rowsets,
                                        &last_delete_version, &compaction_score, true);
 
@@ -457,22 +477,22 @@ TEST_F(TestCloudBinlogCumulativeCompactionPolicy, pick_level_from_candidate_rows
     EXPECT_EQ(3, input_rowsets.back()->end_version());
 }
 
-TEST_F(TestCloudBinlogCumulativeCompactionPolicy, filter_new_visible_rowsets) {
+TEST_F(TestCloudChangelogCumulativeCompactionPolicy, filter_new_visible_rowsets) {
     CloudTablet tablet(_engine, _tablet_meta);
     tablet.set_last_cumu_compaction_success_time(UnixMillis());
-    config::binlog_compaction_wait_timesec_after_visible = 600;
+    test::set_config(config::changelog_compaction_wait_timesec_after_visible, 600);
 
     int8_t level = 0;
     std::vector<RowsetSharedPtr> candidate_rowsets {
-            create_binlog_rowset(Version(2, 2), 1, false, 1, level),
-            create_binlog_rowset(Version(3, 3), 2, true, 1, level),
-            create_binlog_rowset(Version(4, 4), 1, false, 1, level)};
+            create_changelog_rowset(Version(2, 2), 1, false, 1, level),
+            create_changelog_rowset(Version(3, 3), 2, true, 1, level),
+            create_changelog_rowset(Version(4, 4), 1, false, 1, level)};
     candidate_rowsets[0]->rowset_meta()->set_newest_write_timestamp(
-            UnixSeconds() - config::binlog_compaction_wait_timesec_after_visible - 1);
+            UnixSeconds() - config::changelog_compaction_wait_timesec_after_visible - 1);
     candidate_rowsets[1]->rowset_meta()->set_newest_write_timestamp(UnixSeconds());
     candidate_rowsets[2]->rowset_meta()->set_newest_write_timestamp(UnixSeconds());
 
-    CloudBinlogCumulativeCompactionPolicy policy;
+    CloudChangelogCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> input_rowsets;
     Version last_delete_version {-1, -1};
     size_t compaction_score = 0;
@@ -484,7 +504,7 @@ TEST_F(TestCloudBinlogCumulativeCompactionPolicy, filter_new_visible_rowsets) {
     EXPECT_TRUE(input_rowsets.empty());
 
     candidate_rowsets[1]->rowset_meta()->set_newest_write_timestamp(
-            UnixSeconds() - config::binlog_compaction_wait_timesec_after_visible - 1);
+            UnixSeconds() - config::changelog_compaction_wait_timesec_after_visible - 1);
     picked = policy.pick_input_rowsets(&tablet, candidate_rowsets, 100, 1, &input_rowsets,
                                        &last_delete_version, &compaction_score, true);
 
@@ -494,7 +514,7 @@ TEST_F(TestCloudBinlogCumulativeCompactionPolicy, filter_new_visible_rowsets) {
     EXPECT_EQ(2, input_rowsets.front()->start_version());
     EXPECT_EQ(3, input_rowsets.back()->end_version());
 
-    candidate_rowsets.emplace_back(create_binlog_rowset(Version(5, 5), 1, false, 1, level));
+    candidate_rowsets.emplace_back(create_changelog_rowset(Version(5, 5), 1, false, 1, level));
     input_rowsets.clear();
     compaction_score = 0;
     picked = policy.pick_input_rowsets(&tablet, candidate_rowsets, 100, 1, &input_rowsets,
@@ -506,13 +526,13 @@ TEST_F(TestCloudBinlogCumulativeCompactionPolicy, filter_new_visible_rowsets) {
     EXPECT_EQ(5, input_rowsets.back()->end_version());
 }
 
-TEST_F(TestCloudBinlogCumulativeCompactionPolicy, ttl_empty_output_accepts_mixed_levels) {
+TEST_F(TestCloudChangelogCumulativeCompactionPolicy, ttl_empty_output_accepts_mixed_levels) {
     CloudTablet tablet(_engine, _tablet_meta);
-    CloudBinlogCumulativeCompactionPolicy policy;
-    auto empty = create_binlog_rowset(Version(0, 1), 0, false, 0, 1);
-    auto expired = create_binlog_rowset(Version(2, 2), 1, false, 1024, 0);
+    CloudChangelogCumulativeCompactionPolicy policy;
+    auto empty = create_changelog_rowset(Version(0, 1), 0, false, 0, 1);
+    auto expired = create_changelog_rowset(Version(2, 2), 1, false, 1024, 0);
     expired->rowset_meta()->set_num_rows(10);
-    auto output = create_binlog_rowset(Version(0, 2), 0, false, 0, 0);
+    auto output = create_changelog_rowset(Version(0, 2), 0, false, 0, 0);
     EXPECT_EQ(0, policy.get_compaction_level(&tablet, {empty, expired}, output));
 
     // Non-empty compaction still promotes inputs from the same level.
@@ -522,34 +542,62 @@ TEST_F(TestCloudBinlogCumulativeCompactionPolicy, ttl_empty_output_accepts_mixed
     EXPECT_EQ(2, policy.get_compaction_level(&tablet, {empty, expired}, output));
 }
 
-TEST_F(TestCloudBinlogCumulativeCompactionPolicy, new_cumulative_point) {
+TEST_F(TestCloudChangelogCumulativeCompactionPolicy, new_cumulative_point) {
     CloudTablet tablet(_engine, _tablet_meta);
-    CloudBinlogCumulativeCompactionPolicy policy;
+    CloudChangelogCumulativeCompactionPolicy policy;
     Version last_delete_version(1, 1);
-    int8_t max_level = BinlogCumulativeCompactionPolicy::kBinlogCompactionMaxLevel - 1;
-    int64_t goal_size = config::binlog_compaction_goal_size_mbytes * 1024 * 1024;
+    int8_t max_level = ChangelogCumulativeCompactionPolicy::kChangelogCompactionMaxLevel - 1;
+    int64_t goal_size = config::changelog_compaction_goal_size_mbytes * 1024 * 1024;
 
-    auto output_rowset = create_binlog_rowset(Version(3, 5), 1, false, goal_size, max_level);
+    auto output_rowset = create_changelog_rowset(Version(3, 5), 1, false, goal_size, max_level);
     EXPECT_EQ(policy.new_cumulative_point(&tablet, output_rowset, last_delete_version, -1), 6);
 
-    auto small_output_rowset = create_binlog_rowset(Version(6, 7), 1, false, 1, max_level);
+    auto small_output_rowset = create_changelog_rowset(Version(6, 7), 1, false, 1, max_level);
     EXPECT_EQ(policy.new_cumulative_point(&tablet, small_output_rowset, last_delete_version, 6), 6);
 
-    auto empty_output_rowset = create_binlog_rowset(Version(8, 9), 0, false, goal_size, max_level);
+    auto empty_output_rowset =
+            create_changelog_rowset(Version(8, 9), 0, false, goal_size, max_level);
     EXPECT_EQ(policy.new_cumulative_point(&tablet, empty_output_rowset, last_delete_version, 6), 6);
+}
+
+// A changelog tablet runs the changelog policy because of its role, whatever policy string its
+// meta carries, and a policy name the engine does not know falls back to the size-based policy.
+// Example: a meta persisted by a build that named the policy differently. Looked up by that
+// name, a changelog tablet would lose its level and quick-merge rules.
+TEST_F(TestCloudChangelogCumulativeCompactionPolicy, policy_is_selected_by_tablet_role) {
+    // The tablet meta as the meta service stores it, then loaded the way CloudMetaMgr does.
+    TabletMetaPB tablet_meta_pb;
+    _tablet_meta->to_meta_pb(&tablet_meta_pb, false);
+    tablet_meta_pb.set_compaction_policy("unknown_policy");
+    auto cloud_tablet_meta_pb = cloud::doris_tablet_meta_to_cloud(tablet_meta_pb);
+    TabletMeta changelog_meta;
+    changelog_meta.init_from_pb(cloud::cloud_tablet_meta_to_doris(cloud_tablet_meta_pb));
+    ASSERT_TRUE(changelog_meta.is_changelog_tablet());
+    EXPECT_EQ(CUMULATIVE_CHANGELOG_POLICY,
+              _engine.cumu_compaction_policy(changelog_meta.compaction_policy(),
+                                             changelog_meta.tablet_id())
+                      ->name());
+
+    cloud_tablet_meta_pb.set_tablet_role(TabletRolePB::TABLET_ROLE_DATA);
+    TabletMeta data_meta;
+    data_meta.init_from_pb(cloud::cloud_tablet_meta_to_doris(cloud_tablet_meta_pb));
+    EXPECT_EQ("unknown_policy", data_meta.compaction_policy());
+    EXPECT_EQ(CUMULATIVE_SIZE_BASED_POLICY,
+              _engine.cumu_compaction_policy(data_meta.compaction_policy(), data_meta.tablet_id())
+                      ->name());
+    EXPECT_EQ(CUMULATIVE_CHANGELOG_POLICY,
+              _engine.cumu_compaction_policy(CUMULATIVE_CHANGELOG_POLICY, data_meta.tablet_id())
+                      ->name());
 }
 
 // Test case: Empty rowset compaction with skip_trim
 TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_empty_rowset_compaction) {
     // Save original config values
-    bool orig_enable_empty_rowset_compaction = config::enable_empty_rowset_compaction;
-    int32_t orig_empty_rowset_compaction_min_count = config::empty_rowset_compaction_min_count;
-    double orig_empty_rowset_compaction_min_ratio = config::empty_rowset_compaction_min_ratio;
 
     // Enable empty rowset compaction
-    config::enable_empty_rowset_compaction = true;
-    config::empty_rowset_compaction_min_count = 5;
-    config::empty_rowset_compaction_min_ratio = 0.5;
+    test::set_config(config::enable_empty_rowset_compaction, true);
+    test::set_config(config::empty_rowset_compaction_min_count, 5);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.5);
 
     CloudTablet _tablet(_engine, _tablet_meta);
     _tablet._base_size = 1024L * 1024 * 1024; // 1GB base
@@ -590,19 +638,15 @@ TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_empty_ro
     }
 
     // Restore original config values
-    config::enable_empty_rowset_compaction = orig_enable_empty_rowset_compaction;
-    config::empty_rowset_compaction_min_count = orig_empty_rowset_compaction_min_count;
-    config::empty_rowset_compaction_min_ratio = orig_empty_rowset_compaction_min_ratio;
 }
 
 // Test case: prioritize_query_perf_in_compaction for non-DUP_KEYS table
 // This tests the branch: rs_begin == end && prioritize_query_perf && keys_type != DUP_KEYS
 TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_prioritize_query_perf) {
     // Save original config value
-    bool orig_prioritize_query_perf = config::prioritize_query_perf_in_compaction;
 
     // Enable prioritize_query_perf_in_compaction
-    config::prioritize_query_perf_in_compaction = true;
+    test::set_config(config::prioritize_query_perf_in_compaction, true);
 
     // Create tablet with UNIQUE keys (not DUP_KEYS)
     TTabletSchema schema;
@@ -653,7 +697,6 @@ TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_prioriti
     EXPECT_EQ(60, compaction_score);
 
     // Restore original config value
-    config::prioritize_query_perf_in_compaction = orig_prioritize_query_perf;
 }
 
 } // namespace doris

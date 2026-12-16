@@ -216,9 +216,11 @@ public class PaimonConnector implements Connector {
      */
     static HadoopAuthenticator buildPluginAuthenticator(Map<String, String> properties,
             Map<String, String> storageHadoopConfig) {
-        if ("kerberos".equalsIgnoreCase(properties.get(HADOOP_SECURITY_AUTHENTICATION))) {
-            return HadoopAuthenticator.getHadoopAuthenticator(
-                    PaimonCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig));
+        // Storage bindings normalize hdfs.authentication.* and XML settings into Hadoop keys.
+        // Gating on the raw legacy key would leave FileIO using the plugin's unauthenticated UGI.
+        Configuration conf = PaimonCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig);
+        if ("kerberos".equalsIgnoreCase(conf.get(HADOOP_SECURITY_AUTHENTICATION))) {
+            return HadoopAuthenticator.getHadoopAuthenticator(conf);
         }
         return null;
     }
@@ -555,11 +557,13 @@ public class PaimonConnector implements Connector {
         try {
             Thread.currentThread().setContextClassLoader(getClass().getClassLoader());
             return context.executeAuthenticated(() -> {
-                // PaimonMetaCacheCatalog installs PrivilegedCatalog after the raw metadata cache.
                 Catalog catalog = PaimonCatalogProperties.HMS.equals(flavor)
                         ? createHmsCatalog(catalogContext, hmsAuth, catalogProps.getRaw(),
                                 storageHadoopConfig)
                         : CatalogFactory.createUnwrappedCatalog(catalogContext, getClass().getClassLoader());
+                // SDK 2.1 removed warehouse ACL enforcement. Check before a cache wrapper takes
+                // ownership, while FileIO probes and rejected-catalog cleanup remain authenticated.
+                PaimonCatalogCompatibility.requireSupportedPrivileges(catalog);
                 return PaimonMetaCacheCatalog.tryToCreate(catalog, metaCache,
                         DEFAULT_TABLE_CACHE_CAPACITY, resolveTableCacheTtlSecond(catalogProps.getRaw()),
                         catalogContext.options(), PaimonCatalogFactory.isCatalogCacheEnabled(catalogProps),

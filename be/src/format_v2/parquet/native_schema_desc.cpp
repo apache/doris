@@ -31,6 +31,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/define_primitive_type.h"
 #include "util/slice.h"
@@ -285,8 +286,7 @@ private:
 };
 
 Status validate_variant_layout(const NativeFieldSchema& group_field,
-                               std::optional<int8_t> specification_version,
-                               bool allow_paimon_shredded_layout) {
+                               std::optional<int8_t> specification_version) {
     if (specification_version.has_value() && *specification_version != 1) {
         return Status::NotSupported("Parquet Variant specification version {} is not supported",
                                     *specification_version);
@@ -328,11 +328,11 @@ Status validate_variant_layout(const NativeFieldSchema& group_field,
                                   group_field.name);
     }
     const auto metadata_repetition = metadata->parquet_schema.repetition_type;
-    // Paimon makes every field in its shredded carrier optional. Restrict that compatibility to
-    // unannotated overrides; row materialization still rejects null metadata for a non-null value.
+    // Shredded writers may declare metadata optional regardless of the VARIANT annotation.
+    // Row materialization still rejects null metadata for a non-null Variant.
     const bool valid_metadata_repetition =
             metadata_repetition == tparquet::FieldRepetitionType::REQUIRED ||
-            (allow_paimon_shredded_layout && typed_value != nullptr &&
+            (typed_value != nullptr &&
              metadata_repetition == tparquet::FieldRepetitionType::OPTIONAL);
     if (!metadata->children.empty() || metadata->physical_type != tparquet::Type::BYTE_ARRAY ||
         !valid_metadata_repetition) {
@@ -364,15 +364,13 @@ Status validate_variant_layout(const NativeFieldSchema& group_field,
                 wrapper.parquet_schema.__isset.repetition_type &&
                 (wrapper.parquet_schema.repetition_type ==
                          tparquet::FieldRepetitionType::REQUIRED ||
-                 (allow_paimon_shredded_layout && wrapper.parquet_schema.repetition_type ==
-                                                          tparquet::FieldRepetitionType::OPTIONAL));
-        // The Parquet Variant specification requires wrapper groups. Paimon's unannotated
-        // physical carrier makes them optional, so accept that representation only through the
-        // table-format override. Materialization still rejects an actually null array element;
-        // an absent object wrapper represents a missing key.
+                 wrapper.parquet_schema.repetition_type == tparquet::FieldRepetitionType::OPTIONAL);
+        // An optional wrapper is a writer layout choice, not a table-format identifier. A null
+        // object wrapper means an absent key; materialization still rejects null array elements.
         if (!valid_wrapper_repetition) {
-            return Status::Corruption("Parquet Variant shredded wrapper {} must be required",
-                                      wrapper.name);
+            return Status::Corruption(
+                    "Parquet Variant shredded wrapper {} must be required or optional",
+                    wrapper.name);
         }
         const NativeFieldSchema* fallback = nullptr;
         const NativeFieldSchema* typed = nullptr;
@@ -408,11 +406,11 @@ Status validate_variant_layout(const NativeFieldSchema& group_field,
                     "Parquet Variant object wrapper {} requires an optional value child",
                     wrapper.name);
         }
-        // Paimon makes this leaf required because a fallback-only array element has no typed
-        // carrier; keep the exception scoped to that exact unannotated layout.
-        const bool allow_required_fallback = allow_paimon_shredded_layout &&
-                                             context == WrapperContext::ARRAY_ELEMENT &&
-                                             typed == nullptr;
+        // Both annotated and unannotated writers use a required fallback-only array carrier.
+        // Even a null element has Variant null bytes; object fields must still represent absence,
+        // and a sibling typed_value needs a nullable fallback to avoid conflicting carriers.
+        const bool allow_required_fallback =
+                context == WrapperContext::ARRAY_ELEMENT && typed == nullptr;
         const bool valid_fallback_repetition =
                 fallback != nullptr && fallback->parquet_schema.__isset.repetition_type &&
                 (fallback->parquet_schema.repetition_type ==
@@ -422,9 +420,45 @@ Status validate_variant_layout(const NativeFieldSchema& group_field,
         if (fallback != nullptr &&
             (!fallback->children.empty() || fallback->physical_type != tparquet::Type::BYTE_ARRAY ||
              !valid_fallback_repetition)) {
+            // Resolve the Variant-relative path only on failure; valid schemas need no extra
+            // per-node path allocation just to distinguish repeated wrapper names such as element.
+            std::string path;
+            std::function<bool(const NativeFieldSchema&)> find_path =
+                    [&](const NativeFieldSchema& field) {
+                        const auto prefix_size = path.size();
+                        if (!path.empty()) {
+                            path += '.';
+                        }
+                        path += field.name;
+                        if (&field == fallback) {
+                            return true;
+                        }
+                        for (const auto& child : field.children) {
+                            if (find_path(child)) {
+                                return true;
+                            }
+                        }
+                        path.resize(prefix_size);
+                        return false;
+                    };
+            find_path(group_field);
+            const auto* physical = &fallback->parquet_schema;
+            // A repeated primitive is normalized into an array whose child retains the original
+            // SchemaElement. Report that declaration rather than the synthetic array wrapper.
+            if (!physical->__isset.repetition_type && fallback->children.size() == 1 &&
+                fallback->children[0].parquet_schema.repetition_type ==
+                        tparquet::FieldRepetitionType::REPEATED) {
+                physical = &fallback->children[0].parquet_schema;
+            }
             return Status::Corruption(
-                    "Parquet Variant wrapper {} value must be an {} BYTE_ARRAY", wrapper.name,
-                    allow_required_fallback ? "optional or required" : "optional");
+                    "Parquet Variant wrapper {} value must be an {} BYTE_ARRAY; "
+                    "variant_path={}, physical_type={}, repetition={}, children={}",
+                    wrapper.name, allow_required_fallback ? "optional or required" : "optional",
+                    path, physical->__isset.type ? tparquet::to_string(physical->type) : "GROUP",
+                    physical->__isset.repetition_type
+                            ? tparquet::to_string(physical->repetition_type)
+                            : "UNSET",
+                    physical->__isset.num_children ? physical->num_children : 0);
         }
         if (typed != nullptr) {
             if (!typed->parquet_schema.__isset.repetition_type ||
@@ -792,7 +826,11 @@ std::pair<DataTypePtr, bool> NativeFieldDescriptor::get_doris_type(
         const tparquet::SchemaElement& physical_schema, bool nullable) {
     std::pair<DataTypePtr, bool> ans = {std::make_shared<DataTypeNothing>(), false};
     if (physical_schema.__isset.logicalType) {
-        ans = convert_to_doris_type(physical_schema.logicalType, nullable);
+        const auto& logical_type = physical_schema.logicalType;
+        if (!(_spatial_annotations_as_bytes &&
+              (logical_type.__isset.GEOMETRY || logical_type.__isset.GEOGRAPHY))) {
+            ans = convert_to_doris_type(logical_type, nullable);
+        }
     } else if (physical_schema.__isset.converted_type) {
         ans = convert_to_doris_type(physical_schema, nullable);
     }
@@ -820,13 +858,9 @@ std::pair<DataTypePtr, bool> NativeFieldDescriptor::get_doris_type(
             ans.first = DataTypeFactory::instance().create_data_type(TYPE_DOUBLE, nullable);
             break;
         case tparquet::Type::BYTE_ARRAY:
-            if (_enable_mapping_varbinary) {
-                // if physical_schema not set logicalType and converted_type,
-                // we treat BYTE_ARRAY as VARBINARY by default, so that we can read all data directly.
-                ans.first = DataTypeFactory::instance().create_data_type(TYPE_VARBINARY, nullable);
-            } else {
-                ans.first = DataTypeFactory::instance().create_data_type(TYPE_STRING, nullable);
-            }
+            // Raw bytes, such as WKB containing NUL or invalid UTF-8, must retain binary semantics
+            // even when an older scan plan omits the legacy binary-mapping flag.
+            ans.first = DataTypeFactory::instance().create_data_type(TYPE_VARBINARY, nullable);
             break;
         case tparquet::Type::FIXED_LEN_BYTE_ARRAY:
             ans.first = DataTypeFactory::instance().create_data_type(TYPE_STRING, nullable);
@@ -844,8 +878,23 @@ std::pair<DataTypePtr, bool> NativeFieldDescriptor::convert_to_doris_type(
         tparquet::LogicalType logicalType, bool nullable) {
     std::pair<DataTypePtr, bool> ans = {std::make_shared<DataTypeNothing>(), false};
     bool& is_type_compatibility = ans.second;
-    if (logicalType.__isset.STRING || logicalType.__isset.ENUM || logicalType.__isset.JSON ||
-        logicalType.__isset.BSON) {
+    if (logicalType.__isset.GEOMETRY) {
+        const std::string crs =
+                logicalType.GEOMETRY.__isset.crs ? logicalType.GEOMETRY.crs : "OGC:CRS84";
+        // OPTIONAL spatial fields must retain their definition-level threshold for COUNT.
+        auto spatial_type = std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY, crs);
+        ans.first = nullable ? make_nullable(spatial_type) : spatial_type;
+    } else if (logicalType.__isset.GEOGRAPHY) {
+        const std::string crs =
+                logicalType.GEOGRAPHY.__isset.crs ? logicalType.GEOGRAPHY.crs : "OGC:CRS84";
+        const std::string algorithm = logicalType.GEOGRAPHY.__isset.algorithm
+                                              ? tparquet::to_string(logicalType.GEOGRAPHY.algorithm)
+                                              : "spherical";
+        // OPTIONAL spatial fields must retain their definition-level threshold for COUNT.
+        auto spatial_type = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY, crs, algorithm);
+        ans.first = nullable ? make_nullable(spatial_type) : spatial_type;
+    } else if (logicalType.__isset.STRING || logicalType.__isset.ENUM || logicalType.__isset.JSON ||
+               logicalType.__isset.BSON) {
         ans.first = DataTypeFactory::instance().create_data_type(TYPE_STRING, nullable);
     } else if (logicalType.__isset.DECIMAL) {
         ans.first = DataTypeFactory::instance().create_data_type(TYPE_DECIMAL128I, nullable,
@@ -882,6 +931,11 @@ std::pair<DataTypePtr, bool> NativeFieldDescriptor::convert_to_doris_type(
         // sub-second values are silently truncated by the target SerDe.
         ans.first = DataTypeFactory::instance().create_data_type(TYPE_TIMEV2, nullable, 0, scale);
     } else if (logicalType.__isset.TIMESTAMP) {
+        if (logicalType.TIMESTAMP.unit.__isset.NANOS && !logicalType.TIMESTAMP.isAdjustedToUTC) {
+            // Materialize nanoseconds before any table cast; DATETIMEV2 would discard the remainder.
+            ans.first = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMP_NS, nullable);
+            return ans;
+        }
         if (_enable_mapping_timestamp_tz) {
             if (logicalType.TIMESTAMP.isAdjustedToUTC) {
                 // treat TIMESTAMP with isAdjustedToUTC as TIMESTAMPTZ

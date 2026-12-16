@@ -25,7 +25,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/column/column_const.h"
-#include "exprs/function/function_search.h"
+#include "exprs/function/search/function_search.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
@@ -33,6 +33,9 @@
 #include "runtime/runtime_state.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/schema.h"
+#include "util/hash_util.hpp"
+#include "util/json/path_in_data.h"
+#include "util/thrift_util.h"
 
 namespace doris {
 using namespace segment_v2;
@@ -57,6 +60,25 @@ void add_search_binding_diagnostic(const IndexExecContext* index_context,
     if (index_query_context != nullptr && index_query_context->stats != nullptr) {
         index_query_context->stats->inverted_index_stats.add_binding_diagnostic(diagnostic);
     }
+}
+
+// A missing iterator is not evidence of a missing value: doc/sparse paths and
+// old rowsets may contain values without an executable SEARCH index.
+Status verify_missing_variant_path(const TSearchFieldBinding& binding, int column_index,
+                                   IndexExecContext* index_context) {
+    if (index_context->segment() == nullptr || !binding.__isset.parent_field_name ||
+        !binding.__isset.subcolumn_path) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                "SEARCH cannot establish missing path '{}'", binding.field_name);
+    }
+    bool absent = false;
+    RETURN_IF_ERROR(index_context->is_variant_path_absent(
+            column_index, PathInData(binding.subcolumn_path), &absent));
+    if (!absent) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                "SEARCH index unavailable for Variant field '{}'", binding.field_name);
+    }
+    return Status::OK();
 }
 
 void bind_nested_column(const VSearchExpr& expr, const VSlotRef& slot_ref,
@@ -119,6 +141,11 @@ Status collect_slot_search_input(const VSearchExpr& expr, const VSlotRef& slot_r
                                 "reason=slot_iterator_missing",
                                 field_name, column_index));
         }
+        if (!is_variant_subcolumn) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                    "SEARCH index unavailable for field '{}'", field_name);
+        }
+        RETURN_IF_ERROR(verify_missing_variant_path(*binding, column_index, index_context));
         return Status::OK();
     }
 
@@ -140,6 +167,16 @@ Status collect_slot_search_input(const VSearchExpr& expr, const VSlotRef& slot_r
                             field_name, column_index, storage_name_type->first));
     }
     return Status::OK();
+}
+
+const VSlotRef& variant_root_slot(const VExpr& expr) {
+    const VExpr* root = &expr;
+    while (root->fn().name.function_name == "element_at") {
+        DORIS_CHECK(!root->children().empty());
+        root = root->children().front().get();
+    }
+    DORIS_CHECK(root->is_slot_ref());
+    return *assert_cast<const VSlotRef*>(root);
 }
 
 Status collect_search_inputs(const VSearchExpr& expr, VExprContext* context,
@@ -176,15 +213,10 @@ Status collect_search_inputs(const VSearchExpr& expr, VExprContext* context,
                 field_bindings[child_index].is_variant_subcolumn) {
                 // With an unmaterialized path, the ElementAt chain still reads a current root
                 // slot. Use it only to identify the NESTED owner, not as the leaf's index iterator.
+                const auto& root_slot = variant_root_slot(*child);
                 if (search_param.root.clause_type == "NESTED") {
-                    const VExpr* root_expr = child.get();
-                    while (root_expr->fn().name.function_name == "element_at") {
-                        DORIS_CHECK(!root_expr->children().empty());
-                        root_expr = root_expr->children().front().get();
-                    }
-                    DORIS_CHECK(root_expr->is_slot_ref());
-                    bind_nested_column(expr, *assert_cast<const VSlotRef*>(root_expr),
-                                       &field_bindings[child_index], *index_context, bundle);
+                    bind_nested_column(expr, root_slot, &field_bindings[child_index],
+                                       *index_context, bundle);
                 }
                 // Variant subcolumn not materialized - skip, will create empty BitSetQuery in function_search
                 add_search_binding_diagnostic(
@@ -199,6 +231,8 @@ Status collect_search_inputs(const VSearchExpr& expr, VExprContext* context,
                                     field_bindings[child_index].__isset.subcolumn_path
                                             ? field_bindings[child_index].subcolumn_path
                                             : ""));
+                RETURN_IF_ERROR(verify_missing_variant_path(
+                        field_bindings[child_index], root_slot.column_id(), index_context.get()));
                 ++child_index;
                 continue;
             }
@@ -235,7 +269,25 @@ VSearchExpr::VSearchExpr(const TExprNode& node) : VExpr(node) {
     if (node.__isset.search_param) {
         _search_param = node.search_param;
         _original_dsl = _search_param.original_dsl;
+        ThriftSerializer serializer(false, 1024);
+        Status st = serializer.serialize(&_search_param, &_search_param_key);
+        if (!st.ok()) {
+            LOG(WARNING) << "VSearchExpr: cannot serialize search param, condition cache disabled: "
+                         << st.to_string();
+            _search_param_key.clear();
+        }
     }
+}
+
+uint64_t VSearchExpr::get_digest(uint64_t seed) const {
+    if (_search_param_key.empty()) {
+        return 0;
+    }
+    seed = VExpr::get_digest(seed);
+    if (seed == 0) {
+        return 0;
+    }
+    return HashUtil::hash64(_search_param_key.data(), _search_param_key.size(), seed);
 }
 
 Status VSearchExpr::prepare(RuntimeState* state, const RowDescriptor& row_desc,
@@ -280,21 +332,6 @@ Status VSearchExpr::evaluate_inverted_index(VExprContext* context, uint32_t segm
     }
 
     VLOG_DEBUG << "VSearchExpr: bundle.iterators.size()=" << bundle.iterators.size();
-
-    const bool is_nested_query = _search_param.root.clause_type == "NESTED";
-    if (bundle.iterators.empty() && !is_nested_query) {
-        LOG(WARNING) << "VSearchExpr: No indexed columns available for evaluation, DSL: "
-                     << _original_dsl;
-        add_search_binding_diagnostic(
-                index_context.get(),
-                fmt::format("[VariantSearchBinding] phase=evaluate_search result=no_iterator "
-                            "dsl={} reason=no_indexed_columns",
-                            _original_dsl));
-        auto empty_bitmap = InvertedIndexResultBitmap(std::make_shared<roaring::Roaring>(),
-                                                      std::make_shared<roaring::Roaring>());
-        index_context->set_index_result_for_expr(this, std::move(empty_bitmap));
-        return Status::OK();
-    }
 
     auto index_query_context = index_context->get_index_query_context();
 

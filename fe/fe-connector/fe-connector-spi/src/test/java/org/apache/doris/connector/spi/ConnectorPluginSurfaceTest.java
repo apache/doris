@@ -20,7 +20,15 @@ package org.apache.doris.connector.spi;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
+import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
+import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
+import org.apache.doris.connector.spi.search.ConnectorSearchOps;
+import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
@@ -87,34 +95,79 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 13 carries textual write-input semantics on ConnectorColumn.
-        Assertions.assertEquals("13.0", version.getProperty("api.version"));
+        // Major 51 adds portable partition snapshot fingerprints and restoration.
+        Assertions.assertEquals("51.0", version.getProperty("api.version"));
+    }
+
+    @Test
+    public void connectorViewDefinitionKeepsBothPublicConstructors() throws NoSuchMethodException {
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class);
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class, String.class);
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
     private static final List<Class<?>> FROZEN_TYPES = Arrays.asList(
+            ConnectorTaskScheduler.class,
+            DiagnosticException.class,
+            ConnectorTableNotFoundException.class,
             ConnectorProvider.class,
+            ConnectorFileSource.class,
+            ConnectorFileSourceOps.class,
+            ConnectorSearchOps.class,
+            ConnectorSearchRequest.class,
+            ConnectorSearch.class,
+            ConnectorSearchFilter.class,
+            ConnectorSearchFunction.class,
+            org.apache.doris.connector.spi.index.ConnectorIndexOps.class,
+            org.apache.doris.connector.spi.index.ConnectorIndex.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction.class,
+            ConnectorSecuritySurface.class,
             ConnectorContext.class,
+            ConnectorStorageContext.class,
             ConnectorSession.class,
+            ConnectorStatementScope.class,
+            ConnectorStatementScopes.class,
             Connector.class,
+            SiblingConnector.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.Builder.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
+            ConnectorViewOps.class,
+            ConnectorViewDefinition.class,
+            ConnectorViewMetadata.class,
+            ConnectorViewMetadata.Representation.class,
+            ConnectorViewMetadata.Version.class,
+            ConnectorType.class,
             ConnectorTableSchema.class,
+            ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
+            org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
             ConnectorScanPlanProvider.class,
+            org.apache.doris.connector.spi.scan.ConnectorScanRange.class,
+            ConnectorScanRequest.class,
+            ConnectorVectorSearch.class,
+            ConnectorScanRequest.Builder.class,
+            org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,
+            org.apache.doris.connector.spi.handle.ConnectorTransaction.class,
             ConnectorChangelogMode.class,
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,
             ConnectorWritePlanProvider.class,
             org.apache.doris.extension.spi.Plugin.class,
             org.apache.doris.extension.spi.PluginFactory.class,
-            org.apache.doris.extension.spi.PluginContext.class);
+            org.apache.doris.extension.spi.PluginContext.class,
+            org.apache.doris.connector.spi.scan.ConnectorSplitSource.class);
 
     /** Public enum constants linked directly by connector plugin bytecode. */
     private static final List<Class<? extends Enum<?>>> FROZEN_ENUM_TYPES =
-            Arrays.asList(ConnectorCapability.class,
+            Arrays.asList(ConnectorCapability.class, ConnectorTaskScheduler.Stage.class,
+                    ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
+                    ConnectorSearchFilter.Placement.class,
+                    ConnectorViewMetadata.Kind.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);
@@ -160,7 +213,8 @@ public class ConnectorPluginSurfaceTest {
         }
         for (Class<?> frozen : FROZEN_TYPES) {
             for (Method m : frozen.getMethods()) {
-                if (m.isSynthetic() || m.getDeclaringClass() == Object.class) {
+                // What every class or every enum has is no part of the plugin API.
+                if (m.isSynthetic() || m.getDeclaringClass() == Object.class || m.getDeclaringClass() == Enum.class) {
                     continue;
                 }
                 StringBuilder sb = new StringBuilder(frozen.getName()).append('#')

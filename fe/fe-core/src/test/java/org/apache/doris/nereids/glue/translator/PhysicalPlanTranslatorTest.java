@@ -24,6 +24,7 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
+import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
@@ -32,11 +33,11 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
@@ -54,6 +55,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.PreAggStatus;
 import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
@@ -73,7 +75,9 @@ import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.RepeatNode;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.planner.TableFunctionNode;
 import org.apache.doris.thrift.TExplainLevel;
+import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TRuntimeFilterType;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -93,6 +97,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -101,12 +106,12 @@ import java.util.stream.Collectors;
 
 public class PhysicalPlanTranslatorTest extends TestWithFeService {
 
-    private boolean originalEnableFeatureBinlog;
+    private boolean originalEnableFeatureChangelog;
     private boolean originalEnableTableStream;
 
     @Override
     protected void runBeforeAll() throws Exception {
-        originalEnableFeatureBinlog = Config.enable_feature_binlog;
+        originalEnableFeatureChangelog = Config.enable_feature_changelog;
         originalEnableTableStream = Config.enable_table_stream;
         createDatabase("test_db");
         createTable("create table test_db.t(a int, b int) distributed by hash(a) buckets 3 "
@@ -121,16 +126,20 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
                 + ")\n"
                 + "distributed by hash(k1) buckets 3\n"
                 + "properties('replication_num' = '1');");
-        Config.enable_feature_binlog = true;
+        Config.enable_feature_changelog = true;
         Config.enable_table_stream = true;
-        createTable("create table test_db.binlog_scan_schema_t(\n"
+        createTable("create table test_db.changelog_scan_schema_t(\n"
                 + "k1 int, k2 int, v1 int, v2 int)\n"
                 + "unique key(k1, k2)\n"
                 + "distributed by hash(k1) buckets 1\n"
                 + "properties('replication_num' = '1',"
                 + "'enable_unique_key_merge_on_write' = 'true',"
-                + "'binlog.enable' = 'true','binlog.format' = 'ROW',"
-                + "'binlog.need_historical_value' = 'true');");
+                + "'changelog.enable' = 'true',"
+                + "'changelog.need_historical_value' = 'true');");
+        createTable("create table test_db.changelog_without_history_t(k int, v int) "
+                + "unique key(k) distributed by hash(k) buckets 1 "
+                + "properties('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true',"
+                + "'changelog.enable' = 'true', 'changelog.need_historical_value' = 'false');");
         createTable("create table test_db.sequence_scan_schema_t(\n"
                 + "k1 int, k2 int, v1 int, v2 int)\n"
                 + "unique key(k1, k2)\n"
@@ -151,15 +160,15 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         // treats a positive offset as a real baseline, otherwise every partition would be pruned out
         // of the snapshot scan.
         Database database = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_db");
-        OlapTable binlogScanSchemaTable =
-                (OlapTable) database.getTableOrMetaException("binlog_scan_schema_t");
-        bumpPartitionsAndReplicas(binlogScanSchemaTable, 2L, 100L);
-        createTable("create stream test_db.binlog_scan_schema_stream "
-                + "on table test_db.binlog_scan_schema_t properties('type' = 'append_only')");
+        OlapTable changelogScanSchemaTable =
+                (OlapTable) database.getTableOrMetaException("changelog_scan_schema_t");
+        bumpPartitionsAndReplicas(changelogScanSchemaTable, 2L, 100L);
+        createTable("create stream test_db.changelog_scan_schema_stream "
+                + "on table test_db.changelog_scan_schema_t properties('type' = 'append_only')");
         // Advance the base table tso again after the stream is created so the partition has new data
         // beyond the recorded consumption offset, driving the snapshot scan down the rebuild path
-        // (base scan wrapped in OlapTableWrapper unioned with the binlog before-image).
-        bumpPartitionsAndReplicas(binlogScanSchemaTable, 3L, 200L);
+        // (base scan wrapped in OlapTableWrapper unioned with the changelog before-image).
+        bumpPartitionsAndReplicas(changelogScanSchemaTable, 3L, 200L);
         createTable("create table test_db.t_topn_lazy(c1 int, c2 int, c3 int) "
                 + "duplicate key(c1) distributed by hash(c1) buckets 1 "
                 + "properties('replication_num' = '1', 'light_schema_change' = 'true');");
@@ -168,7 +177,7 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
 
     @Override
     protected void runAfterAll() {
-        Config.enable_feature_binlog = originalEnableFeatureBinlog;
+        Config.enable_feature_changelog = originalEnableFeatureChangelog;
         Config.enable_table_stream = originalEnableTableStream;
     }
 
@@ -245,9 +254,9 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
     }
 
     @Test
-    public void testBinlogPhysicalScanSchemaDependencies() throws Exception {
+    public void testChangelogPhysicalScanSchemaDependencies() throws Exception {
         OlapScanNode scanNode = getFirstOlapScanNode(
-                "select v1 from test_db.binlog_scan_schema_t"
+                "select v1 from test_db.changelog_scan_schema_t"
                         + "@incr(\"incrementType\" = \"MIN_DELTA\")");
         List<String> scanColumns = scanNode.getTupleDesc().getSlots().stream()
                 .map(slot -> slot.getColumn().getName())
@@ -256,8 +265,8 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         Assertions.assertTrue(scanColumns.containsAll(ImmutableList.of(
                 "k1", "k2", "v1", "v2", Column.generateBeforeColName("v1"),
                 Column.generateBeforeColName("v2"),
-                Column.BINLOG_OPERATION_COL, Column.BINLOG_TSO_COL)));
-        Assertions.assertFalse(scanColumns.contains(Column.BINLOG_LSN_COL));
+                Column.CHANGELOG_OP_COL, Column.CHANGELOG_TSO_COL)));
+        Assertions.assertFalse(scanColumns.contains(Column.CHANGELOG_LSN_COL));
 
         Assertions.assertTrue(scanNode.getExtraKeyColumnSlotIds().isEmpty());
         Assertions.assertEquals(ImmutableList.of("v1"), scanNode.getOutputTupleDesc().getSlots().stream()
@@ -265,6 +274,13 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
                 .collect(Collectors.toList()));
 
         TPlanNode thriftScanNode = scanNode.treeToThrift().getNodes().get(0);
+        Assertions.assertTrue(thriftScanNode.olap_scan_node.isSetChangelogColumnMappings());
+        Assertions.assertEquals(2, thriftScanNode.olap_scan_node.getChangelogColumnMappings().getPairsSize());
+        Map<Integer, String> slotNames = scanNode.getTupleDesc().getSlots().stream()
+                .collect(Collectors.toMap(slot -> slot.getId().asInt(), slot -> slot.getColumn().getName()));
+        thriftScanNode.olap_scan_node.getChangelogColumnMappings().getPairs().forEach(pair ->
+                Assertions.assertEquals(Column.generateBeforeColName(slotNames.get(pair.getCurrentSlotId())),
+                        slotNames.get(pair.getBeforeSlotId())));
         Set<Integer> dependencyUniqueIds = scanNode.getTupleDesc().getSlots().stream()
                 .filter(slot -> !slot.getColumn().getName().equals("v1"))
                 .map(slot -> slot.getColumn().getUniqueId())
@@ -274,17 +290,102 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
     }
 
     @Test
-    public void testAppendOnlyBinlogPhysicalScanSchemaDependencies() throws Exception {
+    public void testChangelogScanSchemaSurvivesAddColumn() throws Exception {
+        createTable("create table test_db.changelog_plan_ddl(k int, v int) unique key(k)"
+                + " distributed by hash(k) buckets 1 properties ('replication_num' = '1',"
+                + "'light_schema_change' = 'true', 'enable_unique_key_merge_on_write' = 'true',"
+                + "'changelog.enable' = 'true', 'changelog.need_historical_value' = 'true')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test_db")
+                .getTableOrMetaException("changelog_plan_ddl");
+        bumpPartitionsAndReplicas(table, 2L, 100L);
+        List<OlapScanNode> scans = ImmutableList.of(
+                getFirstOlapScanNode("select k from test_db.changelog_plan_ddl@incr('incrementType'='DETAIL')"),
+                getFirstOlapScanNode("select v from test_db.changelog_plan_ddl@incr('incrementType'='MIN_DELTA')"));
+        List<TOlapScanNode> planned = scans.stream().map(scan -> scan.treeToThrift().getNodes().get(0).olap_scan_node)
+                .collect(Collectors.toList());
+        Assertions.assertEquals(0, planned.get(0).getChangelogColumnMappings().getPairsSize());
+        Assertions.assertEquals(1, planned.get(1).getChangelogColumnMappings().getPairsSize());
+
+        alterTableSync("alter table test_db.changelog_plan_ddl add column added int null");
+        Assertions.assertTrue(table.getChangelogIndexMeta().getSchemaVersion() > planned.get(0).getSchemaVersion());
+        for (int i = 0; i < scans.size(); i++) {
+            TOlapScanNode serialized = scans.get(i).treeToThrift().getNodes().get(0).olap_scan_node;
+            Assertions.assertEquals(planned.get(i).getColumnsDesc(), serialized.getColumnsDesc());
+            Assertions.assertEquals(planned.get(i).getSchemaVersion(), serialized.getSchemaVersion());
+            Assertions.assertEquals(planned.get(i).getChangelogColumnMappings(),
+                    serialized.getChangelogColumnMappings());
+        }
+    }
+
+    @Test
+    public void testChangelogMatchProjectionUsesMergedRow() throws Exception {
+        createTable("create table test_db.changelog_match(k int, body string) unique key(k)"
+                + " distributed by hash(k) buckets 1 properties ('replication_num' = '1',"
+                + "'enable_unique_key_merge_on_write' = 'true',"
+                + "'changelog.enable' = 'true', 'changelog.need_historical_value' = 'true')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test_db")
+                .getTableOrMetaException("changelog_match");
+        bumpPartitionsAndReplicas(table, 2L, 100L);
+        for (String mode : ImmutableList.of("DETAIL", "MIN_DELTA", "APPEND_ONLY")) {
+            OlapScanNode scan = getFirstOlapScanNode("select body match_any 'hello' from test_db.changelog_match"
+                    + "@incr('incrementType'='" + mode + "')");
+            Assertions.assertEquals("APPEND_ONLY".equals(mode), scan.getTupleDesc().getSlots().stream()
+                    .anyMatch(slot -> slot.getVirtualColumn() != null), mode);
+        }
+    }
+
+    @Test
+    public void testChangelogMappingsFollowFinalTupleAfterReordering() throws Exception {
+        OlapScanNode scan = getFirstOlapScanNode("select v1 from test_db.changelog_scan_schema_t"
+                + "@incr(\"incrementType\" = \"MIN_DELTA\")");
+        Collections.reverse(scan.getTupleDesc().getSlots());
+        Map<Integer, String> namesById = scan.getTupleDesc().getSlots().stream()
+                .collect(Collectors.toMap(slot -> slot.getId().asInt(), slot -> slot.getColumn().getName()));
+        TPlanNode thrift = scan.treeToThrift().getNodes().get(0);
+        Assertions.assertEquals(2, thrift.olap_scan_node.getChangelogColumnMappings().getPairsSize());
+        thrift.olap_scan_node.getChangelogColumnMappings().getPairs().forEach(pair ->
+                Assertions.assertEquals(Column.generateBeforeColName(namesById.get(pair.getCurrentSlotId())),
+                        namesById.get(pair.getBeforeSlotId())));
+    }
+
+    @Test
+    public void testAppendOnlyChangelogPhysicalScanSchemaDependencies() throws Exception {
         OlapScanNode scanNode = getFirstOlapScanNode(
-                "select v1 from test_db.binlog_scan_schema_t"
+                "select v1 from test_db.changelog_scan_schema_t"
                         + "@incr(\"incrementType\" = \"APPEND_ONLY\")");
         Set<String> scanColumns = scanNode.getTupleDesc().getSlots().stream()
                 .map(slot -> slot.getColumn().getName())
                 .collect(Collectors.toSet());
         Assertions.assertEquals(ImmutableSet.of(
-                "v1", Column.BINLOG_OPERATION_COL, Column.BINLOG_TSO_COL), scanColumns);
+                "v1", Column.CHANGELOG_OP_COL, Column.CHANGELOG_TSO_COL), scanColumns);
 
         Assertions.assertTrue(scanNode.getExtraKeyColumnSlotIds().isEmpty());
+    }
+
+    @Test
+    public void testDetailWithoutHistoryHasExplicitEmptyMappings() throws Exception {
+        OlapScanNode scan = getFirstOlapScanNode("select v from test_db.changelog_without_history_t"
+                + "@incr(\"incrementType\" = \"DETAIL\")");
+        TPlanNode thrift = scan.treeToThrift().getNodes().get(0);
+        Assertions.assertTrue(thrift.olap_scan_node.isSetChangelogColumnMappings());
+        Assertions.assertTrue(thrift.olap_scan_node.getChangelogColumnMappings().isSetPairs());
+        Assertions.assertTrue(thrift.olap_scan_node.getChangelogColumnMappings().getPairs().isEmpty());
+    }
+
+    @Test
+    public void testChangelogNestedPruningDependsOnReadMode() throws Exception {
+        Database database = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_db");
+        OlapTable table = (OlapTable) database.getTableOrMetaException("changelog_scan_schema_t");
+        LogicalOlapScan scan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
+                new OlapChangelogTableWrapper(table));
+        Assertions.assertTrue(scan.withTableScanParams(new TableScanParams(TableScanParams.INCREMENTAL_READ,
+                Collections.singletonMap(OlapScanNode.OLAP_INCREMENT_TYPE, "APPEND_ONLY"),
+                Collections.emptyList())).supportPruneNestedColumn());
+        for (String mode : ImmutableList.of("DETAIL", "MIN_DELTA")) {
+            Assertions.assertFalse(scan.withTableScanParams(new TableScanParams(TableScanParams.INCREMENTAL_READ,
+                    Collections.singletonMap(OlapScanNode.OLAP_INCREMENT_TYPE, mode),
+                    Collections.emptyList())).supportPruneNestedColumn());
+        }
     }
 
     @Test
@@ -308,12 +409,12 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
     public void testSnapshotPhysicalScanSchemaIncludesCommitTso() throws Exception {
         OlapScanNode snapshotMowScan;
         try (MockedStatic<MasterTsoProvider> mockedTso = Mockito.mockStatic(MasterTsoProvider.class)) {
-            // Match the fixture's consumed TSO 100 and latest TSO 200 when checking binlog retention.
+            // Match the fixture's consumed TSO 100 and latest TSO 200 when checking changelog retention.
             mockedTso.when(() -> MasterTsoProvider.getCurrentTso(connectContext)).thenReturn(200L);
             snapshotMowScan = getOlapScanNodes(
-                    "select v1 + 1 as projected_v1 from test_db.binlog_scan_schema_stream@snapshot()").stream()
+                    "select v1 + 1 as projected_v1 from test_db.changelog_scan_schema_stream@snapshot()").stream()
                     .filter(scan -> scan.getOlapTable() instanceof OlapTableWrapper
-                            && !(scan.getOlapTable() instanceof RowBinlogTableWrapper))
+                            && !(scan.getOlapTable() instanceof OlapChangelogTableWrapper))
                     .findFirst()
                     .orElseThrow(() -> new AssertionError("snapshot base scan not found"));
         }
@@ -702,5 +803,74 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             connectContext.getSessionVariable().topNLazyMaterializationThreshold =
                     originTopnLazyMaterializationThreshold;
         }
+    }
+
+    @Test
+    public void testTableFunctionChildPruning() throws Exception {
+        createTable("create table test_db.tf_pruning(id int, arr array<int>, k int) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String from = " from test_db.tf_pruning t, unnest(t.arr) u(x)";
+        // Both counts drop the child tuple. Only COUNT(x) reads the generated slot.
+        // In both plans the serialized UNNEST call must still resolve arr against the child.
+        for (String count : ImmutableList.of("count(x)", "count(*)")) {
+            Planner planner = getSQLPlanner("select " + count + from + " where t.id > 100");
+            TableFunctionNode node = getTableFunctionNode(planner);
+            TPlanNode plan = node.treeToThrift().getNodes().get(0);
+            Assertions.assertTrue(plan.table_function_node.isSetChildSlotIds());
+            Assertions.assertTrue(plan.table_function_node.getChildSlotIds().isEmpty());
+            Assertions.assertEquals(1, node.getTupleIds().size());
+            SlotDescriptor result = planner.getDescTable().getTupleDesc(node.getTupleIds().get(0)).getSlots().get(0);
+            Assertions.assertEquals(count.equals("count(*)") ? 0 : 1, plan.table_function_node.getOutputSlotIdsSize());
+            int argument = plan.table_function_node.getFnCallExprList().get(0).nodes.get(1).slot_ref.slot_id;
+            Assertions.assertNotEquals(result.getId().asInt(), argument);
+            Assertions.assertTrue(node.getChild(0).getOutputTupleIds().stream()
+                    .flatMap(id -> planner.getDescTable().getTupleDesc(id).getSlots().stream())
+                    .anyMatch(slot -> slot.getId().asInt() == argument));
+        }
+
+        // k is needed only by ON. The source list must identify the child's k while
+        // the serialized predicate must reference the new k in the expanded row.
+        Planner outer = getSQLPlanner("select count(*) from test_db.tf_pruning t "
+                + "left join lateral unnest(t.arr) u(x) on x > t.k");
+        TableFunctionNode node = getTableFunctionNode(outer);
+        TPlanNode plan = node.treeToThrift().getNodes().get(0);
+        Assertions.assertEquals(2, node.getTupleIds().size());
+        List<SlotDescriptor> retained = outer.getDescTable().getTupleDesc(node.getTupleIds().get(0)).getSlots();
+        Assertions.assertEquals(1, retained.size());
+        Assertions.assertEquals("k", retained.get(0).getLabel());
+        int output = retained.get(0).getId().asInt();
+        Assertions.assertEquals(1, plan.table_function_node.getChildSlotIdsSize());
+        Assertions.assertNotEquals(output, plan.table_function_node.getChildSlotIds().get(0).intValue());
+        Assertions.assertTrue(plan.table_function_node.getExpandConjuncts().get(0).nodes.stream()
+                .anyMatch(expr -> expr.slot_ref != null && expr.slot_ref.slot_id == output));
+
+        TableFunctionNode full = getTableFunctionNode(getSQLPlanner("select id, arr, k, x" + from));
+        Assertions.assertFalse(full.treeToThrift().getNodes().get(0).table_function_node.isSetChildSlotIds());
+    }
+
+    @Test
+    public void testTableFunctionCteProjectionOwnership() throws Exception {
+        createTable("create table test_db.tf_cte(id int, n int) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String generate = " from test_db.tf_cte lateral view explode_numbers(n) v as x) ";
+        // Both consumers must see the shared [id, n, x], even if the first sink only reads x.
+        TableFunctionNode shared = getTableFunctionNode(getSQLPlanner("with c as (select *" + generate
+                + "select x + 1 from c union all select id + n from c"));
+        Assertions.assertFalse(shared.treeToThrift().getNodes().get(0).table_function_node.isSetChildSlotIds());
+        Assertions.assertEquals(2, shared.getTupleIds().size());
+
+        // A project inside the producer can still remove n before the fragment is shared.
+        TableFunctionNode pruned = getTableFunctionNode(getSQLPlanner("with c as (select id, x" + generate
+                + "select x + 1 from c union all select id + 2 from c"));
+        Assertions.assertEquals(1, pruned.treeToThrift().getNodes().get(0).table_function_node.getChildSlotIdsSize());
+    }
+
+    private TableFunctionNode getTableFunctionNode(Planner planner) {
+        Set<TableFunctionNode> nodes = Sets.newHashSet();
+        for (PlanFragment fragment : planner.getFragments()) {
+            fragment.getPlanRoot().collect(TableFunctionNode.class, nodes);
+        }
+        Assertions.assertEquals(1, nodes.size());
+        return nodes.iterator().next();
     }
 }

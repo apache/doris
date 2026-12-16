@@ -31,6 +31,7 @@
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
+#include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/operator/operator.h"
 #include "exprs/table_function/table_function_factory.h"
 #include "util/simd/bits.h"
@@ -80,7 +81,7 @@ Status TableFunctionLocalState::open(RuntimeState* state) {
     RETURN_IF_ERROR(PipelineXLocalState<>::open(state));
     RETURN_IF_ERROR(_clone_table_function(state));
     for (auto* fn : _fns) {
-        RETURN_IF_ERROR(fn->open());
+        RETURN_IF_ERROR(fn->open(state));
     }
     _cur_child_offset = -1;
     _reset_block_fast_path_state();
@@ -92,9 +93,10 @@ void TableFunctionLocalState::_copy_output_slots(std::vector<MutableColumnPtr>& 
     if (!_current_row_insert_times) {
         return;
     }
-    for (auto index : p._output_slot_indexs) {
-        auto src_column = _child_block->get_by_position(index).column;
-        columns[index]->insert_many_from(*src_column, _cur_child_offset, _current_row_insert_times);
+    for (const auto& [input, output] : p._child_columns) {
+        auto src_column = _child_block->get_by_position(input).column;
+        columns[output]->insert_many_from(*src_column, _cur_child_offset,
+                                          _current_row_insert_times);
     }
     _current_row_insert_times = 0;
 }
@@ -257,7 +259,7 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
     DCHECK(_block_fast_path_enabled);
 
     const auto remaining_capacity =
-            state->batch_size() - cast_set<int>(columns[p._child_slots.size()]->size());
+            state->batch_size() - cast_set<int>(columns[p._first_fn_column]->size());
     if (remaining_capacity <= 0) {
         return Status::OK();
     }
@@ -271,7 +273,7 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
 
     const bool is_outer = _fns[0]->is_outer();
     const bool is_posexplode = _block_fast_path_ctx.generate_row_index;
-    auto& out_col = columns[p._child_slots.size()];
+    auto& out_col = columns[p._first_fn_column];
 
     // Decompose posexplode struct output column if needed
     ColumnStruct* struct_col_ptr = nullptr;
@@ -302,7 +304,9 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
                 0; // number of nested rows in this segment (can be > child row count due to multiple elements per row)
     };
     ExpandSegmentContext segment_ctx;
-    segment_ctx.seg_row_ids.reserve(remaining_capacity);
+    if (!p._child_columns.empty()) {
+        segment_ctx.seg_row_ids.reserve(remaining_capacity);
+    }
     if (is_posexplode) {
         segment_ctx.seg_positions.reserve(remaining_capacity);
     }
@@ -323,9 +327,9 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
         }
 
         // Non-TF columns: replicate each child row for every output element
-        for (auto index : p._output_slot_indexs) {
-            auto src_column = _child_block->get_by_position(index).column;
-            columns[index]->insert_indices_from(
+        for (const auto& [input, output] : p._child_columns) {
+            auto src_column = _child_block->get_by_position(input).column;
+            columns[output]->insert_indices_from(
                     *src_column, segment_ctx.seg_row_ids.data(),
                     segment_ctx.seg_row_ids.data() + segment_ctx.seg_row_ids.size());
         }
@@ -384,9 +388,9 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
 
     // Emit one NULL output row for an outer-null/empty child row
     auto emit_outer_null = [&](int64_t cr) {
-        for (auto index : p._output_slot_indexs) {
-            auto src_column = _child_block->get_by_position(index).column;
-            columns[index]->insert_from(*src_column, cr);
+        for (const auto& [input, output] : p._child_columns) {
+            auto src_column = _child_block->get_by_position(input).column;
+            columns[output]->insert_from(*src_column, cr);
         }
         out_col->insert_default();
     };
@@ -436,11 +440,15 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
                     << "nested data must be contiguous across child rows";
         }
 
-        // Map each produced output row back to its source child row for copying non-table-function
-        // columns via insert_indices_from().
-        for (int j = 0; j < take_count; ++j) {
-            segment_ctx.seg_row_ids.push_back(cast_set<uint32_t>(child_row));
-            if (is_posexplode) {
+        // For arrays [10, 20] and [30], insert_indices_from() uses row IDs [0, 0, 1]
+        // to repeat child values. Skip this vector when no child values are copied.
+        // POSEXPLODE still needs positions [0, 1, 0] within the individual arrays.
+        if (!p._child_columns.empty()) {
+            segment_ctx.seg_row_ids.insert(segment_ctx.seg_row_ids.end(), take_count,
+                                           cast_set<uint32_t>(child_row));
+        }
+        if (is_posexplode) {
+            for (int j = 0; j < take_count; ++j) {
                 segment_ctx.seg_positions.push_back(cast_set<int32_t>(in_row_offset + j));
             }
         }
@@ -488,7 +496,7 @@ Status TableFunctionLocalState::get_expanded_block(RuntimeState* state, Block* o
     MutableColumns& columns = m_block.mutable_columns();
 
     for (int i = 0; i < p._fn_num; i++) {
-        if (columns[i + p._child_slots.size()]->is_nullable()) {
+        if (columns[i + p._first_fn_column]->is_nullable()) {
             _fns[i]->set_nullable();
         }
     }
@@ -509,7 +517,7 @@ Status TableFunctionLocalState::get_expanded_block(RuntimeState* state, Block* o
 
     if (use_slow_path) {
         bool skip_child_row = false;
-        while (columns[p._child_slots.size()]->size() < state->batch_size()) {
+        while (columns[p._first_fn_column]->size() < state->batch_size()) {
             RETURN_IF_CANCELLED(state);
 
             if (_child_block->rows() == 0) {
@@ -540,22 +548,24 @@ Status TableFunctionLocalState::get_expanded_block(RuntimeState* state, Block* o
             // It may take multiple iterations of this while loop to process a child row if
             // any table function produces a large number of rows.
             auto repeat_times = _fns[p._fn_num - 1]->get_value(
-                    columns[p._child_slots.size() + p._fn_num - 1],
+                    columns[p._first_fn_column + p._fn_num - 1],
                     //// It has already been checked that
-                    // columns[p._child_slots.size()]->size() < state->batch_size(),
-                    // so columns[p._child_slots.size()]->size() will not exceed the range of int.
-                    state->batch_size() - (int)columns[p._child_slots.size()]->size());
+                    // columns[p._first_fn_column]->size() < state->batch_size(),
+                    // so columns[p._first_fn_column]->size() will not exceed the range of int.
+                    state->batch_size() - (int)columns[p._first_fn_column]->size());
             _current_row_insert_times += repeat_times;
             for (int i = 0; i < p._fn_num - 1; i++) {
-                _fns[i]->get_same_many_values(columns[i + p._child_slots.size()], repeat_times);
+                _fns[i]->get_same_many_values(columns[i + p._first_fn_column], repeat_times);
             }
         }
     }
 
     _copy_output_slots(columns, p);
 
-    size_t row_size = columns[p._child_slots.size()]->size();
-    for (auto index : p._useless_slot_indexs) {
+    // A generated column already has one entry per expanded row. A legacy placeholder
+    // can still be empty here, even at position 0, so use the generator to size it.
+    size_t row_size = columns[p._first_fn_column]->size();
+    for (auto index : p._default_columns) {
         columns[index]->insert_many_defaults(row_size - columns[index]->size());
     }
     scoped_mutable_block.restore();
@@ -580,9 +590,9 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
             VectorizedUtils::build_scoped_mutable_mem_reuse_block(output_block, p._output_slots);
     auto& m_block = scoped_mutable_block.mutable_block();
     MutableColumns& columns = m_block.mutable_columns();
-    auto child_slot_count = p._child_slots.size();
+    auto first_fn_column = p._first_fn_column;
     for (int i = 0; i < p._fn_num; i++) {
-        if (columns[i + child_slot_count]->is_nullable()) {
+        if (columns[i + first_fn_column]->is_nullable()) {
             _fns[i]->set_nullable();
         }
     }
@@ -595,7 +605,7 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
     }
 
     auto batch_size = state->batch_size();
-    auto output_row_count = columns[child_slot_count]->size();
+    auto output_row_count = columns[first_fn_column]->size();
     while (output_row_count < batch_size) {
         RETURN_IF_CANCELLED(state);
 
@@ -625,10 +635,10 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
 
             // It may take multiple iterations of this while loop to process a child row if
             // the table function produces a large number of rows.
-            auto repeat_times = _fns[0]->get_value(columns[child_slot_count],
+            auto repeat_times = _fns[0]->get_value(columns[first_fn_column],
                                                    batch_size - (int)output_row_count);
             _current_row_insert_times += repeat_times;
-            output_row_count = columns[child_slot_count]->size();
+            output_row_count = columns[first_fn_column]->size();
         }
     }
     // Two scenarios the loop above will exit:
@@ -644,7 +654,7 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
             process_next_child_row();
         }
     }
-    for (auto index : p._useless_slot_indexs) {
+    for (auto index : p._default_columns) {
         columns[index]->insert_many_defaults(output_row_count - columns[index]->size());
     }
     scoped_mutable_block.restore();
@@ -736,7 +746,8 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
         }
 
         if (-1 == _cur_child_offset) {
-            // Finished handling current child block,
+            // A single array can span several batches. Wait until all its elements have
+            // been tested before emitting one NULL-extended row for an unmatched child.
             auto child_block_row_count = _child_block->rows();
             DorisVector<uint32_t> null_row_indices;
             for (uint32_t i = 0; i != child_block_row_count; i++) {
@@ -749,16 +760,18 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
                         output_block, p._output_slots);
                 auto& m_block2 = scoped_mutable_block2.mutable_block();
                 MutableColumns& columns2 = m_block2.mutable_columns();
-                for (auto index : p._output_slot_indexs) {
-                    auto src_column = _child_block->get_by_position(index).column;
-                    columns2[index]->insert_indices_from(
+                // For [arr, id] -> [id, x], copy id from position 1 to position 0
+                // even when no x matched. Only the generated x is NULL-extended.
+                for (const auto& [input, output] : p._child_columns) {
+                    auto src_column = _child_block->get_by_position(input).column;
+                    columns2[output]->insert_indices_from(
                             *src_column, null_row_indices.data(),
                             null_row_indices.data() + null_row_indices.size());
                 }
-                for (auto index : p._useless_slot_indexs) {
+                for (auto index : p._default_columns) {
                     columns2[index]->insert_many_defaults(null_row_indices.size());
                 }
-                columns2[child_slot_count]->insert_many_defaults(null_row_indices.size());
+                columns2[first_fn_column]->insert_many_defaults(null_row_indices.size());
             }
             _child_rows_has_output.clear();
             _child_block->clear_column_data(_parent->cast<TableFunctionOperatorX>()
@@ -807,22 +820,6 @@ TableFunctionOperatorX::TableFunctionOperatorX(ObjectPool* pool, const TPlanNode
                                                int operator_id, const DescriptorTbl& descs)
         : Base(pool, tnode, operator_id, descs) {}
 
-Status TableFunctionOperatorX::_prepare_output_slot_ids(const TPlanNode& tnode) {
-    // Prepare output slot ids
-    SlotId max_id = -1;
-    for (auto slot_id : tnode.table_function_node.outputSlotIds) {
-        if (slot_id > max_id) {
-            max_id = slot_id;
-        }
-    }
-    _output_slot_ids = std::vector<bool>(max_id + 1, false);
-    for (auto slot_id : tnode.table_function_node.outputSlotIds) {
-        _output_slot_ids[slot_id] = true;
-    }
-
-    return Status::OK();
-}
-
 Status TableFunctionOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {
     RETURN_IF_ERROR(Base::init(tnode, state));
 
@@ -849,8 +846,20 @@ Status TableFunctionOperatorX::init(const TPlanNode& tnode, RuntimeState* state)
         DCHECK(1 == _fn_num) << "Only support one table function when there are expand conjuncts.";
     }
 
-    // Prepare output slot ids
-    RETURN_IF_ERROR(_prepare_output_slot_ids(tnode));
+    const auto& node = tnode.table_function_node;
+    // During a BE-first upgrade an older FE omits child_slot_ids. For COUNT(*) both
+    // versions can send empty outputSlotIds, but only an explicit child_slot_ids=[]
+    // tells us that the FE removed every child column from the expanded row.
+    if (node.__isset.child_slot_ids) {
+        _child_slot_ids.emplace(node.child_slot_ids.begin(), node.child_slot_ids.end());
+    } else {
+        for (auto id : node.outputSlotIds) {
+            if (id >= _output_slot_ids.size()) {
+                _output_slot_ids.resize(id + 1);
+            }
+            _output_slot_ids[id] = true;
+        }
+    }
     return Status::OK();
 }
 
@@ -859,31 +868,65 @@ Status TableFunctionOperatorX::prepare(doris::RuntimeState* state) {
     for (auto* fn : _fns) {
         RETURN_IF_ERROR(fn->prepare());
     }
-    RETURN_IF_ERROR(VExpr::prepare(_vfn_ctxs, state, operator_row_desc_before_projection()));
+    // UNNEST(arr) AS u(x) reads arr from the child's projected block. For COUNT(x)
+    // the expanded block contains only x, so binding the call against it would lose arr.
+    // The ON predicate, e.g. x > k, needs the expanded layout with the generated x.
+    const auto& input_desc = _child->operator_row_desc_after_projection();
+    RETURN_IF_ERROR(VExpr::prepare(_vfn_ctxs, state, input_desc));
 
     RETURN_IF_ERROR(
             VExpr::prepare(_expand_conjuncts_ctxs, state, operator_row_desc_before_projection()));
 
-    // get current all output slots
+    // Flatten row_tuples in descriptor order. The generated columns always come last.
     for (const auto& tuple_desc : operator_row_desc_before_projection().tuple_descriptors()) {
         for (const auto& slot_desc : tuple_desc->slots()) {
             _output_slots.push_back(slot_desc);
         }
     }
 
-    // get all input slots
-    for (const auto& child_tuple_desc :
-         _child->operator_row_desc_after_projection().tuple_descriptors()) {
-        for (const auto& child_slot_desc : child_tuple_desc->slots()) {
-            _child_slots.push_back(child_slot_desc);
-        }
+    // Suppose the child provides [arr, id] and the function generates x.
+    //   Full layout, only x used    [default, default, x]   first generator at 2
+    //   Compact, only x used        [x]                     first generator at 0
+    //   Compact, id and x used      [id, x]                 first generator at 1
+    // In the last case the FE assigned a fresh output slot to id. Look up its
+    // original slot ID in input_desc to obtain the mapping {input=1, output=0}.
+    _first_fn_column =
+            _child_slot_ids ? cast_set<int>(_child_slot_ids->size()) : input_desc.num_slots();
+    if (_output_slots.size() != _first_fn_column + _fn_num) {
+        return Status::InternalError(
+                "Table function node {} has {} output slots for {} child columns and {} functions",
+                node_id(), _output_slots.size(), _first_fn_column, _fn_num);
     }
-
-    for (int i = 0; i < _child_slots.size(); i++) {
-        if (_slot_need_copy(i)) {
-            _output_slot_indexs.push_back(i);
-        } else {
-            _useless_slot_indexs.push_back(i);
+    if (!_child_slot_ids) {
+        for (int output = 0; output < _first_fn_column; ++output) {
+            const auto id = _output_slots[output]->id();
+            if (id < _output_slot_ids.size() && _output_slot_ids[id]) {
+                _child_columns.push_back({output, output});
+            } else {
+                _default_columns.push_back(output);
+            }
+        }
+    } else if (!_child_slot_ids->empty()) {
+        // Index the child once. Repeated get_column_id() calls would rescan the entire
+        // prefix for every retained slot. The FE list determines the destination order.
+        // Use the Doris allocator so the query limit also covers this temporary index.
+        doris::flat_hash_map<SlotId, int> input_positions;
+        input_positions.reserve(input_desc.num_slots());
+        int input = 0;
+        for (const auto* tuple : input_desc.tuple_descriptors()) {
+            for (const auto* slot : tuple->slots()) {
+                input_positions.try_emplace(slot->id(), input++);
+            }
+        }
+        _child_columns.reserve(_child_slot_ids->size());
+        for (int output = 0; output < _first_fn_column; ++output) {
+            const auto id = (*_child_slot_ids)[output];
+            const auto it = input_positions.find(id);
+            if (it == input_positions.end()) {
+                return Status::InternalError("Table function node {} cannot find child slot {}",
+                                             node_id(), id);
+            }
+            _child_columns.push_back({it->second, output});
         }
     }
 

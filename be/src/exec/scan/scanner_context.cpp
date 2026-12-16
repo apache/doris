@@ -115,7 +115,7 @@ ScannerContext::ScannerContext(RuntimeState* state, ScanLocalStateBase* local_st
     _resource_ctx = _state->get_query_ctx()->resource_ctx();
     ctx_id = UniqueId::gen_uid().to_string();
     for (auto& scanner : _all_scanners) {
-        _pending_tasks.push(std::make_shared<ScanTask>(scanner));
+        _pending_tasks.push_back(std::make_shared<ScanTask>(scanner));
     }
     if (limit < 0) {
         limit = -1;
@@ -418,6 +418,12 @@ Status ScannerContext::get_block_from_queue(RuntimeState* state, Block* block, b
          (_is_shared_scan_limit_exhausted() && _in_flight_tasks_num == 0))) {
         _set_scanner_done();
         _is_finished = true;
+    } else if (scan_task != nullptr && !scan_task->is_eos() && _is_shared_scan_limit_exhausted()) {
+        // Scanners of this operator have already produced the whole shared LIMIT, so this scanner
+        // would only return empty blocks until the outstanding work drains. Park it instead of
+        // resubmitting it. The finish check above did not fire, so a completed or in-flight task
+        // remains to wake the operator, and the context finishes once nothing is in flight.
+        push_pending_scan_task(std::move(scan_task), l);
     } else if (scan_task != nullptr) {
         // Check the terminal state before scheduling more work. In particular, after the shared
         // LIMIT is exhausted, submitting another Context runnable can turn a completed query into
@@ -542,17 +548,18 @@ void ScannerContext::stop_scanners(RuntimeState* state) {
 }
 
 std::string ScannerContext::debug_string() {
+    // Queued scan tasks can outlive the scan operator, including during this context's
+    // destructor. Do not dereference the operator-owned _shared_scan_limit for diagnostics.
     return fmt::format(
             "_query_id: {}, id: {}, total scanners: {}, pending tasks: {}, completed tasks: {},"
             " _should_stop: {}, _is_finished: {}, free blocks: {},"
-            " limit: {}, remaining_limit: {}, _in_flight_tasks_num: {}, _is_context_queued: {}, "
+            " limit: {}, _in_flight_tasks_num: {}, _is_context_queued: {}, "
             "_num_finished_scanners: {}, _max_scan_concurrency: {}, expected_scanners: {},"
             " _max_bytes_in_queue: {}, _ins_idx: {}, _enable_adaptive_scanners: {}, "
             "_mem_share_arb: {}, _scanner_mem_limiter: {}",
             print_id(_query_id), ctx_id, _all_scanners.size(), _pending_tasks.size(),
             _completed_tasks.size(), _should_stop, _is_finished, _free_blocks.size_approx(), limit,
-            _shared_scan_limit->load(std::memory_order_relaxed), _in_flight_tasks_num,
-            _is_context_queued, _num_finished_scanners, _max_scan_concurrency,
+            _in_flight_tasks_num, _is_context_queued, _num_finished_scanners, _max_scan_concurrency,
             _enable_adaptive_scanners ? _adaptive_processor->expected_scanners : -1,
             _max_bytes_in_queue, _ins_idx, _enable_adaptive_scanners,
             _enable_adaptive_scanners ? _mem_share_arb->debug_string() : "NULL",
@@ -596,7 +603,13 @@ void ScannerContext::push_pending_scan_task(std::shared_ptr<ScanTask> scan_task,
     DORIS_CHECK(!scan_task->is_eos());
     // The state transition documents that this is an admission queue, not a completed-result queue.
     scan_task->set_state(ScanTask::State::PENDING);
-    _pending_tasks.push(std::move(scan_task));
+    if (scan_task->resource_wait) {
+        // With five completed scanners and admission reduced to four, the holder is parked
+        // first. Putting each empty waiter above it would starve it indefinitely.
+        _pending_tasks.push_front(std::move(scan_task));
+    } else {
+        _pending_tasks.push_back(std::move(scan_task));
+    }
 }
 
 bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const {
@@ -653,8 +666,8 @@ std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
 
     // Pop and mark in-flight while holding the same lock used by completion and consumption.
     // Thus concurrent Context workers cannot admit the same task or both pass the limit check.
-    auto scan_task = _pending_tasks.top();
-    _pending_tasks.pop();
+    auto scan_task = _pending_tasks.back();
+    _pending_tasks.pop_back();
     // ThreadPool admission bypasses ScannerScheduler::submit(); restart the per-scanner wait
     // timer here so it measures admission-to-execution instead of everything since the previous
     // attempt paused, which would include time the completed block waited for the operator.
@@ -743,6 +756,11 @@ Status ScannerContext::schedule_scan_task(std::shared_ptr<ScanTask> current_scan
         throw doris::Exception(ErrorCode::INTERNAL_ERROR, "Scanner scheduler logical error.");
     }
 
+    // TaskExecutor normally resumes the consumed task directly. A resource waiter must
+    // instead join the deferred end, just like ThreadPool admission, to let holders run.
+    if (current_scan_task && current_scan_task->resource_wait) {
+        push_pending_scan_task(std::exchange(current_scan_task, nullptr), transfer_lock);
+    }
     std::list<std::shared_ptr<ScanTask>> tasks_to_submit;
 
     int32_t margin = _get_margin(transfer_lock, scheduler_lock);
@@ -753,8 +771,7 @@ Status ScannerContext::schedule_scan_task(std::shared_ptr<ScanTask> current_scan
         // We need to add it back to task queue to make sure it could be resubmitted.
         if (current_scan_task) {
             // This usually happens when we should downgrade the concurrency.
-            current_scan_task->set_state(ScanTask::State::PENDING);
-            _pending_tasks.push(current_scan_task);
+            push_pending_scan_task(current_scan_task, transfer_lock);
             VLOG_DEBUG << fmt::format(
                     "{} push back scanner to task queue, because diff <= 0, _completed_tasks size "
                     "{}, _in_flight_tasks_num {}",
@@ -799,8 +816,7 @@ Status ScannerContext::schedule_scan_task(std::shared_ptr<ScanTask> current_scan
                                                "Scanner scheduler logical error.");
                     }
                     // Current scan task is not scheduled, we need to add it back to task queue to make sure it could be resubmitted.
-                    current_scan_task->set_state(ScanTask::State::PENDING);
-                    _pending_tasks.push(current_scan_task);
+                    push_pending_scan_task(current_scan_task, transfer_lock);
                 }
             }
             first_pull = false;
@@ -866,14 +882,15 @@ std::shared_ptr<ScanTask> ScannerContext::_pull_next_scan_task(
     if (!_pending_tasks.empty()) {
         // Do not submit more pending scanners after the shared LIMIT is exhausted while
         // completed or in-flight tasks can still make progress. If neither exists, allow pending
-        // scanners to be submitted so they can report EOS and wake the pipeline task.
+        // scanners to be submitted so they can complete without reading and wake the pipeline
+        // task, which finishes the context once nothing is in flight.
         if (_is_shared_scan_limit_exhausted() &&
             (_in_flight_tasks_num != 0 || !_completed_tasks.empty())) {
             return nullptr;
         }
         std::shared_ptr<ScanTask> next_scan_task;
-        next_scan_task = _pending_tasks.top();
-        _pending_tasks.pop();
+        next_scan_task = _pending_tasks.back();
+        _pending_tasks.pop_back();
         return next_scan_task;
     } else {
         return nullptr;

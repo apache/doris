@@ -47,6 +47,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
 
@@ -60,18 +61,26 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-/** Builds the JNI-backed Paimon sink and binds it to the active connector transaction. */
+/** Selects the Paimon write backend and binds the sink to the active connector transaction. */
 public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
     // Keep in sync with Config.PAIMON_WRITE_MIN_BE_EXEC_VERSION. Connector modules cannot depend
     // on fe-common, so the wire-protocol boundary is repeated at the provider admission gate.
     static final int MIN_BE_EXEC_VERSION = 16;
 
+    private static final String LEGACY_BE_REJECTION_MARKER = "Paimon table descriptor required: upgrade the BE";
+    static final String ENABLE_RUST_WRITER = "enable_paimon_rust_writer";
+    // Must match paimon-rust's upstream CommitMessage serializer.
+    static final int RUST_COMMIT_VERSION = 14;
+
     static final String ROW_KIND_COLUMN = "__DORIS_PAIMON_ROW_KIND__";
     static final byte INSERT_OPERATION = 0;
     static final byte UPDATE_OPERATION = 1;
     static final byte DELETE_OPERATION = 2;
+    // The session variable, read by its name: a connector cannot import the fe-core SessionVariable constant.
+    static final String ENABLE_CHAR_PADDING = "enable_paimon_write_char_padding";
 
     private final PaimonCatalogProperties catalogProperties;
     private final PaimonCatalogOps catalogOps;
@@ -152,22 +161,59 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         }
         PaimonConnectorTransaction transaction = currentTransaction(session);
         PaimonWriteBinding binding = PaimonWriteBinding.create(
-                tableHandle, table, buildHadoopConfig(), handle.isOverwrite(),
-                handle.getStaticPartitionSpec(), handle.getStaticPartitionNullKeys());
+                tableHandle, table, buildHadoopConfig(), handle, charPaddingEnabled(session));
         transaction.bind(binding);
 
         TPaimonTableSink sink = new TPaimonTableSink();
-        sink.setSerializedTable(binding.getSerializedTable());
+        List<String> columns = outputColumnNames(handle);
+        Map<String, String> storageOptions = new LinkedHashMap<>(binding.getHadoopConfig());
+        for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
+            storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
+        }
+        storageOptions.putAll(table.options());
+        TPaimonWriteMode mode = writeMode(handle);
+        Optional<String> fallbackReason = rustWriterFallbackReason(session, table, columns, storageOptions, mode);
+        boolean rust = fallbackReason.isEmpty();
+        sink.setSerializedTable(LEGACY_BE_REJECTION_MARKER);
+        sink.setTableDesc(binding.getTableDescriptor(storageOptions, rust));
+        sink.setCommitMessageVersion(rust ? RUST_COMMIT_VERSION : new CommitMessageSerializer().getVersion());
+        sink.setBackendSelectionReason(fallbackReason.orElse(
+                mode == TPaimonWriteMode.OVERWRITE ? "supported_overwrite" : "supported_append"));
         sink.setHadoopConfig(binding.getHadoopConfig());
-        sink.setColumnNames(outputColumnNames(handle));
-        sink.setBackendType(TPaimonWriteBackendType.JNI);
-        sink.setWriteMode(writeMode(handle));
+        sink.setColumnNames(columns);
+        sink.setBackendType(rust ? TPaimonWriteBackendType.FFI : TPaimonWriteBackendType.JNI);
+        sink.setWriteMode(mode);
         sink.setTransactionId(transaction.getTransactionId());
         sink.setCommitUser(transaction.getCommitUser());
 
         TDataSink dataSink = new TDataSink(TDataSinkType.PAIMON_TABLE_SINK);
         dataSink.setPaimonTableSink(sink);
         return new ConnectorSinkPlan(dataSink);
+    }
+
+    static Optional<String> rustWriterFallbackReason(ConnectorSession session, FileStoreTable table,
+            List<String> columns, Map<String, String> storageOptions, TPaimonWriteMode mode) {
+        if (Boolean.FALSE.equals(session.getProperty(ENABLE_RUST_WRITER, Boolean.class))) {
+            return Optional.of("rust_writer_disabled");
+        }
+        if (mode == TPaimonWriteMode.CHANGELOG) {
+            return Optional.of("changelog_write");
+        }
+        if (charPaddingEnabled(session) && table.schema().fields().stream()
+                .anyMatch(field -> field.type().getTypeRoot() == DataTypeRoot.CHAR)) {
+            return Optional.of("char_padding");
+        }
+        return PaimonRustWriteSupport.unsupportedReason(table, columns, storageOptions);
+    }
+
+    /**
+     * Reads the enable_paimon_write_char_padding session variable (default true), which ConnectorSessionBuilder
+     * passes on with every other session variable: whether a write pads CHAR values with spaces to the column
+     * length, as Spark and Flink do when they write a Paimon table.
+     */
+    static boolean charPaddingEnabled(ConnectorSession session) {
+        Boolean enabled = session.getProperty(ENABLE_CHAR_PADDING, Boolean.class);
+        return enabled == null || enabled;
     }
 
     static void requireBeExecVersion(int version) {
@@ -336,7 +382,7 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
     public ConnectorWriteDistribution getWriteDistribution(ConnectorSession session,
             ConnectorTableHandle connectorHandle) {
         FileStoreTable table = resolveTable((PaimonTableHandle) connectorHandle);
-        ConnectorWriteDistribution fixedBucket = fixedBucketDistribution(table);
+        ConnectorWriteDistribution fixedBucket = fixedBucketDistribution(table, charPaddingEnabled(session));
         if (fixedBucket != null) {
             return fixedBucket;
         }
@@ -354,7 +400,15 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
                 ConnectorWriteDistribution.Mode.EXTERNAL_UNPARTITIONED);
     }
 
-    private ConnectorWriteDistribution fixedBucketDistribution(FileStoreTable table) {
+    /**
+     * Routes each row to the writer that owns its partition and bucket, which BE computes from the row's routing
+     * values. The writer pads the CHAR values of the fields {@link PaimonWriteBinding#charPaddedFields} names before
+     * Paimon computes the partition and the bucket of the row, while BE would hash the unpadded values, and several
+     * writers would write and compact the same bucket. Such a routing field cannot be routed natively: this returns
+     * null, and the table gets the distribution of a table whose routing fields BE cannot hash, a single writer for
+     * a primary-key table. A CHAR field that the writer leaves alone, the table's rowkind.field, is routed natively.
+     */
+    private ConnectorWriteDistribution fixedBucketDistribution(FileStoreTable table, boolean charPadding) {
         if (table.bucketMode() != BucketMode.HASH_FIXED) {
             return null;
         }
@@ -370,10 +424,11 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         }
         List<String> routeColumns = new ArrayList<>();
         Map<String, Integer> routeIndexes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Predicate<String> charPaddedFields = PaimonWriteBinding.charPaddedFields(schema, charPadding);
         List<Integer> partitionIndexes = appendRouteFields(
-                schema.partitionKeys(), fields, routeColumns, routeIndexes);
+                schema.partitionKeys(), fields, routeColumns, routeIndexes, charPaddedFields);
         List<Integer> bucketIndexes = appendRouteFields(
-                schema.bucketKeys(), fields, routeColumns, routeIndexes);
+                schema.bucketKeys(), fields, routeColumns, routeIndexes, charPaddedFields);
         if (partitionIndexes == null || bucketIndexes == null || bucketIndexes.isEmpty()) {
             return null;
         }
@@ -391,12 +446,12 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
 
     private List<Integer> appendRouteFields(List<String> fieldNames,
             Map<String, DataField> fields, List<String> routeColumns,
-            Map<String, Integer> routeIndexes) {
+            Map<String, Integer> routeIndexes, Predicate<String> charPaddedFields) {
         List<Integer> indexes = new ArrayList<>();
         for (String fieldName : fieldNames) {
             DataField field = fields.get(fieldName);
             if (field == null || field.defaultValue() != null
-                    || !supportsNativeRouting(field.type().getTypeRoot())) {
+                    || !supportsNativeRouting(field.type().getTypeRoot(), charPaddedFields.test(field.name()))) {
                 return null;
             }
             Integer index = routeIndexes.get(fieldName);
@@ -410,8 +465,10 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         return indexes;
     }
 
-    private boolean supportsNativeRouting(DataTypeRoot type) {
+    private boolean supportsNativeRouting(DataTypeRoot type, boolean charPadded) {
         switch (type) {
+            case CHAR:
+                return !charPadded;
             case BOOLEAN:
             case TINYINT:
             case SMALLINT:
@@ -419,7 +476,6 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
             case BIGINT:
             case FLOAT:
             case DOUBLE:
-            case CHAR:
             case VARCHAR:
             case BINARY:
             case VARBINARY:

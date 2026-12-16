@@ -90,19 +90,19 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${ukBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${ukBase} VALUES (1, 10)"
+        sql "INSERT INTO ${ukBase} VALUES (1, 10, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 10\"}}'))"
         sql """
             CREATE STREAM ${ukStream}
             ON TABLE ${ukBase}
@@ -112,7 +112,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
             )
         """
         sql "sync"
-        sql "INSERT INTO ${ukBase} VALUES (1, 11)"
+        sql "INSERT INTO ${ukBase} VALUES (1, 11, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 11\"}}'))"
         sql "sync"
         sleep(1200)
 
@@ -131,7 +131,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
 
         // 1.1) Stream hidden columns:
         // - __DORIS_STREAM_CHANGE_TYPE_COL__/__DORIS_STREAM_SEQUENCE_COL__ must be queryable;
-        // - SELECT * should not expose hidden columns or __BEFORE__ columns by default.
+        // - SELECT * should not expose hidden columns or __DORIS_CHANGELOG_BEFORE_<col>__ columns by default.
         def ukMetaRows = sql """
             SELECT id, v1, __DORIS_STREAM_CHANGE_TYPE_COL__, __DORIS_STREAM_SEQUENCE_COL__
             FROM ${ukStream}
@@ -147,13 +147,13 @@ suite("test_min_delta_stream", "nonConcurrent") {
             ORDER BY id, v1
         """
         assertEquals(2, ukAllRows.size())
-        // Base table has 2 visible columns; hidden columns and __BEFORE__v1__ must not be included by default.
-        assertEquals(2, ukAllRows[0].size())
-        assertEquals(2, ukAllRows[1].size())
+        // Base table has 3 visible columns; hidden columns and the __DORIS_CHANGELOG_BEFORE_ columns must not be included by default.
+        assertEquals(3, ukAllRows[0].size())
+        assertEquals(3, ukAllRows[1].size())
 
         sql "SET show_hidden_columns=true"
         def ukDescRows = sql "DESC ${ukStream}"
-        def hasBeforeCol = ukDescRows.any { it[0].toString().startsWith("__BEFORE__") }
+        def hasBeforeCol = ukDescRows.any { it[0].toString().startsWith("__DORIS_CHANGELOG_BEFORE_") }
         def hasChangeTypeCol = ukDescRows.any { it[0].toString().equalsIgnoreCase("__DORIS_STREAM_CHANGE_TYPE_COL__") }
         def hasSequenceCol = ukDescRows.any { it[0].toString().equalsIgnoreCase("__DORIS_STREAM_SEQUENCE_COL__") }
         assertEquals(false, hasBeforeCol)
@@ -165,16 +165,16 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${ukSkipBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
         sql """
@@ -185,7 +185,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "show_initial_rows" = "false"
             )
         """
-        sql "INSERT INTO ${ukSkipBase} VALUES (2, 20)"
+        sql "INSERT INTO ${ukSkipBase} VALUES (2, 20, parse_to_variant('{\"k\": 2, \"d\": {\"row\": \"2 20\"}}'))"
         sql "DELETE FROM ${ukSkipBase} WHERE id = 2"
         sql "sync"
         sleep(1200)
@@ -197,16 +197,16 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${ukReinsertBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
         sql """
@@ -226,13 +226,13 @@ suite("test_min_delta_stream", "nonConcurrent") {
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES ("replication_num" = "1")
         """
-        sql "INSERT INTO ${ukReinsertBase} VALUES (20, 200)"
+        sql "INSERT INTO ${ukReinsertBase} VALUES (20, 200, parse_to_variant('{\"k\": 20, \"d\": {\"row\": \"20 200\"}}'))"
         sql "DELETE FROM ${ukReinsertBase} WHERE id = 20"
         sql "sync"
         sql "INSERT INTO ${ukReinsertTarget} SELECT id, v1 FROM ${ukReinsertStream}"
         assertEquals(0, sql("SELECT id, v1 FROM ${ukReinsertStream}").size())
 
-        sql "INSERT INTO ${ukReinsertBase} VALUES (20, 201)"
+        sql "INSERT INTO ${ukReinsertBase} VALUES (20, 201, parse_to_variant('{\"k\": 20, \"d\": {\"row\": \"20 201\"}}'))"
         sql "sync"
 
         def ukReinsertRows = sql """
@@ -249,19 +249,19 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${ukMultiBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${ukMultiBase} VALUES (3, 30)"
+        sql "INSERT INTO ${ukMultiBase} VALUES (3, 30, parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 30\"}}'))"
         sql """
             CREATE STREAM ${ukMultiStream}
             ON TABLE ${ukMultiBase}
@@ -270,8 +270,8 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "show_initial_rows" = "false"
             )
         """
-        sql "INSERT INTO ${ukMultiBase} VALUES (3, 31)"
-        sql "INSERT INTO ${ukMultiBase} VALUES (3, 32)"
+        sql "INSERT INTO ${ukMultiBase} VALUES (3, 31, parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 31\"}}'))"
+        sql "INSERT INTO ${ukMultiBase} VALUES (3, 32, parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 32\"}}'))"
         sql "sync"
         sleep(1200)
 
@@ -292,19 +292,19 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${ukDeleteBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${ukDeleteBase} VALUES (4, 40)"
+        sql "INSERT INTO ${ukDeleteBase} VALUES (4, 40, parse_to_variant('{\"k\": 4, \"d\": {\"row\": \"4 40\"}}'))"
         sql """
             CREATE STREAM ${ukDeleteStream}
             ON TABLE ${ukDeleteBase}
@@ -333,20 +333,20 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${ukCrossRowsetBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
         // Seed old value for key=1 before stream starts.
-        sql "INSERT INTO ${ukCrossRowsetBase} VALUES (1, 10)"
+        sql "INSERT INTO ${ukCrossRowsetBase} VALUES (1, 10, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 10\"}}'))"
         sql """
             CREATE STREAM ${ukCrossRowsetStream}
             ON TABLE ${ukCrossRowsetBase}
@@ -356,9 +356,9 @@ suite("test_min_delta_stream", "nonConcurrent") {
             )
         """
         // rowset-1
-        sql "INSERT INTO ${ukCrossRowsetBase} VALUES (1, 11), (2, 30)"
+        sql "INSERT INTO ${ukCrossRowsetBase} VALUES (1, 11, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 11\"}}')), (2, 30, parse_to_variant('{\"k\": 2, \"d\": {\"row\": \"2 30\"}}'))"
         // rowset-2
-        sql "INSERT INTO ${ukCrossRowsetBase} VALUES (1, 12)"
+        sql "INSERT INTO ${ukCrossRowsetBase} VALUES (1, 12, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 12\"}}'))"
         sql "sync"
         sleep(1200)
 
@@ -399,24 +399,24 @@ suite("test_min_delta_stream", "nonConcurrent") {
         """
         assertTrue(ukCrossRowsetSequenceRows.every { it[3] != null })
 
-        // 6) Same key across blocks: set batch_size=1 to force binlog rows of the same key into multiple blocks.
+        // 6) Same key across blocks: set batch_size=1 to force changelog rows of the same key into multiple blocks.
         // Expect only "first BEFORE image + last AFTER image" to be emitted.
         sql """
             CREATE TABLE ${ukCrossBlockBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 70)"
+        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 70, parse_to_variant('{\"k\": 7, \"d\": {\"row\": \"7 70\"}}'))"
         sql """
             CREATE STREAM ${ukCrossBlockStream}
             ON TABLE ${ukCrossBlockBase}
@@ -425,9 +425,9 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "show_initial_rows" = "false"
             )
         """
-        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 71)"
-        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 72)"
-        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 73)"
+        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 71, parse_to_variant('{\"k\": 7, \"d\": {\"row\": \"7 71\"}}'))"
+        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 72, parse_to_variant('{\"k\": 7, \"d\": {\"row\": \"7 72\"}}'))"
+        sql "INSERT INTO ${ukCrossBlockBase} VALUES (7, 73, parse_to_variant('{\"k\": 7, \"d\": {\"row\": \"7 73\"}}'))"
         sql "sync"
         sleep(1200)
 
@@ -449,19 +449,19 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${ukPendingBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${ukPendingBase} VALUES (8, 80), (9, 90)"
+        sql "INSERT INTO ${ukPendingBase} VALUES (8, 80, parse_to_variant('{\"k\": 8, \"d\": {\"row\": \"8 80\"}}')), (9, 90, parse_to_variant('{\"k\": 9, \"d\": {\"row\": \"9 90\"}}'))"
         sql """
             CREATE STREAM ${ukPendingStream}
             ON TABLE ${ukPendingBase}
@@ -470,8 +470,8 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "show_initial_rows" = "false"
             )
         """
-        sql "INSERT INTO ${ukPendingBase} VALUES (8, 81)"
-        sql "INSERT INTO ${ukPendingBase} VALUES (9, 91)"
+        sql "INSERT INTO ${ukPendingBase} VALUES (8, 81, parse_to_variant('{\"k\": 8, \"d\": {\"row\": \"8 81\"}}'))"
+        sql "INSERT INTO ${ukPendingBase} VALUES (9, 91, parse_to_variant('{\"k\": 9, \"d\": {\"row\": \"9 91\"}}'))"
         sql "sync"
         sleep(1200)
 
@@ -494,23 +494,23 @@ suite("test_min_delta_stream", "nonConcurrent") {
         assertEquals("91", ukPendingRows[3][1].toString())
         assertEquals("UPDATE_AFTER", ukPendingRows[3][2].toString())
 
-        // 8) UPDATE then DELETE: min_delta result is DELETE, and value columns should use __BEFORE__ (pre-delete snapshot).
+        // 8) UPDATE then DELETE: min_delta result is DELETE, and value columns should use __DORIS_CHANGELOG_BEFORE_<col>__ (pre-delete snapshot).
         sql """
             CREATE TABLE ${ukDeleteBeforeBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${ukDeleteBeforeBase} VALUES (10, 100)"
+        sql "INSERT INTO ${ukDeleteBeforeBase} VALUES (10, 100, parse_to_variant('{\"k\": 10, \"d\": {\"row\": \"10 100\"}}'))"
         sql """
             CREATE STREAM ${ukDeleteBeforeStream}
             ON TABLE ${ukDeleteBeforeBase}
@@ -519,7 +519,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "show_initial_rows" = "false"
             )
         """
-        sql "INSERT INTO ${ukDeleteBeforeBase} VALUES (10, 101)"
+        sql "INSERT INTO ${ukDeleteBeforeBase} VALUES (10, 101, parse_to_variant('{\"k\": 10, \"d\": {\"row\": \"10 101\"}}'))"
         sql "DELETE FROM ${ukDeleteBeforeBase} WHERE id = 10"
         sql "sync"
         sleep(1200)
@@ -541,23 +541,24 @@ suite("test_min_delta_stream", "nonConcurrent") {
             CREATE TABLE ${ukShowInitialBase} (
                 id BIGINT,
                 v1 INT,
-                v2 VARCHAR(16)
+                v2 VARCHAR(16),
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
         sql """
             CREATE TABLE ${ukShowInitialTarget} (
                 id BIGINT,
                 v1 INT,
-                v2 VARCHAR(16)
+                v2 VARCHAR(16),
+                jv VARIANT NULL
             ) ENGINE=OLAP
             DUPLICATE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -565,7 +566,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "replication_num" = "1"
             )
         """
-        sql "INSERT INTO ${ukShowInitialBase} VALUES (1, 11, 'a2'), (2, 11, 'a2'), (3, 11, 'a2')"
+        sql "INSERT INTO ${ukShowInitialBase} VALUES (1, 11, 'a2', parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 11 a2\"}}')), (2, 11, 'a2', parse_to_variant('{\"k\": 2, \"d\": {\"row\": \"2 11 a2\"}}')), (3, 11, 'a2', parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 11 a2\"}}'))"
         sql """
             CREATE STREAM ${ukShowInitialStream}
             ON TABLE ${ukShowInitialBase}
@@ -574,7 +575,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "show_initial_rows" = "true"
             )
         """
-        sql "INSERT INTO ${ukShowInitialBase} VALUES (4, 11, 'a2')"
+        sql "INSERT INTO ${ukShowInitialBase} VALUES (4, 11, 'a2', parse_to_variant('{\"k\": 4, \"d\": {\"row\": \"4 11 a2\"}}'))"
         sql "DELETE FROM ${ukShowInitialBase} WHERE id = 2"
         sql "sync"
         sleep(1200)
@@ -621,19 +622,19 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${paperBase} (
                 id BIGINT,
-                name VARCHAR(32)
+                name VARCHAR(32),
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${paperBase} VALUES (1, 'Jeff'), (2, 'Donny')"
+        sql "INSERT INTO ${paperBase} VALUES (1, 'Jeff', parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 Jeff\"}}')), (2, 'Donny', parse_to_variant('{\"k\": 2, \"d\": {\"row\": \"2 Donny\"}}'))"
         sql """
             CREATE STREAM ${paperStream}
             ON TABLE ${paperBase}
@@ -643,12 +644,12 @@ suite("test_min_delta_stream", "nonConcurrent") {
             )
         """
 
-        sql "INSERT INTO ${paperBase} VALUES (3, 'Walter')"
-        sql "INSERT INTO ${paperBase} VALUES (1, 'Jeffrey')"
-        sql "INSERT INTO ${paperBase} VALUES (4, 'Maud')"
-        sql "INSERT INTO ${paperBase} VALUES (4, 'Maude')"
+        sql "INSERT INTO ${paperBase} VALUES (3, 'Walter', parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 Walter\"}}'))"
+        sql "INSERT INTO ${paperBase} VALUES (1, 'Jeffrey', parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 Jeffrey\"}}'))"
+        sql "INSERT INTO ${paperBase} VALUES (4, 'Maud', parse_to_variant('{\"k\": 4, \"d\": {\"row\": \"4 Maud\"}}'))"
+        sql "INSERT INTO ${paperBase} VALUES (4, 'Maude', parse_to_variant('{\"k\": 4, \"d\": {\"row\": \"4 Maude\"}}'))"
         sql "DELETE FROM ${paperBase} WHERE id = 2"
-        sql "INSERT INTO ${paperBase} VALUES (5, 'Uli')"
+        sql "INSERT INTO ${paperBase} VALUES (5, 'Uli', parse_to_variant('{\"k\": 5, \"d\": {\"row\": \"5 Uli\"}}'))"
         sql "DELETE FROM ${paperBase} WHERE id = 5"
         sql "sync"
 
@@ -686,19 +687,19 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${cteReuseBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${cteReuseBase} VALUES (1, 10), (2, 20)"
+        sql "INSERT INTO ${cteReuseBase} VALUES (1, 10, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 10\"}}')), (2, 20, parse_to_variant('{\"k\": 2, \"d\": {\"row\": \"2 20\"}}'))"
         sql """
             CREATE STREAM ${cteReuseStream}
             ON TABLE ${cteReuseBase}
@@ -707,9 +708,9 @@ suite("test_min_delta_stream", "nonConcurrent") {
                 "show_initial_rows" = "false"
             )
         """
-        sql "INSERT INTO ${cteReuseBase} VALUES (1, 11)"
+        sql "INSERT INTO ${cteReuseBase} VALUES (1, 11, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 11\"}}'))"
         sql "DELETE FROM ${cteReuseBase} WHERE id = 2"
-        sql "INSERT INTO ${cteReuseBase} VALUES (3, 30)"
+        sql "INSERT INTO ${cteReuseBase} VALUES (3, 30, parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 30\"}}'))"
         sql "sync"
         sleep(1200)
 
@@ -738,19 +739,19 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${incrBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "true"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "true"
             )
         """
-        sql "INSERT INTO ${incrBase} VALUES (1, 10), (3, 30)"
+        sql "INSERT INTO ${incrBase} VALUES (1, 10, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 10\"}}')), (3, 30, parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 30\"}}'))"
         sql "sync"
 
         sleep(1200)
@@ -758,9 +759,9 @@ suite("test_min_delta_stream", "nonConcurrent") {
         def startTimestamp = incrTimeFormat.format(new Date())
         sleep(1200)
 
-        sql "INSERT INTO ${incrBase} VALUES (2, 20)"
-        sql "INSERT INTO ${incrBase} VALUES (1, 11)"
-        sql "INSERT INTO ${incrBase} VALUES (1, 12)"
+        sql "INSERT INTO ${incrBase} VALUES (2, 20, parse_to_variant('{\"k\": 2, \"d\": {\"row\": \"2 20\"}}'))"
+        sql "INSERT INTO ${incrBase} VALUES (1, 11, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 11\"}}'))"
+        sql "INSERT INTO ${incrBase} VALUES (1, 12, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 12\"}}'))"
         sql "DELETE FROM ${incrBase} WHERE id = 3"
         sql "sync"
 
@@ -769,11 +770,11 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sleep(1200)
 
         def minDeltaRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrBase}@incr('startTimestamp' = '${startTimestamp}',
                 "endTimestamp" = "${endTimestamp}",
                 "incrementType" =  "MIN_DELTA")
-            ORDER BY id, __DORIS_BINLOG_OP__, v1
+            ORDER BY id, __DORIS_CHANGELOG_OP__, v1
         """
         assertEquals(4, minDeltaRows.size())
         assertEquals("1", minDeltaRows[0][0].toString())
@@ -790,11 +791,11 @@ suite("test_min_delta_stream", "nonConcurrent") {
         assertEquals("1", minDeltaRows[3][2].toString())
 
         def appendOnlyRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrBase}@incr('startTimestamp' = '${startTimestamp}',
                 "endTimestamp" = "${endTimestamp}",
                 "incrementType" =  "APPEND_ONLY")
-            ORDER BY id, __DORIS_BINLOG_OP__, v1
+            ORDER BY id, __DORIS_CHANGELOG_OP__, v1
         """
         assertEquals(1, appendOnlyRows.size())
         assertEquals("2", appendOnlyRows[0][0].toString())
@@ -802,11 +803,11 @@ suite("test_min_delta_stream", "nonConcurrent") {
         assertEquals("0", appendOnlyRows[0][2].toString())
 
         def detailWithRangeRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrBase}@incr('startTimestamp' = '${startTimestamp}',
                 "endTimestamp" = "${endTimestamp}",
                 "incrementType" =  "DETAIL")
-            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
         assertEquals(6, detailWithRangeRows.size())
         assertEquals("2", detailWithRangeRows[0][0].toString())
@@ -829,17 +830,17 @@ suite("test_min_delta_stream", "nonConcurrent") {
         assertEquals("1", detailWithRangeRows[5][2].toString())
 
         def detailWithStartRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrBase}@incr('startTimestamp' = '${startTimestamp}',
                 "incrementType" =  "DETAIL")
-            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
         assertEquals(detailWithRangeRows, detailWithStartRows)
 
         def minDeltaDefaultRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrBase}@incr("incrementType" =  "MIN_DELTA")
-            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
         assertEquals(2, minDeltaDefaultRows.size())
         assertEquals("2", minDeltaDefaultRows[0][0].toString())
@@ -850,9 +851,9 @@ suite("test_min_delta_stream", "nonConcurrent") {
         assertEquals("0", minDeltaDefaultRows[1][2].toString())
 
         def emptyIncrRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrBase}@incr()
-            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
         assertEquals(minDeltaDefaultRows, emptyIncrRows)
 
@@ -860,30 +861,30 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${incrDupBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             DUPLICATE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW"
+                "changelog.enable" = "true"
             )
         """
-        sql "INSERT INTO ${incrDupBase} VALUES (1, 10), (2, 20)"
+        sql "INSERT INTO ${incrDupBase} VALUES (1, 10, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 10\"}}')), (2, 20, parse_to_variant('{\"k\": 2, \"d\": {\"row\": \"2 20\"}}'))"
         sql "sync"
         sleep(1200)
         def dupStartTimestamp = incrTimeFormat.format(new Date())
         sleep(1200)
-        sql "INSERT INTO ${incrDupBase} VALUES (3, 30)"
+        sql "INSERT INTO ${incrDupBase} VALUES (3, 30, parse_to_variant('{\"k\": 3, \"d\": {\"row\": \"3 30\"}}'))"
         sql "sync"
         sleep(1200)
 
         def dupDetailRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrDupBase}@incr('startTimestamp' = '${dupStartTimestamp}',
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
         assertEquals(1, dupDetailRows.size())
         assertEquals("3", dupDetailRows[0][0].toString())
@@ -891,7 +892,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
         assertEquals("0", dupDetailRows[0][2].toString())
 
         def dupMinDeltaRows =  sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrDupBase}@incr('startTimestamp' = '${dupStartTimestamp}',
                 "incrementType" = "MIN_DELTA")
         """
@@ -903,32 +904,32 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql """
             CREATE TABLE ${incrMowNoHistoryBase} (
                 id BIGINT,
-                v1 INT
+                v1 INT,
+                jv VARIANT NULL
             ) ENGINE=OLAP
             UNIQUE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES (
                 "replication_num" = "1",
                 "enable_unique_key_merge_on_write" = "true",
-                "binlog.enable" = "true",
-                "binlog.format" = "ROW",
-                "binlog.need_historical_value" = "false"
+                "changelog.enable" = "true",
+                "changelog.need_historical_value" = "false"
             )
         """
-        sql "INSERT INTO ${incrMowNoHistoryBase} VALUES (1, 10)"
+        sql "INSERT INTO ${incrMowNoHistoryBase} VALUES (1, 10, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 10\"}}'))"
         sql "sync"
         sleep(1200)
         def mowNoHistoryStartTimestamp = incrTimeFormat.format(new Date())
         sleep(1200)
-        sql "INSERT INTO ${incrMowNoHistoryBase} VALUES (1, 11)"
+        sql "INSERT INTO ${incrMowNoHistoryBase} VALUES (1, 11, parse_to_variant('{\"k\": 1, \"d\": {\"row\": \"1 11\"}}'))"
         sql "sync"
         sleep(1200)
 
         def mowNoHistoryDetailRows = sql """
-            SELECT id, v1, __DORIS_BINLOG_OP__
+            SELECT id, v1, __DORIS_CHANGELOG_OP__
             FROM ${incrMowNoHistoryBase}@incr('startTimestamp' = '${mowNoHistoryStartTimestamp}',
                 "incrementType" = "DETAIL")
-            ORDER BY __DORIS_BINLOG_TSO__, __DORIS_BINLOG_LSN__
+            ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
         assertEquals(1, mowNoHistoryDetailRows.size())
         assertEquals("1", mowNoHistoryDetailRows[0][0].toString())
@@ -937,11 +938,11 @@ suite("test_min_delta_stream", "nonConcurrent") {
 
         test {
             sql """
-                SELECT id, v1, __DORIS_BINLOG_OP__
+                SELECT id, v1, __DORIS_CHANGELOG_OP__
                 FROM ${incrMowNoHistoryBase}@incr('startTimestamp' = '${mowNoHistoryStartTimestamp}',
                     "incrementType" = "MIN_DELTA")
             """
-            exception "MIN_DELTA INCR query requires base table to enable binlog.need_historical_value=true"
+            exception "MIN_DELTA INCR query requires base table to enable changelog.need_historical_value=true"
         }
     } finally {
         sql "DROP DATABASE IF EXISTS test_min_delta_stream_db"

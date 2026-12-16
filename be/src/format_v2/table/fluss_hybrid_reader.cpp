@@ -31,7 +31,7 @@
 namespace doris::format::fluss {
 namespace {
 
-// This reader's own profile lines, all under the shared TableReader layer. A side's timer is the
+// This reader's own profile lines, all under the shared NativeTableReader layer. A side's timer is the
 // display parent of everything belonging to that side, so a profile reader sees which half of the
 // scan the time went to before seeing anything finer.
 constexpr const char* METRIC_LOG_READ_TIME = "FlussLogReadTime";
@@ -64,7 +64,7 @@ bool FlussHybridReader::is_lake_range(const TFileRangeDesc& range) {
 }
 
 Status FlussHybridReader::init(format::TableReadOptions&& options) {
-    return format::TableReader::init(std::move(options));
+    return format::TableReaderRuntime::init(std::move(options));
 }
 
 Status FlussHybridReader::prepare_split(const format::SplitReadOptions& options) {
@@ -81,8 +81,13 @@ Status FlussHybridReader::prepare_split(const format::SplitReadOptions& options)
     return _current_split_reader->prepare_split(options);
 }
 
-Status FlussHybridReader::refresh_conjuncts(VExprContextSPtrs conjuncts) {
-    RETURN_IF_ERROR(format::TableReader::refresh_conjuncts(std::move(conjuncts)));
+Status FlussHybridReader::refresh_conjuncts(
+        VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
+        bool all_runtime_filters_applied,
+        std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
+    RETURN_IF_ERROR(format::TableReaderRuntime::refresh_conjuncts(
+            std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
+            predicate_snapshot));
     if (_current_split_reader == nullptr) {
         return Status::OK();
     }
@@ -94,7 +99,9 @@ Status FlussHybridReader::refresh_conjuncts(VExprContextSPtrs conjuncts) {
     RETURN_IF_ERROR(_clone_conjuncts(&child_conjuncts));
     // The hybrid wrapper owns no physical reader; forward a clone so the active child, rather than
     // only the wrapper snapshot, observes late predicates for the remainder of this split.
-    return _current_split_reader->refresh_conjuncts(std::move(child_conjuncts));
+    return _current_split_reader->refresh_conjuncts(
+            std::move(child_conjuncts), condition_cache_digest, all_runtime_filters_applied,
+            std::move(predicate_snapshot));
 }
 
 Status FlussHybridReader::get_block(Block* block, bool* eos) {
@@ -114,9 +121,9 @@ bool FlussHybridReader::current_split_pruned() const {
     return _current_split_reader->current_split_pruned();
 }
 
-bool FlussHybridReader::current_split_uses_metadata_count() const {
+bool FlussHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status FlussHybridReader::abort_split() {
@@ -150,7 +157,7 @@ Status FlussHybridReader::close() {
 }
 
 void FlussHybridReader::set_batch_size(size_t batch_size) {
-    format::TableReader::set_batch_size(batch_size);
+    format::TableReaderRuntime::set_batch_size(batch_size);
     if (_log_reader != nullptr) {
         _log_reader->set_batch_size(_batch_size);
     }
@@ -264,7 +271,7 @@ FlussHybridReader::RangeTypeMetrics* FlussHybridReader::_count_range_of_type(
     return &it->second;
 }
 
-Status FlussHybridReader::_init_child_reader(format::TableReader* reader,
+Status FlussHybridReader::_init_child_reader(format::ITableReader* reader,
                                              format::FileFormat file_format) {
     DORIS_CHECK(reader != nullptr);
     VExprContextSPtrs conjuncts;
@@ -277,10 +284,12 @@ Status FlussHybridReader::_init_child_reader(format::TableReader* reader,
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _scanner_profile,
+            .file_reader_services = _file_reader_services,
             .file_slot_descs = _file_slot_descs,
             .push_down_agg_type = _push_down_agg_type,
             .push_down_count_columns = _push_down_count_columns,
             .condition_cache_digest = _condition_cache_digest,
+            .predicate_snapshot = _predicate_snapshot,
     }));
     // Zero means no adaptive prediction has been produced yet. Preserve the child's normal
     // runtime default until FileScannerV2 supplies the first positive prediction.

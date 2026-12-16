@@ -46,6 +46,7 @@
 #include "runtime/runtime_profile.h"
 #include "testutil/desc_tbl_builder.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
 
 namespace doris::format::text {
 namespace {
@@ -299,9 +300,12 @@ VExprContextSPtr prepared_conjunct(RuntimeState* state, const VExprSPtr& expr) {
 }
 
 class TextV2ReaderTest : public testing::Test {
+protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"text_reader_test"};
+
 public:
     void SetUp() override {
-        _test_dir = std::filesystem::temp_directory_path() / "doris_format_v2_text_reader_test";
+        _test_dir = scoped_temp_dir_.path() / "doris_format_v2_text_reader_test";
         std::filesystem::remove_all(_test_dir);
         std::filesystem::create_directories(_test_dir);
         _file_path = (_test_dir / "reader.text").string();
@@ -342,7 +346,7 @@ TEST_F(TextV2ReaderTest, SchemaUsesSlotTypesAndColumnIdxs) {
 
 // Scenario: FE slot types for Hive text are table target types. CHAR/VARCHAR length is not stored
 // in the text file, so the file schema must expose bounded strings as unbounded STRING. Otherwise
-// TableReader believes the file value already satisfies the table length and skips truncation.
+// NativeTableReader believes the file value already satisfies the table length and skips truncation.
 TEST_F(TextV2ReaderTest, SchemaTreatsCharVarcharSlotsAsUnboundedFileStrings) {
     auto slots = build_char_varchar_slots(&_pool);
     auto reader = create_reader(_file_path, &_params, slots, &_state, &_profile);
@@ -408,9 +412,9 @@ TEST_F(TextV2ReaderTest, ProfileCountersTrackReadParseDeserializeAndFilter) {
 
     EXPECT_NE(_profile.get_counter("OpenFileTime"), nullptr);
     EXPECT_NE(_profile.get_counter("CreateLineReaderTime"), nullptr);
-    EXPECT_NE(_profile.get_counter("ReadLineTime"), nullptr);
-    EXPECT_NE(_profile.get_counter("SplitLineTime"), nullptr);
-    EXPECT_NE(_profile.get_counter("DeserializeTime"), nullptr);
+    EXPECT_NE(_profile.get_counter("SampledReadLineTime"), nullptr);
+    EXPECT_NE(_profile.get_counter("SampledSplitLineTime"), nullptr);
+    EXPECT_NE(_profile.get_counter("SampledDeserializeTime"), nullptr);
     EXPECT_NE(_profile.get_counter("ConjunctFilterTime"), nullptr);
     EXPECT_NE(_profile.get_counter("DeleteConjunctFilterTime"), nullptr);
     EXPECT_EQ(counter_value(&_profile, "RawLinesRead"), 3);
@@ -422,6 +426,32 @@ TEST_F(TextV2ReaderTest, ProfileCountersTrackReadParseDeserializeAndFilter) {
     EXPECT_EQ(counter_value(&_profile, "EmptyLinesRead"), 1);
     EXPECT_EQ(counter_value(&_profile, "SkippedLines"), 0);
     EXPECT_EQ(counter_value(&_profile, "CellsDeserialized"), 6);
+}
+
+TEST_F(TextV2ReaderTest, HonorsBatchSizeAcrossEmptyAndFilteredBlocks) {
+    auto reader = create_reader(_file_path, &_params, _slots, &_state, &_profile);
+    reader->set_batch_size(1);
+    auto request = std::make_shared<FileScanRequest>();
+    request->local_positions.emplace(LocalColumnId(0), LocalIndex(0));
+    request->conjuncts = {
+            prepared_conjunct(&_state, std::make_shared<NullableIntGreaterThanExpr>(0, 1))};
+    ASSERT_TRUE(reader->open(request).ok());
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    for (int batch = 0; batch < 3; ++batch) {
+        auto block = make_block(schema, {0});
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        EXPECT_EQ(rows, batch == 1 ? 1 : 0);
+        EXPECT_EQ(eof, batch == 2);
+        if (rows == 1) {
+            EXPECT_EQ(nullable_int_at(*block.get_by_position(0).column, 0), 2);
+        }
+    }
+    EXPECT_EQ(counter_value(&_profile, "RawLinesRead"), 2);
+    EXPECT_EQ(counter_value(&_profile, "CellsDeserialized"), 2);
+    EXPECT_EQ(counter_value(&_profile, "DelimitedRowsFilteredByConjunct"), 1);
 }
 
 TEST_F(TextV2ReaderTest, FormatProfilesKeepDistinctCountersInBothInitializationOrders) {
@@ -676,7 +706,7 @@ TEST_F(TextV2ReaderTest, EmptyFileLocalProjectionStillReportsRows) {
     EXPECT_FALSE(eof);
 }
 
-// Scenario: stream load/http_stream text input is not backed by a filesystem. If TableReader fails
+// Scenario: stream load/http_stream text input is not backed by a filesystem. If NativeTableReader fails
 // to preserve the stream load id, the v2 reader should report that directly instead of calling the
 // generic FileFactory path and returning "unsupported file reader type: 2".
 TEST_F(TextV2ReaderTest, StreamInputRequiresLoadIdBeforeOpeningPipe) {
@@ -991,7 +1021,7 @@ TEST_F(TextV2ReaderTest, NonFirstCompressedSplitReturnsError) {
     EXPECT_FALSE(reader->open(request).ok());
 }
 
-// Scenario: FileScanRequest is a TableReader-to-FileReader contract. Unknown TEXT ordinals,
+// Scenario: FileScanRequest is a NativeTableReader-to-FileReader contract. Unknown TEXT ordinals,
 // out-of-range block positions, and sparse block-position maps must fail during reader open.
 TEST_F(TextV2ReaderTest, InvalidScanRequestReturnsError) {
     {

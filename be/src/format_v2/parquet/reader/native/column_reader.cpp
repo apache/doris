@@ -41,6 +41,7 @@
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
+#include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
 #include "format_v2/parquet/reader/native/level_decoder.h"
 #include "io/fs/tracing_file_reader.h"
@@ -60,6 +61,16 @@ ParquetTimeUnit parquet_time_unit(const tparquet::TimeUnit& unit) {
         return ParquetTimeUnit::NANOS;
     }
     return ParquetTimeUnit::UNKNOWN;
+}
+
+bool is_identity_numeric(const ParquetDecodeContext& context, PrimitiveType target) {
+    if (context.logical_type != ParquetLogicalType::NONE || context.dictionary_index_only) {
+        return false;
+    }
+    return (target == TYPE_INT && context.physical_type == ParquetPhysicalType::INT32) ||
+           (target == TYPE_BIGINT && context.physical_type == ParquetPhysicalType::INT64) ||
+           (target == TYPE_FLOAT && context.physical_type == ParquetPhysicalType::FLOAT) ||
+           (target == TYPE_DOUBLE && context.physical_type == ParquetPhysicalType::DOUBLE);
 }
 
 template <typename T>
@@ -82,6 +93,11 @@ bool release_filter_if_oversized(IColumn::Filter* values, size_t max_retained_by
 }
 
 size_t retained_set_bytes(const std::unordered_set<size_t>& values) {
+    // libstdc++ reports one inline bucket for a never-allocated set. Counting it can make an
+    // otherwise in-budget live decompression buffer look oversized.
+    if (values.empty() && values.bucket_count() <= 1) {
+        return 0;
+    }
     return values.bucket_count() * sizeof(void*) + values.size() * sizeof(size_t);
 }
 
@@ -212,8 +228,7 @@ Status validate_physical_annotation(const NativeFieldSchema& field) {
                            "FLOAT16");
         }
         if (logical.__isset.GEOMETRY || logical.__isset.GEOGRAPHY) {
-            // Geospatial WKB has no Doris logical mapping here; keep its BYTE_ARRAY payload raw so
-            // reader validation preserves the physical fallback chosen by native schema inference.
+            // Both typed spatial scans and Hive's raw-byte view use the same physical carrier.
             return require(field.physical_type == tparquet::Type::BYTE_ARRAY, "geospatial");
         }
         if (logical.__isset.UNKNOWN) {
@@ -556,170 +571,160 @@ static Status fill_array_offset(NativeFieldSchema* field, ColumnArray::Offsets64
     return Status::OK();
 }
 
-Status ColumnReader::create(io::FileReaderSPtr file, NativeFieldSchema* field,
-                            const tparquet::RowGroup& row_group, const RowRanges& row_ranges,
-                            const cctz::time_zone* ctz, io::IOContext* io_ctx,
-                            std::unique_ptr<ColumnReader>& reader, size_t max_buf_size,
-                            const std::unordered_map<int, tparquet::OffsetIndex>& col_offsets,
-                            RuntimeState* state, bool in_collection,
-                            const std::set<uint64_t>& column_ids,
-                            const std::set<uint64_t>& filter_column_ids,
-                            const std::string& page_cache_file_key,
-                            const ParquetReaderCompat& compat, bool enable_strict_mode,
-                            std::optional<const cctz::time_zone*> int96_timezone_override) {
-    size_t total_rows = row_group.num_rows;
-    if (field->data_type->get_primitive_type() == TYPE_ARRAY) {
-        std::unique_ptr<ColumnReader> element_reader;
-        RETURN_IF_ERROR(create(file, &field->children[0], row_group, row_ranges, ctz, io_ctx,
-                               element_reader, max_buf_size, col_offsets, state, true, column_ids,
-                               filter_column_ids, page_cache_file_key, compat, enable_strict_mode,
-                               int96_timezone_override));
-        auto array_reader = ArrayColumnReader::create_unique(row_ranges, total_rows, ctz, io_ctx);
-        element_reader->set_column_in_nested();
-        RETURN_IF_ERROR(array_reader->init(std::move(element_reader), field));
-        array_reader->_filter_column_ids = filter_column_ids;
-        reader.reset(array_reader.release());
-    } else if (field->data_type->get_primitive_type() == TYPE_MAP) {
-        std::unique_ptr<ColumnReader> key_reader;
-        std::unique_ptr<ColumnReader> value_reader;
+Status ColumnReader::create(const ColumnReaderCreateContext& context, NativeFieldSchema* field,
+                            bool in_collection, std::unique_ptr<ColumnReader>& reader) {
+    switch (field->data_type->get_primitive_type()) {
+    case TYPE_ARRAY:
+        RETURN_IF_ERROR(_create_array_reader(context, field, reader));
+        break;
+    case TYPE_MAP:
+        RETURN_IF_ERROR(_create_map_reader(context, field, reader));
+        break;
+    case TYPE_STRUCT:
+        RETURN_IF_ERROR(_create_struct_reader(context, field, in_collection, reader));
+        break;
+    default:
+        RETURN_IF_ERROR(_create_scalar_reader(context, field, in_collection, reader));
+    }
+    reader->_filter_column_ids = context.filter_column_ids;
+    return Status::OK();
+}
 
-        if (column_ids.empty() ||
-            column_ids.find(field->children[0].get_column_id()) != column_ids.end()) {
-            // Create key reader
-            RETURN_IF_ERROR(create(file, &field->children[0], row_group, row_ranges, ctz, io_ctx,
-                                   key_reader, max_buf_size, col_offsets, state, true, column_ids,
-                                   filter_column_ids, page_cache_file_key, compat,
-                                   enable_strict_mode, int96_timezone_override));
-        } else {
-            auto skip_reader = std::make_unique<SkipReadingReader>(row_ranges, total_rows, ctz,
-                                                                   io_ctx, &field->children[0]);
-            key_reader = std::move(skip_reader);
-        }
+Status ColumnReader::_create_array_reader(const ColumnReaderCreateContext& context,
+                                          NativeFieldSchema* field,
+                                          std::unique_ptr<ColumnReader>& reader) {
+    const auto& row_ranges = context.row_ranges;
+    size_t total_rows = context.row_group.num_rows;
+    const auto* ctz = context.options.timezone;
+    auto* io_ctx = context.io_ctx;
+    std::unique_ptr<ColumnReader> element_reader;
+    RETURN_IF_ERROR(create(context, &field->children[0], true, element_reader));
+    auto array_reader = ArrayColumnReader::create_unique(row_ranges, total_rows, ctz, io_ctx);
+    element_reader->set_column_in_nested();
+    RETURN_IF_ERROR(array_reader->init(std::move(element_reader), field));
+    reader = std::move(array_reader);
+    return Status::OK();
+}
 
-        if (column_ids.empty() ||
-            column_ids.find(field->children[1].get_column_id()) != column_ids.end()) {
-            // Create value reader
-            RETURN_IF_ERROR(create(file, &field->children[1], row_group, row_ranges, ctz, io_ctx,
-                                   value_reader, max_buf_size, col_offsets, state, true, column_ids,
-                                   filter_column_ids, page_cache_file_key, compat,
-                                   enable_strict_mode, int96_timezone_override));
-        } else {
-            auto skip_reader = std::make_unique<SkipReadingReader>(row_ranges, total_rows, ctz,
-                                                                   io_ctx, &field->children[1]);
-            value_reader = std::move(skip_reader);
-        }
-
-        auto map_reader = MapColumnReader::create_unique(row_ranges, total_rows, ctz, io_ctx);
-        key_reader->set_column_in_nested();
-        value_reader->set_column_in_nested();
-        RETURN_IF_ERROR(map_reader->init(std::move(key_reader), std::move(value_reader), field));
-        map_reader->_filter_column_ids = filter_column_ids;
-        reader.reset(map_reader.release());
-    } else if (field->data_type->get_primitive_type() == TYPE_STRUCT) {
-        std::unordered_map<std::string, std::unique_ptr<ColumnReader>> child_readers;
-        child_readers.reserve(field->children.size());
-        int non_skip_reader_idx = -1;
-        for (int i = 0; i < field->children.size(); ++i) {
-            auto& child = field->children[i];
-            std::unique_ptr<ColumnReader> child_reader;
-            if (column_ids.empty() || column_ids.find(child.get_column_id()) != column_ids.end()) {
-                RETURN_IF_ERROR(create(file, &child, row_group, row_ranges, ctz, io_ctx,
-                                       child_reader, max_buf_size, col_offsets, state,
-                                       in_collection, column_ids, filter_column_ids,
-                                       page_cache_file_key, compat, enable_strict_mode,
-                                       int96_timezone_override));
-                child_readers[child.name] = std::move(child_reader);
-                // Record the first non-SkippingReader
-                if (non_skip_reader_idx == -1) {
-                    non_skip_reader_idx = i;
-                }
-            } else {
-                auto skip_reader = std::make_unique<SkipReadingReader>(row_ranges, total_rows, ctz,
-                                                                       io_ctx, &child);
-                skip_reader->_filter_column_ids = filter_column_ids;
-                child_readers[child.name] = std::move(skip_reader);
-            }
-            child_readers[child.name]->set_column_in_nested();
-        }
-        // If all children are SkipReadingReader, force the first child to call create
-        if (non_skip_reader_idx == -1) {
-            std::unique_ptr<ColumnReader> child_reader;
-            RETURN_IF_ERROR(create(file, &field->children[0], row_group, row_ranges, ctz, io_ctx,
-                                   child_reader, max_buf_size, col_offsets, state, in_collection,
-                                   column_ids, filter_column_ids, page_cache_file_key, compat,
-                                   enable_strict_mode, int96_timezone_override));
-            child_reader->set_column_in_nested();
-            child_readers[field->children[0].name] = std::move(child_reader);
-        }
-        auto struct_reader = StructColumnReader::create_unique(row_ranges, total_rows, ctz, io_ctx);
-        RETURN_IF_ERROR(struct_reader->init(std::move(child_readers), field));
-        struct_reader->_filter_column_ids = filter_column_ids;
-        reader.reset(struct_reader.release());
+Status ColumnReader::_create_map_reader(const ColumnReaderCreateContext& context,
+                                        NativeFieldSchema* field,
+                                        std::unique_ptr<ColumnReader>& reader) {
+    const auto& row_ranges = context.row_ranges;
+    size_t total_rows = context.row_group.num_rows;
+    const auto* ctz = context.options.timezone;
+    auto* io_ctx = context.io_ctx;
+    const auto& column_ids = context.column_ids;
+    std::unique_ptr<ColumnReader> key_reader;
+    std::unique_ptr<ColumnReader> value_reader;
+    if (column_ids.empty() || column_ids.contains(field->children[0].get_column_id())) {
+        RETURN_IF_ERROR(create(context, &field->children[0], true, key_reader));
     } else {
-        auto physical_index = field->physical_column_index;
-        if (physical_index < 0 || static_cast<size_t>(physical_index) >= row_group.columns.size()) {
-            // Keep the leaf-to-chunk invariant checked at this consumer too because unit callers
-            // can construct a reader without going through NativeParquetMetadata::init_schema().
-            return Status::Corruption("Parquet physical column index {} is out of range {}",
-                                      physical_index, row_group.columns.size());
-        }
-        const auto offset_it = col_offsets.find(physical_index);
-        const tparquet::OffsetIndex* offset_index =
-                offset_it != col_offsets.end() ? &offset_it->second : nullptr;
+        key_reader = std::make_unique<SkipReadingReader>(row_ranges, total_rows, ctz, io_ctx,
+                                                         &field->children[0]);
+    }
+    if (column_ids.empty() || column_ids.contains(field->children[1].get_column_id())) {
+        RETURN_IF_ERROR(create(context, &field->children[1], true, value_reader));
+    } else {
+        value_reader = std::make_unique<SkipReadingReader>(row_ranges, total_rows, ctz, io_ctx,
+                                                           &field->children[1]);
+    }
+    auto map_reader = MapColumnReader::create_unique(row_ranges, total_rows, ctz, io_ctx);
+    key_reader->set_column_in_nested();
+    value_reader->set_column_in_nested();
+    RETURN_IF_ERROR(map_reader->init(std::move(key_reader), std::move(value_reader), field));
+    reader = std::move(map_reader);
+    return Status::OK();
+}
 
-        const tparquet::ColumnChunk& chunk = row_group.columns[physical_index];
-        if (!chunk.__isset.meta_data) {
-            return Status::Corruption("Parquet physical column {} has no chunk metadata",
-                                      physical_index);
-        }
-        // INT96 has no logical timezone annotation. An engaged override, including nullptr,
-        // carries the explicit catalog decision; callers that omit it retain the legacy session
-        // timezone behavior used by the V1/native reader path.
-        const cctz::time_zone* scalar_timezone =
-                field->physical_type == tparquet::Type::INT96 && int96_timezone_override.has_value()
-                        ? *int96_timezone_override
-                        : ctz;
-        if (in_collection) {
-            if (offset_index == nullptr) {
-                auto scalar_reader = ScalarColumnReader<true, false>::create_unique(
-                        row_ranges, total_rows, chunk, offset_index, scalar_timezone, io_ctx);
-
-                RETURN_IF_ERROR(scalar_reader->init(file, field, max_buf_size, state,
-                                                    page_cache_file_key, compat,
-                                                    enable_strict_mode));
-                scalar_reader->_filter_column_ids = filter_column_ids;
-                reader.reset(scalar_reader.release());
-            } else {
-                auto scalar_reader = ScalarColumnReader<true, true>::create_unique(
-                        row_ranges, total_rows, chunk, offset_index, scalar_timezone, io_ctx);
-
-                RETURN_IF_ERROR(scalar_reader->init(file, field, max_buf_size, state,
-                                                    page_cache_file_key, compat,
-                                                    enable_strict_mode));
-                scalar_reader->_filter_column_ids = filter_column_ids;
-                reader.reset(scalar_reader.release());
-            }
+Status ColumnReader::_create_struct_reader(const ColumnReaderCreateContext& context,
+                                           NativeFieldSchema* field, bool in_collection,
+                                           std::unique_ptr<ColumnReader>& reader) {
+    const auto& row_ranges = context.row_ranges;
+    size_t total_rows = context.row_group.num_rows;
+    const auto* ctz = context.options.timezone;
+    auto* io_ctx = context.io_ctx;
+    const auto& column_ids = context.column_ids;
+    std::unordered_map<std::string, std::unique_ptr<ColumnReader>> child_readers;
+    child_readers.reserve(field->children.size());
+    bool has_physical_child = false;
+    for (auto& child : field->children) {
+        std::unique_ptr<ColumnReader> child_reader;
+        if (column_ids.empty() || column_ids.contains(child.get_column_id())) {
+            RETURN_IF_ERROR(create(context, &child, in_collection, child_reader));
+            has_physical_child = true;
         } else {
-            if (offset_index == nullptr) {
-                auto scalar_reader = ScalarColumnReader<false, false>::create_unique(
-                        row_ranges, total_rows, chunk, offset_index, scalar_timezone, io_ctx);
-
-                RETURN_IF_ERROR(scalar_reader->init(file, field, max_buf_size, state,
-                                                    page_cache_file_key, compat,
-                                                    enable_strict_mode));
-                scalar_reader->_filter_column_ids = filter_column_ids;
-                reader.reset(scalar_reader.release());
-            } else {
-                auto scalar_reader = ScalarColumnReader<false, true>::create_unique(
-                        row_ranges, total_rows, chunk, offset_index, scalar_timezone, io_ctx);
-
-                RETURN_IF_ERROR(scalar_reader->init(file, field, max_buf_size, state,
-                                                    page_cache_file_key, compat,
-                                                    enable_strict_mode));
-                scalar_reader->_filter_column_ids = filter_column_ids;
-                reader.reset(scalar_reader.release());
-            }
+            child_reader = std::make_unique<SkipReadingReader>(row_ranges, total_rows, ctz, io_ctx,
+                                                               &child);
+            child_reader->_filter_column_ids = context.filter_column_ids;
         }
+        child_reader->set_column_in_nested();
+        child_readers[child.name] = std::move(child_reader);
+    }
+    // Even an entirely synthetic projection needs one physical child's parent levels.
+    if (!has_physical_child) {
+        std::unique_ptr<ColumnReader> child_reader;
+        RETURN_IF_ERROR(create(context, &field->children[0], in_collection, child_reader));
+        child_reader->set_column_in_nested();
+        child_readers[field->children[0].name] = std::move(child_reader);
+    }
+    auto struct_reader = StructColumnReader::create_unique(row_ranges, total_rows, ctz, io_ctx);
+    RETURN_IF_ERROR(struct_reader->init(std::move(child_readers), field));
+    reader = std::move(struct_reader);
+    return Status::OK();
+}
+
+Status ColumnReader::_create_scalar_reader(const ColumnReaderCreateContext& context,
+                                           NativeFieldSchema* field, bool in_collection,
+                                           std::unique_ptr<ColumnReader>& reader) {
+    const auto& row_ranges = context.row_ranges;
+    size_t total_rows = context.row_group.num_rows;
+    const auto* ctz = context.options.timezone;
+    auto* io_ctx = context.io_ctx;
+    const auto& row_group = context.row_group;
+    const auto& options = context.options;
+    auto physical_index = field->physical_column_index;
+    if (physical_index < 0 || static_cast<size_t>(physical_index) >= row_group.columns.size()) {
+        // Keep the leaf-to-chunk invariant checked at this consumer too because unit callers
+        // can construct a reader without going through NativeParquetMetadata::init_schema().
+        return Status::Corruption("Parquet physical column index {} is out of range {}",
+                                  physical_index, row_group.columns.size());
+    }
+    const auto offset_it = context.col_offsets.find(physical_index);
+    const tparquet::OffsetIndex* offset_index =
+            offset_it != context.col_offsets.end() ? &offset_it->second : nullptr;
+    const tparquet::ColumnChunk& chunk = row_group.columns[physical_index];
+    if (!chunk.__isset.meta_data) {
+        return Status::Corruption("Parquet physical column {} has no chunk metadata",
+                                  physical_index);
+    }
+    std::shared_ptr<ParquetColumnCrypto> crypto;
+    if (context.file_crypto != nullptr) {
+        RETURN_IF_ERROR(context.file_crypto->column_crypto(chunk, context.row_group_ordinal,
+                                                           physical_index, &crypto));
+    }
+    // INT96 has no logical timezone annotation. An engaged override, including nullptr,
+    // carries the explicit catalog decision; callers that omit it retain the legacy session
+    // timezone behavior used by the V1/native reader path.
+    const cctz::time_zone* scalar_timezone =
+            field->physical_type == tparquet::Type::INT96 &&
+                            options.int96_timezone_override.has_value()
+                    ? *options.int96_timezone_override
+                    : ctz;
+    auto create_scalar = [&]<bool IN_COLLECTION, bool OFFSET_INDEX>() -> Status {
+        auto scalar_reader = ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::create_unique(
+                row_ranges, total_rows, chunk, offset_index, scalar_timezone, io_ctx);
+        RETURN_IF_ERROR(scalar_reader->init(context.file, field, options, std::move(crypto)));
+        reader = std::move(scalar_reader);
+        return Status::OK();
+    };
+    if (in_collection) {
+        RETURN_IF_ERROR((offset_index != nullptr
+                                 ? create_scalar.template operator()<true, true>()
+                                 : create_scalar.template operator()<true, false>()));
+    } else {
+        RETURN_IF_ERROR((offset_index != nullptr
+                                 ? create_scalar.template operator()<false, true>()
+                                 : create_scalar.template operator()<false, false>()));
     }
     return Status::OK();
 }
@@ -730,18 +735,50 @@ void ColumnReader::_generate_read_ranges(RowRange page_row_range, RowRanges* res
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
+Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_get_page_read_ranges(
+        int64_t* right_row, RowRanges* read_ranges, bool reconcile_selected_header) {
+    RETURN_IF_ERROR(_chunk_reader->ensure_first_data_page_parsed());
+    *right_row = _chunk_reader->page_end_row();
+    _generate_read_ranges(RowRange {_current_row_index, *right_row}, read_ranges);
+    // Ordinary output reads can reject a whole indexed page through their runtime filter before
+    // needing its header. Direct predicate paths reconcile before evaluating values.
+    if (!reconcile_selected_header) {
+        return Status::OK();
+    }
+    return _reconcile_page_read_ranges(right_row, read_ranges);
+}
+
+template <bool IN_COLLECTION, bool OFFSET_INDEX>
+Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_reconcile_page_read_ranges(
+        int64_t* right_row, RowRanges* read_ranges) {
+    // Unselected later pages must remain header- and payload-free.
+    if (read_ranges->count() == 0) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(_chunk_reader->parse_page_header());
+    const auto parsed_end = _chunk_reader->page_end_row();
+    if (*right_row != parsed_end) {
+        // Parsing a selected later page can discard its OffsetIndex. Both the selection and the
+        // page-advance decision must use the reconciled bound, or unread values shift into the next page.
+        *right_row = parsed_end;
+        read_ranges->clear();
+        _generate_read_ranges(RowRange {_current_row_index, *right_row}, read_ranges);
+    }
+    return Status::OK();
+}
+
+template <bool IN_COLLECTION, bool OFFSET_INDEX>
 Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
-        io::FileReaderSPtr file, NativeFieldSchema* field, size_t max_buf_size, RuntimeState* state,
-        const std::string& page_cache_file_key, const ParquetReaderCompat& compat,
-        bool enable_strict_mode) {
+        io::FileReaderSPtr file, NativeFieldSchema* field, const ColumnReaderOptions& options,
+        std::shared_ptr<ParquetColumnCrypto> crypto) {
     _field_schema = field;
     auto& chunk_meta = _chunk_meta.meta_data;
     ColumnChunkRange chunk_range;
-    RETURN_IF_ERROR(compute_column_chunk_range(chunk_meta, file->size(), compat.parquet_816_padding,
-                                               &chunk_range));
+    RETURN_IF_ERROR(compute_column_chunk_range(chunk_meta, file->size(),
+                                               options.compat.parquet_816_padding, &chunk_range));
     const size_t chunk_start = chunk_range.offset;
     const size_t chunk_len = chunk_range.length;
-    size_t prefetch_buffer_size = std::min(chunk_len, max_buf_size);
+    size_t prefetch_buffer_size = std::min(chunk_len, options.max_buf_size);
     if ((typeid_cast<doris::io::TracingFileReader*>(file.get()) &&
          typeid_cast<io::MergeRangeFileReader*>(
                  ((doris::io::TracingFileReader*)(file.get()))->inner_reader().get())) ||
@@ -749,16 +786,21 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
         // turn off prefetch data when using MergeRangeFileReader
         prefetch_buffer_size = 0;
     }
+    if (auto* budget = options.local_read_ahead) {
+        // Multiple readers can visit one leaf, so charge every actual stream against the budget.
+        prefetch_buffer_size =
+                std::min({prefetch_buffer_size, budget->max_per_column, budget->remaining});
+        budget->remaining -= prefetch_buffer_size;
+    }
     _stream_reader = std::make_unique<io::BufferedFileStreamReader>(file, chunk_start, chunk_len,
                                                                     prefetch_buffer_size);
-    ParquetPageReadContext ctx(
-            (state == nullptr) ? true : state->query_options().enable_parquet_file_page_cache,
-            page_cache_file_key, compat.data_page_v2_always_compressed);
+    ParquetPageReadContext ctx(options.enable_page_cache, options.page_cache_file_key,
+                               options.compat.data_page_v2_always_compressed, std::move(crypto));
 
     _chunk_reader = std::make_unique<ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>>(
             _stream_reader.get(), &_chunk_meta, field, _offset_index, _total_rows, _io_ctx, ctx,
             &chunk_range);
-    _materialization_state.enable_strict_mode = enable_strict_mode;
+    _materialization_state.enable_strict_mode = options.enable_strict_mode;
     RETURN_IF_ERROR(_chunk_reader->init());
     RETURN_IF_ERROR(init_decode_context(*field, _ctz, &_decode_context));
     const auto primitive_type = remove_nullable(field->data_type)->get_primitive_type();
@@ -856,7 +898,12 @@ void ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::release_batch_scratch(
         _serde->release_parquet_raw_predicate_scratch(0);
     }
     if (aggregate_over_budget() && _chunk_reader != nullptr) {
-        _chunk_reader->release_decoder_scratch(0);
+        // Smaller scratch buffers can put this reader back under budget. Recheck before
+        // scheduling the live decompression allocation for release at the next page boundary.
+        _chunk_reader->release_decoder_scratch(0, false);
+        if (aggregate_over_budget()) {
+            _chunk_reader->release_decompression_scratch(0);
+        }
     }
     if (release_selection) {
         _select_vector = ColumnSelectVector();
@@ -975,12 +1022,29 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
     NullMap* map_data_column = nullptr;
     doris_column = IColumn::mutate(std::move(doris_column));
     if (is_column_nullable(*doris_column)) {
-        SCOPED_RAW_TIMER(&_decode_null_map_time);
         auto mutable_column = doris_column->assert_mutable();
         auto* nullable_column = assert_cast<ColumnNullable*>(mutable_column.get());
 
         data_column = nullable_column->get_nested_column_ptr();
         map_data_column = &(nullable_column->get_null_map_data());
+        if (!IN_COLLECTION && !filter_map.has_filter() && !data_column->is_column_dictionary() &&
+            num_values >= 128 && _chunk_reader->max_rep_level() == 0 &&
+            _chunk_reader->max_def_level() == 1 && _field_schema->definition_level == 1 &&
+            is_identity_numeric(_decode_context, type->get_primitive_type())) {
+            const size_t offset = map_data_column->size();
+            map_data_column->resize(offset + num_values);
+            auto* nulls = map_data_column->data() + offset;
+            {
+                SCOPED_RAW_TIMER(&_decode_null_map_time);
+                RETURN_IF_ERROR(_chunk_reader->def_level_decoder().read_flat_nulls(
+                        nulls, num_values, &num_nulls));
+            }
+            _filter_map_index += num_values;
+            return _chunk_reader->materialize_flat_numeric(*data_column, *_serde, _decode_context,
+                                                           _materialization_state, nulls,
+                                                           num_values, num_nulls);
+        }
+        SCOPED_RAW_TIMER(&_decode_null_map_time);
         if (_chunk_reader->max_def_level() > 0) {
             LevelDecoder& def_decoder = _chunk_reader->def_level_decoder();
             size_t has_read = 0;
@@ -1331,18 +1395,11 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_fixed_width_filter(
     }
 
     int64_t right_row = 0;
-    if constexpr (OFFSET_INDEX == false) {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
-    } else {
-        RETURN_IF_ERROR(_chunk_reader->ensure_first_data_page_parsed());
-    }
-    right_row = _chunk_reader->page_end_row();
     RowRanges read_ranges;
-    _generate_read_ranges(RowRange {_current_row_index, right_row}, &read_ranges);
+    RETURN_IF_ERROR(_get_page_read_ranges(&right_row, &read_ranges));
     if (read_ranges.count() == 0) {
         _current_row_index = right_row;
     } else {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
         RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
         if (!_chunk_reader->can_filter_fixed_width_values(conjuncts, column_id, _serde.get(),
                                                           &_decode_context)) {
@@ -1468,18 +1525,11 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_dictionary_filter(
     }
 
     int64_t right_row = 0;
-    if constexpr (OFFSET_INDEX == false) {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
-        right_row = _chunk_reader->page_end_row();
-    } else {
-        right_row = _chunk_reader->page_end_row();
-    }
     RowRanges read_ranges;
-    _generate_read_ranges(RowRange {_current_row_index, right_row}, &read_ranges);
+    RETURN_IF_ERROR(_get_page_read_ranges(&right_row, &read_ranges));
     if (read_ranges.count() == 0) {
         _current_row_index = right_row;
     } else {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
         RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
         if (_chunk_reader->current_encoding() != tparquet::Encoding::RLE_DICTIONARY) {
             return Status::OK();
@@ -1764,25 +1814,20 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
     }
 
     int64_t right_row = 0;
-    if constexpr (OFFSET_INDEX == false) {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
-    } else {
-        RETURN_IF_ERROR(_chunk_reader->ensure_first_data_page_parsed());
-    }
-    right_row = _chunk_reader->page_end_row();
+    RowRanges read_ranges;
+    RETURN_IF_ERROR(_get_page_read_ranges(&right_row, &read_ranges,
+                                          /*reconcile_selected_header=*/false));
 
     do {
-        // generate the row ranges that should be read
-        RowRanges read_ranges;
-        _generate_read_ranges(RowRange {_current_row_index, right_row}, &read_ranges);
         if (read_ranges.count() == 0) {
             // skip the whole page
             _current_row_index = right_row;
         } else {
-            bool skip_whole_batch = false;
-            // Determining whether to skip page or batch will increase the calculation time.
-            // When the filtering effect is greater than 60%, it is possible to skip the page or batch.
-            if (filter_map.has_filter() && filter_map.filter_ratio() > 0.6) {
+            // A runtime filter can reject a page that still intersects the planned RowRanges.
+            // Skip it before header reconciliation; a later fallback still checks the unverified
+            // prefix. Without an active index, range discovery already parsed this page's header.
+            const bool lazy_filter = filter_map.has_filter() && filter_map.filter_ratio() > 0.6;
+            if (lazy_filter) {
                 // lazy read
                 size_t remaining_num_values = read_ranges.count();
                 if (batch_size >= remaining_num_values &&
@@ -1793,14 +1838,19 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
                     *read_rows = remaining_num_values;
                     break;
                 }
-                skip_whole_batch = batch_size <= remaining_num_values &&
-                                   filter_map.can_filter_all(batch_size, _filter_map_index);
-                if (skip_whole_batch) {
-                    _filter_map_index += batch_size;
-                }
+            }
+            RETURN_IF_ERROR(_reconcile_page_read_ranges(&right_row, &read_ranges));
+            // A selected header can discard the index and remove this page's candidate range.
+            if (read_ranges.count() == 0) {
+                _current_row_index = right_row;
+                break;
+            }
+            const bool skip_whole_batch = lazy_filter && batch_size <= read_ranges.count() &&
+                                          filter_map.can_filter_all(batch_size, _filter_map_index);
+            if (skip_whole_batch) {
+                _filter_map_index += batch_size;
             }
             // load page data to decode or skip values
-            RETURN_IF_ERROR(_chunk_reader->parse_page_header());
             RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
             size_t has_read = 0;
             for (size_t idx = 0; idx < read_ranges.range_size(); idx++) {

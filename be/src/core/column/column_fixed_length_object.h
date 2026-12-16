@@ -36,7 +36,6 @@ class ColumnFixedLengthObject final : public COWHelper<IColumn, ColumnFixedLengt
 private:
     using Self = ColumnFixedLengthObject;
     friend class COWHelper<IColumn, ColumnFixedLengthObject>;
-    friend class OlapBlockDataConvertor;
 
 public:
     using Container = PaddedPODArray<uint8_t>;
@@ -57,6 +56,8 @@ public:
     const Container& get_data() const { return _data; }
 
     Container& get_data() { return _data; }
+
+    void reserve(size_t n) override { _data.reserve(n * _item_size); }
 
     void resize(size_t n) override {
         DCHECK_GT(_item_size, 0) << "_item_size should be greater than 0";

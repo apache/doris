@@ -17,12 +17,27 @@
 
 #include "exec/scan/file_scanner_v2.h"
 
+#include <bvar/variable.h>
 #include <gen_cpp/PlanNodes_types.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
+#include <atomic>
+#include <avro/Compiler.hh>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <future>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <typeinfo>
 #include <unordered_map>
 #include <utility>
@@ -34,23 +49,49 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_jsonb.h"
+#include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_varbinary.h"
+#include "core/data_type/data_type_variant.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/file_scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exec/scan/file_scan_io_context.h"
-#include "exec/scan/file_scanner.h"
+#include "exec/scan/file_scan_range_utils.h"
 #include "exec/scan/split_source_connector.h"
 #include "exprs/create_predicate_function.h"
+#include "exprs/function/parse/variant_string_parse.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vbloom_predicate.h"
 #include "exprs/vdirect_in_predicate.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
+#include "format/format_common.h"
 #include "format/table/iceberg_scan_semantics.h"
 #include "format_v2/expr/cast.h"
+#include "format_v2/file_scan_context.h"
+#include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/fluss_hybrid_reader.h"
+#include "format_v2/table/hive_reader.h"
+#include "format_v2/table/iceberg_reader.h"
+#include "format_v2/table/load_reader.h"
+#include "io/fs/file_reader.h"
+#include "io/fs/local_file_system.h"
+#include "storage/id_manager.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
+#include "util/timezone_utils.h"
 
 namespace doris {
 namespace {
@@ -66,49 +107,56 @@ TFileRangeDesc range_with_format(std::string table_format, TFileFormatType::type
     return range;
 }
 
-TFileRangeDesc iceberg_position_deletes_range(TFileFormatType::type format_type, int content) {
-    auto range = range_with_format("iceberg", format_type);
-    TIcebergFileDesc iceberg_params;
-    iceberg_params.__set_content(content);
-    range.table_format_params.__set_iceberg_params(std::move(iceberg_params));
-    return range;
+TEST(FileScannerV2Test, EncryptionNeverFallsThroughToPlainReadersOrCounts) {
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    EXPECT_TRUE(validate_file_scan_support(params).ok());
+    for (int content : {0, 1, 2, 3}) {
+        auto range = range_with_format("iceberg", TFileFormatType::FORMAT_PARQUET);
+        TFileEncryptionInfo info;
+        info.__set_version(1);
+        info.__set_key(std::string(16, 'k'));
+        info.__set_aad_prefix("");
+        TIcebergFileDesc iceberg;
+        if (content == 0) {
+            iceberg.__set_encryption_info(info);
+        } else {
+            TIcebergDeleteFileDesc file;
+            file.__set_content(content);
+            file.__set_encryption_info(info);
+            iceberg.__set_delete_files({file});
+        }
+        range.table_format_params.__set_iceberg_params(iceberg);
+        EXPECT_NE(validate_file_scan_support(params, &range).to_string().find("READ_UNAVAILABLE"),
+                  std::string::npos);
+        params.__set_table_format_params(range.table_format_params);
+        EXPECT_FALSE(validate_file_scan_support(params).ok());
+        params.__isset.table_format_params = false;
+    }
 }
 
-TFileRangeDesc hudi_range_with_delta_logs() {
-    auto range = range_with_format("hudi", TFileFormatType::FORMAT_PARQUET);
-    THudiFileDesc hudi_params;
-    hudi_params.__set_delta_logs({"delta.log"});
-    range.table_format_params.__set_hudi_params(std::move(hudi_params));
-    return range;
+TEST(FileScannerV2Test, EncryptionWireFormatUsesNativeParquetReader) {
+    format::FileFormat file_format = format::FileFormat::ORC;
+    // A distinct wire value makes an older reader reject encryption instead of ignoring optional keys.
+    auto status = FileScannerV2::TEST_to_file_format(static_cast<TFileFormatType::type>(22),
+                                                     &file_format);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(format::FileFormat::PARQUET, file_format);
 }
 
-TFileRangeDesc legacy_paimon_jni_range_without_reader_type() {
-    auto range = range_with_format("paimon", TFileFormatType::FORMAT_JNI);
-    TPaimonFileDesc paimon_params;
-    paimon_params.__set_paimon_split("legacy-split");
-    paimon_params.__set_paimon_predicate("legacy-predicate");
-    range.table_format_params.__set_paimon_params(std::move(paimon_params));
-    return range;
+TEST(FileScannerV2Test, EncryptedAvroDispatchKeepsOcfRanges) {
+    format::FileFormat format = format::FileFormat::PARQUET;
+    ASSERT_TRUE(FileScannerV2::TEST_to_file_format(TFileFormatType::FORMAT_AVRO_ENCRYPTED, &format)
+                        .ok());
+    EXPECT_EQ(format, format::FileFormat::AVRO);
+    EXPECT_TRUE(is_file_encryption_format(TFileFormatType::FORMAT_AVRO_ENCRYPTED));
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO_ENCRYPTED);
+    const auto range = range_with_format("iceberg", TFileFormatType::FORMAT_AVRO_ENCRYPTED);
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
 }
 
-TEST(FileScannerTest, V1CountPushdownRequiresExplicitCountStarArguments) {
-    EXPECT_EQ(TPushAggOp::type::COUNT, FileScanner::TEST_effective_push_down_agg_type(
-                                               TPushAggOp::type::COUNT, std::vector<int32_t> {}));
-
-    // A missing field is an old FE plan with unknown COUNT semantics, not COUNT(*).
-    EXPECT_EQ(TPushAggOp::type::NONE, FileScanner::TEST_effective_push_down_agg_type(
-                                              TPushAggOp::type::COUNT, std::nullopt));
-    // V1 cannot evaluate COUNT(col) NULL/CAST semantics before replacing the reader with
-    // CountReader, so an explicit argument must use the normal scan path.
-    EXPECT_EQ(TPushAggOp::type::NONE, FileScanner::TEST_effective_push_down_agg_type(
-                                              TPushAggOp::type::COUNT, std::vector<int32_t> {7}));
-
-    // The COUNT argument field must not affect other storage-layer aggregate operations.
-    EXPECT_EQ(TPushAggOp::type::MINMAX, FileScanner::TEST_effective_push_down_agg_type(
-                                                TPushAggOp::type::MINMAX, std::nullopt));
-}
-
-TEST(FileScannerTest, CountStarPlaceholderIsNotASemanticProjection) {
+TEST(FileScannerV2Test, CountStarPlaceholderIsNotASemanticProjection) {
     EXPECT_TRUE(ScanLocalStateBase::is_count_star_pushdown(TPushAggOp::type::COUNT,
                                                            std::vector<int32_t> {}));
     EXPECT_FALSE(ScanLocalStateBase::is_count_star_pushdown(TPushAggOp::type::COUNT,
@@ -118,17 +166,1179 @@ TEST(FileScannerTest, CountStarPlaceholderIsNotASemanticProjection) {
                                                             std::vector<int32_t> {}));
 }
 
-TEST(FileScannerV2Test, AdaptiveBatchSizeRunsForCountFallbackOnly) {
+TEST(FileScannerV2Test, AdaptiveBatchSizeRunsForAggregateFallbackOnly) {
     EXPECT_TRUE(FileScannerV2::TEST_should_run_adaptive_batch_size(true, false));
     EXPECT_FALSE(FileScannerV2::TEST_should_run_adaptive_batch_size(true, true));
     EXPECT_FALSE(FileScannerV2::TEST_should_run_adaptive_batch_size(false, false));
+}
+
+DORIS_TEST_CONFIG(FileScannerV2Test, AggregateOutputDoesNotTrainAdaptiveBatchSize) {
+    config::enable_adaptive_batch_size = true;
+}
+
+TEST(FileScannerV2Test, AggregateOutputDoesNotTrainAdaptiveBatchSize) {
+    TQueryOptions options;
+    options.__set_batch_size(8192);
+    options.__set_preferred_block_size_bytes(1024 * 1024);
+    RuntimeState state(options, TQueryGlobals());
+    RuntimeProfile profile("aggregate_adaptive");
+    auto reader = std::make_unique<format::NativeTableReader>();
+    auto* runtime = reader.get();
+    FileScannerV2 scanner(&state, &profile, std::move(reader));
+    scanner._adaptive_batch_predicted_rows_counter =
+            ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
+    scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
+    scanner._adaptive_batch_probe_count_counter = ADD_COUNTER(&profile, "Probes", TUnit::UNIT);
+    scanner._current_split.source_progress = std::make_shared<SourceSplitProgress>();
+    scanner._init_adaptive_batch_size_state(TFileFormatType::FORMAT_PARQUET);
+    ASSERT_NE(scanner._block_size_predictor, nullptr);
+    auto type = std::make_shared<DataTypeInt32>();
+    auto values = ColumnInt32::create();
+    values->insert_value(1);
+    values->insert_value(5);
+    Block block {{std::move(values), type, "value"}};
+
+    // The reader's execution state, rather than the requested opcode, controls both histories.
+    runtime->_current_split_uses_aggregate_pushdown = true;
+    EXPECT_FALSE(scanner._should_run_adaptive_batch_size());
+    scanner._update_adaptive_batch_size(block);
+    EXPECT_FALSE(scanner._block_size_predictor->has_history());
+    EXPECT_FALSE(
+            scanner._current_split.source_progress->adaptive_batch_bytes_per_row().has_value());
+
+    runtime->_current_split_uses_aggregate_pushdown = false;
+    EXPECT_TRUE(scanner._should_run_adaptive_batch_size());
+    scanner._update_adaptive_batch_size(block);
+    EXPECT_TRUE(scanner._block_size_predictor->has_history());
+    EXPECT_TRUE(scanner._current_split.source_progress->adaptive_batch_bytes_per_row().has_value());
+    EXPECT_EQ(scanner._adaptive_batch_probe_count_counter->value(), 1);
+}
+
+class AvroLoadSourceTest : public testing::Test {
+protected:
+    static constexpr std::array<const char*, 3> LOAD_COLUMN_NAMES {"instant", "payload", "raw"};
+
+    static TExprNode load_conversion_node(const DataTypePtr& type, const std::string& parser = {}) {
+        TExprNode node;
+        node.__set_type(type->to_thrift());
+        node.__set_is_nullable(true);
+        node.__set_num_children(1);
+        if (!parser.empty() || remove_nullable(type)->get_primitive_type() == TYPE_VARIANT) {
+            // FE parses VARCHAR sources as JSON for VARIANT; an ordinary CAST has different semantics.
+            TFunction function;
+            TFunctionName name;
+            name.__set_function_name(parser.empty() ? "try_parse_to_variant" : parser);
+            function.__set_name(name);
+            function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+            function.__set_arg_types(
+                    {make_nullable(std::make_shared<DataTypeString>())->to_thrift()});
+            function.__set_ret_type(type->to_thrift());
+            function.__set_has_var_args(false);
+            node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+            node.__set_fn(function);
+        } else {
+            node.__set_node_type(TExprNodeType::CAST_EXPR);
+        }
+        return node;
+    }
+
+    Status configure_load(TFileScanRangeParams* params,
+                          std::unique_ptr<format::ITableReader>* reader,
+                          const DataTypes& destination_types = {}) {
+        TDescriptorTable descriptors;
+        for (int tuple_id = 0; tuple_id < 2; ++tuple_id) {
+            TTupleDescriptor tuple;
+            tuple.__set_id(tuple_id);
+            tuple.__set_byteSize(0);
+            tuple.__set_numNullBytes(1);
+            descriptors.tupleDescriptors.push_back(tuple);
+            const int slots = tuple_id == 1 && !destination_types.empty()
+                                      ? cast_set<int>(destination_types.size())
+                                      : 2;
+            for (int i = 0; i < slots; ++i) {
+                TSlotDescriptor slot;
+                slot.__set_id(tuple_id * 2 + i);
+                slot.__set_parent(tuple_id);
+                const auto type = tuple_id == 1 && !destination_types.empty()
+                                          ? destination_types[i]
+                                          : make_nullable(std::make_shared<DataTypeString>());
+                slot.__set_slotType(type->to_thrift());
+                slot.__set_columnPos(i);
+                slot.__set_slotIdx(i);
+                slot.__set_byteOffset(0);
+                slot.__set_nullIndicatorByte(0);
+                slot.__set_nullIndicatorBit(i);
+                slot.__set_isMaterialized(true);
+                slot.__set_colName(LOAD_COLUMN_NAMES[i]);
+                descriptors.slotDescriptors.push_back(slot);
+                if (tuple_id == 0) {
+                    TFileScanSlotInfo required;
+                    required.__set_slot_id(i);
+                    required.__set_is_file_slot(true);
+                    params->required_slots.push_back(required);
+                    TSlotRef ref;
+                    ref.__set_slot_id(i);
+                    ref.__set_tuple_id(0);
+                    TExprNode node;
+                    node.__set_node_type(TExprNodeType::SLOT_REF);
+                    node.__set_type(slot.slotType);
+                    node.__set_num_children(0);
+                    node.__set_is_nullable(true);
+                    node.__set_slot_ref(ref);
+                    TExpr expr;
+                    expr.__set_nodes({node});
+                    if (!destination_types.empty()) {
+                        expr.nodes.insert(expr.nodes.begin(),
+                                          load_conversion_node(destination_types[i]));
+                    }
+                    params->expr_of_dest_slot.emplace(i + 2, std::move(expr));
+                    params->dest_sid_to_src_sid_without_trans.emplace(i + 2, i);
+                }
+            }
+        }
+        DescriptorTbl* table = nullptr;
+        RETURN_IF_ERROR(DescriptorTbl::create(&pool, descriptors, &table));
+        state.set_desc_tbl(table);
+        params->__set_num_of_columns_from_file(2);
+        *reader = std::make_unique<format::LoadTableReader>(table->get_tuple_descriptor(0),
+                                                            table->get_tuple_descriptor(1));
+        return Status::OK();
+    }
+
+    static void expect_string_map(
+            const Field& value, const std::vector<std::pair<std::string, std::string>>& expected) {
+        const auto& map = value.get<TYPE_MAP>();
+        ASSERT_EQ(map.size(), 2);
+        const auto& keys = map[0].get<TYPE_ARRAY>();
+        const auto& mapped = map[1].get<TYPE_ARRAY>();
+        ASSERT_EQ(keys.size(), expected.size());
+        ASSERT_EQ(mapped.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(keys[i].get<TYPE_STRING>(), expected[i].first);
+            EXPECT_EQ(mapped[i].get<TYPE_STRING>(), expected[i].second);
+        }
+    }
+
+    static void expect_nested_binary_load(const Block& output, bool varbinary,
+                                          const std::string& bytes, const std::string& text) {
+        ASSERT_EQ(output.rows(), 1);
+        for (size_t column = 0; column < 2; ++column) {
+            const auto fields = (*output.get_by_position(column).column)[0].get<TYPE_STRUCT>();
+            ASSERT_EQ(fields.size(), 2);
+            if (varbinary) {
+                const auto& value = fields[0].get<TYPE_VARBINARY>();
+                EXPECT_EQ(std::string(value.data(), value.size()), bytes);
+            } else {
+                EXPECT_EQ(fields[0].get<TYPE_STRING>(), bytes);
+            }
+            const auto parts = fields[1].get<TYPE_ARRAY>();
+            ASSERT_EQ(parts.size(), 1);
+            EXPECT_EQ(parts[0].get<TYPE_STRING>(), text);
+        }
+    }
+
+    static void expect_nullable_string_array(
+            const Field& value, const std::vector<std::optional<std::string>>& expected) {
+        ASSERT_FALSE(value.is_null());
+        const auto& array = value.get<TYPE_ARRAY>();
+        ASSERT_EQ(array.size(), expected.size());
+        for (size_t row = 0; row < expected.size(); ++row) {
+            if (!expected[row].has_value()) {
+                EXPECT_TRUE(array[row].is_null());
+                continue;
+            }
+            ASSERT_FALSE(array[row].is_null());
+            EXPECT_EQ(array[row].get<TYPE_STRING>(), *expected[row]);
+        }
+    }
+
+    static void expect_shared_array_load(const Block& output, int raw_position,
+                                         const std::vector<std::optional<std::string>>& expected) {
+        ASSERT_EQ(output.rows(), 1);
+        const std::string transport =
+                R"(["a\",\"b", "a\\b", "\'quoted\'", "", "null", "NULL", null])";
+        const auto raw = output.get_by_position(raw_position).column->get_data_at(0);
+        EXPECT_EQ(raw.size, transport.size());
+        EXPECT_EQ(raw.to_string(), transport);
+        for (int column = 0; column < 3; ++column) {
+            if (column != raw_position) {
+                ASSERT_NO_FATAL_FAILURE(expect_nullable_string_array(
+                        (*output.get_by_position(column).column)[0], expected));
+            }
+        }
+    }
+
+    Status read_array_load(const std::vector<std::string>& values, bool repeat_source,
+                           Block* output, const DataTypePtr& destination_type = nullptr,
+                           bool strict = true, const std::string& json_parser = {},
+                           bool try_cast = false, bool outer_cast = false) {
+        const auto path = (temp.path() / "strings.avro").string();
+        const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+          "fields":[{"name":"instant","type":{"type":"array","items":"string"}},
+            {"name":"payload","type":"string"}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+            ::avro::GenericDatum datum(schema);
+            auto& record = datum.value<::avro::GenericRecord>();
+            auto& array = record.fieldAt(0).value<::avro::GenericArray>().value();
+            for (const auto& value : values) {
+                ::avro::GenericDatum item(value);
+                array.push_back(std::move(item));
+            }
+            record.fieldAt(1).value<std::string>() = R"(scalar\"value)";
+            writer.write(datum);
+            writer.close();
+        }
+        const auto array_type = make_nullable(
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeString>())));
+        const auto selected_type = destination_type != nullptr ? destination_type : array_type;
+        const DataTypes types {
+                selected_type,
+                repeat_source ? selected_type : make_nullable(std::make_shared<DataTypeString>())};
+        return read_load_destinations(path, types,
+                                      {.repeat_source = repeat_source,
+                                       .strict = strict,
+                                       .json_parser = json_parser,
+                                       .try_cast = try_cast,
+                                       .outer_cast = outer_cast},
+                                      output);
+    }
+
+    struct LoadDestinationOptions {
+        bool repeat_source = false;
+        bool varbinary = false;
+        bool strict = true;
+        int raw_source_position = -1;
+        bool erase_direct_mapping = false;
+        std::string json_parser {};
+        bool fe_null_defaults = false;
+        bool parser_fallback = false;
+        bool try_cast = false;
+        bool outer_cast = false;
+    };
+
+    static void share_load_source(TFileScanRangeParams* params, const DataTypes& types,
+                                  int raw_position) {
+        auto source = params->expr_of_dest_slot.at(2);
+        source.nodes.erase(source.nodes.begin());
+        for (size_t i = 0; i < types.size(); ++i) {
+            auto expr = source;
+            if (cast_set<int>(i) != raw_position) {
+                expr.nodes.insert(expr.nodes.begin(), load_conversion_node(types[i]));
+            }
+            params->expr_of_dest_slot[cast_set<int>(i) + 2] = std::move(expr);
+            params->dest_sid_to_src_sid_without_trans[cast_set<int>(i) + 2] = 0;
+        }
+    }
+
+    Status read_load_file(const std::string& path, const DataTypePtr& complex_type,
+                          bool repeat_source, Block* output, bool varbinary = false) {
+        const DataTypes destination_types {
+                complex_type,
+                repeat_source ? complex_type : make_nullable(std::make_shared<DataTypeString>())};
+        return read_load_destinations(path, destination_types,
+                                      {.repeat_source = repeat_source, .varbinary = varbinary},
+                                      output);
+    }
+
+    Status read_load_destinations(const std::string& path, const DataTypes& destination_types,
+                                  const LoadDestinationOptions& options, Block* output,
+                                  Block* second_output = nullptr) {
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        params.__set_enable_mapping_timestamp_tz(true);
+        params.__set_enable_mapping_varbinary(options.varbinary);
+        params.__set_strict_mode(options.strict);
+        std::unique_ptr<format::ITableReader> table;
+        RETURN_IF_ERROR(configure_load(&params, &table, destination_types));
+        if (!options.json_parser.empty()) {
+            params.expr_of_dest_slot.at(2).nodes[0] =
+                    load_conversion_node(destination_types[0], options.json_parser);
+        }
+        if (options.fe_null_defaults) {
+            // FE emits a nonempty typed NULL fallback even when the file contains the field.
+            TExprNode node;
+            node.__set_node_type(TExprNodeType::NULL_LITERAL);
+            node.__set_type(make_nullable(std::make_shared<DataTypeString>())->to_thrift());
+            node.__set_is_nullable(true);
+            node.__set_num_children(0);
+            TExpr fallback;
+            fallback.__set_nodes({node});
+            params.default_value_of_src_slot.emplace(0, std::move(fallback));
+        }
+        if (options.parser_fallback) {
+            auto& expression = params.expr_of_dest_slot.at(2);
+            expression.nodes[0].__set_num_children(2);
+            expression.nodes[0].fn.arg_types.push_back(destination_types[0]->to_thrift());
+            TExprNode fallback;
+            fallback.__set_node_type(TExprNodeType::JSON_LITERAL);
+            fallback.__set_type(destination_types[0]->to_thrift());
+            fallback.__set_is_nullable(false);
+            fallback.__set_num_children(0);
+            TJsonLiteral literal;
+            literal.__set_value("{}");
+            fallback.__set_json_literal(literal);
+            expression.nodes.push_back(std::move(fallback));
+        }
+        if (options.raw_source_position >= 0) {
+            share_load_source(&params, destination_types, options.raw_source_position);
+        } else if (options.repeat_source) {
+            // Multiple destination expressions share the FE's same immutable VARCHAR source.
+            params.expr_of_dest_slot[3] = params.expr_of_dest_slot.at(2);
+            params.dest_sid_to_src_sid_without_trans[3] = 0;
+        }
+        if (options.try_cast) {
+            auto& node = params.expr_of_dest_slot.at(2).nodes[0];
+            node.__set_node_type(TExprNodeType::TRY_CAST_EXPR);
+            node.__set_is_cast_nullable(true);
+            node.__set_opcode(TExprOpcode::TRY_CAST);
+        }
+        if (options.outer_cast) {
+            auto& expression = params.expr_of_dest_slot.at(2);
+            if (remove_nullable(destination_types[0])->get_primitive_type() == TYPE_VARIANT) {
+                // FE's explicit parser returns a generic VARIANT before the sink applies column properties.
+                const auto parsed_type =
+                        make_nullable(std::make_shared<DataTypeVariant>())->to_thrift();
+                expression.nodes[0].__set_type(parsed_type);
+                expression.nodes[0].fn.__set_ret_type(parsed_type);
+            }
+            TExprNode cast;
+            cast.__set_node_type(TExprNodeType::CAST_EXPR);
+            cast.__set_type(destination_types[0]->to_thrift());
+            cast.__set_is_nullable(true);
+            cast.__set_num_children(1);
+            expression.nodes.insert(expression.nodes.begin(), std::move(cast));
+        }
+        if (options.erase_direct_mapping) {
+            params.dest_sid_to_src_sid_without_trans.clear();
+        }
+        FileScannerV2 scanner(&state, &profile, std::move(table));
+        scanner._params = &params;
+        scanner._is_load = true;
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        for (size_t i = 0; i < destination_types.size(); ++i) {
+            format::ColumnDefinition column;
+            column.name = LOAD_COLUMN_NAMES[i];
+            column.identifier = Field::create_field<TYPE_STRING>(column.name);
+            column.type = destination_types[i];
+            scanner._projected_columns.push_back(column);
+            output->insert({column.type->create_column(), column.type, column.name});
+        }
+        auto range = range_with_format("", TFileFormatType::FORMAT_AVRO);
+        range.__set_file_type(TFileType::FILE_LOCAL);
+        range.__set_path(path);
+        range.__set_start_offset(0);
+        range.__set_size(-1);
+        range.__set_file_size(std::filesystem::file_size(path));
+        RETURN_IF_ERROR(scanner._init_table_reader(range));
+        format::SplitReadOptions split;
+        split.current_range = range;
+        split.current_split_format = format::FileFormat::AVRO;
+        if (second_output != nullptr) {
+            scanner._table_reader->set_batch_size(1);
+        }
+        RETURN_IF_ERROR(scanner._table_reader->prepare_split(split));
+        bool eof = false;
+        RETURN_IF_ERROR(scanner._table_reader->get_block(output, &eof));
+        if (second_output != nullptr) {
+            *second_output = output->clone_empty();
+            RETURN_IF_ERROR(scanner._table_reader->get_block(second_output, &eof));
+        }
+        return Status::OK();
+    }
+
+    void check_try_cast_binary_view(const std::string& path, const DataTypePtr& type, bool strict,
+                                    bool outer_cast) {
+        Block output;
+        Block null_output;
+        const auto status = read_load_destinations(
+                path, {type, make_nullable(std::make_shared<DataTypeString>())},
+                {.varbinary = true, .strict = strict, .try_cast = true, .outer_cast = outer_cast},
+                &output, &null_output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        if (remove_nullable(type)->get_primitive_type() == TYPE_ARRAY) {
+            ASSERT_NO_FATAL_FAILURE(expect_nullable_string_array(
+                    (*output.get_by_position(0).column)[0], {std::string("\xab\0", 2), ""}));
+        } else {
+            EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0), R"(["0xAB00","0x"])");
+        }
+        ASSERT_EQ(null_output.rows(), 1);
+        EXPECT_TRUE(null_output.get_by_position(0).column->is_null_at(0));
+    }
+
+    void check_explicit_variant_parser(bool strict, bool outer_cast) {
+        const auto variant = make_nullable(std::make_shared<DataTypeVariant>(2048));
+        Block output;
+        const auto status =
+                read_array_load({"O'Reilly", std::string("a\0\n\"b", 5)}, false, &output, variant,
+                                strict, "parse_to_variant", false, outer_cast);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        EXPECT_EQ(variant->to_string(*output.get_by_position(0).column, 0),
+                  R"(["O'Reilly","a\u0000\n\"b"])");
+    }
+
+    void check_complex_source_null_default(const std::string& path, const DataTypePtr& type,
+                                           bool strict) {
+        Block present;
+        Block explicit_null;
+        const auto status = read_load_destinations(
+                path, {type, make_nullable(std::make_shared<DataTypeString>())},
+                {.strict = strict, .fe_null_defaults = true}, &present, &explicit_null);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(present.rows(), 1);
+        ASSERT_FALSE(present.get_by_position(0).column->is_null_at(0));
+        EXPECT_EQ(type->to_string(*present.get_by_position(0).column, 0), R"(["O'Reilly"])");
+        ASSERT_EQ(explicit_null.rows(), 1);
+        EXPECT_TRUE(explicit_null.get_by_position(0).column->is_null_at(0));
+    }
+
+    void check_jsonb_array_load(const std::string& parser) {
+        Block output;
+        const auto type = make_nullable(std::make_shared<DataTypeJsonb>());
+        const auto status = read_array_load({"O'Reilly"}, false, &output, type, false, parser);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        const auto& result = output.get_by_position(0);
+        ASSERT_FALSE(result.column->is_null_at(0));
+        EXPECT_EQ(result.type->to_string(*result.column, 0), R"(["O'Reilly"])");
+    }
+
+    Status read_source(const std::string& zone, const std::vector<int64_t>& micros,
+                       bool load_source, Block* output) {
+        state.set_timezone(zone);
+        const auto path = (temp.path() / "timestamps.avro").string();
+        const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+          "fields":[{"name":"instant","type":{"type":"long","logicalType":"timestamp-micros"}},
+          {"name":"payload","type":{"type":"record","name":"p","fields":[
+            {"name":"instant","type":{"type":"long","logicalType":"timestamp-micros"}}]}}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+            for (const auto value : micros) {
+                ::avro::GenericDatum datum(schema);
+                auto& record = datum.value<::avro::GenericRecord>();
+                record.fieldAt(0).value<int64_t>() = value;
+                record.fieldAt(1).value<::avro::GenericRecord>().fieldAt(0).value<int64_t>() =
+                        value;
+                writer.write(datum);
+            }
+            writer.close();
+        }
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        params.__set_enable_mapping_timestamp_tz(true);
+        std::unique_ptr<format::ITableReader> table = std::make_unique<format::NativeTableReader>();
+        if (load_source) {
+            RETURN_IF_ERROR(configure_load(&params, &table));
+        }
+        FileScannerV2 scanner(&state, &profile, std::move(table));
+        scanner._params = &params;
+        scanner._is_load = load_source;
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        for (const auto* name : {"instant", "payload"}) {
+            format::ColumnDefinition column;
+            column.name = name;
+            column.identifier = Field::create_field<TYPE_STRING>(name);
+            column.type = make_nullable(std::make_shared<DataTypeString>());
+            scanner._projected_columns.push_back(column);
+            output->insert({column.type->create_column(), column.type, name});
+        }
+        auto range = range_with_format("", TFileFormatType::FORMAT_AVRO);
+        range.__set_file_type(TFileType::FILE_LOCAL);
+        range.__set_path(path);
+        range.__set_start_offset(0);
+        range.__set_size(-1);
+        range.__set_file_size(std::filesystem::file_size(path));
+        RETURN_IF_ERROR(scanner._init_table_reader(range));
+        format::SplitReadOptions split;
+        split.current_range = range;
+        split.current_split_format = format::FileFormat::AVRO;
+        RETURN_IF_ERROR(scanner._table_reader->prepare_split(split));
+        bool eof = false;
+        return scanner._table_reader->get_block(output, &eof);
+    }
+
+    Status cast_source(const Block& source, size_t index, DataTypePtr target, ColumnPtr* output) {
+        const auto& input = source.get_by_position(index);
+        Block block {{input}};
+        auto expr = format::Cast::create_shared(make_nullable(target));
+        expr->add_child(VSlotRef::create_shared(0, 0, -1, input.type, input.name));
+        auto context = VExprContext::create_shared(expr);
+        RETURN_IF_ERROR(context->prepare(&state, RowDescriptor()));
+        RETURN_IF_ERROR(context->open(&state));
+        Defer close([&] { context->close(); });
+        int result = -1;
+        RETURN_IF_ERROR(context->execute(&block, &result));
+        *output = block.get_by_position(result).column;
+        return Status::OK();
+    }
+
+    void expect_zoned_destinations(const Block& source, const std::vector<std::string>& expected) {
+        ColumnPtr instant;
+        ASSERT_TRUE(
+                cast_source(source, 0, std::make_shared<DataTypeTimeStampTz>(6), &instant).ok());
+        ColumnPtr nested;
+        ASSERT_TRUE(
+                cast_source(
+                        source, 1,
+                        std::make_shared<DataTypeStruct>(
+                                DataTypes {make_nullable(std::make_shared<DataTypeTimeStampTz>(6))},
+                                Strings {"instant"}),
+                        &nested)
+                        .ok());
+        for (size_t row = 0; row < 2; ++row) {
+            ASSERT_FALSE(instant->is_null_at(row));
+            EXPECT_EQ((*instant)[row].get<TYPE_TIMESTAMPTZ>().to_string(cctz::utc_time_zone(), 6),
+                      expected[row]);
+            ASSERT_FALSE(nested->is_null_at(row));
+            EXPECT_EQ((*nested)[row].get<TYPE_STRUCT>()[0].get<TYPE_TIMESTAMPTZ>().to_string(
+                              cctz::utc_time_zone(), 6),
+                      expected[row]);
+        }
+    }
+
+    test::ScopedTempDirectory temp {"avro_load_source"};
+    ObjectPool pool;
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile {"avro_load_source"};
+};
+
+TEST_F(AvroLoadSourceTest, ZonedDestinationsRetainBothInstantsAcrossTheDstFold) {
+    Block source;
+    ASSERT_TRUE(
+            read_source("America/New_York", {1730611800000000LL, 1730615400000000LL}, true, &source)
+                    .ok());
+    ASSERT_EQ(source.rows(), 2);
+    const std::vector<std::string> expected {"2024-11-03 05:30:00.000000+00:00",
+                                             "2024-11-03 06:30:00.000000+00:00"};
+    for (size_t row = 0; row < 2; ++row) {
+        EXPECT_EQ((*source.get_by_position(0).column)[row].get<TYPE_STRING>(), expected[row]);
+        EXPECT_NE((*source.get_by_position(1).column)[row].get<TYPE_STRING>().find(expected[row]),
+                  std::string::npos);
+    }
+    expect_zoned_destinations(source, expected);
+}
+
+TEST_F(AvroLoadSourceTest, NestedStringElementsRemainExactThroughStrictLoadDestinations) {
+    Block output;
+    const std::string value = R"(a","b)";
+    const auto status = read_array_load({value}, false, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    const auto array = (*output.get_by_position(0).column)[0].get<TYPE_ARRAY>();
+    ASSERT_EQ(array.size(), 1);
+    EXPECT_EQ(array[0].get<TYPE_STRING>(), value);
+    EXPECT_EQ(output.get_by_position(1).column->get_data_at(0).to_string(), R"(scalar\"value)");
+}
+
+TEST_F(AvroLoadSourceTest, VariantDestinationPreservesApostrophesThroughTheRealLoadParser) {
+    Block output;
+    const auto type = make_nullable(std::make_shared<DataTypeVariant>());
+    const auto status = read_array_load({"O'Reilly"}, false, &output, type, false);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    const auto& result = output.get_by_position(0).column;
+    ASSERT_FALSE(result->is_null_at(0));
+    const auto& variant = assert_cast<const ColumnVariantV2&>(*remove_nullable(result));
+    struct StringWriter {
+        void write(const char* data, size_t size) { value.append(data, size); }
+        std::string value;
+    } writer;
+    to_json(variant.get_value_ref(0), writer, VariantJsonFormatOptions {});
+    EXPECT_EQ(writer.value, R"(["O'Reilly"])");
+}
+
+TEST_F(AvroLoadSourceTest, NestedBinaryIsLosslessJsonThroughVariantLoad) {
+    for (const bool fixed : {false, true}) {
+        for (const bool strict : {false, true}) {
+            const auto path = (temp.path() / "binary_json.avro").string();
+            const auto shape = ::avro::compileJsonSchemaFromString(
+                    std::string(R"({"type":"record","name":"r","fields":[{"name":"instant",
+                      "type":{"type":"array","items":)") +
+                    (fixed ? R"({"type":"fixed","name":"token","size":2})" : R"("bytes")") +
+                    R"(}},{"name":"payload","type":"string"}]})");
+            {
+                ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), shape);
+                ::avro::GenericDatum datum(shape);
+                auto& items = datum.value<::avro::GenericRecord>()
+                                      .fieldAt(0)
+                                      .value<::avro::GenericArray>()
+                                      .value();
+                ::avro::GenericDatum value(shape.root()->leafAt(0)->leafAt(0));
+                if (fixed) {
+                    value.value<::avro::GenericFixed>().value() = {0xab, 0x00};
+                } else {
+                    value.value<std::vector<uint8_t>>() = {0xab, 0x00};
+                }
+                items.push_back(std::move(value));
+                writer.write(datum);
+                writer.close();
+            }
+            Block output;
+            const auto variant = make_nullable(std::make_shared<DataTypeVariant>());
+            const auto status = read_load_destinations(
+                    path, {variant, make_nullable(std::make_shared<DataTypeString>())},
+                    {.varbinary = true, .strict = strict}, &output);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(output.rows(), 1);
+            const auto& result = output.get_by_position(0).column;
+            ASSERT_FALSE(result->is_null_at(0)) << "fixed=" << fixed << " strict=" << strict;
+            const auto& parsed = assert_cast<const ColumnVariantV2&>(*remove_nullable(result));
+            struct StringWriter {
+                void write(const char* data, size_t size) { value.append(data, size); }
+                std::string value;
+            } actual;
+            to_json(parsed.get_value_ref(0), actual, VariantJsonFormatOptions {});
+            EXPECT_EQ(actual.value, R"(["0xAB00"])");
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, JsonTypedAndRawAliasesPreserveBothBatchesInEitherOrder) {
+    const auto path = (temp.path() / "shared_json.avro").string();
+    const auto shape = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"array","items":"string"}},
+        {"name":"payload","type":"string"}]})");
+    const std::vector<std::string> values {"O'Reilly", std::string("a\0\n\"b", 5)};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), shape);
+        for (const auto& value : values) {
+            ::avro::GenericDatum datum(shape);
+            datum.value<::avro::GenericRecord>()
+                    .fieldAt(0)
+                    .value<::avro::GenericArray>()
+                    .value()
+                    .emplace_back(value);
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto array = make_nullable(std::make_shared<DataTypeArray>(text));
+    const auto variant = make_nullable(std::make_shared<DataTypeVariant>());
+    const std::vector<std::string> expected_json {R"(["O'Reilly"])", R"(["a\u0000\n\"b"])"};
+    const std::vector<std::string> expected_raw {R"(["O\'Reilly"])",
+                                                 std::string("[\"a\0\n\\\"b\"]", 10)};
+    for (const bool strict : {false, true}) {
+        for (const bool raw_first : {false, true}) {
+            const DataTypes types =
+                    raw_first ? DataTypes {text, variant, array} : DataTypes {array, variant, text};
+            const int raw = raw_first ? 0 : 2;
+            const size_t typed = raw_first ? 2 : 0;
+            Block first;
+            Block second;
+            const auto status = read_load_destinations(
+                    path, types,
+                    {.strict = strict, .raw_source_position = raw, .erase_direct_mapping = true},
+                    &first, &second);
+            ASSERT_TRUE(status.ok()) << status;
+            // Reading the next physical batch must not mutate a retained typed or raw alias.
+            for (size_t row = 0; row < values.size(); ++row) {
+                const auto& output = row == 0 ? first : second;
+                ASSERT_EQ(output.rows(), 1);
+                ASSERT_NO_FATAL_FAILURE(expect_nullable_string_array(
+                        (*output.get_by_position(typed).column)[0], {values[row]}));
+                ASSERT_FALSE(output.get_by_position(1).column->is_null_at(0));
+                const auto& parsed = assert_cast<const ColumnVariantV2&>(
+                        *remove_nullable(output.get_by_position(1).column));
+                struct Writer {
+                    void write(const char* data, size_t size) { value.append(data, size); }
+                    std::string value;
+                } actual;
+                to_json(parsed.get_value_ref(0), actual, VariantJsonFormatOptions {});
+                EXPECT_EQ(actual.value, expected_json[row]);
+                EXPECT_EQ(output.get_by_position(raw).column->get_data_at(0).to_string(),
+                          expected_raw[row]);
+            }
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, JsonbDestinationCastPreservesNestedStrings) {
+    ASSERT_NO_FATAL_FAILURE(check_jsonb_array_load(""));
+}
+
+TEST_F(AvroLoadSourceTest, ExplicitStrictVariantParserUsesJsonView) {
+    for (const bool strict : {false, true}) {
+        for (const bool outer_cast : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(check_explicit_variant_parser(strict, outer_cast));
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, TryCastPreservesNestedBinaryAndJsonViews) {
+    const auto path = (temp.path() / "try_cast.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":["null",{"type":"array","items":"bytes"}]},
+        {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        for (const bool null_value : {false, true}) {
+            ::avro::GenericDatum datum(schema);
+            auto& source = datum.value<::avro::GenericRecord>().fieldAt(0);
+            source.selectBranch(null_value ? 0 : 1);
+            if (!null_value) {
+                auto& values = source.value<::avro::GenericArray>().value();
+                values.emplace_back(std::vector<uint8_t> {0xab, 0});
+                values.emplace_back(std::vector<uint8_t> {});
+            }
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto array = make_nullable(std::make_shared<DataTypeArray>(text));
+    const auto json = make_nullable(std::make_shared<DataTypeJsonb>());
+    for (const bool strict : {false, true}) {
+        for (const auto& type : DataTypes {array, json}) {
+            for (const bool outer_cast : {false, true}) {
+                ASSERT_NO_FATAL_FAILURE(check_try_cast_binary_view(path, type, strict, outer_cast));
+            }
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, TryCastJsonUsesJsonViewForNestedStrings) {
+    const auto json = make_nullable(std::make_shared<DataTypeJsonb>());
+    for (const bool strict : {false, true}) {
+        Block output;
+        const auto status = read_array_load({"O'Reilly"}, false, &output, json, strict, {}, true);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        EXPECT_EQ(json->to_string(*output.get_by_position(0).column, 0), R"(["O'Reilly"])");
+    }
+}
+
+TEST_F(AvroLoadSourceTest, JsonbErrorToNullParserPreservesNestedStrings) {
+    ASSERT_NO_FATAL_FAILURE(check_jsonb_array_load("jsonb_parse_error_to_null"));
+}
+
+TEST_F(AvroLoadSourceTest, JsonbErrorToValueParserDoesNotReplaceTheArrayWithAnEmptyObject) {
+    ASSERT_NO_FATAL_FAILURE(check_jsonb_array_load("jsonb_parse_error_to_value"));
+}
+
+TEST_F(AvroLoadSourceTest, PresentNullableComplexSourceIgnoresFeNullFallbackForViewSelection) {
+    const auto path = (temp.path() / "defaults.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":["null",{"type":"array","items":"string"}]},
+        {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        for (const bool null_value : {false, true}) {
+            ::avro::GenericDatum datum(schema);
+            auto& array = datum.value<::avro::GenericRecord>().fieldAt(0);
+            array.selectBranch(null_value ? 0 : 1);
+            if (!null_value) {
+                array.value<::avro::GenericArray>().value().emplace_back(std::string("O'Reilly"));
+            }
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    for (const bool strict : {false, true}) {
+        for (const auto& type :
+             DataTypes {make_nullable(std::make_shared<DataTypeVariant>()),
+                        make_nullable(std::make_shared<DataTypeArray>(
+                                make_nullable(std::make_shared<DataTypeString>())))}) {
+            ASSERT_NO_FATAL_FAILURE(check_complex_source_null_default(path, type, strict));
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, JsonViewPreservesBooleanAndNonfiniteNumericLeaves) {
+    for (const std::string item_type : {"boolean", "float", "double"}) {
+        const auto path = (temp.path() / (item_type + ".avro")).string();
+        const auto schema = ::avro::compileJsonSchemaFromString(
+                R"({"type":"record","name":"r","fields":[{"name":"instant","type":{"type":"array","items":")" +
+                item_type + R"("}},{"name":"payload","type":"string"}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+            ::avro::GenericDatum datum(schema);
+            auto& values = datum.value<::avro::GenericRecord>()
+                                   .fieldAt(0)
+                                   .value<::avro::GenericArray>()
+                                   .value();
+            if (item_type == "boolean") {
+                values.emplace_back(true);
+                values.emplace_back(false);
+            } else {
+                for (const double value : {1.5, std::numeric_limits<double>::quiet_NaN(),
+                                           std::numeric_limits<double>::infinity(),
+                                           -std::numeric_limits<double>::infinity()}) {
+                    if (item_type == "float") {
+                        values.emplace_back(static_cast<float>(value));
+                    } else {
+                        values.emplace_back(value);
+                    }
+                }
+            }
+            writer.write(datum);
+            writer.close();
+        }
+        for (const auto& type : DataTypes {make_nullable(std::make_shared<DataTypeVariant>()),
+                                           make_nullable(std::make_shared<DataTypeJsonb>())}) {
+            Block output;
+            const auto status = read_load_destinations(
+                    path, {type, make_nullable(std::make_shared<DataTypeString>())},
+                    {.strict = false}, &output);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(output.rows(), 1);
+            ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0)) << item_type;
+            EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0),
+                      item_type == "boolean" ? "[true,false]"
+                                             : R"([1.5,"NaN","Infinity","-Infinity"])");
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, JsonParserRetainsItsSecondArgumentWhenTheSourceIsRebound) {
+    const auto path = (temp.path() / "fallback.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"array","items":"string"}},
+        {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        datum.value<::avro::GenericRecord>()
+                .fieldAt(0)
+                .value<::avro::GenericArray>()
+                .value()
+                .emplace_back(std::string("O'Reilly"));
+        writer.write(datum);
+        writer.close();
+    }
+    const auto type = make_nullable(std::make_shared<DataTypeJsonb>());
+    for (const bool outer_cast : {false, true}) {
+        Block output;
+        const auto status = read_load_destinations(
+                path, {type, make_nullable(std::make_shared<DataTypeString>())},
+                {.strict = false,
+                 .json_parser = "json_parse_error_to_value",
+                 .parser_fallback = true,
+                 .outer_cast = outer_cast},
+                &output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0), R"(["O'Reilly"])");
+    }
+}
+
+TEST_F(AvroLoadSourceTest, SafeWideningOfASiblingRetainsNestedBinaryBytes) {
+    const auto path = (temp.path() / "widen.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"record","name":"p","fields":[
+        {"name":"blob","type":"bytes"},{"name":"n","type":"int"}]}},
+        {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericRecord>();
+        record.fieldAt(0).value<std::vector<uint8_t>>() = {0xab, 0};
+        record.fieldAt(1).value<int32_t>() = std::numeric_limits<int32_t>::max();
+        writer.write(datum);
+        writer.close();
+    }
+    const auto type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeString>()),
+                       make_nullable(std::make_shared<DataTypeInt64>())},
+            Strings {"blob", "n"}));
+    Block output;
+    const auto status = read_load_file(path, type, false, &output, true);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    const auto fields = (*output.get_by_position(0).column)[0].get<TYPE_STRUCT>();
+    EXPECT_EQ(fields[0].get<TYPE_STRING>(), std::string("\xab\0", 2));
+    EXPECT_EQ(fields[1].get<TYPE_BIGINT>(), std::numeric_limits<int32_t>::max());
+}
+
+TEST_F(AvroLoadSourceTest, LosslessAvroNumericWideningsPreserveSiblingBytes) {
+    for (const std::string source_type : {"int", "long", "float"}) {
+        const auto path = (temp.path() / (source_type + "_widen.avro")).string();
+        const auto schema = ::avro::compileJsonSchemaFromString(
+                R"({"type":"record","name":"r","fields":[{"name":"instant","type":{"type":"record","name":"p","fields":[{"name":"blob","type":"bytes"},{"name":"n","type":")" +
+                source_type + R"("}]}},{"name":"payload","type":"string"}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+            ::avro::GenericDatum datum(schema);
+            auto& record =
+                    datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericRecord>();
+            record.fieldAt(0).value<std::vector<uint8_t>>() = {0xab, 0};
+            if (source_type == "int") {
+                record.fieldAt(1).value<int32_t>() = std::numeric_limits<int32_t>::min();
+            } else if (source_type == "long") {
+                record.fieldAt(1).value<int64_t>() = std::numeric_limits<int64_t>::min();
+            } else {
+                record.fieldAt(1).value<float>() = 1.5F;
+            }
+            writer.write(datum);
+            writer.close();
+        }
+        const DataTypePtr numeric = source_type == "float"
+                                            ? DataTypePtr(std::make_shared<DataTypeFloat64>())
+                                            : DataTypePtr(std::make_shared<DataTypeInt128>());
+        const auto type = make_nullable(std::make_shared<DataTypeStruct>(
+                DataTypes {make_nullable(std::make_shared<DataTypeString>()),
+                           make_nullable(numeric)},
+                Strings {"blob", "n"}));
+        Block output;
+        const auto status = read_load_file(path, type, false, &output, true);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        const auto fields = (*output.get_by_position(0).column)[0].get<TYPE_STRUCT>();
+        EXPECT_EQ(fields[0].get<TYPE_STRING>(), std::string("\xab\0", 2));
+        if (source_type == "float") {
+            EXPECT_EQ(fields[1].get<TYPE_DOUBLE>(), 1.5);
+        } else {
+            EXPECT_EQ(fields[1].get<TYPE_LARGEINT>(),
+                      source_type == "int"
+                              ? static_cast<Int128>(std::numeric_limits<int32_t>::min())
+                              : static_cast<Int128>(std::numeric_limits<int64_t>::min()));
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, RepeatedDestinationCastsDoNotMutateTheSharedSource) {
+    Block output;
+    const std::vector<std::string> values {
+            R"(a\b)", R"(a","b)", "'quoted'", "",  "NULL",         "\n\r\t", std::string("a\0b", 3),
+            "中文",   "\\",       "\"",       "'", " { [ ] } , : "};
+    const auto status = read_array_load(values, true, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    for (size_t column = 0; column < 2; ++column) {
+        const auto array = (*output.get_by_position(column).column)[0].get<TYPE_ARRAY>();
+        ASSERT_EQ(array.size(), values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            EXPECT_EQ(array[i].get<TYPE_STRING>(), values[i]);
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, EscapedMapKeysRemainDistinctThroughRepeatedStrictLoadCasts) {
+    const auto path = (temp.path() / "map.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"map","values":"string"}},
+        {"name":"payload","type":"string"}]})");
+    const std::vector<std::pair<std::string, std::string>> values {{R"(a\b)", R"(a","b)"},
+                                                                   {"ab", "'quoted'"},
+                                                                   {"", std::string("a\0b", 3)},
+                                                                   {"'", "\n\t"},
+                                                                   {"中文", "NULL"}};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& map =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericMap>().value();
+        for (const auto& [key, value] : values) {
+            map.emplace_back(key, ::avro::GenericDatum(value));
+        }
+        writer.write(datum);
+        writer.close();
+    }
+    // SQL MAP casts use nullable key storage even though Avro's wire keys cannot be NULL.
+    const auto map_type = make_nullable(
+            std::make_shared<DataTypeMap>(make_nullable(std::make_shared<DataTypeString>()),
+                                          make_nullable(std::make_shared<DataTypeString>())));
+    Block output;
+    const auto status = read_load_file(path, map_type, true, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    for (size_t column = 0; column < 2; ++column) {
+        ASSERT_NO_FATAL_FAILURE(
+                expect_string_map((*output.get_by_position(column).column)[0], values));
+    }
+}
+
+TEST_F(AvroLoadSourceTest, NestedStructBytesAndArraysSurviveStringAndVarbinaryLoadMappings) {
+    const auto path = (temp.path() / "nested.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"record","name":"p","fields":[
+        {"name":"bytes","type":"bytes"},{"name":"parts","type":{"type":"array","items":"string"}}]}},
+        {"name":"payload","type":"string"}]})");
+    const std::string bytes("\xff\0\\\"'", 5);
+    const std::string text = R"(a","b\c)";
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericRecord>();
+        record.fieldAt(0).value<std::vector<uint8_t>>().assign(bytes.begin(), bytes.end());
+        record.fieldAt(1).value<::avro::GenericArray>().value().emplace_back(text);
+        writer.write(datum);
+        writer.close();
+    }
+    for (const bool varbinary : {false, true}) {
+        const DataTypePtr binary_type = varbinary
+                                                ? DataTypePtr(std::make_shared<DataTypeVarbinary>())
+                                                : DataTypePtr(std::make_shared<DataTypeString>());
+        const auto type = make_nullable(std::make_shared<DataTypeStruct>(
+                DataTypes {make_nullable(binary_type),
+                           make_nullable(std::make_shared<DataTypeArray>(
+                                   make_nullable(std::make_shared<DataTypeString>())))},
+                Strings {"bytes", "parts"}));
+        Block output;
+        const auto status = read_load_file(path, type, true, &output, varbinary);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_NO_FATAL_FAILURE(expect_nested_binary_load(output, varbinary, bytes, text));
+    }
+}
+
+TEST_F(AvroLoadSourceTest, SharedRawAndTypedAliasesPreserveNullsAndBytesInEitherOrder) {
+    const auto path = (temp.path() / "nullable_strings.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"array","items":["null","string"]}},
+        {"name":"payload","type":"string"}]})");
+    const std::vector<std::optional<std::string>> values {R"(a","b)", R"(a\b)", "'quoted'",  "",
+                                                          "null",     "NULL",   std::nullopt};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& array = datum.value<::avro::GenericRecord>()
+                              .fieldAt(0)
+                              .value<::avro::GenericArray>()
+                              .value();
+        for (const auto& text : values) {
+            ::avro::GenericDatum value(schema.root()->leafAt(0)->leafAt(0));
+            value.selectBranch(text.has_value() ? 1 : 0);
+            if (text.has_value()) {
+                value.value<std::string>() = *text;
+            }
+            array.push_back(std::move(value));
+        }
+        writer.write(datum);
+        writer.close();
+    }
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto array_type = make_nullable(std::make_shared<DataTypeArray>(string_type));
+    for (const bool strict : {false, true}) {
+        for (const bool raw_first : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "strict=" << strict << " raw_first=" << raw_first);
+            const DataTypes types = raw_first ? DataTypes {string_type, array_type, array_type}
+                                              : DataTypes {array_type, array_type, string_type};
+            const int raw_position = raw_first ? 0 : 2;
+            Block output;
+            const auto status = read_load_destinations(
+                    path, types, {.strict = strict, .raw_source_position = raw_position}, &output);
+            ASSERT_TRUE(status.ok()) << status;
+            // A raw alias evaluated before either CAST still shares its source bytes afterward.
+            ASSERT_NO_FATAL_FAILURE(expect_shared_array_load(output, raw_position, values));
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, CivilDestinationsKeepHistoricalOffsetsWithoutParsingThemAsInputOffsets) {
+    for (const auto& [zone, expected] : std::vector<std::pair<std::string, std::string>> {
+                 {"America/New_York", "1879-12-31 19:03:58.000000"},
+                 {"Asia/Kathmandu", "1880-01-01 05:41:16.000000"}}) {
+        SCOPED_TRACE(zone);
+        Block source;
+        ASSERT_TRUE(read_source(zone, {-2840140800000000LL}, true, &source).ok());
+        ColumnPtr civil;
+        ASSERT_TRUE(cast_source(source, 0, std::make_shared<DataTypeDateTimeV2>(6), &civil).ok());
+        ASSERT_FALSE(civil->is_null_at(0));
+        EXPECT_EQ((*civil)[0].get<TYPE_DATETIMEV2>().to_string(6), expected);
+        ColumnPtr nested;
+        ASSERT_TRUE(
+                cast_source(
+                        source, 1,
+                        std::make_shared<DataTypeStruct>(
+                                DataTypes {make_nullable(std::make_shared<DataTypeDateTimeV2>(6))},
+                                Strings {"instant"}),
+                        &nested)
+                        .ok());
+        ASSERT_FALSE(nested->is_null_at(0));
+        ASSERT_FALSE((*nested)[0].get<TYPE_STRUCT>()[0].is_null());
+        EXPECT_EQ((*nested)[0].get<TYPE_STRUCT>()[0].get<TYPE_DATETIMEV2>().to_string(6), expected);
+    }
+}
+
+TEST_F(AvroLoadSourceTest, QueryStringCastsStillUseTheSessionTimezone) {
+    Block source;
+    ASSERT_TRUE(read_source("America/New_York", {1730611800000000LL}, false, &source).ok());
+    EXPECT_EQ((*source.get_by_position(0).column)[0].get<TYPE_STRING>(),
+              "2024-11-03 01:30:00.000000-04:00");
+    EXPECT_NE((*source.get_by_position(1).column)[0].get<TYPE_STRING>().find(
+                      "2024-11-03 01:30:00.000000-04:00"),
+              std::string::npos);
+}
+
+TEST(FileScannerV2Test, AvroUsesAdaptiveProbeAndLearnsNarrowAndWideRows) {
+    const bool original = std::exchange(config::enable_adaptive_batch_size, true);
+    Defer restore([&] { config::enable_adaptive_batch_size = original; });
+    TQueryOptions options;
+    options.__set_batch_size(8192);
+    options.__set_preferred_block_size_bytes(1024 * 1024);
+    RuntimeState state(options, TQueryGlobals());
+    RuntimeProfile profile("avro_adaptive");
+    FileScannerV2 scanner(&state, &profile, std::make_unique<format::NativeTableReader>());
+    scanner._adaptive_batch_predicted_rows_counter =
+            ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
+    scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
+    scanner._adaptive_batch_probe_count_counter = ADD_COUNTER(&profile, "Probes", TUnit::UNIT);
+    for (size_t width : {size_t(16), size_t(65536)}) {
+        scanner._init_adaptive_batch_size_state(TFileFormatType::FORMAT_AVRO);
+        ASSERT_NE(scanner._block_size_predictor, nullptr);
+        const auto probe = scanner._predict_reader_batch_rows();
+        auto type = std::make_shared<DataTypeString>();
+        auto column = type->create_column();
+        const std::string value(width, 'x');
+        for (size_t i = 0; i < 64; ++i) {
+            column->insert_data(value.data(), value.size());
+        }
+        Block block {{std::move(column), type, "value"}};
+        scanner._update_adaptive_batch_size(block);
+        EXPECT_TRUE(scanner._block_size_predictor->has_history());
+        const auto predicted = scanner._predict_reader_batch_rows();
+        if (width == 16) {
+            EXPECT_GE(predicted, probe);
+        } else {
+            EXPECT_LT(predicted, probe);
+        }
+    }
+    config::enable_adaptive_batch_size = false;
+    scanner._init_adaptive_batch_size_state(TFileFormatType::FORMAT_AVRO);
+    EXPECT_EQ(scanner._block_size_predictor, nullptr);
+}
+
+TEST(FileScannerV2Test, ReaderDispatchIgnoresDeprecatedOptionAndRejectsUnknownTables) {
+    for (int option = 0; option < 3; ++option) {
+        TQueryOptions options;
+        if (option != 0) {
+            options.__set_enable_file_scanner_v2(option == 2);
+        }
+        RuntimeState state(options, TQueryGlobals());
+        RuntimeProfile profile("file_scan");
+        TFileScanRangeParams params;
+        params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        FileScannerV2 scanner(&state, &profile, nullptr);
+        scanner._params = &params;
+        std::unique_ptr<format::ITableReader> reader;
+        ASSERT_TRUE(
+                scanner._create_table_reader_for_format(
+                               range_with_format("tvf", TFileFormatType::FORMAT_PARQUET), &reader)
+                        .ok());
+        ASSERT_NE(reader, nullptr);
+        EXPECT_TRUE(
+                scanner._create_table_reader_for_format(
+                               range_with_format("unknown_table", TFileFormatType::FORMAT_PARQUET),
+                               &reader)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    }
 }
 
 struct RetryableCloseState {
     int close_calls = 0;
 };
 
-class RetryableCloseTableReader final : public format::TableReader {
+class RetryableCloseTableReader final : public format::NativeTableReader {
 public:
     explicit RetryableCloseTableReader(std::shared_ptr<RetryableCloseState> state)
             : _state(std::move(state)) {}
@@ -145,7 +1355,7 @@ private:
     std::shared_ptr<RetryableCloseState> _state;
 };
 
-class CapturingSplitTableReader final : public format::TableReader {
+class CapturingSplitTableReader final : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         conjunct_count = options.conjuncts.has_value() ? options.conjuncts->size() : 0;
@@ -157,30 +1367,702 @@ public:
     size_t partition_prune_conjunct_count = 0;
 };
 
+class CapturingEncryptionInitReader final : public format::NativeTableReader {
+public:
+    Status init(format::TableReadOptions&& options) override {
+        aggregate = options.push_down_agg_type;
+        return Status::OK();
+    }
+
+    TPushAggOp::type aggregate = TPushAggOp::type::NONE;
+};
+
+TEST(FileScannerV2Test, EncryptionCountDisablesMetadataAggregationForTheWholeScan) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encryption_count_admission");
+    ObjectPool pool;
+    TDescriptorTable thrift_descriptors;
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    thrift_descriptors.tupleDescriptors.push_back(tuple);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descriptors, &descriptors).ok());
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_limit(-1);
+    plan.__set_row_tuples({0});
+    TFileScanNode scan;
+    scan.__set_tuple_id(0);
+    plan.__set_file_scan_node(scan);
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    parent._push_down_agg_type = TPushAggOp::type::COUNT;
+    FileScanLocalState local_state(&state, &parent);
+    for (int marker : {0, 1, 2, 3, 4}) {
+        const auto encrypted = marker >= 3 ? TFileFormatType::FORMAT_AVRO_ENCRYPTED
+                                           : TFileFormatType::FORMAT_PARQUET_PME;
+        TFileScanRangeParams params;
+        params.__set_format_type((marker == 1 || marker == 3) ? encrypted
+                                                              : TFileFormatType::FORMAT_PARQUET);
+        auto reader = std::make_unique<CapturingEncryptionInitReader>();
+        auto* captured = reader.get();
+        FileScannerV2 scanner(&state, &profile, std::move(reader));
+        scanner._params = &params;
+        scanner._local_state = &local_state;
+        const auto range = range_with_format("iceberg", (marker == 2 || marker == 4)
+                                                                ? encrypted
+                                                                : TFileFormatType::FORMAT_PARQUET);
+        ASSERT_TRUE(scanner._init_table_reader(range).ok());
+        EXPECT_EQ(marker == 0 ? TPushAggOp::type::COUNT : TPushAggOp::type::NONE,
+                  captured->aggregate);
+    }
+}
+
+class ErrorContextTableReader final : public format::NativeTableReader {
+public:
+    Status prepare_split(const format::SplitReadOptions&) override {
+        ++prepare_calls;
+        return prepare_status;
+    }
+    Status refresh_conjuncts(VExprContextSPtrs, std::optional<uint64_t>, bool,
+                             std::shared_ptr<const format::PredicateSnapshot>) override {
+        return refresh_status;
+    }
+    Status get_block(Block*, bool* eof) override {
+        ++read_calls;
+        *eof = read_eof;
+        return read_status;
+    }
+    Status close() override {
+        if (close_calls != nullptr) {
+            ++*close_calls;
+        }
+        return format::NativeTableReader::close();
+    }
+
+    Result<format::ScanSplitPlan> build_physical_splits(const FileScanSplit&) override {
+        ++plan_calls;
+        RETURN_IF_ERROR_RESULT(split_status);
+        return split_plan;
+    }
+
+    Status prepare_status;
+    Status refresh_status;
+    Status split_status;
+    format::ScanSplitPlan split_plan;
+    Status read_status;
+    int prepare_calls = 0;
+    int plan_calls = 0;
+    int read_calls = 0;
+    int* close_calls = nullptr;
+    bool read_eof = false;
+};
+
+class MissingFileLogSink : public google::LogSink {
+public:
+    explicit MissingFileLogSink(std::string path) : _path(std::move(path)) {
+        google::AddLogSink(this);
+    }
+    ~MissingFileLogSink() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity severity, const char*, const char* base_filename, int,
+              const google::LogMessageTime&, const char* message, size_t message_len) override {
+        std::string text(message, message_len);
+        if (severity == google::GLOG_WARNING &&
+            std::string_view(base_filename) == "file_scanner_v2.cpp" &&
+            text.find("FileScanner file not found:") != std::string::npos &&
+            text.find(_path) != std::string::npos) {
+            std::lock_guard lock(_mutex);
+            _messages.emplace_back(std::move(text));
+        }
+    }
+
+    std::vector<std::string> messages() const {
+        std::lock_guard lock(_mutex);
+        return _messages;
+    }
+
+private:
+    const std::string _path;
+    mutable std::mutex _mutex;
+    std::vector<std::string> _messages;
+};
+
+struct ReaderFailurePoint {
+    const char* name;
+    Status ErrorContextTableReader::*status;
+};
+
+struct ExpectedScanObservation {
+    int warnings = 0;
+    int skipped = 0;
+    int empty = 0;
+    int pruned = 0;
+    bool eof = false;
+    bool same_path = false;
+};
+
+void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::string& prefix,
+                        const Status& expected_status, ExpectedScanObservation expected) {
+    constexpr auto metric = "file_scanner_file_not_found";
+    const auto before = bvar::Variable::describe_exposed(metric);
+    ASSERT_FALSE(before.empty());
+    MissingFileLogSink warnings(prefix);
+    Block block;
+    bool eof = false;
+    const auto result = scanner._get_block_impl(&state, &block, &eof);
+    if (expected.eof || expected_status.ok()) {
+        EXPECT_TRUE(result.ok()) << result;
+    } else {
+        EXPECT_EQ(result.code(), expected_status.code()) << result;
+        EXPECT_EQ(result.msg(), std::string(expected_status.msg()) + ". cur path: " + prefix + "0");
+    }
+    EXPECT_EQ(eof, expected.eof);
+    EXPECT_EQ(scanner._not_found_file_counter->value(), expected.skipped);
+    EXPECT_EQ(scanner._empty_file_counter->value(), expected.empty);
+    EXPECT_EQ(state.num_finished_range(), expected.skipped + expected.empty + expected.pruned);
+    EXPECT_EQ(bvar::Variable::describe_exposed(metric),
+              std::to_string(std::stoull(before) + expected.warnings));
+    std::vector<std::string> expected_messages;
+    for (int i = 0; i < expected.warnings; ++i) {
+        expected_messages.push_back(
+                "FileScanner file not found: query_id=" + print_id(state.query_id()) +
+                " scan_range_path=" + prefix + std::to_string(expected.same_path ? 0 : i) +
+                " ignored=" + (expected.skipped ? "true" : "false") +
+                " error=" + expected_status.to_string_no_stack());
+    }
+    EXPECT_EQ(warnings.messages(), expected_messages);
+}
+
+void with_test_scanner(std::unique_ptr<format::ITableReader> reader,
+                       const TFileRangeDesc& range_template, const std::string& prefix,
+                       int range_count, bool same_path, auto check) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    state._query_id.__set_lo(0x1234);
+    RuntimeProfile profile("file_scan");
+    ObjectPool pool;
+    TDescriptorTable thrift_descriptors;
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    thrift_descriptors.tupleDescriptors.push_back(tuple);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descriptors, &descriptors).ok());
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_limit(-1);
+    plan.__set_row_tuples({0});
+    TFileScanNode scan;
+    scan.__set_tuple_id(0);
+    plan.__set_file_scan_node(scan);
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    parent._push_down_agg_type = TPushAggOp::type::NONE;
+    FileScanLocalState local_state(&state, &parent);
+    TFileScanRangeParams params;
+    params.__set_format_type(range_template.format_type);
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    TFileTextScanRangeParams text_params;
+    text_params.__set_column_separator(",");
+    text_params.__set_line_delimiter("\n");
+    TFileAttributes attributes;
+    attributes.__set_text_params(text_params);
+    params.__set_file_attributes(attributes);
+    TScanRangeParams split;
+    for (int i = 0; i < range_count; ++i) {
+        auto range = range_template;
+        range.__set_file_size(1024);
+        range.__set_size(1024);
+        range.__set_path(prefix + std::to_string(same_path ? 0 : i));
+        split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(std::move(range));
+    }
+    FileScannerV2 scanner(&state, &profile, std::move(reader));
+    scanner._params = &params;
+    scanner._local_state = &local_state;
+    scanner._io_ctx = std::make_shared<io::IOContext>();
+    const auto init = scanner._init_table_reader(range_template);
+    ASSERT_TRUE(init.ok()) << init;
+    scanner._constructed_scanners = 2;
+    ShardedKVCache cache(1);
+    scanner._kv_cache = &cache;
+    scanner._split_source = std::make_shared<LocalSplitSourceConnector>(
+            std::vector<TScanRangeParams> {std::move(split)}, 1);
+    scanner._file_counter = ADD_COUNTER(&profile, "FileNumber", TUnit::UNIT);
+    scanner._not_found_file_counter = ADD_COUNTER(&profile, "NotFoundFileNum", TUnit::UNIT);
+    scanner._empty_file_counter = ADD_COUNTER(&profile, "EmptyFileNum", TUnit::UNIT);
+    scanner._adaptive_batch_predicted_rows_counter =
+            ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
+    scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
+
+    check(scanner, state);
+}
+
+void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
+                            const TFileRangeDesc& range_template, const std::string& prefix,
+                            bool ignore, const Status& expected_status, int range_count,
+                            ExpectedScanObservation expected) {
+    SCOPED_TRACE(testing::Message()
+                 << "format=" << range_template.format_type << " table="
+                 << range_template.table_format_params.table_format_type << " ignore=" << ignore
+                 << " status=" << expected_status << " ranges=" << range_count);
+    test::set_config(config::ignore_not_found_file_in_external_table, ignore);
+
+    with_test_scanner(std::move(reader), range_template, prefix, range_count, expected.same_path,
+                      [&](FileScannerV2& scanner, RuntimeState& state) {
+                          expect_scan_output(scanner, state, prefix, expected_status, expected);
+                      });
+}
+
+void check_split_planning(const TFileRangeDesc& range, int scanners, bool expect_planning) {
+    SCOPED_TRACE(testing::Message()
+                 << "scanners=" << scanners << " target=" << range.target_split_size);
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    auto* observed = reader.get();
+    with_test_scanner(std::move(reader), range, "plan-input-", 1, false,
+                      [&](FileScannerV2& scanner, RuntimeState&) {
+                          // Start with a claimed split so the planning test needs no encrypted I/O.
+                          bool has_next = false;
+                          ASSERT_TRUE(scanner._split_source
+                                              ->get_next_split(&has_next, &scanner._current_split)
+                                              .ok());
+                          ASSERT_TRUE(has_next);
+                          scanner._current_range = scanner._current_split.materialize_range();
+                          scanner._constructed_scanners = scanners;
+                          const auto status = scanner._prepare_current_split();
+                          ASSERT_TRUE(status.ok()) << status;
+                          EXPECT_EQ(observed->plan_calls, expect_planning ? 1 : 0);
+                      });
+}
+
+class FileScannerMissingFileTest : public testing::TestWithParam<ReaderFailurePoint> {
+protected:
+    void check_scan(TFileFormatType::type format, const char* table, bool ignore,
+                    const Status& injected, int range_count, ExpectedScanObservation expected) {
+        auto reader = std::make_unique<ErrorContextTableReader>();
+        reader.get()->*(GetParam().status) = injected;
+        check_scan_observation(std::move(reader), range_with_format(table, format),
+                               "/missing-file-observation/input-", ignore, injected, range_count,
+                               expected);
+    }
+};
+
+TEST(FileScannerV2Test, EmptySplitPlanCompletesSourceWithoutReadingIt) {
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    reader->split_plan.emplace();
+    reader->read_status = Status::InternalError<false>("A fully pruned split must not be read");
+    check_scan_observation(std::move(reader),
+                           range_with_format("hive", TFileFormatType::FORMAT_PARQUET),
+                           "pruned-input-", false, Status::OK(), 1, {.pruned = 1, .eof = true});
+}
+
+TEST(FileScannerV2Test, ReportsMissingFilesFromLocalParquetAndCsvReaders) {
+    const test::ScopedTempDirectory dir("doris_file_scanner_missing_files");
+    const auto prefix = (dir.path() / "input-").string();
+    io::FileReaderOptions options;
+    options.file_size = 1024;
+    io::FileReaderSPtr file;
+    const auto missing = io::global_local_filesystem()->open_file(prefix + "0", &file, &options);
+    ASSERT_TRUE(missing.is<ErrorCode::NOT_FOUND>()) << missing;
+    for (auto file_format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_CSV_PLAIN}) {
+        for (bool ignore : {false, true}) {
+            check_scan_observation(
+                    format::hive::HiveReader::create_unique(),
+                    range_with_format("hive", file_format), prefix, ignore, missing, 1,
+                    {.warnings = 1, .skipped = static_cast<int>(ignore), .eof = ignore});
+        }
+    }
+}
+
+TEST(FileScannerV2Test, ReportsMissingIcebergDeleteFilesWithScanContext) {
+    const test::ScopedTempDirectory dir("doris_missing_iceberg_deletes");
+    const auto prefix = (dir.path() / "data-").string();
+    // Iceberg prepares delete predicates before opening the data file. Reuse the real reader,
+    // with distinct data/delete paths, so a warning cannot mistake one for the other.
+    for (int content : {1, 2}) {
+        for (auto file_format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
+            const auto delete_path = (dir.path() / ("delete-" + std::to_string(content) + "-" +
+                                                    std::to_string(file_format)))
+                                             .string();
+            io::FileReaderOptions options;
+            options.file_size = 1024;
+            io::FileReaderSPtr file;
+            const auto missing =
+                    io::global_local_filesystem()->open_file(delete_path, &file, &options);
+            ASSERT_TRUE(missing.is<ErrorCode::NOT_FOUND>()) << missing;
+            TIcebergDeleteFileDesc delete_file;
+            delete_file.__set_path(delete_path);
+            delete_file.__set_file_size(1024);
+            delete_file.__set_content(content);
+            delete_file.__set_file_format(file_format);
+            delete_file.__set_field_ids({1});
+            TIcebergFileDesc iceberg;
+            iceberg.__set_format_version(2);
+            iceberg.__set_delete_files({delete_file});
+            auto range = range_with_format("iceberg", file_format);
+            range.table_format_params.__set_iceberg_params(iceberg);
+            for (bool ignore : {false, true}) {
+                check_scan_observation(std::make_unique<format::iceberg::IcebergTableReader>(),
+                                       range, prefix, ignore, missing, 1, {.warnings = 1});
+            }
+        }
+    }
+}
+
+class FileScannerRowIdMissingFileTest : public testing::Test {
+protected:
+    static void check_reader_state(const FileScannerV2& scanner,
+                                   const ErrorContextTableReader* errors, int close_calls,
+                                   bool successful) {
+        // Successful row-id reads close and clear their reader before returning.
+        if (successful) {
+            EXPECT_EQ(scanner._table_reader, nullptr);
+            EXPECT_EQ(close_calls, 1);
+            return;
+        }
+        // Failed row-id reads retain the reader until the scanner is explicitly closed.
+        ASSERT_NE(scanner._table_reader, nullptr);
+        // Injected readers expose call counts; real readers share only the lifetime checks.
+        if (errors != nullptr) {
+            EXPECT_EQ(errors->prepare_calls, 1);
+            EXPECT_EQ(errors->read_calls, errors->prepare_status.ok() ? 1 : 0);
+            EXPECT_EQ(close_calls, 0);
+        }
+    }
+
+    void check_read(const TFileRangeDesc& range, const Status& expected_status,
+                    std::unique_ptr<ErrorContextTableReader> reader = nullptr) {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        state._query_id.__set_lo(0x5678);
+        RuntimeProfile profile("row_id_missing_file");
+        TFileScanRangeParams params;
+        params.__set_format_type(range.format_type);
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        TupleDescriptor tuple;
+        FileScannerV2 scanner(&state, &profile, &params, nullptr, &tuple);
+        auto* errors = reader.get();
+        int close_calls = 0;
+        if (reader != nullptr) {
+            reader->close_calls = &close_calls;
+        }
+        auto* sp = SyncPoint::get_instance();
+        sp->enable_processing();
+        Defer disable([&] { sp->disable_processing(); });
+        SyncPoint::CallbackGuard guard;
+        if (reader != nullptr) {
+            sp->set_call_back(
+                    "FileScannerV2::read_by_rows::create_reader",
+                    [&](auto&& args) {
+                        *try_any_cast<std::unique_ptr<format::ITableReader>*>(args[0]) =
+                                std::move(reader);
+                    },
+                    &guard);
+        }
+        constexpr auto metric = "file_scanner_file_not_found";
+        const auto before = bvar::Variable::describe_exposed(metric);
+        ASSERT_FALSE(before.empty());
+        MissingFileLogSink warnings(range.path);
+        Block block;
+        int64_t init_ms = 0;
+        int64_t read_ms = 0;
+        const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms);
+        EXPECT_EQ(status.code(), expected_status.code()) << status;
+        if (!expected_status.ok()) {
+            EXPECT_EQ(status.msg(),
+                      std::string(expected_status.msg()) + ". cur path: " + range.path);
+        }
+        check_reader_state(scanner, errors, close_calls, expected_status.ok());
+        const bool missing = expected_status.is<ErrorCode::NOT_FOUND>();
+        EXPECT_EQ(bvar::Variable::describe_exposed(metric),
+                  std::to_string(std::stoull(before) + static_cast<int>(missing)));
+        std::vector<std::string> expected_messages;
+        if (missing) {
+            expected_messages.push_back(
+                    "FileScanner file not found: query_id=" + print_id(state.query_id()) +
+                    " scan_range_path=" + range.path +
+                    " ignored=false error=" + expected_status.to_string_no_stack());
+        }
+        EXPECT_EQ(warnings.messages(), expected_messages);
+        EXPECT_TRUE(scanner.close(&state).ok());
+        if (errors != nullptr) {
+            EXPECT_EQ(close_calls, 1);
+        }
+        EXPECT_EQ(warnings.messages(), expected_messages);
+        EXPECT_EQ(bvar::Variable::describe_exposed(metric),
+                  std::to_string(std::stoull(before) + static_cast<int>(missing)));
+    }
+};
+
+TEST_F(FileScannerRowIdMissingFileTest, PrepareAndReadFailuresAlwaysPropagate) {
+    for (auto file_format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
+        auto range = range_with_format("hive", file_format);
+        for (bool prepare : {false, true}) {
+            for (bool ignore : {false, true}) {
+                test::set_config(config::ignore_not_found_file_in_external_table, ignore);
+                range.__set_path("/row-id-observation/" + std::to_string(file_format) + "-" +
+                                 std::to_string(prepare) + "-" + std::to_string(ignore));
+                for (const auto& failure : {Status::NotFound<false>("missing row-id input"),
+                                            Status::IOError<false>("NOT_FOUND is only text"),
+                                            Status::EndOfFile("interrupted row-id read")}) {
+                    auto reader = std::make_unique<ErrorContextTableReader>();
+                    (prepare ? reader->prepare_status : reader->read_status) = failure;
+                    check_read(range, failure, std::move(reader));
+                }
+            }
+        }
+    }
+}
+
+TEST_F(FileScannerRowIdMissingFileTest, LocalMissingFilesReachRealGetBlock) {
+    const test::ScopedTempDirectory dir("doris_row_id_missing_files");
+    for (auto file_format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
+        auto range = range_with_format("hive", file_format);
+        range.__set_path((dir.path() / std::to_string(file_format)).string());
+        range.__set_file_size(1024);
+        range.__set_size(1024);
+        io::FileReaderOptions options;
+        options.file_size = 1024;
+        io::FileReaderSPtr file;
+        const auto missing = io::global_local_filesystem()->open_file(range.path, &file, &options);
+        ASSERT_TRUE(missing.is<ErrorCode::NOT_FOUND>()) << missing;
+        for (bool ignore : {false, true}) {
+            test::set_config(config::ignore_not_found_file_in_external_table, ignore);
+            check_read(range, missing);
+        }
+    }
+}
+
+TEST_F(FileScannerRowIdMissingFileTest, SuccessfulReadDoesNotReportMissingFile) {
+    auto range = range_with_format("hive", TFileFormatType::FORMAT_PARQUET);
+    range.__set_path("/row-id-observation/success");
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    reader->read_eof = true;
+    check_read(range, Status::OK(), std::move(reader));
+}
+
+TEST_P(FileScannerMissingFileTest, ReportsMissingFilesWithEffectivePolicy) {
+    const auto missing = Status::NotFound<false>("missing reader input");
+    for (auto format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_CSV_PLAIN}) {
+        check_scan(format, "hive", true, missing, 2, {.warnings = 2, .skipped = 2, .eof = true});
+        check_scan(format, "hive", false, missing, 1, {.warnings = 1});
+        check_scan(format, "iceberg", true, missing, 1, {.warnings = 1});
+    }
+}
+
+TEST_P(FileScannerMissingFileTest, ReportsEachMissingSplitOfTheSameFile) {
+    check_scan(TFileFormatType::FORMAT_PARQUET, "hive", true, Status::NotFound("missing file"), 2,
+               {.warnings = 2, .skipped = 2, .eof = true, .same_path = true});
+}
+
+TEST_P(FileScannerMissingFileTest, ReportsOnlyNotFoundStatus) {
+    const auto format = TFileFormatType::FORMAT_PARQUET;
+    check_scan(format, "hive", true, Status::IOError<false>("NOT_FOUND is only text"), 1, {});
+    check_scan(format, "hive", true, Status::EndOfFile("empty input"), 1,
+               {.empty = 1, .eof = true});
+    check_scan(format, "hive", false, Status::EndOfFile("empty input"), 2,
+               {.empty = 2, .eof = true});
+    check_scan(format, "hive", true, Status::NotFound<false>("unused status"), 0, {.eof = true});
+    check_scan(format, "hive", true, Status::OK(), 1, {});
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        ReaderStages, FileScannerMissingFileTest,
+        testing::Values(ReaderFailurePoint {"Prepare", &ErrorContextTableReader::prepare_status},
+                        ReaderFailurePoint {"PlanSplits", &ErrorContextTableReader::split_status},
+                        ReaderFailurePoint {"Read", &ErrorContextTableReader::read_status}),
+        [](const auto& info) { return info.param.name; });
+
+TEST(FileScannerV2Test, InterruptedReadDoesNotCompleteAnEmptySplit) {
+    for (bool stop_scanner : {false, true}) {
+        SCOPED_TRACE(stop_scanner);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("interrupted_read");
+        auto reader = std::make_unique<ErrorContextTableReader>();
+        reader->read_status = Status::EndOfFile("stop read.");
+        FileScannerV2 scanner(&state, &profile, std::move(reader));
+        scanner._has_prepared_split = true;
+        scanner._current_split.source_progress = std::make_shared<SourceSplitProgress>();
+        scanner._split_source =
+                std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {}, 1);
+        scanner._empty_file_counter = ADD_COUNTER(&profile, "EmptyFileNum", TUnit::UNIT);
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        scanner._should_stop = stop_scanner;
+        scanner._io_ctx->should_stop = !stop_scanner;
+
+        Block block;
+        bool eof = false;
+        const auto status = scanner._get_block_impl(&state, &block, &eof);
+        EXPECT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
+        EXPECT_EQ(scanner._empty_file_counter->value(), 0);
+        EXPECT_EQ(state.num_finished_range(), 0);
+        EXPECT_TRUE(scanner._has_prepared_split);
+    }
+}
+
+TEST(FileScannerV2Test, ReaderErrorsRetainCurrentPathAndOrcContext) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("file_error_context");
+    TFileScanRangeParams params;
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    auto* errors = reader.get();
+    FileScannerV2 scanner(&state, &profile, std::move(reader));
+    scanner._params = &params;
+    scanner._io_ctx = std::make_shared<io::IOContext>();
+    scanner._has_prepared_split = true;
+    Block block;
+    bool eof = false;
+    for (const auto format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
+        params.__set_format_type(format);
+        const std::string reason = format == TFileFormatType::FORMAT_ORC
+                                           ? "Orc row reader nextBatch failed. reason = bad data"
+                                           : "bad data";
+        errors->read_status = Status::InvalidArgument(reason);
+        for (const auto* path : {"s3://test-bucket/first.data", "s3://test-bucket/second.data"}) {
+            scanner._current_range.__set_path(path);
+            auto status = scanner._get_block_impl(&state, &block, &eof);
+            EXPECT_EQ(status.code(), ErrorCode::INVALID_ARGUMENT);
+            EXPECT_NE(status.to_string().find(reason), std::string::npos) << status;
+            EXPECT_NE(status.to_string().find(std::string(". cur path: ") + path),
+                      std::string::npos)
+                    << status;
+            EXPECT_FALSE(eof);
+        }
+    }
+    errors->read_status = Status::OK();
+    EXPECT_TRUE(scanner._get_block_impl(&state, &block, &eof).ok());
+}
+
+TEST(FileScannerV2Test, RefreshErrorsRetainCurrentPath) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("refresh_error_context");
+    ObjectPool pool;
+    TDescriptorTable thrift_descriptors;
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    thrift_descriptors.tupleDescriptors.push_back(tuple);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descriptors, &descriptors).ok());
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_limit(-1);
+    plan.__set_row_tuples({0});
+    TFileScanNode scan;
+    scan.__set_tuple_id(0);
+    plan.__set_file_scan_node(scan);
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    FileScanLocalState local_state(&state, &parent);
+    TFileScanRangeParams params;
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    reader->refresh_status = Status::InvalidArgument("injected refresh failure");
+    FileScannerV2 scanner(&state, &profile, std::move(reader));
+    scanner._params = &params;
+    scanner._local_state = &local_state;
+    scanner._has_prepared_split = true;
+    scanner._applied_rf_num = 1;
+    scanner._current_range.__set_path("s3://test-bucket/refresh.parquet");
+    Block block;
+    bool eof = false;
+    const auto status = scanner._get_block_impl(&state, &block, &eof);
+    EXPECT_EQ(status.code(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_NE(status.to_string().find("injected refresh failure"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find(". cur path: s3://test-bucket/refresh.parquet"),
+              std::string::npos)
+            << status;
+}
+
+TEST(FileScannerV2Test, OpenErrorsNameSelectedRangeBeforePreparingReader) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("open_error_context");
+    TFileScanRangeParams params;
+    TScanRangeParams split;
+    auto range = range_with_format("lakesoul", TFileFormatType::FORMAT_PARQUET);
+    range.__set_path("s3://test-bucket/unsupported.file");
+    split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(range);
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._params = &params;
+    scanner._split_source =
+            std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {split}, 1);
+    const auto status = scanner._open_impl(&state);
+    EXPECT_EQ(status.code(), ErrorCode::NOT_IMPLEMENTED_ERROR);
+    EXPECT_NE(status.to_string().find("LakeSoul reads are no longer supported"), std::string::npos)
+            << status;
+    EXPECT_NE(status.to_string().find(". cur path: s3://test-bucket/unsupported.file"),
+              std::string::npos)
+            << status;
+    EXPECT_EQ(scanner.get_current_scan_range_name(), range.path);
+}
+
+TEST(FileScannerV2Test, PrepareErrorsNameNextFileInsteadOfPreviousFile) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("prepare_error_context");
+    ObjectPool pool;
+    TDescriptorTable thrift_descriptors;
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    thrift_descriptors.tupleDescriptors.push_back(tuple);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descriptors, &descriptors).ok());
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_limit(-1);
+    plan.__set_row_tuples({0});
+    TFileScanNode scan;
+    scan.__set_tuple_id(0);
+    plan.__set_file_scan_node(scan);
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    FileScanLocalState local_state(&state, &parent);
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_WAL);
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    reader->prepare_status = Status::InvalidArgument("injected prepare failure");
+    FileScannerV2 scanner(&state, &profile, std::move(reader));
+    scanner._params = &params;
+    scanner._local_state = &local_state;
+    scanner._io_ctx = std::make_shared<io::IOContext>();
+    scanner._adaptive_batch_predicted_rows_counter =
+            ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
+    scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
+    scanner._current_range.__set_path("s3://test-bucket/previous.wal");
+    auto range = range_with_format("", TFileFormatType::FORMAT_WAL);
+    range.__set_path("s3://test-bucket/next.wal");
+    TScanRangeParams split;
+    split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(range);
+    scanner._split_source =
+            std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {split}, 1);
+    Block block;
+    bool eof = false;
+    const auto status = scanner._get_block_impl(&state, &block, &eof);
+    EXPECT_EQ(status.code(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_NE(status.to_string().find("injected prepare failure"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find(". cur path: s3://test-bucket/next.wal"), std::string::npos)
+            << status;
+    EXPECT_EQ(status.to_string().find("previous.wal"), std::string::npos) << status;
+}
+
+TEST(FileScannerV2Test, RowIdErrorsRetainCurrentPath) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("row_id_error_context");
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_CSV_PLAIN);
+    auto range = range_with_format("", TFileFormatType::FORMAT_CSV_PLAIN);
+    range.__set_path("s3://test-bucket/row-id.csv");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._params = &params;
+    Block block;
+    int64_t init_ms = 0;
+    int64_t read_ms = 0;
+    const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms);
+    EXPECT_EQ(status.code(), ErrorCode::NOT_IMPLEMENTED_ERROR);
+    EXPECT_NE(status.to_string().find("row-id fetch supports only"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find(". cur path: s3://test-bucket/row-id.csv"), std::string::npos)
+            << status;
+}
+
 VExprSPtr slot_ref(int slot_id, int column_id, DataTypePtr type, const std::string& name) {
     return VSlotRef::create_shared(slot_id, column_id, -1, std::move(type), name);
 }
 
 TExprNode bool_in_pred_node();
-
-class UnsafePartitionPredicate final : public VExpr {
-public:
-    UnsafePartitionPredicate() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
-
-    Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t count,
-                               ColumnPtr& result_column) const override {
-        auto result = ColumnUInt8::create();
-        result->get_data().resize_fill(count, 1);
-        result_column = std::move(result);
-        return Status::OK();
-    }
-
-    const std::string& expr_name() const override { return _expr_name; }
-    bool is_safe_to_execute_on_selected_rows() const override { return false; }
-
-private:
-    const std::string _expr_name = "UnsafePartitionPredicate";
-};
 
 class UndigestibleRuntimePredicate final : public VExpr {
 public:
@@ -212,8 +2094,8 @@ public:
               _enable_file_cache(config::enable_file_cache) {}
 
     ~CloudFileCacheConfigGuard() {
-        config::cloud_unique_id = _cloud_unique_id;
-        config::enable_file_cache = _enable_file_cache;
+        test::set_config(config::cloud_unique_id, _cloud_unique_id);
+        test::set_config(config::enable_file_cache, _enable_file_cache);
     }
 
 private:
@@ -303,118 +2185,6 @@ VExprContextSPtr int_minmax_runtime_filter(int32_t upper_bound, int filter_id) {
 
 } // namespace
 
-// Scenario: FileScannerV2::is_supported should honor table format, scan params format, and the
-// optional per-range file format override as a single matrix.
-TEST(FileScannerV2Test, SupportedFormatMatrix) {
-    struct Case {
-        std::string table_format;
-        TFileFormatType::type params_format;
-        std::optional<TFileFormatType::type> range_format;
-        bool expected;
-    };
-
-    const std::vector<Case> cases {
-            {"", TFileFormatType::FORMAT_PARQUET, std::nullopt, true},
-            {"tvf", TFileFormatType::FORMAT_PARQUET, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_PARQUET, std::nullopt, true},
-            {"iceberg", TFileFormatType::FORMAT_PARQUET, std::nullopt, true},
-            {"paimon", TFileFormatType::FORMAT_PARQUET, std::nullopt, true},
-            // A fluss range that does not say it is a lake split is a range of fluss's own log,
-            // and those are read through JNI alone; see FlussRangesAreSupportedByTheirRangeKind
-            // for the lake shapes.
-            {"fluss", TFileFormatType::FORMAT_PARQUET, std::nullopt, false},
-            {"fluss", TFileFormatType::FORMAT_JNI, std::nullopt, true},
-            {"hudi", TFileFormatType::FORMAT_PARQUET, std::nullopt, true},
-            {"jdbc", TFileFormatType::FORMAT_PARQUET, std::nullopt, false},
-            {"", TFileFormatType::FORMAT_JNI, std::nullopt, false},
-            {"hive", TFileFormatType::FORMAT_ORC, std::nullopt, true},
-            {"transactional_hive", TFileFormatType::FORMAT_ORC, std::nullopt, false},
-            {"jdbc", TFileFormatType::FORMAT_JNI, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_JNI, std::nullopt, false},
-            {"", TFileFormatType::FORMAT_CSV_PLAIN, std::nullopt, true},
-            {"tvf", TFileFormatType::FORMAT_CSV_GZ, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_CSV_BZ2, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_CSV_LZ4FRAME, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_CSV_LZ4BLOCK, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_CSV_LZOP, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_CSV_DEFLATE, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_CSV_SNAPPYBLOCK, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_PROTO, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_TEXT, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_JSON, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC, true},
-            {"hive", TFileFormatType::FORMAT_ORC, TFileFormatType::FORMAT_PARQUET, true},
-            {"hive", TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_CSV_PLAIN, true},
-            {"hive", TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_TEXT, true},
-            {"hive", TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_JSON, true},
-            {"remote_doris", TFileFormatType::FORMAT_ARROW, std::nullopt, true},
-            {"hive", TFileFormatType::FORMAT_ARROW, std::nullopt, false},
-            {"", TFileFormatType::FORMAT_ARROW, std::nullopt, false},
-            {"", TFileFormatType::FORMAT_WAL, std::nullopt, true},
-            {"", TFileFormatType::FORMAT_ES_HTTP, std::nullopt, false},
-            {"", TFileFormatType::FORMAT_LANCE, std::nullopt, false},
-    };
-
-    for (const auto& test_case : cases) {
-        TFileScanRangeParams params;
-        params.__set_format_type(test_case.params_format);
-        auto range = range_with_format(test_case.table_format,
-                                       test_case.range_format.value_or(test_case.params_format));
-        if (!test_case.range_format.has_value()) {
-            range.__isset.format_type = false;
-        }
-        EXPECT_EQ(FileScannerV2::is_supported(params, range), test_case.expected)
-                << "table_format=" << test_case.table_format
-                << ", params_format=" << static_cast<int>(test_case.params_format)
-                << ", range_has_format=" << test_case.range_format.has_value();
-    }
-
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
-    EXPECT_FALSE(FileScannerV2::is_supported(params, hudi_range_with_delta_logs()));
-}
-
-TEST(FileScannerV2Test, ArrowVariantRequiresNativeCarrier) {
-    EXPECT_TRUE(FileScannerV2::TEST_validate_variant_projection(TFileFormatType::FORMAT_ARROW, true,
-                                                                "adbc")
-                        .ok());
-    EXPECT_TRUE(FileScannerV2::TEST_validate_variant_projection(TFileFormatType::FORMAT_ARROW,
-                                                                false, "remote_doris")
-                        .ok());
-    EXPECT_TRUE(FileScannerV2::TEST_validate_variant_projection(TFileFormatType::FORMAT_PARQUET,
-                                                                true, "iceberg")
-                        .ok());
-
-    const auto status = FileScannerV2::TEST_validate_variant_projection(
-            TFileFormatType::FORMAT_ARROW, true, "remote_doris");
-    EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
-    EXPECT_NE(status.to_string().find(
-                      "External Variant Arrow reads require an ADBC native Variant carrier"),
-              std::string::npos)
-            << status;
-}
-
-// Scenario: Iceberg position-delete system table splits use FileScannerV2 for both native delete
-// formats and V3 deletion vectors. Avro remains unsupported and is rejected by FE before routing.
-TEST(FileScannerV2Test, IcebergPositionDeletesSupportNativeFormats) {
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
-
-    const auto parquet_position_delete = iceberg_position_deletes_range(
-            TFileFormatType::FORMAT_PARQUET, kIcebergPositionDeleteContent);
-    const auto parquet_deletion_vector = iceberg_position_deletes_range(
-            TFileFormatType::FORMAT_PARQUET, kIcebergDeletionVectorContent);
-    const auto orc_position_delete = iceberg_position_deletes_range(TFileFormatType::FORMAT_ORC,
-                                                                    kIcebergPositionDeleteContent);
-    const auto avro_position_delete = iceberg_position_deletes_range(TFileFormatType::FORMAT_AVRO,
-                                                                     kIcebergPositionDeleteContent);
-
-    EXPECT_TRUE(FileScannerV2::is_supported(params, parquet_position_delete));
-    EXPECT_TRUE(FileScannerV2::is_supported(params, parquet_deletion_vector));
-    EXPECT_TRUE(FileScannerV2::is_supported(params, orc_position_delete));
-    EXPECT_FALSE(FileScannerV2::is_supported(params, avro_position_delete));
-}
-
 // Ready IN/Bloom/MinMax runtime filters all expose their payload through get_digest(). Rebuilding
 // the scanner digest must therefore be stable for the same payload and isolated for a different
 // payload. An RF without a complete digest remains the zero-digest safety fallback.
@@ -444,120 +2214,43 @@ TEST(FileScannerV2Test, ConditionCacheDigestIncludesRuntimeFilterPayload) {
               0);
 }
 
-TEST(FileScannerV2Test, FileScanLocalStateSelectsV2ForSupportedQueriesOnly) {
-    TQueryOptions query_options;
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
-
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-
-    query_options.__set_enable_file_scanner_v2(true);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, true, params));
-
-    params.__set_format_type(TFileFormatType::FORMAT_WAL);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.__set_format_type(TFileFormatType::FORMAT_JNI);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-
-    const std::vector<TFileFormatType::type> unsupported_formats {TFileFormatType::FORMAT_ES_HTTP,
-                                                                  TFileFormatType::FORMAT_LANCE};
-    for (const auto format : unsupported_formats) {
-        params.__set_format_type(format);
-        EXPECT_FALSE(
-                FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
+TEST(FileScannerV2Test, PredicateSnapshotSurvivesSplitsAndChangesOnLateRuntimeFilters) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("predicate_snapshot");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._is_load = false;
+    scanner._slot_id_to_global_index.emplace(1, format::GlobalIndex(0));
+    scanner._conjuncts = {int_in_runtime_filter({7, 9}, 1)};
+    scanner._applied_rf_num = 1;
+    VExprContextSPtrs conjuncts;
+    ASSERT_TRUE(scanner._build_table_conjuncts(&conjuncts).ok());
+    const auto first = scanner._predicate_snapshot;
+    ASSERT_NE(first, nullptr);
+    const auto digest = first->digest();
+    ASSERT_TRUE(digest.has_value());
+    for (int split = 0; split < 10; ++split) {
+        ASSERT_TRUE(scanner._build_table_conjuncts(&conjuncts).ok());
+        EXPECT_EQ(scanner._predicate_snapshot, first);
+        EXPECT_EQ(scanner._predicate_snapshot->digest(), digest);
     }
-
-    params.__set_format_type(TFileFormatType::FORMAT_ORC);
-    TTableFormatFileDesc table_format_params;
-    table_format_params.__set_table_format_type("transactional_hive");
-    params.__set_table_format_params(table_format_params);
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-
-    params.table_format_params.__set_table_format_type("hive");
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-
-    query_options.__set_enable_file_scanner_v2(false);
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-
-    params.format_type = TFileFormatType::FORMAT_PARQUET;
-    params.__set_hive_parquet_time_zone("Asia/Shanghai");
-    // An intermediate FE's explicit field 36 also needs a reader that can honor its timezone.
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.__isset.hive_parquet_time_zone = false;
-    params.__set_parquet_timestamp_semantics_version(1);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, true, params));
-    // Paimon keeps FORMAT_JNI at scan level even when its ranges are native Parquet files.
-    params.format_type = TFileFormatType::FORMAT_JNI;
-    params.__set_paimon_predicate("encoded-predicate");
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.__set_history_schema_info({schema::external::TSchema {}});
-    // Native ORC has history schemas too; that metadata alone must not override the session.
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.__set_contains_native_parquet(false);
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.__set_contains_native_parquet(true);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.__set_parquet_timestamp_semantics_version(0);
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.__set_hive_parquet_time_zone("");
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    params.format_type = TFileFormatType::FORMAT_ORC;
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
+    scanner._conjuncts.push_back(int_minmax_runtime_filter(10, 2));
+    scanner._applied_rf_num = 2;
+    ASSERT_TRUE(scanner._build_table_conjuncts(&conjuncts).ok());
+    EXPECT_NE(scanner._predicate_snapshot, first);
+    EXPECT_NE(scanner._predicate_snapshot->digest(), digest);
+    EXPECT_EQ(first->digest(), digest);
 }
 
-TEST(FileScannerV2Test, IcebergOrcDefaultCannotHideDeferredParquetRanges) {
-    TQueryOptions options;
-    options.__set_enable_file_scanner_v2(false);
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_ORC);
-    params.__set_iceberg_scan_semantics_version(2);
-    params.__set_parquet_timestamp_semantics_version(1);
-    // Scanner construction precedes remote split delivery; the default says nothing about
-    // retained Parquet files after changing write.format.default to ORC.
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, true, params));
-    params.__isset.parquet_timestamp_semantics_version = false;
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
-    params.__set_hive_parquet_time_zone("");
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
-    params.__isset.iceberg_scan_semantics_version = false;
-    EXPECT_FALSE(FileScanLocalState::TEST_should_use_file_scanner_v2(options, false, params));
-}
+TEST(FileScannerV2Test, RemoteSplitSourceStopsLocallyWithoutQueryCancellation) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1);
+    std::atomic_bool scanner_stop {true};
+    bool has_next = true;
+    TFileRangeDesc range;
 
-TEST(FileScannerV2Test, LegacyCountExemptionRequiresMetadataCountOnEveryRange) {
-    auto scan_range = [](std::optional<int64_t> row_count) {
-        TScanRangeParams params;
-        auto& file_range = params.scan_range.ext_scan_range.file_scan_range;
-        TFileRangeDesc range;
-        if (row_count.has_value()) {
-            TTableFormatFileDesc table_format;
-            table_format.__set_table_level_row_count(*row_count);
-            range.__set_table_format_params(table_format);
-        }
-        file_range.ranges.push_back(std::move(range));
-        return params;
-    };
-
-    LocalSplitSourceConnector proven({scan_range(4), scan_range(0)}, 2);
-    EXPECT_TRUE(proven.all_ranges_have_table_level_row_count());
-
-    LocalSplitSourceConnector missing({scan_range(4), scan_range(std::nullopt)}, 2);
-    EXPECT_FALSE(missing.all_ranges_have_table_level_row_count());
-
-    LocalSplitSourceConnector invalid({scan_range(4), scan_range(-1)}, 2);
-    EXPECT_FALSE(invalid.all_ranges_have_table_level_row_count());
-}
-
-TEST(FileScannerV2Test, JniCompatibilityShapesUseV2Scanner) {
-    TQueryOptions query_options;
-    query_options.__set_enable_file_scanner_v2(true);
-
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_JNI);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    EXPECT_TRUE(FileScannerV2::is_supported(params, legacy_paimon_jni_range_without_reader_type()));
+    ASSERT_FALSE(state.is_cancelled());
+    ASSERT_TRUE(source.get_next(&has_next, &range, &scanner_stop).ok());
+    EXPECT_FALSE(has_next);
 }
 
 // Scenario: every range of a fluss scan carries the one table format "fluss", and which side reads
@@ -565,49 +2258,6 @@ TEST(FileScannerV2Test, JniCompatibilityShapesUseV2Scanner) {
 // fluss.range_type. Support therefore follows that key: a lake split is supported exactly where the
 // paimon payload it carries is, not by a separate rule that could start disagreeing with paimon's
 // after the sibling changes how it plans a split.
-TEST(FileScannerV2Test, FlussRangesAreSupportedByTheirRangeKind) {
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_JNI);
-
-    auto serialized_split = legacy_paimon_jni_range_without_reader_type();
-    serialized_split.table_format_params.__set_table_format_type("fluss");
-    serialized_split.table_format_params.__set_fluss_params(
-            {{"fluss.range_type", "LAKE_SUPPRESS"}, {"fluss.union.tail", ":0:0:9"}});
-    EXPECT_TRUE(FileScannerV2::is_supported(params, serialized_split));
-
-    auto native_file_as_jni = range_with_format("fluss", TFileFormatType::FORMAT_JNI);
-    native_file_as_jni.table_format_params.__set_fluss_params({{"fluss.range_type", "LAKE"}});
-    TPaimonFileDesc paimon_params;
-    paimon_params.__set_file_format("orc");
-    native_file_as_jni.table_format_params.__set_paimon_params(paimon_params);
-    EXPECT_TRUE(FileScannerV2::is_supported(params, native_file_as_jni));
-
-    // A plain native lake split, in both physical formats the sibling plans.
-    for (const auto native_format :
-         {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
-        auto native_split = range_with_format("fluss", native_format);
-        native_split.table_format_params.__set_fluss_params({{"fluss.range_type", "LAKE"}});
-        EXPECT_TRUE(FileScannerV2::is_supported(params, native_split))
-                << "native_format=" << static_cast<int>(native_format);
-    }
-
-    // No paimon payload at all is not a split the fluss reader can hand to the sibling.
-    auto lake_without_payload = range_with_format("fluss", TFileFormatType::FORMAT_JNI);
-    lake_without_payload.table_format_params.__set_fluss_params({{"fluss.range_type", "LAKE"}});
-    EXPECT_FALSE(FileScannerV2::is_supported(params, lake_without_payload));
-
-    // A suppressed lake split requires the Java Paimon payload the union wrapper understands.
-    // Refuse any other reader cleanly rather than reading a lake half without its suppression.
-    auto non_java_split = range_with_format("fluss", TFileFormatType::FORMAT_JNI);
-    non_java_split.table_format_params.__set_fluss_params(
-            {{"fluss.range_type", "LAKE_SUPPRESS"}, {"fluss.union.tail", ":0:0:9"}});
-    TPaimonFileDesc native_reader_params;
-    native_reader_params.__set_reader_type(TPaimonReaderType::PAIMON_NATIVE);
-    native_reader_params.__set_file_format("parquet");
-    non_java_split.table_format_params.__set_paimon_params(std::move(native_reader_params));
-    EXPECT_FALSE(FileScannerV2::is_supported(params, non_java_split));
-}
-
 // The scanner builds ONE reader from the first range and keeps it for its whole life, so the one
 // "fluss" format must map to the hybrid dispatcher whichever range kind happens to arrive first --
 // and the retired per-range format "fluss_union" must not resolve to a reader at all.
@@ -625,20 +2275,55 @@ TEST(FileScannerV2Test, EveryFlussRangeGetsTheOneHybridReader) {
     auto lake_range = range_with_format("fluss", TFileFormatType::FORMAT_PARQUET);
     lake_range.table_format_params.__set_fluss_params({{"fluss.range_type", "LAKE"}});
 
-    std::unique_ptr<format::TableReader> from_log_range;
-    std::unique_ptr<format::TableReader> from_lake_range;
+    std::unique_ptr<format::ITableReader> from_log_range;
+    std::unique_ptr<format::ITableReader> from_lake_range;
     ASSERT_TRUE(scanner._create_table_reader_for_format(log_range, &from_log_range).ok());
     ASSERT_TRUE(scanner._create_table_reader_for_format(lake_range, &from_lake_range).ok());
-    const format::TableReader& log_reader = *from_log_range;
-    const format::TableReader& lake_reader = *from_lake_range;
+    const format::ITableReader& log_reader = *from_log_range;
+    const format::ITableReader& lake_reader = *from_lake_range;
     EXPECT_TRUE(typeid(log_reader) == typeid(format::fluss::FlussHybridReader));
     EXPECT_TRUE(typeid(lake_reader) == typeid(format::fluss::FlussHybridReader));
 
-    std::unique_ptr<format::TableReader> from_retired_format;
+    std::unique_ptr<format::ITableReader> from_retired_format;
     const auto retired = scanner._create_table_reader_for_format(
             range_with_format("fluss_union", TFileFormatType::FORMAT_PARQUET),
             &from_retired_format);
     EXPECT_TRUE(retired.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << retired;
+}
+
+TEST(FileScannerV2Test, TimestampPartitionUsesSessionTimezone) {
+    TimezoneUtils::load_timezones_to_cache();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("timestamp_partition");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    SlotDescriptor slot;
+    slot._type = std::make_shared<DataTypeTimeStampTz>();
+
+    for (const auto& [timezone, offset] :
+         std::vector<std::pair<std::string, std::string>> {{"UTC", "+00:00"},
+                                                           {"Asia/Shanghai", "+08:00"},
+                                                           {"America/Los_Angeles", "-08:00"}}) {
+        state.set_timezone(timezone);
+        Field local;
+        const auto status =
+                scanner._parse_partition_value(&slot, "2023-12-01 08:00:00", false, &local);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(local.get<TYPE_TIMESTAMPTZ>().to_string(state.timezone_obj()),
+                  "2023-12-01 08:00:00.000000" + offset);
+    }
+
+    // An offset in the partition value overrides the session zone, as it does for SQL literals.
+    state.set_timezone("UTC");
+    Field explicit_offset;
+    ASSERT_TRUE(scanner._parse_partition_value(&slot, "2023-12-01 08:00:00+08:00", false,
+                                               &explicit_offset)
+                        .ok());
+    EXPECT_EQ(explicit_offset.get<TYPE_TIMESTAMPTZ>().to_string(state.timezone_obj()),
+              "2023-12-01 00:00:00.000000+00:00");
+    Field null_value;
+    ASSERT_TRUE(scanner._parse_partition_value(&slot, "not a timestamp", true, &null_value).ok());
+    EXPECT_EQ(null_value.get_type(), TYPE_NULL);
+    EXPECT_FALSE(scanner._parse_partition_value(&slot, "not a timestamp", false, &null_value).ok());
 }
 
 TEST(FileScannerV2Test, FailedTableReaderCloseCanBeRetriedThroughScanner) {
@@ -704,27 +2389,12 @@ TEST(FileScannerV2Test, PartitionPruningRemainsEnabledWhenSessionSwitchIsFalse) 
     EXPECT_EQ(captured->partition_prune_conjunct_count, 1);
 }
 
-// Scenario: Once FileScannerV2 is selected, an unsupported range must fail instead of falling back
-// to FileScanner.
-TEST(FileScannerV2Test, ValidateScanRangeRejectsUnsupportedRange) {
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
-
-    const auto supported = range_with_format("hive", TFileFormatType::FORMAT_PARQUET);
-    EXPECT_TRUE(FileScannerV2::TEST_validate_scan_range(params, supported).ok());
-
-    const auto unsupported = range_with_format("lakesoul", TFileFormatType::FORMAT_PARQUET);
-    const auto status = FileScannerV2::TEST_validate_scan_range(params, unsupported);
-    EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
-    EXPECT_NE(status.to_string().find("lakesoul"), std::string::npos);
-}
-
 // Scenario: external file scan IO contexts are query readers for SELECT so the shared file-cache
 // gate can apply the query-level remote scan write limiter.
 TEST(FileScannerV2Test, FileScanIoContextPropagatesQueryLimiterForSelect) {
     CloudFileCacheConfigGuard config_guard;
-    config::cloud_unique_id = "file_scanner_io_context_ut";
-    config::enable_file_cache = true;
+    test::set_config(config::cloud_unique_id, "file_scanner_io_context_ut");
+    test::set_config(config::enable_file_cache, true);
 
     TQueryOptions query_options;
     query_options.__set_query_type(TQueryType::SELECT);
@@ -768,8 +2438,34 @@ TEST(FileScannerV2Test, FileScanIoContextDoesNotMarkLoadAsQueryReader) {
     EXPECT_EQ(io_ctx->remote_scan_cache_write_limiter, nullptr);
 }
 
+// Both scanner generations use this helper, so query options must survive FE/BE version skew.
+TEST(FileScannerV2Test, FileScanIoContextUsesExplicitQueryAdaptorOption) {
+    MockRuntimeState state;
+    state._query_id = make_query_id();
+    state._query_ctx = nullptr;
+    TQueryOptions options;
+    options.__set_query_type(TQueryType::SELECT);
+    state.set_query_options(options);
+    EXPECT_FALSE(create_file_scan_io_context(&state)->enable_file_cache_io_adaptor);
+
+    options.__set_enable_file_cache_io_adaptor(true);
+    state.set_query_options(options);
+    auto enabled = create_file_scan_io_context(&state);
+    EXPECT_TRUE(enabled->enable_file_cache_io_adaptor);
+
+    options.__set_enable_file_cache_io_adaptor(false);
+    state.set_query_options(options);
+    EXPECT_FALSE(create_file_scan_io_context(&state)->enable_file_cache_io_adaptor);
+    EXPECT_TRUE(enabled->enable_file_cache_io_adaptor);
+
+    options.__set_query_type(TQueryType::LOAD);
+    options.__set_enable_file_cache_io_adaptor(true);
+    state.set_query_options(options);
+    EXPECT_FALSE(create_file_scan_io_context(&state)->enable_file_cache_io_adaptor);
+}
+
 // Scenario: FileScannerV2 converts only the file formats implemented by format_v2 readers and
-// rejects everything else before TableReader::init sees an unsupported FileFormat.
+// rejects everything else before NativeTableReader::init sees an unsupported FileFormat.
 TEST(FileScannerV2Test, FileFormatConversionMatrix) {
     struct Case {
         TFileFormatType::type input;
@@ -791,6 +2487,7 @@ TEST(FileScannerV2Test, FileFormatConversionMatrix) {
             {TFileFormatType::FORMAT_JSON, format::FileFormat::JSON},
             {TFileFormatType::FORMAT_ARROW, format::FileFormat::ARROW},
             {TFileFormatType::FORMAT_WAL, format::FileFormat::WAL},
+            {TFileFormatType::FORMAT_LANCE, format::FileFormat::LANCE},
             {TFileFormatType::FORMAT_ORC, format::FileFormat::ORC},
     };
 
@@ -958,25 +2655,6 @@ TEST(FileScannerV2Test, FileCacheStatisticsArePublishedToScannerProfile) {
     EXPECT_TRUE(children.at("IO").contains("FileCache"));
 }
 
-TEST(FileScannerV2Test, NotFoundIsSkippedOnlyWhenConfigured) {
-    const auto not_found = Status::NotFound("missing external file");
-    EXPECT_TRUE(FileScannerV2::TEST_should_skip_not_found(not_found, true));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_not_found(not_found, false));
-    EXPECT_FALSE(
-            FileScannerV2::TEST_should_skip_not_found(Status::InternalError("read failed"), true));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_not_found(Status::OK(), true));
-}
-
-TEST(FileScannerV2Test, EndOfFileIsSkippedAsEmptySplit) {
-    EXPECT_TRUE(FileScannerV2::TEST_should_skip_empty(Status::EndOfFile("empty file"), false));
-    // Deletion-vector and Parquet readers also use EOF to unwind an interrupted read. Once either
-    // scanner stop flag is visible, the same status is no longer evidence of an empty file.
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_empty(Status::EndOfFile("stop read."), true));
-    EXPECT_FALSE(
-            FileScannerV2::TEST_should_skip_empty(Status::InternalError("read failed"), false));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_empty(Status::OK(), false));
-}
-
 TEST(FileScannerV2Test, OrcScannerResidualFilterRetainsNextBatchContext) {
     auto status = FileScannerV2::TEST_contextualize_output_filter_status(
             Status::InvalidArgument("synthetic row filter failure"), TFileFormatType::FORMAT_ORC);
@@ -1091,7 +2769,7 @@ TEST(FileScannerV2Test, DataFileSlotClassificationMatrix) {
 }
 
 // Scenario: table conjuncts are cloned into global-index space before they are handed to
-// TableReader. Explicit slot-id mappings use the required_slots order; missing mappings are an
+// NativeTableReader. Explicit slot-id mappings use the required_slots order; missing mappings are an
 // error because a scanner slot id is not a table-global ordinal.
 TEST(FileScannerV2Test, RewriteSlotRefsToGlobalIndexMatrix) {
     const auto int_type = std::make_shared<DataTypeInt32>();
@@ -1145,24 +2823,536 @@ TEST(FileScannerV2Test, RewriteSlotRefsToGlobalIndexMatrix) {
     }
 }
 
-TEST(FileScannerTest, PartitionPruningStopsAtUnsafePredicate) {
-    const auto bool_type = std::make_shared<DataTypeUInt8>();
-    auto unsafe_predicate = std::make_shared<UnsafePartitionPredicate>();
-    unsafe_predicate->add_child(slot_ref(1, 0, bool_type, "part"));
-    VExprContextSPtrs conjuncts {
-            runtime_filter_context(slot_ref(1, 0, bool_type, "part"), 1),
-            runtime_filter_context(std::move(unsafe_predicate), 2),
-            runtime_filter_context(slot_ref(1, 0, bool_type, "part"), 3),
-    };
+TScanRangeParams scan_range_with_path(std::string path) {
+    TScanRangeParams params;
+    TFileRangeDesc range;
+    range.__set_path(std::move(path));
+    params.scan_range.ext_scan_range.file_scan_range.ranges.push_back(std::move(range));
+    return params;
+}
 
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    RuntimeProfile profile("file_scanner");
-    FileScanner scanner(&state, &profile, nullptr, nullptr, nullptr);
-    scanner.TEST_init_runtime_filter_partition_prune_ctxs(conjuncts, {{1, 0}});
+class RemoteStyleSplitSourceConnector final : public SplitSourceConnector {
+public:
+    explicit RemoteStyleSplitSourceConnector(std::vector<TFileRangeDesc> ranges)
+            : _ranges(std::move(ranges)) {}
 
-    const auto& partition_conjuncts = scanner.TEST_runtime_filter_partition_prune_ctxs();
-    ASSERT_EQ(partition_conjuncts.size(), 1);
-    EXPECT_EQ(partition_conjuncts[0], conjuncts[0]);
+    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+        std::scoped_lock lock(_lock);
+        ++_get_next_calls;
+        *has_next = _next < _ranges.size();
+        if (*has_next) {
+            *range = _ranges[_next++];
+        }
+        return Status::OK();
+    }
+
+    int num_scan_ranges() override { return cast_set<int>(_ranges.size()); }
+
+    TFileScanRangeParams* get_params() override { return &_params; }
+
+    int get_next_calls() const { return _get_next_calls.load(); }
+
+private:
+    std::mutex _lock;
+    std::vector<TFileRangeDesc> _ranges;
+    size_t _next = 0;
+    std::atomic<int> _get_next_calls = 0;
+    TFileScanRangeParams _params;
+};
+
+class BlockingRemoteStyleSplitSourceConnector final : public SplitSourceConnector {
+public:
+    explicit BlockingRemoteStyleSplitSourceConnector(TFileRangeDesc range)
+            : _range(std::move(range)) {}
+
+    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+        std::unique_lock lock(_lock);
+        if (!_source_returned) {
+            _source_returned = true;
+            *has_next = true;
+            *range = _range;
+            return Status::OK();
+        }
+        _fetch_started = true;
+        _fetch_cv.notify_all();
+        _fetch_cv.wait(lock, [&]() { return _release_fetch; });
+        *has_next = false;
+        return Status::OK();
+    }
+
+    void wait_for_fetch() {
+        std::unique_lock lock(_lock);
+        _fetch_cv.wait(lock, [&]() { return _fetch_started; });
+    }
+
+    void release_fetch() {
+        {
+            std::scoped_lock lock(_lock);
+            _release_fetch = true;
+        }
+        _fetch_cv.notify_all();
+    }
+
+    int num_scan_ranges() override { return 1; }
+
+    TFileScanRangeParams* get_params() override { return &_params; }
+
+private:
+    std::mutex _lock;
+    std::condition_variable _fetch_cv;
+    TFileRangeDesc _range;
+    bool _source_returned = false;
+    bool _fetch_started = false;
+    bool _release_fetch = false;
+    TFileScanRangeParams _params;
+};
+
+void expect_generated_splits_keep_source_alive(SplitSourceConnector* connector) {
+    FileScanSplit source;
+    bool has_next = false;
+    ASSERT_TRUE(connector->get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(has_next);
+    ASSERT_TRUE(source.is_source_split);
+
+    auto waiter = std::async(std::launch::async, [&]() {
+        FileScanSplit split;
+        bool waiter_has_next = false;
+        auto status = connector->get_next_split(&waiter_has_next, &split);
+        return std::make_tuple(status, waiter_has_next, std::move(split));
+    });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    FileScanSplit child;
+    child.range = source.range;
+    child.range.__set_start_offset(101);
+    child.range.__set_size(17);
+    ASSERT_TRUE(connector->finish_source_split(source, {child}).ok());
+
+    ASSERT_EQ(waiter.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto [status, waiter_has_next, generated] = waiter.get();
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_TRUE(waiter_has_next);
+    EXPECT_FALSE(generated.is_source_split);
+    EXPECT_EQ(generated.range.start_offset, 101);
+    EXPECT_EQ(generated.range.size, 17);
+
+    FileScanSplit end;
+    ASSERT_TRUE(connector->get_next_split(&has_next, &end).ok());
+    EXPECT_FALSE(has_next);
+}
+
+TEST(FileScannerV2Test, LocalSplitSourceWaitsForGeneratedRowGroupSplits) {
+    LocalSplitSourceConnector connector({scan_range_with_path("local.parquet")}, 4);
+    expect_generated_splits_keep_source_alive(&connector);
+}
+
+TEST(FileScannerV2Test, RemoteStyleSplitSourceWaitsForGeneratedRowGroupSplits) {
+    TFileRangeDesc range;
+    range.__set_path("remote.parquet");
+    RemoteStyleSplitSourceConnector connector({range});
+    expect_generated_splits_keep_source_alive(&connector);
+    EXPECT_EQ(connector.get_next_calls(), 2);
+}
+
+TEST(FileScannerV2Test, RemoteFetchDoesNotBlockGeneratedSplitPublication) {
+    TFileRangeDesc range;
+    range.__set_path("remote.parquet");
+    BlockingRemoteStyleSplitSourceConnector connector(std::move(range));
+    FileScanSplit source;
+    bool has_next = false;
+    ASSERT_TRUE(connector.get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(has_next);
+
+    auto remote_fetch = std::async(std::launch::async, [&]() {
+        FileScanSplit split;
+        bool fetch_has_next = false;
+        auto status = connector.get_next_split(&fetch_has_next, &split);
+        return std::make_pair(status, fetch_has_next);
+    });
+    connector.wait_for_fetch();
+    auto child_waiter = std::async(std::launch::async, [&]() {
+        FileScanSplit split;
+        bool child_available = false;
+        auto status = connector.get_next_split(&child_available, &split);
+        return std::make_tuple(status, child_available, std::move(split));
+    });
+    EXPECT_EQ(child_waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    FileScanSplit child;
+    child.range = source.range;
+    child.range.__set_start_offset(101);
+    auto publish = std::async(std::launch::async,
+                              [&]() { return connector.finish_source_split(source, {child}); });
+    const bool publish_completed_while_fetch_blocked =
+            publish.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool child_published_while_fetch_blocked =
+            child_waiter.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    connector.release_fetch();
+
+    const auto publish_status = publish.get();
+    ASSERT_TRUE(publish_status.ok()) << publish_status;
+    ASSERT_TRUE(publish_completed_while_fetch_blocked);
+    ASSERT_TRUE(child_published_while_fetch_blocked);
+    auto [child_status, child_available, generated] = child_waiter.get();
+    ASSERT_TRUE(child_status.ok()) << child_status;
+    ASSERT_TRUE(child_available);
+    EXPECT_EQ(generated.range.start_offset, 101);
+    auto [fetch_status, fetch_has_next] = remote_fetch.get();
+    ASSERT_TRUE(fetch_status.ok()) << fetch_status;
+    EXPECT_FALSE(fetch_has_next);
+}
+
+TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
+    TFileRangeDesc range;
+    range.__set_path("remote.parquet");
+    BlockingRemoteStyleSplitSourceConnector connector(std::move(range));
+    FileScanSplit source;
+    bool has_next = false;
+    ASSERT_TRUE(connector.get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(has_next);
+
+    auto remote_fetch = std::async(std::launch::async, [&]() {
+        FileScanSplit split;
+        bool fetch_has_next = false;
+        auto status = connector.get_next_split(&fetch_has_next, &split);
+        return std::make_tuple(status, fetch_has_next, std::move(split));
+    });
+    connector.wait_for_fetch();
+
+    FileScanSplit child;
+    child.range = source.range;
+    child.range.__set_start_offset(101);
+    child.range.__set_size(17);
+    ASSERT_TRUE(connector.finish_source_split(source, {child}).ok());
+    connector.release_fetch();
+
+    ASSERT_EQ(remote_fetch.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto [fetch_status, fetch_has_next, generated] = remote_fetch.get();
+    ASSERT_TRUE(fetch_status.ok()) << fetch_status;
+    ASSERT_TRUE(fetch_has_next);
+    EXPECT_EQ(generated.range.start_offset, 101);
+    EXPECT_EQ(generated.range.size, 17);
+
+    FileScanSplit end;
+    ASSERT_TRUE(connector.get_next_split(&has_next, &end).ok());
+    EXPECT_FALSE(has_next);
+}
+
+TEST(FileScannerV2Test, RawSourceClearsGeneratedChildEnvelope) {
+    LocalSplitSourceConnector connector({scan_range_with_path("next-local.parquet")}, 1);
+    FileScanSplit reused;
+    auto stale_source_range = std::make_shared<TFileRangeDesc>();
+    stale_source_range->__set_path("stale-child.parquet");
+    reused.source_range = std::move(stale_source_range);
+    reused.start_offset = 101;
+    reused.size = 17;
+    reused.clear_table_level_row_count = true;
+    reused.file_context = std::make_shared<const FileContext>();
+    reused.condition_cache_split_context = std::make_shared<ConditionCacheSplitContext>(1);
+    reused.format_split_id = 3;
+
+    bool has_next = false;
+    ASSERT_TRUE(connector.get_next_split(&has_next, &reused).ok());
+    ASSERT_TRUE(has_next);
+    EXPECT_TRUE(reused.is_source_split);
+    EXPECT_EQ(reused.materialize_range().path, "next-local.parquet");
+    EXPECT_EQ(reused.source_range, nullptr);
+    EXPECT_EQ(reused.file_context, nullptr);
+    EXPECT_EQ(reused.condition_cache_split_context, nullptr);
+    EXPECT_EQ(reused.format_split_id, -1);
+    ASSERT_TRUE(connector.finish_source_split(reused, {}).ok());
+}
+
+TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
+    TFileRangeDesc range;
+    range.__set_path("remote.parquet");
+    range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    range.__set_file_type(TFileType::FILE_S3);
+    auto split_source =
+            std::make_shared<RemoteStyleSplitSourceConnector>(std::vector<TFileRangeDesc> {range});
+
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    MockRuntimeState state;
+    RuntimeProfile profile("last_range_accounting");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._split_source = std::move(split_source);
+    scanner._params = &params;
+
+    bool has_next = false;
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    ASSERT_TRUE(has_next);
+    ASSERT_TRUE(scanner._split_source->finish_source_split(scanner._current_split, {}).ok());
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    EXPECT_FALSE(has_next);
+    EXPECT_TRUE(scanner._current_range.__isset.file_type);
+    EXPECT_EQ(scanner._current_range.file_type, TFileType::FILE_S3);
+    EXPECT_EQ(scanner._uncached_reader_bytes_storage(scanner._current_range.file_type),
+              FileScannerV2::UncachedReaderBytesStorage::REMOTE);
+
+    range.__set_file_type(TFileType::FILE_STREAM);
+    scanner._split_source =
+            std::make_shared<RemoteStyleSplitSourceConnector>(std::vector<TFileRangeDesc> {range});
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    ASSERT_TRUE(has_next);
+    // EOS is observable only after the claimed source is retired; otherwise the connector must
+    // keep waiting for that source to publish generated children.
+    ASSERT_TRUE(scanner._split_source->finish_source_split(scanner._current_split, {}).ok());
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    EXPECT_FALSE(has_next);
+    EXPECT_TRUE(scanner._should_update_load_counters());
+}
+
+TEST(FileScannerV2Test, GeneratedChildrenCompleteSourceProgressOnlyOnce) {
+    LocalSplitSourceConnector connector({scan_range_with_path("two-groups.parquet")}, 1);
+    FileScanSplit source;
+    bool has_next = false;
+    ASSERT_TRUE(connector.get_next_split(&has_next, &source).ok());
+    ASSERT_TRUE(has_next);
+    ASSERT_NE(source.source_progress, nullptr);
+
+    FileScanSplit first_child;
+    first_child.range = source.range;
+    first_child.range.__set_start_offset(0);
+    FileScanSplit second_child;
+    second_child.range = source.range;
+    second_child.range.__set_start_offset(100);
+    ASSERT_TRUE(connector.finish_source_split(source, {first_child, second_child}).ok());
+
+    FileScanSplit first;
+    ASSERT_TRUE(connector.get_next_split(&has_next, &first).ok());
+    ASSERT_TRUE(has_next);
+    FileScanSplit second;
+    ASSERT_TRUE(connector.get_next_split(&has_next, &second).ok());
+    ASSERT_TRUE(has_next);
+    ASSERT_NE(first.source_progress, nullptr);
+    EXPECT_EQ(first.source_progress, second.source_progress);
+    EXPECT_FALSE(first.source_progress->complete_one());
+    EXPECT_TRUE(second.source_progress->complete_one());
+}
+
+TEST(FileScannerV2Test, GeneratedChildrenShareAdaptiveBatchHistory) {
+    SourceSplitProgress source_progress;
+    EXPECT_FALSE(source_progress.adaptive_batch_bytes_per_row().has_value());
+
+    EXPECT_TRUE(source_progress.update_adaptive_batch_bytes_per_row(128.0));
+    ASSERT_TRUE(source_progress.adaptive_batch_bytes_per_row().has_value());
+    EXPECT_DOUBLE_EQ(*source_progress.adaptive_batch_bytes_per_row(), 128.0);
+
+    EXPECT_FALSE(source_progress.update_adaptive_batch_bytes_per_row(256.0));
+    ASSERT_TRUE(source_progress.adaptive_batch_bytes_per_row().has_value());
+    EXPECT_DOUBLE_EQ(*source_progress.adaptive_batch_bytes_per_row(), 140.8);
+
+    SourceSplitProgress concurrent_progress;
+    std::atomic<int> first_samples = 0;
+    std::vector<std::thread> publishers;
+    for (int index = 0; index < 8; ++index) {
+        publishers.emplace_back([&] {
+            first_samples += concurrent_progress.update_adaptive_batch_bytes_per_row(64.0);
+        });
+    }
+    for (auto& publisher : publishers) {
+        publisher.join();
+    }
+    EXPECT_EQ(first_samples.load(), 1);
+}
+
+TEST(FileScannerV2Test, PhysicalChildrenDoNotChangeFileNumber) {
+    RuntimeProfile profile("source_file_counter");
+    auto* file_counter = ADD_COUNTER(&profile, "FileNumber", TUnit::UNIT);
+    FileScanSplit source;
+    source.is_source_split = true;
+    FileScannerV2::TEST_update_file_counter(file_counter, source);
+
+    FileScanSplit child;
+    child.is_source_split = false;
+    FileScannerV2::TEST_update_file_counter(file_counter, child);
+    FileScannerV2::TEST_update_file_counter(file_counter, child);
+
+    EXPECT_EQ(file_counter->value(), 1);
+}
+
+TEST(FileScannerV2Test, GeneratedChildrenKeepOneGlobalRowIdSourceMapping) {
+    auto source_range = std::make_shared<TFileRangeDesc>();
+    source_range->__set_path("shared.parquet");
+    source_range->__set_start_offset(64);
+    source_range->__set_size(1024);
+
+    FileScanSplit first;
+    first.source_range = source_range;
+    first.start_offset = 128;
+    first.size = 256;
+    FileScanSplit second;
+    second.source_range = source_range;
+    second.start_offset = 512;
+    second.size = 256;
+
+    EXPECT_NE(first.materialize_range().start_offset, second.materialize_range().start_offset);
+    EXPECT_EQ(first.source_identity_range().start_offset, source_range->start_offset);
+    EXPECT_EQ(second.source_identity_range().start_offset, source_range->start_offset);
+
+    IdFileMap id_file_map(0);
+    const auto first_id = id_file_map.get_file_mapping_id(
+            std::make_shared<FileMapping>(7, first.source_identity_range(), false));
+    const auto second_id = id_file_map.get_file_mapping_id(
+            std::make_shared<FileMapping>(7, second.source_identity_range(), false));
+    EXPECT_EQ(first_id, second_id);
+}
+
+TEST(FileScannerV2Test, IcebergDeleteSplitKeepsInitialScannerCountCap) {
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    TFileRangeDesc range;
+    range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    TTableFormatFileDesc table_format;
+    table_format.__set_table_format_type("iceberg");
+    TIcebergFileDesc iceberg;
+    TIcebergDeleteFileDesc delete_file;
+    iceberg.__set_delete_files({delete_file});
+    table_format.__set_iceberg_params(iceberg);
+    range.__set_table_format_params(table_format);
+
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    EXPECT_EQ(FileScanLocalState::TEST_adjust_scanner_count(16, 1, false), 1);
+
+    range.table_format_params.iceberg_params.__set_delete_files({});
+    EXPECT_TRUE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    EXPECT_EQ(FileScanLocalState::TEST_adjust_scanner_count(16, 1, true), 16);
+
+    params.__set_format_type(TFileFormatType::FORMAT_ORC);
+    range.__set_format_type(TFileFormatType::FORMAT_ORC);
+    EXPECT_TRUE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    range.table_format_params.iceberg_params.__set_delete_files({delete_file});
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+}
+
+TEST(FileScannerV2Test, EncryptedParquetCoarseRangeKeepsRefinementParallelism) {
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET_PME);
+    TFileRangeDesc range;
+    range.__set_path("encrypted.parquet");
+    range.__set_start_offset(0);
+    range.__set_size(256L << 20);
+    range.__set_target_split_size(64L << 20);
+    TFileEncryptionInfo encryption;
+    encryption.__set_version(1);
+    encryption.__set_key(std::string(16, 'k'));
+    encryption.__set_aad_prefix("fixture");
+    TIcebergFileDesc iceberg;
+    iceberg.__set_encryption_info(encryption);
+    TTableFormatFileDesc table_format;
+    table_format.__set_table_format_type("iceberg");
+    table_format.__set_iceberg_params(iceberg);
+    range.__set_table_format_params(table_format);
+
+    EXPECT_TRUE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    range.__set_format_type(TFileFormatType::FORMAT_PARQUET_PME);
+    const bool can_refine =
+            FileScanLocalState::TEST_can_generate_physical_splits(false, params, range);
+    ASSERT_TRUE(can_refine);
+    const int scanners = FileScanLocalState::TEST_adjust_scanner_count(16, 1, can_refine);
+    EXPECT_EQ(scanners, 16);
+    check_split_planning(range, scanners, true);
+    check_split_planning(range, 1, false);
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(true, params, range));
+
+    TIcebergDeleteFileDesc delete_file;
+    delete_file.__set_path("delete.parquet");
+    range.table_format_params.iceberg_params.__set_delete_files({delete_file});
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    check_split_planning(range, scanners, false);
+}
+
+TEST(FileScannerV2Test, NativePaimonOrcCanGeneratePhysicalSplits) {
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_JNI);
+    TFileRangeDesc range;
+    range.__set_format_type(TFileFormatType::FORMAT_JNI);
+    TTableFormatFileDesc table_format;
+    table_format.__set_table_format_type("paimon");
+    TPaimonFileDesc paimon;
+    paimon.__set_file_format("orc");
+    table_format.__set_paimon_params(paimon);
+    range.__set_table_format_params(table_format);
+
+    EXPECT_TRUE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+}
+
+TEST(FileScannerV2Test, FileReadBytesProfilePublishesOnlyNewScannerDelta) {
+    int64_t reported = 0;
+    EXPECT_EQ(FileScannerV2::TEST_cumulative_profile_delta(100, &reported), 100);
+    EXPECT_EQ(FileScannerV2::TEST_cumulative_profile_delta(150, &reported), 50);
+    EXPECT_EQ(FileScannerV2::TEST_cumulative_profile_delta(150, &reported), 0);
+    EXPECT_EQ(reported, 150);
+}
+
+TEST(FileScannerV2Test, FileReaderProfilePublishesOnlyNewScannerDeltas) {
+    io::FileReaderStats stats;
+    int64_t reported_bytes = 0;
+    int64_t reported_calls = 0;
+    int64_t reported_time = 0;
+    stats.read_bytes = 100;
+    stats.read_calls = 10;
+    stats.read_time_ns = 1000;
+    auto deltas = FileScannerV2::TEST_collect_file_reader_profile_deltas(
+            stats, &reported_bytes, &reported_calls, &reported_time);
+    EXPECT_EQ(deltas.read_bytes, 100);
+    EXPECT_EQ(deltas.read_calls, 10);
+    EXPECT_EQ(deltas.read_time_ns, 1000);
+
+    stats.read_bytes = 150;
+    stats.read_calls = 12;
+    stats.read_time_ns = 1400;
+    deltas = FileScannerV2::TEST_collect_file_reader_profile_deltas(
+            stats, &reported_bytes, &reported_calls, &reported_time);
+    EXPECT_EQ(deltas.read_bytes, 50);
+    EXPECT_EQ(deltas.read_calls, 2);
+    EXPECT_EQ(deltas.read_time_ns, 400);
+}
+
+TEST(FileScannerV2Test, IcebergDeleteFilesDisablePhysicalSplitRefinement) {
+    TFileRangeDesc range;
+    EXPECT_TRUE(FileScannerV2::can_refine_source_split(range));
+
+    TTableFormatFileDesc table_format;
+    TIcebergFileDesc iceberg;
+    iceberg.__set_delete_files({});
+    table_format.__set_iceberg_params(iceberg);
+    range.__set_table_format_params(table_format);
+    EXPECT_TRUE(FileScannerV2::can_refine_source_split(range));
+
+    TIcebergDeleteFileDesc delete_file;
+    delete_file.__set_path("delete.parquet");
+    iceberg.__set_delete_files({delete_file});
+    table_format.__set_iceberg_params(iceberg);
+    range.__set_table_format_params(table_format);
+    EXPECT_FALSE(FileScannerV2::can_refine_source_split(range));
+}
+
+TEST(FileScannerV2Test, LoadRangesKeepTheirFeBoundaries) {
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    TFileRangeDesc range;
+    range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    EXPECT_TRUE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(true, params, range));
+}
+
+TEST(FileScannerV2Test, PhysicalSplitRefinementRequiresMultipleConstructedScanners) {
+    auto range = range_with_format("iceberg", TFileFormatType::FORMAT_PARQUET);
+    check_split_planning(range, 1, false);
+    check_split_planning(range, 2, true);
+    for (int64_t target : {0, -1, 64 << 20}) {
+        range.__set_target_split_size(target);
+        check_split_planning(range, 2, true);
+    }
+
+    TIcebergDeleteFileDesc delete_file;
+    delete_file.__set_path("delete.parquet");
+    TIcebergFileDesc iceberg;
+    iceberg.__set_delete_files({delete_file});
+    range.table_format_params.__set_iceberg_params(iceberg);
+    check_split_planning(range, 2, false);
 }
 
 } // namespace doris

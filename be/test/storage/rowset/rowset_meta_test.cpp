@@ -37,6 +37,7 @@
 #include "storage/olap_common.h"
 #include "storage/olap_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -203,7 +204,7 @@ TEST_F(RowsetMetaTest, TestInitWithInvalidData) {
 
 TEST_F(RowsetMetaTest, TestRowsetIdInit) {
     RowsetId id {};
-    config::force_regenerate_rowsetid_on_start_error = true;
+    test::set_config(config::force_regenerate_rowsetid_on_start_error, true);
     std::string_view rowset_id_str = "test";
     id.init(rowset_id_str);
     // 0x100000000000000 - 0x01
@@ -425,12 +426,8 @@ TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregation) {
     per_segment.push_back(make_bounds("a01", "k10"));
     per_segment.push_back(make_bounds("f20", "r80"));
 
-    // Save and restore truncation config to keep the test deterministic.
-    int32_t saved_truncation = config::segments_key_bounds_truncation_threshold;
-    config::segments_key_bounds_truncation_threshold = -1;
-    auto restore = std::shared_ptr<void>(nullptr, [&](void*) {
-        config::segments_key_bounds_truncation_threshold = saved_truncation;
-    });
+    // Turn truncation off to keep the test deterministic.
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
 
     // 1. aggregate=true -> single [overall_min, overall_max] entry, flag set.
     {
@@ -530,14 +527,8 @@ TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregation) {
 
 TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregationTruncation) {
     // Aggregated entry is still subject to truncation.
-    int32_t saved_truncation = config::segments_key_bounds_truncation_threshold;
-    bool saved_random = config::random_segments_key_bounds_truncation;
-    config::segments_key_bounds_truncation_threshold = 4;
-    config::random_segments_key_bounds_truncation = false;
-    auto restore = std::shared_ptr<void>(nullptr, [&](void*) {
-        config::segments_key_bounds_truncation_threshold = saved_truncation;
-        config::random_segments_key_bounds_truncation = saved_random;
-    });
+    test::set_config(config::segments_key_bounds_truncation_threshold, 4);
+    test::set_config(config::random_segments_key_bounds_truncation, false);
 
     auto make_bounds = [](std::string min_key, std::string max_key) {
         KeyBoundsPB kb;
@@ -564,24 +555,24 @@ TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregationTruncation) {
 
 // is_segments_overlapping() is decided by segment count, the segments_overlap flag,
 // and whether the rowset is a singleton delta (start_version == end_version) or a
-// row-binlog rowset. For a singleton delta the ambiguous OVERLAP_UNKNOWN flag is still
+// changelog rowset. For a singleton delta the ambiguous OVERLAP_UNKNOWN flag is still
 // treated as overlapping (a freshly ingested delta may have overlapping segments only
-// tagged OVERLAP_UNKNOWN). Row-binlog LMax quick merge produces non-singleton rowsets
+// tagged OVERLAP_UNKNOWN). Changelog LMax quick merge produces non-singleton rowsets
 // whose segments overlap, but it writes segments_overlap = OVERLAPPING explicitly, so
-// it is recognized only via the explicit-OVERLAPPING branch; a row-binlog rowset left
+// it is recognized only via the explicit-OVERLAPPING branch; a changelog rowset left
 // as OVERLAP_UNKNOWN is NOT treated as overlapping. A plain non-singleton rowset (e.g. a
 // compaction output) keeps the original semantics and stays non-overlapping regardless
 // of the flag, so that old metadata written before the flag was always set does not
 // inflate compaction score / merge ways or degrade ordered reads after an upgrade.
 TEST_F(RowsetMetaTest, TestIsSegmentsOverlapping) {
     auto check = [](int64_t num_segments, SegmentsOverlapPB overlap, int64_t start_version,
-                    int64_t end_version, bool is_row_binlog, bool expected) {
+                    int64_t end_version, bool is_changelog, bool expected) {
         RowsetMeta rs_meta;
         rs_meta.set_num_segments(num_segments);
         rs_meta.set_segments_overlap(overlap);
         rs_meta.set_version({start_version, end_version});
-        if (is_row_binlog) {
-            rs_meta.mark_row_binlog();
+        if (is_changelog) {
+            rs_meta.mark_changelog();
         }
         EXPECT_EQ(rs_meta.is_segments_overlapping(), expected);
     };
@@ -599,15 +590,15 @@ TEST_F(RowsetMetaTest, TestIsSegmentsOverlapping) {
     check(3, OVERLAPPING, 2, 2, false, true);
     check(3, OVERLAP_UNKNOWN, 2, 2, false, true);
 
-    // Plain (non row-binlog) non-singleton + OVERLAPPING keeps the original semantics: a
+    // Plain (non changelog) non-singleton + OVERLAPPING keeps the original semantics: a
     // compaction output (start < end) is treated as non-overlapping.
     check(3, OVERLAPPING, 2, 5, false, false);
 
-    // Row-binlog non-singleton explicitly marked OVERLAPPING is overlapping: this is the
-    // row-binlog LMax quick-merge output, which sets the flag explicitly.
+    // Changelog non-singleton explicitly marked OVERLAPPING is overlapping: this is the
+    // changelog LMax quick-merge output, which sets the flag explicitly.
     check(3, OVERLAPPING, 2, 5, true, true);
 
-    // Row-binlog non-singleton left as OVERLAP_UNKNOWN must NOT be treated as overlapping.
+    // Changelog non-singleton left as OVERLAP_UNKNOWN must NOT be treated as overlapping.
     check(3, OVERLAP_UNKNOWN, 2, 5, true, false);
 
     // Old-metadata compatibility: a plain compaction output (start < end) left as

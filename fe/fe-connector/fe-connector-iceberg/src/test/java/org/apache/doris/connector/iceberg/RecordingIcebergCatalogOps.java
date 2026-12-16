@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.ddl.DropRefChange;
@@ -67,6 +68,11 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
     boolean viewExists;
     /** Canned SDK view returned by {@link #loadView(String, String)}. */
     View view;
+    /** HMS entries by name, for an Iceberg HMS catalog; {@code null} for any other catalog type. */
+    Map<String, HmsTableInfo> hmsRelations;
+    /** Canned answer of {@link #hmsViewNames(String)}. */
+    List<String> hmsViews = new ArrayList<>();
+    RuntimeException loadViewFailure;
     /** The (dbName, viewName) the metadata layer passed to the most recent {@link #loadView}. */
     String lastLoadViewDb;
     String lastLoadViewName;
@@ -112,9 +118,13 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
     String lastDropTableDb;
     String lastDropTableName;
     boolean lastDropPurge;
+    RuntimeException dropTableFailure;
     String lastRenameTableDb;
     String lastRenameTableOld;
     String lastRenameTableNew;
+    String lastSetPropertiesDb;
+    String lastSetPropertiesTable;
+    Map<String, String> lastSetProperties;
     /** Canned location answers for the load-before-drop helpers (default: absent). */
     Optional<String> tableLocation = Optional.empty();
     Optional<String> namespaceLocation = Optional.empty();
@@ -127,6 +137,7 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
     String lastRenameColumnOld;
     String lastRenameColumnNew;
     IcebergColumnChange lastModifyColumn;
+    boolean lastModifyNullableSpecified;
     boolean lastModifyCommentSpecified;
     ConnectorColumnPosition lastModifyColumnPos;
     List<String> lastReorder;
@@ -192,10 +203,38 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
 
     @Override
     public View loadView(String dbName, String viewName) {
+        if (loadViewFailure != null) {
+            throw loadViewFailure;
+        }
         log.add("loadView:" + dbName + "." + viewName);
         lastLoadViewDb = dbName;
         lastLoadViewName = viewName;
         return view;
+    }
+
+    @Override
+    public boolean supportsHmsRelations() {
+        return hmsRelations != null;
+    }
+
+    @Override
+    public Optional<HmsTableInfo> hmsRelation(String dbName, String name) {
+        log.add("hmsRelation:" + dbName + "." + name);
+        return Optional.ofNullable(hmsRelations.get(name));
+    }
+
+    @Override
+    public List<String> hmsViewNames(String dbName) {
+        log.add("hmsViewNames:" + dbName);
+        return hmsViews;
+    }
+
+    @Override
+    public List<String> hmsRelationNames(String dbName) {
+        log.add("hmsRelationNames:" + dbName);
+        List<String> names = new ArrayList<>(tables);
+        names.addAll(hmsViews);
+        return names;
     }
 
     @Override
@@ -272,6 +311,9 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
         lastDropTableDb = dbName;
         lastDropTableName = tableName;
         lastDropPurge = purge;
+        if (dropTableFailure != null) {
+            throw dropTableFailure;
+        }
     }
 
     @Override
@@ -280,6 +322,14 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
         lastRenameTableDb = dbName;
         lastRenameTableOld = oldName;
         lastRenameTableNew = newName;
+    }
+
+    @Override
+    public void setTableProperties(String dbName, String tableName, Map<String, String> properties) {
+        log.add("setTableProperties:" + dbName + "." + tableName + ":" + properties);
+        lastSetPropertiesDb = dbName;
+        lastSetPropertiesTable = tableName;
+        lastSetProperties = properties;
     }
 
     @Override
@@ -326,9 +376,10 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
 
     @Override
     public void modifyColumn(String dbName, String tableName, IcebergColumnChange column,
-            boolean commentSpecified, ConnectorColumnPosition position) {
+            boolean nullableSpecified, boolean commentSpecified, ConnectorColumnPosition position) {
         log.add("modifyColumn:" + dbName + "." + tableName + ":" + column.getName());
         lastModifyColumn = column;
+        lastModifyNullableSpecified = nullableSpecified;
         lastModifyCommentSpecified = commentSpecified;
         lastModifyColumnPos = position;
     }

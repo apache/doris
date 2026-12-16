@@ -34,20 +34,39 @@
 #include "exprs/function/match.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/index_query_context.h"
-#include "storage/index/inverted/analyzer/analyzer.h"
-#include "storage/index/inverted/analyzer/custom_analyzer.h"
+#include "storage/index/inverted/analysis/analyzer/analyzer.h"
+#include "storage/index/inverted/analysis/analyzer/custom_analyzer.h"
+#include "storage/index/inverted/analysis/text_analyzer.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
 // Helper structure to manage analyzer lifetime
 struct TestInvertedIndexCtx {
     std::unique_ptr<InvertedIndexAnalyzerCtx> ctx;
-    std::shared_ptr<lucene::analysis::Analyzer> analyzer_holder;
+    segment_v2::inverted_index::TextAnalyzerPtr analyzer_holder;
 };
+
+// analyse_data_token() with a stream of its own, as execute_match() gives it one per block.
+std::vector<segment_v2::TermInfo> data_tokens_of(
+        const FunctionMatchBase& function, const std::string& column_name,
+        const InvertedIndexAnalyzerCtx* analyzer_ctx, const ColumnString* string_col, size_t row,
+        const ColumnArray::Offsets64* array_offsets, int32_t& current_src_array_offset,
+        const ColumnUInt8::Container* array_element_null_map = nullptr) {
+    std::unique_ptr<segment_v2::inverted_index::TextTokenStream> stream;
+    if (analyzer_ctx != nullptr && analyzer_ctx->requires_analysis() &&
+        analyzer_ctx->analyzer != nullptr) {
+        stream = analyzer_ctx->analyzer->create_stream();
+    }
+    segment_v2::inverted_index::TokenBatch batch;
+    return function.analyse_data_token(column_name, analyzer_ctx, stream.get(), &batch, string_col,
+                                       row, array_offsets, current_src_array_offset,
+                                       array_element_null_map);
+}
 
 // Helper function to create inverted index context
 TestInvertedIndexCtx create_inverted_index_ctx(InvertedIndexParserType parser_type) {
@@ -384,8 +403,8 @@ TEST(FunctionMatchTest, analyse_data_token) {
     {
         auto ctx = create_inverted_index_ctx(InvertedIndexParserType::PARSER_NONE);
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                                   nullptr, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0,
+                                     nullptr, offset);
         EXPECT_EQ(tokens.size(), 1);
         std::string actual_term = tokens[0].get_single_term();
         std::string expected_term = "Hello World! This is a test.";
@@ -400,8 +419,8 @@ TEST(FunctionMatchTest, analyse_data_token) {
     {
         auto ctx = create_inverted_index_ctx(InvertedIndexParserType::PARSER_ENGLISH);
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                                   nullptr, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0,
+                                     nullptr, offset);
         // English parser should split into multiple tokens
         EXPECT_GT(tokens.size(), 1);
     }
@@ -431,8 +450,8 @@ TEST(FunctionMatchTest, error_handling_and_edge_cases) {
 
         auto ctx = create_inverted_index_ctx(InvertedIndexParserType::PARSER_ENGLISH);
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                                   nullptr, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0,
+                                     nullptr, offset);
         EXPECT_EQ(tokens.size(), 0);
     }
 }
@@ -455,8 +474,8 @@ TEST(FunctionMatchTest, array_offset_handling) {
     // Test first array [first, second]
     {
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                                   &array_offsets, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0,
+                                     &array_offsets, offset);
         EXPECT_GT(tokens.size(), 0);
         // offset should be updated to 2
         EXPECT_EQ(offset, 2);
@@ -465,8 +484,8 @@ TEST(FunctionMatchTest, array_offset_handling) {
     // Test second array [third, fourth]
     {
         int32_t offset = 2; // Start from where previous ended
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 1,
-                                                   &array_offsets, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 1,
+                                     &array_offsets, offset);
         EXPECT_GT(tokens.size(), 0);
         // offset should be updated to 4
         EXPECT_EQ(offset, 4);
@@ -510,11 +529,11 @@ TEST(FunctionMatchTest, array_match_uses_tokens_from_all_elements) {
     check_match(match_all, "alpha alpha", {1, 0, 0, 1, 0});
     check_match(match_regexp, "^alpha$", {1, 0, 0, 1, 0});
     check_match(match_phrase, "alpha token", {1, 0, 0, 1, 0});
-    check_match(match_phrase, "token tail", {1, 0, 0, 0, 0});
+    check_match(match_phrase, "token tail", {0, 0, 0, 0, 0});
     check_match(match_phrase_prefix, "alpha tok", {1, 0, 0, 1, 0});
-    check_match(match_phrase_prefix, "token tai", {1, 0, 0, 0, 0});
+    check_match(match_phrase_prefix, "token tai", {0, 0, 0, 0, 0});
     check_match(match_phrase_edge, "pha tok", {1, 0, 0, 1, 0});
-    check_match(match_phrase_edge, "ken tai", {1, 0, 0, 0, 0});
+    check_match(match_phrase_edge, "ken tai", {0, 0, 0, 0, 0});
 
     segment_v2::inverted_index::CustomAnalyzerConfig::Builder builder;
     builder.with_tokenizer_config("keyword", {});
@@ -537,7 +556,7 @@ TEST(FunctionMatchTest, array_match_uses_tokens_from_all_elements) {
     check_match(match_any, "", {0, 0, 0, 1, 0});
 }
 
-TEST(FunctionMatchTest, array_phrase_spans_non_null_elements) {
+TEST(FunctionMatchTest, array_phrase_does_not_span_elements) {
     TQueryOptions query_options;
     query_options.__set_enable_match_without_inverted_index(true);
     RuntimeState runtime_state(query_options, TQueryGlobals {});
@@ -546,11 +565,12 @@ TEST(FunctionMatchTest, array_phrase_spans_non_null_elements) {
 
     auto string_col = ColumnString::create();
     for (const std::string value :
-         {"hello", "world", "hello", "hidden", "world", "hello", "there", "world"}) {
+         {"hello", "world", "hello", "hidden", "world", "hello", "", "world", "prefix",
+          "hello world", "hello world", "hidden", "tail"}) {
         string_col->insert_data(value.data(), value.size());
     }
-    ColumnArray::Offsets64 offsets = {2, 5, 8};
-    ColumnUInt8::Container null_map = {0, 0, 0, 1, 0, 0, 0, 0};
+    ColumnArray::Offsets64 offsets = {2, 5, 8, 10, 13};
+    ColumnUInt8::Container null_map = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0};
 
     auto check_match = [&](const FunctionMatchBase& function, const std::string& query,
                            const std::vector<uint8_t>& expected) {
@@ -564,10 +584,10 @@ TEST(FunctionMatchTest, array_phrase_spans_non_null_elements) {
             EXPECT_EQ(result[row], expected[row]) << "row: " << row;
         }
     };
-    check_match(FunctionMatchPhrase {}, "hello world", {1, 1, 0});
-    check_match(FunctionMatchPhrasePrefix {}, "hello wor", {1, 1, 0});
-    check_match(FunctionMatchPhraseEdge {}, "llo wor", {1, 1, 0});
-    check_match(FunctionMatchPhrase {}, "hello hidden world", {0, 0, 0});
+    check_match(FunctionMatchPhrase {}, "hello world", {0, 0, 0, 1, 1});
+    check_match(FunctionMatchPhrasePrefix {}, "hello wor", {0, 0, 0, 1, 1});
+    check_match(FunctionMatchPhraseEdge {}, "llo wor", {0, 0, 0, 1, 1});
+    check_match(FunctionMatchPhrase {}, "hello hidden world", {0, 0, 0, 0, 0});
 }
 
 TEST(FunctionMatchTest, array_phrase_respects_analyzer_positions) {
@@ -591,31 +611,43 @@ TEST(FunctionMatchTest, array_phrase_respects_analyzer_positions) {
     ctx->analyzer = provider->get_analyzer();
 
     auto string_col = ColumnString::create();
+    string_col->insert_data("foo-bar baz", 11);
     string_col->insert_data("foo-bar", 7);
     string_col->insert_data("baz", 3);
-    ColumnArray::Offsets64 offsets = {2};
+    ColumnArray::Offsets64 offsets = {1, 3};
 
     FunctionMatchPhrase match_phrase;
     int32_t unused_offset = 0;
-    auto data_tokens = match_phrase.analyse_data_token("tags", ctx.get(), string_col.get(), 0,
-                                                       nullptr, unused_offset);
-    ASSERT_EQ(data_tokens.size(), 3);
+    auto data_tokens = data_tokens_of(match_phrase, "tags", ctx.get(), string_col.get(), 0, nullptr,
+                                      unused_offset);
+    ASSERT_EQ(data_tokens.size(), 4);
     EXPECT_EQ(data_tokens[0].position, data_tokens[1].position);
     auto query_tokens = match_phrase.analyse_query_str_token(ctx.get(), "foo-bar baz", "tags");
     ASSERT_EQ(query_tokens.size(), 4);
 
-    ColumnUInt8::Container result(1, 0);
+    ColumnUInt8::Container result(2, 0);
     ASSERT_TRUE(match_phrase
-                        .execute_match(context.get(), "tags", "foo-bar baz", 1, string_col.get(),
+                        .execute_match(context.get(), "tags", "foo-bar baz", 2, string_col.get(),
                                        ctx.get(), &offsets, result)
                         .ok());
     EXPECT_EQ(result[0], 0);
-    result[0] = 0;
+    EXPECT_EQ(result[1], 0);
+
+    std::fill(result.begin(), result.end(), 0);
     ASSERT_TRUE(match_phrase
-                        .execute_match(context.get(), "tags", "foo bar baz", 1, string_col.get(),
+                        .execute_match(context.get(), "tags", "foo bar baz", 2, string_col.get(),
                                        ctx.get(), &offsets, result)
                         .ok());
     EXPECT_EQ(result[0], 1);
+    EXPECT_EQ(result[1], 0);
+
+    std::fill(result.begin(), result.end(), 0);
+    ASSERT_TRUE(match_phrase
+                        .execute_match(context.get(), "tags", "foo bar", 2, string_col.get(),
+                                       ctx.get(), &offsets, result)
+                        .ok());
+    EXPECT_EQ(result[0], 1);
+    EXPECT_EQ(result[1], 1);
 }
 
 TEST(FunctionMatchTest, array_phrase_preserves_leading_analyzer_gap) {
@@ -643,8 +675,8 @@ TEST(FunctionMatchTest, array_phrase_preserves_leading_analyzer_gap) {
 
     FunctionMatchPhrase match_phrase;
     int32_t unused_offset = 0;
-    auto later_tokens = match_phrase.analyse_data_token("tags", ctx.get(), string_col.get(), 1,
-                                                        nullptr, unused_offset);
+    auto later_tokens = data_tokens_of(match_phrase, "tags", ctx.get(), string_col.get(), 1,
+                                       nullptr, unused_offset);
     ASSERT_EQ(later_tokens.size(), 1);
     EXPECT_EQ(later_tokens[0].position, 2);
 
@@ -654,6 +686,12 @@ TEST(FunctionMatchTest, array_phrase_preserves_leading_analyzer_gap) {
                                        ctx.get(), &offsets, result)
                         .ok());
     EXPECT_EQ(result[0], 0);
+    result[0] = 0;
+    ASSERT_TRUE(match_phrase
+                        .execute_match(context.get(), "tags", "world", 1, string_col.get(),
+                                       ctx.get(), &offsets, result)
+                        .ok());
+    EXPECT_EQ(result[0], 1);
 }
 
 TEST(FunctionMatchTest, long_unrelated_phrase_miss) {
@@ -825,7 +863,7 @@ TEST(FunctionMatchTest, null_array_elements_do_not_match_hidden_payload) {
             &runtime_state, std::make_shared<DataTypeUInt8>(), {array_type, string_type});
     auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
     analyzer_ctx->parser_type = InvertedIndexParserType::PARSER_NONE;
-    context->set_function_state(FunctionContext::FRAGMENT_LOCAL, analyzer_ctx);
+    context->set_function_state(FunctionContext::FunctionStateScope::FRAGMENT_LOCAL, analyzer_ctx);
 
     auto check_match = [&](const FunctionMatchBase& function) {
         auto values = ColumnString::create();
@@ -885,8 +923,8 @@ TEST(FunctionMatchTest, unicode_and_special_chars) {
 
     for (int i = 0; i < 5; ++i) {
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), i,
-                                                   nullptr, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), i,
+                                     nullptr, offset);
         // Should handle all text types without crashing
         EXPECT_GE(tokens.size(), 0);
     }
@@ -909,8 +947,8 @@ TEST(FunctionMatchTest, performance_large_data) {
 
     // Test should complete without timeout or crash
     int32_t offset = 0;
-    auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                               nullptr, offset);
+    auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0, nullptr,
+                                 offset);
     EXPECT_GT(tokens.size(), 0);
 }
 
@@ -920,8 +958,9 @@ TEST(FunctionMatchTest, different_analyzer_types) {
     char buffer[MAX_PATH_LEN];
     EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
     std::string _current_dir = std::string(buffer);
-    config::inverted_index_dict_path =
-            _current_dir + "/contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict";
+    test::set_config(
+            config::inverted_index_dict_path,
+            _current_dir + "/contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
     FunctionMatchAny match_any;
 
     auto string_col = ColumnString::create();
@@ -935,8 +974,8 @@ TEST(FunctionMatchTest, different_analyzer_types) {
     for (auto parser_type : parser_types) {
         auto ctx = create_inverted_index_ctx(parser_type);
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                                   nullptr, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0,
+                                     nullptr, offset);
 
         if (parser_type == InvertedIndexParserType::PARSER_NONE) {
             EXPECT_EQ(tokens.size(), 1); // Should be one token
@@ -1030,8 +1069,8 @@ TEST(FunctionMatchTest, custom_analyzer_handling) {
     auto string_col = ColumnString::create();
     string_col->insert_data("TEST QUERY", 10);
     int32_t offset = 0;
-    auto data_tokens = match_any.analyse_data_token("test_col", &analyzer_ctx, string_col.get(), 0,
-                                                    nullptr, offset);
+    auto data_tokens = data_tokens_of(match_any, "test_col", &analyzer_ctx, string_col.get(), 0,
+                                      nullptr, offset);
     ASSERT_EQ(data_tokens.size(), 1);
     ASSERT_TRUE(data_tokens[0].is_single_term());
     EXPECT_EQ(data_tokens[0].get_single_term(), "test query");
@@ -1049,8 +1088,8 @@ TEST(FunctionMatchTest, column_type_validation) {
 
     // Test with valid string column
     int32_t offset = 0;
-    auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                               nullptr, offset);
+    auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0, nullptr,
+                                 offset);
     EXPECT_GT(tokens.size(), 0);
 
     // Additional column type tests would go here
@@ -1088,8 +1127,8 @@ TEST(FunctionMatchTest, regex_compilation_handling) {
 
     // Test data analysis (basic setup)
     int32_t offset = 0;
-    auto tokens = match_regexp.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                                  nullptr, offset);
+    auto tokens = data_tokens_of(match_regexp, "test_col", ctx.ctx.get(), string_col.get(), 0,
+                                 nullptr, offset);
     EXPECT_GE(tokens.size(), 0);
 
     // Note: Full regex testing would require proper execute_match context
@@ -1138,8 +1177,8 @@ TEST(FunctionMatchTest, basic_thread_safety) {
             try {
                 auto ctx = create_inverted_index_ctx(InvertedIndexParserType::PARSER_ENGLISH);
                 int32_t offset = 0;
-                auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(),
-                                                           string_col.get(), 0, nullptr, offset);
+                auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(),
+                                             0, nullptr, offset);
                 if (!tokens.empty()) {
                     success_count++;
                 }
@@ -1174,8 +1213,8 @@ TEST(FunctionMatchTest, boundary_conditions) {
     // Test each boundary condition
     for (int i = 0; i < 5; ++i) {
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), i,
-                                                   nullptr, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), i,
+                                     nullptr, offset);
         // Should handle all cases without crashing
         EXPECT_GE(tokens.size(), 0);
     }
@@ -1194,8 +1233,8 @@ TEST(FunctionMatchTest, nullable_column_handling) {
 
     // Test normal processing
     int32_t offset = 0;
-    auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), 0,
-                                               nullptr, offset);
+    auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), 0, nullptr,
+                                 offset);
     EXPECT_GT(tokens.size(), 0);
 
     // Note: Nullable column testing would require ColumnNullable setup
@@ -1260,8 +1299,8 @@ TEST(FunctionMatchTest, performance_characteristics) {
 
     for (int i = 0; i < 100; ++i) { // Sample some rows
         int32_t offset = 0;
-        auto tokens = match_any.analyse_data_token("test_col", ctx.ctx.get(), string_col.get(), i,
-                                                   nullptr, offset);
+        auto tokens = data_tokens_of(match_any, "test_col", ctx.ctx.get(), string_col.get(), i,
+                                     nullptr, offset);
         EXPECT_GT(tokens.size(), 0);
     }
 

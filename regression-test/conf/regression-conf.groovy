@@ -51,6 +51,9 @@ suitePath = "${DORIS_HOME}/regression-test/suites"
 dataPath = "${DORIS_HOME}/regression-test/data"
 pluginPath = "${DORIS_HOME}/regression-test/plugins"
 realDataPath = "${DORIS_HOME}/regression-test/realdata"
+
+// The default private RPC regression provisions its own TLS/plaintext clusters from these local packages.
+privateRpcTlsPackageHome = "${DORIS_HOME}"
 sslCertificatePath = "${DORIS_HOME}/regression-test/ssl_default_certificate"
 
 // suite configs
@@ -142,6 +145,8 @@ oceanbase_cdc_port=2883
 // See `docker/thirdparties/run-thirdparties-docker.sh`
 enableHiveTest=false
 enablePaimonTest=false
+// Required when Legacy DLF suites are enabled.
+dlfWarehouse=""
 
 // port of hive2 docker
 hive2HmsPort=9083
@@ -204,6 +209,10 @@ hadoopSecurityAutoToLocal = ""
 //paimon catalog test config for bigdata
 enableExternalPaimonTest = false
 
+// EMR fixtures: set the warehouse in a private config before enabling the suites.
+enableExternalEmrTest = false
+emrPaimonWarehouse = ""
+
 //mysql jdbc connector test config for bigdata
 enableExternalMysqlTest = false
 extMysqlHost = "***.**.**.**"
@@ -228,11 +237,10 @@ extMinioSk = "minioadmin"
 extMinioRegion = "us-east-1"
 extMinioBucket = "test-bucket"
 
-enableExternalHudiTest = false
-hudiEmrCatalog = "***********"
-
 enableObjStorageTest=false
 enableMaxComputeTest=false
+// Required when MaxCompute suites are enabled; use an endpoint reachable from Doris.
+mcEndpoint=""
 aliYunAk="***********"
 dlfUid="***********"
 aliYunSk="***********"
@@ -251,7 +259,12 @@ extArrowFlightHttpPort= 8030
 // iceberg rest catalog config
 iceberg_rest_uri_port=18181
 iceberg_scan_planning_rest_uri_port=18182
+// Avoid the hms_port suffix: shared CI rewrites it for the default Hive service.
+iceberg_encryption_metastore_port=18383
+iceberg_encryption_kms_port=18384
+iceberg_encryption_fixture_port=18385
 iceberg_minio_port=19001
+lance_rest_port=19102
 iceberg_rest_uri_port_s3=19181
 iceberg_rest_uri_port_oss=19182
 iceberg_rest_uri_port_cos=19183
@@ -274,27 +287,29 @@ s3ExportBucketName = ""
 
 externalEnvIp="127.0.0.1"
 
-// Optional Trino server for JDBC TVF regression (WITH SESSION requires a supporting Trino version).
+// Optional Trino JDBC regressions use the Trino service in the Iceberg Docker stack.
+// Match trino_jdbc_port to its published TRINO_JDBC_PORT and externalEnvIp to the Docker host.
 enableTrinoJdbcTest = false
 trino_jdbc_port = 8080
 
 // trino-connector catalog test config
 enableTrinoConnectorTest = false
 
+// External enables native coverage after starting MongoDB; ordinary local/P0 runs need no fixture.
+enableMongoDBNativeTest = false
+enableMongoSplitTest = false
+enableMongoReadParameterTest = false
+// Legacy Trino MongoDB suites require the separately installed Trino connector.
+enableMongoDBTest = false
+mongodb_port = 27017
+mongodb_user = "mongodb_test"
+mongodb_password = "mongodb_test"
+
 enableKerberosTest=false
 kerberosHmsPort=9883
 kerberosHdfsPort=8820
 enableRefactorParamsHdfsTest=true
 
-
-// LakeSoul catalog test config
-enableLakesoulTest = false
-lakesoulPGUser="*******"
-lakesoulPGPwd="*******"
-lakesoulPGUrl="*******"
-lakesoulMinioAK="*******"
-lakesoulMinioSK="*******"
-lakesoulMinioEndpoint="*******"
 
 // cloud
 metaServiceToken = "greedisgood9999"
@@ -313,9 +328,6 @@ enableExternalIcebergTest = false
 // The properties string of iceberg catalog
 icebergS3TablesCatalog = ""
 
-enableExternalHudiTest = false
-// The properties string of hudi catalog
-hudiEmrCatalog = ""
 icebergS3TablesCatalog=""
 icebergS3TablesCatalogGlueRest=""
 
@@ -340,10 +352,35 @@ anymousS3Region="eu-west-3"
 anymousS3ExpectDataCount="8365"
 awsInstanceProfileRegion="us-east-1"
 
+// Object storage IAM regression tests run one provider per invocation: AWS or GCP.
+objectStorageIamProvider=""
+objectStorageIamEndpoint=""
+objectStorageIamRegion=""
+objectStorageIamBucket=""
+objectStorageIamPrefix="regression/object_storage_iam_p0"
+objectStorageIamDataPath="regression/tpch/sf0.01/customer.csv.gz"
+// AWS authentication.
+objectStorageIamAwsRoleArn=""
+objectStorageIamAwsExternalId=""
+// GCP authentication. Credential provider types are comma-separated DEFAULT and/or
+// COMPUTE_ENGINE. DEFAULT also tests omitted authentication properties; leaving both GCP
+// settings empty tests only omitted properties. A non-empty account adds COMPUTE_ENGINE
+// impersonation. The IAM data fixture must be private so anonymous reads can be rejected.
+objectStorageIamGcpCredentialProviderTypes=""
+objectStorageIamGcpImpersonationServiceAccount=""
+// Optional public GCS fixture for anonymous TVF reads: gzip CSV with a '|' separator.
+// Configure a gs:// URI and its positive row count to enable test_gcp_tvf_anonymous.
+// This public fixture must differ from the private objectStorageIamDataPath fixture.
+objectStorageIamGcpAnonymousUri=""
+objectStorageIamGcpAnonymousExpectedRows=""
+
 // hudi p0 external regression test config
 // To enable hudi test, you need first start hudi container.
 // See `docker/thirdparties/run-thirdparties-docker.sh -c hudi`
 enableHudiTest=true
+// For test_hudi_uuid, set hudiSparkContainer to the writable Spark container from the
+// same Docker stack as hudiHmsPort and hudiMinioPort. Use the Docker CLI on that host.
+// hudiSparkContainer="local-hudi-spark"
 // hudi catalog config
 hudiHmsPort=19083
 hudiMinioPort=19100

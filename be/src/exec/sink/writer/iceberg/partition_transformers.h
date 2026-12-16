@@ -21,6 +21,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_varbinary.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/value/timestamp_ns_value.h"
 #include "core/value/uuid_value.h"
 #include "exec/common/stringop_substring.h"
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
@@ -74,6 +75,12 @@ public:
     static DateV2Value<DateTimeV2ValueType> timestamp_value(const TimestampTzValue& value) {
         // TIMESTAMPTZ's calendar fields are already UTC. Never project through the session zone.
         return value.utc_dt();
+    }
+
+    static DateV2Value<DateTimeV2ValueType> timestamp_value(const TimeStampNsValue& value) {
+        // Iceberg bucket hashing uses epoch microseconds even for timestamp_ns; calendar
+        // transforms also ignore sub-microsecond digits. to_datetime floors negative fractions.
+        return value.to_datetime();
     }
 
     static std::string human_year(int year_ordinal) {
@@ -659,7 +666,8 @@ public:
             DateV2Value<DateV2ValueType> value =
                     binary_cast<uint32_t, DateV2Value<DateV2ValueType>>(*(UInt32*)p_in);
 
-            int64_t days_from_unix_epoch = value.daynr() - 719528;
+            // Partition hashes must use the same Gregorian ordinal as the DATE file payload.
+            int64_t days_from_unix_epoch = daynr_to_epoch_days(value.daynr());
             uint32_t hash_value = HashUtil::murmur_hash3_32(&days_from_unix_epoch,
                                                             sizeof(days_from_unix_epoch), 0);
 
@@ -1159,9 +1167,8 @@ public:
         while (p_in < end_in) {
             DateV2Value<DateV2ValueType> value =
                     binary_cast<uint32_t, DateV2Value<DateV2ValueType>>(*(UInt32*)p_in);
-            // datetime_diff<DAY> actually returns int
-            *p_out = cast_set<int, int64_t, false>(
-                    datetime_diff<DAY>(PartitionColumnTransformUtils::epoch_date(), value));
+            // Iceberg day partitions describe external DATE ordinals, not MySQL day numbers.
+            *p_out = daynr_to_epoch_days(value.daynr());
             ++p_in;
             ++p_out;
         }

@@ -46,6 +46,14 @@ public interface ConnectorScanRange extends Serializable {
         return Optional.empty();
     }
 
+    /**
+     * Returns a stable identity used to assign connector ranges to external-scan backends. Connectors whose JNI
+     * ranges do not have a path should override this with their serialized split identity.
+     */
+    default String getSplitIdentity() {
+        return getPath().orElse("");
+    }
+
     /** Returns the byte offset to start reading from. */
     default long getStart() {
         return 0;
@@ -78,6 +86,15 @@ public interface ConnectorScanRange extends Serializable {
      */
     default String getFileFormat() {
         return "jni";
+    }
+
+    /**
+     * Conservative bytes retained by this range's connector metadata, excluding the file data it scans.
+     * Report large serialized tasks, key maps and delete descriptors so streaming producers can yield
+     * before their count limit. Zero preserves count-only staging for connectors without an estimate.
+     */
+    default long estimatedRetainedSizeInBytes() {
+        return 0;
     }
 
     /** Returns the total file size in bytes, or -1 if unknown. */
@@ -113,6 +130,15 @@ public interface ConnectorScanRange extends Serializable {
      */
     default long getTargetSplitSize() {
         return -1;
+    }
+
+    /**
+     * Whether FE may use coarse byte ranges and supply a physical-child coalescing target for
+     * this range. Opt in only when native Parquet/ORC children preserve the range's table semantics.
+     * BE independently determines whether to refine; this declaration does not gate BE execution.
+     */
+    default boolean supportsBeSplitRefinement() {
+        return false;
     }
 
     /** Returns preferred host locations for data locality. */

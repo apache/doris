@@ -28,15 +28,11 @@ class RuntimeFilterSelectivityTest : public testing::Test {
 protected:
     void SetUp() override {
         // Save original config value
-        _original_sampling_frequency = config::runtime_filter_sampling_frequency;
     }
 
     void TearDown() override {
         // Restore original config value
-        config::runtime_filter_sampling_frequency = _original_sampling_frequency;
     }
-
-    int _original_sampling_frequency;
 };
 
 TEST_F(RuntimeFilterSelectivityTest, basic_initialization) {

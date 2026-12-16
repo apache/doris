@@ -51,6 +51,18 @@ namespace doris {
 
 using namespace ut_type;
 
+// These functions call libm. Its results other than sqrt's are within about one ulp of the exact
+// value, and the last bit differs between implementations (glibc on x86_64 and on aarch64,
+// Apple's libm; none of them rounds correctly everywhere): accept one ulp from the expected value.
+// Exact operations (sqrt, abs, floor, the squares in pow_square_*) keep the exact comparison.
+constexpr int kLibmMaxUlps = 1;
+
+Status check_libm_function(const std::string& func_name, const InputTypeSet& input_types,
+                           const DataSet& data_set) {
+    return check_function<DataTypeFloat64, true>(func_name, input_types, data_set, -1, -1, false,
+                                                 false, false, kLibmMaxUlps);
+}
+
 TEST(MathFunctionTest, acos_test) {
     std::string func_name = "acos"; //[-1,1] -->[0,pi]
 
@@ -62,7 +74,7 @@ TEST(MathFunctionTest, acos_test) {
                         //{{3.14},nan("")},
                         {{1.0}, 0.0}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, acosh_test) {
@@ -76,8 +88,8 @@ TEST(MathFunctionTest, acosh_test) {
                         {{10.0}, 2.9932228461263808},
                         {{100.0}, 5.298292365610484}};
 
-    static_cast<void>(
-            check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types,
+                                                                         data_set, kLibmMaxUlps));
 }
 
 TEST(MathFunctionTest, asin_test) {
@@ -88,7 +100,7 @@ TEST(MathFunctionTest, asin_test) {
     DataSet data_set = {
             {{-1.0}, -M_PI / 2}, {{0.0}, 0.0}, {{0.5}, 0.52359877559829893}, {{1.0}, M_PI / 2}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, asinh_test) {
@@ -102,8 +114,8 @@ TEST(MathFunctionTest, asinh_test) {
                         {{2.0}, 1.4436354751788103},
                         {{-2.0}, -1.4436354751788103}};
 
-    static_cast<void>(
-            check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types,
+                                                                         data_set, kLibmMaxUlps));
 }
 
 TEST(MathFunctionTest, atan_test) {
@@ -116,7 +128,7 @@ TEST(MathFunctionTest, atan_test) {
                         {{0.5}, 0.46364760900080609},
                         {{1.0}, 0.78539816339744828}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, atanh_test) {
@@ -130,8 +142,8 @@ TEST(MathFunctionTest, atanh_test) {
                         {{0.9}, 1.4722194895832204},
                         {{-0.9}, -1.4722194895832204}};
 
-    static_cast<void>(
-            check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types,
+                                                                         data_set, kLibmMaxUlps));
 }
 
 TEST(MathFunctionTest, cos_test) {
@@ -145,7 +157,7 @@ TEST(MathFunctionTest, cos_test) {
                         {{M_PI}, -1.0},
                         {{1.0}, 0.54030230586813977}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, sin_test) {
@@ -159,7 +171,7 @@ TEST(MathFunctionTest, sin_test) {
                         {{M_PI / 2}, 1.0},
                         {{1.0}, 0.8414709848078965}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, sinh_test) {
@@ -173,8 +185,8 @@ TEST(MathFunctionTest, sinh_test) {
                         {{2.0}, 3.626860407847019},
                         {{-2.0}, -3.626860407847019}};
 
-    static_cast<void>(
-            check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types,
+                                                                         data_set, kLibmMaxUlps));
 }
 
 TEST(MathFunctionTest, sqrt_test) {
@@ -198,7 +210,7 @@ TEST(MathFunctionTest, cbrt_test) {
     DataSet data_set = {
             {{0.0}, 0.0}, {{2.0}, 1.2599210498948734}, {{8.0}, 2.0}, {{-1000.0}, -10.0}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, cot_test) {
@@ -208,7 +220,7 @@ TEST(MathFunctionTest, cot_test) {
 
     DataSet data_set = {{{1.0}, 0.6420926159343306}, {{M_PI / 4}, 1.0000000000000002}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, sec_test) {
@@ -218,7 +230,7 @@ TEST(MathFunctionTest, sec_test) {
 
     DataSet data_set = {{{1.0}, 1.8508157176809255}, {{1000.0}, 1.7781600385912715}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, cosec_test) {
@@ -229,7 +241,7 @@ TEST(MathFunctionTest, cosec_test) {
     DataSet data_set = {
             {{1.0}, 1.1883951057781212}, {{2.0}, 1.0997501702946164}, {{1000.0}, 1.20936599707935}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, tan_test) {
@@ -242,7 +254,7 @@ TEST(MathFunctionTest, tan_test) {
                         {{-1.0}, -1.5574077246549023},
                         {{1000.0}, 1.4703241557027185}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, exp_test) {
@@ -256,7 +268,7 @@ TEST(MathFunctionTest, exp_test) {
                         {{-800.0}, 0.0},
                         {{1.0}, 2.7182818284590451}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, ln_test) {
@@ -270,7 +282,7 @@ TEST(MathFunctionTest, ln_test) {
                         {{100.0}, 4.6051701859880918},
                         {{1000.0}, 6.9077552789821368}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, log2_test) {
@@ -284,7 +296,7 @@ TEST(MathFunctionTest, log2_test) {
                         {{1000.0}, 9.965784284662087},
                         {{-1.0}, Null()}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, log10_test) {
@@ -298,7 +310,7 @@ TEST(MathFunctionTest, log10_test) {
                         {{-1.0}, Null()},
                         {{1000.0}, 3.0}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, log_test) {
@@ -310,7 +322,7 @@ TEST(MathFunctionTest, log_test) {
             {{10.0, 1.0}, 0.0},    {{10.0, 100.0}, 2.0},  {{0.1, 5.0}, -0.69897000433601886},
             {{-2.0, 5.0}, Null()}, {{2.0, -5.0}, Null()}, {{2.0, 0.5}, -1.0}};
 
-    static_cast<void>(check_function<DataTypeFloat64, true>(func_name, input_types, data_set));
+    static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
 TEST(MathFunctionTest, pow_test) {
@@ -323,7 +335,7 @@ TEST(MathFunctionTest, pow_test) {
                               {{nan, 0.0}, 1.0},       {{1.0, nan}, 1.0},
                               {{0.0, -2.0}, inf},      {{-0.0, -3.0}, -inf},
                               {{Null(), 2.0}, Null()}, {{2.0, Null()}, Null()}};
-    check_function_all_arg_comb<DataTypeFloat64, true>("pow", input_types, data_set);
+    check_function_all_arg_comb<DataTypeFloat64, true>("pow", input_types, data_set, kLibmMaxUlps);
 }
 
 static void check_pow_square_result(const IColumn& result, std::span<const double> values,
@@ -387,11 +399,11 @@ static void check_pow_square_column_shapes(const std::string& name, bool nullabl
     block.insert({nullptr, type, "result"});
     FunctionUtils fn_utils(type, {type, type}, false);
     auto* context = fn_utils.get_fn_ctx();
-    ASSERT_TRUE(function->open(context, FunctionContext::FRAGMENT_LOCAL).ok());
-    ASSERT_TRUE(function->open(context, FunctionContext::THREAD_LOCAL).ok());
+    ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
     const auto status = function->execute(context, block, {0, 1}, 2, rows);
-    EXPECT_TRUE(function->close(context, FunctionContext::THREAD_LOCAL).ok());
-    EXPECT_TRUE(function->close(context, FunctionContext::FRAGMENT_LOCAL).ok());
+    EXPECT_TRUE(function->close(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    EXPECT_TRUE(function->close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
     ASSERT_TRUE(status.ok()) << status.to_string();
     auto result = block.get_by_position(2).column->convert_to_full_column_if_const();
     check_pow_square_result(*result, values, nullable, const_mask & 1);
@@ -755,20 +767,20 @@ TEST(MathFunctionTest, uniform_mixed_const_probe_test) {
 
     FunctionUtils fn_utils(return_type, {input_type, input_type, input_type}, false);
     auto* fn_ctx = fn_utils.get_fn_ctx();
-    std::vector<std::shared_ptr<ColumnPtrWrapper>> constant_cols {
-            std::make_shared<ColumnPtrWrapper>(block.get_by_position(0).column),
-            std::make_shared<ColumnPtrWrapper>(block.get_by_position(1).column),
+    std::vector<std::shared_ptr<ConstantExprResult>> constant_cols {
+            std::make_shared<ConstantExprResult>(block.get_by_position(0).column),
+            std::make_shared<ConstantExprResult>(block.get_by_position(1).column),
             nullptr,
     };
     fn_ctx->set_constant_cols(constant_cols);
 
-    ASSERT_TRUE(function->open(fn_ctx, FunctionContext::FRAGMENT_LOCAL).ok());
-    ASSERT_TRUE(function->open(fn_ctx, FunctionContext::THREAD_LOCAL).ok());
+    ASSERT_TRUE(function->open(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    ASSERT_TRUE(function->open(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
 
     auto exec_status = function->execute(fn_ctx, block, {0, 1, 2}, 3, 3);
 
-    static_cast<void>(function->close(fn_ctx, FunctionContext::THREAD_LOCAL));
-    static_cast<void>(function->close(fn_ctx, FunctionContext::FRAGMENT_LOCAL));
+    static_cast<void>(function->close(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
+    static_cast<void>(function->close(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
 
     ASSERT_TRUE(exec_status.ok()) << exec_status.to_string();
 

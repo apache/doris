@@ -419,6 +419,36 @@ TEST_F(TestRle, TestSkip) {
     encoder.Flush();
 }
 
+TEST_F(TestRle, TestSkipStopsAtEof) {
+    // Eight zeros followed by eight ones.
+    const uint8_t data[] = {16, 0, 16, 1};
+    RleDecoder<bool> decoder(data, sizeof(data), 1);
+    EXPECT_EQ(0u, decoder.Skip(8));
+    EXPECT_EQ(8u, decoder.Skip(9));
+    EXPECT_EQ(0u, decoder.Skip(1));
+
+    // Empty buffer.
+    uint8_t dummy = 0;
+    RleDecoder<bool> empty(&dummy, 0, 1);
+    EXPECT_EQ(0u, empty.Skip(16));
+
+    // Truncated literal run declaring 16 bits with only 8 bits (5 ones) present.
+    const uint8_t truncated[] = {5, 0xB6};
+    RleDecoder<bool> literal(truncated, sizeof(truncated), 1);
+    EXPECT_EQ(5u, literal.Skip(9));
+    EXPECT_EQ(0u, literal.Skip(1));
+    bool val = true;
+    EXPECT_FALSE(literal.Get(&val));
+
+    // Truncated wide literal run (16-bit values, only 1 trailing byte) drains to EOF cleanly.
+    const uint8_t wide_truncated[] = {3, 2};
+    RleDecoder<uint16_t> wide_literal(wide_truncated, sizeof(wide_truncated), 16);
+    EXPECT_EQ(0u, wide_literal.Skip(1));
+    EXPECT_EQ(0u, wide_literal.Skip(1));
+    uint16_t wide_val = 1;
+    EXPECT_FALSE(wide_literal.Get(&wide_val));
+}
+
 // Helper to compare Put with run_length vs multiple Put(value) calls
 template <typename T>
 void ValidatePutRunLength(const std::vector<std::pair<T, size_t>>& runs, int bit_width) {
@@ -695,6 +725,56 @@ TEST_F(TestRle, TestPutFlushThenFastPath) {
             EXPECT_EQ(99, val);
         }
         EXPECT_FALSE(decoder.Get(&val));
+    }
+}
+
+// Regression test for a hang on repeated runs that a single run indicator
+// cannot describe.
+//
+// FlushRepeatedRun() used to write `repeat_count_ << 1` into an int32_t, so a
+// run of 2^30 or more values overflowed into a negative indicator.
+// BitWriter::PutVlqInt() then took an int32_t and shifted it right
+// arithmetically, which sticks at -1 instead of reaching 0 -- an infinite loop
+// appending 0xFF to the output buffer. In the wild this showed up as a base
+// compaction thread spinning forever while flushing the null bitmap of a
+// nullable column whose page held one run of 2^30 null rows.
+TEST_F(TestRle, TestRepeatedRunExceedingIndicatorRange) {
+    constexpr int64_t kMaxRun = RleEncoder<bool>::MAX_VALUES_PER_REPEATED_RUN;
+    const std::vector<int64_t> run_lengths = {
+            kMaxRun - 1,
+            kMaxRun,
+            kMaxRun + 1,
+            int64_t {1} << 30, // smallest run length that used to overflow
+            (int64_t {1} << 30) + 12345,
+            int64_t {1} << 31,
+            3 * (int64_t {1} << 30),
+    };
+
+    for (int64_t run_length : run_lengths) {
+        faststring buffer;
+        RleEncoder<bool> encoder(&buffer, 1);
+        // Put() extends an established run in O(1), so this stays cheap even for
+        // billions of values.
+        encoder.Put(true, run_length);
+        const int encoded_len = encoder.Flush();
+
+        // A split run stays compact: one short header per emitted run.
+        const int64_t expected_runs = (run_length + kMaxRun - 1) / kMaxRun;
+        EXPECT_LE(encoded_len, expected_runs * 8 + 8) << "run_length=" << run_length;
+
+        // GetNextRun() merges adjacent repeated runs carrying the same value, so
+        // splitting is invisible to readers: this must read back as one run of
+        // the original length.
+        RleDecoder<bool> decoder(buffer.data(), encoded_len, 1);
+        int64_t decoded = 0;
+        while (decoded < run_length) {
+            bool val = false;
+            size_t run = decoder.GetNextRun(&val, static_cast<size_t>(run_length - decoded));
+            ASSERT_GT(run, 0u) << "run_length=" << run_length << " decoded=" << decoded;
+            ASSERT_TRUE(val) << "run_length=" << run_length << " decoded=" << decoded;
+            decoded += static_cast<int64_t>(run);
+        }
+        EXPECT_EQ(decoded, run_length) << "run_length=" << run_length;
     }
 }
 

@@ -28,8 +28,8 @@
 #include "io/cache/file_block.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_system.h"
+#include "io/fs/obj_storage_file_system.h"
 #include "io/fs/path.h"
-#include "io/fs/s3_file_system.h"
 
 namespace doris {
 class RuntimeProfile;
@@ -77,7 +77,7 @@ public:
      * - Succeeds only if the peer response exactly covers all requested block ranges.
      *
      * Params:
-     * - blocks: List of file blocks to fetch (global file offsets, inclusive ranges).
+     * - ranges: Cache block ranges to fetch (global file offsets, inclusive).
      * - result: Output structure holding sparse chunks and total bytes_read.
      * - file_size: Size of the file to be read.
      * - ctx: IO context (kept for interface symmetry).
@@ -86,9 +86,17 @@ public:
      * - OK: Successfully populated all requested block bytes into the result.
      * - NotSupported: The file is not a Doris table segment.
      */
-    Status fetch_blocks(const std::vector<FileBlockSPtr>& blocks, PeerFetchResult* result,
+    Status fetch_blocks(const std::vector<FileBlock::Range>& ranges, PeerFetchResult* result,
                         size_t file_size, const IOContext* ctx, bool request_fill = false,
                         int64_t tablet_id = 0, std::string resource_id = {});
+
+    // Evict cached sharded peer connection pools (and stale circuit-breaker entries) that have
+    // been idle for at least `max_idle_ms` milliseconds. Evicted channels are destroyed outside
+    // global locks while in-flight RPCs finish via their own shared_ptr references.
+    static size_t evict_idle_connections(int64_t max_idle_ms);
+
+    // Return the number of peer endpoints currently retained in the sharded connection pool map.
+    static size_t cached_peer_pool_count();
 
 private:
     io::Path _path;

@@ -48,15 +48,17 @@
 #include "core/uint128.h"
 #include "exec/common/sip_hash.h"
 #include "io/cache/async_cache_write_manager.h"
-#include "io/cache/block_file_cache_ttl_mgr.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"
+#include "io/cache/file_cache_disk_usage.h"
+#include "io/cache/file_cache_io_adaptor.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/cache/inflight_write_buffer_index.h"
 #include "io/cache/mem_file_cache_storage.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "util/concurrency_stats.h"
+#include "util/defer_op.h"
 #include "util/mem_info.h"
 #include "util/stack_util.h"
 #include "util/stopwatch.hpp"
@@ -65,6 +67,10 @@
 namespace doris::io {
 
 namespace {
+
+constexpr size_t kTtlRelocateBatchBlocks = 256;
+constexpr std::chrono::seconds kQueueSweepInterval {1};
+constexpr int64_t kQueueSweepBackstopIntervalS = 24 * 60 * 60;
 
 constexpr std::array<FileCacheType, 4> LRU_LOG_REPLAY_TYPES = {
         FileCacheType::TTL, FileCacheType::INDEX, FileCacheType::NORMAL, FileCacheType::DISPOSABLE};
@@ -190,7 +196,8 @@ int64_t steady_clock_seconds() {
 
 BlockFileCache::BlockFileCache(const std::string& cache_base_path,
                                const FileCacheSettings& cache_settings)
-        : _cache_base_path(cache_base_path),
+        : _io_adaptor(std::make_unique<FileCacheIOAdaptor>()),
+          _cache_base_path(cache_base_path),
           _capacity(cache_settings.capacity),
           _max_file_block_size(cache_settings.max_file_block_size) {
     _cur_cache_size_metrics = std::make_shared<bvar::Status<size_t>>(_cache_base_path.c_str(),
@@ -238,6 +245,12 @@ BlockFileCache::BlockFileCache(const std::string& cache_base_path,
                                                                     "file_cache_gc_evict_bytes");
     _gc_evict_count_metrics = std::make_shared<bvar::Adder<size_t>>(_cache_base_path.c_str(),
                                                                     "file_cache_gc_evict_count");
+    _evict_scanned_entries_metrics = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_evict_scanned_entries");
+    _evict_rotated_in_use_metrics = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_evict_rotated_in_use");
+    _evict_scan_truncated_metrics = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_evict_scan_truncated");
 
     _evict_by_time_metrics_matrix[FileCacheType::DISPOSABLE][FileCacheType::NORMAL] =
             std::make_shared<bvar::Adder<size_t>>(_cache_base_path.c_str(),
@@ -326,6 +339,17 @@ BlockFileCache::BlockFileCache(const std::string& cache_base_path,
 
     _evict_by_try_release = std::make_shared<bvar::Adder<size_t>>(
             _cache_base_path.c_str(), "file_cache_evict_by_try_release");
+    _evict_skipped_blocks = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_evict_skipped_blocks");
+    _evict_skip_limit_hits = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_evict_skip_limit_hits");
+    _ttl_protected_evicted_bytes = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_ttl_protected_evicted_bytes");
+    _ttl_relocated_blocks = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_ttl_relocated_blocks");
+    _ttl_legacy_v2_protected_bytes = std::make_shared<bvar::Status<size_t>>(
+            _cache_base_path.c_str(), "file_cache_ttl_legacy_v2_protected_bytes", 0);
+    _policy_registry = TabletCachePolicyRegistry::instance();
 
     _num_read_blocks = std::make_shared<bvar::Adder<size_t>>(_cache_base_path.c_str(),
                                                              "file_cache_num_read_blocks");
@@ -393,6 +417,8 @@ BlockFileCache::BlockFileCache(const std::string& cache_base_path,
     _probe_latency_us = std::make_shared<bvar::LatencyRecorder>();
     _storage_sync_remove_latency_us = std::make_shared<bvar::LatencyRecorder>(
             _cache_base_path.c_str(), "file_cache_storage_sync_remove_latency_us");
+    _evict_scan_entries_per_reserve = std::make_shared<bvar::LatencyRecorder>(
+            _cache_base_path.c_str(), "file_cache_evict_scan_entries_per_reserve");
     _storage_retry_sync_remove_latency_us = std::make_shared<bvar::LatencyRecorder>(
             _cache_base_path.c_str(), "file_cache_storage_retry_sync_remove_latency_us");
     _storage_async_remove_latency_us = std::make_shared<bvar::LatencyRecorder>(
@@ -403,6 +429,10 @@ BlockFileCache::BlockFileCache(const std::string& cache_base_path,
             _cache_base_path.c_str(), "file_cache_lru_dump_latency_us");
     _recycle_keys_length_recorder = std::make_shared<bvar::LatencyRecorder>(
             _cache_base_path.c_str(), "file_cache_recycle_keys_length");
+    _deleting_block_count_metrics = std::make_shared<bvar::Status<size_t>>(
+            _cache_base_path.c_str(), "file_cache_deleting_block_count", 0);
+    _recycle_deleting_blocks_metrics = std::make_shared<bvar::Adder<size_t>>(
+            _cache_base_path.c_str(), "file_cache_recycle_deleting_blocks");
     _need_update_lru_blocks_length_recorder = std::make_shared<bvar::LatencyRecorder>(
             _cache_base_path.c_str(), "file_cache_need_update_lru_blocks_length");
     _need_update_lru_blocks_produce_metrics = std::make_shared<bvar::Adder<size_t>>(
@@ -411,8 +441,6 @@ BlockFileCache::BlockFileCache(const std::string& cache_base_path,
             _cache_base_path.c_str(), "file_cache_need_update_lru_blocks_consume");
     _update_lru_blocks_latency_us = std::make_shared<bvar::LatencyRecorder>(
             _cache_base_path.c_str(), "file_cache_update_lru_blocks_latency_us");
-    _ttl_gc_latency_us = std::make_shared<bvar::LatencyRecorder>(_cache_base_path.c_str(),
-                                                                 "file_cache_ttl_gc_latency_us");
     _shadow_queue_levenshtein_distance = std::make_shared<bvar::LatencyRecorder>(
             _cache_base_path.c_str(), "file_cache_shadow_queue_levenshtein_distance");
     for (FileCacheType type : {FileCacheType::DISPOSABLE, FileCacheType::NORMAL,
@@ -466,6 +494,7 @@ BlockFileCache::~BlockFileCache() {
         _close = true;
     }
     _close_cv.notify_all();
+    TEST_SYNC_POINT_CALLBACK("BlockFileCache::~BlockFileCache:shutdown_notified", this);
     if (_cache_background_monitor_thread.joinable()) {
         _cache_background_monitor_thread.join();
     }
@@ -484,8 +513,8 @@ BlockFileCache::~BlockFileCache() {
     if (_cache_background_block_lru_update_thread.joinable()) {
         _cache_background_block_lru_update_thread.join();
     }
-    if (_ttl_mgr) {
-        _ttl_mgr.reset();
+    if (_cache_background_queue_sweep_thread.joinable()) {
+        _cache_background_queue_sweep_thread.join();
     }
 }
 
@@ -608,13 +637,9 @@ Status BlockFileCache::initialize_unlocked(std::lock_guard<std::mutex>& cache_lo
         RETURN_IF_ERROR(_async_write_manager->start());
     }
 
-    if (auto* fs_storage = dynamic_cast<FSFileCacheStorage*>(_storage.get())) {
-        if (auto* meta_store = fs_storage->get_meta_store()) {
-            _ttl_mgr = std::make_unique<BlockFileCacheTtlMgr>(this, meta_store);
-        }
-    }
-
     _cache_background_monitor_thread = std::thread(&BlockFileCache::run_background_monitor, this);
+    _cache_background_queue_sweep_thread =
+            std::thread(&BlockFileCache::run_background_queue_sweep, this);
     _cache_background_gc_thread = std::thread(&BlockFileCache::run_background_gc, this);
     _cache_background_evict_in_advance_thread =
             std::thread(&BlockFileCache::run_background_evict_in_advance, this);
@@ -641,9 +666,9 @@ void BlockFileCache::update_block_lru(FileBlockSPtr block,
     }
 
     if (cell->queue_iterator) {
-        auto& queue = get_queue(block->cache_type());
+        auto& queue = get_queue(block->lru_queue_type());
         queue.move_to_end(*cell->queue_iterator, cache_lock);
-        _lru_recorder->record_queue_event(block->cache_type(), CacheLRULogType::MOVETOBACK,
+        _lru_recorder->record_queue_event(block->lru_queue_type(), CacheLRULogType::MOVETOBACK,
                                           block->_key.hash, block->_key.offset,
                                           block->_block_range.size());
     }
@@ -656,12 +681,12 @@ void BlockFileCache::use_cell(const FileBlockCell& cell, FileBlocks* result, boo
         result->push_back(cell.file_block);
     }
 
-    auto& queue = get_queue(cell.file_block->cache_type());
+    auto& queue = get_queue(cell.file_block->lru_queue_type());
     /// Move to the end of the queue. The iterator remains valid.
     if (!config::enable_file_cache_async_touch_on_get_or_set && cell.queue_iterator &&
         move_iter_flag) {
         queue.move_to_end(*cell.queue_iterator, cache_lock);
-        _lru_recorder->record_queue_event(cell.file_block->cache_type(),
+        _lru_recorder->record_queue_event(cell.file_block->lru_queue_type(),
                                           CacheLRULogType::MOVETOBACK, cell.file_block->_key.hash,
                                           cell.file_block->_key.offset, cell.size());
     }
@@ -701,12 +726,7 @@ FileBlocks BlockFileCache::get_impl(const UInt128Wrapper& hash, const CacheConte
         if (_async_open_done) {
             return {};
         }
-        FileCacheKey key;
-        key.hash = hash;
-        key.meta.type = context.cache_type;
-        key.meta.expiration_time = context.expiration_time;
-        key.meta.tablet_id = context.tablet_id;
-        _storage->load_blocks_directly_unlocked(this, key, cache_lock);
+        _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
 
         it = _files.find(hash);
         if (it == _files.end()) [[unlikely]] {
@@ -741,7 +761,7 @@ FileBlocks BlockFileCache::get_impl(const UInt128Wrapper& hash, const CacheConte
             return {};
         }
 
-        use_cell(cell, &result, need_to_move(cell.file_block->cache_type(), context.cache_type),
+        use_cell(cell, &result, need_to_move(cell.file_block->lru_queue_type(), context.cache_type),
                  cache_lock);
     } else { /// block_it <-- segmment{k}
         if (block_it != file_blocks.begin()) {
@@ -756,7 +776,7 @@ FileBlocks BlockFileCache::get_impl(const UInt128Wrapper& hash, const CacheConte
                 ///       range.left
 
                 use_cell(prev_cell, &result,
-                         need_to_move(prev_cell.file_block->cache_type(), context.cache_type),
+                         need_to_move(prev_cell.file_block->lru_queue_type(), context.cache_type),
                          cache_lock);
             }
         }
@@ -773,7 +793,8 @@ FileBlocks BlockFileCache::get_impl(const UInt128Wrapper& hash, const CacheConte
                 break;
             }
 
-            use_cell(cell, &result, need_to_move(cell.file_block->cache_type(), context.cache_type),
+            use_cell(cell, &result,
+                     need_to_move(cell.file_block->lru_queue_type(), context.cache_type),
                      cache_lock);
             ++block_it;
         }
@@ -791,6 +812,22 @@ void BlockFileCache::add_need_update_lru_block(FileBlockSPtr block) {
     }
 }
 
+void BlockFileCache::record_query_cache_hit(const FileBlocks& blocks) {
+    // Adaptor hits skip get_or_set. Count only completed disk reads so remote bypasses and
+    // failed copies retried by the planner cannot inflate disk-cache hit ratios.
+    const size_t count = blocks.size();
+    size_t bytes = 0;
+    for (const auto& block : blocks) {
+        bytes += block->range().size();
+    }
+    *_num_read_blocks << count;
+    *_num_hit_blocks << count;
+    *_no_warmup_num_read_blocks << count;
+    *_no_warmup_num_hit_blocks << count;
+    *_total_read_size_metrics << bytes;
+    *_total_hit_size_metrics << bytes;
+}
+
 Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapper& hash,
                                                               size_t offset, size_t size,
                                                               const CacheContext& context,
@@ -805,6 +842,14 @@ Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapp
         return Status::OK();
     }
 
+    // Async touch defers LRU moves; queue them after the cache lock is released, as get_or_set()
+    // does. Declared before the lock so it runs after the lock guard is destroyed.
+    std::vector<FileBlockSPtr> need_update_lru_blocks;
+    Defer queue_lru_updates {[&]() {
+        for (auto& block : need_update_lru_blocks) {
+            add_need_update_lru_block(std::move(block));
+        }
+    }};
     FileBlock::Range range(offset, offset + size - 1);
     std::lock_guard cache_lock(_mutex);
     auto it = _files.find(hash);
@@ -812,12 +857,7 @@ Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapp
         if (_async_open_done) {
             return Status::OK();
         }
-        FileCacheKey key;
-        key.hash = hash;
-        key.meta.type = context.cache_type;
-        key.meta.expiration_time = context.expiration_time;
-        key.meta.tablet_id = context.tablet_id;
-        _storage->load_blocks_directly_unlocked(this, key, cache_lock);
+        _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
 
         it = _files.find(hash);
         if (it == _files.end()) {
@@ -875,11 +915,89 @@ Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapp
     if (!*fully_covered) {
         return Status::OK();
     }
+    const bool async_touch = config::enable_file_cache_async_touch_on_get_or_set;
     for (const auto* cell : covered_cells) {
-        use_cell(*cell, blocks, need_to_move(cell->file_block->cache_type(), context.cache_type),
-                 cache_lock);
+        const bool move_iter = need_to_move(cell->file_block->lru_queue_type(), context.cache_type);
+        use_cell(*cell, blocks, move_iter, cache_lock);
+        if (async_touch && move_iter) {
+            need_update_lru_blocks.push_back(cell->file_block);
+        }
     }
     return Status::OK();
+}
+
+std::vector<FileBlock::Range> BlockFileCache::downloaded_ranges(const UInt128Wrapper& hash,
+                                                                size_t offset, size_t size) {
+    DORIS_CHECK(size > 0);
+    const size_t end = offset + size;
+    DORIS_CHECK(end > offset);
+    std::vector<FileBlock::Range> ranges;
+    std::lock_guard lock(_mutex);
+    const auto file = _files.find(hash);
+    if (file == _files.end()) {
+        return ranges;
+    }
+    const auto& blocks = file->second;
+    auto iterator = blocks.lower_bound(offset);
+    if (iterator != blocks.begin()) {
+        --iterator;
+    }
+    for (; iterator != blocks.end(); ++iterator) {
+        const auto& block = iterator->second.file_block;
+        const auto& range = block->range();
+        if (range.left >= end) {
+            break;
+        }
+        if (range.right >= offset && block->state() == FileBlock::State::DOWNLOADED) {
+            ranges.emplace_back(std::max(offset, range.left), std::min(end - 1, range.right));
+        }
+    }
+    return ranges;
+}
+
+bool BlockFileCache::is_range_downloaded_or_downloading(const UInt128Wrapper& hash, size_t offset,
+                                                        size_t size, const CacheContext& context) {
+    DORIS_CHECK(size > 0);
+    const size_t end = offset + size;
+    DORIS_CHECK(end > offset);
+    SCOPED_CACHE_LOCK(_mutex, this);
+    auto file = _files.find(hash);
+    if (file == _files.end() && !_async_open_done) {
+        _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
+        file = _files.find(hash);
+    }
+    if (file == _files.end()) {
+        return false;
+    }
+
+    const auto& blocks = file->second;
+    DORIS_CHECK(!blocks.empty());
+    auto iterator = blocks.lower_bound(offset);
+    if (iterator != blocks.begin()) {
+        --iterator;
+    }
+    // Old upload boundaries can leave [0, 512 KiB) and [512 KiB, 1.5 MiB). Walk their
+    // actual intervals rather than assuming one cached cell per aligned writeback block.
+    size_t covered = offset;
+    for (; iterator != blocks.end(); ++iterator) {
+        const auto& block = iterator->second.file_block;
+        const auto& range = block->range();
+        if (range.right < covered) {
+            continue;
+        }
+        if (range.left > covered) {
+            return false;
+        }
+        const auto state = block->state();
+        if (state != FileBlock::State::DOWNLOADED && state != FileBlock::State::DOWNLOADING) {
+            return false;
+        }
+        if (range.right >= end - 1) {
+            return true;
+        }
+        covered = range.right + 1;
+    }
+    return false;
 }
 
 FileBlocksProbeResult BlockFileCache::probe(const UInt128Wrapper& hash, size_t offset, size_t size,
@@ -893,12 +1011,7 @@ FileBlocksProbeResult BlockFileCache::probe(const UInt128Wrapper& hash, size_t o
 
     auto file_iterator = _files.find(hash);
     if (file_iterator == _files.end() && !_async_open_done) {
-        FileCacheKey key;
-        key.hash = hash;
-        key.meta.type = context.cache_type;
-        key.meta.expiration_time = context.expiration_time;
-        key.meta.tablet_id = context.tablet_id;
-        _storage->load_blocks_directly_unlocked(this, key, cache_lock);
+        _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
         file_iterator = _files.find(hash);
     }
 
@@ -960,7 +1073,7 @@ void BlockFileCache::touch_probe_block_if_cached(const FileBlockSPtr& block,
             }
         }
         auto& cell = cell_iterator->second;
-        const bool move_iter = need_to_move(block->cache_type(), context.cache_type);
+        const bool move_iter = need_to_move(block->lru_queue_type(), context.cache_type);
         if (config::enable_file_cache_async_touch_on_get_or_set) {
             cell.update_atime();
             if (move_iter) {
@@ -988,6 +1101,63 @@ bool BlockFileCache::is_block_deleting(const FileBlockSPtr& block) const {
     }
     std::lock_guard block_lock(block->_mutex);
     return block->_is_deleting;
+}
+
+template <class T>
+    requires IsXLock<T>
+void BlockFileCache::mark_cell_deleting(FileBlockCell& cell, T& /* cache_lock */) {
+    cell.file_block->set_deleting();
+    // The block stays in _files until its last reference is dropped. Remember it so that
+    // run_background_gc() can finish the job if that reference is not released through
+    // FileBlock::release_cache_reference(). remove() forgets it again when it erases the cell.
+    _deleting_blocks.emplace(cell.file_block->get_hash_value(), cell.file_block->offset());
+}
+
+size_t BlockFileCache::recycle_deleting_blocks(size_t batch_limit) {
+    if (batch_limit == 0) {
+        return 0;
+    }
+    size_t recycled = 0;
+    size_t pending = 0;
+    {
+        SCOPED_CACHE_LOCK(_mutex, this);
+        std::vector<FileBlockSPtr> to_remove;
+        for (const auto& [hash, offset] : _deleting_blocks) {
+            if (to_remove.size() >= batch_limit) {
+                break;
+            }
+            auto* cell = get_cell(hash, offset, cache_lock);
+            if (cell == nullptr || !cell->file_block->is_deleting()) [[unlikely]] {
+                // Cannot happen: remove() erases the key together with the cell.
+                DCHECK(false) << "stale deleting block, hash=" << hash.to_string()
+                              << " offset=" << offset;
+                continue;
+            }
+            if (!cell->releasable() ||
+                cell->file_block->state_unsafe() == FileBlock::State::DOWNLOADING) {
+                // Still in use, or still being downloaded. Look at it again in the next round.
+                continue;
+            }
+            to_remove.push_back(cell->file_block);
+        }
+        // remove() erases the key of every block it removes, so it must not run while
+        // _deleting_blocks is being iterated above.
+        for (auto& file_block : to_remove) {
+            std::lock_guard block_lock(file_block->_mutex);
+            // Deleting the file itself happens asynchronously: the storage must not be touched
+            // while the cache lock is held.
+            remove(file_block, cache_lock, block_lock, false);
+            ++recycled;
+        }
+        pending = _deleting_blocks.size();
+    }
+    if (recycled > 0) {
+        *_recycle_deleting_blocks_metrics << recycled;
+        LOG(INFO) << "recycled deleting blocks, path=" << _cache_base_path << " num=" << recycled
+                  << " pending=" << pending;
+    }
+    _deleting_block_count_metrics->set_value(pending);
+    return recycled;
 }
 
 std::string BlockFileCache::clear_file_cache_async() {
@@ -1021,6 +1191,11 @@ std::string BlockFileCache::clear_file_cache_impl(bool sync_remove) {
             }
         }
 
+        // Drop the pending LRU updates before the scan below, not after it: every block still
+        // queued there carries an extra reference that would make the block look busy and send
+        // it down the wait-for-recycle path for no reason.
+        clear_need_update_lru_blocks();
+
         // Do not erase while walking _files above: remove() may erase the current map element.
         //
         // sync_remove only changes how already releasable DOWNLOADED blocks are deleted from
@@ -1029,8 +1204,9 @@ std::string BlockFileCache::clear_file_cache_impl(bool sync_remove) {
         for (auto& cell : deleting_cells) {
             if (!cell->releasable()) {
                 LOG(INFO) << "cell is not releasable, hash="
+                          << cell->file_block->get_hash_value().to_string()
                           << " offset=" << cell->file_block->offset();
-                cell->file_block->set_deleting();
+                mark_cell_deleting(*cell, cache_lock);
                 ++num_cells_wait_recycle;
                 continue;
             }
@@ -1041,7 +1217,6 @@ std::string BlockFileCache::clear_file_cache_impl(bool sync_remove) {
                 ++num_cells_to_delete;
             }
         }
-        clear_need_update_lru_blocks();
     }
 
     std::stringstream ss;
@@ -1067,6 +1242,11 @@ FileBlocks BlockFileCache::split_range_into_cells(const UInt128Wrapper& hash,
     size_t current_size = 0;
     size_t remaining_size = size;
 
+    // Space is reserved in the queue the new blocks go to: TTL while their tablet is protected.
+    CacheContext reserve_context = context;
+    reserve_context.cache_type = queue_type_for(context.tablet_id, context.expiration_time,
+                                                cache_class_of(context.cache_type), UnixSeconds());
+
     FileBlocks file_blocks;
     while (current_pos < end_pos_non_included) {
         current_size = std::min(remaining_size, _max_file_block_size);
@@ -1081,7 +1261,7 @@ FileBlocks BlockFileCache::split_range_into_cells(const UInt128Wrapper& hash,
             }
         }
         if (block_state != FileBlock::State::SKIP_CACHE) {
-            block_state = try_reserve(hash, context, current_pos, current_size, cache_lock)
+            block_state = try_reserve(hash, reserve_context, current_pos, current_size, cache_lock)
                                   ? block_state
                                   : FileBlock::State::SKIP_CACHE;
         }
@@ -1089,23 +1269,22 @@ FileBlocks BlockFileCache::split_range_into_cells(const UInt128Wrapper& hash,
             FileCacheKey key;
             key.hash = hash;
             key.offset = current_pos;
-            key.meta.type = context.cache_type;
+            key.meta.lru_queue_type = reserve_context.cache_type;
             key.meta.expiration_time = context.expiration_time;
             key.meta.tablet_id = context.tablet_id;
+            key.meta.cache_class = cache_class_of(context.cache_type);
             auto file_block = std::make_shared<FileBlock>(key, current_size, this,
                                                           FileBlock::State::SKIP_CACHE);
             file_blocks.push_back(std::move(file_block));
         } else {
-            auto* cell =
-                    add_cell(hash, context, current_pos, current_size, block_state, cache_lock);
+            // Into the queue the space was reserved in, even if the policy changed since.
+            auto* cell = add_cell_in_queue(hash, context, reserve_context.cache_type, current_pos,
+                                           current_size, block_state, cache_lock);
             if (cell) {
                 file_blocks.push_back(cell->file_block);
                 if (!context.is_cold_data) {
                     cell->update_atime();
                 }
-            }
-            if (_ttl_mgr && context.tablet_id > 0) {
-                _ttl_mgr->register_tablet_id(context.tablet_id);
             }
         }
 
@@ -1231,7 +1410,7 @@ FileBlocksHolder BlockFileCache::get_or_set(const UInt128Wrapper& hash, size_t o
                     *_no_warmup_num_hit_blocks << 1;
                 }
                 if (async_touch_on_get_or_set &&
-                    need_to_move(block->cache_type(), context.cache_type)) {
+                    need_to_move(block->lru_queue_type(), context.cache_type)) {
                     need_update_lru_blocks.emplace_back(block);
                 }
             }
@@ -1251,6 +1430,17 @@ FileBlocksHolder BlockFileCache::get_or_set(const UInt128Wrapper& hash, size_t o
 FileBlockCell* BlockFileCache::add_cell(const UInt128Wrapper& hash, const CacheContext& context,
                                         size_t offset, size_t size, FileBlock::State state,
                                         std::lock_guard<std::mutex>& cache_lock) {
+    return add_cell_in_queue(hash, context,
+                             queue_type_for(context.tablet_id, context.expiration_time,
+                                            cache_class_of(context.cache_type), UnixSeconds()),
+                             offset, size, state, cache_lock);
+}
+
+FileBlockCell* BlockFileCache::add_cell_in_queue(const UInt128Wrapper& hash,
+                                                 const CacheContext& context,
+                                                 FileCacheType queue_type, size_t offset,
+                                                 size_t size, FileBlock::State state,
+                                                 std::lock_guard<std::mutex>& cache_lock) {
     /// Create a file block cell and put it in `files` map by [hash][offset].
     if (size == 0) {
         return nullptr; /// Empty files are not cached.
@@ -1280,31 +1470,19 @@ FileBlockCell* BlockFileCache::add_cell(const UInt128Wrapper& hash, const CacheC
     FileCacheKey key;
     key.hash = hash;
     key.offset = offset;
-    key.meta.type = context.cache_type;
+    key.meta.cache_class = cache_class_of(context.cache_type);
+    key.meta.lru_queue_type = queue_type;
     key.meta.expiration_time = context.expiration_time;
     key.meta.tablet_id = context.tablet_id;
     FileBlockCell cell(std::make_shared<FileBlock>(key, size, this, state), cache_lock);
-    Status st;
-    if (context.expiration_time == 0 && context.cache_type == FileCacheType::TTL) {
-        st = cell.file_block->change_cache_type_lock(FileCacheType::NORMAL, cache_lock);
-    } else if (context.cache_type != FileCacheType::TTL && context.expiration_time != 0) {
-        st = cell.file_block->change_cache_type_lock(FileCacheType::TTL, cache_lock);
-    }
-    if (!st.ok()) {
-        LOG(WARNING) << "Cannot change cache type. expiration_time=" << context.expiration_time
-                     << " cache_type=" << cache_type_to_string(context.cache_type)
-                     << " error=" << st.msg();
-    }
 
-    auto& queue = get_queue(cell.file_block->cache_type());
+    auto& queue = get_queue(cell.file_block->lru_queue_type());
     cell.queue_iterator = queue.add(hash, offset, size, cache_lock);
-    _lru_recorder->record_queue_event(cell.file_block->cache_type(), CacheLRULogType::ADD,
+    _lru_recorder->record_queue_event(cell.file_block->lru_queue_type(), CacheLRULogType::ADD,
                                       cell.file_block->get_hash_value(), cell.file_block->offset(),
                                       cell.size());
+    add_cached_tablet(context.tablet_id);
 
-    if (cell.file_block->cache_type() == FileCacheType::TTL) {
-        _cur_ttl_size += cell.size();
-    }
     auto [it, _] = offsets.insert(std::make_pair(offset, std::move(cell)));
     _cur_cache_size += size;
     return &(it->second);
@@ -1318,7 +1496,7 @@ size_t BlockFileCache::try_release() {
             if (cell.releasable()) {
                 trash.emplace_back(&cell);
             } else {
-                cell.file_block->set_deleting();
+                mark_cell_deleting(cell, cache_lock);
             }
         }
     }
@@ -1385,15 +1563,53 @@ void BlockFileCache::remove_file_blocks(std::vector<FileBlockCell*>& to_evict,
     std::for_each(to_evict.begin(), to_evict.end(), remove_file_block_if);
 }
 
-void BlockFileCache::find_evict_candidates(LRUQueue& queue, size_t size, size_t cur_cache_size,
-                                           size_t& removed_size,
+bool BlockFileCache::try_collect_evict_candidate(FileBlockCell& cell, int64_t now,
+                                                 std::vector<FileBlockCell*>& to_evict,
+                                                 std::vector<FileBlockCell*>& to_relocate,
+                                                 std::vector<FileBlockCell*>* in_use) {
+    auto& block = *cell.file_block;
+    const bool ttl_queue = block.lru_queue_type() == FileCacheType::TTL;
+    // A tablet may gain TTL before the sweep reaches this cell. Even a busy block can move
+    // queues; defer the move until the scan finishes using the queue's iterators.
+    if (!ttl_queue && is_protected(block, now)) {
+        if (to_relocate.size() < kTtlRelocateBatchBlocks) {
+            to_relocate.push_back(&cell);
+        }
+        return false;
+    }
+    if (!cell.releasable()) {
+        if (in_use != nullptr) {
+            in_use->push_back(&cell);
+        }
+        return false;
+    }
+
+    std::lock_guard block_lock(block._mutex);
+    DCHECK(block._download_state == FileBlock::State::DOWNLOADED);
+    to_evict.push_back(&cell);
+    if (ttl_queue && is_protected(block, now)) {
+        *_ttl_protected_evicted_bytes << cell.size();
+    }
+    return true;
+}
+
+void BlockFileCache::find_evict_candidates(FileCacheType queue_type, size_t size,
+                                           size_t cur_cache_size, size_t& removed_size,
                                            std::vector<FileBlockCell*>& to_evict,
                                            std::lock_guard<std::mutex>& cache_lock,
-                                           size_t& cur_removed_size, bool evict_in_advance) {
+                                           size_t& cur_removed_size, bool evict_in_advance,
+                                           EvictScanBudget& budget) {
+    auto& queue = get_queue(queue_type);
+    const int64_t now = UnixSeconds();
+    size_t skipped = 0;
+    std::vector<FileBlockCell*> to_relocate;
+    std::vector<FileBlockCell*> in_use;
     for (const auto& [entry_key, entry_offset, entry_size] : queue) {
-        if (!is_overflow(removed_size, size, cur_cache_size, evict_in_advance)) {
+        if (!is_overflow(removed_size, size, cur_cache_size, evict_in_advance) ||
+            budget.exhausted()) {
             break;
         }
+        ++budget.scanned;
         auto* cell = get_cell(entry_key, entry_offset, cache_lock);
 
         DCHECK(cell) << "Cache became inconsistent. key: " << entry_key.to_string()
@@ -1402,16 +1618,55 @@ void BlockFileCache::find_evict_candidates(LRUQueue& queue, size_t size, size_t 
         size_t cell_size = cell->size();
         DCHECK(entry_size == cell_size);
 
-        if (cell->releasable()) {
-            auto& file_block = cell->file_block;
-
-            std::lock_guard block_lock(file_block->_mutex);
-            DCHECK(file_block->_download_state == FileBlock::State::DOWNLOADED);
-            to_evict.push_back(cell);
+        if (try_collect_evict_candidate(*cell, now, to_evict, to_relocate, &in_use)) {
             removed_size += cell_size;
             cur_removed_size += cell_size;
+        } else if (skip_evict_candidate(skipped)) {
+            break;
         }
     }
+    *_evict_skipped_blocks << skipped;
+    rotate_in_use_to_end(queue, in_use, cache_lock);
+    relocate_to_ttl_queue(to_relocate, cache_lock);
+}
+
+bool BlockFileCache::skip_evict_candidate(size_t& skipped) {
+    if (++skipped < kMaxSkippedBlocksPerScan) {
+        return false;
+    }
+    *_evict_skip_limit_hits << 1;
+    return true;
+}
+
+void BlockFileCache::record_evict_scan(const EvictScanBudget& budget, bool reserved) {
+    // Most reservations fit without evicting anything; leaving them out keeps the distribution
+    // about the reservations that had to scan.
+    if (budget.scanned == 0) {
+        return;
+    }
+    *_evict_scanned_entries_metrics << budget.scanned;
+    *_evict_scan_entries_per_reserve << static_cast<int64_t>(budget.scanned);
+    if (!reserved && budget.exhausted()) {
+        *_evict_scan_truncated_metrics << 1;
+    }
+}
+
+void BlockFileCache::rotate_in_use_to_end(LRUQueue& queue,
+                                          const std::vector<FileBlockCell*>& in_use,
+                                          std::lock_guard<std::mutex>& cache_lock) {
+    // Called after the scan: moving an entry while iterating would bring it back to the scan.
+    // A rotated entry is in use right now, so the move counts as an access, as in use_cell().
+    for (auto* cell : in_use) {
+        // A cell taken out of the queue is never reached by a queue scan.
+        DCHECK(cell->queue_iterator);
+        const auto& file_block = cell->file_block;
+        queue.move_to_end(*cell->queue_iterator, cache_lock);
+        _lru_recorder->record_queue_event(file_block->lru_queue_type(), CacheLRULogType::MOVETOBACK,
+                                          file_block->_key.hash, file_block->_key.offset,
+                                          cell->size());
+        cell->update_atime();
+    }
+    *_evict_rotated_in_use_metrics << in_use.size();
 }
 
 // 1. if async load file cache not finish
@@ -1459,6 +1714,12 @@ bool BlockFileCache::try_reserve(const UInt128Wrapper& hash, const CacheContext&
 
     std::vector<LRUQueue::Iterator> ghost;
     std::vector<FileBlockCell*> to_evict;
+    // Query-queue entries skipped because their block is in use. The query queue is the query's
+    // own list, which the global queues' rotation does not touch, so they are moved to its end
+    // here: with a budget of 3 and query blocks 0-2 held, every later miss would otherwise stop on
+    // 0-2 again and never reach the released blocks behind them.
+    std::vector<LRUQueue::Iterator> query_in_use;
+    EvictScanBudget budget(config::file_cache_evict_max_scan_entries);
 
     size_t max_size = queue.get_max_size();
     auto is_overflow = [&] {
@@ -1470,11 +1731,13 @@ bool BlockFileCache::try_reserve(const UInt128Wrapper& hash, const CacheContext&
                                                     query_context->get_max_cache_size());
     };
 
+    const int64_t now = UnixSeconds();
     /// Select the cache from the LRU queue held by query for expulsion.
     for (auto iter = query_context->queue().begin(); iter != query_context->queue().end(); iter++) {
-        if (!is_overflow()) {
+        if (!is_overflow() || budget.exhausted()) {
             break;
         }
+        ++budget.scanned;
 
         auto* cell = get_cell(iter->hash, iter->offset, cache_lock);
 
@@ -1494,9 +1757,20 @@ bool BlockFileCache::try_reserve(const UInt128Wrapper& hash, const CacheContext&
                 DCHECK(file_block->_download_state == FileBlock::State::DOWNLOADED);
                 to_evict.push_back(cell);
                 removed_size += cell_size;
+                if (is_protected(*file_block, now)) {
+                    *_ttl_protected_evicted_bytes << cell_size;
+                }
+            } else {
+                query_in_use.push_back(iter);
             }
         }
     }
+    // Moved after the scan, as in rotate_in_use_to_end: moving an entry while iterating would
+    // bring it back to the scan. splice keeps the iterators the query's records hold valid.
+    for (auto& iter : query_in_use) {
+        query_context->queue().move_to_end(iter, cache_lock);
+    }
+    *_evict_rotated_in_use_metrics << query_in_use.size();
 
     auto remove_file_block_if = [&](FileBlockCell* cell) {
         FileBlockSPtr file_block = cell->file_block;
@@ -1514,9 +1788,11 @@ bool BlockFileCache::try_reserve(const UInt128Wrapper& hash, const CacheContext&
     std::for_each(to_evict.begin(), to_evict.end(), remove_file_block_if);
 
     if (is_overflow() &&
-        !try_reserve_from_other_queue(context.cache_type, size, cur_time, cache_lock)) {
+        !try_reserve_from_other_queue(context.cache_type, size, cur_time, cache_lock, budget)) {
+        record_evict_scan(budget, false);
         return false;
     }
+    record_evict_scan(budget, true);
     query_context->reserve(hash, offset, size, cache_lock);
     return true;
 }
@@ -1525,15 +1801,14 @@ void BlockFileCache::try_evict_in_advance(size_t size, std::lock_guard<std::mute
     UInt128Wrapper hash = UInt128Wrapper();
     size_t offset = 0;
     CacheContext context;
-    /* we pick NORMAL and TTL cache to evict in advance
-     * we reserve for them but won't acutually give space to them
-     * on the contrary, NORMAL and TTL may sacrifice by LRU evicting themselves
-     * other cache types cannot be exempted because we will evict what they have stolen before LRU evicting
-     * in summary: all cache types will shrink somewhat, and NORMAL and TTL shrink the most, to make sure the cache is not full
+    /* we reserve for NORMAL but won't actually give space to it: NORMAL may sacrifice by LRU
+     * evicting itself, and the other queues give back what they have stolen beyond their quota.
+     * TTL is deliberately not reserved for. Reserving for it would LRU-evict the TTL queue even
+     * while it is within its quota, i.e. evict blocks whose TTL has not expired only because the
+     * cache crossed the evict-in-advance watermark. TTL blocks are only given up when the cache
+     * is actually out of space, by try_reserve.
      */
     context.cache_type = FileCacheType::NORMAL;
-    try_reserve_for_lru(hash, nullptr, context, offset, size, cache_lock, true);
-    context.cache_type = FileCacheType::TTL;
     try_reserve_for_lru(hash, nullptr, context, offset, size, cache_lock, true);
 }
 
@@ -1551,7 +1826,7 @@ void BlockFileCache::remove_if_cached(const UInt128Wrapper& file_key) {
             if (cell.releasable()) {
                 to_remove.push_back(&cell);
             } else {
-                cell.file_block->set_deleting();
+                mark_cell_deleting(cell, cache_lock);
             }
         }
     }
@@ -1576,7 +1851,7 @@ void BlockFileCache::remove_if_cached_async(const UInt128Wrapper& file_key) {
             if (cell.releasable()) {
                 to_remove.push_back(&cell);
             } else {
-                cell.file_block->set_deleting();
+                mark_cell_deleting(cell, cache_lock);
             }
         }
     }
@@ -1630,35 +1905,39 @@ void BlockFileCache::reset_range(const UInt128Wrapper& hash, size_t offset, size
     }
     DCHECK_EQ(cell->file_block->_block_range.size(), old_size);
     if (cell->queue_iterator) {
-        auto& queue = get_queue(cell->file_block->cache_type());
+        auto& queue = get_queue(cell->file_block->lru_queue_type());
         DCHECK(queue.contains(hash, offset, cache_lock));
         queue.resize(*cell->queue_iterator, new_size, cache_lock);
-        _lru_recorder->record_queue_event(cell->file_block->cache_type(), CacheLRULogType::RESIZE,
-                                          cell->file_block->get_hash_value(),
-                                          cell->file_block->offset(), new_size);
+        _lru_recorder->record_queue_event(
+                cell->file_block->lru_queue_type(), CacheLRULogType::RESIZE,
+                cell->file_block->get_hash_value(), cell->file_block->offset(), new_size);
     }
     cell->file_block->_block_range.right = cell->file_block->_block_range.left + new_size - 1;
     _cur_cache_size -= old_size;
     _cur_cache_size += new_size;
-    if (cell->file_block->cache_type() == FileCacheType::TTL) {
-        _cur_ttl_size -= old_size;
-        _cur_ttl_size += new_size;
-    }
 }
 
 bool BlockFileCache::try_reserve_from_other_queue_by_time_interval(
         FileCacheType cur_type, std::vector<FileCacheType> other_cache_types, size_t size,
-        int64_t cur_time, std::lock_guard<std::mutex>& cache_lock, bool evict_in_advance) {
+        int64_t cur_time, std::lock_guard<std::mutex>& cache_lock, EvictScanBudget& budget,
+        bool evict_in_advance) {
     size_t removed_size = 0;
     size_t cur_cache_size = _cur_cache_size;
     std::vector<FileBlockCell*> to_evict;
+    std::vector<FileBlockCell*> to_relocate;
+    const int64_t now = UnixSeconds();
     for (FileCacheType cache_type : other_cache_types) {
+        DCHECK(cache_type != FileCacheType::TTL);
         auto& queue = get_queue(cache_type);
         size_t remove_size_per_type = 0;
+        size_t skipped = 0;
+        std::vector<FileBlockCell*> in_use;
         for (const auto& [entry_key, entry_offset, entry_size] : queue) {
-            if (!is_overflow(removed_size, size, cur_cache_size, evict_in_advance)) {
+            if (!is_overflow(removed_size, size, cur_cache_size, evict_in_advance) ||
+                budget.exhausted()) {
                 break;
             }
+            ++budget.scanned;
             auto* cell = get_cell(entry_key, entry_offset, cache_lock);
             DCHECK(cell) << "Cache became inconsistent. UInt128Wrapper: " << entry_key.to_string()
                          << ", offset: " << entry_offset;
@@ -1666,21 +1945,23 @@ bool BlockFileCache::try_reserve_from_other_queue_by_time_interval(
             size_t cell_size = cell->size();
             DCHECK(entry_size == cell_size);
 
-            if (cell->atime == 0 ? true : cell->atime + queue.get_hot_data_interval() > cur_time) {
+            // Stop at the first untouched or hot block so this queue cannot spend the
+            // reservation's remaining scan budget walking a run of hot blocks.
+            if (cell->atime == 0 || cell->atime + queue.get_hot_data_interval() > cur_time) {
                 break;
             }
-
-            if (cell->releasable()) {
-                auto& file_block = cell->file_block;
-                std::lock_guard block_lock(file_block->_mutex);
-                DCHECK(file_block->_download_state == FileBlock::State::DOWNLOADED);
-                to_evict.push_back(cell);
+            if (try_collect_evict_candidate(*cell, now, to_evict, to_relocate, &in_use)) {
                 removed_size += cell_size;
                 remove_size_per_type += cell_size;
+            } else if (skip_evict_candidate(skipped)) {
+                break;
             }
         }
+        *_evict_skipped_blocks << skipped;
+        rotate_in_use_to_end(queue, in_use, cache_lock);
         *(_evict_by_time_metrics_matrix[cache_type][cur_type]) << remove_size_per_type;
     }
+    relocate_to_ttl_queue(to_relocate, cache_lock);
     bool is_sync_removal = !evict_in_advance;
     std::string reason = std::string("try_reserve_by_time ") +
                          " evict_in_advance=" + (evict_in_advance ? "true" : "false");
@@ -1706,7 +1987,7 @@ bool BlockFileCache::is_overflow(size_t removed_size, size_t need_size, size_t c
 
 bool BlockFileCache::try_reserve_from_other_queue_by_size(
         FileCacheType cur_type, std::vector<FileCacheType> other_cache_types, size_t size,
-        std::lock_guard<std::mutex>& cache_lock, bool evict_in_advance) {
+        std::lock_guard<std::mutex>& cache_lock, EvictScanBudget& budget, bool evict_in_advance) {
     size_t removed_size = 0;
     size_t cur_cache_size = _cur_cache_size;
     std::vector<FileBlockCell*> to_evict;
@@ -1722,8 +2003,8 @@ bool BlockFileCache::try_reserve_from_other_queue_by_size(
             continue;
         }
         size_t cur_removed_size = 0;
-        find_evict_candidates(queue, size, cur_cache_size, removed_size, to_evict, cache_lock,
-                              cur_removed_size, evict_in_advance);
+        find_evict_candidates(cache_type, size, cur_cache_size, removed_size, to_evict, cache_lock,
+                              cur_removed_size, evict_in_advance, budget);
         *(_evict_by_size_metrics_matrix[cache_type][cur_type]) << cur_removed_size;
     }
     bool is_sync_removal = !evict_in_advance;
@@ -1736,16 +2017,20 @@ bool BlockFileCache::try_reserve_from_other_queue_by_size(
 bool BlockFileCache::try_reserve_from_other_queue(FileCacheType cur_cache_type, size_t size,
                                                   int64_t cur_time,
                                                   std::lock_guard<std::mutex>& cache_lock,
-                                                  bool evict_in_advance) {
+                                                  EvictScanBudget& budget, bool evict_in_advance) {
     // currently, TTL cache is not considered as a candidate
     auto other_cache_types = get_other_cache_type_without_ttl(cur_cache_type);
     bool reserve_success = try_reserve_from_other_queue_by_time_interval(
-            cur_cache_type, other_cache_types, size, cur_time, cache_lock, evict_in_advance);
+            cur_cache_type, other_cache_types, size, cur_time, cache_lock, budget,
+            evict_in_advance);
     if (reserve_success || !config::file_cache_enable_evict_from_other_queue_by_size) {
         return reserve_success;
     }
 
-    other_cache_types = get_other_cache_type(cur_cache_type);
+    // Evicting in advance only frees unprotected data: a protected block is evicted only when a
+    // write needs its space.
+    other_cache_types = evict_in_advance ? get_other_cache_type_without_ttl(cur_cache_type)
+                                         : get_other_cache_type(cur_cache_type);
     auto& cur_queue = get_queue(cur_cache_type);
     size_t cur_queue_size = cur_queue.get_capacity(cache_lock);
     size_t cur_queue_max_size = cur_queue.get_max_size();
@@ -1754,7 +2039,7 @@ bool BlockFileCache::try_reserve_from_other_queue(FileCacheType cur_cache_type, 
         return false;
     }
     return try_reserve_from_other_queue_by_size(cur_cache_type, other_cache_types, size, cache_lock,
-                                                evict_in_advance);
+                                                budget, evict_in_advance);
 }
 
 bool BlockFileCache::try_reserve_for_lru(const UInt128Wrapper& hash,
@@ -1763,16 +2048,16 @@ bool BlockFileCache::try_reserve_for_lru(const UInt128Wrapper& hash,
                                          std::lock_guard<std::mutex>& cache_lock,
                                          bool evict_in_advance) {
     int64_t cur_time = steady_clock_seconds();
-    if (!try_reserve_from_other_queue(context.cache_type, size, cur_time, cache_lock,
+    EvictScanBudget budget(config::file_cache_evict_max_scan_entries);
+    if (!try_reserve_from_other_queue(context.cache_type, size, cur_time, cache_lock, budget,
                                       evict_in_advance)) {
-        auto& queue = get_queue(context.cache_type);
         size_t removed_size = 0;
         size_t cur_cache_size = _cur_cache_size;
 
         std::vector<FileBlockCell*> to_evict;
         size_t cur_removed_size = 0;
-        find_evict_candidates(queue, size, cur_cache_size, removed_size, to_evict, cache_lock,
-                              cur_removed_size, evict_in_advance);
+        find_evict_candidates(context.cache_type, size, cur_cache_size, removed_size, to_evict,
+                              cache_lock, cur_removed_size, evict_in_advance, budget);
         bool is_sync_removal = !evict_in_advance;
         std::string reason = std::string("try_reserve for cache type ") +
                              cache_type_to_string(context.cache_type) +
@@ -1781,9 +2066,11 @@ bool BlockFileCache::try_reserve_for_lru(const UInt128Wrapper& hash,
         *(_evict_by_self_lru_metrics_matrix[context.cache_type]) << cur_removed_size;
 
         if (is_overflow(removed_size, size, cur_cache_size, evict_in_advance)) {
+            record_evict_scan(budget, false);
             return false;
         }
     }
+    record_evict_scan(budget, true);
 
     if (query_context) {
         query_context->reserve(hash, offset, size, cache_lock);
@@ -1796,13 +2083,14 @@ template <class T, class U>
 void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lock, bool sync) {
     auto hash = file_block->get_hash_value();
     auto offset = file_block->offset();
-    auto type = file_block->cache_type();
+    auto type = file_block->lru_queue_type();
     auto expiration_time = file_block->expiration_time();
     auto tablet_id = file_block->tablet_id();
     auto* cell = get_cell(hash, offset, cache_lock);
     file_block->cell = nullptr;
     // Holder cleanup can race with prior cache metadata cleanup. In that case,
-    // skip the duplicate remove instead of touching a detached or replaced cell.
+    // skip the duplicate remove instead of touching a detached or replaced cell. That includes
+    // _deleting_blocks: a key found there now belongs to the block that replaced this one.
     if (cell == nullptr) {
         LOG(WARNING) << "remove skipped because cache cell is missing. hash=" << hash.to_string()
                      << " offset=" << offset << " size=" << file_block->range().size()
@@ -1825,18 +2113,19 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
                 << " cell_block_size="
                 << (cell_file_block ? std::to_string(cell_file_block->range().size()) : "<null>")
                 << " cell_block_type="
-                << (cell_file_block ? cache_type_to_string(cell_file_block->cache_type())
+                << (cell_file_block ? cache_type_to_string(cell_file_block->lru_queue_type())
                                     : "<null>")
                 << " cell_block_state="
                 << (cell_file_block ? FileBlock::state_to_string(cell_file_block->state_unsafe())
                                     : "<null>");
         return;
     }
-    DCHECK(cell->queue_iterator);
+    // No iterator means the block was already taken out of its queue by an earlier remove()
+    // that could not erase the cell because the block was still downloading.
     if (cell->queue_iterator) {
-        auto& queue = get_queue(file_block->cache_type());
+        auto& queue = get_queue(file_block->lru_queue_type());
         queue.remove(*cell->queue_iterator, cache_lock);
-        _lru_recorder->record_queue_event(file_block->cache_type(), CacheLRULogType::REMOVE,
+        _lru_recorder->record_queue_event(file_block->lru_queue_type(), CacheLRULogType::REMOVE,
                                           cell->file_block->get_hash_value(),
                                           cell->file_block->offset(), cell->size());
     }
@@ -1846,15 +2135,16 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
 
     const auto state = file_block->state_unlock(block_lock);
     if (state == FileBlock::State::DOWNLOADED) {
-        *_queue_evict_size_metrics[file_cache_type_index(file_block->cache_type())]
+        *_queue_evict_size_metrics[file_cache_type_index(file_block->lru_queue_type())]
                 << file_block->range().size();
         *_total_evict_size_metrics << file_block->range().size();
         FileCacheKey key;
         key.hash = hash;
         key.offset = offset;
-        key.meta.type = type;
+        key.meta.lru_queue_type = type;
         key.meta.expiration_time = expiration_time;
         key.meta.tablet_id = tablet_id;
+        key.meta.cache_class = file_block->cache_class();
         if (sync) {
             int64_t duration_ns = 0;
             Status st;
@@ -1888,19 +2178,25 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
             }
         }
     } else if (state == FileBlock::State::DOWNLOADING) {
-        file_block->set_deleting();
+        // The block is already out of its LRU queue, but the cell stays in _files until the
+        // downloader is done with it. Forget the iterator: it points at a freed queue entry now,
+        // and whoever finally erases this cell must not touch it again.
+        cell->queue_iterator.reset();
+        mark_cell_deleting(*cell, cache_lock);
         return;
     } else {
         *_evict_not_downloaded_size_metrics << file_block->range().size();
         *_evict_not_downloaded_num_metrics << 1;
     }
     _cur_cache_size -= file_block->range().size();
-    if (FileCacheType::TTL == type) {
-        _cur_ttl_size -= file_block->range().size();
-    }
+    remove_cached_tablet(file_block->tablet_id());
     auto it = _files.find(hash);
     if (it != _files.end()) {
         it->second.erase(file_block->offset());
+        if (file_block->is_deleting()) {
+            // The key leaves _deleting_blocks together with its cell.
+            _deleting_blocks.erase(AccessKeyAndOffset(hash, offset));
+        }
         if (it->second.empty()) {
             _files.erase(hash);
         }
@@ -1958,7 +2254,7 @@ FileBlockCell::FileBlockCell(FileBlockSPtr file_block, std::lock_guard<std::mute
         DCHECK(false) << "Can create cell with either EMPTY, DOWNLOADED, SKIP_CACHE state, got: "
                       << FileBlock::state_to_string(file_block->_download_state);
     }
-    if (file_block->cache_type() == FileCacheType::TTL) {
+    if (file_block->lru_queue_type() == FileCacheType::TTL) {
         update_atime();
     }
 }
@@ -1971,10 +2267,12 @@ LRUQueue::Iterator LRUQueue::add(const UInt128Wrapper& hash, size_t offset, size
     return iter;
 }
 
-void LRUQueue::remove_all(std::lock_guard<std::mutex>& /* cache_lock */) {
-    queue.clear();
-    map.clear();
-    cache_size = 0;
+LRUQueue::Iterator LRUQueue::add_front(const UInt128Wrapper& hash, size_t offset, size_t size,
+                                       std::lock_guard<std::mutex>& /* cache_lock */) {
+    cache_size += size;
+    auto iter = queue.insert(queue.begin(), FileKeyAndOffset(hash, offset, size));
+    map.insert(std::make_pair(std::make_pair(hash, offset), iter));
+    return iter;
 }
 
 bool LRUQueue::pop_front(std::lock_guard<std::mutex>& /* cache_lock */) {
@@ -1982,6 +2280,7 @@ bool LRUQueue::pop_front(std::lock_guard<std::mutex>& /* cache_lock */) {
         return false;
     }
     auto queue_it = queue.begin();
+    skip_sweep_cursor(queue_it);
     cache_size -= queue_it->size;
     map.erase(std::make_pair(queue_it->hash, queue_it->offset));
     queue.erase(queue_it);
@@ -1989,6 +2288,7 @@ bool LRUQueue::pop_front(std::lock_guard<std::mutex>& /* cache_lock */) {
 }
 
 void LRUQueue::move_to_end(Iterator queue_it, std::lock_guard<std::mutex>& /* cache_lock */) {
+    skip_sweep_cursor(queue_it);
     queue.splice(queue.end(), queue, queue_it);
 }
 
@@ -2081,7 +2381,7 @@ std::string BlockFileCache::dump_structure_unlocked(const UInt128Wrapper& hash,
 
     for (const auto& [_, cell] : cells_by_offset) {
         result << cell.file_block->get_info_for_log() << " "
-               << cache_type_to_string(cell.file_block->cache_type()) << "\n";
+               << cache_type_to_string(cell.file_block->lru_queue_type()) << "\n";
     }
 
     return result.str();
@@ -2103,31 +2403,265 @@ std::string BlockFileCache::dump_single_cache_type_unlocked(const UInt128Wrapper
     const auto& cells_by_offset = it->second;
     const auto& cell = cells_by_offset.find(offset);
 
-    return cache_type_to_string(cell->second.file_block->cache_type());
+    return cache_type_to_string(cell->second.file_block->lru_queue_type());
 }
 
-void BlockFileCache::change_cache_type(const UInt128Wrapper& hash, size_t offset,
-                                       FileCacheType new_type,
-                                       std::lock_guard<std::mutex>& cache_lock) {
-    if (auto iter = _files.find(hash); iter != _files.end()) {
-        auto& file_blocks = iter->second;
-        if (auto cell_it = file_blocks.find(offset); cell_it != file_blocks.end()) {
-            FileBlockCell& cell = cell_it->second;
-            auto& cur_queue = get_queue(cell.file_block->cache_type());
-            DCHECK(cell.queue_iterator.has_value());
-            cur_queue.remove(*cell.queue_iterator, cache_lock);
-            _lru_recorder->record_queue_event(
-                    cell.file_block->cache_type(), CacheLRULogType::REMOVE,
-                    cell.file_block->get_hash_value(), cell.file_block->offset(), cell.size());
-            auto& new_queue = get_queue(new_type);
-            cell.queue_iterator =
-                    new_queue.add(hash, offset, cell.file_block->range().size(), cache_lock);
-            _lru_recorder->record_queue_event(new_type, CacheLRULogType::ADD,
-                                              cell.file_block->get_hash_value(),
-                                              cell.file_block->offset(), cell.size());
+bool BlockFileCache::is_protected(const FileBlock& block, int64_t now) {
+    return is_protected(block.tablet_id(), static_cast<int64_t>(block.expiration_time()), now);
+}
+
+bool BlockFileCache::is_protected(int64_t tablet_id, int64_t legacy_deadline, int64_t now) {
+    bool legacy = false;
+    const int64_t deadline = _policy_registry->protected_until(tablet_id, legacy_deadline, &legacy);
+    if (deadline <= now) {
+        return false;
+    }
+    if (legacy) {
+        int64_t next = _next_legacy_deadline.load(std::memory_order_relaxed);
+        while (deadline < next && !_next_legacy_deadline.compare_exchange_weak(
+                                          next, deadline, std::memory_order_relaxed)) {
+        }
+    }
+    return true;
+}
+
+FileCacheType BlockFileCache::queue_type_for(int64_t tablet_id, int64_t legacy_deadline,
+                                             FileCacheType cache_class, int64_t now) {
+    DCHECK(cache_class != FileCacheType::TTL);
+    return is_protected(tablet_id, legacy_deadline, now) ? FileCacheType::TTL : cache_class;
+}
+
+void BlockFileCache::move_cell_to_queue(FileBlockCell& cell, FileCacheType new_type,
+                                        std::lock_guard<std::mutex>& cache_lock) {
+    auto& file_block = *cell.file_block;
+    const FileCacheType old_type = file_block.lru_queue_type();
+    DCHECK(old_type != new_type);
+    // No iterator means remove() already took the block out of its queue while it was
+    // downloading. The block is deleting, so keep it out of every queue.
+    if (!cell.queue_iterator) {
+        file_block._key.meta.lru_queue_type = new_type;
+        return;
+    }
+    const auto& hash = file_block.get_hash_value();
+    const auto offset = file_block.offset();
+    const auto size = cell.size();
+    get_queue(old_type).remove(*cell.queue_iterator, cache_lock);
+    _lru_recorder->record_queue_event(old_type, CacheLRULogType::REMOVE, hash, offset, size);
+    auto& queue = get_queue(new_type);
+    if (new_type == FileCacheType::TTL) {
+        cell.queue_iterator = queue.add_front(hash, offset, size, cache_lock);
+        _lru_recorder->record_queue_event(new_type, CacheLRULogType::ADDTOFRONT, hash, offset,
+                                          size);
+    } else {
+        // Append demoted blocks so a recently touched one cannot hide older eviction candidates.
+        cell.queue_iterator = queue.add(hash, offset, size, cache_lock);
+        _lru_recorder->record_queue_event(new_type, CacheLRULogType::ADD, hash, offset, size);
+    }
+    file_block._key.meta.lru_queue_type = new_type;
+    *_ttl_relocated_blocks << 1;
+}
+
+void BlockFileCache::add_cached_tablet(int64_t tablet_id) {
+    if (tablet_id > 0) {
+        ++_cached_tablets[tablet_id];
+    }
+}
+
+void BlockFileCache::remove_cached_tablet(int64_t tablet_id) {
+    if (tablet_id > 0) {
+        auto it = _cached_tablets.find(tablet_id);
+        DCHECK(it != _cached_tablets.end());
+        if (--it->second == 0) {
+            _cached_tablets.erase(it);
         }
     }
 }
+
+void BlockFileCache::relocate_to_ttl_queue(const std::vector<FileBlockCell*>& cells,
+                                           std::lock_guard<std::mutex>& cache_lock) {
+    for (auto* cell : cells) {
+        move_cell_to_queue(*cell, FileCacheType::TTL, cache_lock);
+    }
+}
+
+void BlockFileCache::complete_loaded_cell(FileBlockCell& cell, int64_t tablet_id,
+                                          FileCacheType cache_class, uint64_t legacy_deadline,
+                                          std::lock_guard<std::mutex>& cache_lock) {
+    auto& meta = cell.file_block->_key.meta;
+    remove_cached_tablet(meta.tablet_id);
+    add_cached_tablet(tablet_id);
+    meta.tablet_id = tablet_id;
+    meta.cache_class = cache_class_of(cache_class);
+    meta.expiration_time = legacy_deadline;
+    const FileCacheType queue_type = queue_type_for(
+            tablet_id, static_cast<int64_t>(legacy_deadline), meta.cache_class, UnixSeconds());
+    if (queue_type != meta.lru_queue_type) {
+        move_cell_to_queue(cell, queue_type, cache_lock);
+    }
+}
+
+void BlockFileCache::start_queue_sweeps(int64_t now) {
+    auto& state = _queue_sweep;
+    auto is_active = [&](FileCacheType type) { return state.active[file_cache_type_index(type)]; };
+    const bool backstop_due = now - state.last_backstop_at >= kQueueSweepBackstopIntervalS;
+    // A pass over the TTL queue picks up blocks whose tablet lost its TTL, or whose deadline
+    // passed, since the previous pass started. A pass under way is never restarted; what
+    // changes meanwhile starts the next one.
+    if (!is_active(FileCacheType::TTL)) {
+        const uint64_t lost_version = _policy_registry->protection_lost_version();
+        if (backstop_due || lost_version != state.ttl_pass_lost_version ||
+            _policy_registry->has_deadline_in(state.ttl_pass_started_at, now) ||
+            _next_legacy_deadline.load(std::memory_order_relaxed) <= now) {
+            state.active[file_cache_type_index(FileCacheType::TTL)] = true;
+            // What the next pass is compared with.
+            state.ttl_pass_lost_version = lost_version;
+            state.ttl_pass_started_at = now;
+            state.ttl_pass_legacy_bytes = 0;
+            // The pass finds again those still ahead.
+            _next_legacy_deadline.store(std::numeric_limits<int64_t>::max(),
+                                        std::memory_order_relaxed);
+        }
+    }
+    // A pass over the class queues picks up blocks whose tablet gained a TTL. The three queues
+    // start together so that the version they record holds for all of them.
+    constexpr std::array<FileCacheType, 3> class_types {FileCacheType::INDEX, FileCacheType::NORMAL,
+                                                        FileCacheType::DISPOSABLE};
+    if (std::none_of(class_types.begin(), class_types.end(), is_active)) {
+        const uint64_t gained_version = _policy_registry->protection_gained_version();
+        if (backstop_due || gained_version != state.class_pass_gained_version) {
+            for (auto type : class_types) {
+                state.active[file_cache_type_index(type)] = true;
+            }
+            state.class_pass_gained_version = gained_version;
+        }
+    }
+    // The backstop counts as done once every queue has a pass; a queue still busy with an older
+    // pass gets its own when that one ends.
+    if (backstop_due &&
+        std::all_of(state.active.begin(), state.active.end(), [](bool active) { return active; })) {
+        state.last_backstop_at = now;
+    }
+}
+
+size_t BlockFileCache::sweep_queue(FileCacheType type, size_t budget, int64_t now,
+                                   std::lock_guard<std::mutex>& cache_lock) {
+    auto& active = _queue_sweep.active[file_cache_type_index(type)];
+    if (!active) {
+        return 0;
+    }
+    auto& queue = get_queue(type);
+    auto& pass_left = _queue_sweep.pass_left[file_cache_type_index(type)];
+    if (!queue.sweep_cursor.has_value()) {
+        // A pass walks at most as many blocks as the queue holds when it starts: blocks touched
+        // or added meanwhile go to the hot end, and must not keep the pass from ending. A block
+        // touched before the cursor reached it may be left for the next pass.
+        queue.sweep_cursor = queue.begin();
+        pass_left = queue.queue.size();
+    }
+    // The cursor lives on the queue, so the pass resumes there after the cache lock was released.
+    auto& cursor = *queue.sweep_cursor;
+    size_t walked = 0;
+    for (; walked < budget && pass_left > 0 && cursor != queue.end(); ++walked, --pass_left) {
+        // Advance before moving the entry out of its queue.
+        const auto& entry = *cursor++;
+        auto* cell = get_cell(entry.hash, entry.offset, cache_lock);
+        DCHECK(cell != nullptr);
+        const auto& block = *cell->file_block;
+        // After TTL protection ends, return the block to its class queue.
+        const FileCacheType want =
+                is_protected(block, now) ? FileCacheType::TTL : block.cache_class();
+        if (want != type) {
+            move_cell_to_queue(*cell, want, cache_lock);
+        } else if (type == FileCacheType::TTL && block.tablet_id() <= 0) {
+            _queue_sweep.ttl_pass_legacy_bytes += cell->size();
+        }
+    }
+    // The pass is over; start_queue_sweeps() decides whether another one is due.
+    if (pass_left == 0 || queue.sweep_cursor == queue.end()) {
+        queue.sweep_cursor.reset();
+        active = false;
+        if (type == FileCacheType::TTL) {
+            _ttl_legacy_v2_protected_bytes->set_value(_queue_sweep.ttl_pass_legacy_bytes);
+        }
+    }
+    return walked;
+}
+
+// How often a cache path tells the policy registry which tablets it holds blocks of.
+constexpr int64_t kReportCachedTabletsIntervalS = 60;
+
+void BlockFileCache::run_background_queue_sweep() {
+    Thread::set_self_name("run_background_queue_sweep");
+    while (!_close) {
+        {
+            std::unique_lock close_lock(_close_mtx);
+            _close_cv.wait_for(close_lock, kQueueSweepInterval);
+            if (_close) {
+                break;
+            }
+        }
+        const int64_t now = UnixSeconds();
+        // Tells the registry which tablets this path holds blocks of, so that it fetches their
+        // policies when they are unknown or stale. It never waits for a fetch. Also while loading,
+        // so that the registry does not forget the policies of the tablets loaded so far.
+        if (now - _queue_sweep.last_report_at >= kReportCachedTabletsIntervalS) {
+            std::vector<int64_t> tablet_ids;
+            {
+                SCOPED_CACHE_LOCK(_mutex, this);
+                tablet_ids.reserve(_cached_tablets.size());
+                for (const auto& [tablet_id, _] : _cached_tablets) {
+                    tablet_ids.push_back(tablet_id);
+                }
+            }
+            _policy_registry->report_cached_tablets(tablet_ids);
+            _queue_sweep.last_report_at = now;
+        }
+        // Blocks being loaded are put in the right queue as they are loaded.
+        auto budget = static_cast<size_t>(config::file_cache_queue_sweep_batch_blocks);
+        if (!_async_open_done || budget == 0) {
+            continue;
+        }
+        start_queue_sweeps(now);
+        // One budget for all queues bounds how long the cache lock is held. The TTL queue goes
+        // first: blocks that lost protection there hold its quota, while a protected block left
+        // in a class queue is moved by the first eviction scan that meets it.
+        SCOPED_CACHE_LOCK(_mutex, this);
+        for (auto type : {FileCacheType::TTL, FileCacheType::INDEX, FileCacheType::NORMAL,
+                          FileCacheType::DISPOSABLE}) {
+            budget -= sweep_queue(type, budget, now, cache_lock);
+        }
+    }
+}
+
+#ifdef BE_TEST
+namespace {
+// (space << 32 | inode) while a usage is simulated, kRealDiskUsage otherwise. One lock-free word
+// rather than an optional behind a mutex: the monitor threads of caches that outlive main() (a
+// factory a test leaves in ExecEnv, or a static one destroyed during exit) still read it while the
+// process exits, after a static mutex may already have been destroyed.
+constexpr int64_t kRealDiskUsage = -1;
+std::atomic<int64_t> g_simulated_disk_usage {kRealDiskUsage};
+} // namespace
+
+void set_simulated_disk_usage(std::optional<std::pair<int, int>> usage) {
+    if (!usage.has_value()) {
+        g_simulated_disk_usage.store(kRealDiskUsage);
+        return;
+    }
+    const auto [space, inode] = *usage;
+    DORIS_CHECK(space >= 0 && space <= 100) << "simulated space usage " << space << "%";
+    DORIS_CHECK(inode >= 0 && inode <= 100) << "simulated inode usage " << inode << "%";
+    g_simulated_disk_usage.store((static_cast<int64_t>(space) << 32) | inode);
+}
+
+std::optional<std::pair<int, int>> simulated_disk_usage() {
+    const int64_t packed = g_simulated_disk_usage.load();
+    if (packed == kRealDiskUsage) {
+        return std::nullopt;
+    }
+    return std::pair {static_cast<int>(packed >> 32), static_cast<int>(packed & 0xFFFFFFFF)};
+}
+#endif
 
 // @brief: get a path's disk capacity used percent, inode used percent
 // @param: path
@@ -2150,6 +2684,13 @@ int disk_used_percentage(const std::string& path, std::pair<int, int>* percent) 
     int inode_percentage = cast_set<int>(inode_free * 100 / inode_total);
     percent->first = capacity_percentage;
     percent->second = 100 - inode_percentage;
+#ifdef BE_TEST
+    // Without this a unit test would see how full the machine's disk is, and at 90% every cache
+    // refuses new blocks (file_cache_disk_usage.h). The sync point below still overrides it.
+    if (auto usage = simulated_disk_usage(); usage.has_value()) {
+        *percent = *usage;
+    }
+#endif
 
     // Add sync point for testing
     TEST_SYNC_POINT_CALLBACK("BlockFileCache::disk_used_percentage:1", percent);
@@ -2180,7 +2721,7 @@ std::string BlockFileCache::reset_capacity(size_t new_capacity) {
                     queue_released += entry_size;
                     auto* cell = get_cell(entry_key, entry_offset, cache_lock);
                     if (!cell->releasable()) {
-                        cell->file_block->set_deleting();
+                        mark_cell_deleting(*cell, cache_lock);
                         continue;
                     }
                     to_evict.push_back(cell);
@@ -2363,9 +2904,15 @@ void BlockFileCache::check_need_evict_cache_in_advance() {
 
 void BlockFileCache::run_background_monitor() {
     Thread::set_self_name("run_background_monitor");
-    while (!_close) {
+    while (true) {
+        {
+            std::lock_guard close_lock(_close_mtx);
+            if (_close) {
+                break;
+            }
+        }
         int64_t interval_ms = config::file_cache_background_monitor_interval_ms;
-        TEST_SYNC_POINT_CALLBACK("BlockFileCache::set_sleep_time", &interval_ms);
+        TEST_SYNC_POINT_CALLBACK("BlockFileCache::set_sleep_time", &interval_ms, this);
         check_disk_resource_limit();
         if (config::enable_evict_file_cache_in_advance) {
             check_need_evict_cache_in_advance();
@@ -2376,8 +2923,10 @@ void BlockFileCache::run_background_monitor() {
 
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            // Shutdown can notify while the monitor checks disk usage. Test the flag
+            // under the mutex before sleeping, as well as when the notification arrives.
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2451,16 +3000,20 @@ void BlockFileCache::run_background_gc() {
     Thread::set_self_name("run_background_gc");
     FileCacheKey key;
     size_t batch_count = 0;
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_gc_interval_ms;
         size_t batch_limit = config::file_cache_remove_block_qps_limit * interval_ms / 1000;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
+
+        // Blocks that were busy when they were marked deleting, but are not referenced any
+        // more, are only reclaimed here.
+        recycle_deleting_blocks(batch_limit);
 
         while (batch_count < batch_limit && _recycle_keys.try_dequeue(key)) {
             int64_t duration_ns = 0;
@@ -2485,47 +3038,46 @@ void BlockFileCache::run_background_evict_in_advance() {
     Thread::set_self_name("run_background_evict_in_advance");
     LOG(INFO) << "Starting background evict in advance thread";
     int64_t batch = 0;
-    while (!_close) {
+    while (true) {
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(
-                    close_lock,
-                    std::chrono::milliseconds(config::file_cache_evict_in_advance_interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(
+                        close_lock,
+                        std::chrono::milliseconds(config::file_cache_evict_in_advance_interval_ms),
+                        [this] { return _close; })) {
                 LOG(INFO) << "Background evict in advance thread exiting due to cache closing";
                 break;
             }
         }
         batch = config::file_cache_evict_in_advance_batch_bytes;
 
-        // Skip if eviction not needed or too many pending recycles
-        if (!_need_evict_cache_in_advance ||
-            _recycle_keys.size_approx() >=
+        if (_need_evict_cache_in_advance &&
+            _recycle_keys.size_approx() <
                     config::file_cache_evict_in_advance_recycle_keys_num_threshold) {
-            continue;
+            int64_t duration_ns = 0;
+            {
+                SCOPED_CACHE_LOCK(_mutex, this);
+                SCOPED_RAW_TIMER(&duration_ns);
+                try_evict_in_advance(batch, cache_lock);
+            }
+            *_evict_in_advance_latency_us << (duration_ns / 1000);
         }
-
-        int64_t duration_ns = 0;
-        {
-            SCOPED_CACHE_LOCK(_mutex, this);
-            SCOPED_RAW_TIMER(&duration_ns);
-            try_evict_in_advance(batch, cache_lock);
-        }
-        *_evict_in_advance_latency_us << (duration_ns / 1000);
+        TEST_SYNC_POINT_CALLBACK("BlockFileCache::run_background_evict_in_advance:round_finished",
+                                 this);
     }
 }
 
 void BlockFileCache::run_background_block_lru_update() {
     Thread::set_self_name("run_background_block_lru_update");
     std::vector<FileBlockSPtr> batch;
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_block_lru_update_interval_ms;
         size_t batch_limit =
                 config::file_cache_background_block_lru_update_qps_limit * interval_ms / 1000;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2547,6 +3099,9 @@ void BlockFileCache::run_background_block_lru_update() {
                 update_block_lru(block, cache_lock);
             }
         }
+        // Drop the references now instead of at the top of the next round: holding them across
+        // the sleep would keep every block in this batch looking busy for a whole interval.
+        batch.clear();
         *_update_lru_blocks_latency_us << (duration_ns / 1000);
         *_need_update_lru_blocks_length_recorder << _need_update_lru_blocks.size();
     }
@@ -2554,24 +3109,24 @@ void BlockFileCache::run_background_block_lru_update() {
 
 std::vector<std::tuple<size_t, size_t, FileCacheType, uint64_t>>
 BlockFileCache::get_hot_blocks_meta(const UInt128Wrapper& hash) const {
-    int64_t cur_time = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
+    const int64_t cur_time = steady_clock_seconds();
     SCOPED_CACHE_LOCK(_mutex, this);
     std::vector<std::tuple<size_t, size_t, FileCacheType, uint64_t>> blocks_meta;
     if (auto iter = _files.find(hash); iter != _files.end()) {
-        for (auto& pair : _files.find(hash)->second) {
-            const FileBlockCell* cell = &pair.second;
-            if (cell->file_block->cache_type() != FileCacheType::DISPOSABLE) {
-                if (cell->file_block->cache_type() == FileCacheType::TTL ||
-                    (cell->atime != 0 &&
-                     cur_time - cell->atime <
-                             get_queue(cell->file_block->cache_type()).get_hot_data_interval())) {
-                    blocks_meta.emplace_back(pair.first, cell->size(),
-                                             cell->file_block->cache_type(),
-                                             cell->file_block->expiration_time());
-                }
+        for (const auto& [offset, cell] : iter->second) {
+            const auto& block = *cell.file_block;
+            const auto queue = block.lru_queue_type();
+            if (queue == FileCacheType::DISPOSABLE ||
+                (queue != FileCacheType::TTL &&
+                 (cell.atime == 0 ||
+                  cur_time - cell.atime >= get_queue(queue).get_hot_data_interval()))) {
+                continue;
             }
+            // The warmup protocol has no DISPOSABLE type. Such a block is exported only from TTL.
+            const auto cache_class = block.cache_class();
+            const auto warmup_type =
+                    cache_class == FileCacheType::DISPOSABLE ? FileCacheType::TTL : cache_class;
+            blocks_meta.emplace_back(offset, cell.size(), warmup_type, block.expiration_time());
         }
     }
     return blocks_meta;
@@ -2580,13 +3135,12 @@ BlockFileCache::get_hot_blocks_meta(const UInt128Wrapper& hash) const {
 bool BlockFileCache::try_reserve_during_async_load(size_t size,
                                                    std::lock_guard<std::mutex>& cache_lock) {
     size_t removed_size = 0;
-    size_t normal_queue_size = _normal_queue.get_capacity(cache_lock);
-    size_t disposable_queue_size = _disposable_queue.get_capacity(cache_lock);
-    size_t index_queue_size = _index_queue.get_capacity(cache_lock);
-
     std::vector<FileBlockCell*> to_evict;
-    auto collect_eliminate_fragments = [&](LRUQueue& queue) {
-        for (const auto& [entry_key, entry_offset, entry_size] : queue) {
+    std::vector<FileBlockCell*> to_relocate;
+    const int64_t now = UnixSeconds();
+    for (auto type : {FileCacheType::DISPOSABLE, FileCacheType::NORMAL, FileCacheType::INDEX}) {
+        size_t skipped = 0;
+        for (const auto& [entry_key, entry_offset, entry_size] : get_queue(type)) {
             if (!_disk_resource_limit_mode || removed_size >= size) {
                 break;
             }
@@ -2598,25 +3152,15 @@ bool BlockFileCache::try_reserve_during_async_load(size_t size,
             size_t cell_size = cell->size();
             DCHECK(entry_size == cell_size);
 
-            if (cell->releasable()) {
-                auto& file_block = cell->file_block;
-
-                std::lock_guard block_lock(file_block->_mutex);
-                DCHECK(file_block->_download_state == FileBlock::State::DOWNLOADED);
-                to_evict.push_back(cell);
+            if (try_collect_evict_candidate(*cell, now, to_evict, to_relocate)) {
                 removed_size += cell_size;
+            } else if (skip_evict_candidate(skipped)) {
+                break;
             }
         }
-    };
-    if (disposable_queue_size != 0) {
-        collect_eliminate_fragments(get_queue(FileCacheType::DISPOSABLE));
+        *_evict_skipped_blocks << skipped;
     }
-    if (normal_queue_size != 0) {
-        collect_eliminate_fragments(get_queue(FileCacheType::NORMAL));
-    }
-    if (index_queue_size != 0) {
-        collect_eliminate_fragments(get_queue(FileCacheType::INDEX));
-    }
+    relocate_to_ttl_queue(to_relocate, cache_lock);
     std::string reason = "async load";
     remove_file_blocks(to_evict, cache_lock, true, reason);
 
@@ -2634,7 +3178,6 @@ std::map<size_t, FileBlockSPtr> BlockFileCache::get_blocks_by_key(const UInt128W
     if (_files.contains(hash)) {
         for (auto& [offset, cell] : _files[hash]) {
             if (cell.file_block->state() == FileBlock::State::DOWNLOADED) {
-                cell.file_block->_owned_by_cached_reader = true;
                 offset_to_block.emplace(offset, cell.file_block);
             }
         }
@@ -2653,12 +3196,12 @@ void BlockFileCache::update_ttl_atime(const UInt128Wrapper& hash) {
 
 void BlockFileCache::run_background_lru_log_replay() {
     Thread::set_self_name("run_background_lru_log_replay");
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_lru_log_replay_interval_ms;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2701,12 +3244,12 @@ void BlockFileCache::dump_lru_queues(bool force) {
 
 void BlockFileCache::run_background_lru_dump() {
     Thread::set_self_name("run_background_lru_dump");
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_lru_dump_interval_ms;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2879,7 +3422,8 @@ Status BlockFileCache::check_file_cache_consistency(InconsistencyContext& incons
                 .size = cell->size(),
                 .offset = info_in_storage.offset,
                 .is_tmp = cell->file_block->state() == FileBlock::State::DOWNLOADING,
-                .cache_type = cell->file_block->cache_type()};
+                // Compare the block class recorded on disk.
+                .cache_type = cell->file_block->cache_class()};
         InconsistencyType inconsistent_type;
         if (info_in_storage.is_tmp != info_in_manager.is_tmp) {
             inconsistent_type |= InconsistencyType::TMP_FILE_EXPECT_DOWNLOADING_STATE;
@@ -2891,7 +3435,7 @@ Status BlockFileCache::check_file_cache_consistency(InconsistencyContext& incons
         }
         // Only if it is not a tmp file need we check the cache type.
         if ((inconsistent_type & InconsistencyType::TMP_FILE_EXPECT_DOWNLOADING_STATE) == 0 &&
-            info_in_storage.cache_type != info_in_manager.cache_type) {
+            cache_class_of(info_in_storage.cache_type) != info_in_manager.cache_type) {
             inconsistent_type |= InconsistencyType::CACHE_TYPE_INCONSISTENT;
         }
         if (info_in_storage.expiration_time != info_in_manager.expiration_time) {
@@ -2912,7 +3456,8 @@ Status BlockFileCache::check_file_cache_consistency(InconsistencyContext& incons
             const auto& block = cell.file_block;
             inconsistency_context.infos_in_manager.emplace_back(
                     hash, block->expiration_time(), cell.size(), offset,
-                    cell.file_block->state() == FileBlock::State::DOWNLOADING, block->cache_type());
+                    cell.file_block->state() == FileBlock::State::DOWNLOADING,
+                    block->cache_class());
             inconsistency_context.infos_in_storage.emplace_back();
             inconsistency_context.types.emplace_back(InconsistencyType::MISSING_IN_STORAGE);
         }

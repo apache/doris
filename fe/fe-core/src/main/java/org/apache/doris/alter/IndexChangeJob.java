@@ -173,17 +173,22 @@ public class IndexChangeJob implements Writable {
         this.alterInvertedIndexes = alterInvertedIndexes;
     }
 
-    public boolean hasSameAlterInvertedIndex(boolean isDropOp, List<Index> inputAlterInvertedIndexes) {
-        if (this.isDropOp == isDropOp) {
-            for (Index inputIndex : inputAlterInvertedIndexes) {
-                for (Index existIndex : this.alterInvertedIndexes) {
-                    if (inputIndex.getIndexId() == existIndex.getIndexId()) {
-                        return true;
-                    }
+    // Whether this job builds or drops any of the given indexes, in either direction: jobs of one index are
+    // not ordered, so a build running after a drop would add the dropped index back, and the other way round.
+    public boolean hasAlterInvertedIndex(List<Index> inputAlterInvertedIndexes) {
+        for (Index inputIndex : inputAlterInvertedIndexes) {
+            for (Index existIndex : this.alterInvertedIndexes) {
+                if (inputIndex.getIndexId() == existIndex.getIndexId()) {
+                    return true;
                 }
             }
         }
         return false;
+    }
+
+    // A DROP INDEX ... PARTITION job keeps the index in the table schema, a table wide drop removes it.
+    public boolean isPartitionIndexDrop(OlapTable olapTable) {
+        return isDropOp && hasAlterInvertedIndex(olapTable.getIndexes());
     }
 
     public void setCloudClusterName(String cloudClusterName) {
@@ -200,6 +205,10 @@ public class IndexChangeJob implements Writable {
 
     public String getTableName() {
         return tableName;
+    }
+
+    public long getPartitionId() {
+        return partitionId;
     }
 
     public String getPartitionName() {
@@ -344,6 +353,11 @@ public class IndexChangeJob implements Writable {
         try {
             int originSchemaHash = olapTable.getSchemaHashByIndexId(originIndexId);
             Partition partition = olapTable.getPartition(partitionId);
+            // A storage policy can reach the BE before the FE meta, and remote data sizes come from tablet
+            // reports, so check the partition again before sending the tasks.
+            if (isPartitionIndexDrop(olapTable)) {
+                SchemaChangeHandler.checkPartitionHoldsOnlyLocalData(olapTable, partition);
+            }
             MaterializedIndex origIdx = partition.getIndex(originIndexId);
             for (Tablet originTablet : origIdx.getTablets()) {
                 long taskSignature = Env.getCurrentEnv().getNextId();

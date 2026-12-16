@@ -18,6 +18,7 @@
 package org.apache.doris.connector.spi;
 
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 import java.util.Collections;
@@ -36,6 +37,28 @@ import java.util.Optional;
  * omitted.</p>
  */
 public interface ConnectorPartitionListingOps {
+
+    /**
+     * Restore a partition_values() pin exported by {@link ConnectorMvccSnapshot#getPartitionValuesFingerprint}.
+     * Reconstruct the read options locally and fail if the exact generation can no longer be read.
+     * A different connector may own a replacement table, so the default must never read latest.
+     */
+    default ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+            ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+        throw new UnsupportedOperationException("Cannot restore partition_values() snapshot for this table");
+    }
+
+    /**
+     * Optional immutable generation of the unfiltered LIST and MVCC partition views for this handle.
+     * Equal tokens within a table must imply identical partition conversion inputs, including freshness
+     * and partition rules. A snapshot-applied handle must enumerate that snapshot, not a live latest.
+     * Resolving the token must not enumerate partitions. The token and subsequent listings must use the
+     * same statement-frozen metadata. Return empty when the connector cannot provide this guarantee.
+     * The engine additionally keys its converted view by column types and session timezone.
+     */
+    default Optional<String> getPartitionViewVersion(ConnectorSession session, ConnectorTableHandle handle) {
+        return Optional.empty();
+    }
 
     /**
      * Lists all partition display names (e.g., {@code "year=2024/month=01"}).

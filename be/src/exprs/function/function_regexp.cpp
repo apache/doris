@@ -288,21 +288,16 @@ struct RegexpExtractEngine {
                 }
             }
         } else if (is_boost()) {
-            const char* search_start = data;
-            const char* search_end = data + size;
-            boost::match_results<const char*> matches;
-
-            while (boost::regex_search(search_start, search_end, matches, *boost_regex)) {
+            // Iterate over the whole input instead of re-running regex_search on a
+            // shrinking range: the iterator keeps the preceding text visible to
+            // lookbehind/`^`/`\b` and steps past zero-width matches (e.g. lookahead)
+            // without matching the same position twice.
+            boost::cregex_iterator it(data, data + size, *boost_regex);
+            boost::cregex_iterator end;
+            for (; it != end; ++it) {
+                const auto& matches = *it;
                 if (matches.size() > 1 && matches[1].matched) {
                     results.emplace_back(matches[1].str());
-                }
-                if (matches[0].length() == 0) {
-                    if (search_start == search_end) {
-                        break;
-                    }
-                    search_start += 1;
-                } else {
-                    search_start = matches[0].second;
                 }
             }
         }
@@ -334,7 +329,7 @@ struct RegexpCountImpl {
     static int _execute_inner_loop(FunctionContext* context, const StringColumnView& str_col,
                                    const StringColumnView& pattern_col, const size_t index_now) {
         auto* re = reinterpret_cast<re2::RE2*>(
-                context->get_function_state(FunctionContext::THREAD_LOCAL));
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
         std::unique_ptr<re2::RE2> scoped_re;
         if (re == nullptr) {
             std::string error_str;
@@ -390,10 +385,10 @@ public:
     bool use_default_implementation_for_nulls() const override { return false; }
 
     Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) override {
-        if (scope == FunctionContext::THREAD_LOCAL) {
+        if (scope == FunctionContext::FunctionStateScope::THREAD_LOCAL) {
             if (context->is_col_constant(1)) {
                 DCHECK(!context->get_function_state(scope));
-                const auto pattern_col = context->get_constant_col(1)->column_ptr;
+                const auto pattern_col = context->get_constant_col(1)->column_ptr();
                 const auto& pattern = pattern_col->get_data_at(0);
                 if (pattern.size == 0) {
                     return Status::OK();
@@ -486,10 +481,10 @@ public:
     }
 
     Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) override {
-        if (scope == FunctionContext::THREAD_LOCAL) {
+        if (scope == FunctionContext::FunctionStateScope::THREAD_LOCAL) {
             if (context->is_col_constant(1)) {
                 DCHECK(!context->get_function_state(scope));
-                const auto pattern_col = context->get_constant_col(1)->column_ptr;
+                const auto pattern_col = context->get_constant_col(1)->column_ptr();
                 StringRef options_value;
                 if constexpr (std::is_same_v<FourParamTypes, ParamTypes>) {
                     DCHECK_EQ(context->get_num_args(), 4);
@@ -498,7 +493,7 @@ public:
                     if (!context->is_col_constant(3)) {
                         return Status::OK();
                     }
-                    const auto options_col = context->get_constant_col(3)->column_ptr;
+                    const auto options_col = context->get_constant_col(3)->column_ptr();
                     // A NULL options argument makes the result NULL before regexp compilation.
                     if (options_col->is_null_at(0)) {
                         return Status::OK();
@@ -558,7 +553,8 @@ public:
                             // it for later blocks with a different pattern value.
                             if (context->is_col_constant(1) && !context->is_col_constant(3) &&
                                 input_rows_count > 0 &&
-                                context->get_function_state(FunctionContext::THREAD_LOCAL) ==
+                                context->get_function_state(
+                                        FunctionContext::FunctionStateScope::THREAD_LOCAL) ==
                                         nullptr) {
                                 Status st = compile_constant_pattern(
                                         context, argument_columns[1]->get_data_at(0),
@@ -602,7 +598,7 @@ private:
             return Status::InvalidArgument(error_str);
         }
         std::shared_ptr<re2::RE2> re(scoped_re.release());
-        context->set_function_state(FunctionContext::THREAD_LOCAL, re);
+        context->set_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL, re);
         return Status::OK();
     }
 };
@@ -643,6 +639,9 @@ struct RegexpReplaceImpl {
         const auto* pattern_col = check_and_get_column<ColumnString>(argument_columns[1].get());
         const auto* replace_col = check_and_get_column<ColumnString>(argument_columns[2].get());
 
+        // Pattern and replacement are constant within this block. Skip NULL rows before
+        // validating, and do not retain validation state across blocks of a lazy join.
+        bool validate_rewrite = true;
         for (size_t i = 0; i < input_rows_count; ++i) {
             if constexpr (CheckNull) {
                 if (null_map[i]) {
@@ -651,7 +650,9 @@ struct RegexpReplaceImpl {
                 }
             }
             _execute_inner_loop<true>(context, str_col, pattern_col, replace_col, source_const,
-                                      options_value, result_data, result_offset, i);
+                                      options_value, result_data, result_offset, i,
+                                      validate_rewrite);
+            validate_rewrite = false;
         }
     }
 
@@ -661,9 +662,10 @@ struct RegexpReplaceImpl {
                                     const ColumnString* replace_col, bool source_const,
                                     const StringRef& options_value,
                                     ColumnString::Chars& result_data,
-                                    ColumnString::Offsets& result_offset, const size_t index_now) {
+                                    ColumnString::Offsets& result_offset, const size_t index_now,
+                                    bool validate_rewrite = true) {
         auto* re = reinterpret_cast<re2::RE2*>(
-                context->get_function_state(FunctionContext::THREAD_LOCAL));
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
         std::unique_ptr<re2::RE2> scoped_re; // destroys re if state->re is nullptr
         if (re == nullptr) {
             std::string error_str;
@@ -679,6 +681,17 @@ struct RegexpReplaceImpl {
 
         re2::StringPiece replace_str = re2::StringPiece(
                 replace_col->get_data_at(index_check_const(index_now, Const)).to_string_view());
+
+        if (validate_rewrite && !re->options().ignore_replace_escape()) {
+            std::string error;
+            // For invalid rewrites such as X\xY, GlobalReplace can consume a partial
+            // replacement while Replace keeps the original string. Reject both before
+            // modifying the source, unless the explicit permissive option is enabled.
+            if (!re->CheckRewriteString(replace_str, &error)) {
+                throw Exception(
+                        Status::InvalidArgument("Invalid regexp replacement string: {}", error));
+            }
+        }
 
         std::string result_str(
                 str_col->get_data_at(index_check_const(index_now, source_const)).to_string());
@@ -782,7 +795,7 @@ private:
                                     ColumnString::Offsets& result_offset, NullMap& null_map,
                                     const size_t index_now) {
         auto* engine = reinterpret_cast<RegexpExtractEngine*>(
-                context->get_function_state(FunctionContext::THREAD_LOCAL));
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
         std::unique_ptr<RegexpExtractEngine> scoped_engine;
 
         if (engine == nullptr) {
@@ -968,7 +981,7 @@ private:
                                               const ColumnString* pattern_col, Handler& handler,
                                               const size_t index_now) {
         auto* engine = reinterpret_cast<RegexpExtractEngine*>(
-                context->get_function_state(FunctionContext::THREAD_LOCAL));
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
         std::unique_ptr<RegexpExtractEngine> scoped_engine;
 
         if (engine == nullptr) {
@@ -1019,11 +1032,11 @@ public:
     bool use_default_implementation_for_nulls() const override { return false; }
 
     Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) override {
-        if (scope == FunctionContext::THREAD_LOCAL) {
+        if (scope == FunctionContext::FunctionStateScope::THREAD_LOCAL) {
             if (context->is_col_constant(Impl::PATTERN_ARG_IDX)) {
                 DCHECK(!context->get_function_state(scope));
                 const auto pattern_col =
-                        context->get_constant_col(Impl::PATTERN_ARG_IDX)->column_ptr;
+                        context->get_constant_col(Impl::PATTERN_ARG_IDX)->column_ptr();
                 const auto& pattern = pattern_col->get_data_at(0);
                 if (pattern.size == 0) {
                     return Status::OK();

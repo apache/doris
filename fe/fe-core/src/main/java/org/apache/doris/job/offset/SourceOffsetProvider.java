@@ -138,6 +138,29 @@ public interface SourceOffsetProvider {
     default void validateAlterOffset(String offset) throws Exception {
     }
 
+    default void validateAlterIncludeTables(List<String> updatedTables) throws JobException {
+        throw new JobException("Changing include_tables is not supported for this source");
+    }
+
+    default void applyIncludeTablesChange(List<String> updatedTables, List<String> addedTables) throws JobException {
+        throw new JobException("Changing include_tables is not supported for this source");
+    }
+
+    default boolean hasPendingIncludeTablesChange() {
+        return false;
+    }
+
+    default String getTableSchemas() {
+        return null;
+    }
+
+    default boolean isTableSchemasDirty() {
+        return false;
+    }
+
+    /** Acknowledge schema persistence only after the job journal succeeds. */
+    default void markTableSchemasPersisted(String persistedSchemas) {}
+
     /**
      * Replaying OffsetProvider is currently only required by JDBC.
      *
@@ -150,10 +173,13 @@ public interface SourceOffsetProvider {
         return null;
     }
 
+    /** Merge serialized state without initializing the provider; full replacement by default. */
+    default String mergePersistInfo(String previousPersistInfo, String incomingPersistInfo) {
+        return incomingPersistInfo;
+    }
+
     /**
-     * Restore offset from persisted string during image load (gsonPostProcess).
-     * Called immediately after the provider is created so that even PAUSED jobs
-     * have the correct offset state.
+     * Restore offset from an image or job update journal, including for PAUSED jobs.
      */
     default void restoreFromPersistInfo(String persistInfo) {
     }

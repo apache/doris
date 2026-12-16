@@ -26,6 +26,8 @@
 #include <memory>
 #include <thread>
 
+#include "testutil/scoped_temp_dir.h"
+
 namespace doris::kerberos {
 
 using testing::_;
@@ -66,12 +68,14 @@ public:
 
 class KerberosTicketCacheTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"kerberos_ticket_cache_test"};
+
     void SetUp() override {
         _mock_krb5 = std::make_unique<testing::StrictMock<MockKrb5Interface>>();
         _mock_krb5_ptr = _mock_krb5.get();
 
         // Create a temporary directory for testing
-        _test_dir = std::filesystem::temp_directory_path() / "kerberos_test";
+        _test_dir = scoped_temp_dir_.path() / "kerberos_test";
         std::filesystem::create_directories(_test_dir);
 
         _config.set_principal_and_keytab("test_principal", "/path/to/keytab");
@@ -154,9 +158,11 @@ TEST_F(KerberosTicketCacheTest, Initialize) {
     SetupBasicInitExpectations();
     ASSERT_TRUE(_cache->initialize().ok());
 
-    // Verify that the cache file is created in the test directory
+    // Verify that the cache file is created in the test directory. The cache resolves symlinks in
+    // its root (weakly_canonical), and the temp dir need not be canonical: on macOS it lives under
+    // /var, a symlink to /private/var.
     std::string cache_path = _cache->get_ticket_cache_path();
-    ASSERT_TRUE(cache_path.find(_test_dir.string()) == 0);
+    ASSERT_TRUE(cache_path.find(std::filesystem::weakly_canonical(_test_dir).string()) == 0);
 }
 
 TEST_F(KerberosTicketCacheTest, LoginSuccess) {

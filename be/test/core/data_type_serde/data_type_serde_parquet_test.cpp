@@ -33,6 +33,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_time.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
@@ -202,6 +203,91 @@ TEST(DataTypeSerDeParquetTest, PublishesNarrowIntegerPredicateValuesWithoutColum
             type.get_serde()->read_parquet_raw_predicate(source, context, 4, false, consumer).ok());
     EXPECT_EQ(consumer.typed_values<int8_t>(), (std::vector<int8_t> {1, 127, -128, -1}));
     EXPECT_EQ(consumer.nulls, IColumn::Filter(4, 0));
+}
+
+TEST(DataTypeSerDeParquetTest, PlainSignedIntegerPredicateNeedsNoConversionScratch) {
+    auto verify = []<typename T>(const DataTypePtr& type, ParquetDecodeContext context) {
+        const std::vector<T> values {std::numeric_limits<T>::min(), -1, 0,
+                                     std::numeric_limits<T>::max()};
+        const auto serde = type->get_serde();
+        for (const bool annotated : {false, true}) {
+            context.logical_type =
+                    annotated ? ParquetLogicalType::INTEGER : ParquetLogicalType::NONE;
+            context.logical_integer_bit_width = annotated ? sizeof(T) * 8 : -1;
+            TestParquetDecodeSource source;
+            source.set_fixed_values<T>(values);
+            CapturingLogicalValueConsumer consumer;
+            ASSERT_TRUE(serde->read_parquet_raw_predicate(source, context, values.size(), true,
+                                                          consumer)
+                                .ok());
+            EXPECT_EQ(consumer.typed_values<T>(), values);
+            EXPECT_EQ(consumer.nulls, IColumn::Filter(values.size(), 0));
+            EXPECT_EQ(serde->retained_parquet_raw_predicate_scratch_bytes(), 0);
+        }
+    };
+    verify.template operator()<int32_t>(std::make_shared<DataTypeInt32>(),
+                                        {.physical_type = ParquetPhysicalType::INT32});
+    verify.template operator()<int64_t>(std::make_shared<DataTypeInt64>(),
+                                        {.physical_type = ParquetPhysicalType::INT64});
+}
+
+TEST(DataTypeSerDeParquetTest, PlainBooleanAndFloatingPredicatesNeedNoConversionScratch) {
+    const auto verify = []<typename T>(const DataTypePtr& type, ParquetPhysicalType physical_type,
+                                       const std::vector<T>& values) {
+        const auto serde = type->get_serde();
+        CapturingLogicalValueConsumer consumer;
+        TestParquetDecodeSource source;
+        source.set_fixed_values<T>(values);
+        const ParquetDecodeContext context {.physical_type = physical_type};
+        ASSERT_TRUE(
+                serde->read_parquet_raw_predicate(source, context, values.size(), true, consumer)
+                        .ok());
+        ASSERT_EQ(consumer.bytes.size(), values.size() * sizeof(T));
+        EXPECT_EQ(std::memcmp(consumer.bytes.data(), values.data(), consumer.bytes.size()), 0);
+        EXPECT_EQ(consumer.nulls, IColumn::Filter(values.size(), 0));
+        EXPECT_EQ(serde->retained_parquet_raw_predicate_scratch_bytes(), 0);
+    };
+    verify(std::make_shared<DataTypeUInt8>(), ParquetPhysicalType::BOOLEAN,
+           std::vector<uint8_t> {0, 1, 1, 0});
+    verify(std::make_shared<DataTypeFloat32>(), ParquetPhysicalType::FLOAT,
+           std::vector<float> {-0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN()});
+    verify(std::make_shared<DataTypeFloat64>(), ParquetPhysicalType::DOUBLE,
+           std::vector<double> {-0.0, -1.0, std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::quiet_NaN()});
+}
+
+TEST(DataTypeSerDeParquetTest, PlainFloat16StillConvertsPhysicalValues) {
+    TestParquetDecodeSource source;
+    source.set_fixed_values<uint16_t>({0x3c00, 0xc000});
+    const auto serde = DataTypeFloat32().get_serde();
+    const ParquetDecodeContext context {.physical_type = ParquetPhysicalType::FIXED_LEN_BYTE_ARRAY,
+                                        .logical_type = ParquetLogicalType::FLOAT16,
+                                        .type_length = 2,
+                                        .logical_float16 = true};
+    CapturingLogicalValueConsumer consumer;
+    ASSERT_TRUE(serde->read_parquet_raw_predicate(source, context, 2, true, consumer).ok());
+    EXPECT_EQ(consumer.typed_values<float>(), (std::vector<float> {1.0f, -2.0f}));
+    EXPECT_GT(serde->retained_parquet_raw_predicate_scratch_bytes(), 0);
+}
+
+TEST(DataTypeSerDeParquetTest, PlainUnsignedPredicateKeepsConversionFailurePolicy) {
+    ParquetDecodeContext context {.physical_type = ParquetPhysicalType::INT32,
+                                  .logical_type = ParquetLogicalType::INTEGER,
+                                  .logical_integer_bit_width = 32,
+                                  .logical_integer_is_signed = false};
+    const auto serde = DataTypeInt32().get_serde();
+    CapturingLogicalValueConsumer consumer;
+    TestParquetDecodeSource source;
+    source.set_fixed_values<int32_t>({-1, 5});
+    ASSERT_TRUE(serde->read_parquet_raw_predicate(source, context, 2, false, consumer).ok());
+    EXPECT_EQ(consumer.typed_values<int32_t>(), (std::vector<int32_t> {0, 5}));
+    EXPECT_EQ(consumer.nulls, (IColumn::Filter {1, 0}));
+
+    TestParquetDecodeSource strict_source;
+    strict_source.set_fixed_values<int32_t>({-1, 5});
+    EXPECT_TRUE(serde->read_parquet_raw_predicate(strict_source, context, 2, true, consumer)
+                        .is<ErrorCode::DATA_QUALITY_ERROR>());
 }
 
 TEST(DataTypeSerDeParquetTest, RawPredicateConversionScratchIsPersistentAndReleasable) {
@@ -1150,4 +1236,56 @@ TEST(DataTypeSerDeParquetTest, UuidPlainAndDictionaryPreserveBigEndianBits) {
 }
 
 } // namespace
+TEST(DataTypeSerDeParquetTest, TimestampNsPreservesSignedNanosecondsAndDictionary) {
+    DataTypeTimeStampNs type;
+    auto serde = type.get_serde();
+    ParquetDecodeContext context;
+    context.physical_type = ParquetPhysicalType::INT64;
+    context.time_unit = ParquetTimeUnit::NANOS;
+    const std::vector<int64_t> values = {std::numeric_limits<int64_t>::min(), -1, 0, 1, 123456789,
+                                         std::numeric_limits<int64_t>::max()};
+    for (bool dictionary : {false, true}) {
+        TestParquetDecodeSource source;
+        if (dictionary) {
+            source.set_fixed_dictionary<int64_t>(values, {0, 1, 2, 3, 4, 5});
+            context.encoding = ParquetValueEncoding::DICTIONARY;
+        } else {
+            source.set_fixed_values<int64_t>(values);
+        }
+        auto column = type.create_column();
+        ParquetMaterializationState state;
+        ASSERT_TRUE(serde->read_column_from_parquet(*column, source, context, values.size(), state)
+                            .ok());
+        const auto& data = assert_cast<const ColumnTimeStampNs&>(*column).get_data();
+        ASSERT_EQ(data.size(), values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            EXPECT_EQ(data[i].epoch_nanos(), values[i]);
+        }
+    }
+}
+
+TEST(DataTypeSerDeParquetTest, TimestampNsReadsInt96AndRejectsOverflow) {
+    DataTypeTimeStampNs type;
+    auto serde = type.get_serde();
+    ParquetDecodeContext context;
+    context.physical_type = ParquetPhysicalType::INT96;
+    TestParquetDecodeSource source;
+    source.set_fixed_values<TestParquetInt96Timestamp>(
+            {{.nanos_of_day = NANOS_PER_DAY - 1, .julian_day = JULIAN_UNIX_EPOCH - 1},
+             {.nanos_of_day = 1, .julian_day = JULIAN_UNIX_EPOCH}});
+    auto column = type.create_column();
+    ParquetMaterializationState state;
+    ASSERT_TRUE(serde->read_column_from_parquet(*column, source, context, 2, state).ok());
+    const auto& data = assert_cast<const ColumnTimeStampNs&>(*column).get_data();
+    EXPECT_EQ(data[0].epoch_nanos(), -1);
+    EXPECT_EQ(data[1].epoch_nanos(), 1);
+
+    TestParquetDecodeSource overflow;
+    overflow.set_fixed_values<int64_t>({std::numeric_limits<int64_t>::max()});
+    context.physical_type = ParquetPhysicalType::INT64;
+    context.time_unit = ParquetTimeUnit::MICROS;
+    EXPECT_FALSE(serde->read_column_from_parquet(*column, overflow, context, 1, state).ok());
+    EXPECT_EQ(column->size(), 2);
+}
+
 } // namespace doris

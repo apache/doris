@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Immutable description of a point-in-time snapshot taken from an MVCC-capable
@@ -30,10 +31,9 @@ import java.util.Objects;
  * Used by the engine as the MVCC pin for all subsequent reads of the same
  * table handle within a query.</p>
  *
- * <p>The pin lives entirely inside FE: this type is not serializable and the engine never places it in a
- * scan range. What reaches BE is whatever the connector itself put there — the engine hands the snapshot back
- * to the connector ({@code ConnectorMetadata.applySnapshot}), the connector weaves the version into its own
- * table handle, and its scan plan provider decides what to emit.</p>
+ * <p>The snapshot object and its properties stay in FE. Data scans receive a connector-specific handle.
+ * For partition_values(), a connector may additionally export the two IDs and an opaque fingerprint
+ * so the master FE can restore the same version without receiving arbitrary scan options.</p>
  */
 public final class ConnectorMvccSnapshot {
 
@@ -42,6 +42,7 @@ public final class ConnectorMvccSnapshot {
     private final Map<String, String> properties;
     private final boolean lastModifiedFreshness;
     private final boolean retainSchema;
+    private final String partitionValuesFingerprint;
 
     private ConnectorMvccSnapshot(Builder b) {
         this.snapshotId = b.snapshotId;
@@ -51,6 +52,7 @@ public final class ConnectorMvccSnapshot {
                 : Collections.unmodifiableMap(new HashMap<>(b.properties));
         this.lastModifiedFreshness = b.lastModifiedFreshness;
         this.retainSchema = b.retainSchema;
+        this.partitionValuesFingerprint = b.partitionValuesFingerprint;
     }
 
     /** Connector-assigned snapshot identifier (e.g. Iceberg snapshot id). */
@@ -97,6 +99,14 @@ public final class ConnectorMvccSnapshot {
         return retainSchema;
     }
 
+    /**
+     * Opts a query-begin snapshot into versioned partition_values() fetches. The fingerprint must
+     * distinguish reused snapshot and schema IDs, be stable across FEs and contain no credentials.
+     */
+    public Optional<String> getPartitionValuesFingerprint() {
+        return Optional.ofNullable(partitionValuesFingerprint);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -110,12 +120,14 @@ public final class ConnectorMvccSnapshot {
                 && schemaId == that.schemaId
                 && retainSchema == that.retainSchema
                 && lastModifiedFreshness == that.lastModifiedFreshness
+                && Objects.equals(partitionValuesFingerprint, that.partitionValuesFingerprint)
                 && properties.equals(that.properties);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(snapshotId, schemaId, lastModifiedFreshness, retainSchema, properties);
+        return Objects.hash(snapshotId, schemaId, lastModifiedFreshness, retainSchema, partitionValuesFingerprint,
+                properties);
     }
 
     @Override
@@ -138,6 +150,12 @@ public final class ConnectorMvccSnapshot {
         private final Map<String, String> properties = new HashMap<>();
         private boolean lastModifiedFreshness;
         private boolean retainSchema;
+        private String partitionValuesFingerprint;
+
+        public Builder partitionValuesFingerprint(String fingerprint) {
+            this.partitionValuesFingerprint = Objects.requireNonNull(fingerprint, "fingerprint");
+            return this;
+        }
 
         public Builder snapshotId(long snapshotId) {
             this.snapshotId = snapshotId;

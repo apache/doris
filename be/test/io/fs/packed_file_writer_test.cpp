@@ -28,6 +28,7 @@
 #include "io/fs/file_writer.h"
 #include "io/fs/packed_file_manager.h"
 #include "io/fs/path.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris::io {
@@ -89,11 +90,6 @@ private:
 class PackedFileWriterTest : public testing::Test {
 protected:
     void SetUp() override {
-        _old_small_threshold = config::small_file_threshold_bytes;
-        _old_merge_threshold = config::packed_file_size_threshold_bytes;
-        config::small_file_threshold_bytes = 100;
-        config::packed_file_size_threshold_bytes = 1024;
-
         // Initialize PackedFileManager for testing
         auto* manager = PackedFileManager::instance();
         static_cast<void>(manager->init());
@@ -105,16 +101,14 @@ protected:
         _append_info.txn_id = 6789;
     }
 
-    void TearDown() override {
-        config::small_file_threshold_bytes = _old_small_threshold;
-        config::packed_file_size_threshold_bytes = _old_merge_threshold;
-    }
-
-    int64_t _old_small_threshold = 0;
-    int64_t _old_merge_threshold = 0;
     std::unique_ptr<MockFileWriterForMerge> _inner_writer;
     PackedAppendContext _append_info;
 };
+
+DORIS_TEST_SUITE_CONFIG(PackedFileWriterTest) {
+    config::small_file_threshold_bytes = 100;
+    config::packed_file_size_threshold_bytes = 1024;
+}
 
 TEST_F(PackedFileWriterTest, SmallFileBuffered) {
     Path file_path("small_file");
@@ -181,14 +175,14 @@ TEST_F(PackedFileWriterTest, SwitchToDirectWriteReleasesBufferedMemory) {
     std::string small_data(80, 'a');
     Slice small_slice(small_data);
     ASSERT_TRUE(writer.appendv(&small_slice, 1).ok());
-    EXPECT_GT(writer.buffer_capacity_for_test(), default_capacity);
+    EXPECT_GT(writer._buffer.capacity(), default_capacity);
 
     std::string large_data(30, 'b');
     Slice large_slice(large_data);
     ASSERT_TRUE(writer.appendv(&large_slice, 1).ok());
 
     EXPECT_GT(inner_writer_ptr->append_calls(), 0);
-    EXPECT_LE(writer.buffer_capacity_for_test(), default_capacity);
+    EXPECT_LE(writer._buffer.capacity(), default_capacity);
 }
 
 TEST_F(PackedFileWriterTest, CloseAsync) {
@@ -273,6 +267,29 @@ TEST_F(PackedFileWriterTest, EmptyAppend) {
     Status st = writer.appendv(&slice, 1);
     EXPECT_TRUE(st.ok());
     EXPECT_EQ(writer.bytes_appended(), 0);
+}
+
+TEST_F(PackedFileWriterTest, GetPackedSliceLocationThroughFileWriterInterface) {
+    // Callers only hold a FileWriter, which may be a wrapper around PackedFileWriter,
+    // so the location must be reachable through the virtual interface.
+    MockFileWriterForMerge plain_writer("plain_file");
+    ASSERT_TRUE(plain_writer.close(false).ok());
+    FileWriter* plain = &plain_writer;
+    PackedSliceLocation location;
+    location.packed_file_path = "stale";
+    ASSERT_TRUE(plain->get_packed_slice_location(&location).ok());
+    EXPECT_TRUE(location.packed_file_path.empty());
+
+    PackedFileWriter packed_writer(std::move(_inner_writer), Path("large_file"), _append_info);
+    FileWriter* writer = &packed_writer;
+    std::string data(150, 'x');
+    ASSERT_TRUE(writer->append(Slice(data)).ok());
+    ASSERT_TRUE(writer->close(false).ok());
+    ASSERT_EQ(writer->state(), FileWriter::State::CLOSED);
+
+    location.packed_file_path = "stale";
+    ASSERT_TRUE(writer->get_packed_slice_location(&location).ok());
+    EXPECT_TRUE(location.packed_file_path.empty());
 }
 
 } // namespace doris::io

@@ -56,6 +56,8 @@ public:
 
     static std::unique_ptr<GeoShape> from_wkb(const char* data, size_t size,
                                               GeoParseStatus& status);
+    static std::unique_ptr<GeoShape> from_wkb_bytes(const char* data, size_t size,
+                                                    GeoParseStatus& status);
 
     void encode_to(std::string* buf);
     bool decode_from(const void* data, size_t size);
@@ -107,7 +109,7 @@ public:
     bool disjoint(const GeoShape* rhs) const override;
     bool touches(const GeoShape* rhs) const override;
 
-    GeoShapeType type() const override { return GEO_SHAPE_POINT; }
+    GeoShapeType type() const override { return GeoShapeType::GEO_SHAPE_POINT; }
 
     const S2Point* point() const { return _point.get(); }
 
@@ -146,6 +148,7 @@ class GeoLine : public GeoShape {
 
 public:
     GeoLine();
+    explicit GeoLine(std::unique_ptr<S2Polyline> polyline);
     ~GeoLine() override;
 
     GeoParseStatus from_coords(const GeoCoordinateList& list);
@@ -156,7 +159,7 @@ public:
     bool disjoint(const GeoShape* rhs) const override;
     bool touches(const GeoShape* rhs) const override;
 
-    GeoShapeType type() const override { return GEO_SHAPE_LINE_STRING; }
+    GeoShapeType type() const override { return GeoShapeType::GEO_SHAPE_LINE_STRING; }
     const S2Polyline* polyline() const { return _polyline.get(); }
 
     std::string GeometryType() const override { return "ST_LINESTRING"; }
@@ -186,12 +189,15 @@ class GeoPolygon : public GeoShape {
 
 public:
     GeoPolygon();
+    // Typed calculation admission retains input ring depths after S2 reorders loops.
+    GeoPolygon(std::unique_ptr<S2Polygon> polygon, std::vector<int> ring_depths);
+    const std::vector<int>& calculation_ring_depths() const { return _calculation_ring_depths; }
     ~GeoPolygon() override;
 
     GeoParseStatus from_coords(const GeoCoordinateListList& list);
     std::unique_ptr<GeoCoordinateListList> to_coords() const;
 
-    GeoShapeType type() const override { return GEO_SHAPE_POLYGON; }
+    GeoShapeType type() const override { return GeoShapeType::GEO_SHAPE_POLYGON; }
     const S2Polygon* polygon() const { return _polygon.get(); }
 
     bool intersects(const GeoShape* rhs) const override;
@@ -218,7 +224,14 @@ protected:
     bool decode(const void* data, size_t size) override;
 
 private:
+    bool point_on_edge(const S2Point& point) const;
+
     std::unique_ptr<S2Polygon> _polygon;
+    std::vector<int> _calculation_ring_depths;
+    // (lat, lng, 0) in degrees of every loop's vertices, for the point-on-edge check in
+    // contains(). Built on first use, so a polygon that is checked against many points converts
+    // its vertices only once.
+    mutable std::vector<std::vector<S2Point>> _loop_lat_lngs;
 };
 
 class GeoMultiPolygon : public GeoShape {
@@ -232,7 +245,7 @@ public:
     GeoParseStatus from_coords(const std::vector<GeoCoordinateListList>& list);
     std::vector<std::unique_ptr<GeoCoordinateListList>> to_coords() const;
 
-    GeoShapeType type() const override { return GEO_SHAPE_MULTI_POLYGON; }
+    GeoShapeType type() const override { return GeoShapeType::GEO_SHAPE_MULTI_POLYGON; }
     const std::vector<std::unique_ptr<GeoPolygon>>& polygons() const { return _polygons; }
 
     bool intersects(const GeoShape* rhs) const override;
@@ -266,7 +279,7 @@ public:
 
     GeoParseStatus init(double lng, double lat, double radius);
 
-    GeoShapeType type() const override { return GEO_SHAPE_CIRCLE; }
+    GeoShapeType type() const override { return GeoShapeType::GEO_SHAPE_CIRCLE; }
 
     const S2Cap* circle() const { return _cap.get(); }
 

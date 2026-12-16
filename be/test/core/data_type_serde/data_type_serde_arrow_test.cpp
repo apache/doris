@@ -22,6 +22,10 @@
 #include <arrow/array/builder_decimal.h>
 #include <arrow/array/builder_nested.h>
 #include <arrow/array/builder_primitive.h>
+#include <arrow/array/util.h>
+#include <arrow/extension/parquet_variant.h>
+#include <arrow/extension_type.h>
+#include <arrow/io/memory.h>
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
 #include <arrow/type.h>
@@ -35,6 +39,8 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
+#include <parquet/api/reader.h>
+#include <parquet/arrow/writer.h>
 
 #include <array>
 #include <chrono>
@@ -44,11 +50,13 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "common/check.h"
 #include "core/block/block.h"
 #include "core/column/column.h"
 #include "core/column/column_complex.h"
@@ -59,6 +67,7 @@
 #include "core/column/column_struct.h"
 #include "core/column/column_varbinary.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/common_data_type_serder_test.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
@@ -88,6 +97,7 @@
 #include "core/value/vdatetime_value.h"
 #include "exec/common/arrow_column_to_doris_column.h"
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
+#include "exprs/function/parse/variant_string_parse.h"
 #include "format/arrow/arrow_block_convertor.h"
 #include "format/arrow/arrow_row_batch.h"
 #include "format/table/iceberg/iceberg_arrow_block_convertor.h"
@@ -383,7 +393,7 @@ std::shared_ptr<Block> create_test_block(std::vector<PrimitiveType> cols, int ro
             DateV2Value<DateTimeV2ValueType> value;
             std::string date_literal = "2022-01-01 11:11:11.111";
             cctz::time_zone ctz;
-            TimezoneUtils::find_cctz_time_zone("UTC", ctz);
+            DORIS_CHECK(TimezoneUtils::find_cctz_time_zone("UTC", ctz));
             {
                 CastParameters p;
                 EXPECT_TRUE(CastToDatetimeV2::from_string_strict_mode<DatelikeParseMode::STRICT>(
@@ -948,6 +958,252 @@ TEST(DataTypeSerDeArrowTest, PlainArrowConverterDoesNotInferIcebergUuid) {
     EXPECT_NE(std::string::npos, status.to_string().find("Plain Arrow writer is not bound"));
 }
 
+TEST(DataTypeSerDeArrowTest, IcebergVariantExtensionAndParquetSchema) {
+    auto make_variant_column = []() {
+        JsonStringToVariantEncoder encoder(
+                {.max_json_key_length = 1024, .throw_on_invalid_json = true});
+        for (std::string_view json :
+             {std::string_view {R"({"name":"doris","n":1})"}, std::string_view {"null"},
+              std::string_view {R"([1,true,"x"])"}}) {
+            encoder.add_json({json.data(), json.size()});
+        }
+        auto column = ColumnVariantV2::create();
+        column->insert_encoded_batch(encoder.finish_batch());
+        return column;
+    };
+
+    auto variant_column = make_variant_column();
+    std::vector<std::string> expected_metadata;
+    std::vector<std::string> expected_values;
+    const auto source_view = variant_column->read_view();
+    for (size_t row = 0; row < variant_column->size(); ++row) {
+        const VariantRef value = source_view.value_at(row);
+        expected_metadata.emplace_back(value.metadata.data, value.metadata.size);
+        expected_values.emplace_back(value.value.data, value.value.size);
+    }
+
+    auto null_map = ColumnUInt8::create();
+    null_map->get_data().assign({0, 0, 1});
+    auto nullable_variant = ColumnNullable::create(std::move(variant_column), std::move(null_map));
+    DataTypePtr variant_type = std::make_shared<DataTypeVariantV2>();
+    DataTypePtr nullable_variant_type = make_nullable(variant_type);
+
+    Block block;
+    block.insert(
+            ColumnWithTypeAndName(nullable_variant->get_ptr(), nullable_variant_type, "payload"));
+
+    auto variant_storage = arrow::struct_({
+            arrow::field("metadata", arrow::binary(), false),
+            arrow::field("value", arrow::binary(), false),
+    });
+    auto arrow_variant = arrow::extension::variant(variant_storage);
+    auto field_id_21 = arrow::KeyValueMetadata::Make({"PARQUET:field_id"}, {"21"});
+    auto schema = arrow::schema({
+            arrow::field("payload", arrow_variant, true, field_id_21),
+    });
+
+    std::shared_ptr<arrow::RecordBatch> record_batch;
+    cctz::time_zone default_timezone;
+    Status status = convert_to_arrow_batch_for_test(
+            block, schema, arrow::default_memory_pool(), &record_batch, default_timezone, 0,
+            block.rows(), make_arrow_convertor<iceberg::IcebergArrowBlockConvertor>);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(nullptr, record_batch);
+    ASSERT_TRUE(record_batch->ValidateFull().ok());
+
+    auto extension_array =
+            std::dynamic_pointer_cast<arrow::ExtensionArray>(record_batch->column(0));
+    ASSERT_NE(nullptr, extension_array);
+    EXPECT_EQ("arrow.parquet.variant", extension_array->extension_type()->extension_name());
+    EXPECT_FALSE(extension_array->IsNull(0));
+    EXPECT_FALSE(extension_array->IsNull(1));
+    EXPECT_TRUE(extension_array->IsNull(2));
+    auto storage_array = std::static_pointer_cast<arrow::StructArray>(extension_array->storage());
+    auto metadata_array = std::static_pointer_cast<arrow::BinaryArray>(storage_array->field(0));
+    auto value_array = std::static_pointer_cast<arrow::BinaryArray>(storage_array->field(1));
+    for (int64_t row = 0; row < 2; ++row) {
+        EXPECT_EQ(expected_metadata[row], metadata_array->GetView(row));
+        EXPECT_EQ(expected_values[row], value_array->GetView(row));
+    }
+
+    auto sink_result = arrow::io::BufferOutputStream::Create();
+    ASSERT_TRUE(sink_result.ok()) << sink_result.status();
+    auto sink = std::move(sink_result).ValueUnsafe();
+    auto writer_result =
+            ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink);
+    ASSERT_TRUE(writer_result.ok()) << writer_result.status();
+    auto writer = std::move(writer_result).ValueUnsafe();
+    ASSERT_TRUE(writer->WriteRecordBatch(*record_batch).ok());
+    ASSERT_TRUE(writer->Close().ok());
+    auto buffer_result = sink->Finish();
+    ASSERT_TRUE(buffer_result.ok()) << buffer_result.status();
+
+    auto reader = ::parquet::ParquetFileReader::Open(
+            std::make_shared<arrow::io::BufferReader>(std::move(buffer_result).ValueUnsafe()));
+    const auto* root = reader->metadata()->schema()->group_node();
+    ASSERT_EQ(1, root->field_count());
+    const auto& payload_node = root->field(0);
+    ASSERT_NE(nullptr, payload_node->logical_type());
+    EXPECT_TRUE(payload_node->logical_type()->is_variant());
+    EXPECT_EQ(21, payload_node->field_id());
+    const auto& payload_group = static_cast<const ::parquet::schema::GroupNode&>(*payload_node);
+    ASSERT_EQ(2, payload_group.field_count());
+    EXPECT_EQ("metadata", payload_group.field(0)->name());
+    EXPECT_EQ(-1, payload_group.field(0)->field_id());
+    EXPECT_EQ("value", payload_group.field(1)->name());
+    EXPECT_EQ(-1, payload_group.field(1)->field_id());
+}
+
+TEST(DataTypeSerDeArrowTest, NestedIcebergVariantExtensionsAndParquetSchema) {
+    auto make_variant_column = [](std::initializer_list<std::string_view> json_values) {
+        JsonStringToVariantEncoder encoder(
+                {.max_json_key_length = 1024, .throw_on_invalid_json = true});
+        for (std::string_view json : json_values) {
+            encoder.add_json({json.data(), json.size()});
+        }
+        auto column = ColumnVariantV2::create();
+        column->insert_encoded_batch(encoder.finish_batch());
+        return column;
+    };
+    auto make_null_map = [](std::initializer_list<uint8_t> values) {
+        auto null_map = ColumnUInt8::create();
+        null_map->get_data().assign(values);
+        return null_map;
+    };
+
+    DataTypePtr variant_type = std::make_shared<DataTypeVariantV2>();
+    DataTypePtr nullable_variant_type = make_nullable(variant_type);
+
+    auto array_values =
+            ColumnNullable::create(make_variant_column({R"({"kind":"array"})", "null", "{}", "7"}),
+                                   make_null_map({0, 0, 1, 0}));
+    auto array_offsets = ColumnArray::ColumnOffsets::create();
+    array_offsets->get_data().assign({3, 4});
+    auto array_column = ColumnArray::create(std::move(array_values), std::move(array_offsets));
+    DataTypePtr array_type = std::make_shared<DataTypeArray>(variant_type);
+
+    auto map_keys_data = ColumnString::create();
+    for (std::string_view key : {std::string_view {"object"}, std::string_view {"json_null"},
+                                 std::string_view {"sql_null"}}) {
+        map_keys_data->insert_data(key.data(), key.size());
+    }
+    auto map_keys = ColumnNullable::create(std::move(map_keys_data), make_null_map({0, 0, 0}));
+    auto map_values = ColumnNullable::create(
+            make_variant_column({R"({"kind":"map"})", "null", "{}"}), make_null_map({0, 0, 1}));
+    auto map_offsets = ColumnArray::ColumnOffsets::create();
+    map_offsets->get_data().assign({3, 3});
+    auto map_column =
+            ColumnMap::create(std::move(map_keys), std::move(map_values), std::move(map_offsets));
+    DataTypePtr map_type = std::make_shared<DataTypeMap>(
+            make_nullable(std::make_shared<DataTypeString>()), nullable_variant_type);
+
+    auto labels = ColumnString::create();
+    labels->insert_data("first", 5);
+    labels->insert_data("second", 6);
+    auto struct_payloads = ColumnNullable::create(
+            make_variant_column({R"({"kind":"struct"})", "{}"}), make_null_map({0, 1}));
+    MutableColumns struct_children;
+    struct_children.emplace_back(std::move(labels));
+    struct_children.emplace_back(std::move(struct_payloads));
+    auto struct_column = ColumnStruct::create(std::move(struct_children));
+    DataTypePtr struct_type = std::make_shared<DataTypeStruct>(
+            DataTypes {std::make_shared<DataTypeString>(), nullable_variant_type},
+            Strings {"label", "payload"});
+
+    Block block;
+    block.insert(ColumnWithTypeAndName(std::move(array_column), array_type, "events"));
+    block.insert(ColumnWithTypeAndName(std::move(map_column), map_type, "attrs"));
+    block.insert(ColumnWithTypeAndName(std::move(struct_column), struct_type, "info"));
+
+    auto field_id = [](int id) {
+        return arrow::KeyValueMetadata::Make({"PARQUET:field_id"}, {std::to_string(id)});
+    };
+    auto variant_storage = arrow::struct_({
+            arrow::field("metadata", arrow::binary(), false),
+            arrow::field("value", arrow::binary(), false),
+    });
+    auto arrow_variant = arrow::extension::variant(variant_storage);
+    auto schema = arrow::schema({
+            arrow::field("events",
+                         arrow::list(arrow::field("element", arrow_variant, true, field_id(31))),
+                         true, field_id(30)),
+            arrow::field("attrs",
+                         std::make_shared<arrow::MapType>(
+                                 arrow::field("key", arrow::utf8(), false, field_id(41)),
+                                 arrow::field("value", arrow_variant, true, field_id(42))),
+                         true, field_id(40)),
+            arrow::field("info",
+                         arrow::struct_({
+                                 arrow::field("label", arrow::utf8(), true, field_id(51)),
+                                 arrow::field("payload", arrow_variant, true, field_id(52)),
+                         }),
+                         true, field_id(50)),
+    });
+
+    std::shared_ptr<arrow::RecordBatch> record_batch;
+    cctz::time_zone default_timezone;
+    Status status = convert_to_arrow_batch_for_test(
+            block, schema, arrow::default_memory_pool(), &record_batch, default_timezone, 0,
+            block.rows(), make_arrow_convertor<iceberg::IcebergArrowBlockConvertor>);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(nullptr, record_batch);
+    ASSERT_TRUE(record_batch->ValidateFull().ok()) << record_batch->ValidateFull();
+
+    auto events = std::static_pointer_cast<arrow::ListArray>(record_batch->column(0));
+    auto event_values = std::dynamic_pointer_cast<arrow::ExtensionArray>(events->values());
+    ASSERT_NE(nullptr, event_values);
+    EXPECT_EQ("arrow.parquet.variant", event_values->extension_type()->extension_name());
+    EXPECT_TRUE(event_values->IsNull(2));
+
+    auto attrs = std::static_pointer_cast<arrow::MapArray>(record_batch->column(1));
+    auto attr_values = std::dynamic_pointer_cast<arrow::ExtensionArray>(attrs->items());
+    ASSERT_NE(nullptr, attr_values);
+    EXPECT_EQ("arrow.parquet.variant", attr_values->extension_type()->extension_name());
+    EXPECT_TRUE(attr_values->IsNull(2));
+
+    auto info = std::static_pointer_cast<arrow::StructArray>(record_batch->column(2));
+    auto info_payload = std::dynamic_pointer_cast<arrow::ExtensionArray>(info->field(1));
+    ASSERT_NE(nullptr, info_payload);
+    EXPECT_EQ("arrow.parquet.variant", info_payload->extension_type()->extension_name());
+    EXPECT_TRUE(info_payload->IsNull(1));
+
+    auto sink_result = arrow::io::BufferOutputStream::Create();
+    ASSERT_TRUE(sink_result.ok()) << sink_result.status();
+    auto sink = std::move(sink_result).ValueUnsafe();
+    auto writer_result =
+            ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink);
+    ASSERT_TRUE(writer_result.ok()) << writer_result.status();
+    auto writer = std::move(writer_result).ValueUnsafe();
+    ASSERT_TRUE(writer->WriteRecordBatch(*record_batch).ok());
+    ASSERT_TRUE(writer->Close().ok());
+    auto buffer_result = sink->Finish();
+    ASSERT_TRUE(buffer_result.ok()) << buffer_result.status();
+
+    auto reader = ::parquet::ParquetFileReader::Open(
+            std::make_shared<arrow::io::BufferReader>(std::move(buffer_result).ValueUnsafe()));
+    const auto* root = reader->metadata()->schema()->group_node();
+    const auto& events_group = static_cast<const ::parquet::schema::GroupNode&>(*root->field(0));
+    const auto& event_list =
+            static_cast<const ::parquet::schema::GroupNode&>(*events_group.field(0));
+    const auto& event_variant = event_list.field(0);
+    ASSERT_NE(nullptr, event_variant->logical_type());
+    EXPECT_TRUE(event_variant->logical_type()->is_variant());
+    EXPECT_EQ(31, event_variant->field_id());
+
+    const auto& attrs_group = static_cast<const ::parquet::schema::GroupNode&>(*root->field(1));
+    const auto& key_value = static_cast<const ::parquet::schema::GroupNode&>(*attrs_group.field(0));
+    const auto& map_variant = key_value.field(1);
+    ASSERT_NE(nullptr, map_variant->logical_type());
+    EXPECT_TRUE(map_variant->logical_type()->is_variant());
+    EXPECT_EQ(42, map_variant->field_id());
+
+    const auto& info_group = static_cast<const ::parquet::schema::GroupNode&>(*root->field(2));
+    const auto& struct_variant = info_group.field(1);
+    ASSERT_NE(nullptr, struct_variant->logical_type());
+    EXPECT_TRUE(struct_variant->logical_type()->is_variant());
+    EXPECT_EQ(52, struct_variant->field_id());
+}
+
 TEST(DataTypeSerDeArrowTest, NestedIcebergUuidStringToFixedSizeBinary) {
     auto block = std::make_shared<Block>();
     DataTypePtr data_type = std::make_shared<DataTypeStruct>(
@@ -1340,6 +1596,137 @@ TEST(DataTypeSerDeArrowTest, TimeStampNsArrowRoundTrip) {
                                          target_block.get());
     ASSERT_TRUE(status.ok()) << status;
     CommonDataTypeSerdeTest::compare_two_blocks(source_block, target_block);
+}
+
+// Contiguous strings use one copy; null slots spanning bytes take the value-by-value path.
+// The zero-offset array contract remains validated.
+TEST(DataTypeSerDeArrowTest, StringArrowImportKeepsRowsOnEveryPath) {
+    const auto type = make_nullable(std::make_shared<DataTypeString>());
+    const auto serde = type->get_serde();
+    auto expect_rows = [](const IColumn& column,
+                          const std::vector<std::optional<std::string>>& rows) {
+        const auto& nullable = assert_cast<const ColumnNullable&>(column);
+        ASSERT_EQ(rows.size(), nullable.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            EXPECT_EQ(!rows[i].has_value(), nullable.is_null_at(i)) << "row " << i;
+            if (rows[i].has_value()) {
+                EXPECT_EQ(*rows[i], nullable.get_nested_column().get_data_at(i).to_string())
+                        << "row " << i;
+            }
+        }
+    };
+
+    arrow::StringBuilder builder;
+    ASSERT_TRUE(builder.Append("a").ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.Append("").ok());
+    ASSERT_TRUE(builder.Append("hello").ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.Append("xyz").ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+
+    // The whole array, then a range of it appended behind rows already in the column.
+    auto column = type->create_column();
+    ASSERT_TRUE(
+            serde->read_column_from_arrow(*column, array.get(), 0, 6, cctz::utc_time_zone()).ok());
+    expect_rows(*column, {"a", std::nullopt, "", "hello", std::nullopt, "xyz"});
+    ASSERT_TRUE(
+            serde->read_column_from_arrow(*column, array.get(), 3, 6, cctz::utc_time_zone()).ok());
+    expect_rows(*column, {"a", std::nullopt, "", "hello", std::nullopt, "xyz", "hello",
+                          std::nullopt, "xyz"});
+
+    // The generic Arrow importer requires zero-offset arrays; the converter owns slice handling.
+    auto sliced = array->Slice(3, 3);
+    auto sliced_column = type->create_column();
+    EXPECT_THROW(static_cast<void>(serde->read_column_from_arrow(*sliced_column, sliced.get(), 0, 3,
+                                                                 cctz::utc_time_zone())),
+                 doris::Exception);
+
+    // A null whose slot still spans bytes ("bbb") must read as an empty nested value, not as "bbb".
+    std::shared_ptr<arrow::Buffer> offsets = arrow::Buffer::FromString(std::string(
+            reinterpret_cast<const char*>(std::array<int32_t, 4> {0, 1, 4, 6}.data()), 16));
+    std::shared_ptr<arrow::Buffer> data = arrow::Buffer::FromString("abbbcc");
+    std::shared_ptr<arrow::Buffer> validity = arrow::Buffer::FromString(std::string(1, '\x05'));
+    auto with_bytes_in_null = std::make_shared<arrow::StringArray>(3, offsets, data, validity, 1);
+    auto null_bytes_column = type->create_column();
+    ASSERT_TRUE(serde->read_column_from_arrow(*null_bytes_column, with_bytes_in_null.get(), 0, 3,
+                                              cctz::utc_time_zone())
+                        .ok());
+    expect_rows(*null_bytes_column, {"a", std::nullopt, "cc"});
+    EXPECT_EQ("", assert_cast<const ColumnNullable&>(*null_bytes_column)
+                          .get_nested_column()
+                          .get_data_at(1)
+                          .to_string());
+}
+
+TEST(DataTypeSerDeArrowTest, StringArrowImportAcceptsUnalignedOffsets) {
+    const auto type = make_nullable(std::make_shared<DataTypeString>());
+    const auto serde = type->get_serde();
+    const std::array<int32_t, 5> offsets {0, 2, 2, 2, 5};
+    alignas(int32_t) std::array<uint8_t, sizeof(offsets) + 1> storage {};
+    // Python UDF Arrow buffers can start between aligned addresses, even without an array slice.
+    auto* unaligned = storage.data() + 1;
+    ASSERT_NE(0, reinterpret_cast<uintptr_t>(unaligned) % alignof(int32_t));
+    memcpy(unaligned, offsets.data(), sizeof(offsets));
+    const auto offset_buffer = arrow::Buffer::Wrap(unaligned, sizeof(offsets));
+    const auto data = arrow::Buffer::FromString("abcde");
+    const auto validity = arrow::Buffer::FromString(std::string(1, '\x0b'));
+    for (const auto& arrow_type : {arrow::utf8(), arrow::binary()}) {
+        const auto array = arrow::MakeArray(
+                arrow::ArrayData::Make(arrow_type, 4, {validity, offset_buffer, data}, 1));
+        auto column = type->create_column();
+        for (const auto start : {0, 1}) {
+            ASSERT_TRUE(serde->read_column_from_arrow(*column, array.get(), start, 4,
+                                                      cctz::utc_time_zone())
+                                .ok());
+        }
+        const auto& nullable = assert_cast<const ColumnNullable&>(*column);
+        const auto& strings = nullable.get_nested_column();
+        ASSERT_EQ(7, nullable.size());
+        const std::vector<std::optional<std::string>> expected {
+                "ab", "", std::nullopt, "cde", "", std::nullopt, "cde"};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(!expected[i].has_value(), nullable.is_null_at(i));
+            EXPECT_EQ(expected[i].value_or(""), strings.get_data_at(i).to_string());
+        }
+    }
+}
+
+// A naive Arrow timestamp is decoded in UTC by calendar arithmetic; the result must equal what the time
+// zone conversion gives, including before the epoch and at the DATETIMEV2 upper bound.
+TEST(DataTypeSerDeArrowTest, NaiveTimestampArrowImportMatchesUtcConversion) {
+    const auto type = std::make_shared<DataTypeDateTimeV2>(6);
+    const auto serde = type->get_serde();
+    const std::vector<int64_t> micros {
+            -876544, 0, 951782400123456, -2208988800000001, 1791793420000000, 253402300799999999};
+    arrow::TimestampBuilder builder(arrow::timestamp(arrow::TimeUnit::MICRO),
+                                    arrow::default_memory_pool());
+    for (int64_t value : micros) {
+        ASSERT_TRUE(builder.Append(value).ok());
+    }
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+
+    cctz::time_zone shanghai;
+    ASSERT_TRUE(cctz::load_time_zone("Asia/Shanghai", &shanghai));
+    auto column = type->create_column();
+    ASSERT_TRUE(
+            serde->read_column_from_arrow(*column, array.get(), 0, array->length(), shanghai).ok());
+    const auto& values = assert_cast<const ColumnDateTimeV2&>(*column).get_data();
+    ASSERT_EQ(micros.size(), values.size());
+    for (size_t i = 0; i < micros.size(); ++i) {
+        int64_t seconds = micros[i] / 1000000;
+        int64_t fraction = micros[i] % 1000000;
+        if (fraction < 0) {
+            --seconds;
+            fraction += 1000000;
+        }
+        DateV2Value<DateTimeV2ValueType> expected;
+        expected.from_unixtime(seconds, cctz::utc_time_zone());
+        expected.set_microsecond(static_cast<uint64_t>(fraction));
+        EXPECT_EQ(expected.to_date_int_val(), values[i].to_date_int_val()) << "value " << micros[i];
+    }
 }
 
 TEST(DataTypeSerDeArrowTest, TimeStampNsArrowUnitConversion) {

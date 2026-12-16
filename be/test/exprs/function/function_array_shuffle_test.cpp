@@ -73,9 +73,9 @@ static Status run_array_shuffle(const std::vector<TestArray>& arrays, bool const
     block.insert({array_ptr, array_type, "array"});
     DataTypes arg_types = {array_type};
     ColumnNumbers arguments = {0};
-    std::vector<std::shared_ptr<ColumnPtrWrapper>> constant_cols = {nullptr};
+    std::vector<std::shared_ptr<ConstantExprResult>> constant_cols = {nullptr};
     if (const_array) {
-        constant_cols[0] = std::make_shared<ColumnPtrWrapper>(array_ptr);
+        constant_cols[0] = std::make_shared<ConstantExprResult>(array_ptr);
     }
     if (!seeds.empty()) {
         MutableColumnPtr seed_column = seed_type->create_column();
@@ -86,7 +86,7 @@ static Status run_array_shuffle(const std::vector<TestArray>& arrays, bool const
         constant_cols.push_back(nullptr);
         if (seeds.size() == 1) {
             seed_ptr = ColumnConst::create(seed_ptr, row_size);
-            constant_cols[1] = std::make_shared<ColumnPtrWrapper>(seed_ptr);
+            constant_cols[1] = std::make_shared<ConstantExprResult>(seed_ptr);
         } else {
             EXPECT_EQ(seeds.size(), row_size);
         }
@@ -103,14 +103,14 @@ static Status run_array_shuffle(const std::vector<TestArray>& arrays, bool const
     FunctionUtils fn_utils(return_type, arg_types, false);
     auto* fn_ctx = fn_utils.get_fn_ctx();
     fn_ctx->set_constant_cols(constant_cols);
-    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::FRAGMENT_LOCAL));
-    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::THREAD_LOCAL));
+    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
 
     block.insert({nullptr, return_type, "result"});
     auto result_idx = block.columns() - 1;
     RETURN_IF_ERROR(func->execute(fn_ctx, block, arguments, result_idx, row_size));
-    static_cast<void>(func->close(fn_ctx, FunctionContext::THREAD_LOCAL));
-    static_cast<void>(func->close(fn_ctx, FunctionContext::FRAGMENT_LOCAL));
+    static_cast<void>(func->close(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
+    static_cast<void>(func->close(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
 
     const auto& result_column = *block.get_by_position(result_idx).column;
     for (size_t i = 0; i < row_size; ++i) {

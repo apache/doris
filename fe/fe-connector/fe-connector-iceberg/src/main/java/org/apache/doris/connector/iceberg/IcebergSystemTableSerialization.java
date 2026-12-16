@@ -17,16 +17,29 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestReaderAccess;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.util.SerializationUtil;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
 import java.io.ObjectStreamConstants;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
-/** Keeps the Java-serialized Iceberg system-table task wire compatible with Iceberg 1.10.1. */
+/**
+ * Keeps the Java-serialized Iceberg system-table task wire compatible with Iceberg 1.10.1.
+ *
+ * <p>That only covers Schema, the one class whose UID 1.11 changed. Iceberg 1.12 changed the serialized form of
+ * classes every task carries (BaseFile, PartitionData and their anonymous inner classes), so a task cannot cross
+ * between 1.11 and 1.12: Iceberg system tables are unavailable while FE and BE run different Iceberg versions,
+ * and the BE reader reports that instead of a bare InvalidClassException.
+ */
 final class IcebergSystemTableSerialization {
     static final long ICEBERG_1_10_1_SCHEMA_UID = 6812231194765760118L;
     private static final long ICEBERG_1_11_0_SCHEMA_UID = -1265875184407129845L;
@@ -37,9 +50,42 @@ final class IcebergSystemTableSerialization {
     }
 
     static String serializeToBase64(Object value) {
-        byte[] bytes = SerializationUtil.serializeToBytes(value);
+        Object task = value instanceof FileScanTask ? ManifestReaderAccess.prepareTask((FileScanTask) value) : value;
+        byte[] bytes = SerializationUtil.serializeToBytes(task);
         rewriteSchemaUid(bytes, ICEBERG_1_11_0_SCHEMA_UID, ICEBERG_1_10_1_SCHEMA_UID);
         return new String(Base64.getMimeEncoder().encode(bytes), StandardCharsets.UTF_8);
+    }
+
+    static String serializeMetadataRows(Object task, int maxBytes) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        OutputStream bounded = new OutputStream() {
+            @Override
+            public void write(int value) throws IOException {
+                checkSize(1);
+                bytes.write(value);
+            }
+
+            @Override
+            public void write(byte[] value, int offset, int length) throws IOException {
+                checkSize(length);
+                bytes.write(value, offset, length);
+            }
+
+            private void checkSize(int length) throws IOException {
+                // Enforce the cap while ObjectOutputStream writes, before its backing buffer can grow.
+                if (length > maxBytes - bytes.size()) {
+                    throw new IOException("Iceberg metadata batch exceeds the supported serialized limit");
+                }
+            }
+        };
+        try (ObjectOutputStream output = new ObjectOutputStream(bounded)) {
+            output.writeObject(task);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("Failed to serialize bounded Iceberg metadata rows", failure);
+        }
+        byte[] serialized = bytes.toByteArray();
+        rewriteSchemaUid(serialized, ICEBERG_1_11_0_SCHEMA_UID, ICEBERG_1_10_1_SCHEMA_UID);
+        return Base64.getMimeEncoder().encodeToString(serialized);
     }
 
     static <T> T deserializeFromBase64(String base64) {
@@ -56,7 +102,7 @@ final class IcebergSystemTableSerialization {
 
     private static void rewriteSchemaUid(byte[] bytes, long fromUid, long toUid) {
         // The 1.10 and 1.11 Schema classes have identical serialized fields. Pinning only this known descriptor
-        // to the legacy UID lets old and new BE readers share one task wire while future layouts fail closed.
+        // to the legacy UID lets 1.10 and 1.11 BE readers share one task wire while future layouts fail closed.
         if (LOCAL_SCHEMA_UID != ICEBERG_1_11_0_SCHEMA_UID) {
             throw new IllegalStateException("Unsupported Iceberg Schema serialVersionUID: " + LOCAL_SCHEMA_UID);
         }

@@ -22,6 +22,8 @@ import org.apache.doris.jni.spi.vec.ColumnType;
 import org.apache.doris.jni.spi.vec.VectorColumn;
 import org.apache.doris.jni.spi.vec.VectorTable;
 import org.apache.doris.jni.toolkit.jdbc.JdbcDriverUtils;
+import org.apache.doris.jni.toolkit.jdbc.JdbcExceptionUtils;
+import org.apache.doris.jni.toolkit.jdbc.JdbcIOException;
 
 import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
@@ -44,13 +46,13 @@ import java.util.Map;
  *
  * <p>Lifecycle (managed by C++ VJniFormatTransformer):
  * <pre>
- *   open() -> write() [repeated] -> close()
+ *   open() -> write() [repeated] -> close(succeeded)
  * </pre>
  *
  * <p>A transaction, when asked for, lives entirely inside that lifecycle: {@code openInternal}
- * turns auto-commit off and {@code closeInternal} commits, or rolls back if the commit fails.
- * There is no way for BE to drive it from outside - BE resolves its method ids on
- * {@link JniWriter} itself, so a method a writer adds of its own is not reachable from C++.
+ * turns auto-commit off and BE passes its terminal outcome to {@code close(boolean)}.
+ * Success commits; failure or cancellation rolls back. The legacy no-argument close retains
+ * successful finalization for callers that do not supply an outcome.
  *
  * <p>Parameters (passed via constructor params map):
  * <ul>
@@ -93,6 +95,8 @@ public class JdbcJniWriter extends JniWriter {
     private Connection conn = null;
     private PreparedStatement preparedStatement = null;
     private ClassLoader classLoader = null;
+    private boolean transactionActive = false;
+    private boolean connectionUnusable = false;
 
     // Statistics
     private long writtenRows = 0;
@@ -127,16 +131,20 @@ public class JdbcJniWriter extends JniWriter {
             initializeClassLoaderAndDataSource();
 
             conn = hikariDataSource.getConnection();
+            connectionUnusable = false;
             typeHandler.initializeWriteConnection(conn);
 
             if (useTransaction) {
                 conn.setAutoCommit(false);
+                transactionActive = true;
             }
 
             LOG.debug("JdbcJniWriter: Preparing insert statement: " + insertSql);
             preparedStatement = conn.prepareStatement(insertSql);
         } catch (Exception e) {
-            throw new IOException("JdbcJniWriter open failed: " + e.getMessage(), e);
+            // Initialization must release resources without committing an incomplete open.
+            throw new JdbcIOException("JdbcJniWriter open failed",
+                    closeResources(finalizeTransaction(false, e)), jdbcPassword, jdbcUrl);
         } finally {
             Thread.currentThread().setContextClassLoader(oldClassLoader);
         }
@@ -161,46 +169,71 @@ public class JdbcJniWriter extends JniWriter {
             insertTime += System.nanoTime() - startInsert;
             writtenRows += numRows;
         } catch (SQLException e) {
-            throw new IOException("JdbcJniWriter write failed: " + e.getMessage(), e);
+            throw new JdbcIOException("JdbcJniWriter write failed", e, jdbcPassword, jdbcUrl);
         }
     }
 
     @Override
     protected void closeInternal() throws IOException {
-        try {
-            // Commit transaction before closing if useTransaction is enabled.
-            // autoCommit was set to false in open(), so without explicit commit()
-            // the JDBC driver will roll back all writes on connection close.
-            if (useTransaction && conn != null && !conn.isClosed()) {
-                conn.commit();
-            }
-            if (preparedStatement != null && !preparedStatement.isClosed()) {
-                preparedStatement.close();
-            }
-            if (conn != null && !conn.isClosed()) {
-                conn.close();
-            }
-        } catch (SQLException e) {
-            // If commit or close fails, attempt rollback before rethrowing
-            try {
-                if (useTransaction && conn != null && !conn.isClosed()) {
-                    conn.rollback();
+        closeInternal(true);
+    }
+
+    @Override
+    protected void closeInternal(boolean succeeded) throws IOException {
+        Exception failure = closeResources(finalizeTransaction(succeeded, null));
+        if (failure != null) {
+            throw new JdbcIOException("JdbcJniWriter close failed", failure, jdbcPassword, jdbcUrl);
+        }
+    }
+
+    private Exception finalizeTransaction(boolean succeeded, Exception failure) {
+        if (transactionActive) {
+            // Consume the transaction before finalizing: a repeated close must never retry commit.
+            transactionActive = false;
+            boolean rollback = !succeeded;
+            if (succeeded) {
+                try {
+                    conn.commit();
+                } catch (Exception e) {
+                    failure = e;
+                    rollback = true;
                 }
-            } catch (SQLException rollbackEx) {
-                LOG.warn("JdbcJniWriter rollback on close failure also failed: "
-                        + rollbackEx.getMessage(), rollbackEx);
             }
-            throw new IOException("JdbcJniWriter close failed: " + e.getMessage(), e);
-        } finally {
-            preparedStatement = null;
-            conn = null;
-            if (connectionPoolMinSize == 0 && hikariDataSource != null) {
-                hikariDataSource.close();
-                JdbcDataSource.getDataSource().getSourcesMap()
-                        .remove(createCacheKey());
-                hikariDataSource = null;
+            if (rollback) {
+                failure = JdbcCleanup.attempt(failure, conn::rollback);
             }
         }
+        return failure;
+    }
+
+    private Exception closeResources(Exception failure) {
+        if (preparedStatement != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                preparedStatement.close();
+                preparedStatement = null;
+            });
+        }
+        connectionUnusable |= failure != null;
+        if (conn != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                // Nonfatal driver errors do not guarantee Hikari will discard a dirty borrow.
+                // Evict before proxy close; if eviction fails, do not return it normally.
+                // Preserve zero-idle per-borrow retirement without shutting down the shared pool:
+                // Hikari can recycle before an unrecognized proxy-close error escapes.
+                if (connectionUnusable || connectionPoolMinSize == 0) {
+                    hikariDataSource.evictConnection(conn);
+                }
+                // Eviction ends a zero-idle borrow; do not reset its detached pool entry.
+                if (connectionPoolMinSize != 0) {
+                    conn.close();
+                }
+                conn = null;
+                preparedStatement = null;
+            });
+        }
+        connectionUnusable |= failure != null;
+        // The cached pool is shared, even with minimumIdle=0; its owner manages shutdown.
+        return failure;
     }
 
     @Override
@@ -372,9 +405,9 @@ public class JdbcJniWriter extends JniWriter {
                     if (connectionPoolKeepAlive) {
                         ds.setKeepaliveTime(connectionPoolMaxLifeTime / 5L);
                     }
-                    hikariDataSource = ds;
-                    JdbcDataSource.getDataSource().putSource(cacheKey, hikariDataSource);
-                    LOG.info("JdbcJniWriter: Created connection pool for " + jdbcUrl);
+                    hikariDataSource = JdbcDataSource.getDataSource().putSourceIfAbsent(cacheKey, ds);
+                    String safeJdbcUrl = JdbcExceptionUtils.redact(jdbcUrl, jdbcPassword, jdbcUrl);
+                    LOG.info("JdbcJniWriter: Created connection pool for " + safeJdbcUrl);
                 }
             }
         }

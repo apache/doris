@@ -17,17 +17,18 @@
 
 package org.apache.doris.datasource.doris.source;
 
-import org.apache.doris.analysis.DescriptorTable;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.doris.RemoteDorisExternalCatalog;
+import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.nereids.StatementContext;
-import org.apache.doris.planner.PlanFragment;
-import org.apache.doris.planner.ScanNode;
+import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.OriginStatement;
-import org.apache.doris.thrift.TUniqueId;
 
-import com.google.common.collect.Lists;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.CloseSessionResult;
@@ -142,9 +143,44 @@ public class RemoteDorisScanNodeTest {
         return Mockito.mock(RemoteDorisScanNode.class, Mockito.CALLS_REAL_METHODS);
     }
 
-    private static Coordinator coordinator(ScanNode... scanNodes) {
-        return new Coordinator(1L, new TUniqueId(1L, 2L), new DescriptorTable(), Lists.<PlanFragment>newArrayList(),
-                Lists.newArrayList(scanNodes), "UTC", false, false);
+    private RemoteDorisScanNode planningScanNode(boolean explainOnly) {
+        RemoteDorisExternalCatalog catalog = Mockito.mock(RemoteDorisExternalCatalog.class);
+        Mockito.when(catalog.getFeArrowNodes()).thenReturn(
+                Collections.singletonList(hostAndPort.first + ":" + hostAndPort.second));
+        Mockito.when(catalog.getUsername()).thenReturn(USER);
+        Mockito.when(catalog.getPassword()).thenReturn(PASSWORD);
+        Mockito.when(catalog.getQueryRetryCount()).thenReturn(1);
+        Mockito.when(catalog.getQueryTimeoutSec()).thenReturn(10);
+        RemoteDorisExternalTable table = Mockito.mock(RemoteDorisExternalTable.class);
+        Mockito.when(table.getCatalog()).thenReturn(catalog);
+        Mockito.when(table.getExternalTableName()).thenReturn("test_db.test_table");
+        TupleDescriptor tuple = new TupleDescriptor(new TupleId(0));
+        tuple.setTable(table);
+        RemoteDorisScanNode node = new RemoteDorisScanNode(new PlanNodeId(0), tuple, false,
+                ConnectContext.get().getSessionVariable(), ScanContext.builder().explainOnly(explainOnly).build());
+        Deencapsulation.setField(node, "source", new RemoteDorisSource(tuple));
+        return node;
+    }
+
+    @Test
+    public void testExecutionWithoutOriginStatement() throws Exception {
+        statementContext.setOriginStatement(null);
+        RemoteDorisScanNode node = planningScanNode(false);
+        Assertions.assertEquals(1, node.getSplits(1).size());
+        Assertions.assertEquals(1, remote.queries.size());
+        node.stop();
+    }
+
+    @Test
+    public void testExplainDoesNotExecuteRemoteQuery() throws Exception {
+        // The statement text is not authoritative, even if it is missing or has leading comments.
+        statementContext.setOriginStatement(new OriginStatement("/* comment */ explain select 1", 0));
+        RemoteDorisScanNode node = planningScanNode(true);
+        Assertions.assertTrue(node.getSplits(1).isEmpty());
+        Assertions.assertTrue(remote.queries.isEmpty());
+        statementContext.setOriginStatement(null);
+        Assertions.assertTrue(node.getSplits(1).isEmpty());
+        Assertions.assertTrue(remote.queries.isEmpty());
     }
 
     @Test
@@ -159,13 +195,11 @@ public class RemoteDorisScanNodeTest {
         // what ends the session, and the BE may still be reading the remote query until then.
         Assertions.assertTrue(remote.closedSessions.isEmpty());
         Assertions.assertTrue(node.coordinatorMustOutliveDispatch());
-        Assertions.assertTrue(coordinator(node).mustOutliveDispatch());
 
         node.stop();
 
         Assertions.assertEquals(Collections.singletonList(USER), remote.closedSessions);
         Assertions.assertFalse(node.coordinatorMustOutliveDispatch());
-        Assertions.assertFalse(coordinator(node).mustOutliveDispatch());
 
         // cancel() then close() both stop the scan node; the session is closed once.
         node.stop();

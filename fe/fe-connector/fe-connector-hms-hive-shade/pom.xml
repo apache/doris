@@ -63,6 +63,11 @@ under the License.
     </description>
 
     <dependencies>
+        <!-- DLF's embedded provider is filtered below; keep its SM3 implementation in a signed jar. -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+        </dependency>
         <!-- DLF's Hive-3 client must be shaded with the same thrift namespace as the Hive metastore
              classes below. Keeping that invariant lets Iceberg load ProxyMetaStoreClient entirely
              from its plugin instead of falling back to the removed host-side fat shade. -->
@@ -77,6 +82,24 @@ under the License.
                 <exclusion><groupId>com.aliyun</groupId><artifactId>tea-util</artifactId></exclusion>
                 <exclusion><groupId>org.bouncycastle</groupId><artifactId>bcpkix-jdk15on</artifactId></exclusion>
             </exclusions>
+        </dependency>
+
+        <!-- DLF initializes Hive's QL expression proxy locally. The host's QL classes cannot
+             resolve this plugin's metastore API, so keep the matching core in the private shade. -->
+        <dependency>
+            <groupId>org.apache.hive</groupId>
+            <artifactId>hive-exec</artifactId>
+            <version>3.1.3</version>
+            <classifier>core</classifier>
+            <optional>true</optional>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.esotericsoftware</groupId>
+            <artifactId>kryo-shaded</artifactId>
+            <optional>true</optional>
         </dependency>
 
         <!-- hive-standalone-metastore 3.1.3 supplies the REAL metastore implementation:
@@ -350,6 +373,10 @@ under the License.
                                     <include>com.aliyun.datalake:*</include>
                                     <include>com.aliyun:datalake20200710</include>
                                     <include>org.apache.hive:hive-standalone-metastore</include>
+                                    <include>org.apache.hive:hive-exec</include>
+                                    <include>com.esotericsoftware:kryo-shaded</include>
+                                    <include>com.esotericsoftware:minlog</include>
+                                    <include>org.objenesis:objenesis</include>
                                     <include>org.apache.hive:hive-common</include>
                                     <include>org.apache.hive:hive-serde</include>
                                     <include>org.apache.hive:hive-storage-api</include>
@@ -384,11 +411,30 @@ under the License.
                                         <exclude>META-INF/*.RSA</exclude>
                                         <exclude>META-INF/maven/**</exclude>
                                         <exclude>META-INF/versions/**</exclude>
+                                        <!-- The DLF fat jar embeds an unsigned BC 1.65 copy that Maven
+                                             version management cannot replace and that can split signed packages. -->
+                                        <exclude>org/bouncycastle/**</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
                             <relocations>
-                                <!-- The single load-bearing action: give the Hive-3.1.3 metastore client its
+                                <!-- Also rewrite HiveConf's default proxy class-name string; Hadoop
+                                     Configuration and FileSystem keep their existing shared identity. -->
+                                <relocation>
+                                    <pattern>org.apache.hadoop.hive.ql</pattern>
+                                    <shadedPattern>shade.doris.hive.org.apache.hadoop.hive.ql</shadedPattern>
+                                    <!-- Format/SerDe names are persisted in HMS for external readers.
+                                         Keep those classes and their string-only descriptor registry
+                                         canonical, including nested classes and service registrations. -->
+                                    <excludes>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*InputFormat*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*OutputFormat*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*Serde*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*SerDe*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.*StorageFormat*</exclude>
+                                    </excludes>
+                                </relocation>
+                                <!-- Give the Hive-3.1.3 metastore client its
                                      own thrift namespace so it never collides with the host doris-gen 0.16.0
                                      thrift. REUSED prefix -> zero connector source changes (the vendored patch
                                      client + ThriftHmsClient already import this prefix). -->

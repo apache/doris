@@ -22,7 +22,9 @@
 #include <gen_cpp/segment_v2.pb.h>
 #include <glog/logging.h>
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory> // for unique_ptr
 #include <string>
@@ -156,10 +158,13 @@ public:
     MOCK_FUNCTION uint32_t num_rows() const { return _num_rows; }
 
     // if variant_sparse_column_cache is nullptr, means the sparse column cache is not used
+    // Optionally returns the physical raw-byte hint from the resolved reader on success.
+    // Schema defaults and dynamic VARIANT paths have no physical hint and return zero.
     Status new_column_iterator(const TabletColumn& tablet_column,
                                std::unique_ptr<ColumnIterator>* iter, const StorageReadOptions* opt,
                                const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>*
-                                       variant_sparse_column_cache = nullptr);
+                                       variant_sparse_column_cache = nullptr,
+                               uint64_t* column_raw_data_bytes = nullptr);
 
     Status new_index_iterator(const TabletColumn& tablet_column, const TabletIndex* index_meta,
                               const StorageReadOptions& read_options,
@@ -214,6 +219,18 @@ public:
     // another method `get_metadata_size` not include the column reader, only the segment object itself.
     int64_t meta_mem_usage() const { return _meta_mem_usage; }
 
+    // PK pages are tracked by PKIndexPageCache, but their pinned bytes must also
+    // count toward SegmentCache eviction. Do not add these bytes to metadata tracking.
+    size_t cache_charge() const {
+        return _meta_mem_usage + _pk_index_cache_bytes.load(std::memory_order_relaxed);
+    }
+
+    // Install before publishing this segment in SegmentCache; immutable afterwards.
+    void set_cache_charge_callback(std::function<void(size_t)> callback) {
+        DCHECK(!_cache_charge_callback);
+        _cache_charge_callback = std::move(callback);
+    }
+
     // Variant paths infer their storage type from the physical root reader. If an ALTER-added root
     // is absent from an old segment, use the path's declared schema type. Other columns use
     // read_type directly.
@@ -247,13 +264,6 @@ public:
 
     Status traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor);
 
-    // Returns the cached raw_data_bytes for the given column unique id, or 0 if not found.
-    // Data is populated during _create_column_meta (under call_once), so thread-safe after init.
-    uint64_t column_raw_data_bytes(int32_t column_uid) const {
-        auto it = _column_uid_to_raw_bytes.find(column_uid);
-        return it != _column_uid_to_raw_bytes.end() ? it->second : 0;
-    }
-
     static StoragePageCache::CacheKey get_segment_footer_cache_key(
             const io::FileReaderSPtr& file_reader);
 
@@ -271,13 +281,12 @@ private:
     Status _open(OlapReaderStatistics* stats, const io::IOContext* io_ctx = nullptr);
     Status _parse_footer(std::shared_ptr<SegmentFooterPB>& footer,
                          OlapReaderStatistics* stats = nullptr,
-                         const io::IOContext* io_ctx = nullptr);
-    Status _create_column_meta(const SegmentFooterPB& footer, OlapReaderStatistics* stats = nullptr,
-                               const io::IOContext* io_ctx = nullptr);
+                         const io::IOContext* io_ctx = nullptr) const;
+    Status _create_column_meta(const SegmentFooterPB& footer);
     Status _load_pk_bloom_filter(OlapReaderStatistics* stats,
                                  const io::IOContext* io_ctx = nullptr);
     Status _write_error_file(size_t file_size, size_t offset, size_t bytes_read, char* data,
-                             io::IOContext& io_ctx);
+                             io::IOContext& io_ctx) const;
 
     Status _open_index_file_reader();
 
@@ -322,6 +331,8 @@ private:
     // The memory consumed by querying is tracked in segment iterator.
     int64_t _meta_mem_usage;
     int64_t _tracked_meta_mem_usage = 0;
+    std::atomic<size_t> _pk_index_cache_bytes {0};
+    std::function<void(size_t)> _cache_charge_callback;
 
     RowsetId _rowset_id;
     TabletSchemaSPtr _tablet_schema;
@@ -345,11 +356,6 @@ private:
     DorisCallOnce<Status> _load_pk_bf_once;
 
     DorisCallOnce<Status> _create_column_meta_once_call;
-
-    std::weak_ptr<SegmentFooterPB> _footer_pb;
-
-    // Cached raw_data_bytes per column unique id, populated once in _create_column_meta().
-    std::unordered_map<int32_t, uint64_t> _column_uid_to_raw_bytes;
 
     // used to hold short key index page in memory
     PageHandle _sk_index_handle;

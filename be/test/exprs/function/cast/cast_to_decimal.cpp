@@ -265,9 +265,19 @@ TEST_F(FunctionCastToDecimalTest, test_from_bool) {
 TEST_F(FunctionCastToDecimalTest, test_from_bool_overflow) {
     from_bool_overflow_test_func<Decimal32>();
     from_bool_overflow_test_func<Decimal64>();
-    from_bool_overflow_test_func<DecimalV2Value>();
     from_bool_overflow_test_func<Decimal128V3>();
     from_bool_overflow_test_func<Decimal256>();
+}
+
+TEST_F(FunctionCastToDecimalTest, bool_to_decimalv2_uses_execution_precision) {
+    InputTypeSet input_types = {PrimitiveType::TYPE_BOOLEAN};
+    DataSet data_set = {
+            {{UInt8 {0}}, DECIMALV2VALUE(0, 0, 9)},
+            {{UInt8 {1}}, DECIMALV2VALUE(1, 0, 9)},
+    };
+    // The original DECIMALV2(9, 9) has no integer digits, but executes as (27, 9).
+    check_function_for_cast<DataTypeDecimalV2, false>(input_types, data_set, 9, 9);
+    check_function_for_cast<DataTypeDecimalV2, true>(input_types, data_set, 9, 9);
 }
 
 // A row that the input null map marks as NULL may still carry an arbitrary hidden payload in the
@@ -292,7 +302,8 @@ TEST_F(FunctionCastToDecimalTest, int_to_decimal_skips_null_covered_payload) {
             {std::move(from_column), from_type, "from"},
             {nullptr, to_type, "to"},
     };
-    ASSERT_TRUE(fn(ctx.get(), block, {0}, 1, block.rows(), nullptr));
+    ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
+                   nullptr));
 
     const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
     EXPECT_EQ(result.get_null_map_data()[0], 1);
@@ -307,7 +318,9 @@ TEST_F(FunctionCastToDecimalTest, int_to_decimal_skips_null_covered_payload) {
                 {std::move(overflow_column), from_type, "from"},
                 {nullptr, to_type, "to"},
         };
-        EXPECT_FALSE(fn(ctx.get(), overflow_block, {0}, 1, overflow_block.rows(), nullptr).ok());
+        EXPECT_FALSE(fn(ctx.get(), overflow_block.get_by_position(0),
+                        overflow_block.get_by_position(1), overflow_block.rows(), nullptr)
+                             .ok());
     }
 }
 } // namespace doris

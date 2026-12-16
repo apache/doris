@@ -51,6 +51,12 @@ under the License.
     </description>
 
     <dependencies>
+        <!-- Replace DLF's embedded BC with signed modules. The bundled Nimbus/Netty callers also
+             use PKIX/PEM APIs, so a standalone provider alone would leave those paths unresolved. -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
+        </dependency>
         <!-- Paimon uses Hive 2.3.x, so bundle the matching DLF client into this same private shade.
              Its thrift references are relocated together with Paimon's Hive client below. -->
         <dependency>
@@ -106,6 +112,27 @@ under the License.
                     <artifactId>jackson-dataformat-yaml</artifactId>
                 </exclusion>
             </exclusions>
+        </dependency>
+
+        <!-- DLF constructs Hive's expression proxy even when only listing databases. Bundle the
+             matching QL implementation, not the full Hive execution dependency graph. Its QL
+             package is relocated below so the FE's Hive 3 implementation cannot win parent-first. -->
+        <dependency>
+            <groupId>org.apache.hive</groupId>
+            <artifactId>hive-exec</artifactId>
+            <version>2.3.7</version>
+            <classifier>core</classifier>
+            <optional>true</optional>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+
+        <!-- Hive's expression proxy deserializes partition expressions through Kryo's pool API. -->
+        <dependency>
+            <groupId>com.esotericsoftware</groupId>
+            <artifactId>kryo-shaded</artifactId>
+            <optional>true</optional>
         </dependency>
 
         <!-- hive-metastore 2.3.7 supplies org.apache.hadoop.hive.metastore.HiveMetaStoreClient,
@@ -294,6 +321,8 @@ under the License.
                                  hive-catalog-shade. -->
                             <artifactSet>
                                 <excludes>
+                                    <!-- A provider must not be merged with DLF's old unsigned classes. -->
+                                    <exclude>org.bouncycastle:*</exclude>
                                     <exclude>org.apache.hadoop:*</exclude>
                                     <exclude>org.apache.paimon:paimon-core</exclude>
                                     <exclude>org.apache.paimon:paimon-common</exclude>
@@ -328,6 +357,8 @@ under the License.
                                         <exclude>META-INF/*.DSA</exclude>
                                         <exclude>META-INF/*.RSA</exclude>
                                         <exclude>META-INF/maven/**</exclude>
+                                        <!-- dependencyManagement cannot replace BC classes embedded in DLF. -->
+                                        <exclude>org/bouncycastle/**</exclude>
                                         <!-- The repo's paimon-hive-connector-3.1 is a fat bundle that
                                              carries multi-release variants compiled up to Java 22 (class
                                              major 65/66) under META-INF/versions/{17,21,22}/ (shaded
@@ -342,6 +373,22 @@ under the License.
                                 </filter>
                             </filters>
                             <relocations>
+                                <!-- Rewrite the QL implementation and HiveConf's default class-name
+                                     string together; Hadoop FileSystem/Configuration stay shared. -->
+                                <relocation>
+                                    <pattern>org.apache.hadoop.hive.ql</pattern>
+                                    <shadedPattern>org.apache.doris.paimon.shaded.hive.ql</shadedPattern>
+                                    <!-- Format/SerDe names are persisted in HMS for external readers.
+                                         Keep those classes and their string-only descriptor registry
+                                         canonical, including nested classes and service registrations. -->
+                                    <excludes>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*InputFormat*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*OutputFormat*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*Serde*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.**.*SerDe*</exclude>
+                                        <exclude>org.apache.hadoop.hive.ql.io.*StorageFormat*</exclude>
+                                    </excludes>
+                                </relocation>
                                 <relocation>
                                     <pattern>org.apache.thrift</pattern>
                                     <shadedPattern>org.apache.doris.paimon.shaded.thrift</shadedPattern>

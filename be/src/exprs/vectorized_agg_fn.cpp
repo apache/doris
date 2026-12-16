@@ -23,6 +23,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <memory>
 #include <ostream>
 #include <string_view>
@@ -46,6 +47,7 @@
 #include "exprs/aggregate/aggregate_function_state_union.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "util/defer_op.h"
 
 static constexpr int64_t BE_VERSION_THAT_SUPPORT_NULLABLE_CHECK = 8;
 
@@ -164,7 +166,7 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
     } else if (_fn.binary_type == TFunctionBinaryType::PYTHON_UDF) {
         if (config::enable_python_udf_support) {
             _function = AggregatePythonUDAF::create(_fn, argument_types, _data_type);
-            RETURN_IF_ERROR(static_cast<AggregatePythonUDAF*>(_function.get())->open());
+            RETURN_IF_ERROR(static_cast<AggregatePythonUDAF*>(_function.get())->open(state));
             LOG(INFO) << fmt::format(
                     "Created Python UDAF: {}, runtime_version: {}, function_code: {}",
                     _fn.name.function_name, _fn.runtime_version, _fn.function_code);
@@ -264,8 +266,6 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
-                     .enable_aggregate_function_null_v2 =
-                             state->enable_aggregate_function_null_v2(),
                      .new_version_percentile =
                              state->query_options().__isset.new_version_percentile &&
                              state->query_options().new_version_percentile,
@@ -276,8 +276,6 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
-                     .enable_aggregate_function_null_v2 =
-                             state->enable_aggregate_function_null_v2(),
                      .new_version_percentile =
                              state->query_options().__isset.new_version_percentile &&
                              state->query_options().new_version_percentile,
@@ -288,6 +286,15 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
         return Status::InternalError("Agg Function {} is not implemented", _fn.signature);
     }
 
+    // Old coordinators can request String nullable states; old variadic producers always
+    // use String even when their unary-V2 option is enabled. Adapt only the wire codec,
+    // never the execution algorithm. Version 21 has a single native-column contract.
+    const auto& options = state->query_options();
+    _function = make_nullable_wire_compatible_function(
+            std::move(_function), state->be_exec_version(),
+            options.__isset.enable_aggregate_function_null_v2 &&
+                    options.enable_aggregate_function_null_v2);
+
     if (!_sort_description.empty()) {
         _function = transform_to_sort_agg_function(_function, _argument_types_with_sort,
                                                    _sort_description, state);
@@ -295,6 +302,11 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
 
     if (_fn.name.function_name == "ai_agg") {
         _function->set_query_context(state->get_query_ctx());
+        // Keep the shared request executor when profiling is off, without collecting usage.
+        _function->set_ai_statistics(
+                state->enable_profile()
+                        ? state->get_query_ctx()->get_ai_statistics(state->fragment_id())
+                        : nullptr);
     }
 
     // Foreachv2, like foreachv1, does not check the return type,
@@ -350,6 +362,29 @@ Status AggFnEvaluator::streaming_agg_serialize_to_column(Block* block, MutableCo
     RETURN_IF_ERROR(_calc_argument_columns(block));
     _function->check_input_columns_type(_agg_columns.data());
     _function->streaming_agg_serialize_to_column(_agg_columns.data(), dst, num_rows, arena);
+    return Status::OK();
+}
+
+Status AggFnEvaluator::streaming_agg_serialize_runs(Block* block, const IColumn::Selector& starts,
+                                                    IColumn& dst) {
+    RETURN_IF_ERROR(_calc_argument_columns(block));
+    _function->check_input_columns_type(_agg_columns.data());
+    const bool has_null = std::ranges::any_of(
+            _agg_columns, [](const IColumn* column) { return column->has_null(); });
+    Arena arena;
+    // Keep one state live when the hash table already bypasses insertion for memory pressure.
+    auto* place = arena.aligned_alloc(_function->size_of_data(), _function->align_of_data());
+    _function->create(place);
+    Defer destroy([&] { _function->destroy(place); });
+    for (size_t run = 0; run < starts.size(); ++run) {
+        if (run != 0) {
+            _function->reset(place);
+        }
+        const size_t end = run + 1 == starts.size() ? block->rows() : starts[run + 1];
+        _function->add_batch_range(starts[run], end - 1, place, _agg_columns.data(), arena,
+                                   has_null);
+        _function->serialize_without_key_to_column(place, dst);
+    }
     return Status::OK();
 }
 
@@ -494,6 +529,16 @@ bool AggFnEvaluator::is_blockable() const {
     return _function->is_blockable() ||
            std::any_of(_input_exprs_ctxs.begin(), _input_exprs_ctxs.end(),
                        [](VExprContextSPtr ctx) { return ctx->root()->is_blockable(); });
+}
+
+bool AggFnEvaluator::is_simple_count() const {
+    // The inline count path never evaluates the arguments, so it is only valid when
+    // skipping the evaluation cannot change the result, e.g. COUNT(assert_true(...)).
+    return _function->is_simple_count() &&
+           std::all_of(_input_exprs_ctxs.begin(), _input_exprs_ctxs.end(),
+                       [](const VExprContextSPtr& ctx) {
+                           return ctx->root()->is_slot_ref() || ctx->root()->is_literal();
+                       });
 }
 
 } // namespace doris

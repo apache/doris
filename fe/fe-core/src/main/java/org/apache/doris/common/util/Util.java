@@ -23,6 +23,7 @@ import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.foundation.format.FileCompression;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileFormatType;
@@ -401,7 +402,10 @@ public class Util {
     @NotNull
     public static TFileFormatType getFileFormatTypeFromPath(String path) {
         String lowerCasePath = path.toLowerCase();
-        if (lowerCasePath.contains(".parquet") || lowerCasePath.contains(".parq")) {
+        // A final Avro suffix takes precedence over directories and earlier suffixes.
+        if (lowerCasePath.endsWith(".avro")) {
+            return TFileFormatType.FORMAT_AVRO;
+        } else if (lowerCasePath.contains(".parquet") || lowerCasePath.contains(".parq")) {
             return TFileFormatType.FORMAT_PARQUET;
         } else if (lowerCasePath.contains(".orc")) {
             return TFileFormatType.FORMAT_ORC;
@@ -418,6 +422,8 @@ public class Util {
             return TFileFormatType.FORMAT_PARQUET;
         } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_ORC)) {
             return TFileFormatType.FORMAT_ORC;
+        } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_AVRO)) {
+            return TFileFormatType.FORMAT_AVRO;
         } else if (lowerFileFormat.equals(FileFormatConstants.FORMAT_JSON)) {
             return TFileFormatType.FORMAT_JSON;
             // csv/csv_with_name/csv_with_names_and_types treat as csv format
@@ -444,26 +450,7 @@ public class Util {
 
     @NotNull
     public static TFileCompressType inferFileCompressTypeByPath(String path) {
-        String lowerCasePath = path.toLowerCase();
-        if (lowerCasePath.endsWith(".gz")) {
-            return TFileCompressType.GZ;
-        } else if (lowerCasePath.endsWith(".bz2")) {
-            return TFileCompressType.BZ2;
-        } else if (lowerCasePath.endsWith(".lz4")) {
-            return TFileCompressType.LZ4FRAME;
-        } else if (lowerCasePath.endsWith(".lzo")) {
-            return TFileCompressType.LZOP;
-        } else if (lowerCasePath.endsWith(".lzo_deflate")) {
-            return TFileCompressType.LZO;
-        } else if (lowerCasePath.endsWith(".deflate")) {
-            return TFileCompressType.DEFLATE;
-        } else if (lowerCasePath.endsWith(".snappy")) {
-            return TFileCompressType.SNAPPYBLOCK;
-        } else if (lowerCasePath.endsWith(".zst") || lowerCasePath.endsWith(".zstd")) {
-            return TFileCompressType.ZSTD;
-        } else {
-            return TFileCompressType.PLAIN;
-        }
+        return TFileCompressType.valueOf(FileCompression.fromPath(path).name());
     }
 
     public static TFileCompressType getFileCompressType(String compressType) throws AnalysisException {

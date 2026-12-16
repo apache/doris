@@ -21,14 +21,17 @@
 #include <absl/strings/str_split.h>
 
 #include <ranges>
-#include <unordered_set>
 #include <utility>
 
 #include "agent/be_exec_version_manager.h"
 #include "common/cast_set.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_struct.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/materialized_reader_util.h"
 #include "load/group_commit/wal/wal_file_reader.h"
@@ -70,6 +73,7 @@ protected:
 
 ColumnDefinition build_wal_column_definition(const PColumnMeta& meta, int32_t local_id) {
     ColumnDefinition field;
+    field.identifier = Field::create_field<TYPE_INT>(local_id);
     field.local_id = local_id;
     field.name = meta.name();
     field.type = make_nullable(DataTypeFactory::instance().create_data_type(meta));
@@ -78,6 +82,48 @@ ColumnDefinition build_wal_column_definition(const PColumnMeta& meta, int32_t lo
         field.children.push_back(build_wal_column_definition(meta.children(child_idx), child_idx));
     }
     return field;
+}
+
+std::vector<ColumnDefinition> build_wal_schema_children(const DataTypePtr& type) {
+    std::vector<ColumnDefinition> children;
+    if (type == nullptr) {
+        return children;
+    }
+    const auto nested_type = remove_nullable(type);
+    auto make_child = [](std::string name, DataTypePtr child_type, int32_t local_id) {
+        ColumnDefinition child;
+        child.identifier = Field::create_field<TYPE_INT>(local_id);
+        child.local_id = local_id;
+        child.name = std::move(name);
+        child.type = std::move(child_type);
+        child.children = build_wal_schema_children(child.type);
+        return child;
+    };
+    switch (nested_type->get_primitive_type()) {
+    case TYPE_ARRAY: {
+        const auto* array_type = assert_cast<const DataTypeArray*>(nested_type.get());
+        children.push_back(make_child("element", array_type->get_nested_type(), 0));
+        break;
+    }
+    case TYPE_MAP: {
+        const auto* map_type = assert_cast<const DataTypeMap*>(nested_type.get());
+        children.push_back(make_child("key", map_type->get_key_type(), 0));
+        children.push_back(make_child("value", map_type->get_value_type(), 1));
+        break;
+    }
+    case TYPE_STRUCT: {
+        const auto* struct_type = assert_cast<const DataTypeStruct*>(nested_type.get());
+        children.reserve(struct_type->get_elements().size());
+        for (size_t idx = 0; idx < struct_type->get_elements().size(); ++idx) {
+            children.push_back(make_child(struct_type->get_element_name(idx),
+                                          struct_type->get_element(idx), cast_set<int32_t>(idx)));
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return children;
 }
 
 } // namespace
@@ -89,14 +135,12 @@ Status parse_wal_column_ids(const std::string& encoded, std::vector<int32_t>* co
         return Status::Corruption("WAL header contains no column ids");
     }
 
-    std::unordered_set<int32_t> seen;
+    // Schema change appends shadow columns with the original column ids. Preserve all physical
+    // positions: the field-id mapper selects the first (base) column, like the legacy WAL reader.
     for (const absl::string_view token : absl::StrSplit(encoded, ',')) {
         int32_t column_id = 0;
         if (token.empty() || !absl::SimpleAtoi(token, &column_id)) {
             return Status::Corruption("invalid WAL column id '{}'", std::string(token));
-        }
-        if (!seen.emplace(column_id).second) {
-            return Status::Corruption("duplicate WAL column id {}", column_id);
         }
         column_ids->push_back(column_id);
     }
@@ -195,8 +239,11 @@ Status WalReader::get_block(Block* file_block, size_t* rows, bool* eof) {
         return Status::Corruption("WAL block has {} columns but header declares {}",
                                   source_block.columns(), _column_ids.size());
     }
+    // Empty projections still contribute every WAL row. Capture the count before materialization
+    // moves source columns into the output block and can leave the source with no owned columns.
+    const size_t source_rows = source_block.rows();
     RETURN_IF_ERROR(_materialize_requested_columns(&source_block, file_block));
-    *rows = file_block->rows();
+    *rows = source_rows;
     _record_scan_rows(cast_set<int64_t>(*rows));
     RETURN_IF_ERROR(
             apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows));
@@ -226,6 +273,7 @@ Status WalReader::_ensure_schema_loaded() const {
     if (status.is<ErrorCode::END_OF_FILE>()) {
         // An empty WAL still has a complete unique-id header. Use only matching projected types;
         // there is no data block from which unprojected physical types could be inferred.
+        _reader_eof = true;
         return _init_schema_from_block(nullptr);
     }
     RETURN_IF_ERROR(status);
@@ -270,6 +318,9 @@ Status WalReader::_init_schema_from_block(const PBlock* pblock) const {
             }
             field.name = projected->name;
             field.type = projected->type;
+            // Reconstruct the full nested schema shape from the projected type (not its possibly
+            // pruned children) so complex-column validation and child-id mapping succeed before EOF.
+            field.children = build_wal_schema_children(projected->type);
         }
         _file_schema.push_back(std::move(field));
     }

@@ -176,10 +176,6 @@ public:
     *         for this column type
     * eg: erase(3, 2) means remove the idx 3 and 4 elements (0-based)
     */
-    virtual void erase(size_t start, size_t length) {
-        throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
-                               "Method erase is not supported for " + get_name());
-    }
 
     /// cut or expand inplace. `this` would be moved, only the return value is avaliable.
     virtual Ptr shrink(size_t length) const final {
@@ -237,12 +233,6 @@ public:
     virtual void insert_data(const char* pos, size_t length) {
         throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
                                "Method insert_data is not supported for " + get_name());
-    }
-
-    virtual void insert_many_fix_len_data(const char* pos, size_t num) {
-        throw doris::Exception(
-                ErrorCode::NOT_IMPLEMENTED_ERROR,
-                "Method insert_many_fix_len_data is not supported for " + get_name());
     }
 
     // todo(zeno) Use dict_args temp object to cover all arguments
@@ -501,6 +491,16 @@ public:
                                   int direction, std::vector<uint8_t>& cmp_res,
                                   uint8_t* __restrict filter) const;
 
+    /**
+     * Sets flags[i] to 0 where row i differs from row i - 1.
+     * @param null_map null map of the outer nullable column, nullptr if none.
+     */
+    virtual void update_equal_flags(EqualFlags& flags,
+                                    const uint8_t* __restrict null_map = nullptr) const {
+        throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
+                               "update_equal_flags for " + get_name());
+    }
+
     /** Returns a permutation that sorts elements of this column,
       *  i.e. perm[i]-th element of source column should be i-th element of sorted column.
       * reverse - true: descending order, false: ascending order.
@@ -641,7 +641,7 @@ public:
     // true if column has null element [begin, end)
     virtual bool has_null(size_t begin, size_t end) const { return false; }
 
-    virtual bool is_exclusive() const { return use_count() == 1; }
+    virtual bool is_exclusive() const { return is_exclusive_self(); }
 
     /// Clear data of column, just like vector clear
     virtual void clear() = 0;
@@ -899,11 +899,18 @@ bool is_column_const(const IColumn& column);
 bool is_column_nullable(const IColumn& column);
 } // namespace doris
 
-// Wrap `ColumnPtr` because `ColumnPtr` can't be used in forward declaration.
+// Hold a constant expression's single-row result column. For example, both a one-row Int64
+// column and ColumnConst(Int64, N) store the same Int64 row here; broadcast wraps it again.
+// This class also allows forward declarations where the ColumnPtr alias cannot be used.
 namespace doris {
-struct ColumnPtrWrapper {
-    ColumnPtr column_ptr;
+class ConstantExprResult {
+public:
+    explicit ConstantExprResult(ColumnPtr column);
 
-    ColumnPtrWrapper(ColumnPtr col) : column_ptr(std::move(col)) {}
+    const IColumn& column() const { return *_column_ptr; }
+    const ColumnPtr& column_ptr() const { return _column_ptr; }
+
+private:
+    ColumnPtr _column_ptr;
 };
 } // namespace doris

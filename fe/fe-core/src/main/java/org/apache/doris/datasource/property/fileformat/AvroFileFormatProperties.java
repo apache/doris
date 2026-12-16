@@ -20,30 +20,28 @@ package org.apache.doris.datasource.property.fileformat;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.thrift.TFileAttributes;
 import org.apache.doris.thrift.TFileFormatType;
-import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TResultFileSinkOptions;
 
 import java.util.Map;
 
+/** Read properties for Avro object container files; compression comes from their embedded metadata. */
 public class AvroFileFormatProperties extends FileFormatProperties {
     public AvroFileFormatProperties() {
-        super(TFileFormatType.FORMAT_AVRO, FileFormatProperties.FORMAT_AVRO);
+        super(TFileFormatType.FORMAT_AVRO, FORMAT_AVRO);
     }
 
     @Override
-    public void analyzeFileFormatProperties(Map<String, String> formatProperties, boolean isRemoveOriginProperty)
-            throws AnalysisException {
-    }
-
-    @Override
-    public void fullTResultFileSinkOptions(TResultFileSinkOptions sinkOptions) {
+    public void analyzeFileFormatProperties(Map<String, String> properties, boolean remove) {
     }
 
     @Override
     public TFileAttributes toTFileAttributes() {
-        TFileAttributes fileAttributes = new TFileAttributes();
-        TFileTextScanRangeParams fileTextScanRangeParams = new TFileTextScanRangeParams();
-        fileAttributes.setTextParams(fileTextScanRangeParams);
-        return fileAttributes;
+        return new TFileAttributes();
+    }
+
+    @Override
+    public void fullTResultFileSinkOptions(TResultFileSinkOptions options) {
+        // OUTFILE shares the read-format factory; accepting an input format must not admit a writer.
+        throw new AnalysisException("Avro output is not supported");
     }
 }

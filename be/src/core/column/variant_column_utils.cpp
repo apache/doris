@@ -17,10 +17,16 @@
 
 #include "core/column/variant_column_utils.h"
 
+#include "common/exception.h"
 #include "core/column/column_string.h"
 #include "util/jsonb_document.h"
 
 namespace doris {
+
+void throw_incompatible_variant_layout() {
+    throw Exception(ErrorCode::INTERNAL_ERROR,
+                    "Cannot append columns of different physical types into a Variant V2 column");
+}
 
 size_t find_variant_sparse_path_lower_bound(StringRef path, const ColumnString& sparse_paths,
                                             size_t start, size_t end) {
@@ -33,6 +39,15 @@ size_t find_variant_sparse_path_lower_bound(StringRef path, const ColumnString& 
         }
     }
     return start;
+}
+
+bool is_variant_sparse_row_sorted(const ColumnString& sparse_paths, size_t start, size_t end) {
+    for (size_t i = start + 1; i < end; ++i) {
+        if (sparse_paths.get_data_at(i) < sparse_paths.get_data_at(i - 1)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool is_variant_jsonb_value_semantically_empty(const JsonbValue* value) {

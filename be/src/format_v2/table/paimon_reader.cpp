@@ -31,7 +31,6 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
-#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -39,67 +38,16 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "exprs/vexpr_context.h"
 #include "format/table/deletion_vector_reader.h"
-#include "format/table/paimon_reader.h"
+#include "format/table/paimon_deletion_vector.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/jni/paimon_jni_reader.h"
+#include "format_v2/table/paimon_rust_table_reader.h"
 #include "format_v2/table/schema_history_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "util/string_util.h"
 
 namespace doris::format::paimon {
 namespace {
-
-DataTypePtr nullable_like_original(const DataTypePtr& original, DataTypePtr nested) {
-    return original != nullptr && original->is_nullable() ? make_nullable(nested) : nested;
-}
-
-// Unannotated INT96 cannot distinguish Paimon TIMESTAMP from TIMESTAMP_LTZ. Apply the
-// table schema's instant marker to each timestamp leaf, then rebuild its containers so the
-// parent type agrees with the children. Preserve precision and the original nullability.
-Status apply_paimon_timestamp_semantics(format::ColumnDefinition* column) {
-    DORIS_CHECK(column != nullptr);
-    DORIS_CHECK(column->type != nullptr);
-    const auto primitive = remove_nullable(column->type)->get_primitive_type();
-    // Validate before changing children: silently skipping a malformed parent leaves stale types.
-    if ((primitive == TYPE_ARRAY && column->children.size() != 1) ||
-        (primitive == TYPE_MAP && column->children.size() != 2)) {
-        return Status::InvalidArgument("Invalid Paimon {} column '{}': {} children",
-                                       column->type->get_name(), column->name,
-                                       column->children.size());
-    }
-    if (column->timestamp_is_adjusted_to_utc.has_value() &&
-        (primitive == TYPE_DATETIMEV2 || primitive == TYPE_TIMESTAMPTZ)) {
-        const auto target =
-                *column->timestamp_is_adjusted_to_utc ? TYPE_TIMESTAMPTZ : TYPE_DATETIMEV2;
-        column->type = DataTypeFactory::instance().create_data_type(
-                target, column->type->is_nullable(), 0, column->type->get_scale());
-        return Status::OK();
-    }
-
-    std::vector<DataTypePtr> child_types;
-    child_types.reserve(column->children.size());
-    for (auto& child : column->children) {
-        RETURN_IF_ERROR(apply_paimon_timestamp_semantics(&child));
-        child_types.push_back(child.type);
-    }
-    if (primitive == TYPE_ARRAY) {
-        column->type = nullable_like_original(column->type,
-                                              std::make_shared<DataTypeArray>(child_types.front()));
-    } else if (primitive == TYPE_MAP) {
-        column->type = nullable_like_original(
-                column->type, std::make_shared<DataTypeMap>(make_nullable(child_types[0]),
-                                                            make_nullable(child_types[1])));
-    } else if (primitive == TYPE_STRUCT) {
-        Strings child_names;
-        child_names.reserve(column->children.size());
-        for (const auto& child : column->children) {
-            child_names.push_back(child.name);
-        }
-        column->type = nullable_like_original(
-                column->type, std::make_shared<DataTypeStruct>(child_types, child_names));
-    }
-    return Status::OK();
-}
 
 ColumnDefinition* find_file_column(const ColumnDefinition& table_column,
                                    std::vector<ColumnDefinition>* file_schema,
@@ -257,7 +205,7 @@ Status PaimonReader::prepare_split(const format::SplitReadOptions& options) {
             _original_file_path = paimon_params.original_file_path;
         }
     }
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     if (current_split_pruned()) {
@@ -287,8 +235,10 @@ Status PaimonReader::annotate_file_schema(std::vector<format::ColumnDefinition>*
                                                                   file_schema));
     }
     if (_format == format::FileFormat::PARQUET) {
+        // Unannotated INT96 cannot distinguish Paimon TIMESTAMP from TIMESTAMP_LTZ; the markers
+        // copied from the split's history schema decide.
         for (auto& column : *file_schema) {
-            RETURN_IF_ERROR(apply_paimon_timestamp_semantics(&column));
+            RETURN_IF_ERROR(format::apply_file_timestamp_semantics(&column));
         }
         const bool projects_variant =
                 std::ranges::any_of(_projected_columns, contains_variant_type);
@@ -302,7 +252,7 @@ Status PaimonReader::annotate_file_schema(std::vector<format::ColumnDefinition>*
 
 Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_request) {
     DORIS_CHECK(file_request != nullptr);
-    RETURN_IF_ERROR(format::TableReader::customize_file_scan_request(file_request));
+    RETURN_IF_ERROR(format::NativeTableReader::customize_file_scan_request(file_request));
     if (_need_metadata_columns()) {
         if (_original_file_path.empty()) {
             return Status::InvalidArgument(
@@ -315,7 +265,7 @@ Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_r
     return Status::OK();
 }
 
-Status PaimonReader::materialize_virtual_columns(Block* table_block) {
+Status PaimonReader::fill_virtual_columns(Block* table_block) {
     DORIS_CHECK(table_block != nullptr);
     for (size_t column_idx = 0; column_idx < _data_reader.column_mapper->mappings().size();
          ++column_idx) {
@@ -415,13 +365,12 @@ Status PaimonReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_d
         return Status::OK();
     }
     const auto& deletion_file = table_desc.deletion_file;
-    size_t bytes_read = 0;
-    RETURN_IF_ERROR(validate_paimon_deletion_vector_descriptor(deletion_file, bytes_read));
+    RETURN_IF_ERROR(validate_paimon_deletion_vector_descriptor(deletion_file));
 
     desc->key = build_paimon_deletion_vector_cache_key(deletion_file);
     desc->path = deletion_file.path;
     desc->start_offset = deletion_file.offset;
-    desc->size = static_cast<int64_t>(bytes_read);
+    desc->size = deletion_file.length;
     desc->file_size = -1;
     desc->format = DeleteFileDesc::Format::PAIMON;
     *has_delete_file = true;
@@ -429,7 +378,7 @@ Status PaimonReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_d
 }
 
 Status PaimonHybridReader::init(format::TableReadOptions&& options) {
-    return format::TableReader::init(std::move(options));
+    return format::TableReaderRuntime::init(std::move(options));
 }
 
 Status PaimonHybridReader::prepare_split(const format::SplitReadOptions& options) {
@@ -437,19 +386,32 @@ Status PaimonHybridReader::prepare_split(const format::SplitReadOptions& options
     // timer around the first native or JNI child and double-count that initialization.
     RETURN_IF_ERROR(_ensure_current_split_reader(options));
     DORIS_CHECK(_current_split_reader != nullptr);
-    if (!_is_jni_split(options.current_range)) {
-        auto native_options = options;
-        // Legacy FE plans wrap native files in FORMAT_JNI; normalize the child contract so the
-        // physical reader does not overwrite its recovered Parquet/ORC format with that wrapper.
-        RETURN_IF_ERROR(
-                _to_file_format(options.current_range, &native_options.current_split_format));
-        return _current_split_reader->prepare_split(native_options);
+    // Rust splits (like JNI splits) stay on the serialized DataSplit path. They must not go
+    // through the native format normalization below: FE sets paimon_params.file_format on
+    // serialized splits too, so FORMAT_JNI would be rewritten to PARQUET and dispatched to the
+    // native child.
+    if (_is_jni_split(options.current_range) || _is_rust_split(options.current_range)) {
+        return _current_split_reader->prepare_split(options);
     }
-    return _current_split_reader->prepare_split(options);
+    auto native_options = options;
+    // Legacy FE plans wrap native files in FORMAT_JNI; normalize the child contract so the
+    // physical reader does not overwrite its recovered Parquet/ORC format with that wrapper.
+    RETURN_IF_ERROR(_to_file_format(options.current_range, &native_options.current_split_format));
+    return _current_split_reader->prepare_split(native_options);
 }
 
-Status PaimonHybridReader::refresh_conjuncts(VExprContextSPtrs conjuncts) {
-    RETURN_IF_ERROR(format::TableReader::refresh_conjuncts(std::move(conjuncts)));
+Result<ScanSplitPlan> PaimonHybridReader::build_physical_splits(const FileScanSplit& source_split) {
+    DORIS_CHECK(_current_split_reader != nullptr);
+    return _current_split_reader->build_physical_splits(source_split);
+}
+
+Status PaimonHybridReader::refresh_conjuncts(
+        VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
+        bool all_runtime_filters_applied,
+        std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
+    RETURN_IF_ERROR(format::TableReaderRuntime::refresh_conjuncts(
+            std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
+            predicate_snapshot));
     if (_current_split_reader == nullptr) {
         return Status::OK();
     }
@@ -457,7 +419,9 @@ Status PaimonHybridReader::refresh_conjuncts(VExprContextSPtrs conjuncts) {
     RETURN_IF_ERROR(_clone_conjuncts(&child_conjuncts));
     // The hybrid wrapper owns no physical reader; forward a clone so the active child, rather than
     // only the wrapper snapshot, observes late predicates for the remainder of this split.
-    return _current_split_reader->refresh_conjuncts(std::move(child_conjuncts));
+    return _current_split_reader->refresh_conjuncts(
+            std::move(child_conjuncts), condition_cache_digest, all_runtime_filters_applied,
+            std::move(predicate_snapshot));
 }
 
 Status PaimonHybridReader::get_block(Block* block, bool* eos) {
@@ -470,9 +434,9 @@ bool PaimonHybridReader::current_split_pruned() const {
     return _current_split_reader->current_split_pruned();
 }
 
-bool PaimonHybridReader::current_split_uses_metadata_count() const {
+bool PaimonHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status PaimonHybridReader::abort_split() {
@@ -491,29 +455,54 @@ Status PaimonHybridReader::close() {
             close_status = std::move(status);
         }
     }
+    if (_rust_reader != nullptr) {
+        auto status = _rust_reader->close();
+        if (!status.ok() && close_status.ok()) {
+            close_status = std::move(status);
+        }
+    }
     _current_split_reader = nullptr;
     return close_status;
 }
 
 void PaimonHybridReader::set_batch_size(size_t batch_size) {
-    format::TableReader::set_batch_size(batch_size);
+    format::TableReaderRuntime::set_batch_size(batch_size);
     if (_native_reader != nullptr) {
         _native_reader->set_batch_size(_batch_size);
     }
     if (_jni_reader != nullptr) {
         _jni_reader->set_batch_size(_batch_size);
     }
+    if (_rust_reader != nullptr) {
+        _rust_reader->set_batch_size(_batch_size);
+    }
 }
 
 int64_t PaimonHybridReader::condition_cache_hit_count() const {
-    // Both children survive split switches, so the wrapper must publish their cumulative totals;
+    // Child readers survive split switches, so the wrapper must publish their cumulative totals;
     // returning only the active child would make FileScannerV2's monotonic delta go backwards.
     return (_native_reader == nullptr ? 0 : _native_reader->condition_cache_hit_count()) +
-           (_jni_reader == nullptr ? 0 : _jni_reader->condition_cache_hit_count());
+           (_jni_reader == nullptr ? 0 : _jni_reader->condition_cache_hit_count()) +
+           (_rust_reader == nullptr ? 0 : _rust_reader->condition_cache_hit_count());
 }
 
 Status PaimonHybridReader::_ensure_current_split_reader(const format::SplitReadOptions& options) {
-    if (_is_jni_split(options.current_range)) {
+    if (_is_rust_split(options.current_range)) {
+        DCHECK(options.current_split_format == format::FileFormat::JNI);
+        if (_rust_reader == nullptr) {
+#ifdef BE_TEST
+            if (_test_rust_reader_factory) {
+                _rust_reader = _test_rust_reader_factory();
+            } else {
+                _rust_reader = std::make_unique<format::paimon::PaimonRustTableReader>();
+            }
+#else
+            _rust_reader = std::make_unique<format::paimon::PaimonRustTableReader>();
+#endif
+            RETURN_IF_ERROR(_init_child_reader(_rust_reader.get(), format::FileFormat::JNI));
+        }
+        _current_split_reader = _rust_reader.get();
+    } else if (_is_jni_split(options.current_range)) {
         DCHECK(options.current_split_format == format::FileFormat::JNI);
         if (_jni_reader == nullptr) {
 #ifdef BE_TEST
@@ -554,7 +543,7 @@ Status PaimonHybridReader::_ensure_current_split_reader(const format::SplitReadO
     return Status::OK();
 }
 
-Status PaimonHybridReader::_init_child_reader(format::TableReader* reader,
+Status PaimonHybridReader::_init_child_reader(format::ITableReader* reader,
                                               format::FileFormat file_format) {
     DORIS_CHECK(reader != nullptr);
     VExprContextSPtrs conjuncts;
@@ -567,9 +556,11 @@ Status PaimonHybridReader::_init_child_reader(format::TableReader* reader,
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _scanner_profile,
+            .file_reader_services = _file_reader_services,
             .push_down_agg_type = _push_down_agg_type,
             .push_down_count_columns = _push_down_count_columns,
             .condition_cache_digest = _condition_cache_digest,
+            .predicate_snapshot = _predicate_snapshot,
     }));
     // Zero means no adaptive prediction has been produced yet. Preserve the child's normal
     // runtime default until FileScannerV2 supplies the first positive prediction.
@@ -598,6 +589,15 @@ bool PaimonHybridReader::_is_jni_split(const TFileRangeDesc& range) {
     const auto& params = range.table_format_params.paimon_params;
     return params.__isset.paimon_split &&
            (!params.__isset.reader_type || params.reader_type == TPaimonReaderType::PAIMON_JNI);
+}
+
+bool PaimonHybridReader::_is_rust_split(const TFileRangeDesc& range) {
+    if (!range.__isset.table_format_params || !range.table_format_params.__isset.paimon_params) {
+        return false;
+    }
+    const auto& params = range.table_format_params.paimon_params;
+    return params.__isset.paimon_split && params.__isset.reader_type &&
+           params.reader_type == TPaimonReaderType::PAIMON_RUST;
 }
 
 Status PaimonHybridReader::_to_file_format(const TFileRangeDesc& range,

@@ -24,8 +24,10 @@ suite("test_mc_write_catalog_block_bytes", "p2,external") {
 
     String ak = context.config.otherConfigs.get("ak")
     String sk = context.config.otherConfigs.get("sk")
-    String endpoint = "http://service.cn-beijing-vpc.maxcompute.aliyun-inc.com/api"
-    String defaultProject = "mc_doris_test_write"
+    String endpoint = context.config.otherConfigs.get("mcEndpoint")
+    assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
+            "Configure mcEndpoint before enabling MaxCompute suites")
+    String defaultProject = context.config.otherConfigs.get("mcWriteProject") ?: "mc_doris_test_write"
     String uuid = UUID.randomUUID().toString().replace("-", "").substring(0, 8)
 
     int rowCount = 128
@@ -123,7 +125,7 @@ suite("test_mc_write_catalog_block_bytes", "p2,external") {
             sql """SWITCH ${catalogName}"""
             sql """DROP DATABASE IF EXISTS ${db}"""
             sql """CREATE DATABASE ${db}"""
-            sql """USE ${db}"""
+            retry(10, 1000) { sql """USE ${db}""" }
             sql """DROP TABLE IF EXISTS ${tb}"""
             sql """
             CREATE TABLE ${tb} (

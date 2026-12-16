@@ -8,6 +8,7 @@
 #include <glog/logging.h>
 
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -250,8 +251,6 @@ namespace ErrorCode {
     E(FULL_NO_SUITABLE_VERSION, -2008, false);               \
     E(FULL_MISS_VERSION, -2009, true);                       \
     E(CUMULATIVE_MEET_DELETE_VERSION, -2010, false);         \
-    E(BINLOG_COMPACTION_INVALID_PARAMETERS, -2011, true);    \
-    E(BINLOG_COMPACTION_NO_SUITABLE_VERSION, -2012, false);  \
     E(META_INVALID_ARGUMENT, -3000, true);                   \
     E(META_OPEN_DB_ERROR, -3001, true);                      \
     E(META_KEY_NOT_FOUND, -3002, false);                     \
@@ -603,14 +602,29 @@ public:
         return true;
     }
 
+    // Check condition(current, incoming) and replace the full status under the same lock.
+    // Unlike update(), this permits replacing an error with another error or OK, e.g.
+    // a successful compaction clears the previous memory-limit error.
+    // The condition must not call methods that lock this AtomicStatus or retain its arguments.
+    bool update_if(const Status& new_status,
+                   const std::function<bool(const Status&, const Status&)>& condition) {
+        std::lock_guard lock(mutex_);
+        if (!condition(error_st_, new_status)) {
+            return false;
+        }
+        error_st_ = new_status;
+        error_code_.store(static_cast<int16_t>(new_status.code()), std::memory_order_release);
+        return true;
+    }
+
     void reset() {
         std::lock_guard l(mutex_);
         error_st_ = Status::OK();
         error_code_ = 0;
     }
 
-    // will copy a new status object to avoid concurrency
-    // This stauts could only be called when ok==false
+    // Return a synchronized snapshot, including OK. If update_if() or reset() can run
+    // concurrently, an earlier ok() check does not guarantee this snapshot's error code.
     Status status() const {
         std::lock_guard l(mutex_);
         return error_st_;

@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -63,6 +64,9 @@ final class IcebergStatementScope {
     /** Separate namespace for mutable tables used by write planning and transaction creation. */
     static final String WRITABLE_TABLE_NAMESPACE = "iceberg.writable-table";
 
+    /** Namespace for the HMS entry a view lookup classifies in an Iceberg HMS catalog. */
+    static final String HMS_VIEW_RELATION_NAMESPACE = "iceberg.hms-view-relation";
+
     /**
      * Namespace for iceberg's per-statement rewritable-delete supply map (a per-statement singleton keyed by
      * catalog id + queryId, with no db/table — it aggregates across all touched data files). Source-prefixed
@@ -72,7 +76,16 @@ final class IcebergStatementScope {
     static final String WRITE_SCHEMA_NAMESPACE = "iceberg.write-schema";
     static final String ACTIVE_WRITE_SCHEMA_NAMESPACE = "iceberg.active-write-schema";
 
+    static final String MANIFEST_READER_NAMESPACE = "iceberg.manifest-reader";
+
+    static final String MANIFEST_READ_BUDGET_NAMESPACE = "iceberg.manifest-read-budget";
+
     private IcebergStatementScope() {}
+
+    /** A frozen read or its live lease proves existence even if REFRESH retires the catalog cache. */
+    static boolean hasReadTable(ConnectorSession session, String dbName, String tableName) {
+        return ConnectorStatementScopes.getIfPresent(session, TABLE_NAMESPACE, dbName, tableName) != null;
+    }
 
     /**
      * Loads and freezes the iceberg {@link Table} for {@code db.tbl} once per statement. The frozen operations
@@ -102,6 +115,72 @@ final class IcebergStatementScope {
         ScopedBorrow borrowed = ConnectorStatementScopes.resolveInStatement(
                 session, TABLE_NAMESPACE, dbName, tableName, () -> new ScopedBorrow(loader.get()));
         return borrowed.table;
+    }
+
+    /** Shared across all Iceberg scans/catalogs in one execution, isolated across reused query scopes. */
+    static Semaphore manifestReadBudget(ConnectorSession session, int concurrency) {
+        if (session == null) {
+            return new Semaphore(concurrency);
+        }
+        return session.getStatementScope().computeIfAbsent(
+                MANIFEST_READ_BUDGET_NAMESPACE + ":" + session.getQueryId(), () -> new Semaphore(concurrency));
+    }
+
+    /** Shares active reads of the frozen table without retaining completed private manifest values. */
+    static IcebergManifestReader manifestReader(ConnectorSession session, String dbName, String tableName,
+            IcebergManifestCache cache, Table table, String queryId) {
+        IcebergManifestReader present = ConnectorStatementScopes.getIfPresent(
+                session, MANIFEST_READER_NAMESPACE, dbName, tableName);
+        if (present != null) {
+            return present;
+        }
+        // Retaining and inspecting the table can touch its FileIO. Keep both outside scope compute locks.
+        AutoCloseable owner = readTableLeaseFactory(session, dbName, tableName).get();
+        IcebergManifestReader candidate;
+        try {
+            candidate = new IcebergManifestReader(cache, table, queryId, owner);
+        } catch (RuntimeException | Error failure) {
+            try {
+                owner.close();
+            } catch (Exception cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+        try {
+            IcebergManifestReader resolved = ConnectorStatementScopes.resolveInStatement(
+                    session, MANIFEST_READER_NAMESPACE, dbName, tableName, () -> candidate);
+            if (resolved != candidate) {
+                candidate.close();
+            }
+            return resolved;
+        } catch (RuntimeException | Error failure) {
+            try {
+                candidate.close();
+            } catch (RuntimeException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+    }
+
+    /** Capture the existing statement owner; each actual callable retains it until its body exits. */
+    static Supplier<AutoCloseable> readTableLeaseFactory(ConnectorSession session, String dbName, String tableName) {
+        if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
+            return () -> () -> { };
+        }
+        Object owner = ConnectorStatementScopes.resolveInStatement(session, TABLE_NAMESPACE, dbName, tableName,
+                () -> {
+                    throw new IllegalStateException("Read table was not resolved: " + dbName + "." + tableName);
+                });
+        if (owner instanceof TrackedTable) {
+            return () -> ((TrackedTable) owner).retainLease()::close;
+        }
+        if (owner instanceof ScopedBorrow) {
+            return () -> ((ScopedBorrow) owner).lease.retainLease()::close;
+        }
+        // A plain table is catalog-owned, with no statement-local FileIO cleanup.
+        return () -> () -> { };
     }
 
     /** Runs a metadata-only load under a bounded lease when no statement scope exists. */
@@ -138,7 +217,7 @@ final class IcebergStatementScope {
                 () -> {
                     TrackedTable loaded = trackedTable(resourceTracker, loader, cleanupFactory, true);
                     try {
-                        IcebergScanPlanning.rejectServerSideScanPlanning(loaded.table(), dbName + "." + tableName);
+                        loaded.table = snapshotReadTable(loaded.table(), dbName, tableName);
                         return loaded;
                     } catch (RuntimeException | Error failure) {
                         try {
@@ -171,7 +250,7 @@ final class IcebergStatementScope {
 
         private ScopedBorrow(IcebergTableCache.TableLease lease) {
             this.lease = lease;
-            this.table = lease.snapshotReadTable();
+            this.table = IcebergSnapshotTableOperations.v4ReadTable(lease.snapshotReadTable());
         }
 
         @Override
@@ -215,16 +294,19 @@ final class IcebergStatementScope {
         private final Runnable tableCleanup;
         private final boolean statementOwned;
         private final AtomicInteger references = new AtomicInteger(1);
+        // Read owners freeze this view before publication; writable owners retain the mutable table.
+        private Table table;
 
         private TrackedTable(IcebergCatalogResourceTracker.TrackedResource<Table> tracked,
                 Runnable tableCleanup, boolean statementOwned) {
             this.tracked = tracked;
+            this.table = tracked.resource();
             this.tableCleanup = tableCleanup;
             this.statementOwned = statementOwned;
         }
 
         Table table() {
-            return tracked.resource();
+            return table;
         }
 
         TrackedTableLease retainLease() {
@@ -285,9 +367,11 @@ final class IcebergStatementScope {
         BaseTable baseTable = (BaseTable) table;
         TableOperations operations = baseTable.operations();
         TableMetadata metadata = operations.current();
-        // Keep IO, encryption and location behavior from the raw table while pinning only metadata.
-        return new BaseTable(new IcebergSnapshotTableOperations(operations, metadata),
-                table.name(), baseTable.reporter());
+        // A shared manifest reader retains this table across scans. Bind V4 provenance here so later
+        // consumers normalize legacy entries using the same resolver that prepared their manifests.
+        return IcebergSnapshotTableOperations.v4ReadTable(new BaseTable(
+                new IcebergSnapshotTableOperations(operations, metadata),
+                table.name(), baseTable.reporter(), baseTable.labels()));
     }
 
     /**

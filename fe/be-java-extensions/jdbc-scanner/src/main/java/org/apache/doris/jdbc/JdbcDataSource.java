@@ -22,8 +22,11 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -60,6 +63,17 @@ public class JdbcDataSource {
     public void putSource(String cacheKey, HikariDataSource ds) {
         sourcesMap.put(cacheKey, ds);
         lastAccessTimeMap.put(cacheKey, System.currentTimeMillis());
+    }
+
+    // Candidates have not been published or borrowed yet. Only an unpublished loser is ours to close.
+    HikariDataSource putSourceIfAbsent(String cacheKey, HikariDataSource candidate) {
+        HikariDataSource cached = sourcesMap.putIfAbsent(cacheKey, candidate);
+        lastAccessTimeMap.put(cacheKey, System.currentTimeMillis());
+        if (cached == null) {
+            return candidate;
+        }
+        candidate.close();
+        return cached;
     }
 
     public Map<String, HikariDataSource> getSourcesMap() {
@@ -101,10 +115,24 @@ public class JdbcDataSource {
                             + ", remaining: " + sourcesMap.size());
                 }
             } catch (Exception e) {
-                LOG.warn("failed to cleanup jdbc data source", e);
+                LOG.warn("failed to cleanup jdbc data source: {}", cleanupErrorStackTrace(e));
             }
         }, cleanupInterval, cleanupInterval, TimeUnit.MILLISECONDS);
         LOG.info("jdbc datasource cleanup task started, interval: " + cleanupInterval + "ms");
+    }
+
+    // Cleanup can fail outside an individual pool, where no credential policy is available.
+    // Keep exception types and locations without rendering driver-supplied messages.
+    static String cleanupErrorStackTrace(Throwable error) {
+        StringBuilder trace = new StringBuilder();
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = error; current != null && visited.add(current); current = current.getCause()) {
+            trace.append(current.getClass().getName()).append('\n');
+            for (StackTraceElement frame : current.getStackTrace()) {
+                trace.append("\tat ").append(frame).append('\n');
+            }
+        }
+        return trace.toString();
     }
 
     private synchronized void startCleanupTask() {

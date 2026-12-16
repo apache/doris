@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergColumnStats;
 import org.apache.doris.thrift.TIcebergCommitData;
@@ -37,11 +38,9 @@ import org.apache.iceberg.MetricsUtil;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
-import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.types.Conversions;
@@ -54,15 +53,14 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -82,6 +80,9 @@ final class IcebergWriterHelper {
 
     private static final Logger LOG = LogManager.getLogger(IcebergWriterHelper.class);
 
+    // An older host FE supplies a Thrift class without the bitmap accessors.
+    private static final boolean HOST_SUPPORTS_PARTITION_NULL_BITMAP =
+            TIcebergCommitData._Fields.findByName("partition_values_is_null") != null;
     private static final String WRITE_FORMAT = "write-format";
     private static final String PARQUET_NAME = "parquet";
     private static final String ORC_NAME = "orc";
@@ -89,16 +90,66 @@ final class IcebergWriterHelper {
     // Local copy (value 3), mirroring the connector's per-class private ICEBERG_ROW_LINEAGE_MIN_VERSION in
     // IcebergConnectorMetadata; the self-contained helper does not import fe-core IcebergUtils.
     private static final int ICEBERG_ROW_LINEAGE_MIN_VERSION = 3;
+    // Iceberg introduced the VARIANT type in format-version 3.
+    private static final int ICEBERG_VARIANT_MIN_VERSION = 3;
 
     private IcebergWriterHelper() {
     }
 
     /**
+     * Checks the format of a table that is to hold VARIANT values Doris writes: VARIANT needs format-version 3,
+     * and Doris writes it only to Parquet data files.
+     */
+    static void validateVariantWriteFormat(int formatVersion, FileFormat fileFormat) {
+        if (formatVersion < ICEBERG_VARIANT_MIN_VERSION) {
+            throw new DorisConnectorException(
+                    "Iceberg VARIANT writes require table format-version 3, but found " + formatVersion);
+        }
+        if (fileFormat != FileFormat.PARQUET) {
+            throw new DorisConnectorException(
+                    "Iceberg VARIANT writes require Parquet data files, but found " + fileFormat);
+        }
+    }
+
+    /** Checks that {@code table} can take the new VARIANT column {@code columnName} that Doris will write. */
+    static void validateVariantColumn(Table table, String columnName) {
+        if (getFormatVersion(table) < ICEBERG_VARIANT_MIN_VERSION) {
+            throw new DorisConnectorException(
+                    "Iceberg VARIANT column " + columnName + " requires table format-version 3");
+        }
+        if (getFileFormat(table) != FileFormat.PARQUET) {
+            throw new DorisConnectorException("Iceberg VARIANT column " + columnName + " requires Parquet data files");
+        }
+    }
+
+    /**
+     * Rejects {@code columnName} as the new name of a top-level column of {@code table} when it is a format-version
+     * 3 row-lineage column name ({@code _row_id}, {@code _last_updated_sequence_number}, in any case). Such a table
+     * reads both as hidden columns, so a column that takes either name makes every later read of the table fail with
+     * a duplicate column. Nested fields and older format versions may use the names, and dropping such a column or
+     * renaming it away stays allowed: that is how a table that already holds one becomes readable again.
+     */
+    static void validateNotRowLineageColumn(Table table, String columnName, String operation) {
+        int formatVersion = getFormatVersion(table);
+        if (formatVersion >= ICEBERG_ROW_LINEAGE_MIN_VERSION
+                && (MetadataColumns.ROW_ID.name().equalsIgnoreCase(columnName)
+                || MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name().equalsIgnoreCase(columnName))) {
+            throw new DorisConnectorException("Cannot " + operation + " Iceberg v" + formatVersion
+                    + " reserved row lineage column: " + columnName);
+        }
+    }
+
+    /**
      * Converts the BE data-file commit fragments into an iceberg {@link WriteResult} of {@link DataFile}s
      * (the INSERT / OVERWRITE / MERGE-data path). A partitioned table requires non-empty partition values per
-     * file; {@code "null"} partition tokens map to a real {@code null}.
+     * file. The commit's NULL bitmap distinguishes SQL NULL from the literal string {@code "null"}.
      */
     static WriteResult convertToWriterResult(Table table, List<TIcebergCommitData> commitDataList, ZoneId zone) {
+        return convertToWriterResult(table, SortOrder.unsorted(), commitDataList, zone);
+    }
+
+    static WriteResult convertToWriterResult(Table table, SortOrder fileSortOrder,
+            List<TIcebergCommitData> commitDataList, ZoneId zone) {
         PartitionSpec spec = table.spec();
         FileFormat fileFormat = getFileFormat(table);
         MetricsConfig metricsConfig = MetricsConfig.forTable(table);
@@ -108,14 +159,19 @@ final class IcebergWriterHelper {
             schema = appendRowLineageFieldsForV3(schema);
         }
         return convertToWriterResult(
-                spec, fileFormat, metricsConfig, schema, table.sortOrder(), commitDataList, zone);
+                spec, fileFormat, metricsConfig, schema, fileSortOrder, commitDataList, zone);
     }
 
     static WriteResult convertToWriterResult(
             IcebergWriteSchemaContext context, List<TIcebergCommitData> commitDataList, ZoneId zone) {
+        return convertToWriterResult(context, SortOrder.unsorted(), commitDataList, zone);
+    }
+
+    static WriteResult convertToWriterResult(IcebergWriteSchemaContext context, SortOrder fileSortOrder,
+            List<TIcebergCommitData> commitDataList, ZoneId zone) {
         return convertToWriterResult(
                 context.getPartitionSpec(), context.getFileFormat(), context.getMetricsConfig(),
-                context.getMergeSchema(), context.getSortOrder(), commitDataList, zone);
+                context.getMergeSchema(), fileSortOrder, commitDataList, zone);
     }
 
     private static WriteResult convertToWriterResult(
@@ -129,16 +185,14 @@ final class IcebergWriterHelper {
             Metrics metrics = buildDataFileMetrics(commitData, schema, metricsConfig, fileFormat);
             Optional<PartitionData> partitionData = Optional.empty();
             if (spec.isPartitioned()) {
-                List<String> partitionValues = commitData.getPartitionValues();
-                if (Objects.isNull(partitionValues) || partitionValues.isEmpty()) {
+                List<String> partitionValues = extractPartitionValues(commitData);
+                if (partitionValues.isEmpty()) {
                     throw new VerifyException("No partition data for partitioned table");
                 }
-                partitionValues = partitionValues.stream().map(s -> s.equals("null") ? null : s)
-                        .collect(Collectors.toList());
                 partitionData = Optional.of(convertToPartitionData(partitionValues, spec, zone));
             }
             DataFile dataFile = genDataFile(fileFormat, location, spec, partitionData, recordCount, fileSize,
-                    metrics, sortOrder);
+                    metrics, sortOrder, commitData.getSplitOffsets());
             dataFiles.add(dataFile);
         }
         return WriteResult.builder()
@@ -148,7 +202,7 @@ final class IcebergWriterHelper {
 
     private static DataFile genDataFile(FileFormat format, String location, PartitionSpec spec,
             Optional<PartitionData> partitionData, long recordCount, long fileSize, Metrics metrics,
-            SortOrder sortOrder) {
+            SortOrder sortOrder, List<Long> splitOffsets) {
         DataFiles.Builder builder = DataFiles.builder(spec)
                 .withPath(location)
                 .withFileSizeInBytes(fileSize)
@@ -156,8 +210,40 @@ final class IcebergWriterHelper {
                 .withMetrics(metrics)
                 .withSortOrder(sortOrder)
                 .withFormat(format);
+        // Older BE fragments omit this optional field; only Parquet data writers report these boundaries.
+        if (format == FileFormat.PARQUET && splitOffsets != null && !splitOffsets.isEmpty()) {
+            builder.withSplitOffsets(splitOffsets);
+        }
         partitionData.ifPresent(builder::withPartition);
         return builder.build();
+    }
+
+    /** Decode commit partition values once for file metadata and conflict detection. */
+    static List<String> extractPartitionValues(TIcebergCommitData commitData) {
+        List<String> values = commitData.getPartitionValues();
+        if (HOST_SUPPORTS_PARTITION_NULL_BITMAP && commitData.isSetPartitionValuesIsNull()) {
+            List<Boolean> isNull = commitData.getPartitionValuesIsNull();
+            // A missing value or a shifted bitmap would commit the file under a different partition.
+            if (values == null || values.size() != isNull.size()) {
+                throw new VerifyException("Partition values and NULL bitmap size mismatch for "
+                        + commitData.getFilePath());
+            }
+            List<String> decoded = new ArrayList<>(values.size());
+            for (int i = 0; i < values.size(); i++) {
+                decoded.add(isNull.get(i) ? null : values.get(i));
+            }
+            return decoded;
+        }
+        if (values != null && !values.isEmpty()) {
+            // Older BEs lose the distinction between SQL NULL and the literal "null" before reporting.
+            return values.stream().map(value -> "null".equals(value) ? null : value)
+                    .collect(Collectors.toList());
+        }
+        if (commitData.getPartitionDataJson() != null && !commitData.getPartitionDataJson().isEmpty()) {
+            // JSON already distinguishes null from "null"; never apply the legacy token conversion to it.
+            return IcebergPartitionUtils.parsePartitionValuesFromJson(commitData.getPartitionDataJson());
+        }
+        return Collections.emptyList();
     }
 
     /**
@@ -170,6 +256,11 @@ final class IcebergWriterHelper {
         PartitionData partitionData = new PartitionData(spec.partitionType());
         Types.StructType partitionType = spec.partitionType();
         List<Types.NestedField> partitionTypeFields = partitionType.fields();
+        if (humanReadableValues.size() != partitionTypeFields.size()) {
+            throw new VerifyException("Partition value count " + humanReadableValues.size()
+                    + " does not match partition spec " + spec.specId() + " field count "
+                    + partitionTypeFields.size());
+        }
 
         for (int i = 0; i < humanReadableValues.size(); i++) {
             String humanReadableValue = humanReadableValues.get(i);
@@ -366,25 +457,11 @@ final class IcebergWriterHelper {
             }
 
             if (spec.isPartitioned()) {
-                PartitionData partitionData;
-                if (commitData.getPartitionValues() != null && !commitData.getPartitionValues().isEmpty()) {
-                    List<String> partitionValues = commitData.getPartitionValues().stream()
-                            .map(s -> s.equals("null") ? null : s)
-                            .collect(Collectors.toList());
-                    partitionData = convertToPartitionData(partitionValues, spec, zone);
-                } else if (commitData.getPartitionDataJson() != null
-                        && !commitData.getPartitionDataJson().isEmpty()) {
-                    List<String> partitionValues = IcebergPartitionUtils.parsePartitionValuesFromJson(
-                            commitData.getPartitionDataJson());
-                    if (!partitionValues.isEmpty()) {
-                        partitionData = convertToPartitionData(partitionValues, spec, zone);
-                    } else {
-                        partitionData = new PartitionData(spec.partitionType());
-                    }
-                } else {
+                List<String> partitionValues = extractPartitionValues(commitData);
+                if (partitionValues.isEmpty()) {
                     throw new VerifyException("No partition data for partitioned table");
                 }
-                deleteBuilder.withPartition(partitionData);
+                deleteBuilder.withPartition(convertToPartitionData(partitionValues, spec, zone));
             }
 
             deleteFiles.add(deleteBuilder.build());
@@ -402,18 +479,7 @@ final class IcebergWriterHelper {
         return toFileFormat(resolveFileFormatName(table, table.properties()));
     }
 
-    /**
-     * PERF-03 cache-aware overload used by the scan path ({@code IcebergScanPlanProvider.getScanNodeProperties}).
-     * Identical resolution to {@link #getFileFormat(Table)}, except the whole-table {@code planFiles()} inference
-     * fallback (fired only when the table sets neither {@code write-format} nor {@code write.format.default}) is
-     * memoized per {@code (id, currentSnapshotId)} through {@code cache}. The two cheap property probes stay
-     * uncached. A {@code null} cache/id (offline tests) or an empty table (no current snapshot) resolves live.
-     */
-    static FileFormat getFileFormat(Table table, TableIdentifier id, IcebergFormatCache cache) {
-        return toFileFormat(resolveFileFormatName(table, table.properties(), id, cache));
-    }
-
-    private static FileFormat toFileFormat(String fileFormatName) {
+    static FileFormat toFileFormat(String fileFormatName) {
         if (fileFormatName.toLowerCase().contains(ORC_NAME)) {
             return FileFormat.ORC;
         } else if (fileFormatName.toLowerCase().contains(PARQUET_NAME)) {
@@ -423,7 +489,7 @@ final class IcebergWriterHelper {
         }
     }
 
-    private static String resolveFileFormatName(Table table, Map<String, String> properties) {
+    static String resolveFileFormatName(Table table, Map<String, String> properties) {
         if (properties.containsKey(WRITE_FORMAT)) {
             return properties.get(WRITE_FORMAT);
         }
@@ -433,69 +499,29 @@ final class IcebergWriterHelper {
         return inferFileFormatFromDataFiles(table);
     }
 
-    /**
-     * PERF-03: like {@link #resolveFileFormatName(Table, Map)} but routes the inference fallback (the heavy
-     * unfiltered {@code planFiles()}) through the cross-query {@code (id, snapshotId)} cache. Only the inference is
-     * cached; the property probes are cheap. A failed inference (the loader throws) is NOT cached, so the next
-     * query retries — for this query it degrades to the parquet default, mirroring the swallow of the live path.
-     */
-    private static String resolveFileFormatName(Table table, Map<String, String> properties,
-            TableIdentifier id, IcebergFormatCache cache) {
-        if (properties.containsKey(WRITE_FORMAT)) {
-            return properties.get(WRITE_FORMAT);
-        }
-        if (properties.containsKey(TableProperties.DEFAULT_FILE_FORMAT)) {
-            return properties.get(TableProperties.DEFAULT_FILE_FORMAT);
-        }
-        Snapshot snapshot = table.currentSnapshot();
-        if (cache == null || id == null || snapshot == null) {
-            return inferFileFormatFromDataFiles(table);
-        }
-        try {
-            return cache.getOrLoad(new IcebergFormatCache.Key(id, snapshot.snapshotId()),
-                    () -> inferFirstDataFileFormat(table));
-        } catch (RuntimeException e) {
-            LOG.warn("Failed to infer file format from data files for table {}, defaulting to {}",
-                    table.name(), PARQUET_NAME, e);
-            return PARQUET_NAME;
-        }
-    }
-
-    /**
-     * The whole-table format inference (the #64134 heavy op): reads the FIRST data file's format from the current
-     * snapshot via an unfiltered {@code planFiles()}. The swallowing wrapper used by the write path and the direct
-     * live path (a failure degrades to parquet). The cache loader instead calls {@link #inferFirstDataFileFormat}
-     * so a transient failure is not memoized.
-     */
+    /** Write-side inference only; data scans obtain the format directly from each data file. */
     private static String inferFileFormatFromDataFiles(Table table) {
         if (table.currentSnapshot() == null) {
             return PARQUET_NAME;
         }
-        try {
-            return inferFirstDataFileFormat(table);
-        } catch (RuntimeException e) {
+        try (CloseableIterable<FileScanTask> files = table.newScan().planFiles()) {
+            Iterator<FileScanTask> it = files.iterator();
+            return it.hasNext() ? it.next().file().format().name().toLowerCase() : PARQUET_NAME;
+        } catch (IOException | RuntimeException e) {
             LOG.warn("Failed to infer file format from data files for table {}, defaulting to {}",
                     table.name(), PARQUET_NAME, e);
             return PARQUET_NAME;
         }
     }
 
-    /**
-     * Raw first-data-file format inference that PROPAGATES failures (unchecked) so the cache loader does not
-     * memoize a transient remote-IO error. The caller guarantees a non-null current snapshot; an empty snapshot
-     * (no data files) yields the deterministic parquet default (cacheable). The try-with-resources
-     * {@code CloseableIterable.close()} checked {@link IOException} is wrapped as {@link UncheckedIOException} so
-     * the method stays unchecked (a {@code Supplier} loader cannot declare checked throws).
-     */
-    private static String inferFirstDataFileFormat(Table table) {
-        try (CloseableIterable<FileScanTask> files = table.newScan().planFiles()) {
-            Iterator<FileScanTask> it = files.iterator();
-            if (it.hasNext()) {
-                return it.next().file().format().name().toLowerCase();
-            }
-            return PARQUET_NAME;
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+    static void validateWriteFormat(Table table) {
+        validateWriteFormat(getFormatVersion(table));
+    }
+
+    static void validateWriteFormat(int formatVersion) {
+        if (formatVersion >= 4) {
+            // V4 uses a read-only adapter; raw SDK writes can lose legacy path provenance on a rewrite.
+            throw new DorisConnectorException("Doris does not support writes to Iceberg format v4 tables");
         }
     }
 
@@ -560,8 +586,9 @@ final class IcebergWriterHelper {
                     .anyMatch(field -> MetricsUtil.metricsMode(writerSchema, metricsConfig, field.fieldId())
                             != MetricsModes.None.get());
         }
+        // A Parquet VARIANT reports the value and null counts of its own field id.
         return TypeUtil.indexById(writerSchema.asStruct()).values().stream()
-                .filter(field -> field.type().isPrimitiveType())
+                .filter(field -> field.type().isPrimitiveType() || field.type().isVariantType())
                 .anyMatch(field -> MetricsUtil.metricsMode(writerSchema, metricsConfig, field.fieldId())
                         != MetricsModes.None.get());
     }

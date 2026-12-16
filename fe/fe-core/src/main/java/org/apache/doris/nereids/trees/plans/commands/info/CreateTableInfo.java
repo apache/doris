@@ -24,7 +24,7 @@ import org.apache.doris.analysis.KeysDesc;
 import org.apache.doris.analysis.PartitionDesc;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.AggregateType;
-import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -75,6 +75,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctio
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VariantField;
 import org.apache.doris.nereids.types.VariantType;
@@ -325,12 +326,12 @@ public class CreateTableInfo {
         return sortOrderFields;
     }
 
-    private boolean isEffectiveRowBinlogEnabled() throws org.apache.doris.common.AnalysisException {
+    private boolean isEffectiveChangelogEnabled() throws org.apache.doris.common.AnalysisException {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(dbName);
-        BinlogConfig binlogConfig = db == null
-                ? BinlogConfig.fromProperties(properties)
-                : db.getBinlogConfigsForCreateTable(properties).second;
-        return binlogConfig.isEnableForStreaming();
+        ChangelogConfig changelogConfig = db == null
+                ? ChangelogConfig.fromProperties(properties)
+                : db.getChangelogConfigForCreateTable(properties);
+        return changelogConfig.isEnable();
     }
 
     public void setRollups(List<RollupDefinition> rollups) {
@@ -385,6 +386,10 @@ public class CreateTableInfo {
         return engineName;
     }
 
+    public void setProperties(Map<String, String> properties) {
+        this.properties = properties;
+    }
+
     public Map<String, String> getProperties() {
         return properties;
     }
@@ -427,7 +432,7 @@ public class CreateTableInfo {
                 ctlName = InternalCatalog.INTERNAL_CATALOG_NAME;
             }
         }
-        resolveTargetCatalog();
+        CatalogIf<?> targetCatalog = resolveTargetCatalog();
 
         // not allow auto bucket with auto list partition
         if (partitionTableInfo != null
@@ -476,23 +481,24 @@ public class CreateTableInfo {
         Preconditions.checkState(!Strings.isNullOrEmpty(ctlName), "catalog name is null or empty");
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName), "database name is null or empty");
 
+        // Only nested VARBINARY needs the connector's opt-in; ordinary DDL must not initialize a connector for it.
+        boolean allowNestedVarbinary = columns.stream().anyMatch(ColumnDefinition::containsNestedVarBinaryType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES);
         //check datatype: datev1, decimalv2
         for (ColumnDefinition columnDef : columns) {
+            columnDef.analyzeType();
             String columnNameUpperCase = columnDef.getName().toUpperCase();
             if (columnNameUpperCase.startsWith("__DORIS_")) {
                 throw new AnalysisException(
                         "Disable to create table column with name start with __DORIS_: " + columnNameUpperCase);
             }
-            if (columnDef.getType().isVarBinaryType()) {
+            // External catalogs validate VARBINARY support in their connectors.
+            if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
-            if (columnDef.getType().isVariantType()) {
-                if (columnNameUpperCase.indexOf('.') != -1) {
-                    throw new AnalysisException(
-                        "Disable to create table of `VARIANT` type column named with a `.` character: "
-                                + columnNameUpperCase);
-                }
-            }
+            columnDef.setAllowNestedVarbinary(allowNestedVarbinary);
             if (columnDef.getType().isDateType() && Config.disable_datev1) {
                 throw new AnalysisException(
                         "Disable to create table with `DATE` type columns, please use `DATEV2`.");
@@ -500,6 +506,12 @@ public class CreateTableInfo {
             if (columnDef.getType().isDecimalV2Type() && Config.disable_decimalv2) {
                 throw new AnalysisException("Disable to create table with `DECIMAL` type columns,"
                         + "please use `DECIMALV3`.");
+            }
+            DataType type = columnDef.getType();
+            if (type instanceof VariantType
+                    && ((VariantType) type).hasDecimal256Template()) {
+                throw new AnalysisException("Decimal256 is not supported in VARIANT templates for column '"
+                        + columnDef.getName() + "'");
             }
         }
         // check duplicated columns
@@ -600,18 +612,12 @@ public class CreateTableInfo {
 
             try {
                 if (Config.random_add_order_by_keys_for_mow && isEnableMergeOnWrite && sortOrderFields.isEmpty()
-                        && !isEffectiveRowBinlogEnabled()
+                        && !isEffectiveChangelogEnabled()
                         && PropertyAnalyzer.analyzeUseLightSchemaChange(new HashMap<>(properties))) {
                     // exclude columns whose data type can not be order key, see {@link ColumnDefinition#validate}
-                    List<ColumnDefinition> orderKeysCandidates = columns.stream().filter(c -> {
-                        DataType type = c.getType();
-                        return !(type.isFloatLikeType() || type.isStringType() || type.isArrayType()
-                                || type.isBitmapType() || type.isHllType() || type.isQuantileStateType()
-                                || type.isJsonType()
-                                || type.isVariantType()
-                                || type.isMapType()
-                                || type.isStructType());
-                    }).collect(Collectors.toList());
+                    List<ColumnDefinition> orderKeysCandidates = columns.stream()
+                            .filter(c -> ColumnDefinition.isEligibleKeyType(c.getType()))
+                            .collect(Collectors.toList());
                     if (orderKeysCandidates.size() > 0) {
                         sortOrderFields = new ArrayList<>();
                         Random random = new Random();
@@ -652,6 +658,72 @@ public class CreateTableInfo {
                 for (int i = keys.size(); i < columns.size(); ++i) {
                     columns.get(i).setAggType(type);
                 }
+            }
+
+            boolean enableRowTtl;
+            String rowTtlCol = properties.get(PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                    + PropertyAnalyzer.PROPERTIES_TTL_COL);
+            try {
+                enableRowTtl = PropertyAnalyzer.analyzeEnableRowTtl(properties, keysType);
+                if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_ROW_TTL)) {
+                    properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_ROW_TTL,
+                            Boolean.toString(enableRowTtl));
+                }
+            } catch (org.apache.doris.common.AnalysisException e) {
+                throw new AnalysisException(e.getMessage(), e.getCause());
+            }
+            if (enableRowTtl) {
+                DataType ttlColumnType = BigIntType.INSTANCE;
+                if (rowTtlCol != null) {
+                    long durationMicros;
+                    try {
+                        durationMicros = PropertyAnalyzer.parseRowTtlDurationMicros(properties.get(
+                                PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "." + PropertyAnalyzer.PROPERTIES_TTL));
+                    } catch (org.apache.doris.common.AnalysisException e) {
+                        throw new AnalysisException(e.getMessage(), e.getCause());
+                    }
+                    properties.put(PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                                    + PropertyAnalyzer.PROPERTIES_TTL,
+                            Long.toString(durationMicros / 1_000_000L));
+                    ColumnDefinition sourceColumn = columnMap.get(rowTtlCol);
+                    if (sourceColumn == null) {
+                        throw new AnalysisException("row ttl column does not exist: " + rowTtlCol);
+                    }
+                    if (sourceColumn.getGeneratedColumnDesc().isPresent()) {
+                        throw new AnalysisException(
+                                "row ttl column does not support generated columns: " + rowTtlCol);
+                    }
+                    if (sourceColumn.isKey()) {
+                        throw new AnalysisException("row ttl column must be a value column: " + rowTtlCol);
+                    }
+                    // TIMESTAMP_NS is date-like, but the BE Row TTL expiration path does not support it.
+                    if (!sourceColumn.getType().isDateLikeType() || sourceColumn.getType().isTimeStampNsType()) {
+                        throw new AnalysisException("row ttl column only supports DATE/DATETIME types: " + rowTtlCol);
+                    }
+                    ttlColumnType = sourceColumn.getType();
+                    String rowTtlTimeZone;
+                    try {
+                        rowTtlTimeZone = PropertyAnalyzer.analyzeRowTtlTimeZone(properties);
+                    } catch (org.apache.doris.common.AnalysisException e) {
+                        throw new AnalysisException(e.getMessage(), e.getCause());
+                    }
+                    String timeZoneProperty = PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
+                            + PropertyAnalyzer.PROPERTIES_TTL_TIME_ZONE;
+                    if (sourceColumn.getType().isTimeStampTzType()) {
+                        if (rowTtlTimeZone == null) {
+                            properties.put(timeZoneProperty, "+00:00");
+                        } else if (!rowTtlTimeZone.equals("+00:00")) {
+                            throw new AnalysisException(
+                                    "TIMESTAMPTZ row ttl column only supports +00:00 time zone");
+                        }
+                    } else if (rowTtlTimeZone == null) {
+                        throw new AnalysisException(timeZoneProperty
+                                + " is required for DATE/DATETIME row ttl columns");
+                    }
+                }
+                AggregateType ttlAggregateType = keysType == KeysType.DUP_KEYS
+                        ? AggregateType.NONE : AggregateType.REPLACE;
+                columns.add(ColumnDefinition.newTtlColumnDefinition(ttlColumnType, ttlAggregateType));
             }
 
             properties = addOlapHiddenColumns(columns, keysType, isEnableMergeOnWrite, properties);
@@ -728,8 +800,13 @@ public class CreateTableInfo {
         orderKeySet.addAll(sortOrderFields.stream().map(SortFieldInfo::getColumnName).collect(Collectors.toSet()));
         // Internal statistics tables need state columns. The internal-query flag can also be set by user SHOWs.
         boolean isSystemGeneratedTable = targetIsInternalCatalog && FeConstants.INTERNAL_DB_NAME.equals(dbName);
+        // Ordinary DDL must not initialize a connector merely to ask about an unused spatial feature.
+        boolean allowNestedSpatialTypes = columns.stream().anyMatch(ColumnDefinition::containsNestedSpatialType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES);
         columns.forEach(c -> c.validate(targetIsInternalCatalog, keysSet, orderKeySet, finalEnableMergeOnWrite,
-                keysType, isSystemGeneratedTable));
+                keysType, isSystemGeneratedTable, allowNestedSpatialTypes));
 
         try {
             invertedIndexFileStorageFormat =
@@ -811,12 +888,10 @@ public class CreateTableInfo {
      * which data source: an explicitly written name is handed to the target catalog, which alone knows whether
      * it is its own ({@link CatalogIf#validateCreateTableEngine}). An omitted clause is always legal.</p>
      *
-     * <p>Only the internal catalog still needs a name downstream — {@code InternalCatalog.createTable}
-     * dispatches on it — so it keeps being padded with {@code olap}. An external target simply carries no
-     * engine name: nothing past analysis reads one (the connector request is built from columns, partitioning,
-     * bucketing and properties), which is why the engine can stop inventing one.</p>
+     * <p>InternalCatalog dispatches on the engine name, defaulting to {@code olap}. An external catalog
+     * receives the explicit name, if any, so a gateway can delegate creation to a sibling plugin.</p>
      */
-    private void resolveTargetCatalog() {
+    private CatalogIf<?> resolveTargetCatalog() {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(ctlName));
         CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
         if (catalog == null) {
@@ -851,6 +926,7 @@ public class CreateTableInfo {
         if (isTemp && !rollups.isEmpty()) {
             throw new AnalysisException("Do not support temporary table with rollup ");
         }
+        return catalog;
     }
 
     /**
@@ -1384,6 +1460,10 @@ public class CreateTableInfo {
 
                 // check inverted index
                 if (column.getType().isVariantType()) {
+                    if (indexDefs.stream().filter(IndexDefinition::isVariantValuesIndex).count() > 1) {
+                        throw new AnalysisException("VARIANT column supports only one values index");
+                    }
+
                     Map<String, List<IndexDefinition>> fieldPatternToIndexDef = new HashMap<>();
                     Map<String, DataType> fieldPatternToDataType = new HashMap<>();
                     for (IndexDefinition indexDef : indexDefs) {
@@ -1649,22 +1729,22 @@ public class CreateTableInfo {
     }
 
     /**
-     * Add hidden columns required by row binlog.
+     * Add hidden columns required by changelog.
      */
-    public void createRowBinlogHiddenColumnsIfNecessary(BinlogConfig binlogConfig) {
-        addRowBinlogHiddenColumns(columns, keysType, isEnableMergeOnWrite, binlogConfig);
+    public void createChangelogHiddenColumnsIfNecessary(ChangelogConfig changelogConfig) {
+        addChangelogHiddenColumns(columns, keysType, isEnableMergeOnWrite, changelogConfig);
     }
 
     /**
-     * Append the hidden columns a row-binlog table carries. Callers that build the column list
+     * Append the hidden columns a changelog table carries. Callers that build the column list
      * outside the create-table flow (an analyzed MTMV schema) go through here as well, so both
      * sides of {@code MTMVPlanUtil#checkColumnIfChange} agree on the physical layout.
      *
      * <p>Idempotent: a column that is already present is kept once.
      */
-    public static void addRowBinlogHiddenColumns(List<ColumnDefinition> columns, KeysType keysType,
-            boolean isEnableMergeOnWrite, BinlogConfig binlogConfig) {
-        if (binlogConfig == null || !binlogConfig.isRowFormat()) {
+    public static void addChangelogHiddenColumns(List<ColumnDefinition> columns, KeysType keysType,
+            boolean isEnableMergeOnWrite, ChangelogConfig changelogConfig) {
+        if (!changelogConfig.isEnable()) {
             return;
         }
         if (keysType.equals(KeysType.DUP_KEYS)) {

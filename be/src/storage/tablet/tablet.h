@@ -39,9 +39,9 @@
 #include "common/metrics/metrics.h"
 #include "common/status.h"
 #include "gen_cpp/AgentService_types.h"
-#include "storage/binlog.h"
 #include "storage/binlog_config.h"
-#include "storage/compaction/cumulative_compaction_binlog_policy.h"
+#include "storage/changelog.h"
+#include "storage/compaction/cumulative_compaction_changelog_policy.h"
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/partial_update_info.h"
@@ -63,6 +63,7 @@ class Adder;
 namespace doris {
 
 class Tablet;
+class TabletManager;
 class CumulativeCompactionPolicy;
 class CompactionMixin;
 class RowsetWriter;
@@ -82,7 +83,11 @@ struct RowLocation;
 enum KeysType : int;
 enum SortType : int;
 
-enum TabletStorageType { STORAGE_TYPE_LOCAL, STORAGE_TYPE_REMOTE, STORAGE_TYPE_REMOTE_AND_LOCAL };
+enum class TabletStorageType {
+    STORAGE_TYPE_LOCAL,
+    STORAGE_TYPE_REMOTE,
+    STORAGE_TYPE_REMOTE_AND_LOCAL
+};
 
 extern bvar::Adder<uint64_t> unused_remote_rowset_num;
 
@@ -90,10 +95,15 @@ static inline constexpr auto TRACE_TABLET_LOCK_THRESHOLD = std::chrono::seconds(
 
 struct WriteCooldownMetaExecutors {
     WriteCooldownMetaExecutors(size_t executor_nums = 5);
+    ~WriteCooldownMetaExecutors();
 
     void stop();
 
     void submit(TabletSharedPtr tablet);
+    // Submits again the tablets with a write that failed with anything but ABORTED since the last
+    // call. A failed write does not resubmit itself: StorageEngine's cooldown producer calls this
+    // once a round, which spaces the attempts of a write that keeps failing.
+    void resubmit_failed(TabletManager& tablet_manager);
     size_t _get_executor_pos(int64_t tablet_id) const {
         return std::hash<int64_t>()(tablet_id) % _executor_nums;
     };
@@ -105,6 +115,8 @@ struct WriteCooldownMetaExecutors {
     // StackTraceCache which would then result in heap use after free like #23834
     std::vector<std::unique_ptr<PriorityThreadPool>> _executors;
     std::unordered_set<int64_t> _pending_tablets;
+    // Tablets with a write that failed since the last resubmit_failed(). Guarded by _latch.
+    std::unordered_set<int64_t> _failed_tablets;
     std::mutex _latch;
     size_t _executor_nums;
 };
@@ -282,16 +294,16 @@ public:
     void check_tablet_path_exists();
 
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_cumulative_compaction(
-            std::optional<int64_t> row_binlog_ttl_cutoff_tso = std::nullopt);
+            std::optional<int64_t> changelog_ttl_cutoff_tso = std::nullopt);
     // MUST hold shared `_meta_lock`. Use this when the caller already holds the
     // header lock (e.g. the time-series cumulative score path under
     // suitable_for_compaction) to avoid recursive shared acquisition.
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_cumulative_compaction_unlocked();
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_base_compaction();
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_full_compaction();
-    std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_binlog_compaction(
-            std::optional<int64_t> row_binlog_ttl_cutoff_tso = std::nullopt);
-    std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_build_inverted_index(
+    std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_changelog_compaction(
+            std::optional<int64_t> changelog_ttl_cutoff_tso = std::nullopt);
+    Result<std::vector<RowsetSharedPtr>> pick_candidate_rowsets_to_build_inverted_index(
             const std::set<int64_t>& alter_index_uids, bool is_drop_op);
 
     // used for single compaction to get the local versions
@@ -482,10 +494,6 @@ public:
     bool enable_ccr_binlog() const {
         return enable_binlog() && _tablet_meta->binlog_config().is_ccr_binlog_format();
     }
-    bool enable_row_binlog() const {
-        return _tablet_meta->binlog_config().is_enable() &&
-               _tablet_meta->binlog_config().is_row_binlog_format();
-    }
     int64_t binlog_ttl_ms() const { return _tablet_meta->binlog_config().ttl_seconds(); }
     int64_t binlog_max_bytes() const { return _tablet_meta->binlog_config().max_bytes(); }
 
@@ -633,8 +641,8 @@ private:
     bool _skip_base_compaction = false;
     int64_t _skip_base_compaction_ts;
 
-    bool _skip_binlog_compaction = false;
-    int64_t _skip_binlog_compaction_ts;
+    bool _skip_changelog_compaction = false;
+    int64_t _skip_changelog_compaction_ts;
 
     // cooldown related
     CooldownConf _cooldown_conf;

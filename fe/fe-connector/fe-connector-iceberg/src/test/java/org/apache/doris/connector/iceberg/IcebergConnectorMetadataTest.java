@@ -17,10 +17,14 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -32,20 +36,27 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowLevelOperationMode;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NoSuchIcebergViewException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.view.BaseView;
 import org.apache.iceberg.view.ImmutableSQLViewRepresentation;
 import org.apache.iceberg.view.ImmutableViewVersion;
+import org.apache.iceberg.view.View;
+import org.apache.iceberg.view.ViewMetadata;
+import org.apache.iceberg.view.ViewOperations;
 import org.apache.iceberg.view.ViewVersion;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.FileNotFoundException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,6 +65,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Characterization tests for {@link IcebergConnectorMetadata}, pinning the read-path behavior after
@@ -140,6 +152,29 @@ public class IcebergConnectorMetadataTest {
         return builder.build();
     }
 
+    private static View viewWithMetadata(ViewVersion version, Schema schema) {
+        ViewMetadata metadata = ViewMetadata.builder()
+                .setLocation("s3://warehouse/db1/v1")
+                .setCurrentVersion(version, schema)
+                .build();
+        return new BaseView(new ViewOperations() {
+            @Override
+            public ViewMetadata current() {
+                return metadata;
+            }
+
+            @Override
+            public ViewMetadata refresh() {
+                return metadata;
+            }
+
+            @Override
+            public void commit(ViewMetadata base, ViewMetadata updated) {
+                throw new UnsupportedOperationException();
+            }
+        }, "db1.v1");
+    }
+
     // ---------------------------------------------------------------------
     // write capabilities (row-level DML dispatch)
     // ---------------------------------------------------------------------
@@ -163,6 +198,135 @@ public class IcebergConnectorMetadataTest {
         // null / empty -> handle unchanged (full scan), never an empty scope (which would scan nothing).
         Assertions.assertSame(handle, metadata.applyRewriteFileScope(null, handle, null));
         Assertions.assertSame(handle, metadata.applyRewriteFileScope(null, handle, Collections.emptySet()));
+    }
+
+    @Test
+    public void labelsPlanningAfterCachedHandleReportsTypedAbsence() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new FakeIcebergTable("t", idNameSchema(), PartitionSpec.unpartitioned(),
+                "s3://bucket/db/t", Collections.emptyMap());
+        IcebergCatalogProperties properties = IcebergCatalogProperties.of(Collections.singletonMap(
+                IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, IcebergCatalogProperties.TYPE_REST));
+        IcebergTableCache cache = new IcebergTableCache(60L, 8);
+        TableIdentifier id = TableIdentifier.of("db", "t");
+        cache.getOrLoad(id, () -> ops.table);
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops, properties,
+                new RecordingConnectorContext(), new IcebergLatestSnapshotCache(0L, 1), cache);
+        TestStatementScope scope = new TestStatementScope();
+        ConnectorSession session = new IcebergStatementScopeTest.ScopeSession(1L, "labels", scope);
+        ConnectorTableHandle base = metadata.getTableHandle(session, "db", "t").get();
+        ConnectorTableHandle labels = metadata.getSysTableHandle(session, base, "labels").get();
+        metadata.getTableSchema(session, labels);
+        Assertions.assertTrue(ops.log.isEmpty(), "cached handle and fixed labels schema must not load the base table");
+        cache.invalidate(id);
+        ops.loadTableFailure = new NoSuchTableException("dropped before labels split planning");
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(properties, ignored -> ops,
+                new RecordingConnectorContext(), null, cache);
+        try {
+            ConnectorTableNotFoundException missing = Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                    () -> provider.planScan(session,
+                            org.apache.doris.connector.spi.scan.ConnectorScanRequest.builder(
+                                    labels, Collections.emptyList()).build()));
+            Assertions.assertEquals("db", missing.getDatabaseName());
+            Assertions.assertEquals("t", missing.getTableName());
+            ops.loadTableFailure = new RuntimeException(new NoSuchTableException("wrapped table absence"));
+            Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                    () -> provider.planScan(session,
+                            org.apache.doris.connector.spi.scan.ConnectorScanRequest.builder(
+                                    labels, Collections.emptyList()).build()));
+            RuntimeException missingFile = new org.apache.iceberg.exceptions.NotFoundException("metadata.json");
+            ops.loadTableFailure = missingFile;
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                    () -> provider.planScan(session,
+                            org.apache.doris.connector.spi.scan.ConnectorScanRequest.builder(
+                                    labels, Collections.emptyList()).build()));
+            Assertions.assertSame(missingFile, failure, "missing files keep the existing system-scan error contract");
+        } finally {
+            scope.closeAll();
+            cache.invalidateAll();
+        }
+    }
+
+    @Test
+    public void statisticsPreserveTypedAbsenceButDegradeOrdinaryFailures() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        IcebergConnectorMetadata metadata = metadataWith(ops);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t1");
+        org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot pin =
+                org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.builder().snapshotId(1L).build();
+        ops.loadTableFailure = new NoSuchTableException("dropped during row-count read");
+        Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadata.getTableStatistics(null, handle));
+        Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadata.getTableStatistics(null, handle, pin));
+        ops.loadTableFailure = new IllegalStateException("permission denied");
+        Assertions.assertFalse(metadata.getTableStatistics(null, handle).isPresent());
+        Assertions.assertFalse(metadata.getTableStatistics(null, handle, pin).isPresent());
+    }
+
+    @Test
+    public void partitionListingPreservesAbsenceWithAndWithoutDerivedCache() {
+        for (boolean cached : new boolean[] {false, true}) {
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            org.apache.doris.connector.cache.ConnectorMetadataCache<
+                    List<org.apache.doris.connector.spi.ConnectorPartitionInfo>> cache = cached
+                            ? new org.apache.doris.connector.cache.ConnectorMetadataCache<>(
+                                    "iceberg", "partition_view", Collections.emptyMap()) : null;
+            IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                    IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext(),
+                    new IcebergLatestSnapshotCache(0L, 1), null, null, null, null, cache);
+            ops.loadTableFailure = new NoSuchTableException("dropped during partition read");
+            Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                    () -> metadata.listPartitions(null, new IcebergTableHandle("db1", "t1"), Optional.empty()));
+        }
+    }
+
+    @Test
+    public void partitionNameListingPreservesConfirmedAbsence() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        IcebergConnectorMetadata metadata = metadataWith(ops);
+        ops.loadTableFailure = new NoSuchTableException("dropped during partition-name read");
+        Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadata.listPartitionNames(null, new IcebergTableHandle("db1", "t1")));
+    }
+
+    @Test
+    public void noTableCacheSnapshotReadCanDiscoverDropAfterHandleResolution() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.tableExists = true;
+        IcebergConnectorMetadata metadata = metadataWith(ops);
+        org.apache.doris.connector.spi.handle.ConnectorTableHandle handle =
+                metadata.getTableHandle(null, "db", "t").get();
+        ops.loadTableFailure = new NoSuchTableException("dropped after handle resolution");
+        ConnectorTableNotFoundException missing = Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadata.beginQuerySnapshot(null, handle));
+        Assertions.assertEquals("db", missing.getDatabaseName());
+        Assertions.assertEquals("t", missing.getTableName());
+    }
+
+    @Test
+    public void missingViewDefinitionCarriesTheRequestedIdentity() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.loadViewFailure = new org.apache.iceberg.exceptions.NoSuchViewException("gone");
+        ConnectorTableNotFoundException missing = Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadataWith(ops).getViewDefinition(null, "db", "v"));
+        Assertions.assertEquals("db", missing.getDatabaseName());
+        Assertions.assertEquals("v", missing.getTableName());
+    }
+
+    @Test
+    public void commentMissingTableCarriesItsIdentityButMissingFilesDoNot() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.loadTableFailure = new RuntimeException(new NoSuchTableException("gone"));
+        IcebergConnectorMetadata metadata = metadataWith(ops);
+        ConnectorTableNotFoundException missing = Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadata.getTableComment(null, "db", "t"));
+        Assertions.assertEquals("db", missing.getDatabaseName());
+        Assertions.assertEquals("t", missing.getTableName());
+        ops.loadTableFailure = new RuntimeException(new java.io.FileNotFoundException("metadata.json"));
+        RuntimeException fileFailure = Assertions.assertThrows(RuntimeException.class,
+                () -> metadata.getTableComment(null, "db", "t"));
+        Assertions.assertFalse(fileFailure instanceof ConnectorTableNotFoundException);
     }
 
     @Test
@@ -315,21 +479,157 @@ public class IcebergConnectorMetadataTest {
 
     @Test
     public void validateStaticPartitionColumnsRejectsUnknownColumn() {
-        // WHY: a PARTITION(col=..) naming a column that is not a partition FIELD must fail loud at analysis time
-        // (byte-identical to legacy validateStaticPartition), else the unknown column is silently swallowed by the
-        // sink's materialize block and surfaces as an unrelated planning error ("Cannot find snapshot"). The lookup
-        // is keyed by partition FIELD name, so "id" (the bucket's SOURCE column, not a field) is also "unknown" —
-        // mirroring regression test_iceberg_static_partition_overwrite TC29 PARTITION(category) over bucket(category).
-        // MUTATION: dropping the containsKey/null check -> unknown column admitted -> red.
+        // WHY: a PARTITION(col=..) naming nothing the spec can write must fail loud at analysis time, else the name
+        // is silently swallowed by the sink's materialize block and surfaces as an unrelated planning error
+        // ("Cannot find snapshot"). The available list is the identity partitions' SOURCE columns — the names a
+        // static write can actually use — not the raw field-name set.
+        // MUTATION: dropping the last-resort throw -> unknown column admitted -> red.
         Schema schema = idNameSchema();
         IcebergConnectorMetadata md = metadataWithSpec(schema,
                 PartitionSpec.builderFor(schema).identity("name").bucket("id", 8).build());
-        for (String bad : new String[] {"invalid_col", "id"}) {
-            DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> md.validateStaticPartitionColumns(
-                            null, new IcebergTableHandle("db1", "t1"), Collections.singletonList(bad)));
-            Assertions.assertTrue(e.getMessage().contains("Unknown partition column"), e.getMessage());
-        }
+        DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
+                () -> md.validateStaticPartitionColumns(
+                        null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("invalid_col")));
+        Assertions.assertTrue(e.getMessage().contains("Unknown partition column"), e.getMessage());
+        Assertions.assertTrue(e.getMessage().contains("[name]"), e.getMessage());
+    }
+
+    @Test
+    public void validateStaticPartitionColumnsRejectsBucketSourceColumnAsNonIdentity() {
+        // WHY: "id" feeds bucket(8, id), so it cannot be written statically — but it is a real column, and it is the
+        // name a user reads off SHOW CREATE TABLE (`BUCKET(8, `id`)`). Reporting it as an unknown COLUMN would send
+        // them looking for a spelling mistake; the non-identity reason is the actionable one (Spark rejects the same
+        // name as "not a partition column"). Upstream #65991 case 5.5 / TC29 PARTITION(category) over bucket(category).
+        // MUTATION: matching only identity fields and skipping this branch -> wrong message -> red.
+        Schema schema = idNameSchema();
+        IcebergConnectorMetadata md = metadataWithSpec(schema,
+                PartitionSpec.builderFor(schema).identity("name").bucket("id", 8).build());
+        DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
+                () -> md.validateStaticPartitionColumns(
+                        null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id")));
+        Assertions.assertTrue(
+                e.getMessage().contains("Cannot use static partition syntax for non-identity partition field 'id'"),
+                e.getMessage());
+    }
+
+    @Test
+    public void validateStaticPartitionColumnsUsesTheIdentitySourceColumnNotTheRenamedField() {
+        // WHY: ADD PARTITION KEY id AS id_identity renames the partition FIELD away from its source column. A static
+        // partition value must then be written through the SOURCE column (Spark's contract: partitionColumnNames
+        // takes the identity transform's field reference, and the static value is materialized into that column),
+        // while the field name is not a table column at all — accepting it is what produced the binder's
+        // "Column has no default value, column=id". MUTATION: keying the lookup by field name -> 'id' reads as
+        // unknown (red) and 'id_identity' is admitted even though no row column can carry it (red).
+        Schema schema = idNameSchema();
+        IcebergConnectorMetadata md = metadataWithSpec(schema,
+                PartitionSpec.builderFor(schema).identity("id", "id_identity").build());
+        Assertions.assertDoesNotThrow(() -> md.validateStaticPartitionColumns(
+                null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id")));
+        // Doris folds identifiers case-insensitively, so the same name in any case must resolve.
+        Assertions.assertDoesNotThrow(() -> md.validateStaticPartitionColumns(
+                null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("ID")));
+        DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
+                () -> md.validateStaticPartitionColumns(
+                        null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id_identity")));
+        Assertions.assertTrue(e.getMessage().contains("is a partition field name, not a table column"),
+                e.getMessage());
+        Assertions.assertTrue(e.getMessage().contains("source column 'id'"), e.getMessage());
+    }
+
+    @Test
+    public void validateStaticPartitionColumnsPrefersTheIdentitySourceOverACaseFoldedAlias() {
+        // PartitionSpec.Builder checks field names case-SENSITIVELY, so a field may be named "ID" over source
+        // "other" next to identity(id) named "id_identity". The static name "id" addresses the SOURCE column, so
+        // it must resolve to that identity field and never to the earlier alias. MUTATION: matching field names
+        // before sources -> "id" resolves to the field over "other" -> red.
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "other", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema)
+                .identity("other", "ID")
+                .identity("id", "id_identity")
+                .build();
+        IcebergConnectorMetadata md = metadataWithSpec(schema, spec);
+
+        Assertions.assertDoesNotThrow(() -> md.validateStaticPartitionColumns(
+                null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id")));
+    }
+
+    @Test
+    public void validateStaticPartitionColumnsFindsIdentityAfterANonIdentityFieldOnTheSameSource() {
+        // A legal spec may declare bucket(8, id) before identity(id); static writes address the identity field, so
+        // the identity must be found regardless of field order. MUTATION: failing on the first source match ->
+        // a writable table is rejected as non-identity -> red.
+        Schema schema = idNameSchema();
+        PartitionSpec spec = PartitionSpec.builderFor(schema).bucket("id", 8).identity("id").build();
+        IcebergConnectorMetadata md = metadataWithSpec(schema, spec);
+
+        Assertions.assertDoesNotThrow(() -> md.validateStaticPartitionColumns(
+                null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id")));
+    }
+
+    @Test
+    public void validateStaticPartitionColumnsRejectsNestedPartitionSources() {
+        // NestedField#name() is only the LEAF name: a nested identity source must never be reachable through the
+        // top-level column sharing that leaf name, because the binder materializes the literal into top-level
+        // columns only - accepting it would commit a file whose nested partition value came from another column.
+        // MUTATION: matching the source by leaf name -> "id" is accepted -> red.
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "payload", Types.StructType.of(
+                        Types.NestedField.required(3, "id", Types.IntegerType.get()))));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("payload.id", "nested_id").build();
+        IcebergConnectorMetadata md = metadataWithSpec(schema, spec);
+
+        DorisConnectorException leafName = Assertions.assertThrows(DorisConnectorException.class,
+                () -> md.validateStaticPartitionColumns(
+                        null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id")));
+        Assertions.assertTrue(leafName.getMessage().contains("Unknown partition column 'id'"),
+                leafName.getMessage());
+        DorisConnectorException byFieldName = Assertions.assertThrows(DorisConnectorException.class,
+                () -> md.validateStaticPartitionColumns(
+                        null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("nested_id")));
+        Assertions.assertTrue(byFieldName.getMessage().contains("source is a nested field"),
+                byFieldName.getMessage());
+    }
+
+    @Test
+    public void validateStaticPartitionColumnsUsesThePinnedBranchWriterSchema() {
+        // INSERT INTO t@branch(old) pins the BRANCH's writer schema before analysis completes, and binding,
+        // planning and the BE sink all consume that pinned copy. After a main-only rename (id -> key) the current
+        // metadata no longer has column "id" while the branch still does, so validating against the current schema
+        // would reject the branch statement's own partition column and advise a name that branch does not carry.
+        // MUTATION: validating against table.schema() -> the pinned assertion turns red (the unpinned one below
+        // pins the divergence that makes the pin observable).
+        Schema branchSchema = idNameSchema();
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("pinned", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        Table branchTable = catalog.createTable(TableIdentifier.of("db1", "t1"), branchSchema,
+                PartitionSpec.builderFor(branchSchema).identity("id").build());
+        IcebergWriteSchemaContext pinned = IcebergWriteSchemaContext.create(
+                branchTable, "t1", Optional.empty(), false, false);
+        TestStatementScope scope = new TestStatementScope();
+        ConnectorSession session = new IcebergStatementScopeTest.ScopeSession(1L, "q1", scope);
+        IcebergStatementScope.writeSchema(session, "db1", "t1", Optional.empty(), () -> pinned);
+
+        Schema renamedSchema = new Schema(
+                Types.NestedField.required(1, "key", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "name", Types.StringType.get()));
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new FakeIcebergTable("t1", renamedSchema,
+                PartitionSpec.builderFor(renamedSchema).identity("key", "id").build(),
+                "s3://bucket/db1/t1", Collections.emptyMap());
+        IcebergConnectorMetadata md = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext());
+
+        Assertions.assertDoesNotThrow(() -> md.validateStaticPartitionColumns(
+                session, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id")));
+        DorisConnectorException currentOnly = Assertions.assertThrows(DorisConnectorException.class,
+                () -> md.validateStaticPartitionColumns(
+                        null, new IcebergTableHandle("db1", "t1"), Collections.singletonList("id")));
+        Assertions.assertTrue(currentOnly.getMessage().contains("source column 'key'"),
+                currentOnly.getMessage());
     }
 
     @Test
@@ -467,24 +767,58 @@ public class IcebergConnectorMetadataTest {
     }
 
     @Test
+    public void getViewDefinitionMapsTheSavedDatabaseInItsOwningCatalog() {
+        FakeIcebergViewCatalog catalog = new FakeIcebergViewCatalog();
+        IcebergCatalogProperties properties = IcebergCatalogProperties.of(
+                Collections.singletonMap(IcebergCatalogProperties.EXTERNAL_CATALOG_NAME, "root"));
+        IcebergCatalogOps ops = new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(
+                catalog, true, true, true, properties.getExternalCatalogName());
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops, properties,
+                new RecordingConnectorContext());
+        TableIdentifier view = TableIdentifier.of("store", "root", "v");
+        ViewVersion version = viewVersionWith("doris", "doris", "SELECT id FROM t");
+        Map<Namespace, String> cases = Map.of(
+                Namespace.of("source", "root"), "source",
+                Namespace.of("source", "db", "root"), "source.db",
+                Namespace.of("source", "other_root"), "",
+                Namespace.of("source.db", "root"), "",
+                Namespace.empty(), "");
+        cases.forEach((namespace, expected) -> {
+            catalog.loadableViews.put(view, viewWithMetadata(ImmutableViewVersion.builder().from(version)
+                    .defaultNamespace(namespace).build(), idNameSchema()));
+            ConnectorViewDefinition definition = metadata.getViewDefinition(null, "store", "v");
+            Assertions.assertEquals(Optional.of(expected), definition.getDefaultDatabase(), namespace.toString());
+            Assertions.assertEquals("SELECT id FROM t", definition.getSql());
+        });
+        ViewVersion sameCatalog = ImmutableViewVersion.builder().from(version)
+                .defaultCatalog("test").defaultNamespace(Namespace.of("source", "root")).build();
+        catalog.loadableViews.put(view, viewWithMetadata(sameCatalog, idNameSchema()));
+        Assertions.assertEquals(Optional.of("source"), metadata.getViewDefinition(null, "store", "v")
+                .getDefaultDatabase());
+        catalog.loadableViews.put(view, viewWithMetadata(ImmutableViewVersion.builder().from(sameCatalog)
+                .defaultCatalog("writer_catalog").build(), idNameSchema()));
+        Assertions.assertEquals(Optional.empty(), metadata.getViewDefinition(null, "store", "v").getDefaultDatabase());
+    }
+
+    @Test
     public void getViewDefinitionReturnsSqlDialectAndColumns() {
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         Schema viewSchema = new Schema(
                 Types.NestedField.required(1, "id", Types.IntegerType.get()),
                 Types.NestedField.optional(2, "name", Types.StringType.get()));
-        ops.view = new FakeIcebergViewCatalog.StubView(
+        ops.view = viewWithMetadata(
                 viewVersionWith("Spark", "spark", "SELECT 1"), viewSchema);
 
         ConnectorViewDefinition def = metadataWith(ops).getViewDefinition(null, "db1", "v1");
 
         // WHY (H8): ONE loadView yields the sql/dialect (BindRelation / SHOW CREATE) AND the column schema
-        // (DESC / SHOW COLUMNS / information_schema.columns). The dialect is the summary engine-name LOWERCASED;
-        // the sql is that dialect's representation; the columns are parseSchema(view.schema()). MUTATION:
-        // dropping toLowerCase / wrong representation / not parsing the view schema (empty columns) -> red.
+        // (DESC / SHOW COLUMNS / information_schema.columns). SQL and dialect come from the selected
+        // representation, while columns come from the schema of the selected view version.
         Assertions.assertEquals("SELECT 1", def.getSql());
         Assertions.assertEquals("spark", def.getDialect());
+        Assertions.assertEquals(Optional.of("db1"), def.getDefaultDatabase());
         List<ConnectorColumn> cols = def.getColumns();
-        Assertions.assertEquals(2, cols.size(), "the view columns must come from parseSchema(view.schema())");
+        Assertions.assertEquals(2, cols.size(), "the view columns must come from the selected view version's schema");
         Assertions.assertEquals("id", cols.get(0).getName());
         Assertions.assertEquals("name", cols.get(1).getName());
         Assertions.assertEquals("db1", ops.lastLoadViewDb);
@@ -504,7 +838,7 @@ public class IcebergConnectorMetadataTest {
         Schema viewSchema = new Schema(
                 Types.NestedField.optional(1, "b", Types.BinaryType.get()),
                 Types.NestedField.optional(2, "ts_tz", Types.TimestampType.withZone()));
-        ops.view = new FakeIcebergViewCatalog.StubView(
+        ops.view = viewWithMetadata(
                 viewVersionWith("spark", "spark", "SELECT 1"), viewSchema);
         Map<String, String> props = new HashMap<>();
         props.put("enable.mapping.varbinary", "true");
@@ -550,26 +884,280 @@ public class IcebergConnectorMetadataTest {
     }
 
     @Test
-    public void getViewDefinitionThrowsWhenEngineNameMissing() {
-        // WHY (moved from the seam test post-H8): the dialect IS the summary engine-name; without it the SQL
-        // representation cannot be selected. MUTATION: dropping the empty-engine-name check -> wrong behavior.
-        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
-        ops.view = new FakeIcebergViewCatalog.StubView(
-                viewVersionWith(null, "spark", "SELECT 1"), idNameSchema());
-        Assertions.assertThrows(RuntimeException.class,
-                () -> metadataWith(ops).getViewDefinition(null, "db1", "v1"));
+    public void getViewDefinitionDoesNotRequireEngineName() {
+        for (String engineName : Arrays.asList(null, "", "Polaris")) {
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.view = viewWithMetadata(viewVersionWith(engineName, "SpArK", "SELECT 1"), idNameSchema());
+            ops.throwNoSuchTableOnLoadTable = true;
+
+            ConnectorViewDefinition definition = metadataWith(ops).getViewDefinition(null, "db1", "v1");
+
+            Assertions.assertEquals("SELECT 1", definition.getSql());
+            Assertions.assertEquals("spark", definition.getDialect());
+            Assertions.assertEquals(2, definition.getColumns().size());
+            Assertions.assertEquals(Collections.singletonList("loadView:db1.v1"), ops.log);
+        }
     }
 
     @Test
-    public void getViewDefinitionThrowsWhenNoSqlForDialect() {
-        // WHY (moved from the seam test post-H8): engine-name present but no SQL representation for that dialect
-        // -> sqlFor returns null -> must fail loud (mirrors legacy "Cannot get view text"). MUTATION: dropping
-        // the null-sql check -> NPE.
+    public void getViewDefinitionPrefersDorisWhenEngineNameIsMissing() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ViewVersion version = ImmutableViewVersion.builder()
+                .from(viewVersionWith(null, "spark", "SELECT 1 AS spark_value"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder()
+                        .sql("SELECT 1 AS doris_value").dialect("DoRiS").build())
+                .build();
+        ops.view = viewWithMetadata(version, idNameSchema());
+
+        ConnectorViewDefinition definition = metadataWith(ops).getViewDefinition(null, "db1", "v1");
+
+        Assertions.assertEquals("SELECT 1 AS doris_value", definition.getSql());
+        Assertions.assertEquals("doris", definition.getDialect());
+    }
+
+    @Test
+    public void getViewDefinitionKeepsEngineDialectWhenDorisIsAbsent() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ViewVersion version = ImmutableViewVersion.builder()
+                .from(viewVersionWith("Trino", "spark", "SELECT 1 AS spark_value"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder()
+                        .sql("SELECT 1 AS trino_value").dialect("trino").build())
+                .build();
+        ops.view = viewWithMetadata(version, idNameSchema());
+
+        ConnectorViewDefinition definition = metadataWith(ops).getViewDefinition(null, "db1", "v1");
+
+        Assertions.assertEquals("SELECT 1 AS trino_value", definition.getSql());
+        Assertions.assertEquals("trino", definition.getDialect());
+    }
+
+    @Test
+    public void standardViewSnapshotPreservesTheCurrentSchemaAndRepresentations() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ViewVersion version = ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .defaultNamespace(Namespace.of("parent", "db.with.dot"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("DoRiS").build())
+                .build();
+        ops.view = viewWithMetadata(version, idNameSchema());
+        ConnectorViewMetadata snapshot = metadataWith(ops,
+                Map.of("iceberg.catalog.type", "rest", "iceberg.view.dialect-mode", "true"))
+                .getViewMetadata(null, "db1", "v1");
+
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.ICEBERG_VIEW, snapshot.kind());
+        Assertions.assertEquals(List.of("spark", "DoRiS"), snapshot.representations().stream()
+                .map(ConnectorViewMetadata.Representation::dialect).toList());
+        Assertions.assertEquals(List.of("parent", "db.with.dot"), snapshot.defaultNamespace());
+        Assertions.assertEquals(List.of("id", "name"), snapshot.columns().stream().map(ConnectorColumn::getName)
+                .toList());
+        Assertions.assertEquals("Spark", snapshot.version().summary().get("engine-name"));
+        Assertions.assertNull(snapshot.legacyDefinition());
+    }
+
+    private static final Map<String, String> HMS_DIALECT = Map.of("iceberg.catalog.type", "hms",
+            "iceberg.view.dialect-mode", "true");
+    private static final Map<String, String> HMS_DIALECT_HIVE_VIEWS = Map.of("iceberg.catalog.type", "hms",
+            "iceberg.view.dialect-mode", "true", "iceberg.hms.hive-view.enabled", "true");
+    private static final Map<String, String> HMS_HIVE_VIEWS = Map.of("iceberg.catalog.type", "hms",
+            "iceberg.hms.hive-view.enabled", "true");
+
+    /** An Iceberg HMS catalog with an Iceberg view, a Hive view, a Hive materialized view and a table. */
+    private static RecordingIcebergCatalogOps hmsOps() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.view = viewWithMetadata(ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("doris").build())
+                .build(), idNameSchema());
+        ops.hmsRelations = Map.of(
+                "iv", HmsTableInfo.builder().dbName("db1").tableName("iv").tableType("VIRTUAL_VIEW")
+                        .parameters(Map.of("table_type", "ICEBERG-VIEW", "metadata_location", "hdfs://w/iv.json"))
+                        .viewOriginalText("SELECT 7").viewExpandedText("SELECT 7").build(),
+                "hv", HmsTableInfo.builder().dbName("db1").tableName("hv").tableType("VIRTUAL_VIEW")
+                        .parameters(Map.of()).viewOriginalText("SELECT 9 AS h").viewExpandedText("SELECT 9 AS h")
+                        .build(),
+                "mv", HmsTableInfo.builder().dbName("db1").tableName("mv").tableType("MATERIALIZED_VIEW")
+                        .parameters(Map.of()).viewOriginalText("SELECT 1").build(),
+                "t", HmsTableInfo.builder().dbName("db1").tableName("t").tableType("EXTERNAL_TABLE")
+                        .parameters(Map.of("table_type", "ICEBERG")).build());
+        return ops;
+    }
+
+    /** Iceberg refuses anything that is not an Iceberg view, as HiveViewOperations does. */
+    private static RecordingIcebergCatalogOps refusing(RecordingIcebergCatalogOps ops) {
+        ops.loadViewFailure = new NoSuchIcebergViewException("Not an iceberg view");
+        return ops;
+    }
+
+    @Test
+    public void hmsViewReadLoadsTheViewFirstAndClassifiesOnlyWhatIcebergRefuses() {
+        // WHY (review F-10, F-15): an Iceberg view read costs one metastore read; the HMS entry is classified only
+        // when Iceberg refuses the name, to read a Hive view or to say why it cannot be read. The reason names the
+        // HMS object itself, so it is not reported as a failed Iceberg view load (review r4867019477).
+        // MUTATION: classify before loading -> hmsRelation logged for the Iceberg view -> red; drop a
+        // classification branch -> the Hive view, hint or "is not a view" is lost -> red; wrap the reason ->
+        // "Failed to load Iceberg view ..." -> red.
+        RecordingIcebergCatalogOps ops = hmsOps();
+        ConnectorViewMetadata iceberg = metadataWith(ops, HMS_DIALECT).getViewMetadata(null, "db1", "iv");
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.ICEBERG_VIEW, iceberg.kind());
+        Assertions.assertEquals(List.of("loadView:db1.iv"), ops.log);
+
+        RecordingIcebergCatalogOps hive = refusing(hmsOps());
+        ConnectorViewMetadata hiveView = metadataWith(hive, HMS_DIALECT_HIVE_VIEWS).getViewMetadata(null, "db1", "hv");
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.HIVE_VIEW, hiveView.kind());
+        Assertions.assertEquals("SELECT 9 AS h", hiveView.legacyDefinition().getSql());
+        Assertions.assertEquals(List.of("hmsRelation:db1.hv"), hive.log);
+
+        DorisConnectorException hidden = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "hv"));
+        Assertions.assertEquals("Traditional Hive view db1.hv requires iceberg.hms.hive-view.enabled=true or a Hive "
+                + "catalog", hidden.getMessage());
+        DorisConnectorException table = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "t"));
+        Assertions.assertEquals("db1.t is not a view", table.getMessage());
+        DorisConnectorException materialized = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT_HIVE_VIEWS).getViewMetadata(null, "db1", "mv"));
+        Assertions.assertEquals("Hive object db1.mv of type MATERIALIZED_VIEW can only be read through a Hive "
+                + "catalog", materialized.getMessage());
+        Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "missing"));
+
+        // Without dialect mode, with Hive views on, the stored definition is read the same way.
+        RecordingIcebergCatalogOps off = refusing(hmsOps());
+        Assertions.assertEquals("SELECT 9 AS h",
+                metadataWith(off, HMS_HIVE_VIEWS).getViewDefinition(null, "db1", "hv").getSql());
+        RecordingIcebergCatalogOps offIceberg = hmsOps();
+        Assertions.assertEquals("SELECT 7",
+                metadataWith(offIceberg, HMS_HIVE_VIEWS).getViewDefinition(null, "db1", "iv").getSql());
+        Assertions.assertEquals(List.of("loadView:db1.iv"), offIceberg.log);
+    }
+
+    @Test
+    public void hmsListingsEnumerateViewsOnceOnlyWhenHiveViewsAreListed() {
+        // WHY (review F-09, F-15): with Hive views on, both listings come from one enumeration of the metastore's
+        // views; with it off they are Iceberg's own listings, as before. MUTATION: add a second view pass -> the
+        // log shows listViewNames too -> red.
+        RecordingIcebergCatalogOps ops = hmsOps();
+        ops.tables = List.of("t");
+        ops.hmsViews = List.of("iv", "hv");
+        Assertions.assertEquals(List.of("iv", "hv"), metadataWith(ops, HMS_HIVE_VIEWS).listViewNames(null, "db1"));
+        Assertions.assertEquals(List.of("t", "iv", "hv"),
+                metadataWith(ops, HMS_HIVE_VIEWS).listRelationNames(null, "db1"));
+        Assertions.assertEquals(List.of("hmsViewNames:db1", "hmsRelationNames:db1"), ops.log);
+
+        RecordingIcebergCatalogOps off = hmsOps();
+        off.views = List.of("iv");
+        Assertions.assertEquals(List.of("iv"), metadataWith(off, HMS_DIALECT).listViewNames(null, "db1"));
+        Assertions.assertEquals(List.of("listViewNames:db1"), off.log);
+    }
+
+    @Test
+    public void lookupMissExplainsOnlyHiveViewsTheCatalogHides() {
+        // WHY (review F-15, F-18): in dialect mode without Hive views, a name that misses may be a Hive view, and
+        // the hint names the switch that lists it; an object the switch would not list either (a Hive materialized
+        // view) is sent to a Hive catalog; anything else misses silently. With either condition unmet the
+        // metastore is not asked. MUTATION: hint for every view text -> the materialized view names the switch ->
+        // red; ask when Hive views are on -> logged -> red.
+        IcebergConnectorMetadata hiding = metadataWith(hmsOps(), HMS_DIALECT);
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> hiding.checkViewLookupMiss(null, "db1", "hv")).getMessage()
+                .contains("requires iceberg.hms.hive-view.enabled=true or a Hive catalog"));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> hiding.checkViewLookupMiss(null, "db1", "mv")).getMessage()
+                .contains("can only be read through a Hive catalog"));
+        hiding.checkViewLookupMiss(null, "db1", "t");
+        hiding.checkViewLookupMiss(null, "db1", "missing");
+
+        for (Map<String, String> props : List.of(HMS_HIVE_VIEWS, HMS_DIALECT_HIVE_VIEWS,
+                Map.of("iceberg.catalog.type", "hms"))) {
+            RecordingIcebergCatalogOps ops = hmsOps();
+            metadataWith(ops, props).checkViewLookupMiss(null, "db1", "hv");
+            Assertions.assertTrue(ops.log.isEmpty(), props + " asked " + ops.log);
+        }
+    }
+
+    @Test
+    public void hmsViewExistenceAndDropFollowTheMarkers() {
+        // WHY (review F-15): in dialect mode the markers decide what is a view, and DROP VIEW through an Iceberg
+        // catalog drops only Iceberg views; with both switches off Iceberg's own answers apply, as before.
+        IcebergConnectorMetadata dialect = metadataWith(hmsOps(), HMS_DIALECT_HIVE_VIEWS);
+        Assertions.assertTrue(dialect.viewExists(null, "db1", "iv"));
+        Assertions.assertTrue(dialect.viewExists(null, "db1", "hv"));
+        Assertions.assertFalse(dialect.viewExists(null, "db1", "t"));
+        Assertions.assertFalse(dialect.viewExists(null, "db1", "missing"));
+
+        RecordingIcebergCatalogOps dropping = hmsOps();
+        metadataWith(dropping, HMS_DIALECT_HIVE_VIEWS).dropView(null, "db1", "iv");
+        Assertions.assertEquals("iv", dropping.lastDropViewName);
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(hmsOps(), HMS_DIALECT_HIVE_VIEWS).dropView(null, "db1", "hv")).getMessage()
+                .contains("Use a Hive catalog for traditional Hive views"));
+
+        RecordingIcebergCatalogOps off = hmsOps();
+        off.viewExists = true;
+        IcebergConnectorMetadata offMetadata = metadataWith(off, Map.of("iceberg.catalog.type", "hms"));
+        Assertions.assertTrue(offMetadata.viewExists(null, "db1", "hv"));
+        offMetadata.dropView(null, "db1", "hv");
+        Assertions.assertEquals(List.of("viewExists:db1.hv", "dropView:db1.hv"), off.log);
+    }
+
+    @Test
+    public void withoutDialectModeTheViewIsTheEngineSelectedDefinition() {
+        // Off by default: the snapshot wraps getViewDefinition, which picks the writer engine's SQL.
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.view = viewWithMetadata(ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("doris").build())
+                .build(), idNameSchema());
+        ConnectorViewMetadata snapshot = metadataWith(ops, Map.of("iceberg.catalog.type", "rest"))
+                .getViewMetadata(null, "db1", "v1");
+
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.LEGACY, snapshot.kind());
+        Assertions.assertNull(snapshot.version());
+        Assertions.assertEquals("SELECT 7", snapshot.legacyDefinition().getSql());
+        Assertions.assertEquals("spark", snapshot.legacyDefinition().getDialect());
+    }
+
+    @Test
+    public void getViewDefinitionKeepsEngineDialectWhenDorisIsAvailable() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ViewVersion version = ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 1 AS spark_value"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder()
+                        .sql("SELECT 1 AS doris_value").dialect("doris").build())
+                .build();
+        ops.view = viewWithMetadata(version, idNameSchema());
+
+        ConnectorViewDefinition definition = metadataWith(ops).getViewDefinition(null, "db1", "v1");
+
+        Assertions.assertEquals("SELECT 1 AS spark_value", definition.getSql());
+        Assertions.assertEquals("spark", definition.getDialect());
+    }
+
+    @Test
+    public void getViewDefinitionUsesFirstSqlWhenEngineNameAndDorisAreAbsent() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ViewVersion version = ImmutableViewVersion.builder()
+                .from(viewVersionWith(null, "spark", "SELECT 1 AS spark_value"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder()
+                        .sql("SELECT 1 AS trino_value").dialect("trino").build())
+                .build();
+        ops.view = viewWithMetadata(version, idNameSchema());
+
+        ConnectorViewDefinition definition = metadataWith(ops).getViewDefinition(null, "db1", "v1");
+
+        Assertions.assertEquals("SELECT 1 AS spark_value", definition.getSql());
+        Assertions.assertEquals("spark", definition.getDialect());
+    }
+
+    @Test
+    public void getViewDefinitionThrowsWhenNoSqlRepresentation() {
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.view = new FakeIcebergViewCatalog.StubView(
                 viewVersionWith("spark", null, null), idNameSchema());
-        Assertions.assertThrows(RuntimeException.class,
+        RuntimeException exception = Assertions.assertThrows(RuntimeException.class,
                 () -> metadataWith(ops).getViewDefinition(null, "db1", "v1"));
+        Assertions.assertTrue(exception.getMessage().contains(
+                "Cannot get SQL representation for Iceberg view 'db1.v1'"), exception.getMessage());
     }
 
     // ---------------------------------------------------------------------
@@ -748,6 +1336,58 @@ public class IcebergConnectorMetadataTest {
         Assertions.assertEquals("the primary id", schema.getColumns().get(0).getComment());
         Assertions.assertEquals("", schema.getColumns().get(1).getComment(),
                 "a doc-less Iceberg field must yield an empty (not null) comment");
+    }
+
+    @Test
+    public void getTableSchemaDeclaresRequiredFieldsNotNull() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new FakeIcebergTable(
+                "t1", idNameSchema(), PartitionSpec.unpartitioned(),
+                "s3://bucket/db1/t1", Collections.emptyMap());
+
+        ConnectorTableSchema schema =
+                metadataWith(ops).getTableSchema(null, new IcebergTableHandle("db1", "t1"));
+
+        // Required fields are read as nullable but displayed as NOT NULL.
+        ConnectorColumn id = schema.getColumns().get(0);
+        Assertions.assertTrue(id.isNullable());
+        Assertions.assertFalse(id.isSourceNullable());
+        ConnectorColumn name = schema.getColumns().get(1);
+        Assertions.assertTrue(name.isNullable());
+        Assertions.assertTrue(name.isSourceNullable());
+    }
+
+    @Test
+    public void getTableSchemaLeavesIcebergDefaultsOutOfCatalogColumns() {
+        // Initial defaults reach BE through the scan dictionary and write defaults are pinned per write, so the
+        // cached catalog column carries neither: DESCRIBE and SHOW CREATE must not expose a possibly stale value.
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        Schema defaultsSchema = new Schema(
+                Types.NestedField.optional("added_column").withId(1).ofType(Types.IntegerType.get())
+                        .withInitialDefault(7).withWriteDefault(9).build(),
+                Types.NestedField.optional("added_timestamp").withId(2)
+                        .ofType(Types.TimestampType.withoutZone())
+                        .withInitialDefault(1_704_067_200_123_456L).build(),
+                Types.NestedField.optional("added_timestamptz").withId(3)
+                        .ofType(Types.TimestampType.withZone())
+                        .withInitialDefault(1_704_067_200_123_456L).build(),
+                Types.NestedField.optional("added_uuid").withId(4).ofType(Types.UUIDType.get())
+                        .withInitialDefault(UUID.fromString("00000000-0000-0000-0000-000000000000")).build(),
+                Types.NestedField.optional("added_binary").withId(5).ofType(Types.BinaryType.get())
+                        .withInitialDefault(ByteBuffer.wrap(new byte[] {0, 1, 2, (byte) 0xFF})).build(),
+                Types.NestedField.optional("added_fixed").withId(6).ofType(Types.FixedType.ofLength(4))
+                        .withInitialDefault(ByteBuffer.wrap(new byte[] {3, 2, 1, 0})).build());
+        ops.table = new FakeIcebergTable(
+                "t1", defaultsSchema, PartitionSpec.unpartitioned(),
+                "s3://bucket/db1/t1", Collections.singletonMap("format-version", "3"));
+
+        List<ConnectorColumn> columns =
+                metadataWith(ops).getTableSchema(null, new IcebergTableHandle("db1", "t1")).getColumns();
+
+        for (ConnectorColumn column : columns.subList(0, defaultsSchema.columns().size())) {
+            Assertions.assertNull(column.getDefaultValue(), column.getName());
+            Assertions.assertNull(column.getDefaultValueSql(), column.getName());
+        }
     }
 
     @Test
@@ -1395,11 +2035,13 @@ public class IcebergConnectorMetadataTest {
         Map<String, ConnectorColumnHandle> handles =
                 metadataWith(ops).getColumnHandles(null, new IcebergTableHandle("db1", "t1"));
 
-        Assertions.assertEquals(4, handles.size());
+        Assertions.assertEquals(5, handles.size());
         Assertions.assertTrue(handles.containsKey("ID"));
         Assertions.assertTrue(handles.containsKey("Name"));
         Assertions.assertTrue(handles.containsKey("_file"));
         Assertions.assertTrue(handles.containsKey("_pos"));
+        // The hidden DML row-id column, so the scan provider can tell a scan that produces row IDs.
+        Assertions.assertEquals(-1, ((IcebergColumnHandle) handles.get("__DORIS_ICEBERG_ROWID_COL__")).getFieldId());
         Assertions.assertFalse(handles.containsKey("id"), "post-#65094 the handle key keeps the iceberg case");
         Assertions.assertEquals(7, ((IcebergColumnHandle) handles.get("ID")).getFieldId());
         Assertions.assertEquals(9, ((IcebergColumnHandle) handles.get("Name")).getFieldId());

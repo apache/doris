@@ -65,10 +65,8 @@ public enum ConnectorCapability {
      * of the single partition-name column used by connectors that only implement
      * {@code listPartitionNames}.</p>
      *
-     * <p><b>Scope: catalog-wide only.</b> Two call sites must return the SAME answer — one decides how many
-     * columns each result row carries, the other how many column headers to declare — and the header path
-     * has no resolved table in hand. A per-table answer risks a row width that disagrees with its header,
-     * which is a visibly wrong result rather than a missed optimization.</p>
+     * <p><b>Scope: table or catalog.</b> SHOW PARTITIONS resolves this once against the target table
+     * and uses that same decision for both rows and column headers.</p>
      */
     SUPPORTS_PARTITION_STATS,
     /**
@@ -111,9 +109,9 @@ public enum ConnectorCapability {
      * <b>including credentials</b> (e.g. JDBC, ES) must NOT declare it, or SHOW CREATE TABLE would leak
      * the connection password — the security control the legacy engine-name gate provided.</p>
      *
-     * <p><b>Scope: catalog-wide only.</b> Nothing needs the refinement — property safety is a property of the
-     * connector, not of one of its tables — and since this doubles as the credential-leak guard, moving it to
-     * table scope would put a security decision behind a per-table value. Widening it needs its own review.</p>
+     * <p><b>Scope: catalog, or table for delegated CREATE TABLE engines.</b> A gateway may inherit
+     * this only from a plugin that declares its properties safe, never from remote table properties.
+     * Database properties always require the catalog-wide declaration.</p>
      */
     SUPPORTS_SHOW_CREATE_DDL,
     /**
@@ -205,6 +203,16 @@ public enum ConnectorCapability {
      */
     SUPPORTS_STORAGE_PREDICATE_PRUNING,
     /**
+     * Indicates that the connector can materialize a partitioned table's selected partition view directly from
+     * a connector predicate during Nereids partition pruning. The engine defers eager full partition
+     * materialization for such tables and asks the connector for the filtered view instead; when the connector
+     * cannot apply a predicate it must retain its existing full-list fallback.
+     *
+     * <p><b>Scope: per-table only.</b> A heterogeneous connector such as Hive can support this for plain HMS
+     * tables while delegating sibling table formats to connectors with different partition semantics.</p>
+     */
+    SUPPORTS_CONNECTOR_PARTITION_PRUNING,
+    /**
      * Indicates the connector's external metadata (schema / partitions / snapshot) can be pre-warmed
      * asynchronously by the planner before it takes the internal read lock, rather than loaded lazily
      * during binding.
@@ -271,6 +279,16 @@ public enum ConnectorCapability {
      */
     SUPPORTS_SORT_ORDER,
     /**
+     * Indicates the connector accepts {@code VARBINARY} nested in complex types in {@code CREATE TABLE}.
+     *
+     * <p>fe-core rejects nested VARBINARY for every other target. Top-level VARBINARY is rejected only for
+     * OLAP tables, which cannot store it; other connectors validate it themselves. The connector owns the
+     * type mapping.</p>
+     *
+     * <p><b>Scope: catalog-wide only.</b> Like {@link #SUPPORTS_SORT_ORDER}, the table does not exist yet.</p>
+     */
+    SUPPORTS_NESTED_VARBINARY_TYPES,
+    /**
      * Indicates the connector supports {@code ALTER TABLE} column schema-change DDL, including
      * dotted nested paths (e.g. {@code ADD/DROP/RENAME/MODIFY COLUMN s.b}, {@code arr.element},
      * {@code m.value}) and {@code MODIFY COLUMN ... COMMENT}.
@@ -304,5 +322,58 @@ public enum ConnectorCapability {
      * data tables while declining it on the subset of system tables whose readers cannot observe a
      * selected snapshot.</p>
      */
-    SUPPORTS_SCAN_PARAM_OPTIONS
+    SUPPORTS_SCAN_PARAM_OPTIONS,
+    /**
+     * Indicates the connector resolves {@code FOR VERSION AS OF} / {@code FOR TIME AS OF} inside the branch that
+     * an {@code @branch('name')} on the same relation names, as in {@code t@branch('dev') FOR VERSION AS OF 2}:
+     * for a source whose branches are chains of versions of their own (e.g. Lance).
+     *
+     * <p>fe-core rejects a relation that carries both a {@code FOR ... AS OF} clause and a scan param, unless the
+     * scan param is {@code @branch} and the table's connector declares this; it then hands the connector the
+     * snapshot spec qualified with the branch ({@code ConnectorTimeTravelSpec#getBranch}). The rejection is
+     * REQUIRED for every other connector: one that did not read the qualifier would answer with a version of
+     * its main chain.</p>
+     *
+     * <p><b>Scope: catalog-wide only.</b> fe-core checks it before reading anything of the table, whose latest
+     * schema a relation that selects a branch may not be able to read.</p>
+     */
+    SUPPORTS_BRANCH_TIME_TRAVEL,
+    /**
+     * Admits spatial leaves inside ARRAY elements, MAP values and STRUCT fields in column DDL.
+     * The connector still validates table format/version and spatial identity before mutations.
+     *
+     * <p><b>Scope: catalog-wide only.</b> CREATE needs this answer before the target table exists.
+     * This does not admit spatial MAP keys, Variant fields, or Doris internal-table storage.</p>
+     */
+    SUPPORTS_NESTED_SPATIAL_TYPES,
+    /**
+     * Indicates the connector's column defaults apply to writes only: they are carried by the
+     * request-scoped writer schema ({@code ConnectorWritePlanProvider.getWriteColumns}), not by the read
+     * schema (e.g. Iceberg {@code write-default}).
+     *
+     * <p>fe-core then resolves {@code DEFAULT(column)} against the writer schema a statement pinned for its
+     * write target: in INSERT VALUES, by name against the target in INSERT ... SELECT, and in the
+     * predicates of UPDATE / MERGE on the target. Anywhere else, e.g. in a plain SELECT, {@code
+     * DEFAULT(column)} on such a table is rejected instead of answering NULL from the read schema.
+     * Connectors whose read schema carries the column defaults (hive) must NOT declare it.</p>
+     *
+     * <p><b>Scope: catalog-wide OR per-table.</b> An iceberg-on-HMS table inherits it through the per-table
+     * set the gateway reflects from its sibling, exactly like {@link #SUPPORTS_NESTED_COLUMN_PRUNE}.</p>
+     */
+    SUPPORTS_WRITE_ONLY_DEFAULTS,
+    /**
+     * Indicates the engine reads this catalog's views through {@link ConnectorViewOps#getViewMetadata} and serves
+     * SHOW CREATE VIEW for them. For a view read through its SQL representations it picks the representation itself,
+     * binds it in the namespace saved in the view, checks the result against the declared columns, and checks the
+     * caller's privileges on the relations the view reads (invoker rights). A view whose snapshot carries a stored
+     * definition ({@link ConnectorViewMetadata#legacyDefinition()}), such as a traditional Hive view, is analyzed in
+     * the catalog and database that hold it and keeps the view-level privilege contract, which then also covers what
+     * it reads, views read through representations included. Without the capability the engine keeps the original
+     * contract for every view: one {@link ConnectorViewOps#getViewDefinition} per read, analyzed in the catalog and
+     * database that hold the view. Only meaningful together with {@link #SUPPORTS_VIEW}.
+     *
+     * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for
+     * {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads any view.</p>
+     */
+    SUPPORTS_VIEW_METADATA
 }

@@ -22,7 +22,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.MetaCache;
 import org.apache.doris.connector.cache.MetaCacheDefinition;
-import org.apache.doris.connector.cache.MetaCacheSizeEstimators;
 import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
@@ -290,9 +289,18 @@ public abstract class ExternalCatalogMetaCache implements ExternalMetaCache {
         Function<K, V> loader = wrapSchemaValidator(entryDef.getLoader(), entryDef.getValueType());
         MetaCacheDefinition.Builder<K, V> builder = MetaCacheDefinition.<K, V>builder(
                 entryDef.getName(), cacheSpec, entryDef.getInvalidation()::scope)
-                .sizeEstimator(MetaCacheSizeEstimators.reflective());
+                .sizeEstimator(entryDef.getSizeEstimator());
         if (loader != null) {
             builder.loader(loader);
+        }
+        if (SchemaCacheValue.class.isAssignableFrom(entryDef.getValueType())) {
+            // A sibling may disable caching for its own tables. Keep explicit catalog schema TTLs
+            // ahead of positive sibling TTLs, as for a standalone connector.
+            builder.retainIf(value -> ((SchemaCacheValue) value).schemaCacheTtlSecondOverride().orElse(1) > 0);
+            if (!catalogProperties.containsKey(metaCacheTtlKey(entryDef.getName()))) {
+                builder.accessTtlSeconds(value -> ((SchemaCacheValue) value).schemaCacheTtlSecondOverride()
+                        .orElse(cacheSpec.getTtlSecond()));
+            }
         }
         if (entryDef.isAutoRefresh() && Config.external_cache_refresh_time_minutes > 0) {
             builder.refreshAfterWrite(

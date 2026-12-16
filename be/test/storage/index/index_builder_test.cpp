@@ -20,30 +20,43 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <set>
+#include <type_traits>
 
 #include "common/config.h"
 #include "core/assert_cast.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "storage/index/clucene_terms.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_writer.h"
-#include "storage/index/snii/query/term_query.h"
+#include "storage/index/inverted/snii/snii_query_oracle.h"
+#include "storage/iterators.h"
 #include "storage/olap_common.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/comparison_predicate.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/segment/array_index_input.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/storage_engine.h"
+#include "storage/storage_layout.h"
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 
 namespace doris {
 using namespace testing;
@@ -51,13 +64,13 @@ using namespace testing;
 class ScopedIndexBuilderDebugPoints {
 public:
     ScopedIndexBuilderDebugPoints() : _debug_points_enabled(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->clear();
     }
 
     ~ScopedIndexBuilderDebugPoints() {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = _debug_points_enabled;
+        test::set_config(config::enable_debug_points, _debug_points_enabled);
     }
 
     void enable(const std::string& name) { DebugPoints::instance()->add(name); }
@@ -67,6 +80,9 @@ private:
 };
 
 class IndexBuilderTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         char buffer[MAX_PATH_LEN];
@@ -85,7 +101,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 0;
@@ -116,9 +132,12 @@ protected:
     }
 
     void TearDown() override {
-        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
-        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        // The tablet refers to the engine, and the searcher cache goes back only after both are
+        // gone. The files go last, so a failed delete cannot skip putting ExecEnv back.
         _tablet.reset();
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(_previous_searcher_cache);
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
     }
 
     void create_tablet_schema(TabletSchemaSPtr tablet_schema, KeysType keystype,
@@ -183,38 +202,10 @@ protected:
         return tablet_meta;
     }
 
-    // Helper to create rowset meta
-    void init_rs_meta(RowsetMetaSharedPtr& rs_meta, TabletSchemaSPtr tablet_schema, int64_t start,
-                      int64_t end) {
-        RowsetMetaPB rowset_meta_pb;
-        rowset_meta_pb.set_rowset_id(540081);
-        rowset_meta_pb.set_tablet_id(15673);
-        rowset_meta_pb.set_tablet_schema_hash(567997577);
-        rowset_meta_pb.set_rowset_type(RowsetTypePB::BETA_ROWSET);
-        rowset_meta_pb.set_rowset_state(RowsetStatePB::VISIBLE);
-        rowset_meta_pb.set_start_version(start);
-        rowset_meta_pb.set_end_version(end);
-        rowset_meta_pb.set_num_rows(3929);
-        rowset_meta_pb.set_total_disk_size(84699);
-        rowset_meta_pb.set_data_disk_size(84464);
-        rowset_meta_pb.set_index_disk_size(235);
-        rowset_meta_pb.set_num_segments(2);
-
-        rs_meta->init_from_pb(rowset_meta_pb);
-        rs_meta->set_tablet_schema(tablet_schema);
-    }
-
-    void prepare_single_index_build(int64_t rowset_id, bool with_commit_tso = false) {
-        if (with_commit_tso) {
-            _tablet_schema->append_column(*create_commit_tso_column(3));
-        }
-        auto tablet_path = _absolute_dir + "/" + std::to_string(rowset_id);
-        _tablet->_tablet_path = tablet_path;
-        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
-        ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
-
+    RowsetWriterContext single_index_writer_context(const std::string& tablet_path,
+                                                    Version version) {
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(rowset_id);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = _tablet->tablet_id();
         writer_context.tablet_schema_hash = _tablet_meta->schema_hash();
         writer_context.partition_id = 10;
@@ -222,8 +213,40 @@ protected:
         writer_context.tablet_path = tablet_path;
         writer_context.rowset_state = VISIBLE;
         writer_context.tablet_schema = _tablet_schema;
-        writer_context.version = Version(10, 10);
+        writer_context.version = version;
+        return writer_context;
+    }
 
+    void prepare_single_index_build(int64_t tablet_dir_id, bool with_commit_tso = false) {
+        if (with_commit_tso) {
+            _tablet_schema->append_column(*create_commit_tso_column(3));
+        }
+        auto tablet_path = _absolute_dir + "/" + std::to_string(tablet_dir_id);
+        _tablet->_tablet_path = tablet_path;
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
+
+        RowsetSharedPtr rowset;
+        ASSERT_NO_FATAL_FAILURE(add_rowset_with_rows(Version(10, 10), with_commit_tso, &rowset));
+
+        TOlapTableIndex index;
+        index.index_id = 101;
+        index.index_name = "k1_index";
+        index.columns.emplace_back("k1");
+        index.column_unique_ids.push_back(1);
+        index.index_type = TIndexType::INVERTED;
+        _alter_indexes.push_back(std::move(index));
+    }
+
+    Status build_single_index() {
+        IndexBuilder builder(*_engine_ref, _tablet, _columns, _alter_indexes, false);
+        RETURN_IF_ERROR(builder.init());
+        return builder.do_build_inverted_index();
+    }
+
+    // Adds a rowset with eight rows.
+    void add_rowset_with_rows(Version version, bool with_commit_tso, RowsetSharedPtr* rowset) {
+        auto writer_context = single_index_writer_context(_tablet->tablet_path(), version);
         auto result = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
         ASSERT_TRUE(result.has_value()) << result.error();
         auto rowset_writer = std::move(result).value();
@@ -242,24 +265,18 @@ protected:
         block.set_columns(std::move(columns));
         ASSERT_TRUE(rowset_writer->add_block(&block).ok());
         ASSERT_TRUE(rowset_writer->flush().ok());
-
-        RowsetSharedPtr rowset;
-        ASSERT_TRUE(rowset_writer->build(rowset).ok());
-        ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
-
-        TOlapTableIndex index;
-        index.index_id = 101;
-        index.index_name = "k1_index";
-        index.columns.emplace_back("k1");
-        index.column_unique_ids.push_back(1);
-        index.index_type = TIndexType::INVERTED;
-        _alter_indexes.push_back(std::move(index));
+        ASSERT_TRUE(rowset_writer->build(*rowset).ok());
+        ASSERT_TRUE(_tablet->add_rowset(*rowset).ok());
     }
 
-    Status build_single_index() {
-        IndexBuilder builder(*_engine_ref, _tablet, _columns, _alter_indexes, false);
-        RETURN_IF_ERROR(builder.init());
-        return builder.do_build_inverted_index();
+    // Adds a rowset without rows, such as the [0-1] rowset a tablet starts with.
+    void add_empty_rowset(Version version, RowsetSharedPtr* rowset) {
+        auto writer_context = single_index_writer_context(_tablet->tablet_path(), version);
+        auto result = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        ASSERT_TRUE(result.value()->build(*rowset).ok());
+        ASSERT_EQ((*rowset)->num_segments(), 0);
+        ASSERT_TRUE(_tablet->add_rowset(*rowset).ok());
     }
 
     // One SNII inverted index for the schema/plan helpers below.
@@ -342,7 +359,7 @@ protected:
                                      const std::string& tablet_path,
                                      RowsetSharedPtr* rowset) const {
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(15691);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = tablet->tablet_id();
         writer_context.tablet_schema_hash = tablet->schema_hash();
         writer_context.partition_id = 10;
@@ -412,6 +429,107 @@ protected:
         RETURN_IF_ERROR(builder.do_build_inverted_index());
         *output_rowsets = builder._output_rowsets;
         return Status::OK();
+    }
+
+    // More [] rows than one BUILD INDEX read batch (block_row_max) holds, so the builder's
+    // first block is all [].
+    static int32_t empty_rows_before_items() {
+        OlapReaderStatistics stats;
+        const StorageReadOptions options(stats);
+        return static_cast<int32_t>(options.block_row_max) + 32;
+    }
+
+    // A tablet whose NOT NULL ARRAY<VARCHAR> column `tags` (unique id 2) holds
+    // empty_rows_before_items() rows of [], then ["a"] and ["b", "a"], in one rowset.
+    void create_rows_after_all_empty_block(InvertedIndexStorageFormatPB format, int64_t id,
+                                           TabletSharedPtr* tablet) {
+        const auto tablet_path = _absolute_dir + "/" + std::to_string(id);
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(DUP_KEYS);
+        schema_pb.set_inverted_index_storage_format(format);
+        auto tablet_schema = std::make_shared<TabletSchema>();
+        tablet_schema->init_from_pb(schema_pb);
+
+        TabletColumn key_column;
+        key_column.set_unique_id(1);
+        key_column.set_name("k1");
+        key_column.set_type(FieldType::OLAP_FIELD_TYPE_INT);
+        key_column.set_length(4);
+        key_column.set_index_length(4);
+        key_column.set_is_key(true);
+        key_column.set_is_nullable(false);
+        tablet_schema->append_column(key_column);
+
+        TabletColumn array_column;
+        array_column.set_unique_id(2);
+        array_column.set_name("tags");
+        array_column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+        array_column.set_is_nullable(false);
+        TabletColumn item_column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                 FieldType::OLAP_FIELD_TYPE_VARCHAR, true);
+        item_column.set_length(64);
+        array_column.add_sub_column(item_column);
+        tablet_schema->append_column(array_column);
+
+        ASSERT_TRUE(create_snii_drop_tablet(tablet_schema, tablet_path, tablet).ok());
+
+        RowsetWriterContext writer_context;
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
+        writer_context.tablet_id = (*tablet)->tablet_id();
+        writer_context.tablet_schema_hash = (*tablet)->schema_hash();
+        writer_context.partition_id = 10;
+        writer_context.rowset_type = BETA_ROWSET;
+        writer_context.tablet_path = tablet_path;
+        writer_context.rowset_state = VISIBLE;
+        writer_context.tablet_schema = tablet_schema;
+        writer_context.version = Version(10, 10);
+        auto res = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        auto rowset_writer = std::move(res).value();
+
+        const int32_t empty_rows = empty_rows_before_items();
+        Block block = tablet_schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        for (int32_t i = 0; i < empty_rows + 2; ++i) {
+            columns[0]->insert_data(reinterpret_cast<const char*>(&i), sizeof(i));
+            Array arr;
+            if (i == empty_rows) {
+                arr.push_back(Field::create_field<TYPE_STRING>("a"));
+            } else if (i == empty_rows + 1) {
+                arr.push_back(Field::create_field<TYPE_STRING>("b"));
+                arr.push_back(Field::create_field<TYPE_STRING>("a"));
+            }
+            columns[1]->insert(Field::create_field<TYPE_ARRAY>(arr));
+        }
+        block = tablet_schema->create_storage_block();
+        block.set_columns(std::move(columns));
+        ASSERT_TRUE(rowset_writer->add_block(&block).ok());
+        ASSERT_TRUE(rowset_writer->flush().ok());
+        RowsetSharedPtr source_rowset;
+        ASSERT_TRUE(rowset_writer->build(source_rowset).ok());
+        ASSERT_TRUE((*tablet)->add_rowset(source_rowset).ok());
+    }
+
+    // Every term of the CLucene index index_id on rowset's first segment, in term order, each
+    // with the documents holding it.
+    static std::vector<std::pair<std::string, std::vector<int>>> clucene_terms(
+            const RowsetSharedPtr& rowset, int32_t column_unique_id, int64_t index_id) {
+        const TabletIndex* index_meta = nullptr;
+        for (const auto* candidate : rowset->tablet_schema()->inverted_indexs(column_unique_id)) {
+            if (candidate->index_id() == index_id) {
+                index_meta = candidate;
+            }
+        }
+        EXPECT_NE(index_meta, nullptr) << "index " << index_id << " missing from the schema";
+        auto segment_path = rowset->segment_path(0);
+        EXPECT_TRUE(segment_path.has_value()) << segment_path.error();
+        if (index_meta == nullptr || !segment_path.has_value()) {
+            return {};
+        }
+        return segment_v2::clucene_terms(
+                std::string {segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(
+                        segment_path.value())},
+                rowset->tablet_schema()->get_inverted_index_storage_format(), index_meta);
     }
 
     static std::string snii_index_path_of(const RowsetSharedPtr& rowset) {
@@ -553,8 +671,8 @@ protected:
     // Builds a k2 index over a rowset whose schema owns a k1 index that was never
     // written, and returns the index ids present in the output rowset's index
     // file. `leave_empty_index_file` picks between the two shapes a source
-    // segment with no index content can have on disk: a zero-byte file (read as
-    // INVERTED_INDEX_BYPASS) or no file at all (INVERTED_INDEX_FILE_NOT_FOUND).
+    // segment with no index content can have on disk: a zero-byte file or no file
+    // at all. Both are read as INVERTED_INDEX_FILE_NOT_FOUND.
     //
     // The rowset is written BEFORE the schema gains k1, so k1 has no content
     // anywhere and nothing can be lost by either shape. That is not an artifact
@@ -562,7 +680,7 @@ protected:
     // index opened a directory, and every non-VARIANT index opens its directory
     // eagerly in IndexColumnWriter::create(). A zero-byte file therefore cannot
     // be a former home of some other index's data.
-    std::set<int64_t> build_k2_index_over_unwritten_k1(int64_t tablet_id, int64_t rowset_id,
+    std::set<int64_t> build_k2_index_over_unwritten_k1(int64_t tablet_id, int64_t source_tablet_id,
                                                        bool leave_empty_index_file) {
         auto tablet_path = _absolute_dir + "/" + std::to_string(tablet_id);
         _tablet->_tablet_path = tablet_path;
@@ -571,12 +689,12 @@ protected:
 
         RowsetSharedPtr rowset;
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(rowset_id);
-        writer_context.tablet_id = rowset_id;
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
+        writer_context.tablet_id = source_tablet_id;
         writer_context.tablet_schema_hash = 567997577;
         writer_context.partition_id = 10;
         writer_context.rowset_type = BETA_ROWSET;
-        writer_context.tablet_path = _absolute_dir + "/" + std::to_string(rowset_id);
+        writer_context.tablet_path = _absolute_dir + "/" + std::to_string(source_tablet_id);
         writer_context.rowset_state = VISIBLE;
         writer_context.tablet_schema = _tablet_schema;
         writer_context.version.first = 10;
@@ -631,9 +749,7 @@ protected:
             auto reader = std::make_unique<segment_v2::IndexFileReader>(
                     io::global_local_filesystem(), source_prefix, InvertedIndexStorageFormatPB::V2);
             auto st = reader->init();
-            EXPECT_TRUE(leave_empty_index_file ? st.is<ErrorCode::INVERTED_INDEX_BYPASS>()
-                                               : st.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>())
-                    << st;
+            EXPECT_TRUE(st.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>()) << st;
         }
 
         TOlapTableIndex k2_index;
@@ -683,6 +799,12 @@ protected:
     std::string _current_dir;
     std::string _absolute_dir;
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
+    // ExecEnv's searcher cache before SetUp installed _inverted_index_searcher_cache, which the
+    // fixture frees. Without putting it back, a later case in the process that reaches
+    // InvertedIndexSearcherCache::instance() without installing its own (BetaRowset::remove()
+    // does when it drops an indexed rowset) uses freed memory instead of failing on null.
+    InvertedIndexSearcherCache* _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
 
     constexpr static uint32_t MAX_PATH_LEN = 1024;
     constexpr static std::string_view dest_dir = "./ut_dir/index_builder_test";
@@ -827,6 +949,109 @@ TEST_F(IndexBuilderTest, HandleSingleRowsetPreservesOrdinaryAppendFailure) {
     EXPECT_EQ(status.msg(), "debug point: handle_single_rowset_write_inverted_index_data_error");
 }
 
+// A storage policy moved a rowset with data to remote storage. BUILD INDEX cannot write index
+// files there, so it must fail and name the rowset instead of skipping it and reporting success.
+TEST_F(IndexBuilderTest, BuildFailsOnCooledRowsetWithData) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16607));
+    auto source = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(source, nullptr);
+    ASSERT_GT(source->num_segments(), 0);
+    source->rowset_meta()->set_resource_id("remote_resource");
+    ASSERT_FALSE(source->is_local());
+
+    auto status = build_single_index();
+
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    EXPECT_THAT(status.msg(), HasSubstr(fmt::format("tablet_id={}", _tablet->tablet_id())));
+    EXPECT_THAT(status.msg(), HasSubstr(source->rowset_id().to_string()));
+    EXPECT_THAT(status.msg(), HasSubstr("[10-10]"));
+    auto current = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), source->rowset_id());
+    EXPECT_FALSE(current->tablet_schema()->has_inverted_index_with_index_id(101));
+}
+
+// A tablet that keeps receiving loads has its older rowsets cooled and its newer ones local.
+// The failed build must not index the local rowsets either, so it changes nothing on the tablet.
+TEST_F(IndexBuilderTest, BuildFailsOnCooledRowsetWithoutIndexingLocalRowsets) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16611));
+    auto cooled = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(cooled, nullptr);
+    cooled->rowset_meta()->set_resource_id("remote_resource");
+    RowsetSharedPtr local;
+    ASSERT_NO_FATAL_FAILURE(add_rowset_with_rows(Version(11, 11), false, &local));
+    ASSERT_TRUE(local->is_local());
+
+    auto status = build_single_index();
+
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    auto current = _tablet->get_rowset_by_version(Version(11, 11));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), local->rowset_id());
+    EXPECT_FALSE(current->tablet_schema()->has_inverted_index_with_index_id(101));
+}
+
+// Cooldown also moves rowsets without rows, such as [0-1]. They have no data to index, so the
+// build still covers the local rowsets and succeeds.
+TEST_F(IndexBuilderTest, BuildSkipsCooledEmptyRowset) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16608));
+    RowsetSharedPtr empty_rowset;
+    ASSERT_NO_FATAL_FAILURE(add_empty_rowset(Version(0, 1), &empty_rowset));
+    empty_rowset->rowset_meta()->set_resource_id("remote_resource");
+    auto source = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(source, nullptr);
+
+    auto status = build_single_index();
+
+    ASSERT_TRUE(status.ok()) << status;
+    auto built = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(built, nullptr);
+    EXPECT_NE(built->rowset_id(), source->rowset_id());
+    EXPECT_TRUE(built->tablet_schema()->has_inverted_index_with_index_id(101));
+    auto cooled = _tablet->get_rowset_by_version(Version(0, 1));
+    ASSERT_NE(cooled, nullptr);
+    EXPECT_EQ(cooled->rowset_id(), empty_rowset->rowset_id());
+}
+
+// A rowset cooled after its index was built has nothing left to build, so a resent task succeeds.
+TEST_F(IndexBuilderTest, BuildSkipsCooledRowsetThatHasTheIndex) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16609));
+    auto status = build_single_index();
+    ASSERT_TRUE(status.ok()) << status;
+    auto built = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(built, nullptr);
+    ASSERT_TRUE(built->tablet_schema()->has_inverted_index_with_index_id(101));
+    built->rowset_meta()->set_resource_id("remote_resource");
+
+    status = build_single_index();
+
+    EXPECT_TRUE(status.ok()) << status;
+    auto current = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), built->rowset_id());
+}
+
+// DROP INDEX skips a cooled rowset that has the index instead of failing, and leaves the remote
+// rowset as it is.
+TEST_F(IndexBuilderTest, DropSkipsCooledRowset) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16610));
+    auto status = build_single_index();
+    ASSERT_TRUE(status.ok()) << status;
+    auto built = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(built, nullptr);
+    ASSERT_GT(built->num_segments(), 0);
+    built->rowset_meta()->set_resource_id("remote_resource");
+
+    IndexBuilder drop_builder(*_engine_ref, _tablet, _columns, _alter_indexes, true);
+    ASSERT_TRUE(drop_builder.init().ok());
+    status = drop_builder.do_build_inverted_index();
+
+    EXPECT_TRUE(status.ok()) << status;
+    auto current = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), built->rowset_id());
+}
+
 TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     // 0. prepare tablet path
     auto tablet_path = _absolute_dir + "/" + std::to_string(15676);
@@ -848,7 +1073,7 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15676);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15676;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -934,24 +1159,25 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     bool dir_exists = false;
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15676_0.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == source_rowset_id + "_0.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15676_0.dat") != std::string::npos) {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -996,7 +1222,7 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15676);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15676;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1099,24 +1325,25 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
     bool dir_exists = false;
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15676_0.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == source_rowset_id + "_0.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15676_0.dat") != std::string::npos) {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -1140,7 +1367,7 @@ TEST_F(IndexBuilderTest, BuildInvertedIndexAfterWritingDataTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15673);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15673;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1283,7 +1510,7 @@ TEST_F(IndexBuilderTest, BuildInvertedIndexAfterWritingDataTest) {
 // nothing to carry over, and every requested index is built from the raw columns.
 TEST_F(IndexBuilderTest, BuildIndexOverEmptyIndexFileTest) {
     // Without tolerating the empty index file this fails the whole ALTER with
-    // [E-6004]inverted index file ... is empty.
+    // [E-6003]inverted index file ... is empty.
     EXPECT_EQ(build_k2_index_over_unwritten_k1(14695, 15695, true), (std::set<int64_t> {2}));
 }
 
@@ -1328,7 +1555,7 @@ TEST_F(IndexBuilderTest, BuildAnnIndexAfterWritingDataTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15686);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15686;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1491,7 +1718,7 @@ TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTest) {
 
     // 3. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15675);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15675;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1661,7 +1888,7 @@ TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTestV1) {
 
     // 6. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15674);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15674;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1810,7 +2037,7 @@ TEST_F(IndexBuilderTest, MultiSegmentBuildIndexTest) {
 
     // 2. Create a rowset writer context with segment size set to trigger multiple segments
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15677);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15677;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1964,7 +2191,7 @@ TEST_F(IndexBuilderTest, NonExistentColumnIndexTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15678);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15678;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2140,7 +2367,7 @@ TEST_F(IndexBuilderTest, RenameColumnIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15679);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15679;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2296,7 +2523,7 @@ TEST_F(IndexBuilderTest, AddNonExistentColumnIndexWhenOneExistsTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15679);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15679;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2470,7 +2697,7 @@ TEST_F(IndexBuilderTest, AddNonExistentColumnIndexWhenOneExistsTestV1) {
 
     // 7. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15680);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15680;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2622,7 +2849,7 @@ TEST_F(IndexBuilderTest, NonNullIndexDataTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15681);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15681;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2697,7 +2924,7 @@ TEST_F(IndexBuilderTest, NonNullIndexDataTest) {
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_EQ(builder._alter_index_ids.size(), 1);
 
-    // 9. Build index - should trigger _add_data rather than _add_nullable
+    // 9. Build index - should take _add_column without a null map
     status = builder.do_build_inverted_index();
     EXPECT_TRUE(status.ok()) << status.to_string();
 
@@ -2748,7 +2975,7 @@ TEST_F(IndexBuilderTest, NonExistentColumnUniqueIdTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15682);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15682;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2881,7 +3108,7 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
 
     // 7. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15683);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15683;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2966,24 +3193,25 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
     EXPECT_TRUE(dir_exists);
 
     // Verify no index files in the new directory
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15683_0_1.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == source_rowset_id + "_0_1.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15683_0.dat") != std::string::npos) {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0_1.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0_1.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -3007,7 +3235,7 @@ TEST_F(IndexBuilderTest, ResourceCleanupTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15684);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15684;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3105,8 +3333,9 @@ TEST_F(IndexBuilderTest, ResourceCleanupTest) {
     EXPECT_TRUE(io::global_local_filesystem()->exists(tablet_path, &exists).ok());
     EXPECT_TRUE(exists);
 
-    auto rowset_id = extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat");
-    EXPECT_TRUE(_engine_ref->check_rowset_id_in_unused_rowsets(rowset_id))
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    EXPECT_TRUE(
+            _engine_ref->check_rowset_id_in_unused_rowsets(builder._output_rowsets[0]->rowset_id()))
             << "Rowset id should be in unused rowsets";
 }
 
@@ -3164,7 +3393,7 @@ TEST_F(IndexBuilderTest, ArrayTypeIndexTest) {
 
     // 5. Create a rowset writer
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(14685);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 14685;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3234,10 +3463,9 @@ TEST_F(IndexBuilderTest, ArrayTypeIndexTest) {
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     // 10. Verify that the index has been created
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
     std::string segment_path = local_segment_path(
-            tablet->tablet_path(),
-            extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat").to_string(),
-            0);
+            tablet->tablet_path(), builder._output_rowsets[0]->rowset_id().to_string(), 0);
 
     if (tablet_schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
         // V1 format
@@ -3256,6 +3484,339 @@ TEST_F(IndexBuilderTest, ArrayTypeIndexTest) {
     }
 }
 
+// The values an index writer is fed, std::nullopt for a NULL row or item.
+class RecordingIndexColumnWriter final : public segment_v2::IndexColumnWriter {
+public:
+    Status init() override { return Status::OK(); }
+    explicit RecordingIndexColumnWriter(FieldType type = FieldType::OLAP_FIELD_TYPE_CHAR)
+            : _type(type) {}
+    Status add_values(const uint8_t* data, size_t n) override {
+        last_values = data;
+        max_batch_size = std::max(max_batch_size, n);
+        for (size_t i = 0; i < n; ++i) {
+            if (field_is_slice_type(_type)) {
+                values.emplace_back(reinterpret_cast<const Slice*>(data)[i].to_string());
+            } else {
+                const size_t width = field_type_size(_type);
+                values.emplace_back(
+                        std::string(reinterpret_cast<const char*>(data) + i * width, width));
+            }
+        }
+        return Status::OK();
+    }
+    Status add_array_values(size_t field_size, const uint8_t* data, const uint8_t* null_map,
+                            const uint64_t* offsets_ptr, size_t num_rows) override {
+        const auto* offsets = offsets_ptr;
+        const auto* cells = reinterpret_cast<const char*>(data);
+        EXPECT_NE(data, nullptr);
+        last_values = data;
+        array_batch_rows.push_back(num_rows);
+        array_nulls.resize(array_nulls.size() + num_rows, 0);
+        for (size_t i = 0; i < num_rows; ++i) {
+            array_sizes.push_back(offsets[i + 1] - offsets[i]);
+        }
+        max_batch_size = std::max<size_t>(max_batch_size, offsets[num_rows] - offsets[0]);
+        for (uint64_t j = 0; j < offsets[num_rows] - offsets[0]; ++j) {
+            if (null_map != nullptr && null_map[j] != 0) {
+                values.emplace_back(std::nullopt);
+            } else {
+                if (field_is_slice_type(_type)) {
+                    values.emplace_back(reinterpret_cast<const Slice*>(data)[j].to_string());
+                } else {
+                    values.emplace_back(std::string(cells + j * field_size, field_size));
+                }
+            }
+        }
+        return Status::OK();
+    }
+    Status add_nulls(uint32_t count) override {
+        values.insert(values.end(), count, std::nullopt);
+        return Status::OK();
+    }
+    Status add_array_nulls(const uint8_t* null_map, size_t num_rows) override {
+        std::copy(null_map, null_map + num_rows, array_nulls.end() - num_rows);
+        return Status::OK();
+    }
+    Status finish() override { return Status::OK(); }
+    int64_t size() const override { return 0; }
+    void close_on_error() override {}
+
+    std::vector<std::optional<std::string>> values;
+    size_t max_batch_size = 0;
+    const uint8_t* last_values = nullptr;
+    std::vector<size_t> array_batch_rows;
+    std::vector<size_t> array_sizes;
+    std::vector<uint8_t> array_nulls;
+
+private:
+    FieldType _type;
+};
+
+TEST(ArrayIndexInputTest, FeedsWholeRowsAsOneBatch) {
+    constexpr size_t first_item = 3;
+    const std::vector<uint64_t> row_offsets {500, 501, 501, 1101, 2601, 2601, 2603};
+    const std::vector<uint8_t> outer_nulls {0, 1, 0, 0, 1, 0};
+    auto offsets = ColumnOffset64::create();
+    offsets->get_data().assign(row_offsets.begin(), row_offsets.end());
+    auto dates = ColumnDate::create();
+    auto nulls = ColumnUInt8::create();
+    std::vector<std::optional<std::string>> expected;
+    const size_t n = row_offsets.back() - row_offsets.front();
+    for (size_t i = 0; i < first_item + n; ++i) {
+        const VecDateTimeValue value(false, TIME_DATE, 0, 0, 0, 2024, 1,
+                                     static_cast<uint8_t>(i % 28 + 1));
+        dates->insert_value(value);
+        const bool is_null = i == 0 || i == first_item + 605;
+        nulls->insert_value(is_null);
+        if (i < first_item) {
+            continue;
+        }
+        if (is_null) {
+            expected.emplace_back(std::nullopt);
+        } else {
+            const auto stored = StorageLayout<FieldType::OLAP_FIELD_TYPE_DATE>::to_storage(value);
+            expected.emplace_back(
+                    std::string(reinterpret_cast<const char*>(&stored), sizeof(stored)));
+        }
+    }
+    auto items = ColumnNullable::create(std::move(dates), std::move(nulls));
+    StorageBuffers buffer;
+    RecordingIndexColumnWriter writer(FieldType::OLAP_FIELD_TYPE_DATE);
+    ASSERT_TRUE(segment_v2::feed_array_index(&writer, FieldType::OLAP_FIELD_TYPE_DATE, *items,
+                                             first_item, *offsets, outer_nulls.data(), buffer)
+                        .ok());
+    EXPECT_EQ(writer.values, expected);
+    EXPECT_EQ(writer.array_batch_rows, (std::vector<size_t> {6}));
+    EXPECT_EQ(writer.array_sizes, (std::vector<size_t> {1, 0, 600, 1500, 0, 2}));
+    EXPECT_EQ(writer.array_nulls, outer_nulls);
+    EXPECT_EQ(writer.max_batch_size, n);
+    EXPECT_EQ(buffer.bytes.size(), n * sizeof(uint24_t));
+}
+
+TEST(ArrayIndexInputTest, EmptyRowsStillAdvanceDocumentsAndNullPositions) {
+    constexpr size_t rows = 2051;
+    auto items = ColumnInt32::create();
+    auto offsets = ColumnOffset64::create(rows + 1, 900);
+    std::vector<uint8_t> nulls(rows, 0);
+    nulls[1024] = nulls[rows - 1] = 1;
+    StorageBuffers buffer;
+    RecordingIndexColumnWriter writer(FieldType::OLAP_FIELD_TYPE_INT);
+    ASSERT_TRUE(segment_v2::feed_array_index(&writer, FieldType::OLAP_FIELD_TYPE_INT, *items, 0,
+                                             *offsets, nulls.data(), buffer)
+                        .ok());
+    EXPECT_TRUE(writer.values.empty());
+    EXPECT_EQ(writer.array_batch_rows, (std::vector<size_t> {rows}));
+    EXPECT_EQ(writer.array_sizes, std::vector<size_t>(rows, 0));
+    EXPECT_EQ(writer.array_nulls, nulls);
+    // No element is read, but the SNII BKD writer requires a non-null value pointer.
+    EXPECT_NE(writer.last_values, nullptr);
+}
+
+TEST(ArrayIndexInputTest, BorrowsUnchangedFixedWidthItems) {
+    auto items = ColumnInt32::create();
+    for (int32_t value : {1, 2, 10, 20, 30}) {
+        items->insert_value(value);
+    }
+    auto offsets = ColumnOffset64::create();
+    for (uint64_t value : {100, 102, 103}) {
+        offsets->insert_value(value);
+    }
+    StorageBuffers buffer;
+    RecordingIndexColumnWriter writer(FieldType::OLAP_FIELD_TYPE_INT);
+    ASSERT_TRUE(segment_v2::feed_array_index(&writer, FieldType::OLAP_FIELD_TYPE_INT, *items, 2,
+                                             *offsets, nullptr, buffer)
+                        .ok());
+    EXPECT_EQ(writer.last_values, reinterpret_cast<const uint8_t*>(items->get_data().data() + 2));
+    EXPECT_TRUE(buffer.bytes.empty());
+    EXPECT_EQ(writer.array_sizes, (std::vector<size_t> {2, 1}));
+}
+
+// BUILD INDEX reads CHAR back without its padding, so it pads the rows for a CLucene index, and
+// the items of an ARRAY<CHAR> for every index, to their length, as a load does. The value under a
+// NULL is longer than the CHAR, as load lets it be, and is not read.
+TEST_F(IndexBuilderTest, BuildIndexFeedsCharPaddedToItsLength) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    TabletColumn char_column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                             FieldType::OLAP_FIELD_TYPE_CHAR, true);
+    char_column.set_unique_id(1);
+    char_column.set_name("c_char");
+    char_column.set_length(4);
+    tablet_schema->append_column(char_column);
+    TabletColumn array_column;
+    array_column.set_unique_id(2);
+    array_column.set_name("c_array_char");
+    array_column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+    array_column.set_is_nullable(false);
+    TabletColumn item_column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                             FieldType::OLAP_FIELD_TYPE_CHAR, true);
+    item_column.set_length(4);
+    array_column.add_sub_column(item_column);
+    tablet_schema->append_column(array_column);
+
+    std::vector<TOlapTableIndex> indexes(2);
+    for (int32_t i = 0; i < 2; ++i) {
+        indexes[i].index_id = i + 1;
+        indexes[i].index_name = fmt::format("index_{}", i + 1);
+        indexes[i].columns = {tablet_schema->column(i).name()};
+        indexes[i].column_unique_ids = {i + 1};
+        indexes[i].index_type = TIndexType::type::INVERTED;
+    }
+    IndexBuilder builder(*_engine_ref, nullptr, {}, indexes, false);
+    auto chars = std::make_unique<RecordingIndexColumnWriter>();
+    auto items = std::make_unique<RecordingIndexColumnWriter>();
+    const auto& char_values = chars->values;
+    const auto& item_values = items->values;
+    builder._index_column_writers.emplace(std::make_pair(0, 1), std::move(chars));
+    builder._index_column_writers.emplace(std::make_pair(0, 2), std::move(items));
+
+    Block block = tablet_schema->create_storage_block();
+    auto columns = std::move(block).mutate_columns();
+    auto& nullable_chars = assert_cast<ColumnNullable&>(*columns[0]);
+    for (const auto& [value, is_null] : std::vector<std::pair<std::string, uint8_t>> {
+                 {"ab", 0}, {"longer than four", 1}, {"cd", 0}}) {
+        nullable_chars.get_nested_column().insert_data(value.data(), value.size());
+        nullable_chars.get_null_map_data().push_back(is_null);
+    }
+    for (const auto& row : std::vector<std::vector<std::optional<std::string>>> {
+                 {"x"}, {"ab", std::nullopt}, {"abcd"}}) {
+        Array array;
+        for (const auto& item : row) {
+            array.push_back(item ? Field::create_field<TYPE_STRING>(*item) : Field());
+        }
+        columns[1]->insert(Field::create_field<TYPE_ARRAY>(array));
+    }
+    block.set_columns(std::move(columns));
+
+    const Status st = builder._write_inverted_index_data(tablet_schema, 0, &block);
+    ASSERT_TRUE(st.ok()) << st;
+    using Values = std::vector<std::optional<std::string>>;
+    EXPECT_EQ(char_values,
+              (Values {std::string("ab\0\0", 4), std::nullopt, std::string("cd\0\0", 4)}));
+    EXPECT_EQ(item_values,
+              (Values {std::string("x\0\0\0", 4), std::string("ab\0\0", 4), std::nullopt, "abcd"}));
+}
+
+TEST_F(IndexBuilderTest, BuildIndexKeepsNullRowsAcrossRuns) {
+    constexpr size_t rows = 3077;
+    TabletColumn field(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                       FieldType::OLAP_FIELD_TYPE_DATE, true);
+    field.set_name("c_date");
+    auto dates = ColumnDate::create();
+    std::vector<uint8_t> null_map(rows, 0);
+    null_map[0] = null_map[2050] = null_map[rows - 1] = 1;
+    std::vector<std::optional<std::string>> expected;
+    for (size_t i = 0; i < rows; ++i) {
+        const VecDateTimeValue value(false, TIME_DATE, 0, 0, 0, 2024, 1,
+                                     static_cast<uint8_t>(i % 28 + 1));
+        dates->insert_value(value);
+        if (null_map[i]) {
+            expected.emplace_back(std::nullopt);
+        } else {
+            const auto stored = StorageLayout<FieldType::OLAP_FIELD_TYPE_DATE>::to_storage(value);
+            expected.emplace_back(
+                    std::string(reinterpret_cast<const char*>(&stored), sizeof(stored)));
+        }
+    }
+    IndexBuilder builder(*_engine_ref, nullptr, {}, {}, false);
+    auto recorder = std::make_unique<RecordingIndexColumnWriter>(field.type());
+    const auto* recorded = recorder.get();
+    builder._index_column_writers.emplace(std::make_pair(0, 1), std::move(recorder));
+    ASSERT_TRUE(builder._add_column({0, 1}, field, *dates, null_map.data(), rows, /*pad_char=*/true)
+                        .ok());
+    EXPECT_EQ(recorded->values, expected);
+    // The longest run of non-NULL rows is converted at once.
+    EXPECT_EQ(recorded->max_batch_size, 2049);
+    EXPECT_LE(builder._buffers.bytes.size(), 2049 * sizeof(uint24_t));
+}
+
+TEST_F(IndexBuilderTest, BuildIndexReusesStringDescriptorsAcrossNullRuns) {
+    constexpr size_t rows = 3077;
+    TabletColumn field(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                       FieldType::OLAP_FIELD_TYPE_VARCHAR, true);
+    field.set_name("c_string");
+    auto strings = ColumnString::create();
+    std::vector<uint8_t> null_map(rows);
+    std::vector<std::optional<std::string>> expected;
+    for (size_t row = 0; row < rows; ++row) {
+        const auto value = std::to_string(row);
+        strings->insert_data(value.data(), value.size());
+        null_map[row] = row % 2 == 0;
+        expected.emplace_back(null_map[row] ? std::nullopt : std::optional(value));
+    }
+    IndexBuilder builder(*_engine_ref, nullptr, {}, {}, false);
+    auto recorder = std::make_unique<RecordingIndexColumnWriter>(field.type());
+    auto* recorded = recorder.get();
+    builder._index_column_writers.emplace(std::make_pair(0, 1), std::move(recorder));
+    ASSERT_TRUE(
+            builder._add_column({0, 1}, field, *strings, null_map.data(), rows, /*pad_char=*/true)
+                    .ok());
+    EXPECT_EQ(recorded->values, expected);
+    const auto* descriptors = builder._buffers.cells.data();
+    const auto allocated = builder._buffers.cells.allocated_bytes();
+    recorded->values.clear();
+    ASSERT_TRUE(
+            builder._add_column({0, 1}, field, *strings, null_map.data(), rows, /*pad_char=*/true)
+                    .ok());
+    EXPECT_EQ(recorded->values, expected);
+    EXPECT_EQ(builder._buffers.cells.data(), descriptors);
+    EXPECT_EQ(builder._buffers.cells.allocated_bytes(), allocated);
+}
+
+TEST_F(IndexBuilderTest, FloatingPointBuildIndexBorrowsCleanRunsAndPreservesSource) {
+    auto check = [&]<FieldType FT>() {
+        using Value = typename StorageTypeTraits<FT>::StorageType;
+        using UInt = std::conditional_t<sizeof(Value) == sizeof(uint32_t), uint32_t, uint64_t>;
+        using Column =
+                typename PrimitiveTypeTraits<storage_field_type_to_primitive_type(FT)>::ColumnType;
+        constexpr size_t rows = 2051;
+        const Value nan = std::numeric_limits<Value>::quiet_NaN();
+        auto values = Column::create();
+        for (size_t i = 0; i < rows; ++i) {
+            values->insert_value(i == 0 || i == rows - 1 ? nan
+                                                         : static_cast<Value>(i) * Value(0.5));
+        }
+        std::vector<uint8_t> nulls(rows, 0);
+        nulls.front() = nulls.back() = 1;
+        TabletColumn field(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, FT, true);
+        field.set_name("c_float");
+        IndexBuilder builder(*_engine_ref, nullptr, {}, {}, false);
+        auto recorder = std::make_unique<RecordingIndexColumnWriter>(FT);
+        const auto* recorded = recorder.get();
+        builder._index_column_writers.emplace(std::make_pair(0, 1), std::move(recorder));
+
+        ASSERT_TRUE(
+                builder._add_column({0, 1}, field, *values, nulls.data(), rows, /*pad_char=*/true)
+                        .ok());
+        // The run of rows [1, rows - 1) has no NaN and is borrowed from the source.
+        EXPECT_EQ(builder._buffers.bytes.allocated_bytes(), 0);
+        EXPECT_EQ(recorded->last_values,
+                  reinterpret_cast<const uint8_t*>(values->get_data().data() + 1));
+        ASSERT_EQ(recorded->values.size(), rows);
+        EXPECT_EQ(recorded->values.front(), std::nullopt);
+        EXPECT_EQ(recorded->values.back(), std::nullopt);
+        for (size_t i = 1; i + 1 < rows; ++i) {
+            const Value value = static_cast<Value>(i) * Value(0.5);
+            EXPECT_EQ(recorded->values[i],
+                      std::string(reinterpret_cast<const char*>(&value), sizeof(value)));
+        }
+
+        // A non-NULL NaN requires owned canonical bytes for its whole run; the source
+        // keeps its payload.
+        const Value payload_nan = -nan;
+        values->get_data()[512] = payload_nan;
+        ASSERT_TRUE(
+                builder._add_column({0, 1}, field, *values, nulls.data(), rows, /*pad_char=*/true)
+                        .ok());
+        EXPECT_GT(builder._buffers.bytes.allocated_bytes(), 0);
+        EXPECT_EQ(recorded->last_values, builder._buffers.bytes.data());
+        EXPECT_EQ(recorded->values[rows + 512],
+                  std::string(reinterpret_cast<const char*>(&nan), sizeof(nan)));
+        EXPECT_EQ(std::bit_cast<UInt>(values->get_data()[512]), std::bit_cast<UInt>(payload_nan));
+    };
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_FLOAT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_DOUBLE>();
+}
+
 TEST_F(IndexBuilderTest, UniqueKeysTableIndexTest) {
     // 0. prepare tablet path
     auto tablet_path = _absolute_dir + "/" + std::to_string(14688);
@@ -3272,7 +3833,7 @@ TEST_F(IndexBuilderTest, UniqueKeysTableIndexTest) {
 
     // 2. Create a rowset writer context with segment size set to trigger multiple segments
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15677);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15677;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3359,10 +3920,9 @@ TEST_F(IndexBuilderTest, UniqueKeysTableIndexTest) {
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     // 9. Verify that the index was created successfully
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
     std::string segment_path = local_segment_path(
-            _tablet->tablet_path(),
-            extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat").to_string(),
-            0);
+            _tablet->tablet_path(), builder._output_rowsets[0]->rowset_id().to_string(), 0);
 
     if (_tablet_schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
         auto index_path = InvertedIndexDescriptor::get_index_file_path_v1(
@@ -3671,7 +4231,7 @@ TEST_F(IndexBuilderTest, DropOneIndexNotAffectOtherIndexesOnSameColumnTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15690);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15690;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3827,6 +4387,19 @@ TEST_F(IndexBuilderTest, DropOneSniiIndexPreservesSurvivingPhysicalIndex) {
 // build; same key with a changed definition -> rebuild, never inherit; a container
 // key the target schema no longer holds is not inherited; two build indexes on one
 // column share one column group (the "scan the column once" pin).
+TEST_F(IndexBuilderTest, SniiBuildRejectsUnsupportedColumnWithoutCrashing) {
+    auto schema = create_snii_schema(
+            {SniiIndexSpec {.index_id = 1, .index_name = "values", .column_unique_id = 2}});
+    schema->mutable_column(schema->field_index(2)).set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    IndexBuilder::SniiIndexRewritePlan plan;
+    plan.build_columns.emplace_back(2, schema->inverted_indexs(2));
+    IndexBuilder builder(*_engine_ref, nullptr, {}, {}, false);
+    auto status = builder._build_snii_indexes_for_segment(schema, plan, nullptr, nullptr);
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    EXPECT_NE(status.to_string().find("Generic index builder does not support column"),
+              std::string::npos);
+}
+
 TEST_F(IndexBuilderTest, SniiBuildPlanClassifiesInheritBuildReplaceAndDrop) {
     const auto input_schema = create_snii_schema(
             {SniiIndexSpec {.index_id = 1, .index_name = "idx_a", .column_unique_id = 2}});
@@ -4089,6 +4662,108 @@ TEST_F(IndexBuilderTest, SniiBuildFailureCommitsNoRowset) {
     auto rowset = tablet->get_rowset_by_version(Version(10, 10));
     ASSERT_NE(rowset, nullptr);
     EXPECT_EQ(rowset->rowset_id(), source_rowset->rowset_id());
+}
+
+// A NOT NULL array block whose rows are all [] adds no term but still owns its
+// row ids; the rows of the next block must not slide back onto them.
+TEST_F(IndexBuilderTest, SniiBuildArrayIndexAfterAllEmptyBlock) {
+    TabletSharedPtr tablet;
+    ASSERT_NO_FATAL_FAILURE(
+            create_rows_after_all_empty_block(InvertedIndexStorageFormatPB::SNII, 15701, &tablet));
+    std::vector<RowsetSharedPtr> output_rowsets;
+    ASSERT_TRUE(build_snii_index(tablet, {create_build_index(1, "idx_tags", "tags", 2, {})},
+                                 &output_rowsets)
+                        .ok());
+    ASSERT_EQ(output_rowsets.size(), 1U);
+    const auto first = static_cast<uint32_t>(empty_rows_before_items());
+    assert_snii_term(output_rowsets.front(), tablet->tablet_id(), 2, 1, "a", {first, first + 1});
+    assert_snii_term(output_rowsets.front(), tablet->tablet_id(), 2, 1, "b", {first + 1});
+}
+
+// The same through a CLucene index, which numbers a document for every row it is given.
+TEST_F(IndexBuilderTest, BuildArrayIndexAfterAllEmptyBlock) {
+    TabletSharedPtr tablet;
+    ASSERT_NO_FATAL_FAILURE(
+            create_rows_after_all_empty_block(InvertedIndexStorageFormatPB::V2, 15702, &tablet));
+    std::vector<RowsetSharedPtr> output_rowsets;
+    ASSERT_TRUE(build_snii_index(tablet, {create_build_index(1, "idx_tags", "tags", 2, {})},
+                                 &output_rowsets)
+                        .ok());
+    ASSERT_EQ(output_rowsets.size(), 1U);
+    const int first = empty_rows_before_items();
+    EXPECT_EQ(clucene_terms(output_rowsets.front(), 2, 1),
+              (std::vector<std::pair<std::string, std::vector<int>>> {{"a", {first, first + 1}},
+                                                                      {"b", {first + 1}}}));
+}
+
+// With empty-array support disabled, an all-[] read batch must fail the ANN build rather than
+// being skipped and sliding the vectors from the next batch onto the empty rows' ids.
+TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
+    // The [] rows must fill exactly the first read batch, which the adaptive predictor could cut
+    // short of block_row_max.
+    test::set_config(config::enable_adaptive_batch_size, false);
+    test::set_config(config::enable_ann_index_empty_array, false);
+
+    const auto tablet_path = _absolute_dir + "/15703";
+    auto tablet_schema = create_ann_tablet_schema();
+    TabletSharedPtr tablet;
+    ASSERT_TRUE(create_snii_drop_tablet(tablet_schema, tablet_path, &tablet).ok());
+
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
+    writer_context.tablet_id = tablet->tablet_id();
+    writer_context.tablet_schema_hash = tablet->schema_hash();
+    writer_context.partition_id = 10;
+    writer_context.rowset_type = BETA_ROWSET;
+    writer_context.tablet_path = tablet_path;
+    writer_context.rowset_state = VISIBLE;
+    writer_context.tablet_schema = tablet_schema;
+    writer_context.version = Version(10, 10);
+    auto res = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    auto rowset_writer = std::move(res).value();
+
+    // No vector shares a read batch with a [] row, so only the all-[] batch can fail the build.
+    OlapReaderStatistics stats;
+    const StorageReadOptions options(stats);
+    const auto empty_rows = static_cast<int32_t>(options.block_row_max);
+    Block block = tablet_schema->create_storage_block();
+    auto columns = std::move(block).mutate_columns();
+    for (int32_t i = 0; i < empty_rows; ++i) {
+        columns[0]->insert(Field::create_field<TYPE_ARRAY>(Array()));
+    }
+    for (const auto& row : {std::vector<float> {1.0F, 2.0F, 3.0F, 4.0F},
+                            std::vector<float> {5.0F, 6.0F, 7.0F, 8.0F}}) {
+        Array arr;
+        for (float value : row) {
+            arr.push_back(Field::create_field<TYPE_FLOAT>(value));
+        }
+        columns[0]->insert(Field::create_field<TYPE_ARRAY>(arr));
+    }
+    block = tablet_schema->create_storage_block();
+    block.set_columns(std::move(columns));
+    ASSERT_TRUE(rowset_writer->add_block(&block).ok());
+    ASSERT_TRUE(rowset_writer->flush().ok());
+    RowsetSharedPtr source_rowset;
+    ASSERT_TRUE(rowset_writer->build(source_rowset).ok());
+    ASSERT_TRUE(tablet->add_rowset(source_rowset).ok());
+
+    TOlapTableIndex ann_index;
+    ann_index.__set_index_id(1);
+    ann_index.__set_columns({"arr1"});
+    ann_index.__set_index_name("arr1_ann_index");
+    ann_index.__set_index_type(TIndexType::ANN);
+    ann_index.__set_properties({{"index_type", "hnsw"},
+                                {"metric_type", "l2_distance"},
+                                {"dim", "4"},
+                                {"max_degree", "16"}});
+    std::vector<RowsetSharedPtr> output_rowsets;
+    const Status status = build_snii_index(tablet, {ann_index}, &output_rowsets);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_EQ(status.msg(),
+              "Empty arrays in ANN-indexed columns require enable_ann_index_empty_array=true. "
+              "Writing them prevents downgrade to versions without sparse ANN support. "
+              "Index: arr1_ann_index, row: 0");
 }
 
 } // namespace doris

@@ -17,16 +17,21 @@
 
 #pragma once
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
 
+#include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/data_type/primitive_type.h"
 #include "core/types.h"
 #include "exprs/function/cast/cast_base.h"
+#include "exprs/function/cast/cast_to_string.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function_context.h"
 #include "testutil/column_helper.h"
 #include "util/to_string.h"
 
@@ -216,7 +221,8 @@ struct FunctionCastTest : public testing::Test {
                 {nullptr, to_type, "to"},
         };
 
-        EXPECT_TRUE(fn(ctx.get(), block, {0}, 1, block.rows(), nullptr));
+        EXPECT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
+                       nullptr));
 
         auto result = block.get_by_position(1).column;
         auto expected = to.column;
