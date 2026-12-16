@@ -59,8 +59,7 @@ public:
 
     Status init(RuntimeState* state) override;
 
-    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                 bool* was_split) const override;
+    Result<PhysicalSplitPlan> build_physical_splits() const override;
 
     void set_batch_size(size_t batch_size) override;
 

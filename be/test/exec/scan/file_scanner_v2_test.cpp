@@ -1440,15 +1440,15 @@ public:
         return format::NativeTableReader::close();
     }
 
-    Status build_physical_splits(const FileScanSplit&, std::vector<FileScanSplit>*,
-                                 bool* was_split) override {
-        *was_split = false;
-        return split_status;
+    Result<format::ScanSplitPlan> build_physical_splits(const FileScanSplit&) override {
+        RETURN_IF_ERROR_RESULT(split_status);
+        return split_plan;
     }
 
     Status prepare_status;
     Status refresh_status;
     Status split_status;
+    format::ScanSplitPlan split_plan;
     Status read_status;
     int prepare_calls = 0;
     int read_calls = 0;
@@ -1495,6 +1495,7 @@ struct ExpectedScanObservation {
     int warnings = 0;
     int skipped = 0;
     int empty = 0;
+    int pruned = 0;
     bool eof = false;
     bool same_path = false;
 };
@@ -1517,7 +1518,7 @@ void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::
     EXPECT_EQ(eof, expected.eof);
     EXPECT_EQ(scanner._not_found_file_counter->value(), expected.skipped);
     EXPECT_EQ(scanner._empty_file_counter->value(), expected.empty);
-    EXPECT_EQ(state.num_finished_range(), expected.skipped + expected.empty);
+    EXPECT_EQ(state.num_finished_range(), expected.skipped + expected.empty + expected.pruned);
     EXPECT_EQ(bvar::Variable::describe_exposed(metric),
               std::to_string(std::stoull(before) + expected.warnings));
     std::vector<std::string> expected_messages;
@@ -1611,6 +1612,15 @@ protected:
                                expected);
     }
 };
+
+TEST(FileScannerV2Test, EmptySplitPlanCompletesSourceWithoutReadingIt) {
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    reader->split_plan.emplace();
+    reader->read_status = Status::InternalError<false>("A fully pruned split must not be read");
+    check_scan_observation(std::move(reader),
+                           range_with_format("hive", TFileFormatType::FORMAT_PARQUET),
+                           "pruned-input-", false, Status::OK(), 1, {.pruned = 1, .eof = true});
+}
 
 TEST(FileScannerV2Test, ReportsMissingFilesFromLocalParquetAndCsvReaders) {
     const test::ScopedTempDirectory dir("doris_file_scanner_missing_files");

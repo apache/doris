@@ -504,62 +504,60 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
             *eos = true;
             return Status::OK();
         }
-        DORIS_CHECK(_table_reader != nullptr);
-
-        const auto format_type = get_range_format_type(*_params, _current_range);
-        _init_adaptive_batch_size_state(format_type);
-        if (_block_size_predictor != nullptr) {
-            // JNI readers open eagerly in prepare_split(). Always seed the probe before preparing
-            // the next split: its metadata-COUNT decision is not available yet, and the state
-            // exposed by NativeTableReader can still describe the preceding split. Metadata shortcuts
-            // ignore this batch size, while row-scan fallbacks need it for their first physical
-            // read batch.
-            _table_reader->set_batch_size(_predict_reader_batch_rows());
+        RETURN_IF_ERROR(_prepare_current_split());
+        if (_has_prepared_split) {
+            *eos = false;
+            return Status::OK();
         }
-        std::map<std::string, Field> partition_values;
-        RETURN_IF_ERROR(_generate_partition_values(_current_range, &partition_values));
-        const auto status =
-                _prepare_table_reader_split(_current_range, std::move(partition_values));
-        if (!status.ok()) {
-            RETURN_IF_ERROR(_handle_split_error(status));
-            continue;
-        }
-        if (_table_reader->current_split_pruned()) {
-            RETURN_IF_ERROR(_complete_current_split());
-            continue;
-        }
-        _update_file_counter(_file_counter, _current_split);
-        if (!_is_load && _current_split.is_source_split &&
-            _should_refine_source_split(_current_range, _constructed_scanners)) {
-            std::vector<FileScanSplit> generated_splits;
-            bool was_split = false;
-            const auto split_status = _table_reader->build_physical_splits(
-                    _current_split, &generated_splits, &was_split);
-            if (!split_status.ok()) {
-                RETURN_IF_ERROR(_handle_split_error(split_status));
-                continue;
-            }
-            if (was_split) {
-                RETURN_IF_ERROR(_table_reader->abort_split());
-                const bool has_children = !generated_splits.empty();
-                RETURN_IF_ERROR(_retire_current_source_split(std::move(generated_splits)));
-                if (!has_children) {
-                    RETURN_IF_ERROR(_complete_current_split());
-                }
-                continue;
-            }
-        }
-        if (_current_split.is_source_split) {
-            // Non-refinable and metadata-only source splits are already fully prepared and cannot
-            // publish children. Release the source reservation before yielding the scanner worker
-            // so waiters never depend on a later get_block() turn to observe completion.
-            RETURN_IF_ERROR(_retire_current_source_split());
-        }
-        _has_prepared_split = true;
-        _table_reader_rf_num = _applied_rf_num;
-        *eos = false;
-        return Status::OK();
     }
+}
+
+Status FileScannerV2::_prepare_current_split() {
+    DORIS_CHECK(_table_reader != nullptr);
+
+    const auto format_type = get_range_format_type(*_params, _current_range);
+    _init_adaptive_batch_size_state(format_type);
+    if (_block_size_predictor != nullptr) {
+        // JNI readers open eagerly in prepare_split(). Always seed the probe before preparing
+        // the next split: its metadata-COUNT decision is not available yet, and the state
+        // exposed by NativeTableReader can still describe the preceding split. Metadata shortcuts
+        // ignore this batch size, while row-scan fallbacks need it for their first physical
+        // read batch.
+        _table_reader->set_batch_size(_predict_reader_batch_rows());
+    }
+    std::map<std::string, Field> partition_values;
+    RETURN_IF_ERROR(_generate_partition_values(_current_range, &partition_values));
+    const auto status = _prepare_table_reader_split(_current_range, std::move(partition_values));
+    if (!status.ok()) {
+        return _handle_split_error(status);
+    }
+    if (_table_reader->current_split_pruned()) {
+        return _complete_current_split();
+    }
+    _update_file_counter(_file_counter, _current_split);
+    if (!_is_load && _current_split.is_source_split &&
+        _should_refine_source_split(_current_range, _constructed_scanners)) {
+        auto result = _table_reader->build_physical_splits(_current_split);
+        if (!result) {
+            return _handle_split_error(result.error());
+        }
+        if (auto& plan = result.value(); plan.has_value()) {
+            RETURN_IF_ERROR(_table_reader->abort_split());
+            if (plan->empty()) {
+                return _complete_current_split();
+            }
+            return _retire_current_source_split(std::move(*plan));
+        }
+    }
+    if (_current_split.is_source_split) {
+        // Non-refinable and metadata-only source splits are already fully prepared and cannot
+        // publish children. Release the source reservation before yielding the scanner worker
+        // so waiters never depend on a later get_block() turn to observe completion.
+        RETURN_IF_ERROR(_retire_current_source_split());
+    }
+    _has_prepared_split = true;
+    _table_reader_rf_num = _applied_rf_num;
+    return Status::OK();
 }
 
 Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {

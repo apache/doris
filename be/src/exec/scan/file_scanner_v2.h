@@ -172,6 +172,8 @@ private:
     Status _init_io_ctx();
     Status _init_expr_ctxes();
     Status _prepare_next_split(bool* eos);
+    // Skipped, pruned and replaced splits leave _has_prepared_split false.
+    Status _prepare_current_split();
     Status _init_table_reader(const TFileRangeDesc& range);
     Status _create_table_reader_for_format(const TFileRangeDesc& range,
                                            std::unique_ptr<format::ITableReader>* reader) const;

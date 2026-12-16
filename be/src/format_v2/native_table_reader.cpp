@@ -1747,22 +1747,16 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
 
 // Keep planning-reader ownership and every error cleanup in one refinement transaction.
 // NOLINTNEXTLINE(readability-function-size)
-Status NativeTableReader::build_physical_splits(const FileScanSplit& source_split,
-                                                std::vector<FileScanSplit>* splits,
-                                                bool* was_split) {
+Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSplit& source_split) {
     SCOPED_TIMER(_profile.total_timer);
-    DORIS_CHECK(splits != nullptr);
-    DORIS_CHECK(was_split != nullptr);
-    splits->clear();
-    *was_split = false;
     if (!FileReaderFactory::capabilities(_format).physical_splits || _current_split_pruned ||
         _current_split_uses_aggregate_pushdown || _current_task == nullptr) {
-        return Status::OK();
+        return std::nullopt;
     }
     SCOPED_TIMER(_profile.create_reader_timer);
 
     std::unique_ptr<FileReader> reader;
-    RETURN_IF_ERROR(create_file_reader(&reader));
+    RETURN_IF_ERROR_RESULT(create_file_reader(&reader));
     DORIS_CHECK(reader != nullptr);
     auto close_planning_reader = [&]() {
         SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -1779,7 +1773,7 @@ Status NativeTableReader::build_physical_splits(const FileScanSplit& source_spli
         // A failed init may still own partially opened resources. Close it through the same
         // lifecycle path while preserving the initialization error returned to the scanner.
         static_cast<void>(close_planning_reader());
-        return init_status;
+        return ResultError(init_status);
     }
 
     _data_reader.reader = std::move(reader);
@@ -1791,13 +1785,12 @@ Status NativeTableReader::build_physical_splits(const FileScanSplit& source_spli
         if (_data_reader.reader != nullptr) {
             static_cast<void>(close_current_reader());
         }
-        return open_status;
+        return ResultError(open_status);
     }
     if (_data_reader.reader == nullptr) {
         // Constant pruning can close the eagerly opened planning reader. Publish an empty refined
         // source so scanners do not recreate and reopen the same already-rejected file.
-        *was_split = true;
-        return Status::OK();
+        return std::vector<FileScanSplit> {};
     }
 
     if (_supports_aggregate_pushdown(_push_down_agg_type)) {
@@ -1806,7 +1799,7 @@ Status NativeTableReader::build_physical_splits(const FileScanSplit& source_spli
                 _build_file_aggregate_request(_push_down_agg_type, &aggregate_request);
         if (!request_status.ok()) {
             static_cast<void>(close_current_reader());
-            return request_status;
+            return ResultError(request_status);
         }
         FileAggregateResult aggregate_result;
         Status aggregate_status;
@@ -1821,36 +1814,37 @@ Status NativeTableReader::build_physical_splits(const FileScanSplit& source_spli
             // avoids replacing one metadata-only aggregate with N children that repeat the
             // reduction.
             _metadata_aggregate_result = std::move(aggregate_result);
-            return Status::OK();
+            return std::nullopt;
         }
         if (!aggregate_status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) {
             static_cast<void>(close_current_reader());
-            return aggregate_status;
+            return ResultError(aggregate_status);
         }
     }
 
-    std::vector<PhysicalFileSplit> physical_splits;
-    Status status;
-    {
+    auto result = [&] {
         SCOPED_TIMER(_profile.file_reader_total_timer);
-        status = _data_reader.reader->build_physical_splits(&physical_splits, was_split);
-    }
-    if (!status.ok()) {
+        return _data_reader.reader->build_physical_splits();
+    }();
+    if (!result) {
         static_cast<void>(close_current_reader());
-        return status;
+        return ResultError(std::move(result).error());
     }
+    auto& plan = result.value();
+    if (!plan) {
+        return std::nullopt;
+    }
+    auto& physical_splits = *plan;
     const auto& source_range = source_split.source_identity_range();
     if (source_range.__isset.target_split_size && source_range.target_split_size > 0) {
         physical_splits = coalesce_physical_splits(std::move(physical_splits),
                                                    source_range.target_split_size);
     }
-    if (!*was_split || physical_splits.size() == 1) {
+    if (physical_splits.size() == 1) {
         // Reuse the fully planned reader when refinement is unnecessary. Besides avoiding another
         // footer parse, this preserves the request snapshot whose metadata pruning selected the
         // single surviving physical granule.
-        splits->clear();
-        *was_split = false;
-        return Status::OK();
+        return std::nullopt;
     }
     // FileReader descriptors deliberately carry no scanner/table policy. Attach the FE source
     // identity and shared child coordination here so format readers cannot accidentally own range
@@ -1861,7 +1855,8 @@ Status NativeTableReader::build_physical_splits(const FileScanSplit& source_spli
         condition_cache_split_context =
                 std::make_shared<ConditionCacheSplitContext>(physical_splits.size());
     }
-    splits->reserve(physical_splits.size());
+    std::vector<FileScanSplit> splits;
+    splits.reserve(physical_splits.size());
     for (auto& physical_split : physical_splits) {
         FileScanSplit child;
         child.source_range = shared_source_range;
@@ -1874,9 +1869,10 @@ Status NativeTableReader::build_physical_splits(const FileScanSplit& source_spli
         child.condition_cache_split_context = condition_cache_split_context;
         child.format_split_id = physical_split.format_split_id;
         child.format_split_id_end = physical_split.format_split_id_end;
-        splits->push_back(std::move(child));
+        splits.push_back(std::move(child));
     }
-    return close_current_reader();
+    RETURN_IF_ERROR_RESULT(close_current_reader());
+    return splits;
 }
 
 Status TableReaderRuntime::_evaluate_partition_prune_conjuncts(const VExprContextSPtrs& conjuncts,
@@ -2147,12 +2143,8 @@ Status TableReaderRuntime::abort_split() {
 Status TableReaderRuntime::close() {
     return TableReaderRuntime::abort_split();
 }
-Status TableReaderRuntime::build_physical_splits(const FileScanSplit&,
-                                                 std::vector<FileScanSplit>* splits,
-                                                 bool* was_split) {
-    splits->clear();
-    *was_split = false;
-    return Status::OK();
+Result<ScanSplitPlan> TableReaderRuntime::build_physical_splits(const FileScanSplit&) {
+    return std::nullopt;
 }
 std::string TableReaderRuntime::debug_string() const {
     return "TableReaderRuntime{format=" + file_format_to_string(_format) + "}";

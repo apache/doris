@@ -1718,10 +1718,9 @@ public:
 
     int64_t get_total_rows() const override { return _state->total_rows; }
 
-    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                 bool* was_split) const override {
+    Result<PhysicalSplitPlan> build_physical_splits() const override {
         if (_state->physical_split_count < 0) {
-            return FileReader::build_physical_splits(splits, was_split);
+            return FileReader::build_physical_splits();
         }
         if (_state->lifecycle_delay.count() > 0) {
             std::this_thread::sleep_for(_state->lifecycle_delay);
@@ -1729,9 +1728,9 @@ public:
         ++_state->build_physical_splits_count;
         _state->physical_split_saw_open_request = _request != nullptr;
         if (_state->physical_split_error) {
-            return Status::InternalError("injected physical split planning failure");
+            return ResultError(Status::InternalError("injected physical split planning failure"));
         }
-        splits->clear();
+        std::vector<PhysicalFileSplit> splits;
         DORIS_CHECK(_state->physical_split_sizes.empty() ||
                     _state->physical_split_sizes.size() ==
                             cast_set<size_t>(_state->physical_split_count));
@@ -1749,10 +1748,9 @@ public:
                                             ? index
                                             : _state->physical_split_ids[cast_set<size_t>(index)];
             next_start_offset += child.size;
-            splits->push_back(std::move(child));
+            splits.push_back(std::move(child));
         }
-        *was_split = true;
-        return Status::OK();
+        return splits;
     }
 
     Status close() override {
@@ -2400,12 +2398,8 @@ TEST(NativeTableReaderTest, SinglePhysicalSplitReusesPlanningReader) {
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    EXPECT_FALSE(plan.has_value());
     EXPECT_EQ(fake_state->init_count, 1);
     EXPECT_EQ(fake_state->close_count, 0);
     for (const auto* counter_name :
@@ -2455,11 +2449,8 @@ TEST(NativeTableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGenerat
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    EXPECT_FALSE(plan.has_value());
     EXPECT_EQ(fake_state->build_physical_splits_count, 0);
     EXPECT_EQ(fake_state->close_count, 0);
     EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
@@ -2498,9 +2489,8 @@ protected:
         ASSERT_TRUE(_reader->prepare_split(options).ok());
         FileScanSplit source;
         source.range = options.current_range;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        ASSERT_TRUE(_reader->build_physical_splits(source, &children, &was_split).ok());
+        const auto plan = TEST_TRY(_reader->build_physical_splits(source));
+        EXPECT_FALSE(plan.has_value());
         EXPECT_TRUE(_reader->current_split_uses_aggregate_pushdown());
     }
 
@@ -2570,10 +2560,9 @@ TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
         FileScanSplit source_split;
         source_split.range = split_options.current_range;
         source_split.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-        EXPECT_TRUE(was_split);
+        const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+        ASSERT_TRUE(plan.has_value());
+        const auto& children = *plan;
         EXPECT_EQ(children.size(), child_count);
         if (child_count > 1) {
             ASSERT_NE(children[0].source_range, nullptr);
@@ -2635,10 +2624,9 @@ TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].start_offset, 0);
     EXPECT_EQ(children[0].size, 200);
@@ -2655,12 +2643,13 @@ TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     split_options.current_range.__set_file_size(350);
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
     source_split.range = split_options.current_range;
-    children.clear();
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
+    const auto oversized_plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(oversized_plan.has_value());
+    const auto& oversized_children = *oversized_plan;
     // A row group is indivisible; exceeding the target must not pull the following group into it.
-    ASSERT_EQ(children.size(), 2);
-    EXPECT_EQ(children[0].size, 300);
-    EXPECT_EQ(children[1].size, 50);
+    ASSERT_EQ(oversized_children.size(), 2);
+    EXPECT_EQ(oversized_children[0].size, 300);
+    EXPECT_EQ(oversized_children[1].size, 50);
 
     fake_state->physical_split_sizes = {100, 100};
     fake_state->physical_split_ids = {0, 2};
@@ -2668,12 +2657,13 @@ TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     split_options.current_range.__set_file_size(200);
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
     source_split.range = split_options.current_range;
-    children.clear();
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
+    const auto gap_plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(gap_plan.has_value());
+    const auto& gap_children = *gap_plan;
     // Non-consecutive ids represent a pruned row-group gap and must remain separate ownership.
-    ASSERT_EQ(children.size(), 2);
-    EXPECT_EQ(children[0].format_split_id, 0);
-    EXPECT_EQ(children[1].format_split_id, 2);
+    ASSERT_EQ(gap_children.size(), 2);
+    EXPECT_EQ(gap_children[0].format_split_id, 0);
+    EXPECT_EQ(gap_children[1].format_split_id, 2);
 }
 
 TEST(NativeTableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
@@ -2709,10 +2699,9 @@ TEST(NativeTableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].start_offset, 0);
     EXPECT_EQ(children[0].size, 200);
@@ -2794,9 +2783,9 @@ TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesAndClosesFailedReaders)
         FileScanSplit source_split;
         source_split.range = split_options.current_range;
         source_split.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        EXPECT_FALSE(reader.build_physical_splits(source_split, &children, &was_split).ok());
+        const auto error = TEST_RESULT_ERROR(reader.build_physical_splits(source_split));
+        EXPECT_EQ(error.code(),
+                  fail_during_init ? ErrorCode::NOT_FOUND : ErrorCode::INTERNAL_ERROR);
         EXPECT_EQ(fake_state->close_count, 1);
         for (const auto* counter_name : {"TableReader", "CreateReaderTime", "FileReader",
                                          "FileReaderInitTime", "FileReaderCloseTime"}) {
@@ -3218,10 +3207,8 @@ TEST(NativeTableReaderTest, SinglePhysicalSplitUsesFinalRuntimeFilterPlaceholder
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    EXPECT_FALSE(was_split);
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    EXPECT_FALSE(plan.has_value());
     ASSERT_NE(fake_state->last_request, nullptr);
     EXPECT_TRUE(fake_state->last_request->is_count_star_placeholder(LocalColumnId(0)));
     EXPECT_FALSE(fake_state->last_request->is_count_star_placeholder(LocalColumnId(1)));
