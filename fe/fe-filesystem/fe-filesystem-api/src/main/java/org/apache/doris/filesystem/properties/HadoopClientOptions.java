@@ -24,12 +24,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 public final class HadoopClientOptions {
     private static final Set<String> HDFS_SCHEMES = Set.of("hdfs", "viewfs", "jfs");
     private static final Set<String> REMOTE_SCHEMES = Set.of("hdfs", "viewfs", "jfs", "oss");
+    private static final String VIEWFS_MOUNT_PREFIX = "fs.viewfs.mounttable.";
+    // A table name may contain dots. Match the entry before inspecting its source path.
+    private static final Pattern VIEWFS_ENTRY = Pattern.compile(
+            "\\.(link(?:Merge)?(?=\\./)|link(?:Nfly|Regex)(?=\\.)|homedir$|linkFallback$|linkMergeSlash$)");
+    private static final Pattern VIEWFS_CAPTURE = Pattern.compile("\\$(?:\\{\\w+}|\\w+)");
+
     private static final Set<String> HDFS_PROPERTY_KEYS = Set.of(
             "fs.defaultFS", "hadoop.username", "hadoop.security.authentication",
             "hadoop.kerberos.principal", "hadoop.kerberos.keytab");
@@ -108,22 +116,45 @@ public final class HadoopClientOptions {
             }
             return true;
         }
-        if (key.startsWith("fs.viewfs.mounttable.")) {
-            if (!key.contains(".link")) {
-                return key.endsWith(".homedir");
-            }
-            for (String target : value.split(",", -1)) {
-                if (remoteUri(target.trim(), HDFS_SCHEMES) == null) {
-                    throw new IllegalArgumentException("Unsupported mount target for property: " + key);
-                }
-            }
-            return true;
+        if (key.startsWith(VIEWFS_MOUNT_PREFIX)) {
+            return isViewFsMountOption(key, value);
         }
         if (HDFS_PROPERTY_KEYS.contains(key) || USER_CONFIG_KEYS.contains(key)
                 || USER_CONFIG_KEY_PREFIXES.stream().anyMatch(key::startsWith)) {
             return true;
         }
         return HDFS_SCHEMES.stream().anyMatch(scheme -> key.equals("fs." + scheme + ".impl.disable.cache"));
+    }
+
+    private static boolean isViewFsMountOption(String key, String value) {
+        Matcher entry = VIEWFS_ENTRY.matcher(key);
+        if (!entry.find(VIEWFS_MOUNT_PREFIX.length())) {
+            return false;
+        }
+        switch (entry.group(1)) {
+            case "homedir":
+                return true;
+            case "linkMerge":
+            case "linkNfly":
+                for (String target : value.split(",", -1)) {
+                    checkMountTarget(key, target);
+                }
+                break;
+            case "linkRegex":
+                // Hadoop substitutes captures before parsing the URI. Keep the original template in the config.
+                checkMountTarget(key, VIEWFS_CAPTURE.matcher(value).replaceAll("capture"));
+                break;
+            default:
+                // A single URI may itself contain commas.
+                checkMountTarget(key, value);
+        }
+        return true;
+    }
+
+    private static void checkMountTarget(String key, String target) {
+        if (remoteUri(target.trim(), HDFS_SCHEMES) == null) {
+            throw new IllegalArgumentException("Unsupported mount target for property: " + key);
+        }
     }
 
     public static boolean isOssClientOption(String key) {

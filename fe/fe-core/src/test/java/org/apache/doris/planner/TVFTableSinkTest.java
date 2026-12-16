@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -48,6 +49,35 @@ class TVFTableSinkTest {
         Assertions.assertEquals(expected, thrift.getProperties().get("fs.defaultFS"));
         Assertions.assertEquals(expected, thrift.getHadoopConfig().get("fs.defaultFS"));
         Assertions.assertEquals("2", thrift.getProperties().get("dfs.replication"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "jfs://volume, /data/out_, jfs://volume",
+            "jfs://volume/, /data/out_, jfs://volume/",
+            "viewfs:///, /data/out_, viewfs:///",
+            "oss://bucket, /data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket, oss://bucket/data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com"
+    })
+    void writerPathMatchesResolvedFileSystem(String root, String path, String expectedRoot) throws AnalysisException {
+        Map<String, String> props = new HashMap<>(Map.of("file_path", path, "format", "csv"));
+        if (root.startsWith("oss:")) {
+            props.put("oss.hdfs.fs.defaultFS", root);
+            props.put("oss.hdfs.endpoint", "cn-shanghai.oss-dls.aliyuncs.com");
+            props.put("oss.hdfs.access_key", "ak");
+            props.put("oss.hdfs.secret_key", "sk");
+        } else {
+            props.put("fs.defaultFS", root);
+        }
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs", props, List.of());
+        sink.bindDataSink();
+
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals(expectedRoot, thrift.getProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(expectedRoot, thrift.getHadoopConfig().get("fs.defaultFS"));
+        // The native writer strips the filesystem root, then ensures a leading slash.
+        String prefix = expectedRoot.endsWith("/") ? expectedRoot : expectedRoot + "/";
+        Assertions.assertEquals(prefix + "data/out_", thrift.getFilePath());
     }
 
     @Test
