@@ -18,6 +18,8 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DistributionInfo;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.mtmv.ivm.agg.IvmAggApplyContext;
 import org.apache.doris.mtmv.ivm.agg.IvmAggDeltaSlotRef;
@@ -523,12 +525,12 @@ class IvmAggDeltaHandler {
                 keyNames.add(col.getName());
             }
         }
-        // getDistributionColumnNames() returns lowercased names, so resolve via catalog column
-        // to check visibility and preserve original case for IvmUtil.isIvmHiddenColumn().
-        for (String colName : mtmv.getDistributionColumnNames()) {
-            Column col = mtmv.getColumn(colName);
-            if (col != null && col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
-                keyNames.add(col.getName());
+        DistributionInfo distributionInfo = mtmv.getDefaultDistributionInfo();
+        if (distributionInfo instanceof HashDistributionInfo) {
+            for (Column col : ((HashDistributionInfo) distributionInfo).getDistributionColumns()) {
+                if (col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
+                    keyNames.add(col.getName());
+                }
             }
         }
         return keyNames;
