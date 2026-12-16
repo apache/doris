@@ -82,49 +82,140 @@ const schema::external::TField* get_external_field_ptr(
     return field_ptr.field_ptr.get();
 }
 
-bool external_field_has_authoritative_name_mapping(const schema::external::TField& field) {
-    if (field.__isset.name_mapping_is_authoritative && field.name_mapping_is_authoritative) {
+template <typename Predicate>
+bool any_field(const schema::external::TField& field, const Predicate& matches) {
+    if (matches(field)) {
         return true;
     }
     if (!field.__isset.nestedField) {
         return false;
     }
     if (field.nestedField.__isset.struct_field && field.nestedField.struct_field.__isset.fields) {
-        return std::ranges::any_of(field.nestedField.struct_field.fields, [](const auto& child) {
+        return std::ranges::any_of(field.nestedField.struct_field.fields, [&](const auto& child) {
             const auto* child_field = get_external_field_ptr(child);
-            return child_field != nullptr &&
-                   external_field_has_authoritative_name_mapping(*child_field);
+            return child_field != nullptr && any_field(*child_field, matches);
         });
     }
     if (field.nestedField.__isset.array_field && field.nestedField.array_field.__isset.item_field) {
         const auto* item = get_external_field_ptr(field.nestedField.array_field.item_field);
-        return item != nullptr && external_field_has_authoritative_name_mapping(*item);
+        return item != nullptr && any_field(*item, matches);
     }
     if (field.nestedField.__isset.map_field) {
         const auto& map_field = field.nestedField.map_field;
         if (map_field.__isset.key_field) {
             const auto* key = get_external_field_ptr(map_field.key_field);
-            if (key != nullptr && external_field_has_authoritative_name_mapping(*key)) {
+            if (key != nullptr && any_field(*key, matches)) {
                 return true;
             }
         }
         if (map_field.__isset.value_field) {
             const auto* value = get_external_field_ptr(map_field.value_field);
-            return value != nullptr && external_field_has_authoritative_name_mapping(*value);
+            return value != nullptr && any_field(*value, matches);
         }
     }
     return false;
 }
 
-const format::ColumnDefinition* find_matched_file_column(
-        const format::ColumnDefinition& table_column,
-        const std::vector<format::ColumnDefinition>& file_columns,
-        format::TableColumnMappingMode mode, bool allow_idless_complex_wrapper_projection) {
-    return mode == format::TableColumnMappingMode::BY_FIELD_ID
-                   ? format::find_column_by_field_id(table_column, file_columns,
-                                                     allow_idless_complex_wrapper_projection)
-                   : format::find_column_by_name(table_column, file_columns);
+bool external_field_has_authoritative_name_mapping(const schema::external::TField& field) {
+    return any_field(field, [](const auto& child) {
+        return child.__isset.name_mapping_is_authoritative && child.name_mapping_is_authoritative;
+    });
 }
+
+// A wide schema can contain thousands of siblings. Build an index once per marked
+// container, retaining the first physical match just like the projection mapper.
+class TimestampColumnIndex {
+    using Column = format::ColumnDefinition;
+    bool _by_id;
+    std::unordered_map<int32_t, Column*> _ids;
+    std::unordered_map<std::string, Column*> _names;
+    std::unordered_map<int32_t, Column*> _wrappers;
+
+    void index_children(Column& wrapper, const Column& parent) {
+        for (const auto& child : parent.children) {
+            if (child.has_identifier_field_id()) {
+                auto [it, inserted] = _wrappers.emplace(child.get_identifier_field_id(), &wrapper);
+                if (!inserted && it->second != &wrapper) {
+                    it->second = nullptr;
+                }
+            }
+            index_children(wrapper, child);
+        }
+    }
+
+    bool match_wrapper(const Column& table, Column** result) const {
+        const auto& children =
+                table.identity_children.empty() ? table.children : table.identity_children;
+        for (const auto& child : children) {
+            if (!child.has_identifier_field_id()) {
+                continue;
+            }
+            auto it = _wrappers.find(child.get_identifier_field_id());
+            if (it != _wrappers.end()) {
+                if (!it->second || (*result && *result != it->second)) {
+                    return false;
+                }
+                *result = it->second;
+            }
+            if (!match_wrapper(child, result)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+public:
+    TimestampColumnIndex(std::vector<Column>& columns, format::TableColumnMappingMode mode,
+                         bool wrappers)
+            : _by_id(mode == format::TableColumnMappingMode::BY_FIELD_ID) {
+        for (auto& column : columns) {
+            if (_by_id) {
+                if (column.has_identifier_field_id()) {
+                    _ids.emplace(column.get_identifier_field_id(), &column);
+                } else if (wrappers) {
+                    index_children(column, column);
+                }
+                continue;
+            }
+            _names.emplace(to_lower(column.name), &column);
+            if (column.has_identifier_name()) {
+                _names.emplace(to_lower(column.get_identifier_name()), &column);
+            }
+            for (const auto& alias : column.name_mapping) {
+                _names.emplace(to_lower(alias), &column);
+            }
+        }
+    }
+
+    Column* find(const Column& table) const {
+        Column* result = nullptr;
+        if (_by_id) {
+            if (table.has_identifier_field_id()) {
+                auto it = _ids.find(table.get_identifier_field_id());
+                if (it != _ids.end()) {
+                    return it->second;
+                }
+            }
+            return !_wrappers.empty() && match_wrapper(table, &result) ? result : nullptr;
+        }
+        auto consider = [&](const std::string& name) {
+            auto it = _names.find(to_lower(name));
+            if (it != _names.end() && (!result || it->second < result)) {
+                result = it->second;
+            }
+        };
+        if (!table.has_name_mapping) {
+            consider(table.name);
+            if (table.has_identifier_name()) {
+                consider(table.get_identifier_name());
+            }
+        }
+        for (const auto& alias : table.name_mapping) {
+            consider(alias);
+        }
+        return result;
+    }
+};
 
 // Copy the table field's timestamp marker onto the file column TableColumnMapper selects for it,
 // descending the way the mapper does: ARRAY and MAP children by position, STRUCT children by the
@@ -166,14 +257,13 @@ bool annotate_matched_timestamp_semantics(const format::ColumnDefinition& table_
     }
     case TYPE_STRUCT: {
         bool annotated = false;
+        TimestampColumnIndex index(file_column->children, mode,
+                                   allow_idless_complex_wrapper_projection);
         for (const auto& table_child : table_column.children) {
             // TableColumnMapper falls back to an ID-less wrapper below the root as well.
-            const auto* matched = find_matched_file_column(table_child, file_column->children, mode,
-                                                           allow_idless_complex_wrapper_projection);
-            if (matched != nullptr) {
+            if (auto* matched = index.find(table_child)) {
                 annotated |= annotate_matched_timestamp_semantics(
-                        table_child, &file_column->children[matched - file_column->children.data()],
-                        mode, allow_idless_complex_wrapper_projection);
+                        table_child, matched, mode, allow_idless_complex_wrapper_projection);
             }
         }
         return annotated;
@@ -266,6 +356,7 @@ Status IcebergTableReader::_apply_table_timestamp_semantics(
         std::vector<format::ColumnDefinition>* file_schema,
         format::TableColumnMappingMode mode) const {
     DORIS_CHECK(file_schema != nullptr);
+    std::optional<TimestampColumnIndex> index;
     // A dropped equality key may exist only in the split schema.
     for (const auto* schema : {format::find_current_schema(_scan_params), _split_schema()}) {
         if (schema == nullptr || !schema->__isset.root_field ||
@@ -277,17 +368,19 @@ Status IcebergTableReader::_apply_table_timestamp_semantics(
                 supports_iceberg_scan_semantics_v1(_scan_params);
         for (const auto& field_ptr : schema->root_field.fields) {
             const auto* field = get_external_field_ptr(field_ptr);
-            if (field == nullptr ||
-                (!field->__isset.nestedField && !field->__isset.timestamp_is_adjusted_to_utc)) {
+            if (!field || !any_field(*field, [](const auto& child) {
+                    return child.__isset.timestamp_is_adjusted_to_utc;
+                })) {
                 continue;
+            }
+            if (!index) {
+                index.emplace(*file_schema, mode, allow_idless_complex_wrapper_projection);
             }
             const auto table_column = format::build_schema_identity_from_external_field(*field);
-            const auto* matched = find_matched_file_column(table_column, *file_schema, mode,
-                                                           allow_idless_complex_wrapper_projection);
-            if (matched == nullptr) {
+            auto* file_column = index->find(table_column);
+            if (!file_column) {
                 continue;
             }
-            auto* file_column = &(*file_schema)[matched - file_schema->data()];
             // Rebuilding a container recreates its type from the children, so leave every column
             // without a marked leaf exactly as the file reader reported it.
             if (annotate_matched_timestamp_semantics(table_column, file_column, mode,

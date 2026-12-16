@@ -49,6 +49,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamptz.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
@@ -1058,13 +1059,31 @@ Status IcebergTableReader::_resolve_equality_key_type(int32_t field_id, DataType
             data_type = projected_type;
         }
     }
-    if (!data_type && !path.empty() && path.back()->__isset.type) {
+    // Older plans use UNSUPPORTED for a hidden TIME key. A missing NULL must keep
+    // the tombstone's physical type and must never reach the generic enum decoder.
+    if (!data_type && !path.empty() && path.back()->__isset.type &&
+        path.back()->type.type != TPrimitiveType::UNSUPPORTED) {
         const auto& type = path.back()->type;
         const auto primitive = thrift_to_type(type.type);
         if (primitive != TYPE_STRING && primitive != TYPE_VARIANT && !is_complex_type(primitive)) {
             data_type = DataTypeFactory::instance().create_data_type(
                     primitive, true, type.__isset.precision ? type.precision : 0,
                     type.__isset.scale ? type.scale : 0, type.__isset.len ? type.len : -1);
+        }
+    }
+    // INT96 has no zone annotation. Only the logical instant type permits the
+    // same session-zone conversion as the legacy projection.
+    if (data_type && !path.empty() && path.back()->__isset.type &&
+        path.back()->type.type == TPrimitiveType::TIMESTAMPTZ) {
+        const auto data = remove_nullable(data_type);
+        const auto tombstone = remove_nullable(delete_type);
+        if ((data->get_primitive_type() == TYPE_DATETIMEV2 &&
+             tombstone->get_primitive_type() == TYPE_TIMESTAMPTZ) ||
+            (data->get_primitive_type() == TYPE_TIMESTAMPTZ &&
+             tombstone->get_primitive_type() == TYPE_DATETIMEV2)) {
+            *comparison_type = make_nullable(std::make_shared<DataTypeTimeStampTz>(
+                    std::max(data->get_scale(), tombstone->get_scale())));
+            return Status::OK();
         }
     }
     // Narrowing a large data key to INT could turn it into NULL and match a NULL tombstone.
@@ -1131,8 +1150,18 @@ Status IcebergTableReader::_prepare_nested_equality_delete_column(
 
     auto slot_ref = VSlotRef::create_shared(0, 0, -1, source_type, nested_field->block_name);
     if (!is_equality_delete_widening(source_type, target_type)) {
-        return Status::NotSupported("Unsafe Iceberg equality key conversion from {} to {}",
-                                    source_type->get_name(), target_type->get_name());
+        // A name-mapped physical leaf may only become known after the carrier was chosen.
+        const auto path = _find_schema_field_path(nested_field->field_id);
+        const auto data = remove_nullable(source_type);
+        const auto target = remove_nullable(target_type);
+        if (path.empty() || !path.back()->__isset.type ||
+            path.back()->type.type != TPrimitiveType::TIMESTAMPTZ ||
+            data->get_primitive_type() != TYPE_DATETIMEV2 ||
+            target->get_primitive_type() != TYPE_TIMESTAMPTZ ||
+            data->get_scale() > target->get_scale()) {
+            return Status::NotSupported("Unsafe Iceberg equality key conversion from {} to {}",
+                                        source_type->get_name(), target_type->get_name());
+        }
     }
     auto cast_expr = format::EvolutionCast::create_shared(target_type, true);
     cast_expr->add_child(std::move(slot_ref));

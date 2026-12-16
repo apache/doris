@@ -251,6 +251,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     // result to split dispatch instead of planning the same scan a second time.
     private List<FileScanTask> preplannedFileScanTasks;
     private Schema plannedScanSchema;
+    private boolean markInt96Instants;
     private Optional<Map<Integer, List<String>>> plannedNameMapping = Optional.empty();
     private final Map<Set<Integer>, TSchema> equalityDeleteSchemaCache = new HashMap<>();
 
@@ -712,6 +713,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         if (!isSystemTable) {
             ConnectContext context = Preconditions.checkNotNull(ConnectContext.get(),
                     "Connect context is required for Iceberg scan planning");
+            selectTimestampSemantics(backendPolicy.getBackends());
             checkFileScannerV1BackendCompatibility(
                     context.getSessionVariable().enableFileScannerV2, backendPolicy.getBackends());
             boolean batchMode = isBatchMode();
@@ -767,12 +769,29 @@ public class IcebergScanNode extends FileQueryScanNode {
         params.addToHistorySchemaInfo(buildIcebergSchema(scanColumns, schemaFields, nameMapping));
     }
 
+    @VisibleForTesting
+    void selectTimestampSemantics(Iterable<Backend> backends) {
+        // Pin one interpretation before planning any splits. Older readers ignore the marker,
+        // so even upgraded readers must use legacy INT96 semantics in a mixed scan.
+        boolean supported = false;
+        for (Backend backend : backends) {
+            supported = backend.isIcebergInt96InstantSupported();
+            if (!supported) {
+                break;
+            }
+        }
+        markInt96Instants = supported;
+    }
+
     private TSchema buildIcebergSchema(List<Column> columns, List<NestedField> fields,
             Optional<Map<Integer, List<String>>> nameMapping) {
         TSchema schema = ExternalUtil.createSchemaInfoForAllColumn(-1L, columns,
                 nameMapping.orElse(Collections.emptyMap()), nameMapping.isPresent(),
                 IcebergUtils.getSerializedInitialDefaults(fields, getEnableMappingTimestampTz()),
                 IcebergUtils.getBinaryLikeFieldIds(fields), IcebergUtils.getRequiredFieldIds(fields));
+        if (!markInt96Instants) {
+            return schema;
+        }
         // Parquet INT96 carries no UTC annotation. The Iceberg type identifies instants even
         // when the catalog maps them to DATETIMEV2 and the key is absent from the projection.
         Map<Integer, NestedField> byId = TypeUtil.indexById(Types.StructType.of(fields));
@@ -849,6 +868,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         }
 
         List<Schema> schemaHistory = getMetadataSchemaHistory();
+        List<Schema> relevantSchemas = equalitySchemaHistory(scanSchema, schemaHistory);
         // Schema IDs may be reused when evolution returns to an earlier schema, while the metadata
         // list may also contain schemas committed after a time-travel or branch target. Follow the
         // actual scan snapshot's parent chain first so the field definition active on that lineage
@@ -864,13 +884,20 @@ public class IcebergScanNode extends FileQueryScanNode {
                 Schema historicalSchema = icebergTable.schemas().get(schemaId);
                 Preconditions.checkState(historicalSchema != null,
                         "Iceberg snapshot schema %s is absent from table metadata", schemaId);
-                addHistoricalEqualityFields(fields, missingFieldIds, historicalSchema, schemaHistory);
+                addHistoricalEqualityFields(fields, missingFieldIds, historicalSchema, relevantSchemas);
             }
             Long parentId = snapshot.parentId();
             snapshot = parentId == null ? null : icebergTable.snapshot(parentId);
         }
+        // Prefer a cherry-picked or intermediate definition over a later, unrelated schema.
+        for (Schema schema : relevantSchemas) {
+            if (missingFieldIds.isEmpty()) {
+                break;
+            }
+            addHistoricalEqualityFields(fields, missingFieldIds, schema, relevantSchemas);
+        }
         for (int index = schemaHistory.size() - 1; index >= 0 && !missingFieldIds.isEmpty(); index--) {
-            addHistoricalEqualityFields(fields, missingFieldIds, schemaHistory.get(index), schemaHistory);
+            addHistoricalEqualityFields(fields, missingFieldIds, schemaHistory.get(index), relevantSchemas);
         }
         Preconditions.checkState(missingFieldIds.isEmpty(),
                 "Iceberg equality-delete fields are absent from schema history: %s",
@@ -909,6 +936,24 @@ public class IcebergScanNode extends FileQueryScanNode {
         return schema;
     }
 
+    private List<Schema> equalitySchemaHistory(Schema scanSchema, List<Schema> retained) throws UserException {
+        // Snapshot ancestry includes reused schema IDs and cherry-picked files. Schema-only
+        // commits have no snapshot, so also retain intermediate versions before the drop.
+        List<Schema> relevant = new ArrayList<>();
+        // Expiration can truncate a chain without invalidating the schemas already visited.
+        collectFieldSchemaHistory(scanSchema, relevant);
+        Set<Integer> referenced = new HashSet<>();
+        for (Snapshot snapshot : icebergTable.snapshots()) {
+            referenced.add(snapshot.schemaId());
+        }
+        for (Schema schema : retained) {
+            if (schema.schemaId() < scanSchema.schemaId() && !referenced.contains(schema.schemaId())) {
+                relevant.add(schema);
+            }
+        }
+        return relevant;
+    }
+
     private List<Schema> getMetadataSchemaHistory() {
         Preconditions.checkState(icebergTable instanceof HasTableOperations,
                 "Iceberg table does not expose metadata schema history: %s", icebergTable.name());
@@ -928,6 +973,10 @@ public class IcebergScanNode extends FileQueryScanNode {
     @VisibleForTesting
     Optional<List<Schema>> getRequiredFieldSchemaHistory(Schema scanSchema) throws UserException {
         List<Schema> schemas = new ArrayList<>();
+        return collectFieldSchemaHistory(scanSchema, schemas) ? Optional.of(schemas) : Optional.empty();
+    }
+
+    private boolean collectFieldSchemaHistory(Schema scanSchema, List<Schema> schemas) throws UserException {
         Set<Integer> schemaIds = new HashSet<>();
         schemas.add(scanSchema);
         schemaIds.add(scanSchema.schemaId());
@@ -954,7 +1003,7 @@ public class IcebergScanNode extends FileQueryScanNode {
             if (parentId != null) {
                 Snapshot parent = icebergTable.snapshot(parentId);
                 if (parent == null) {
-                    return Optional.empty();
+                    return false;
                 }
                 snapshots.addLast(parent);
             }
@@ -964,12 +1013,12 @@ public class IcebergScanNode extends FileQueryScanNode {
                 Snapshot sourceSnapshot =
                         icebergTable.snapshot(Long.parseLong(sourceSnapshotId));
                 if (sourceSnapshot == null) {
-                    return Optional.empty();
+                    return false;
                 }
                 snapshots.addLast(sourceSnapshot);
             }
         }
-        return Optional.of(schemas);
+        return true;
     }
 
     // A schema-only promotion or nullability change has no snapshot of its own.

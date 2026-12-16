@@ -77,6 +77,8 @@ inline bool is_equality_delete_widening(const DataTypePtr& from, const DataTypeP
         return to_primitive == from_primitive && to_type->get_scale() >= from_type->get_scale();
     case TYPE_VARCHAR:
         return to_primitive == TYPE_STRING || to_primitive == TYPE_VARBINARY;
+    // Earlier FEs encoded UUID defaults as the same 16 big-endian bytes.
+    case TYPE_UUID:
     case TYPE_STRING:
         return to_primitive == TYPE_VARBINARY;
     default:

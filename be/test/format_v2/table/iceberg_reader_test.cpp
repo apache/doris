@@ -5528,10 +5528,11 @@ TEST(IcebergV2ReaderTest, IcebergEqualityDeleteComparesTimeKeysAcrossOrcAndParqu
                 scan_params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
                 scan_params.__set_current_schema_id(100);
                 scan_params.__set_history_schema_info({external_schema(
-                        100, {external_schema_field("id", 0),
-                              external_schema_field("k", 1, {}, std::nullopt,
-                                                    external_primitive_type(TPrimitiveType::STRING),
-                                                    false, true)})});
+                        100,
+                        {external_schema_field("id", 0),
+                         external_schema_field("k", 1, {}, std::nullopt,
+                                               external_primitive_type(TPrimitiveType::UNSUPPORTED),
+                                               false, true)})});
                 RuntimeState state {TQueryOptions(), TQueryGlobals()};
                 RuntimeProfile profile("time_formats");
                 io::FileReaderStats stats;
@@ -5694,9 +5695,10 @@ TEST(IcebergV2ReaderTest, IcebergMissingNestedPlaceholderKeyParsesTextDefaultInT
                             {external_schema_field("a", 2, {}, std::nullopt,
                                                    external_primitive_type(TPrimitiveType::INT),
                                                    false, true),
-                             external_schema_field("k", 3, {}, kind.text_default,
-                                                   external_primitive_type(TPrimitiveType::STRING),
-                                                   false, true)},
+                             external_schema_field(
+                                     "k", 3, {}, kind.text_default,
+                                     external_primitive_type(TPrimitiveType::UNSUPPORTED), false,
+                                     true)},
                             true),
                     &ids, 3, kind.enable_mapping_timestamp_tz,
                     [&kind, tombstone = tombstone](const std::string& path) {
@@ -6226,49 +6228,57 @@ TEST(IcebergV2ReaderTest, UuidEqualityDeleteMatchesMissingColumnInitialDefault) 
                 write_single_int_orc_file(file_path, "id", {0, 1, 2}, 0);
             }
             write_iceberg_uuid_file(delete_path, delete_format, {value}, false);
-            for (bool mapping : {false, true}) {
-                for (bool strict : {false, true}) {
-                    SCOPED_TRACE(::testing::Message()
-                                 << "data=" << static_cast<int>(data_format)
-                                 << " delete=" << static_cast<int>(delete_format)
-                                 << " mapping=" << mapping << " strict=" << strict);
-                    std::vector<ColumnDefinition> columns = {
-                            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
-                    auto scan_params = make_local_scan_params(data_format);
-                    scan_params.__set_iceberg_scan_semantics_version(
-                            ICEBERG_SCAN_SEMANTICS_VERSION_2);
-                    scan_params.__set_enable_mapping_varbinary(mapping);
-                    scan_params.__set_current_schema_id(100);
-                    scan_params.__set_history_schema_info({external_schema(
-                            100, {external_schema_field("id", 0),
-                                  external_schema_field(
-                                          "u", 1, {}, "00112233-4455-6677-8899-aabbccddeeff",
-                                          external_primitive_type(TPrimitiveType::UUID), false)})});
-                    TQueryOptions query_options;
-                    query_options.__set_enable_strict_cast(strict);
-                    RuntimeState state {query_options, TQueryGlobals()};
-                    RuntimeProfile profile("uuid_default");
-                    io::FileReaderStats stats;
-                    io::FileCacheStatistics cache_stats;
-                    auto io_ctx = make_io_context(&stats, &cache_stats);
-                    ShardedKVCache cache(1);
-                    iceberg::IcebergTableReader reader;
-                    init_iceberg_reader(&reader, columns, &scan_params, io_ctx, &state, &profile,
-                                        data_format);
-                    auto split = build_split_options(file_path);
-                    split.current_split_format = data_format;
-                    split.cache = &cache;
-                    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(
-                            file_path,
-                            {make_iceberg_equality_delete_file(
-                                    delete_path, {1},
-                                    delete_format == FileFormat::PARQUET
-                                            ? TFileFormatType::FORMAT_PARQUET
-                                            : TFileFormatType::FORMAT_ORC)},
-                            3));
-                    ASSERT_TRUE(reader.prepare_split(split).ok());
-                    EXPECT_TRUE(read_iceberg_ids(&reader, columns).empty());
-                    ASSERT_TRUE(reader.close().ok());
+            for (bool legacy : {false, true}) {
+                for (bool mapping : {false, true}) {
+                    for (bool strict : {false, true}) {
+                        SCOPED_TRACE(::testing::Message()
+                                     << "data=" << static_cast<int>(data_format)
+                                     << " delete=" << static_cast<int>(delete_format)
+                                     << " mapping=" << mapping << " strict=" << strict);
+                        std::vector<ColumnDefinition> columns = {
+                                make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+                        auto scan_params = make_local_scan_params(data_format);
+                        scan_params.__set_iceberg_scan_semantics_version(
+                                ICEBERG_SCAN_SEMANTICS_VERSION_2);
+                        scan_params.__set_enable_mapping_varbinary(mapping);
+                        scan_params.__set_current_schema_id(100);
+                        scan_params.__set_history_schema_info({external_schema(
+                                100,
+                                {external_schema_field("id", 0),
+                                 external_schema_field(
+                                         "u", 1, {},
+                                         legacy ? "ABEiM0RVZneImaq7zN3u/w=="
+                                                : "00112233-4455-6677-8899-aabbccddeeff",
+                                         external_primitive_type(legacy ? TPrimitiveType::VARBINARY
+                                                                        : TPrimitiveType::UUID),
+                                         false)})});
+                        TQueryOptions query_options;
+                        query_options.__set_enable_strict_cast(strict);
+                        RuntimeState state {query_options, TQueryGlobals()};
+                        RuntimeProfile profile("uuid_default");
+                        io::FileReaderStats stats;
+                        io::FileCacheStatistics cache_stats;
+                        auto io_ctx = make_io_context(&stats, &cache_stats);
+                        ShardedKVCache cache(1);
+                        iceberg::IcebergTableReader reader;
+                        init_iceberg_reader(&reader, columns, &scan_params, io_ctx, &state,
+                                            &profile, data_format);
+                        auto split = build_split_options(file_path);
+                        split.current_split_format = data_format;
+                        split.cache = &cache;
+                        split.current_range.__set_table_format_params(
+                                make_iceberg_table_format_desc(
+                                        file_path,
+                                        {make_iceberg_equality_delete_file(
+                                                delete_path, {1},
+                                                delete_format == FileFormat::PARQUET
+                                                        ? TFileFormatType::FORMAT_PARQUET
+                                                        : TFileFormatType::FORMAT_ORC)},
+                                        3));
+                        ASSERT_TRUE(reader.prepare_split(split).ok());
+                        EXPECT_TRUE(read_iceberg_ids(&reader, columns).empty());
+                        ASSERT_TRUE(reader.close().ok());
+                    }
                 }
             }
         }
@@ -6639,6 +6649,86 @@ TEST(IcebergV2ReaderTest, IcebergAnnotatesTimestampTzMarkerOnMatchedParquetLeave
     EXPECT_EQ(primitive(assert_cast<const DataTypeArray&>(*remove_nullable(orc_schema[4].type))
                                 .get_nested_type()),
               TYPE_DATETIMEV2);
+}
+
+TEST(IcebergV2ReaderTest, MarkedTimestampPredicateMatchesUnprunedRows) {
+    TimezoneUtils::load_timezones_to_cache();
+    const auto dir = std::filesystem::temp_directory_path() / "iceberg_timestamp_predicate";
+    std::filesystem::create_directories(dir);
+    for (bool int96 : {false, true}) {
+        const auto path = (dir / (int96 ? "legacy.parquet" : "modern.parquet")).string();
+        write_timestamp_int_parquet_file(path, {1704067200123456L, 1704067201123456L}, {1, 2},
+                                         int96);
+        auto file = ::parquet::ParquetFileReader::OpenFile(path, false);
+        ASSERT_TRUE(file->metadata()->RowGroup(0)->ColumnChunk(0)->has_dictionary_page());
+        ASSERT_EQ(file->metadata()->schema()->Column(0)->physical_type(),
+                  int96 ? ::parquet::Type::INT96 : ::parquet::Type::INT64);
+        file->Close();
+        for (bool push : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "int96=" << int96 << " push=" << push);
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            state.set_timezone("Asia/Shanghai");
+            auto type = std::make_shared<DataTypeTimeStampTz>(6);
+            std::vector<ColumnDefinition> columns {
+                    make_table_column(0, "event_time", type),
+                    make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+            auto field = external_schema_field(
+                    "event_time", 0, {}, std::nullopt,
+                    external_primitive_type(TPrimitiveType::TIMESTAMPTZ, -1, 6));
+            field.field_ptr->__set_timestamp_is_adjusted_to_utc(true);
+            auto params = make_local_parquet_scan_params();
+            params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+            params.__set_parquet_timestamp_semantics_version(1);
+            params.__set_enable_mapping_timestamp_tz(true);
+            params.__set_current_schema_id(100);
+            params.__set_history_schema_info(
+                    {external_schema(100, {field, external_schema_field("id", 1)})});
+            TimestampTzValue instant;
+            instant.unchecked_set_time(2024, 1, 1, 0, 0, 1, 123456);
+            auto eq = table_function_expr("eq", make_nullable(std::make_shared<DataTypeUInt8>()),
+                                          {columns[0].type, type}, TExprNodeType::BINARY_PRED,
+                                          TExprOpcode::EQ);
+            eq->add_child(VSlotRef::create_shared(0, 0, 0, columns[0].type, "event_time"));
+            eq->add_child(
+                    VLiteral::create_shared(type, Field::create_field<TYPE_TIMESTAMPTZ>(instant)));
+            VExprContextSPtrs predicates = {prepared_conjunct(&state, eq)};
+            RuntimeProfile profile("timestamp_predicate");
+            io::FileReaderStats stats;
+            io::FileCacheStatistics cache_stats;
+            auto ctx = make_io_context(&stats, &cache_stats);
+            ShardedKVCache cache(1);
+            iceberg::IcebergTableReader reader;
+            ASSERT_TRUE(reader.init({.projected_columns = columns,
+                                     .conjuncts = push ? predicates : VExprContextSPtrs {},
+                                     .format = FileFormat::PARQUET,
+                                     .scan_params = &params,
+                                     .io_ctx = ctx,
+                                     .runtime_state = &state,
+                                     .scanner_profile = &profile})
+                                .ok());
+            auto split = build_split_options(path);
+            split.cache = &cache;
+            split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}));
+            ASSERT_TRUE(reader.prepare_split(split).ok());
+            bool eos = false;
+            std::vector<std::string> ids;
+            while (!eos) {
+                Block block = build_table_block(columns);
+                auto status = reader.get_block(&block, &eos);
+                ASSERT_TRUE(status.ok()) << status;
+                if (block.rows() == 0) continue;
+                // The reference path gives the file reader no predicate at all.
+                apply_final_conjuncts(&block, predicates);
+                for (size_t row = 0; row < block.rows(); ++row) {
+                    ids.push_back(
+                            columns[1].type->to_string(*block.get_by_position(1).column, row));
+                }
+            }
+            EXPECT_EQ(ids, std::vector<std::string>({"2"}));
+            ASSERT_TRUE(reader.close().ok());
+        }
+    }
+    std::filesystem::remove_all(dir);
 }
 
 // Spark and Hive store an Iceberg timestamptz as INT96, which carries no instant annotation, and FE
