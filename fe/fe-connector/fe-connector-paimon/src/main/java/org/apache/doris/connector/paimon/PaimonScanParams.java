@@ -331,7 +331,11 @@ public final class PaimonScanParams {
         TableSchema bound = table.schemaManager().schema(schemaId);
         Map<String, String> persisted = persistedSchema.options();
         Map<String, String> merged = new HashMap<>(bound.options());
-        if (bound.primaryKeys().isEmpty() && bound.numBuckets() > 0 && bound.bucketKeys().isEmpty()) {
+        // Paimon 0.7 accepts one implicit bucket. Switching it to unaware mode invalidates fixed-bucket
+        // options such as full-compaction.delta-commits, even when the historical schema is readable.
+        boolean legacySingleBucket = bound.version() == TableSchema.PAIMON_07_VERSION && bound.numBuckets() == 1;
+        if (!legacySingleBucket && bound.primaryKeys().isEmpty()
+                && bound.numBuckets() > 0 && bound.bucketKeys().isEmpty()) {
             // Legacy append schemas used an implicit full-row hash. Guessing a key could prune valid files.
             merged.put(CoreOptions.BUCKET.key(), "-1");
             merged.remove(CoreOptions.BUCKET_KEY.key());

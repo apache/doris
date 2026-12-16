@@ -78,18 +78,16 @@ suite("test_paimon_renamed_field_time_travel", "p0,external,paimon") {
 
         // The catalog must not publish a table after discarding partition bounds.
         def rejected = "explicit_part_" + UUID.randomUUID().toString().replace("-", "")
-        try {
-            ["LIST(dt) (PARTITION p1 VALUES IN ('2026-01-01'))",
-             "RANGE(dt) (PARTITION p1 VALUES LESS THAN ('2026-01-02'))"].each { definition ->
-                test {
-                    sql """CREATE TABLE ${rejected} (id INT, dt DATE NOT NULL)
-                           PARTITION BY ${definition}"""
-                    exception "Paimon does not support explicit partition definitions"
-                }
-                assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
+        ["LIST(dt) (PARTITION p1 VALUES IN ('2026-01-01'))",
+         "RANGE(dt) (PARTITION p1 VALUES LESS THAN ('2026-01-02'))"].each { definition ->
+            test {
+                sql """CREATE TABLE ${rejected} (id INT, dt DATE NOT NULL)
+                       PARTITION BY ${definition}"""
+                exception "Paimon does not support explicit partition definitions"
             }
-        } finally {
-            sql "DROP TABLE IF EXISTS ${rejected}"
+            // A failed CREATE skips normal cache invalidation. Check a fresh remote table list.
+            sql "REFRESH DATABASE ${catalogName}.${dbName}"
+            assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
         }
 
         sql """refresh table sequence_timeline"""
@@ -224,6 +222,12 @@ suite("test_paimon_renamed_field_time_travel", "p0,external,paimon") {
         def password = "Tag_" + UUID.randomUUID().toString().replace("-", "") + "9x"
         sql "CREATE USER '${reader}' IDENTIFIED BY '${password}'"
         try {
+            if (isCloudMode()) {
+                // Scheduling the scan requires compute access even for a SELECT-only reader.
+                def clusters = sql "SHOW CLUSTERS"
+                assertTrue(!clusters.isEmpty())
+                sql """GRANT USAGE_PRIV ON CLUSTER `${clusters[0][0]}` TO '${reader}'@'%'"""
+            }
             sql "GRANT SELECT_PRIV ON regression_test TO '${reader}'"
             sql "GRANT SELECT_PRIV ON ${catalogName}.${dbName}.sequence_timeline TO '${reader}'"
             connect(reader, password, context.config.jdbcUrl) {

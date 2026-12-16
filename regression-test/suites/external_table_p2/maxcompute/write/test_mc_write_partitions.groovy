@@ -55,18 +55,16 @@ suite("test_mc_write_partitions", "p2,external") {
     try {
         // The catalog must not publish a table after discarding partition bounds.
         def rejected = "explicit_part_" + UUID.randomUUID().toString().replace("-", "")
-        try {
-            ["LIST(dt) (PARTITION p1 VALUES IN ('2026-01-01'))",
-             "RANGE(dt) (PARTITION p1 VALUES LESS THAN ('2026-01-02'))"].each { definition ->
-                test {
-                    sql """CREATE TABLE ${rejected} (id INT, dt DATE NOT NULL)
-                           PARTITION BY ${definition}"""
-                    exception "MaxCompute does not support explicit partition definitions"
-                }
-                assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
+        ["LIST(dt) (PARTITION p1 VALUES IN ('2026-01-01'))",
+         "RANGE(dt) (PARTITION p1 VALUES LESS THAN ('2026-01-02'))"].each { definition ->
+            test {
+                sql """CREATE TABLE ${rejected} (id INT, dt DATE NOT NULL)
+                       PARTITION BY ${definition}"""
+                exception "MaxCompute does not support explicit partition definitions"
             }
-        } finally {
-            sql "DROP TABLE IF EXISTS ${rejected}"
+            // A failed CREATE skips normal cache invalidation. Check a fresh remote table list.
+            sql "REFRESH DATABASE ${mc_catalog_name}.${db}"
+            assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
         }
 
         // Test 1: Single partition column INSERT

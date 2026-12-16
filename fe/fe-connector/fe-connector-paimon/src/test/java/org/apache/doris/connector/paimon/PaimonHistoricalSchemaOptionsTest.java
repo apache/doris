@@ -58,7 +58,7 @@ import java.util.Map;
 public class PaimonHistoricalSchemaOptionsTest {
     @Test
     public void historicalAppendReadKeepsCompatibleBucketMode(@TempDir Path warehouse) throws Exception {
-        for (int bucket : new int[] {-1, 2}) {
+        for (int bucket : new int[] {-1, 1, 2}) {
             try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                     new org.apache.paimon.fs.Path(warehouse.resolve("buckets_" + bucket).toUri()))) {
                 catalog.createDatabase("db", false);
@@ -81,7 +81,7 @@ public class PaimonHistoricalSchemaOptionsTest {
                     commit.commit(write.prepareCommit());
                 }
                 Collections.sort(expected);
-                if (bucket > 0) {
+                if (bucket > 1) {
                     Assertions.assertTrue(original.newReadBuilder().newScan().plan().splits().stream()
                             .map(split -> ((org.apache.paimon.table.source.DataSplit) split).bucket())
                             .distinct().count() > 1);
@@ -95,7 +95,13 @@ public class PaimonHistoricalSchemaOptionsTest {
                 // Older append schemas can advertise fixed buckets without an explicit bucket key.
                 legacyOptions.put("bucket", Integer.toString(bucket > 0 ? bucket : 1));
                 legacyOptions.remove("bucket-key");
-                if (bucket > 0) {
+                if (bucket == 1) {
+                    // Paimon 0.7 permits an implicit single bucket, and this option requires fixed buckets.
+                    legacyOptions.put("full-compaction.delta-commits", "2");
+                    historical = new TableSchema(TableSchema.PAIMON_07_VERSION, historical.id(), historical.fields(),
+                            historical.highestFieldId(), historical.partitionKeys(), historical.primaryKeys(),
+                            legacyOptions, historical.comment(), historical.timeMillis());
+                } else if (bucket > 1) {
                     legacyOptions.put("bucket-key", "");
                 }
                 original.fileIO().overwriteFileUtf8(original.schemaManager().toSchemaPath(historical.id()),
@@ -104,10 +110,12 @@ public class PaimonHistoricalSchemaOptionsTest {
                 Table selected = PaimonScanParams.applyOptions(latest,
                         Collections.singletonMap("scan.snapshot-id", "1"));
                 Assertions.assertEquals(Arrays.asList("id", "value"), selected.rowType().getFieldNames());
-                Assertions.assertEquals("-1", selected.options().get("bucket"));
+                String expectedBucket = bucket == 1 ? "1" : "-1";
+                Assertions.assertEquals(expectedBucket, selected.options().get("bucket"));
                 Assertions.assertEquals(expected, readRows(selected));
                 Table tagged = PaimonScanParams.applyOptions(latest,
                         Collections.singletonMap("scan.tag-name", "before_alter"));
+                Assertions.assertEquals(expectedBucket, tagged.options().get("bucket"));
                 Assertions.assertEquals(expected, readRows(tagged));
                 Assertions.assertEquals(legacyOptions, original.schemaManager().schema(historical.id()).options());
             }
