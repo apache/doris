@@ -20,6 +20,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "common/exception.h"
@@ -186,6 +187,64 @@ TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedV
 
     function.reset(destination.place);
     EXPECT_EQ(result(function, destination.place), 0);
+}
+
+TEST(AggregateFunctionUniqVariantTest, WindowHashUsesCanonicalValuesWithoutArenaKeys) {
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {std::make_shared<DataTypeVariantV2>()},
+            std::make_shared<DataTypeInt64>(), false, BeExecVersionManager::get_newest_version(),
+            {.is_window_function = true, .column_names = {}});
+    ASSERT_NE(function, nullptr);
+    AggregateState state(*function);
+    const size_t initial = state.arena.used_size();
+    auto encoded = encoded_values();
+    auto ints = typed_int_values();
+    auto decimals = typed_decimal_values();
+    for (int frame = 0; frame < 3; ++frame) {
+        const IColumn* columns[] = {encoded.get()};
+        if (frame == 0) {
+            add_column(*function, state, *encoded);
+        } else if (frame == 1) {
+            function->add_batch_single_place(encoded->size(), state.place, columns, state.arena);
+        } else {
+            std::vector<AggregateDataPtr> places(encoded->size(), state.place);
+            function->add_batch(encoded->size(), places.data(), 0, columns, state.arena);
+        }
+        EXPECT_EQ(result(*function, state.place), 5);
+        add_column(*function, state, *ints);
+        add_column(*function, state, *decimals);
+        EXPECT_EQ(result(*function, state.place), 6);
+        EXPECT_EQ(state.arena.used_size(), initial);
+        function->reset(state.place);
+        EXPECT_EQ(result(*function, state.place), 0);
+    }
+}
+
+TEST(AggregateFunctionUniqVariantTest, DistributedPartialsKeepCanonicalKeys) {
+    const DataTypes types {std::make_shared<DataTypeVariantV2>()};
+    const AggregateFunctionUniqVariant legacy_impl(types);
+    const IAggregateFunction& legacy = legacy_impl;
+    auto encoded = encoded_values();
+    for (int version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+        auto current = AggregateFunctionSimpleFactory::instance().get(
+                "multi_distinct_count", types, std::make_shared<DataTypeInt64>(), false, version);
+        ASSERT_NE(current, nullptr);
+        ASSERT_NE(dynamic_cast<const AggregateFunctionUniqVariant*>(current.get()), nullptr);
+        for (bool old_producer : {false, true}) {
+            const IAggregateFunction& producer = old_producer ? legacy : *current;
+            const IAggregateFunction& consumer = old_producer ? *current : legacy;
+            AggregateState source(producer);
+            add_column(producer, source, *encoded);
+            auto partial = producer.create_serialize_column();
+            producer.serialize_without_key_to_column(source.place, *partial);
+            AggregateState destination(consumer);
+            consumer.deserialize_and_merge_from_column(destination.place, *partial,
+                                                       destination.arena);
+            EXPECT_EQ(result(consumer, destination.place), 5);
+            add_column(consumer, destination, *encoded);
+            EXPECT_EQ(result(consumer, destination.place), 5);
+        }
+    }
 }
 
 TEST(AggregateFunctionUniqVariantTest, SerializedStateOwnsOnlyCanonicalKeys) {
