@@ -737,7 +737,10 @@ public abstract class ConnectProcessor {
         result.setStatus(ctx.getState().toString());
         if (ctx.getState().getStateType() == MysqlStateType.OK) {
             result.setStatusCode(0);
-            result.setAffectedRows(ctx.getState().getAffectedRows());
+            long affectedRows = ctx.getState().getAffectedRowsOrUnknown();
+            if (affectedRows != QueryState.UNKNOWN_AFFECTED_ROWS) {
+                result.setAffectedRows(affectedRows);
+            }
         } else {
             ErrorCode errorCode = ctx.getState().getErrorCode();
             if (errorCode != null) {

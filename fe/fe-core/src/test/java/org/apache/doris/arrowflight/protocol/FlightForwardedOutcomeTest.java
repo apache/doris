@@ -115,6 +115,18 @@ public class FlightForwardedOutcomeTest {
     }
 
     @Test
+    public void testForwardedPredicateDeleteKeepsUnknownCount() throws Exception {
+        StmtExecutor executor = forwardedExecutor();
+        Mockito.when(executor.getProxyAffectedRows()).thenReturn(QueryState.UNKNOWN_AFFECTED_ROWS);
+
+        Assertions.assertTrue(adapter.finishStatement(context, executor, 0, 1));
+        Assertions.assertEquals(-1L, context.getState().getAffectedRowsOrUnknown());
+        Assertions.assertEquals(0L, context.getState().getAffectedRows());
+        context.getState().reset();
+        Assertions.assertEquals(0L, context.getState().getAffectedRowsOrUnknown());
+    }
+
+    @Test
     public void testForwardedDdlKeepsTheSynthesizedOkResult() throws Exception {
         StmtExecutor executor = forwardedExecutor();
         Mockito.when(executor.getProxyStatusCode()).thenReturn(0);

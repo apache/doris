@@ -783,10 +783,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     }
 
     /** A null result means only execution can tell the output schema. Input metadata is still available. */
-    public record QueryMetadata(Schema result, ParameterMetadata inputs, boolean isUpdate) {
-        public QueryMetadata(Schema result, ParameterMetadata inputs) {
-            this(result, inputs, false);
-        }
+    public record QueryMetadata(Schema result, ParameterMetadata inputs) {
     }
 
     /**

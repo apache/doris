@@ -641,13 +641,15 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     }
 
     private ActionCreatePreparedStatementResult buildCreatePreparedStatementResult(ByteString handle,
-            Schema parameterSchema, Schema metaData, boolean isUpdate) {
+            Schema parameterSchema, Schema metaData) {
         Preconditions.checkState(!Objects.isNull(metaData));
         final ByteString bytes = Objects.isNull(parameterSchema) ? ByteString.EMPTY
                 : ByteString.copyFrom(serializeMetadata(parameterSchema));
+        // Leave is_update unset. JDBC 20 uses it even for PreparedStatement.executeQuery(), which
+        // must follow the query path to return the advertised StatusResult for a write.
         return ActionCreatePreparedStatementResult.newBuilder()
                 .setDatasetSchema(ByteString.copyFrom(serializeMetadata(metaData))).setParameterSchema(bytes)
-                .setIsUpdate(isUpdate).setPreparedStatementHandle(handle).build();
+                .setPreparedStatementHandle(handle).build();
     }
 
     @Override
@@ -683,8 +685,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             Schema schema = schemas.result();
             final ByteString handle = ByteString.copyFromUtf8(peerIdentity + ":" + preparedStatementId);
             Result result = new Result(Any.pack(buildCreatePreparedStatementResult(handle,
-                    schemas.inputs().schema(), schema == null ? PLACEHOLDER_DATASET_SCHEMA : schema,
-                    schemas.isUpdate()))
+                    schemas.inputs().schema(), schema == null ? PLACEHOLDER_DATASET_SCHEMA : schema))
                     .toByteArray());
             connectContext.addPreparedQuery(preparedStatementId, new PreparedQuery(query, schemas,
                     connectContext.getDefaultCatalog(), connectContext.getDatabase()));
@@ -718,9 +719,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
             long count = adapter.callCommand(ctx, () -> {
                 adapter.beginRequest();
-                String sql = command.getQuery();
-                requireUpdate(prepareSchemas(ctx, sql));
-                return executeUpdate(ctx, sql);
+                return executeUpdate(ctx, command.getQuery());
             });
             sendUpdateCount(ackStream, count);
         };
@@ -729,27 +728,23 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     @Override
     public Runnable acceptPutPreparedStatementUpdate(CommandPreparedStatementUpdate command, CallContext context,
             FlightStream flightStream, StreamListener<PutResult> ackStream) {
+        // Arrow JDBC 19 and 20 send the same zero-row upload for a single parameterless update and
+        // for executeBatch() with any number of entries. Even an empty batch would execute a write.
         return () -> {
-            long count = putPreparedStatement(context, command.getPreparedStatementHandle(), flightStream, true);
-            sendUpdateCount(ackStream, count);
-        };
-    }
-
-    private static void requireUpdate(QueryMetadata metadata) {
-        if (!metadata.isUpdate()) {
-            throw CallStatus.INVALID_ARGUMENT.withDescription("Expected a DML or DDL statement for DoPut")
+            throw CallStatus.UNIMPLEMENTED.withDescription(
+                    "Prepared updates and batches are not supported. Use Statement.executeUpdate(sql).")
                     .toRuntimeException();
-        }
+        };
     }
 
     private static long executeUpdate(ConnectContext ctx, String sql) {
         // A DoPut has no subsequent DoGet. Do not cache a synthetic OK row or create a ticket.
         try (FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(ctx)) {
-            processor.handleQuery(sql);
+            processor.handleUpdate(sql);
             if (ctx.getState().getStateType() == MysqlStateType.ERR) {
                 throw queryFailure(ctx.getState(), ctx.getState().getErrorMessage(), null);
             }
-            return ctx.getState().getAffectedRows();
+            return ctx.getState().getAffectedRowsOrUnknown();
         } catch (FlightRuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -771,7 +766,21 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             FlightStream flightStream, StreamListener<PutResult> ackStream) {
         return () -> {
             try {
-                putPreparedStatement(context, command.getPreparedStatementHandle(), flightStream, false);
+                String id = preparedStatementId(context, command.getPreparedStatementHandle());
+                ConnectContext connection = flightSessionsManager.getConnectContext(context.peerIdentity());
+                FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connection);
+                UploadDeadline deadline = adapter.new UploadDeadline(
+                        TimeUnit.SECONDS.toNanos(PREPARED_UPLOAD_TIMEOUT_SECONDS), context::isCancelled);
+                if (!preparedUploadSlots.tryAcquire()) {
+                    throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Too many active parameter uploads")
+                            .toRuntimeException();
+                }
+                try (PreparedUpload upload = deadline.call(connection,
+                        () -> adapter.openPreparedUpload(id, preparedQuery(connection, id)))) {
+                    bindPreparedStatement(connection, adapter, id, upload, flightStream, deadline);
+                } finally {
+                    preparedUploadSlots.release();
+                }
             } catch (FlightRuntimeException e) {
                 ackStream.onError(e);
                 return;
@@ -785,50 +794,19 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         };
     }
 
-    private long putPreparedStatement(CallContext context, ByteString handle, FlightStream stream, boolean update) {
-        String id = preparedStatementId(context, handle);
-        ConnectContext connection = flightSessionsManager.getConnectContext(context.peerIdentity());
-        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connection);
-        UploadDeadline deadline = adapter.new UploadDeadline(
-                TimeUnit.SECONDS.toNanos(PREPARED_UPLOAD_TIMEOUT_SECONDS), context::isCancelled);
-        if (!preparedUploadSlots.tryAcquire()) {
-            throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Too many active parameter uploads")
-                    .toRuntimeException();
-        }
-        PreparedQuery prepared;
-        long version;
-        try (PreparedUpload upload = deadline.call(connection, () -> {
-            PreparedQuery query = preparedQuery(connection, id);
-            if (update) {
-                requireUpdate(query.getMetadata());
-            }
-            return adapter.openPreparedUpload(id, query);
-        })) {
-            List<Supplier<Literal>> values = readPreparedParameters(upload, stream, deadline, update);
-            if (!update) {
-                bindPreparedStatement(connection, adapter, id, upload, values, deadline);
-                return 0;
-            }
-            prepared = upload.prepared();
-            version = upload.version();
-        } finally {
-            preparedUploadSlots.release();
-        }
-        // Release upload capacity before a potentially long write. Recheck the handle under the session lock.
-        return deadline.call(connection, () -> {
-            adapter.requireCurrentBinding(id, prepared, version);
-            adapter.beginRequest();
-            preparedQuery(connection, id);
-            checkPrepareMetadata(connection, id, prepared);
-            deadline.remainingNanos();
-            long affected = executeUpdate(connection, prepared.getSql());
-            prepared.rebind(connection.getDefaultCatalog(), connection.getDatabase());
-            return affected;
-        });
-    }
-
     private void bindPreparedStatement(ConnectContext connection, FlightProtocolAdapter adapter, String id,
-            PreparedUpload upload, List<Supplier<Literal>> values, UploadDeadline deadline) {
+            PreparedUpload upload, FlightStream stream, UploadDeadline deadline) {
+        // Only the read needs an interrupt. Both lock acquisitions use the same remaining budget.
+        long readNanos = deadline.remainingNanos();
+        upload.startReading();
+        ScheduledFuture<?> timer = PREPARED_UPLOAD_DEADLINES.schedule(upload::timeOut, readNanos, TimeUnit.NANOSECONDS);
+        List<Supplier<Literal>> values;
+        try {
+            values = FlightSqlParameters.read(stream, upload.parameterCount());
+        } finally {
+            timer.cancel(false);
+            upload.finishReading();
+        }
         if (upload.parameterCount() == 0) {
             deadline.remainingNanos();
             return;
@@ -843,31 +821,6 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             adapter.completePreparedBinding(id, prepared, upload.version(), parameters, bound, deadline);
             return null;
         });
-    }
-
-    private static List<Supplier<Literal>> readPreparedParameters(PreparedUpload upload, FlightStream stream,
-            UploadDeadline deadline, boolean update) {
-        // Only the read needs an interrupt. Both lock acquisitions use the same remaining budget.
-        long readNanos = deadline.remainingNanos();
-        upload.startReading();
-        ScheduledFuture<?> timer = PREPARED_UPLOAD_DEADLINES.schedule(upload::timeOut, readNanos, TimeUnit.NANOSECONDS);
-        try {
-            if (update) {
-                // JDBC sends an empty batch. Validate all input before executing once per command.
-                while (stream.next()) {
-                    VectorSchemaRoot root = stream.getRoot();
-                    if (root.getRowCount() != 0 || !root.getFieldVectors().isEmpty()) {
-                        throw CallStatus.UNIMPLEMENTED.withDescription("Update parameters are not supported")
-                                .toRuntimeException();
-                    }
-                }
-                return Collections.emptyList();
-            }
-            return FlightSqlParameters.read(stream, upload.parameterCount());
-        } finally {
-            timer.cancel(false);
-            upload.finishReading();
-        }
     }
 
     @Override

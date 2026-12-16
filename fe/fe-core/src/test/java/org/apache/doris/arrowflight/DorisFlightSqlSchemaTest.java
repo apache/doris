@@ -36,6 +36,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.parser.SqlDialectHelper;
+import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.RevokeTablePrivilegeCommand;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
@@ -70,7 +71,6 @@ import org.apache.arrow.flight.sql.impl.FlightSql.CommandPreparedStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandPreparedStatementUpdate;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementUpdate;
-import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.TimeUnit;
@@ -844,20 +844,51 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     }
 
     @Test
-    void prepareDistinguishesUpdatesFromStatusColumns() throws Exception {
+    void preparedWritesKeepTheirStatusResultOnTheQueryPath() throws Exception {
         for (String sql : Arrays.asList("USE schema_test; INSERT INTO schema_input VALUES (1, 'x')",
                 "UPDATE schema_input SET name = 'x' WHERE id = 1", "DELETE FROM schema_input WHERE id = 1",
                 "DROP TABLE schema_input")) {
             ActionCreatePreparedStatementResult result = prepare(sql);
+            Assertions.assertFalse(result.hasIsUpdate(), sql);
             flightContext.removePreparedQuery(preparedId(result));
-            Assertions.assertTrue(result.getIsUpdate(), sql);
             Assertions.assertEquals("StatusResult", datasetSchema(result).getFields().get(0).getName());
         }
-        for (String sql : Arrays.asList("SELECT name AS StatusResult FROM schema_input", "USE schema_test",
-                "WARM UP SELECT * FROM schema_input", "SELECT CAST(? AS INT)")) {
-            ActionCreatePreparedStatementResult result = prepare(sql);
-            flightContext.removePreparedQuery(preparedId(result));
-            Assertions.assertFalse(result.getIsUpdate(), sql);
+    }
+
+    @Test
+    void directUpdateAcceptsDdlWithoutResultSets() {
+        for (String sql : Arrays.asList("DROP DICTIONARY IF EXISTS missing_dictionary",
+                "RECOVER TABLE schema_input",
+                "ALTER TABLE schema_input ADD CONSTRAINT flight_uk UNIQUE (id)",
+                "ALTER TABLE schema_input DROP CONSTRAINT flight_uk",
+                "CREATE INVERTED INDEX TOKENIZER flight_tokenizer PROPERTIES ('type'='keyword')",
+                "CREATE WORKLOAD POLICY flight_policy CONDITIONS(be_scan_rows > 1) ACTIONS(cancel_query)")) {
+            Command command = (Command) new NereidsParser().parseSingle(sql);
+            Assertions.assertTrue(FlightSqlConnectProcessor.isUpdateCommand(command), sql);
+        }
+    }
+
+    @Test
+    void directUpdateRestoresHintsAfterParseFailure() {
+        SessionVariable session = flightContext.getSessionVariable();
+        int timeout = session.getQueryTimeoutS();
+        int maxExecutionTime = session.getMaxExecutionTimeMS();
+        try {
+            session.setQueryTimeoutS(60);
+            for (String hint : Arrays.asList("query_timeout=17", "max_execution_time=17000")) {
+                CommandStatementUpdate invalid = CommandStatementUpdate.newBuilder()
+                        .setQuery("INSERT INTO schema_input SELECT /*+ SET_VAR(" + hint
+                                + ", no_such_flight_variable=1) */ 1, 'x'").build();
+                FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class,
+                        producer.acceptPutStatement(invalid, callContext, Mockito.mock(FlightStream.class),
+                                Mockito.mock(StreamListener.class))::run);
+                Assertions.assertTrue(error.getMessage().contains("no_such_flight_variable"), error.getMessage());
+                Assertions.assertEquals(60, session.getQueryTimeoutS(), hint);
+                Assertions.assertEquals(maxExecutionTime, session.getMaxExecutionTimeMS(), hint);
+                Assertions.assertFalse(session.getIsSingleSetVar());
+            }
+        } finally {
+            session.setQueryTimeoutS(timeout);
         }
     }
 
@@ -865,45 +896,37 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     void directUpdateRejectsResultSetsBeforeExecution() {
         FlightStream input = Mockito.mock(FlightStream.class);
         StreamListener<PutResult> output = Mockito.mock(StreamListener.class);
-        try (MockedConstruction<FlightSqlConnectProcessor> processors =
-                     Mockito.mockConstruction(FlightSqlConnectProcessor.class)) {
-            CommandStatementUpdate query = CommandStatementUpdate.newBuilder()
-                    .setQuery("SELECT name AS StatusResult FROM schema_input").build();
-            Assertions.assertEquals(FlightStatusCode.INVALID_ARGUMENT, Assertions.assertThrows(
-                    FlightRuntimeException.class, producer.acceptPutStatement(query, callContext, input, output)::run)
-                    .status().code());
-            Assertions.assertTrue(processors.constructed().isEmpty());
+        try (MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class)) {
+            for (String sql : Arrays.asList("SELECT name AS StatusResult FROM schema_input", "SHOW DATABASES",
+                    "WARM UP SELECT * FROM schema_input", "SET @n = 7; SELECT @n",
+                    "SET GLOBAL query_timeout = 1; DELETE FROM schema_input WHERE id = 7",
+                    "INSERT INTO schema_input VALUES (1, 'x'); DROP TABLE schema_input",
+                    "INSERT INTO schema_input VALUES (?, 'x')")) {
+                CommandStatementUpdate query = CommandStatementUpdate.newBuilder().setQuery(sql).build();
+                Runnable execute = producer.acceptPutStatement(query, callContext, input, output);
+                Assertions.assertEquals(FlightStatusCode.INVALID_ARGUMENT,
+                        Assertions.assertThrows(FlightRuntimeException.class, execute::run).status().code(), sql);
+            }
+            Assertions.assertTrue(executors.constructed().isEmpty());
             Mockito.verifyNoInteractions(input, output);
         }
     }
 
     @Test
-    void preparedUpdateRejectsParametersAndExpiredHandlesBeforeWriting() throws Exception {
+    void ambiguousPreparedUpdateIsRejectedBeforeWriting() throws Exception {
         ActionCreatePreparedStatementResult result = prepare("INSERT INTO schema_input VALUES (1, 'x')");
         CommandPreparedStatementUpdate update = CommandPreparedStatementUpdate.newBuilder()
                 .setPreparedStatementHandle(result.getPreparedStatementHandle()).build();
         FlightStream input = Mockito.mock(FlightStream.class);
         StreamListener<PutResult> output = Mockito.mock(StreamListener.class);
-        String database = flightContext.getDatabase();
         try (MockedConstruction<FlightSqlConnectProcessor> processors =
-                     Mockito.mockConstruction(FlightSqlConnectProcessor.class);
-                VectorSchemaRoot empty = VectorSchemaRoot.of();
-                VectorSchemaRoot parameters = VectorSchemaRoot.of()) {
-            parameters.setRowCount(1);
-            Mockito.when(input.next()).thenReturn(true, true, false);
-            Mockito.when(input.getRoot()).thenReturn(empty, parameters);
+                     Mockito.mockConstruction(FlightSqlConnectProcessor.class)) {
             Assertions.assertEquals(FlightStatusCode.UNIMPLEMENTED, Assertions.assertThrows(
                     FlightRuntimeException.class, producer.acceptPutPreparedStatementUpdate(
                             update, callContext, input, output)::run).status().code());
-            flightContext.setDatabase("information_schema");
-            Assertions.assertEquals(FlightStatusCode.NOT_FOUND, Assertions.assertThrows(
-                    FlightRuntimeException.class, producer.acceptPutPreparedStatementUpdate(
-                            update, callContext, input, output)::run).status().code());
-            Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)));
             Assertions.assertTrue(processors.constructed().isEmpty());
-            Mockito.verifyNoInteractions(output);
+            Mockito.verifyNoInteractions(input, output);
         } finally {
-            flightContext.setDatabase(database);
             flightContext.removePreparedQuery(preparedId(result));
         }
     }

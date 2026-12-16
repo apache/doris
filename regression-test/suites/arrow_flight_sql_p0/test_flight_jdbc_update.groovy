@@ -31,17 +31,71 @@ suite("test_flight_jdbc_update", "arrow_flight_sql") {
         def empty = statement.executeUpdate("INSERT INTO flight_jdbc_update SELECT 4 WHERE 1 = 0")
         def hasRows = statement.execute("INSERT INTO flight_jdbc_update VALUES (5)")
         qt_statement "SELECT ${count}, ${large}, ${empty}, ${hasRows}, ${statement.getUpdateCount()}"
+
+        def prefixed = statement.executeUpdate("SET @flight_key = 8; INSERT INTO flight_jdbc_update VALUES (@flight_key)")
+        qt_prefixed "SELECT ${prefixed}, k FROM flight_jdbc_update WHERE k = 8 ORDER BY k"
+
+        statement.executeUpdate("DROP WORKLOAD POLICY IF EXISTS flight_jdbc_update_policy")
+        try {
+            statement.executeUpdate("""
+                CREATE WORKLOAD POLICY flight_jdbc_update_policy
+                CONDITIONS(be_scan_rows > 1) ACTIONS(cancel_query) PROPERTIES('enabled'='false')
+            """)
+            qt_policy """SELECT name, enabled FROM information_schema.workload_policy
+                         WHERE name = 'flight_jdbc_update_policy' ORDER BY name"""
+        } finally {
+            statement.executeUpdate("DROP WORKLOAD POLICY IF EXISTS flight_jdbc_update_policy")
+        }
+
+        // A predicate delete commits a filter. The BE does not report how many rows matched it.
+        def deleted = statement.executeUpdate("DELETE FROM flight_jdbc_update WHERE k = 3")
+        def noMatch = statement.executeUpdate("DELETE FROM flight_jdbc_update WHERE 1 = 0")
+        qt_deleted "SELECT ${deleted}, ${noMatch}"
+        test {
+            sql("INSERT INTO flight_jdbc_update (missing_column) VALUES (8)") { query ->
+                [[statement.executeUpdate(query)]]
+            }
+            exception "Unknown column"
+        }
     }
 
     connection.prepareStatement("INSERT INTO flight_jdbc_update VALUES (6), (7)").withCloseable { prepared ->
-        def count = prepared.executeUpdate()
-        def large = prepared.executeLargeUpdate()
-        qt_prepared "SELECT ${count}, ${large}"
+        prepared.executeQuery().withCloseable { status ->
+            qt_prepared "SELECT '${status.metaData.getColumnLabel(1)}', ${status.next()}"
+        }
+        qt_execute "SELECT ${prepared.execute()}, ${prepared.getUpdateCount()}"
     }
 
-    test {
-        sql "INSERT INTO flight_jdbc_update (missing_column) VALUES (8)"
-        exception "missing_column"
+    // Both released drivers send the same upload for all these calls. None may insert even one row.
+    def rejectedCalls = [
+        { it.executeBatch() },
+        { it.addBatch(); it.executeBatch() },
+        { it.addBatch(); it.addBatch(); it.executeLargeBatch() },
+        { it.executeUpdate() },
+        { it.executeLargeUpdate() }
+    ]
+    rejectedCalls.each { call ->
+        test {
+            sql("INSERT INTO flight_jdbc_update VALUES (9)") { query ->
+                connection.prepareStatement(query).withCloseable { prepared ->
+                    [[call(prepared)]]
+                }
+            }
+            exception "Prepared updates and batches are not supported"
+        }
     }
     qt_rows "SELECT k FROM flight_jdbc_update ORDER BY k"
+
+    jdbc_sql "DROP TABLE IF EXISTS flight_jdbc_update_mow"
+    jdbc_sql """
+        CREATE TABLE flight_jdbc_update_mow (k INT, v INT)
+        UNIQUE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ("replication_num" = "1", "enable_unique_key_merge_on_write" = "true")
+    """
+    connection.createStatement().withCloseable { statement ->
+        statement.executeUpdate("INSERT INTO flight_jdbc_update_mow VALUES (1, 10), (2, 20)")
+        def deleted = statement.executeUpdate("DELETE FROM flight_jdbc_update_mow WHERE k = 2")
+        qt_mow_deleted "SELECT ${deleted}"
+    }
+    qt_mow_rows "SELECT k, v FROM flight_jdbc_update_mow ORDER BY k"
 }

@@ -28,19 +28,43 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.AddConstraintCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterStorageVaultCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterSystemRenameComputeGroupCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
+import org.apache.doris.nereids.trees.plans.commands.CreateCatalogCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateIndexAnalyzerCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateIndexCharFilterCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateIndexNormalizerCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateIndexTokenFilterCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateIndexTokenizerCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateStorageVaultCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateStreamCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateWorkloadPolicyCommand;
+import org.apache.doris.nereids.trees.plans.commands.DropCatalogRecycleBinCommand;
+import org.apache.doris.nereids.trees.plans.commands.DropConstraintCommand;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTVFCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.WarmupSelectCommand;
+import org.apache.doris.nereids.trees.plans.commands.load.CreateRoutineLoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.use.SwitchCommand;
+import org.apache.doris.nereids.trees.plans.commands.use.UseCommand;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectProcessor;
+import org.apache.doris.qe.ResultSetMetaData;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 
+import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -53,6 +77,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -65,8 +90,21 @@ import java.util.concurrent.TimeoutException;
  */
 public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(FlightSqlConnectProcessor.class);
+
+    // These no-result commands inherit StmtType.OTHER. Keep their classification local to DoPut:
+    // OTHER also includes commands that produce results only at execution time.
+    private static final Set<Class<? extends Command>> UNTYPED_UPDATES = Set.of(
+            AddConstraintCommand.class, AlterStorageVaultCommand.class, AlterSystemRenameComputeGroupCommand.class,
+            CreateCatalogCommand.class, CreateIndexAnalyzerCommand.class, CreateIndexCharFilterCommand.class,
+            CreateIndexNormalizerCommand.class, CreateIndexTokenFilterCommand.class, CreateIndexTokenizerCommand.class,
+            CreateRoutineLoadCommand.class, CreateStorageVaultCommand.class, CreateStreamCommand.class,
+            CreateWorkloadPolicyCommand.class, DropCatalogRecycleBinCommand.class, DropConstraintCommand.class,
+            InsertIntoTVFCommand.class);
+
     private Schema arrowSchema;
     private FlightSqlQuerySchema.ExecutionBinding binding;
+    private boolean directUpdate;
+    private boolean rejectedUpdate;
 
     public FlightSqlConnectProcessor(ConnectContext context) {
         super(context);
@@ -113,14 +151,81 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         }
     }
 
+    void handleUpdate(String sql) throws ConnectionException {
+        SessionVariable session = ctx.getSessionVariable();
+        int queryTimeout = session.getQueryTimeoutS();
+        directUpdate = true;
+        try {
+            handleQuery(sql);
+            if (rejectedUpdate) {
+                throw CallStatus.INVALID_ARGUMENT.withDescription(ctx.getState().getErrorMessage())
+                        .toRuntimeException();
+            }
+        } finally {
+            directUpdate = false;
+            rejectedUpdate = false;
+            // SET_VAR can apply before a later hint fails or validation rejects the request.
+            // Without a StmtExecutor no one has restored those temporary values.
+            if (session.getIsSingleSetVar()) {
+                VariableMgr.restoreTemporaryAuditHintValues(session);
+                // Restoring max_execution_time also overwrites an independently set query_timeout.
+                session.setQueryTimeoutS(queryTimeout);
+            }
+        }
+    }
+
+    // Validate the whole parsed request before executing even the first SET. Schema discovery cannot
+    // account for a preceding SET, and a query can name its own result column StatusResult.
+    private static boolean isDirectUpdate(List<StatementBase> statements) {
+        for (int i = 0; i < statements.size(); i++) {
+            if (!(statements.get(i) instanceof LogicalPlanAdapter statement)
+                    || !statement.getStatementContext().getPlaceholders().isEmpty()) {
+                return false;
+            }
+            Plan plan = statement.getLogicalPlan();
+            if (i == statements.size() - 1) {
+                return plan instanceof Command command && isUpdateCommand(command);
+            }
+            if (!(plan instanceof UseCommand || plan instanceof SwitchCommand
+                    || (plan instanceof SetOptionsCommand set && !set.toRedirectStatus().isForwardToMaster()))) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static boolean isUpdateCommand(Command command) {
+        // WARM UP SELECT inherits INSERT's type but can return statistics.
+        if (command instanceof WarmupSelectCommand) {
+            return false;
+        }
+        boolean update = switch (command.stmtType()) {
+            case INSERT, UPDATE, DELETE, MERGE_INTO, CREATE, ALTER, DROP, TRUNCATE, RECOVER, DDL -> true;
+            case OTHER -> UNTYPED_UPDATES.contains(command.getClass());
+            default -> false;
+        };
+        if (!update) {
+            return false;
+        }
+        ResultSetMetaData metadata = command.getResultSetMetaData();
+        return metadata != null && metadata.getColumnCount() == 0;
+    }
+
     @Override
     protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
             SessionVariable sessionVariable) throws ConnectionException {
         List<StatementBase> statements = super.parseWithFallback(originStmt, convertedStmt, sessionVariable);
-        if (binding == null || statements == null) {
+        if (statements == null || (binding == null && !directUpdate)) {
             return statements;
         }
         try {
+            if (directUpdate) {
+                if (!isDirectUpdate(statements)) {
+                    rejectedUpdate = true;
+                    throw new IllegalArgumentException("Expected a DML or DDL statement for DoPut");
+                }
+                return statements;
+            }
             if (statements.size() != 1 || !(statements.get(0) instanceof LogicalPlanAdapter)
                     || ((LogicalPlanAdapter) statements.get(0)).getLogicalPlan() instanceof Command) {
                 throw new IllegalArgumentException("Parameters require a single query statement");

@@ -242,7 +242,7 @@ public class FEOpExecutor {
     }
 
     public long getAffectedRows() {
-        return result.getAffectedRows();
+        return result.isSetAffectedRows() ? result.getAffectedRows() : QueryState.UNKNOWN_AFFECTED_ROWS;
     }
 
     public int getStatusCode() {
