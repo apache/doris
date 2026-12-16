@@ -161,6 +161,8 @@ public:
         _physical_missing_equality_delete_columns.insert(name);
     }
 
+    using IcebergTableReader::_resolve_equality_key_type;
+
     Status extract_nested_equality_delete_column(const ColumnPtr& root_column,
                                                  const DataTypePtr& source_leaf_type,
                                                  const DataTypePtr& target_leaf_type,
@@ -1182,7 +1184,7 @@ TEST_F(IcebergReaderTest, promotes_nested_equality_key_with_v1_reader) {
     EXPECT_EQ(promoted[1], -9);
 }
 
-TEST_F(IcebergReaderTest, casts_current_promoted_key_to_historical_delete_type) {
+TEST_F(IcebergReaderTest, compares_promoted_keys_without_narrowing_either_side) {
     RuntimeProfile profile("test_profile");
     RuntimeState runtime_state {TQueryGlobals()};
     TFileScanRangeParams scan_params;
@@ -1190,24 +1192,27 @@ TEST_F(IcebergReaderTest, casts_current_promoted_key_to_historical_delete_type) 
     TFileRangeDesc scan_range;
     IcebergMaterializationTestReader reader(&profile, &runtime_state, scan_params, scan_range);
 
+    const auto narrow = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto wide = make_nullable(std::make_shared<DataTypeInt64>());
+    DataTypePtr comparison;
+    ASSERT_TRUE(reader._resolve_equality_key_type(7, narrow, wide, &comparison).ok());
+    EXPECT_TRUE(comparison->equals(*wide));
+    ASSERT_TRUE(reader._resolve_equality_key_type(7, wide, narrow, &comparison).ok());
+    EXPECT_TRUE(comparison->equals(*wide));
+
     auto values = ColumnInt64::create();
-    values->insert_value(17);
+    values->insert_value(4294967296LL);
     values->insert_value(-9);
     Columns children;
     children.emplace_back(std::move(values));
+    ColumnPtr root = ColumnStruct::create(std::move(children));
     ColumnPtr leaf;
-    ASSERT_TRUE(reader.extract_nested_equality_delete_column(
-                              ColumnStruct::create(std::move(children)),
-                              make_nullable(std::make_shared<DataTypeInt64>()),
-                              make_nullable(std::make_shared<DataTypeInt32>()), &leaf)
-                        .ok());
-
+    ASSERT_TRUE(reader.extract_nested_equality_delete_column(root, wide, comparison, &leaf).ok());
     const auto& nullable = assert_cast<const ColumnNullable&>(*leaf);
-    const auto& historical =
-            assert_cast<const ColumnInt32&>(nullable.get_nested_column()).get_data();
-    ASSERT_EQ(historical.size(), 2);
-    EXPECT_EQ(historical[0], 17);
-    EXPECT_EQ(historical[1], -9);
+    ASSERT_FALSE(nullable.is_null_at(0));
+    EXPECT_EQ(nullable.get_nested_column().get_int(0), 4294967296LL);
+    EXPECT_EQ(nullable.get_nested_column().get_int(1), -9);
+    EXPECT_FALSE(reader.extract_nested_equality_delete_column(root, wide, narrow, &leaf).ok());
 }
 
 TEST_F(IcebergReaderTest, materializes_multiple_equality_keys_from_shared_root) {

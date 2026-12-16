@@ -26,15 +26,19 @@ class EvolutionCast final : public Cast {
     ENABLE_FACTORY_CREATOR(EvolutionCast);
 
 public:
-    explicit EvolutionCast(const DataTypePtr& type) : Cast(type) {}
+    explicit EvolutionCast(const DataTypePtr& type, bool strict = false)
+            : Cast(type), _strict(strict) {}
 
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override;
     std::string debug_string() const override;
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = EvolutionCast::create_shared(_data_type);
+        *cloned_expr = EvolutionCast::create_shared(_data_type, _strict);
         return Status::OK();
     }
+
+private:
+    bool _strict;
 };
 
 } // namespace doris::format

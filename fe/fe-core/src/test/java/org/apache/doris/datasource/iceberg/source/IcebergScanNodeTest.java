@@ -484,6 +484,33 @@ public class IcebergScanNodeTest {
     }
 
     @Test
+    public void testIcebergInstantMarkersSurviveBothTimestampMappings() throws Exception {
+        Schema scan = new Schema(
+                Types.NestedField.optional(1, "instant", Types.TimestampType.withZone()),
+                Types.NestedField.optional(2, "wall", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(3, "nested", Types.MapType.ofOptional(4, 5,
+                        Types.TimestampType.withoutZone(), Types.ListType.ofOptional(6,
+                                Types.TimestampType.withZone()))));
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.properties()).thenReturn(Collections.emptyMap());
+        for (boolean mapped : new boolean[] {false, true}) {
+            TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable(), false, mapped, false);
+            setIcebergTable(node, table);
+            TSchema schema = node.initializeAndGetIcebergSchemaInfo(scan).getHistorySchemaInfo().get(0);
+            TField instant = schema.getRootField().getFields().get(0).getFieldPtr();
+            TField wall = schema.getRootField().getFields().get(1).getFieldPtr();
+            TField map = schema.getRootField().getFields().get(2).getFieldPtr();
+            TField key = map.getNestedField().getMapField().getKeyField().getFieldPtr();
+            TField list = map.getNestedField().getMapField().getValueField().getFieldPtr();
+            TField item = list.getNestedField().getArrayField().getItemField().getFieldPtr();
+            Assert.assertTrue(instant.isTimestampIsAdjustedToUtc());
+            Assert.assertFalse(wall.isSetTimestampIsAdjustedToUtc());
+            Assert.assertFalse(key.isSetTimestampIsAdjustedToUtc());
+            Assert.assertTrue(item.isTimestampIsAdjustedToUtc());
+        }
+    }
+
+    @Test
     public void testPartitionEvolutionKeepsNonFileSlotInReaderSchema() throws Exception {
         Schema scanSchema = new Schema(
                 Types.NestedField.optional(1, "int_col", Types.LongType.get()),
@@ -2742,6 +2769,36 @@ public class IcebergScanNodeTest {
                 currentSchema, applicableFieldIds);
         Assert.assertEquals(1, fields.size());
         Assert.assertEquals(1, node.getScanColumns(new Schema(fields)).size());
+    }
+
+    @Test
+    public void testDroppedEqualityKeyKeepsLineageNameAndSchemaOnlyPromotion() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema scan = new Schema(100, ImmutableList.of(id));
+        Schema previous = new Schema(1, ImmutableList.of(id, Types.NestedField.required("k")
+                .withId(7).ofType(Types.IntegerType.get()).withInitialDefault(7).build()));
+        Schema promoted = new Schema(2, ImmutableList.of(id, Types.NestedField.optional(7, "renamed",
+                Types.LongType.get())));
+        TableMetadata metadata = Mockito.mock(TableMetadata.class);
+        Mockito.when(metadata.schemas()).thenReturn(ImmutableList.of(scan, previous, promoted));
+        Mockito.when(metadata.schemasById()).thenReturn(ImmutableMap.of(
+                100, scan, 1, previous, 2, promoted));
+        Snapshot parent = mockSnapshot(1001L, previous, null);
+        Mockito.when(metadata.snapshot(1001L)).thenReturn(parent);
+        TableOperations operations = Mockito.mock(TableOperations.class);
+        Mockito.when(operations.current()).thenReturn(metadata);
+        TableScan tableScan = Mockito.mock(TableScan.class);
+        Snapshot target = mockSnapshot(1002L, scan, 1001L);
+        Mockito.when(tableScan.snapshot()).thenReturn(target);
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable());
+        setIcebergTable(node, new BaseTable(operations, "test"));
+        node.setTableScan(tableScan);
+
+        Types.NestedField key = node.getSchemaFieldsForScan(scan, ImmutableSet.of(7)).get(1);
+        Assert.assertEquals("k", key.name());
+        Assert.assertEquals(Types.LongType.get(), key.type());
+        Assert.assertTrue(key.isOptional());
+        Assert.assertEquals(7L, key.initialDefault());
     }
 
     @Test

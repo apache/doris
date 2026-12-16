@@ -25,8 +25,10 @@ namespace doris::format {
 Status EvolutionCast::prepare(RuntimeState* state, const RowDescriptor& desc,
                               VExprContext* context) {
     RETURN_IF_ERROR(Cast::prepare(state, desc, context));
-    if (remove_nullable(_children[0]->data_type())->get_primitive_type() == TYPE_DATEV2 &&
-        remove_nullable(_data_type)->get_primitive_type() == TYPE_TIMESTAMP_NS) {
+    // Overflowing an equality key into NULL could match a different row.
+    if (_strict ||
+        (remove_nullable(_children[0]->data_type())->get_primitive_type() == TYPE_DATEV2 &&
+         remove_nullable(_data_type)->get_primitive_type() == TYPE_TIMESTAMP_NS)) {
         // Iceberg DATE promotion must fail outside the nanosecond range, even in non-strict SQL
         // sessions. Otherwise a localized IS NOT NULL filter can silently discard retained rows.
         context->fn_context(_fn_context_index)->set_enable_strict_mode(true);
