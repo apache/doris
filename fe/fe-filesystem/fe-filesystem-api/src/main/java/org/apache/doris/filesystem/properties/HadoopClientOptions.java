@@ -33,6 +33,7 @@ public final class HadoopClientOptions {
     private static final Set<String> HDFS_SCHEMES = Set.of("hdfs", "viewfs", "jfs");
     private static final Set<String> REMOTE_SCHEMES = Set.of("hdfs", "viewfs", "jfs", "oss");
     private static final String VIEWFS_MOUNT_PREFIX = "fs.viewfs.mounttable.";
+    private static final Pattern VIEWFS_AUTHORITY = Pattern.compile("(?i)^viewfs://([^/]+)");
     // A table name may contain dots. Match the entry before inspecting its source path.
     private static final Pattern VIEWFS_ENTRY = Pattern.compile(
             "\\.(link(?:Merge)?(?=\\./)|link(?:Nfly|Regex)(?=\\.)|homedir$|linkFallback$|linkMergeSlash$)");
@@ -100,6 +101,10 @@ public final class HadoopClientOptions {
     }
 
     public static boolean isHdfsOption(String key, String value) {
+        return isHdfsOption(key, value, Map.of());
+    }
+
+    public static boolean isHdfsOption(String key, String value, Map<String, String> options) {
         if (key == null || !key.equals(key.trim())) {
             return false;
         }
@@ -117,7 +122,7 @@ public final class HadoopClientOptions {
             return true;
         }
         if (key.startsWith(VIEWFS_MOUNT_PREFIX)) {
-            return isViewFsMountOption(key, value);
+            return isViewFsMountOption(key, value, options);
         }
         if (HDFS_PROPERTY_KEYS.contains(key) || USER_CONFIG_KEYS.contains(key)
                 || USER_CONFIG_KEY_PREFIXES.stream().anyMatch(key::startsWith)) {
@@ -126,9 +131,14 @@ public final class HadoopClientOptions {
         return HDFS_SCHEMES.stream().anyMatch(scheme -> key.equals("fs." + scheme + ".impl.disable.cache"));
     }
 
-    private static boolean isViewFsMountOption(String key, String value) {
+    private static boolean isViewFsMountOption(String key, String value, Map<String, String> options) {
         Matcher entry = VIEWFS_ENTRY.matcher(key);
-        if (!entry.find(VIEWFS_MOUNT_PREFIX.length())) {
+        // Like Hadoop, strip the complete selected table name before interpreting a link type.
+        // Other tables may also be present in a shared configuration.
+        int offset = viewFsEntryOffset(key, options);
+        boolean matched = offset >= 0 ? entry.region(offset, key.length()).lookingAt()
+                : entry.find(VIEWFS_MOUNT_PREFIX.length());
+        if (!matched) {
             return false;
         }
         switch (entry.group(1)) {
@@ -149,6 +159,20 @@ public final class HadoopClientOptions {
                 checkMountTarget(key, value);
         }
         return true;
+    }
+
+    private static int viewFsEntryOffset(String key, Map<String, String> options) {
+        for (String name : List.of("uri", "file_path", "fs.defaultFS", "fs.defaultfs", "broker.fs.defaultFS")) {
+            Matcher authority = VIEWFS_AUTHORITY.matcher(options.getOrDefault(name, ""));
+            if (authority.find() && key.startsWith(VIEWFS_MOUNT_PREFIX + authority.group(1) + ".")) {
+                return VIEWFS_MOUNT_PREFIX.length() + authority.group(1).length();
+            }
+        }
+        String selector = options.get("fs.viewfs.mounttable.default.name.key");
+        if (selector != null && key.startsWith(VIEWFS_MOUNT_PREFIX + selector + ".")) {
+            return VIEWFS_MOUNT_PREFIX.length() + selector.length();
+        }
+        return -1;
     }
 
     private static void checkMountTarget(String key, String target) {
@@ -188,7 +212,7 @@ public final class HadoopClientOptions {
                 throw new IllegalArgumentException("Storage property is not allowed in this statement: " + name);
             } else if (lower.startsWith("fs.") || lower.startsWith("dfs.") || lower.startsWith("hadoop.")
                     || lower.startsWith("juicefs.")) {
-                if (!isHdfsOption(key, value) && !isOssClientOption(key)) {
+                if (!isHdfsOption(key, value, properties) && !isOssClientOption(key)) {
                     return;
                 }
             }
