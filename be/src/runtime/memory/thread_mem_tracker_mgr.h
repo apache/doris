@@ -128,10 +128,13 @@ public:
         CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS = 7,
     };
 
-    // if only_check_process_memory == true, still reserve query, wg, process memory, only check process memory.
+    // Checked limits must leave headroom available at admission. Only size is charged,
+    // so other threads can still use the margin for required allocations.
     MOCK_FUNCTION doris::Status try_reserve(
-            int64_t size, TryReserveChecker checker =
-                                  TryReserveChecker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS);
+            int64_t size,
+            TryReserveChecker checker =
+                    TryReserveChecker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS,
+            int64_t headroom = 0);
 
     void shrink_reserved();
 

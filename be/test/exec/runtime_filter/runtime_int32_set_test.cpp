@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "common/exception.h"
 #include "core/column/column_nullable.h"
@@ -193,6 +195,12 @@ TEST(RuntimeInt32SetTest, RepeatedShortProbeSpansCanBuildBitmap) {
     EXPECT_TRUE(set._bitmap.words);
 }
 
+int64_t max_int32_projection_bytes() {
+    constexpr size_t max_rows = std::numeric_limits<uint16_t>::max();
+    return PaddedPODArray<int32_t>::allocated_bytes_for_elements(max_rows) +
+           PaddedPODArray<uint8_t>::allocated_bytes_for_elements(max_rows);
+}
+
 TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
     auto set = std::make_shared<RuntimeInt32Set>(false);
     std::array<int32_t, 64> values;
@@ -202,10 +210,9 @@ TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
         set->insert(&values[row]);
     }
     matches.fill(1);
-    // Admission reserves both the two bitmap words and a padded output batch.
+    // A two-word bitmap fits exactly alongside a padded output batch.
     constexpr int64_t bitmap_bytes = 2 * sizeof(uint64_t);
-    const int64_t output_bytes =
-            PaddedPODArray<int32_t>::allocated_bytes_for_elements(values.size());
+    const int64_t output_bytes = max_int32_projection_bytes();
     auto owner = MemTrackerLimiter::create_shared(
             MemTrackerLimiter::Type::QUERY, "runtime-in-bitmap-owner", bitmap_bytes + output_bytes);
     owner->set_enable_check_limit(true);
@@ -213,7 +220,9 @@ TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
         EXPECT_EQ(probe(*set, values, matches), matches);
         ASSERT_TRUE(set->_bitmap.words);
-        // Only the bitmap stays charged after the unused output reservation is released.
+        // Peaks also capture temporary charges that can reject a sibling scanner's allocation.
+        EXPECT_EQ(owner->peak_consumption(), bitmap_bytes);
+        EXPECT_EQ(owner->reserved_peak_consumption(), bitmap_bytes);
         EXPECT_EQ(owner->reserved_consumption(), 0);
         EXPECT_EQ(owner->consumption(), bitmap_bytes);
         EXPECT_TRUE(owner->check_limit(output_bytes).ok());
@@ -258,7 +267,7 @@ TEST(RuntimeInt32SetTest, FallsBackWhenBitmapExceedsQueryLimit) {
     EXPECT_EQ(tracker->consumption(), 0);
 
     // Once rejected, the immutable filter keeps using the hash set on subsequent probes.
-    tracker->set_limit(128 * 1024);
+    tracker->set_limit(max_int32_projection_bytes() + 128 * 1024);
     EXPECT_EQ(probe(set, values, matches), expected);
     EXPECT_FALSE(set._bitmap.words);
 }
@@ -287,6 +296,104 @@ TEST(RuntimeInt32SetTest, LeavesHeadroomForProjectedInt32Batch) {
     EXPECT_NO_THROW(output.resize(values.size()));
 }
 
+TEST(RuntimeInt32SetTest, ShortSpansLeaveRoomForTheWholeProjectedBatch) {
+    RuntimeInt32Set set(false);
+    for (int32_t i = 0; i < 32000; ++i) {
+        const int32_t key = i * 25;
+        set.insert(&key);
+    }
+    std::array<int32_t, 2048> values {};
+    std::array<uint8_t, 2048> matches;
+    matches.fill(1);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    ASSERT_FALSE(set._bitmap_ready.load());
+    PaddedPODArray<int32_t> output;
+    output.resize(values.size());
+    // The second span crosses the build threshold. A 100,000-byte bitmap would leave
+    // enough room for a separate span (16 KiB), but not the combined column (32 KiB).
+    auto tracker = MemTrackerLimiter::create_shared(
+            MemTrackerLimiter::Type::QUERY, "runtime-in-fragmented-output", 100000 + 20 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_FALSE(set._bitmap.words);
+    EXPECT_TRUE(tracker->check_limit(PaddedPODArray<int32_t>::allocated_bytes_for_elements(
+                                             output.size() + values.size()))
+                        .ok());
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+}
+
+TEST(RuntimeInt32SetTest, FullProbeRetriesAfterShortSpanPressure) {
+    RuntimeInt32Set set(false);
+    for (int32_t i = 0; i < 800; ++i) {
+        const int32_t key = i * 100;
+        set.insert(&key);
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-retry", 10 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    std::array<int32_t, 400> values {};
+    std::array<uint8_t, 400> matches;
+    matches.fill(1);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_FALSE(set._bitmap.words);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+    tracker->set_limit(2 * 1024 * 1024);
+    // Short spans must not start retrying allocation on every decoder call.
+    EXPECT_EQ(probe(set, values, matches), matches);
+    EXPECT_FALSE(set._bitmap.words);
+    std::array<int32_t, 4096> full {};
+    std::array<uint8_t, 4096> expected;
+    expected.fill(1);
+    EXPECT_EQ(probe(set, full, expected), expected);
+    EXPECT_TRUE(set._bitmap.words);
+}
+
+void append_matching_page(const RuntimeInt32Set& set, size_t rows,
+                          PaddedPODArray<int32_t>& output) {
+    std::vector<int32_t> values(rows, 100);
+    std::vector<uint8_t> selected(rows, 1);
+    set.find_batch_raw_fixed(reinterpret_cast<const uint8_t*>(values.data()), rows, sizeof(int32_t),
+                             selected.data());
+    const size_t survivors = std::count(selected.begin(), selected.end(), uint8_t {1});
+    EXPECT_EQ(survivors, rows);
+    output.resize(output.size() + survivors);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+}
+
+TEST(RuntimeInt32SetTest, RetryLeavesRoomForLaterPageInSameProjection) {
+    RuntimeInt32Set set(false);
+    for (int32_t i = 0; i < 800; ++i) {
+        const int32_t key = i * 100;
+        set.insert(&key);
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-page-retry", 10 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore_alloc_check {[&] { --enable_thread_catch_bad_alloc; }};
+    std::array<int32_t, 400> early {};
+    std::array<uint8_t, 400> matches;
+    matches.fill(1);
+    EXPECT_EQ(probe(set, early, matches), matches);
+    EXPECT_EQ(probe(set, early, matches), matches);
+    ASSERT_FALSE(set._bitmap_ready.load());
+
+    // The first page leaves 40,000 bytes for a 32 KiB reallocation. Charging the
+    // 9,992-byte bitmap on retry would make the second append fail the limit check.
+    tracker->set_limit(4096 + 40000);
+    PaddedPODArray<int32_t> output;
+    append_matching_page(set, 800, output);
+    EXPECT_TRUE(set._bitmap_ready.load());
+    EXPECT_FALSE(set._bitmap.words);
+    ASSERT_NO_THROW(append_matching_page(set, 3296, output));
+    EXPECT_EQ(output.size(), 4096);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+}
+
 TEST(RuntimeInt32SetTest, ConcurrentFiltersShareOneQueryBitmapBudget) {
     RuntimeInt32Set first_set(false);
     RuntimeInt32Set second_set(false);
@@ -302,7 +409,8 @@ TEST(RuntimeInt32SetTest, ConcurrentFiltersShareOneQueryBitmapBudget) {
 
     // The shared limiter has room for one bitmap and its output, but only one index.
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
-                                                    "runtime-in-shared-output", 160 * 1024);
+                                                    "runtime-in-shared-output",
+                                                    max_int32_projection_bytes() + 131016);
     std::barrier start(2);
     auto run_probe = [&](RuntimeInt32Set& set) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
@@ -317,6 +425,8 @@ TEST(RuntimeInt32SetTest, ConcurrentFiltersShareOneQueryBitmapBudget) {
               static_cast<bool>(second_set._bitmap.words));
     EXPECT_EQ(tracker->reserved_consumption(), 0);
     EXPECT_EQ(tracker->consumption(), 131016);
+    EXPECT_EQ(tracker->peak_consumption(), 131016);
+    EXPECT_EQ(tracker->reserved_peak_consumption(), 131016);
 }
 
 TEST(RuntimeInt32SetTest, OptionalBitmapPreservesGcWaitAfterPressure) {

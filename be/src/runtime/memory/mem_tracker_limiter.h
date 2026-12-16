@@ -152,12 +152,16 @@ public:
 
     void release(int64_t bytes) { _mem_counter.sub(bytes); }
 
-    bool try_consume(int64_t bytes) {
+    bool try_consume(int64_t bytes, int64_t headroom = 0) {
+        DCHECK_GE(headroom, 0);
         if (UNLIKELY(bytes == 0)) {
             return true;
         }
-        if (limit() >= 0) {
-            return _mem_counter.try_add(bytes, _limit);
+        const int64_t byte_limit = limit();
+        if (byte_limit >= 0) {
+            // Test the margin in the same CAS as the charge. A separate check can admit
+            // two optional allocations against the same remaining budget.
+            return _mem_counter.try_add(bytes, byte_limit - headroom);
         } else {
             _mem_counter.add(bytes);
             return true;
@@ -193,8 +197,8 @@ public:
         _reserved_counter.add(bytes);
     }
 
-    bool try_reserve(int64_t bytes) {
-        if (try_consume(bytes)) {
+    bool try_reserve(int64_t bytes, int64_t headroom = 0) {
+        if (try_consume(bytes, headroom)) {
             _reserved_counter.add(bytes);
             return true;
         } else {
