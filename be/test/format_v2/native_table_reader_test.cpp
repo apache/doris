@@ -1519,7 +1519,8 @@ struct FakeFileReaderState {
     bool stop_during_read = false;
     bool not_found_during_init = false;
     bool physical_split_error = false;
-    bool uses_predicate_snapshot_digest = false;
+    bool accept_runtime_filters = true;
+    int scan_request_count = 0;
     int physical_split_count = -1;
     std::vector<int64_t> physical_split_sizes;
     std::vector<int64_t> physical_split_ids;
@@ -1582,15 +1583,15 @@ public:
         return Status::OK();
     }
 
-    bool supports_scan_request_refresh() const override { return true; }
-    bool uses_predicate_snapshot_digest() const override {
-        return _state->uses_predicate_snapshot_digest;
-    }
-
-    Status queue_scan_request(std::shared_ptr<FileScanRequest> request) override {
-        _state->pending_request = std::move(request);
-        ++_state->refresh_count;
-        return Status::OK();
+    RuntimeFilterUpdater runtime_filter_updater() override {
+        if (!_state->accept_runtime_filters) {
+            return FileReader::runtime_filter_updater();
+        }
+        return [this](std::shared_ptr<FileScanRequest> request) {
+            _state->pending_request = std::move(request);
+            ++_state->refresh_count;
+            return Status::OK();
+        };
     }
 
     Status get_block(Block* file_block, size_t* rows, bool* eof) override {
@@ -1798,6 +1799,7 @@ protected:
     }
 
     Status customize_file_scan_request(FileScanRequest* file_request) override {
+        ++_state->scan_request_count;
         RETURN_IF_ERROR(NativeTableReader::customize_file_scan_request(file_request));
         if (_state->inject_delete_conjunct) {
             // Table-format delete handling is represented in v2 by NativeTableReader injecting
@@ -2283,6 +2285,8 @@ TEST(NativeTableReaderTest, CanUseInjectedFileReaderForStandaloneUnitTest) {
     EXPECT_TRUE(eos);
 }
 
+// Keep one snapshot across splits and refreshes. GTest expands each digest assertion into branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAndRefresh) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     std::vector<ColumnDefinition> file_schema {
@@ -2315,7 +2319,6 @@ TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAn
     // Nonconsuming readers must not hash even the first payload. Changing the executable clones
     // at each split must not invalidate the scanner's unchanged semantic snapshot.
     for (auto format : {FileFormat::CSV, FileFormat::ORC, FileFormat::PARQUET}) {
-        fake_state->uses_predicate_snapshot_digest = format == FileFormat::PARQUET;
         for (int split = 0; split < 3; ++split) {
             SplitReadOptions options;
             options.current_range.__set_path("fake-table-reader-input");
@@ -2326,15 +2329,23 @@ TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAn
             Block block = build_table_block(projected_columns);
             bool eos = false;
             ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+            ASSERT_EQ(fake_state->last_request->predicate_snapshot, snapshot);
+            if (format == FileFormat::PARQUET) {
+                // Even the first Parquet request leaves hashing to its adaptive consumer.
+                EXPECT_EQ(first_calls, split == 0 ? 0 : 1);
+                EXPECT_TRUE(fake_state->last_request->predicate_snapshot->digest().has_value());
+            }
             EXPECT_EQ(first_calls, format == FileFormat::PARQUET ? 1 : 0);
         }
     }
-    const auto first_digest = fake_state->last_request->predicate_snapshot_digest;
+    const auto first_digest = snapshot->digest();
     ASSERT_TRUE(first_digest.has_value());
     size_t refreshed_calls = 0;
     auto refreshed_snapshot =
             std::make_shared<PredicateSnapshot>(VExprContextSPtrs {VExprContext::create_shared(
                     std::make_shared<RecordingDigestPredicate>(&refreshed_calls, 19))});
+    // Keep the last split open so the second refresh reaches the physical reader.
+    fake_state->eof_with_first_batch = false;
     SplitReadOptions options;
     options.current_range.__set_path("fake-table-reader-input");
     ASSERT_TRUE(reader.prepare_split(options).ok());
@@ -2346,12 +2357,19 @@ TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAn
     Block block = build_table_block(projected_columns);
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    ASSERT_FALSE(eos);
+    EXPECT_EQ(refreshed_calls, 0);
+    ASSERT_EQ(fake_state->last_request->predicate_snapshot, refreshed_snapshot);
+    EXPECT_NE(refreshed_snapshot->digest(), first_digest);
     EXPECT_EQ(refreshed_calls, 1);
-    EXPECT_NE(fake_state->last_request->predicate_snapshot_digest, first_digest);
     ASSERT_TRUE(reader.refresh_conjuncts(
                               {prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 1))},
                               std::nullopt, true, refreshed_snapshot)
                         .ok());
+    ASSERT_NE(fake_state->pending_request, nullptr);
+    ASSERT_EQ(fake_state->pending_request->predicate_snapshot, refreshed_snapshot);
+    EXPECT_EQ(fake_state->pending_request->predicate_snapshot->digest(),
+              refreshed_snapshot->digest());
     EXPECT_EQ(refreshed_calls, 1);
     EXPECT_EQ(first_calls, 1);
     ASSERT_TRUE(reader.close().ok());
@@ -2868,9 +2886,19 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     ASSERT_FALSE(eos);
 
+    // A reader with no updater leaves filtering to the scanner without rebuilding the request.
+    fake_state->accept_runtime_filters = false;
+    ASSERT_TRUE(reader.refresh_conjuncts({VExprContext::create_shared(runtime_filter_wrapper_expr(
+                                                 table_int32_greater_than_expr(0, 0, 0)))})
+                        .ok());
+    EXPECT_EQ(fake_state->scan_request_count, 1);
+    EXPECT_EQ(fake_state->refresh_count, 0);
+
+    fake_state->accept_runtime_filters = true;
     VExprContextSPtrs refreshed {VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 1)))};
     ASSERT_TRUE(reader.refresh_conjuncts(std::move(refreshed)).ok());
+    EXPECT_EQ(fake_state->scan_request_count, 2);
     ASSERT_EQ(fake_state->refresh_count, 1);
     ASSERT_NE(fake_state->pending_request, nullptr);
     EXPECT_EQ(fake_state->pending_request->local_positions,

@@ -1025,24 +1025,17 @@ Status ParquetReader::open(std::shared_ptr<format::FileScanRequest> request) {
     apply_request_timestamp_semantics(&_state->file_schema, *request_snapshot);
 
     const auto num_fields = static_cast<int32_t>(_state->file_schema.size());
-    for (const auto& col : request_snapshot->predicate_columns) {
-        DORIS_CHECK(request_snapshot->local_positions.count(col.column_id()) > 0);
+    const auto check_position = [&](const format::LocalColumnIndex& col) {
+        DORIS_CHECK(request_snapshot->local_positions.contains(col.column_id()));
         const auto local_id = col.local_id();
         if (local_id == format::ROW_POSITION_COLUMN_ID ||
             local_id == format::GLOBAL_ROWID_COLUMN_ID) {
-            continue;
+            return;
         }
         DORIS_CHECK(local_id >= 0 && local_id < num_fields);
-    }
-    for (const auto& col : request_snapshot->non_predicate_columns) {
-        DORIS_CHECK(request_snapshot->local_positions.count(col.column_id()) > 0);
-        const auto local_id = col.local_id();
-        if (local_id == format::ROW_POSITION_COLUMN_ID ||
-            local_id == format::GLOBAL_ROWID_COLUMN_ID) {
-            continue;
-        }
-        DORIS_CHECK(local_id >= 0 && local_id < num_fields);
-    }
+    };
+    std::ranges::for_each(request_snapshot->predicate_columns, check_position);
+    std::ranges::for_each(request_snapshot->non_predicate_columns, check_position);
 
     // Reject requested unsupported logical leaves before row-group statistics, dictionaries,
     // bloom filters or page indexes inspect their physical fallback type. For example, a predicate
@@ -1076,25 +1069,27 @@ Status ParquetReader::open(std::shared_ptr<format::FileScanRequest> request) {
     _state->scheduler.set_global_rowid_context(_global_rowid_context);
     _state->scheduler.set_scan_profile(_parquet_profile.scan_profile());
     DORIS_CHECK(_state->file_context.shared_file_context != nullptr);
-    _state->scheduler.set_adaptive_context(
-            _state->file_context.shared_file_context->adaptive_scan_context);
     _state->scheduler.set_plan(std::move(row_group_plan));
-    _state->scheduler.set_scan_request(request_snapshot);
+    _state->scheduler.set_scan_request(
+            request_snapshot, _state->file_context.shared_file_context->adaptive_scan_context);
     _eof = _state->scheduler.empty();
     return Status::OK();
 }
 
-Status ParquetReader::queue_scan_request(std::shared_ptr<format::FileScanRequest> request) {
-    SCOPED_TIMER(_parquet_profile.total_time);
-    SCOPED_TIMER(_parquet_profile.refresh_scan_request_time);
-    if (_state == nullptr || _state->file_context.native_metadata == nullptr) {
-        return Status::Uninitialized("ParquetReader is not open");
-    }
-    DORIS_CHECK(request != nullptr);
-    RETURN_IF_ERROR(validate_requested_columns_supported(_state->file_schema, *request));
-    _state->scheduler.queue_scan_request(request);
-    _request = std::move(request);
-    return Status::OK();
+FileReader::RuntimeFilterUpdater ParquetReader::runtime_filter_updater() {
+    return [this](std::shared_ptr<format::FileScanRequest> request) {
+        SCOPED_TIMER(_parquet_profile.total_time);
+        SCOPED_TIMER(_parquet_profile.refresh_scan_request_time);
+        if (_state == nullptr || _state->file_context.native_metadata == nullptr) {
+            return Status::Uninitialized("ParquetReader is not open");
+        }
+        DORIS_CHECK(request != nullptr);
+        RETURN_IF_ERROR(validate_requested_columns_supported(_state->file_schema, *request));
+        // Existing column readers keep the active request until their row group drains.
+        _state->scheduler.set_pending_scan_request(request);
+        _request = std::move(request);
+        return Status::OK();
+    };
 }
 
 Status ParquetReader::get_block(Block* file_block, size_t* rows, bool* eof) {

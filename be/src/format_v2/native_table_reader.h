@@ -235,8 +235,6 @@ protected:
     // Publish only complete EOF results, coordinating physical children when needed.
     // Abort/stop discards partial misses so another split cannot skip unexamined rows.
     void _finalize_reader_condition_cache();
-    // Request a shared digest only for physical readers that consume adaptive predicate keys.
-    std::optional<uint64_t> _current_predicate_snapshot_digest() const;
     // Return the file-local predicate digest only when its row bitmap is cacheable. Table formats
     // must reject unstable physical bindings (such as Iceberg positional ID fallback), even when
     // the scanner and localized expression digests stay unchanged.

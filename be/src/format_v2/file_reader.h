@@ -51,6 +51,7 @@ struct IOContext;
 
 namespace doris::format {
 
+class PredicateSnapshot;
 class TableColumnMapper;
 struct TableColumnMapperOptions;
 
@@ -127,9 +128,9 @@ struct FileScanRequest {
     // Variant. Keeping this explicit prevents generic Parquet scans from guessing based on names.
     std::vector<LocalColumnIndex> variant_schema_overrides;
 
-    // Digest of the exact table-predicate snapshot used to build this immutable request. Format
-    // readers use it to prevent late runtime filters from inheriting stale adaptive state.
-    std::optional<uint64_t> predicate_snapshot_digest;
+    // Shared across splits with the same filters. Only readers sharing adaptive statistics
+    // need to hash the snapshot, which may include a large Bloom filter.
+    std::shared_ptr<const PredicateSnapshot> predicate_snapshot;
 
     bool is_count_star_placeholder(LocalColumnId column_id) const {
         return std::ranges::find(count_star_placeholder_columns, column_id) !=
@@ -492,18 +493,12 @@ public:
         return Status::OK();
     }
 
-    // Readers opt in only when they can keep an immutable request for the active physical
-    // granule and switch a newer snapshot at a well-defined boundary.
-    virtual bool supports_scan_request_refresh() const { return false; }
-
-    // Only adaptive consumers need a semantic snapshot key. Other readers must not traverse
-    // large Bloom/IN runtime-filter payloads just to prepare another file.
-    virtual bool uses_predicate_snapshot_digest() const { return false; }
-
-    virtual Status queue_scan_request(std::shared_ptr<FileScanRequest> request) {
-        (void)request;
-        return Status::NotSupported("FileReader does not support scan request refresh");
-    }
+    // An open reader can accept a replacement request when a runtime filter arrives late.
+    // An empty updater leaves filtering to the scanner and avoids rebuilding the column mapping.
+    // Invoke it synchronously while the reader is open. The reader chooses a safe boundary
+    // for activation so a partially consumed batch keeps its original predicates.
+    using RuntimeFilterUpdater = std::function<Status(std::shared_ptr<FileScanRequest>)>;
+    virtual RuntimeFilterUpdater runtime_filter_updater() { return {}; }
 
     virtual Status get_block(Block* file_block, size_t* rows, bool* eof) {
         if (rows != nullptr) {
