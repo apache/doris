@@ -209,7 +209,7 @@ TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
         set->insert(&values[row]);
     }
     matches.fill(1);
-    // Admission reserves both the two bitmap words and a padded output batch.
+    // A two-word bitmap fits exactly alongside a padded output batch.
     constexpr int64_t bitmap_bytes = 2 * sizeof(uint64_t);
     const int64_t output_bytes = max_int32_projection_bytes();
     auto owner = MemTrackerLimiter::create_shared(
@@ -219,7 +219,9 @@ TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
         EXPECT_EQ(probe(*set, values, matches), matches);
         ASSERT_TRUE(set->_bitmap.words);
-        // Only the bitmap stays charged after the unused output reservation is released.
+        // Peaks also capture temporary charges that can reject a sibling scanner's allocation.
+        EXPECT_EQ(owner->peak_consumption(), bitmap_bytes);
+        EXPECT_EQ(owner->reserved_peak_consumption(), bitmap_bytes);
         EXPECT_EQ(owner->reserved_consumption(), 0);
         EXPECT_EQ(owner->consumption(), bitmap_bytes);
         EXPECT_TRUE(owner->check_limit(output_bytes).ok());
@@ -422,6 +424,8 @@ TEST(RuntimeInt32SetTest, ConcurrentFiltersShareOneQueryBitmapBudget) {
               static_cast<bool>(second_set._bitmap.words));
     EXPECT_EQ(tracker->reserved_consumption(), 0);
     EXPECT_EQ(tracker->consumption(), 131016);
+    EXPECT_EQ(tracker->peak_consumption(), 131016);
+    EXPECT_EQ(tracker->reserved_peak_consumption(), 131016);
 }
 
 TEST(RuntimeInt32SetTest, OptionalBitmapPreservesGcWaitAfterPressure) {

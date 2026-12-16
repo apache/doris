@@ -23,10 +23,10 @@ namespace doris {
 class MockThreadMemTrackerMgr : public ThreadMemTrackerMgr {
 public:
     MockThreadMemTrackerMgr() : ThreadMemTrackerMgr() {}
-    Status try_reserve(
-            int64_t size,
-            TryReserveChecker checker =
-                    TryReserveChecker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS) override {
+    Status try_reserve(int64_t size,
+                       TryReserveChecker checker =
+                               TryReserveChecker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS,
+                       int64_t headroom = 0) override {
         return _test_low_memory ? Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>("")
                                 : Status::OK();
     }

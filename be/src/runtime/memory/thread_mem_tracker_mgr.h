@@ -93,10 +93,13 @@ public:
         CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS = 7,
     };
 
-    // if only_check_process_memory == true, still reserve query, wg, process memory, only check process memory.
+    // Checked limits must leave headroom available at admission. Only size is charged,
+    // so other threads can still use the margin for required allocations.
     MOCK_FUNCTION doris::Status try_reserve(
-            int64_t size, TryReserveChecker checker =
-                                  TryReserveChecker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS);
+            int64_t size,
+            TryReserveChecker checker =
+                    TryReserveChecker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS,
+            int64_t headroom = 0);
 
     void shrink_reserved();
 
@@ -304,7 +307,9 @@ inline void ThreadMemTrackerMgr::flush_untracked_mem() {
     _stop_consume = false;
 }
 
-inline doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker checker) {
+inline doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker checker,
+                                                      int64_t headroom) {
+    DCHECK_GE(headroom, 0);
     DCHECK(size >= 0);
     CHECK(init());
     DCHECK(_limiter_tracker);
@@ -319,7 +324,7 @@ inline doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveCh
     bool process_limit_checker = static_cast<int>(checker) & 4;
 
     if (task_limit_checker) {
-        if (!_limiter_tracker->try_reserve(size)) {
+        if (!_limiter_tracker->try_reserve(size, headroom)) {
             auto err_msg = fmt::format(
                     "reserve memory failed, size: {}, because query memory exceeded, memory "
                     "tracker: {}, "
@@ -336,7 +341,7 @@ inline doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveCh
 
     if (wg_ptr) {
         if (workload_group_limit_checker) {
-            if (!wg_ptr->try_add_wg_refresh_interval_memory_growth(size)) {
+            if (!wg_ptr->try_add_wg_refresh_interval_memory_growth(size, headroom)) {
                 auto err_msg = fmt::format(
                         "reserve memory failed, size: {}, because workload group memory exceeded, "
                         "workload group: {}",
@@ -351,7 +356,7 @@ inline doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveCh
     }
 
     if (process_limit_checker) {
-        if (!doris::GlobalMemoryArbitrator::try_reserve_process_memory(size)) {
+        if (!doris::GlobalMemoryArbitrator::try_reserve_process_memory(size, headroom)) {
             auto err_msg = fmt::format(
                     "reserve memory failed, size: {}, because proccess memory exceeded, {}",
                     PrettyPrinter::print_bytes(size),

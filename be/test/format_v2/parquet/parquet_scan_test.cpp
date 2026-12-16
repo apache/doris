@@ -2657,40 +2657,6 @@ TEST(ParquetScanAdaptivePredicateTest, OrdersByObservedCostPerRejectedRow) {
     EXPECT_EQ(prefetched, std::vector<size_t>({1}));
 }
 
-TEST(ParquetScanAdaptivePredicateTest, PromotesOnlySampledSparseDictionaryPredicates) {
-    using format::parquet::detail::AdaptivePredicateStats;
-    using format::parquet::detail::order_adaptive_predicates;
-    std::unordered_map<size_t, AdaptivePredicateStats> stats {
-            {0, {.cost_per_input_row_ns = 2, .survival_ratio = 0.5, .samples = 1}},
-            {1, {.cost_per_input_row_ns = 1, .survival_ratio = 0.5, .samples = 1}},
-            {2, {.cost_per_input_row_ns = 20, .survival_ratio = 1.0 / 16, .samples = 1}}};
-    const std::vector<size_t> positions {0, 1, 2};
-    const std::vector<size_t> by_cost {1, 0, 2};
-    EXPECT_EQ(order_adaptive_predicates(positions, stats, true), by_cost);
-    stats.at(2).full_input_survival_ratio = 1.0 / 16;
-    EXPECT_EQ(order_adaptive_predicates(positions, stats, false), by_cost);
-    EXPECT_EQ(order_adaptive_predicates(positions, stats, true), std::vector<size_t>({2, 1, 0}));
-    stats.at(2).full_input_survival_ratio = 0.07;
-    EXPECT_EQ(order_adaptive_predicates(positions, stats, true), by_cost);
-    stats.at(2).full_input_survival_ratio = 0.01;
-    stats.at(1).samples = 0;
-    EXPECT_EQ(order_adaptive_predicates(positions, stats, true), positions);
-}
-
-TEST(ParquetScanAdaptivePredicateTest, ConditionalSamplesCannotOverrideFullBatchSelectivity) {
-    using format::parquet::detail::AdaptivePredicateStats;
-    using format::parquet::detail::order_adaptive_predicates;
-    std::unordered_map<size_t, AdaptivePredicateStats> stats;
-    stats[0].record_sample(1, 4096, 512, 4096);
-    stats[1].record_sample(20, 4096, 3585, 4096);
-    for (int i = 0; i < 16; ++i) {
-        stats[1].record_sample(20, 512, 1, 4096);
-    }
-    EXPECT_LT(stats[1].survival_ratio, 1.0 / 16);
-    EXPECT_EQ(stats[1].full_input_survival_ratio, 3585.0 / 4096);
-    EXPECT_EQ(order_adaptive_predicates({0, 1}, stats, true), std::vector<size_t>({0, 1}));
-}
-
 TEST(ParquetScanAdaptivePredicateTest, SamplesWarmupThenAtLowFrequency) {
     using format::parquet::detail::should_sample_adaptive_predicate;
     for (size_t samples = 0; samples < 8; ++samples) {
@@ -5005,16 +4971,95 @@ TEST_F(ParquetScanTest, ProjectedBigIntDictionaryRangeUsesFusedGather) {
     conjunct->close();
 }
 
-void prepare_correlated_dictionary_filters(format::FileScanRequest* request, RuntimeState* state) {
+Status prepare_correlated_dictionary_filters(format::FileScanRequest* request, RuntimeState* state,
+                                             int key_id, int string_id) {
     format::FileScanRequestBuilder builder(request);
-    ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
-    ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(1)).ok());
-    request->predicate_only_columns.emplace_back(0);
-    request->conjuncts = {create_int32_function_conjunct(0, "eq", TExprOpcode::EQ, 1, false),
-                          create_string_function_conjunct(1, "eq", TExprOpcode::EQ, "keep")};
+    RETURN_IF_ERROR(builder.add_predicate_column(format::LocalColumnId(0)));
+    RETURN_IF_ERROR(builder.add_predicate_column(format::LocalColumnId(1)));
+    request->predicate_only_columns.emplace_back(key_id);
+    request->conjuncts = {
+            create_int32_function_conjunct(key_id, "eq", TExprOpcode::EQ, 1, false),
+            create_string_function_conjunct(string_id, "eq", TExprOpcode::EQ, "keep")};
     for (const auto& conjunct : request->conjuncts) {
-        ASSERT_TRUE(conjunct->prepare(state, RowDescriptor()).ok());
-        ASSERT_TRUE(conjunct->open(state).ok());
+        RETURN_IF_ERROR(conjunct->prepare(state, RowDescriptor()));
+        RETURN_IF_ERROR(conjunct->open(state));
+    }
+    return Status::OK();
+}
+
+::testing::AssertionResult check_dictionary_projection_batch(
+        format::parquet::ParquetScanScheduler& scheduler,
+        format::parquet::ParquetFileContext& context,
+        const std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>>& schema) {
+    Block block;
+    for (const auto& column : schema) {
+        block.insert({column->type->create_column(), column->type, column->name});
+    }
+    size_t rows = 0;
+    bool eof = false;
+    auto status = scheduler.read_next_batch(context, schema, &block, &rows, &eof);
+    if (!status.ok()) {
+        return ::testing::AssertionFailure() << status;
+    }
+    if (rows != 1) {
+        return ::testing::AssertionFailure() << "Expected one matching row, got " << rows;
+    }
+    const auto& text = string_data_column(*block.get_by_position(0).column);
+    return ::testing::AssertionResult(text.get_data_at(0).to_string() == "keep");
+}
+
+TEST_F(ParquetScanTest, CorrelatedDictionaryPredicatesRespectSampledCost) {
+    using namespace format::parquet;
+    // The projected string comes first in the request and passes 1/16 of each batch.
+    // After sampling, the cheaper integer filter can avoid 255 unnecessary string copies.
+    constexpr int batch_size = 4096;
+    std::vector<std::string> strings(2 * batch_size, "drop");
+    std::vector<int32_t> keys(2 * batch_size, 0);
+    for (int start : {0, batch_size}) {
+        std::fill_n(strings.begin() + start, 256, "keep");
+        keys[start] = 1;
+    }
+    auto table = arrow::Table::Make(
+            arrow::schema({arrow::field("s", arrow::utf8()), arrow::field("k", arrow::int32())}),
+            {build_string_array(strings), build_int32_array(keys)});
+    write_table(_file_path, table, 2 * batch_size, true, false, false);
+    io::FileReaderSPtr file;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &file).ok());
+    io::IOContext io_ctx;
+    io::FileDescription description;
+    description.path = _file_path;
+    description.file_size = file->size();
+    ParquetFileContext context;
+    ASSERT_TRUE(context.open(file, &io_ctx, false, description).ok());
+    std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
+    ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto request = std::make_shared<format::FileScanRequest>();
+    ASSERT_TRUE(prepare_correlated_dictionary_filters(request.get(), &state, 1, 0).ok());
+    auto plan = std::make_shared<RowGroupScanPlan>();
+    ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
+                                        plan.get(), &state.timezone_obj(), &state, &context)
+                        .ok());
+    RuntimeProfile profile("profile");
+    ParquetProfile counters;
+    counters.init(&profile);
+    ParquetScanScheduler scheduler;
+    scheduler.set_scan_profile(counters.scan_profile());
+    scheduler.set_plan(std::move(plan));
+    scheduler.set_scan_request(request);
+    scheduler.set_runtime_state(&state);
+    scheduler.set_timezone(&state.timezone_obj());
+    scheduler.set_batch_size(batch_size);
+    ASSERT_TRUE(check_dictionary_projection_batch(scheduler, context, schema));
+    EXPECT_EQ(counter_value(profile, "DictionaryPredicateProjectedRows"), 256);
+
+    // Keep the actual selectivities. Pin only the costs to avoid depending on timing.
+    scheduler._predicate_runtime_stats.at(0).cost_per_input_row_ns = 100;
+    scheduler._predicate_runtime_stats.at(1).cost_per_input_row_ns = 1;
+    ASSERT_TRUE(check_dictionary_projection_batch(scheduler, context, schema));
+    EXPECT_EQ(counter_value(profile, "DictionaryPredicateProjectedRows"), 257);
+    for (const auto& conjunct : request->conjuncts) {
+        conjunct->close();
     }
 }
 
@@ -5041,7 +5086,7 @@ TEST_F(ParquetScanTest, CorrelatedDictionaryPredicatesProjectOnlySurvivorsAcross
     std::vector<format::ColumnDefinition> schema;
     ASSERT_TRUE(reader->get_schema(&schema).ok());
     auto request = std::make_shared<format::FileScanRequest>();
-    ASSERT_NO_FATAL_FAILURE(prepare_correlated_dictionary_filters(request.get(), &state));
+    ASSERT_TRUE(prepare_correlated_dictionary_filters(request.get(), &state, 0, 1).ok());
     ASSERT_TRUE(reader->open(request).ok());
     for (int batch = 0; batch < 2; ++batch) {
         Block block = build_file_block(schema);
@@ -5052,6 +5097,7 @@ TEST_F(ParquetScanTest, CorrelatedDictionaryPredicatesProjectOnlySurvivorsAcross
         const auto& text = string_data_column(*block.get_by_position(1).column);
         EXPECT_EQ(text.get_data_at(0).to_string(), "keep");
     }
+    EXPECT_GT(counter_value(profile, "PageCrossingBatches"), 0);
     EXPECT_EQ(counter_value(profile, "DictionaryPredicateProjectedRows"), 2);
     for (const auto& conjunct : request->conjuncts) {
         conjunct->close();

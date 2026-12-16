@@ -100,7 +100,7 @@ public:
         _wg_refresh_interval_memory_growth.fetch_add(size);
     }
 
-    bool try_add_wg_refresh_interval_memory_growth(int64_t size);
+    bool try_add_wg_refresh_interval_memory_growth(int64_t size, int64_t headroom = 0);
 
     void sub_wg_refresh_interval_memory_growth(int64_t size) {
         _wg_refresh_interval_memory_growth.fetch_sub(size);
