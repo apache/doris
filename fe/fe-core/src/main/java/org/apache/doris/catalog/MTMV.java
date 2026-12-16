@@ -656,11 +656,13 @@ public class MTMV extends OlapTable {
                 // refresh may restore NORMAL while other partitions still use the old definition.
                 MTMVCacheManager manager = Env.getCurrentEnv().getMtmvCacheManager();
                 if (mtmvCacheWithGuard != null
-                        && Objects.equals(mtmvCacheWithGuard.getPolicySignature(), activePolicySignature)) {
+                        && Objects.equals(MTMVPolicySignature.normalizeSignature(
+                                mtmvCacheWithGuard.getPolicySignature()), activePolicySignature)) {
                     manager.put(this.id, true, cacheWithValidOutputPredicates(mtmvCacheWithGuard));
                 }
                 if (mtmvCacheWithoutGuard != null
-                        && Objects.equals(mtmvCacheWithoutGuard.getPolicySignature(), activePolicySignature)) {
+                        && Objects.equals(MTMVPolicySignature.normalizeSignature(
+                                mtmvCacheWithoutGuard.getPolicySignature()), activePolicySignature)) {
                     manager.put(this.id, false, cacheWithValidOutputPredicates(mtmvCacheWithoutGuard));
                 }
             }
@@ -1070,7 +1072,8 @@ public class MTMV extends OlapTable {
                     // Someone invalidated or refreshed between our snapshot and now; drop the stale build and retry.
                     continue;
                 }
-                if (!Objects.equals(generated.getPolicySignature(), expectedPolicySignature)) {
+                if (!Objects.equals(MTMVPolicySignature.normalizeSignature(generated.getPolicySignature()),
+                        expectedPolicySignature)) {
                     throw new org.apache.doris.nereids.exceptions.AnalysisException(
                             "MTMV " + getName() + " owner data policy changed since last refresh");
                 }

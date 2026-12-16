@@ -541,9 +541,10 @@ public class InsertIntoTableCommand extends Command
             stmtExecutor.checkBlockRules();
             // Validate expected MTMV policy signature before creating an executor or registering
             // an InsertLoadJob so rejected refreshes leave no pending load entry.
-            String expectedPolicySig = ctx.getStatementContext().getExpectedIncrementalPolicySignature();
+            StatementContext stmtCtx = ctx == null ? null : ctx.getStatementContext();
+            String expectedPolicySig = stmtCtx == null ? null : stmtCtx.getExpectedIncrementalPolicySignature();
             if (expectedPolicySig != null) {
-                String actualPolicySig = ctx.getStatementContext().getAppliedDataPolicySignature();
+                String actualPolicySig = stmtCtx.getAppliedDataPolicySignature();
                 if (MTMVPolicySignature.isRewriteDisallowed(expectedPolicySig)
                         || MTMVPolicySignature.isRewriteDisallowed(actualPolicySig)
                         || !Objects.equals(expectedPolicySig, actualPolicySig)) {
