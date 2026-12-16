@@ -46,7 +46,8 @@ suite("test_point_query_date_name_capacity", "p0,nonConcurrent") {
             if (shortCircuit) {
                 explain {
                     sql "${projection} WHERE id = 1"
-                    contains "SHORT-CIRCUIT"
+                    // The scalar names still require decoding the underlying array columns.
+                    notContains "SHORT-CIRCUIT"
                 }
             }
             (1..5).each { id ->

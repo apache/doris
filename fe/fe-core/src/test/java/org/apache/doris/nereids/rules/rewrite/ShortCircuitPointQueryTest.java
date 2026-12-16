@@ -24,10 +24,15 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
@@ -36,6 +41,8 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.Collections;
 
 /**
  * Regression test:
@@ -105,6 +112,26 @@ class ShortCircuitPointQueryTest extends TestWithFeService
         for (String expr : new String[] {"s", "struct_element(s, 'a')", "items[1]", "attrs[1]", "v, s"}) {
             rewrite("select " + expr + " from nested_point where k = 1");
             Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery(), expr);
+        }
+    }
+
+    @Test
+    void sinkWithoutProjectChecksTheSelectedColumn() throws Exception {
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) database.getTableOrMetaException("nested_point");
+        for (String column : new String[] {"s", "v"}) {
+            // Build the sink directly so a surviving Project cannot satisfy the other rule instead.
+            LogicalOlapScan scan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), table);
+            Slot key = scan.getOutput().stream().filter(slot -> slot.getName().equals("k")).findFirst().get();
+            Slot output = scan.getOutput().stream().filter(slot -> slot.getName().equals(column)).findFirst().get();
+            LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
+                    Collections.singleton(new EqualTo(key, new IntegerLiteral(1))), scan);
+            LogicalResultSink<LogicalFilter<LogicalOlapScan>> sink = new LogicalResultSink<>(
+                    Collections.singletonList(output), filter);
+            PlanChecker checker = PlanChecker.from(connectContext, sink);
+            checker.applyTopDown(new LogicalResultSinkToShortCircuitPointQuery());
+            Assertions.assertEquals(column.equals("v"),
+                    checker.getCascadesContext().getStatementContext().isShortCircuitQuery(), column);
         }
     }
 
