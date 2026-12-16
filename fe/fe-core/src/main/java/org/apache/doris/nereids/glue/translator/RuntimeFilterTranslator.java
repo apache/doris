@@ -42,6 +42,7 @@ import org.apache.doris.planner.ExchangeNode;
 import org.apache.doris.planner.HashJoinNode;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanNode;
+import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.RuntimeFilter.RuntimeFilterTarget;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.SetOperationNode;
@@ -62,6 +63,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * translate runtime filter
@@ -370,22 +373,24 @@ public class RuntimeFilterTranslator {
     private boolean addTargets(org.apache.doris.planner.RuntimeFilter legacyFilter,
             List<RuntimeFilter> filters, List<ScanNode> scans, List<Expr> scanExpressions,
             Expr source, PlanTranslatorContext ctx) {
+        // A CTE sink uses the producer tuple but shares its legacy ID with its consumer exchange.
+        // Thrift has one expression per ID. Other exchanges above this consumer remain valid.
+        Set<PlanNodeId> cteSinkIds = scans.stream().filter(CTEScanNode.class::isInstance)
+                .map(ScanNode::getId).collect(Collectors.toSet());
         Map<Integer, Expression> exchangeExpressions = new LinkedHashMap<>();
-        for (int i = 0; i < filters.size(); i++) {
-            if (scans.get(i) instanceof CTEScanNode) {
-                // A CTE sink target shares its plan ID with the consumer exchange but uses the
-                // producer tuple. A receiver target would overwrite that expression in Thrift.
-                continue;
-            }
+        for (RuntimeFilter filter : filters) {
             // Each candidate is a valid necessary predicate. The protocol carries one expression
             // per node, so keep the first when join expansion supplies equivalent alternatives.
-            filters.get(i).getExchangeTargets().forEach(exchangeExpressions::putIfAbsent);
+            filter.getExchangeTargets().forEach(exchangeExpressions::putIfAbsent);
         }
         Map<ExchangeNode, Expr> exchangeTargets = new LinkedHashMap<>();
         exchangeExpressions.forEach((planId, expression) -> {
             ExchangeNode exchange = exchangeNodes.get(planId);
             if (exchange == null) {
                 // Bucketed aggregation fusion can remove a PhysicalDistribute during translation.
+                return;
+            }
+            if (cteSinkIds.contains(exchange.getId())) {
                 return;
             }
             Map<ExprId, SlotRef> slots = new HashMap<>();
