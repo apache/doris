@@ -174,7 +174,13 @@ class OlapInsertExecutorTest {
             ctx.setEnv(currentEnv);
 
             OlapInsertExecutor executor = createExecutor(ctx, true, true);
-            Mockito.verify(loadManager).addLoadJob(Mockito.any());
+            Assertions.assertNull(executor.insertLoadJob);
+            Mockito.verifyNoInteractions(loadManager);
+            executor.registerLoadJobIfNeeded(2, 14L);
+            Assertions.assertNotNull(executor.insertLoadJob);
+            Assertions.assertEquals(2, executor.insertLoadJob.getLoadStatistic().getFileNumber());
+            Assertions.assertEquals(14L, executor.insertLoadJob.getLoadStatistic().getTotalFileSizeB());
+            Mockito.verify(loadManager).addLoadJob(executor.insertLoadJob);
             executor.onSkipExecution();
 
             Mockito.verify(loadManager).recordFinishedLoadJob(Mockito.eq("label_test"), Mockito.eq(-1L),
@@ -196,9 +202,39 @@ class OlapInsertExecutorTest {
                     Mockito.mock(GlobalTransactionMgrIface.class), Mockito.mock(TransactionState.class), currentEnv);
             ctx.setEnv(currentEnv);
 
-            createExecutor(ctx, true, false).onSkipExecution();
+            OlapInsertExecutor executor = createExecutor(ctx, true, false);
+            executor.registerLoadJobIfNeeded(0, 0L);
+            Assertions.assertNull(executor.insertLoadJob);
+            executor.onSkipExecution();
 
             Mockito.verifyNoInteractions(loadManager);
+        }
+    }
+
+    @Test
+    void testTransactionInsertRecordsCompletionWithoutRegisteredLoadJob() throws Exception {
+        ConnectContext ctx = createExecutorContext();
+        LoadManager loadManager = Mockito.mock(LoadManager.class);
+        Env currentEnv = createCurrentEnv(loadManager);
+
+        try (MockedStatic<EnvFactory> envFactoryMock = Mockito.mockStatic(EnvFactory.class);
+                MockedStatic<Env> envMock = Mockito.mockStatic(Env.class)) {
+            prepareFactoryMocks(envFactoryMock, envMock, createCoordinator(),
+                    Mockito.mock(GlobalTransactionMgrIface.class), Mockito.mock(TransactionState.class), currentEnv);
+            ctx.setEnv(currentEnv);
+
+            OlapTxnInsertExecutor executor = new OlapTxnInsertExecutor(ctx, createTable(), "label_test",
+                    Mockito.mock(NereidsPlanner.class), Optional.empty(), false, 123L);
+            executor.registerLoadJobIfNeeded(0, 0L);
+            Assertions.assertNull(executor.insertLoadJob);
+            Mockito.verifyNoInteractions(loadManager);
+
+            executor.txnId = 10001L;
+            executor.afterExec(createStmtExecutor());
+            Mockito.verify(loadManager).recordFinishedLoadJob(Mockito.eq("label_test"), Mockito.eq(10001L),
+                    Mockito.eq("test_db"), Mockito.eq(2L), Mockito.eq(EtlJobType.INSERT), Mockito.anyLong(),
+                    Mockito.eq(""), Mockito.isNull(), Mockito.isNull(), Mockito.eq(UserIdentity.ROOT),
+                    Mockito.eq(123L));
         }
     }
 
@@ -499,6 +535,11 @@ class OlapInsertExecutorTest {
     }
 
     private OlapInsertExecutor createExecutor(ConnectContext ctx, boolean emptyInsert, boolean needRegister) {
+        return new OlapInsertExecutor(ctx, createTable(), "label_test", Mockito.mock(NereidsPlanner.class),
+                Optional.empty(), emptyInsert, 0L, needRegister);
+    }
+
+    private OlapTable createTable() {
         Database database = Mockito.mock(Database.class);
         Mockito.when(database.getFullName()).thenReturn("test_db");
         Mockito.when(database.getId()).thenReturn(1L);
@@ -509,8 +550,7 @@ class OlapInsertExecutorTest {
         Mockito.when(table.getName()).thenReturn("test_tbl");
         Mockito.when(table.getId()).thenReturn(2L);
 
-        return new OlapInsertExecutor(ctx, table, "label_test", Mockito.mock(NereidsPlanner.class),
-                Optional.empty(), emptyInsert, 0L, needRegister);
+        return table;
     }
 
     private OlapInsertExecutor createExecutorWithBeforeExecFailure(ConnectContext ctx) {

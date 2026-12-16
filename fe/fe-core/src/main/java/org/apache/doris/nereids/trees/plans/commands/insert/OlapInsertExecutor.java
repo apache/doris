@@ -346,7 +346,7 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
                         .recordFinishedLoadJob(labelName, txnId, database.getFullName(),
                                 table.getId(), EtlJobType.INSERT, createTime, errMsg,
                                 coordinator.getTrackingUrl(), coordinator.getFirstErrorMsg(),
-                                userIdentity, insertLoadJob.getId());
+                                userIdentity, jobId);
             } catch (MetaNotFoundException e) {
                 LOG.warn("Record info of insert load with error {}", e.getMessage(), e);
                 errMsg = "Record info of insert load with error " + e.getMessage();
@@ -371,7 +371,7 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
 
     @Override
     public void onSkipExecution() {
-        if (loadJobRegistered) {
+        if (insertLoadJob != null) {
             recordLoadJob(ctx.getCurrentUserIdentity());
         }
     }

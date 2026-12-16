@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.cloud.catalog.CloudEnvFactory;
@@ -24,6 +25,10 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.load.loadv2.BrokerLoadJob;
+import org.apache.doris.load.loadv2.JobState;
+import org.apache.doris.load.loadv2.LoadManager;
+import org.apache.doris.load.loadv2.ProgressManager;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
@@ -240,6 +245,41 @@ public class CoordinatorTest extends TestWithFeService {
         Assertions.assertEquals(List.of(10001L), coordinator.getScanBackendIds());
         coordinator.close();
         Mockito.verify(scan).stop();
+    }
+
+    @Test
+    public void testBrokerLoadInitializesProgressWhenCoordinatorIsCreated() throws Exception {
+        NereidsPlanner planner = plan("select * from test.tbl");
+        long dbId = Env.getCurrentInternalCatalog().getDbOrMetaException("test").getId();
+        BrokerLoadJob job = new BrokerLoadJob(dbId, "broker_progress", new BrokerDesc("broker", Map.of()),
+                new OriginStatement("load label test.broker_progress", 0), connectContext.getCurrentUserIdentity());
+        job.setLoadFileInfo(1, 100L);
+        LoadManager loads = Env.getCurrentEnv().getLoadManager();
+        ProgressManager progress = Env.getCurrentProgressManager();
+        String progressId = String.valueOf(job.getId());
+        TUniqueId previousLoadId = connectContext.getLoadId();
+        loads.addLoadJob(job);
+        progress.registerProgressSimple(progressId);
+        try {
+            job.updateState(JobState.LOADING);
+            Coordinator coordinator = EnvFactory.getInstance().createCoordinator(job.getId(), connectContext.queryId(),
+                    planner.getDescTable(), planner.getFragments(), planner.getScanNodes(), "UTC", false, false);
+            try {
+                Assertions.assertEquals("0.00% (0/10)", progress.getProgressInfo(progressId, false));
+                CoordinatorContext context = coordinator.getCoordinatorContext();
+                TUniqueId instanceId = context.instanceIds.get().iterator().next();
+                long backendId = context.backends.get().values().iterator().next();
+                loads.updateJobProgress(job.getId(), backendId, context.queryId, instanceId, 3L, 40L, false);
+                Assertions.assertEquals(3L, job.getLoadStatistic().getScannedRows());
+                Assertions.assertEquals(40L, job.getLoadStatistic().getLoadBytes());
+            } finally {
+                coordinator.close();
+            }
+        } finally {
+            connectContext.setLoadId(previousLoadId);
+            job.updateState(JobState.FINISHED);
+            loads.cleanLabel("test", job.getLabel());
+        }
     }
 
     @Test
