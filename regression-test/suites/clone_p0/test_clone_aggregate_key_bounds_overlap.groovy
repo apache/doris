@@ -176,29 +176,53 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
             return [header: header, compShow: compShow, summaries: summaries]
         }
 
-        def waitCompactionDone = { def be, String tabletId, int timeoutSec = 120 ->
+        def waitCompactionDone = { String tag, def be, String tabletId, long expectedEndVersion, int timeoutSec = 120 ->
             long deadline = System.currentTimeMillis() + timeoutSec * 1000L
+            def lastStatus = null
             while (System.currentTimeMillis() < deadline) {
                 def (code, out, err) = be_get_compaction_status(be.Host, be.HttpPort.toString(), tabletId)
-                assertEquals(0, code)
+                assertEquals(0, code, "[COMPACT][${tag}] GET /api/compaction/run_status failed on tablet=${tabletId}, be=${be.BackendId}: ${err}")
                 def st = parseJson(out)
-                if (!(st.run_status as boolean)) {
-                    return st
+                lastStatus = st
+                String stStatus = st?.status?.toString()?.toLowerCase()
+                assertEquals("success", stStatus,
+                        "[COMPACT][${tag}] compaction status returned non-success on tablet=${tabletId}, be=${be.BackendId}: ${out}")
+                assertTrue(st instanceof Map && st.containsKey("run_status") && (st.run_status instanceof Boolean),
+                        "[COMPACT][${tag}] compaction status missing explicit boolean run_status on tablet=${tabletId}, be=${be.BackendId}: ${out}")
+                if (!st.run_status) {
+                    def header = fetchHeader(be, tabletId)
+                    def activeRowsets = (header.rs_metas ?: []).collect { summarizeRowset(it) }
+                    boolean hasCompacted = activeRowsets.any {
+                        (it.start_version as long) == 0L && (it.end_version as long) == expectedEndVersion
+                    }
+                    boolean hasUncompactedTail = activeRowsets.any {
+                        (it.start_version as long) == expectedEndVersion && (it.end_version as long) == expectedEndVersion
+                    }
+                    assertTrue(hasCompacted && !hasUncompactedTail,
+                            "[COMPACT][${tag}] compaction stopped (run_status=false) without producing active [0-${expectedEndVersion}] " +
+                                    "on tablet=${tabletId}, be=${be.BackendId}: lastStatus=${lastStatus}, activeRowsets=${activeRowsets}")
+                    return [status: st, activeRowsets: activeRowsets]
                 }
                 sleep(500)
             }
-            throw new IllegalStateException("Timeout waiting for compaction on tablet=${tabletId}, be=${be.BackendId}")
+            def header = fetchHeader(be, tabletId)
+            def activeRowsets = (header.rs_metas ?: []).collect { summarizeRowset(it) }
+            throw new IllegalStateException(
+                    "[COMPACT][${tag}] timeout waiting for active [0-${expectedEndVersion}] on tablet=${tabletId}, " +
+                            "be=${be.BackendId}: lastStatus=${lastStatus}, activeRowsets=${activeRowsets}")
         }
 
-        def triggerFullCompaction = { String tag, def be, String tabletId ->
+        def triggerFullCompaction = { String tag, def be, String tabletId, long expectedEndVersion ->
             def (code, out, err) = be_run_full_compaction(be.Host, be.HttpPort.toString(), tabletId)
             logger.info("[COMPACT][${tag}] trigger full compaction tablet=${tabletId} on be=${be.BackendId}: code=${code}, out=${out}")
-            assertEquals(0, code)
+            assertEquals(0, code, "[COMPACT][${tag}] POST /api/compaction/run failed on tablet=${tabletId}, be=${be.BackendId}: ${err}")
             def resp = parseJson(out)
-            assertEquals("success", resp.status.toString().toLowerCase(), "Full compaction failed for ${tag}: ${out}")
-            def doneStatus = waitCompactionDone(be, tabletId)
-            logger.info("[COMPACT][${tag}] done status=${doneStatus}")
-            return resp
+            String respStatus = resp?.status?.toString()?.toLowerCase()
+            assertEquals("success", respStatus,
+                    "[COMPACT][${tag}] full compaction trigger returned non-success on tablet=${tabletId}, be=${be.BackendId}: ${out}")
+            def done = waitCompactionDone(tag, be, tabletId, expectedEndVersion)
+            logger.info("[COMPACT][${tag}] verified active [0-${expectedEndVersion}]: status=${done.status}, activeRowsets=${done.activeRowsets}")
+            return done
         }
 
         def createAndLoadMultiSegmentTable = { String tbl, boolean srcAgg, boolean dstAgg, boolean lightSchemaChange = true ->
@@ -226,7 +250,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
             sql """INSERT INTO ${tbl} VALUES (${SENTINEL_DAY}, '2026-11-22 00:00:01.000000', -2, -2, 'sentinel_2')"""
             def t0 = getTabletInfo(tbl)
             assertEquals(srcBe.BackendId.toString(), t0.BackendId.toString())
-            triggerFullCompaction("${tbl}_init_base", srcBe, t0.TabletId.toString())
+            triggerFullCompaction("${tbl}_init_base", srcBe, t0.TabletId.toString(), 3L)
 
             streamLoad {
                 table tbl
@@ -302,6 +326,10 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         def verifyAllHours = { String tbl, String stageTag ->
             def totalDayCount = sql("SELECT COUNT(*) FROM ${tbl} WHERE `day` = ${TARGET_DAY}")[0][0] as long
             def totalAllCount = sql("SELECT COUNT(*) FROM ${tbl}")[0][0] as long
+            assertEquals(EXPECTED_DAY_TOTAL as long, totalDayCount,
+                    "[QUERY][${stageTag}] unexpected totalDay count for ${tbl}")
+            assertEquals((EXPECTED_DAY_TOTAL + 2) as long, totalAllCount,
+                    "[QUERY][${stageTag}] unexpected totalAll count for ${tbl}")
             List<Map> mismatches = []
             for (int h = 0; h < HOURS; h++) {
                 String startTs = String.format("2026-11-23 %02d:00:00", h)
@@ -327,7 +355,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         logger.info("================ CASE A: agg=true, no clone, compact ================")
         String tblA = "test_clone_overlap_case_a"
         def infoA = createAndLoadMultiSegmentTable(tblA, true, true)
-        triggerFullCompaction("CaseA", srcBe, infoA.tabletId)
+        triggerFullCompaction("CaseA", srcBe, infoA.tabletId, 4L)
         logTabletMeta("CaseA_after_compact", srcBe, infoA.tabletId)
         def resA = verifyAllHours(tblA, "CaseA_after_compact")
         assertEquals(0, resA.mismatches.size(), "Case A must have 0 mismatches")
@@ -344,7 +372,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         assertEquals("OVERLAPPING", rs4B.segments_overlap.toString())
         assertFalse(rs4B.segments_key_bounds_aggregated)
         assertEquals(rs4B.num_segments, rs4B.segments_key_bounds_size)
-        triggerFullCompaction("CaseB", dstBe, infoB.tabletId)
+        triggerFullCompaction("CaseB", dstBe, infoB.tabletId, 4L)
         def resB = verifyAllHours(tblB, "CaseB_after_compact")
         assertEquals(0, resB.mismatches.size(), "Case B must have 0 mismatches")
 
@@ -378,7 +406,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         if (rs4D.segments_overlap.toString() != "OVERLAPPING") {
             failures.add("Case D: overlap=${rs4D.segments_overlap} (expected OVERLAPPING)")
         }
-        triggerFullCompaction("CaseD", dstBe, infoD.tabletId)
+        triggerFullCompaction("CaseD", dstBe, infoD.tabletId, 4L)
         logTabletMeta("CaseD_after_compact", dstBe, infoD.tabletId)
         def resD = verifyAllHours(tblD, "CaseD_after_compact")
         if (!resD.mismatches.isEmpty()) {
@@ -400,7 +428,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         if (!rs4E.segments_key_bounds_aggregated || rs4E.segments_key_bounds_size != 1) {
             failures.add("Case E: aggregated=${rs4E.segments_key_bounds_aggregated} (expected true), bounds=${rs4E.segments_key_bounds_size}")
         }
-        triggerFullCompaction("CaseE", dstBe, infoE.tabletId)
+        triggerFullCompaction("CaseE", dstBe, infoE.tabletId, 4L)
         logTabletMeta("CaseE_after_compact", dstBe, infoE.tabletId)
         def resE = verifyAllHours(tblE, "CaseE_after_compact")
         if (!resE.mismatches.isEmpty()) {
@@ -422,7 +450,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         if (!rs4F.segments_key_bounds_aggregated || rs4F.segments_key_bounds_size != 1) {
             failures.add("Case F: aggregated=${rs4F.segments_key_bounds_aggregated} (expected true), bounds=${rs4F.segments_key_bounds_size}")
         }
-        triggerFullCompaction("CaseF", dstBe, infoF.tabletId)
+        triggerFullCompaction("CaseF", dstBe, infoF.tabletId, 4L)
         logTabletMeta("CaseF_after_compact", dstBe, infoF.tabletId)
         def resF = verifyAllHours(tblF, "CaseF_after_compact")
         if (!resF.mismatches.isEmpty()) {
@@ -447,7 +475,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         if (!rs4G.segments_key_bounds_aggregated || rs4G.segments_key_bounds_size != 1) {
             failures.add("Case G (linked SC): aggregated=${rs4G.segments_key_bounds_aggregated}, bounds=${rs4G.segments_key_bounds_size}")
         }
-        triggerFullCompaction("CaseG_linked_sc", srcBe, newTabletG.TabletId.toString())
+        triggerFullCompaction("CaseG_linked_sc", srcBe, newTabletG.TabletId.toString(), 4L)
         logTabletMeta("CaseG_after_compact", srcBe, newTabletG.TabletId.toString())
         def resG = verifyAllHours(tblG, "CaseG_after_compact")
         if (!resG.mismatches.isEmpty()) {

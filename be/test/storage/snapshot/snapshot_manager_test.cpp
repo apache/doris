@@ -482,230 +482,435 @@ TEST_F(SnapshotManagerTest, ConvertRowsetIdsPreservesMultipleInvertedIndexesOnSa
 }
 
 
+namespace {
+
+KeyBoundsPB make_key_bound(const std::string& min_k, const std::string& max_k) {
+    KeyBoundsPB kb;
+    kb.set_min_key(min_k);
+    kb.set_max_key(max_k);
+    return kb;
+}
+
+void create_placeholder_segment_files(const std::string& dir, const std::string& rs_id,
+                                      int num_segments) {
+    for (int s = 0; s < num_segments; ++s) {
+        io::FileWriterPtr fw;
+        std::string path = fmt::format("{}/{}_{}.dat", dir, rs_id, s);
+        ASSERT_TRUE(io::global_local_filesystem()->create_file(path, &fw).ok()) << path;
+        ASSERT_TRUE(fw->append("dummy").ok());
+        ASSERT_TRUE(fw->close().ok());
+    }
+}
+
+void populate_rowset_meta_pb(RowsetMetaPB* rs, const std::string& rs_id, int64_t tablet_id,
+                             int32_t schema_hash, int num_segments, SegmentsOverlapPB overlap,
+                             bool aggregated, const std::vector<KeyBoundsPB>& bounds,
+                             const TabletSchemaPB& schema_pb) {
+    rs->set_rowset_id(0);
+    rs->set_rowset_id_v2(rs_id);
+    rs->set_tablet_id(tablet_id);
+    rs->set_tablet_schema_hash(schema_hash);
+    rs->set_rowset_type(BETA_ROWSET);
+    rs->set_rowset_state(VISIBLE);
+    rs->set_start_version(4);
+    rs->set_end_version(4);
+    rs->set_num_rows(num_segments * 100);
+    rs->set_num_segments(num_segments);
+    rs->set_empty(num_segments == 0);
+    rs->set_segments_overlap_pb(overlap);
+    rs->set_segments_key_bounds_aggregated(aggregated);
+    for (int s = 0; s < num_segments; ++s) {
+        rs->add_num_segment_rows(100);
+    }
+    for (const auto& kb : bounds) {
+        rs->add_segments_key_bounds()->CopyFrom(kb);
+    }
+    rs->mutable_tablet_schema()->CopyFrom(schema_pb);
+}
+
+struct ConvertKeyBoundsCase {
+    std::string name;
+    bool is_mow;
+    int num_segments;
+    SegmentsOverlapPB src_overlap;
+    bool src_aggregated;
+    std::vector<KeyBoundsPB> src_bounds;
+    bool dst_agg_config;
+    bool check_seg_num;
+    bool expect_ok;
+    std::string expect_err_substr;
+    SegmentsOverlapPB expect_overlap;
+    bool expect_aggregated;
+    int expect_bounds_size;
+    std::string expect_first_min;
+    std::string expect_first_max;
+};
+
+void verify_converted_rowset(const ConvertKeyBoundsCase& c, const std::string& meta_file,
+                             const std::string& src_rs_id) {
+    TabletMetaPB converted;
+    ASSERT_TRUE(TabletMeta::load_from_file(meta_file, &converted).ok());
+    ASSERT_EQ(1, converted.rs_metas_size());
+    const auto& out_rs = converted.rs_metas(0);
+    EXPECT_NE(src_rs_id, out_rs.rowset_id_v2());
+    EXPECT_EQ(c.num_segments, out_rs.num_segments());
+    EXPECT_EQ(c.expect_overlap, out_rs.segments_overlap_pb());
+    EXPECT_EQ(c.expect_aggregated, out_rs.segments_key_bounds_aggregated());
+    ASSERT_EQ(c.expect_bounds_size, out_rs.segments_key_bounds_size());
+    if (c.expect_bounds_size > 0) {
+        EXPECT_EQ(c.expect_first_min, out_rs.segments_key_bounds(0).min_key());
+        EXPECT_EQ(c.expect_first_max, out_rs.segments_key_bounds(0).max_key());
+    }
+}
+
+void run_convert_key_bounds_case(StorageEngine* engine, const std::string& engine_data_path,
+                                 const ConvertKeyBoundsCase& c, size_t idx) {
+    SCOPED_TRACE(c.name);
+    test::set_config(config::enable_aggregate_non_mow_key_bounds, c.dst_agg_config);
+    test::set_config(config::check_segment_when_build_rowset_meta, c.check_seg_num);
+
+    const std::string clone_dir = engine_data_path + "/clone_kb_" + c.name;
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(clone_dir).ok());
+
+    const int64_t src_tablet_id = 30000 + static_cast<int64_t>(idx);
+    const int64_t dst_tablet_id = 40000 + static_cast<int64_t>(idx);
+    const int32_t schema_hash = 65432;
+    auto tablet_meta = testutil::create_tablet_meta_pb(src_tablet_id, schema_hash, 1, 1000, 100);
+    tablet_meta.set_enable_unique_key_merge_on_write(c.is_mow);
+    auto* schema = tablet_meta.mutable_schema();
+    schema->set_keys_type(c.is_mow ? UNIQUE_KEYS : DUP_KEYS);
+    schema->set_num_short_key_columns(1);
+    schema->set_num_rows_per_row_block(1024);
+    schema->set_compress_kind(COMPRESS_LZ4);
+    testutil::add_column_pb(schema, 0, "k1", "INT", true, false);
+    testutil::add_column_pb(schema, 1, "v1", "INT", false, true);
+
+    const std::string src_rs_id = engine->next_rowset_id().to_string();
+    create_placeholder_segment_files(clone_dir, src_rs_id, c.num_segments);
+    populate_rowset_meta_pb(tablet_meta.add_rs_metas(), src_rs_id, src_tablet_id, schema_hash,
+                            c.num_segments, c.src_overlap, c.src_aggregated, c.src_bounds, *schema);
+
+    const std::string meta_file = fmt::format("{}/{}.hdr", clone_dir, dst_tablet_id);
+    ASSERT_TRUE(TabletMeta::save(meta_file, tablet_meta).ok());
+
+    auto result = engine->snapshot_mgr()->convert_rowset_ids(clone_dir, dst_tablet_id, 2, 2000, 200,
+                                                             schema_hash);
+    if (!c.expect_ok) {
+        ASSERT_FALSE(result.has_value()) << c.name << " unexpectedly succeeded";
+        EXPECT_NE(result.error().to_string().find(c.expect_err_substr), std::string::npos)
+                << c.name << " err=" << result.error();
+        return;
+    }
+
+    ASSERT_TRUE(result.has_value()) << c.name << ": " << result.error();
+    verify_converted_rowset(c, meta_file, src_rs_id);
+}
+
+struct LinkedScKeyBoundsCase {
+    std::string name;
+    int num_segments;
+    bool src_aggregated;
+    std::vector<KeyBoundsPB> src_bounds;
+    bool dst_agg_config;
+    bool check_seg_num;
+    bool expect_ok;
+    std::string expect_err_substr;
+};
+
+void verify_linked_sc_rowset(const LinkedScKeyBoundsCase& c, const RowsetSharedPtr& dst_rowset) {
+    EXPECT_EQ(c.num_segments, dst_rowset->num_segments());
+    if (c.num_segments > 1) {
+        EXPECT_EQ(OVERLAPPING, dst_rowset->rowset_meta()->segments_overlap());
+        EXPECT_TRUE(dst_rowset->rowset_meta()->is_segments_overlapping());
+    } else {
+        EXPECT_EQ(NONOVERLAPPING, dst_rowset->rowset_meta()->segments_overlap());
+    }
+    const bool expect_aggregated = (c.num_segments > 0) && (c.src_aggregated || c.dst_agg_config);
+    EXPECT_EQ(expect_aggregated, dst_rowset->rowset_meta()->is_segments_key_bounds_aggregated());
+    const size_t expect_bounds_size = c.num_segments == 0 ? 0 : 1;
+    EXPECT_EQ(expect_bounds_size, dst_rowset->rowset_meta()->get_segments_key_bounds().size());
+}
+
+void run_linked_sc_key_bounds_case(StorageEngine* engine, const std::string& src_dir,
+                                   const std::string& dst_dir, const TabletSchemaPB& schema_pb,
+                                   const TabletSchemaSPtr& schema, const LinkedScKeyBoundsCase& c) {
+    SCOPED_TRACE(c.name);
+    test::set_config(config::enable_aggregate_non_mow_key_bounds, c.dst_agg_config);
+    test::set_config(config::check_segment_when_build_rowset_meta, c.check_seg_num);
+
+    RowsetId src_rs_id = engine->next_rowset_id();
+    create_placeholder_segment_files(src_dir, src_rs_id.to_string(), c.num_segments);
+
+    RowsetMetaPB rs_pb;
+    populate_rowset_meta_pb(&rs_pb, src_rs_id.to_string(), 50001, 12345, c.num_segments,
+                            c.num_segments > 1 ? OVERLAPPING : NONOVERLAPPING, c.src_aggregated,
+                            c.src_bounds, schema_pb);
+
+    auto src_meta = std::make_shared<RowsetMeta>();
+    src_meta->init_from_pb(rs_pb);
+    RowsetSharedPtr src_rowset;
+    ASSERT_TRUE(RowsetFactory::create_rowset(schema, src_dir, src_meta, &src_rowset).ok());
+
+    RowsetWriterContext ctx;
+    ctx.rowset_id = engine->next_rowset_id();
+    ctx.tablet_id = 50002;
+    ctx.tablet_schema_hash = 12345;
+    ctx.partition_id = 100;
+    ctx.rowset_type = BETA_ROWSET;
+    ctx.rowset_state = VISIBLE;
+    ctx.tablet_path = dst_dir;
+    ctx.tablet_schema = schema;
+    ctx.version = Version(4, 4);
+    ctx.segments_overlap = src_meta->segments_overlap();
+    ctx.enable_unique_key_merge_on_write = false;
+
+    auto writer_res = RowsetFactory::create_rowset_writer(*engine, ctx, false);
+    ASSERT_TRUE(writer_res.has_value()) << writer_res.error();
+    auto writer = std::move(writer_res).value();
+    ASSERT_TRUE(writer->add_rowset_for_linked_schema_change(src_rowset).ok());
+    RowsetSharedPtr dst_rowset;
+    Status build_st = writer->build(dst_rowset);
+    if (!c.expect_ok) {
+        ASSERT_FALSE(build_st.ok()) << c.name << " unexpectedly succeeded";
+        EXPECT_NE(build_st.to_string().find(c.expect_err_substr), std::string::npos)
+                << c.name << " err=" << build_st;
+        return;
+    }
+
+    ASSERT_TRUE(build_st.ok()) << c.name << ": " << build_st;
+    verify_linked_sc_rowset(c, dst_rowset);
+}
+
+} // namespace
+
 TEST_F(SnapshotManagerTest, ConvertRowsetIdsPreservesOverlapAndAggregatedKeyBounds) {
     test::set_config(config::segments_key_bounds_truncation_threshold, -1);
     test::set_config(config::enable_file_cache, false);
 
-    auto make_bound = [](const std::string& min_k, const std::string& max_k) {
-        KeyBoundsPB kb;
-        kb.set_min_key(min_k);
-        kb.set_max_key(max_k);
-        return kb;
-    };
-
-    auto create_placeholder_segments = [](const std::string& dir, const std::string& rs_id,
-                                          int num_segments) {
-        for (int s = 0; s < num_segments; ++s) {
-            io::FileWriterPtr fw;
-            std::string path = fmt::format("{}/{}_{}.dat", dir, rs_id, s);
-            ASSERT_TRUE(io::global_local_filesystem()->create_file(path, &fw).ok()) << path;
-            ASSERT_TRUE(fw->append("dummy").ok());
-            ASSERT_TRUE(fw->close().ok());
-        }
-    };
-
-    struct Case {
-        std::string name;
-        bool is_mow;
-        int num_segments;
-        SegmentsOverlapPB src_overlap;
-        bool src_aggregated;
-        std::vector<KeyBoundsPB> src_bounds;
-        bool dst_agg_config;
-        bool check_seg_num;
-        SegmentsOverlapPB expect_overlap;
-        bool expect_aggregated;
-        int expect_bounds_size;
-        std::string expect_first_min;
-        std::string expect_first_max;
-    };
-
-    std::vector<Case> cases = {
+    const std::vector<ConvertKeyBoundsCase> cases = {
             // 0. Default production config (check_segment_when_build_rowset_meta=false):
             //    multi-segment OVERLAPPING non-MOW rowset with aggregated bounds cloned onto
             //    dst BE with aggregation enabled.
-            {"agg_overlapping_dst_agg_on_default_check_off",
-             false,
-             3,
-             OVERLAPPING,
-             true,
-             {make_bound("k00", "k99")},
-             true,
-             false,
-             OVERLAPPING,
-             true,
-             1,
-             "k00",
-             "k99"},
+            {.name = "agg_overlapping_dst_agg_on_default_check_off",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("k00", "k99")},
+             .dst_agg_config = true,
+             .check_seg_num = false,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k00",
+             .expect_first_max = "k99"},
             // 1. Core repro with check_segment_when_build_rowset_meta=true.
-            {"agg_overlapping_dst_agg_on",
-             false,
-             3,
-             OVERLAPPING,
-             true,
-             {make_bound("k00", "k99")},
-             true,
-             true,
-             OVERLAPPING,
-             true,
-             1,
-             "k00",
-             "k99"},
+            {.name = "agg_overlapping_dst_agg_on",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("k00", "k99")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k00",
+             .expect_first_max = "k99"},
             // 2. Cross-config clone: aggregated OVERLAPPING source -> non-aggregated dst BE.
             //    Must preserve BOTH OVERLAPPING and segments_key_bounds_aggregated=true.
-            {"agg_overlapping_dst_agg_off",
-             false,
-             3,
-             OVERLAPPING,
-             true,
-             {make_bound("k00", "k99")},
-             false,
-             true,
-             OVERLAPPING,
-             true,
-             1,
-             "k00",
-             "k99"},
+            {.name = "agg_overlapping_dst_agg_off",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("k00", "k99")},
+             .dst_agg_config = false,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k00",
+             .expect_first_max = "k99"},
             // 3. Multi-segment NONOVERLAPPING with aggregated bounds -> stays NONOVERLAPPING.
-            {"agg_nonoverlapping_dst_agg_on",
-             false,
-             3,
-             NONOVERLAPPING,
-             true,
-             {make_bound("k00", "k99")},
-             true,
-             true,
-             NONOVERLAPPING,
-             true,
-             1,
-             "k00",
-             "k99"},
+            {.name = "agg_nonoverlapping_dst_agg_on",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = NONOVERLAPPING,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("k00", "k99")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = NONOVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k00",
+             .expect_first_max = "k99"},
             // 4. Reverse cross-config: per-segment overlapping bounds (src agg=false)
             //    cloned onto dst agg=true BE -> stays OVERLAPPING and aggregates to [k01, k90].
-            {"per_seg_overlapping_dst_agg_on",
-             false,
-             3,
-             OVERLAPPING,
-             false,
-             {make_bound("k10", "k50"), make_bound("k01", "k80"), make_bound("k30", "k90")},
-             true,
-             true,
-             OVERLAPPING,
-             true,
-             1,
-             "k01",
-             "k90"},
+            {.name = "per_seg_overlapping_dst_agg_on",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = false,
+             .src_bounds = {make_key_bound("k10", "k50"), make_key_bound("k01", "k80"),
+                            make_key_bound("k30", "k90")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k01",
+             .expect_first_max = "k90"},
             // 5. Per-segment non-overlapping bounds cloned onto dst agg=true BE
             //    -> inferred NONOVERLAPPING and aggregated to [k01, k90].
-            {"per_seg_nonoverlapping_dst_agg_on",
-             false,
-             3,
-             OVERLAP_UNKNOWN,
-             false,
-             {make_bound("k01", "k20"), make_bound("k30", "k50"), make_bound("k60", "k90")},
-             true,
-             true,
-             NONOVERLAPPING,
-             true,
-             1,
-             "k01",
-             "k90"},
+            {.name = "per_seg_nonoverlapping_dst_agg_on",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAP_UNKNOWN,
+             .src_aggregated = false,
+             .src_bounds = {make_key_bound("k01", "k20"), make_key_bound("k30", "k50"),
+                            make_key_bound("k60", "k90")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = NONOVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k01",
+             .expect_first_max = "k90"},
             // 6. Single-segment rowset with aggregated bounds -> preserves NONOVERLAPPING.
-            {"single_seg_agg",
-             false,
-             1,
-             NONOVERLAPPING,
-             true,
-             {make_bound("k10", "k20")},
-             true,
-             true,
-             NONOVERLAPPING,
-             true,
-             1,
-             "k10",
-             "k20"},
+            {.name = "single_seg_agg",
+             .is_mow = false,
+             .num_segments = 1,
+             .src_overlap = NONOVERLAPPING,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("k10", "k20")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = NONOVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k10",
+             .expect_first_max = "k20"},
             // 7. MOW table with per-segment overlapping bounds -> preserves OVERLAPPING and
             //    never aggregates bounds even when enable_aggregate_non_mow_key_bounds=true.
-            {"mow_per_seg_overlapping_dst_agg_on",
-             true,
-             3,
-             OVERLAPPING,
-             false,
-             {make_bound("k10", "k50"), make_bound("k20", "k80"), make_bound("k30", "k90")},
-             true,
-             true,
-             OVERLAPPING,
-             false,
-             3,
-             "k10",
-             "k50"},
+            {.name = "mow_per_seg_overlapping_dst_agg_on",
+             .is_mow = true,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = false,
+             .src_bounds = {make_key_bound("k10", "k50"), make_key_bound("k20", "k80"),
+                            make_key_bound("k30", "k90")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = false,
+             .expect_bounds_size = 3,
+             .expect_first_min = "k10",
+             .expect_first_max = "k50"},
+            // 8. Normal empty rowset (0 segments, 0 bounds, unaggregated) under strict check.
+            {.name = "empty_rowset_strict_check_on",
+             .is_mow = false,
+             .num_segments = 0,
+             .src_overlap = NONOVERLAPPING,
+             .src_aggregated = false,
+             .src_bounds = {},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = NONOVERLAPPING,
+             .expect_aggregated = false,
+             .expect_bounds_size = 0,
+             .expect_first_min = "",
+             .expect_first_max = ""},
+            // 9. Legacy tolerance (strict check off): 3 segments, 1 bound, unaggregated ->
+            //    preserves OVERLAPPING and keeps aggregated=false when dst agg is off.
+            {.name = "legacy_size_mismatch_strict_off_dst_agg_off",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = false,
+             .src_bounds = {make_key_bound("k00", "k99")},
+             .dst_agg_config = false,
+             .check_seg_num = false,
+             .expect_ok = true,
+             .expect_err_substr = "",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = false,
+             .expect_bounds_size = 1,
+             .expect_first_min = "k00",
+             .expect_first_max = "k99"},
+            // 10. Negative: aggregated rowset with 2 bounds for 3 segments under strict check
+            //     must be rejected instead of silently re-aggregating corrupt metadata.
+            {.name = "neg_agg_two_bounds_for_three_segments",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("k00", "k50"), make_key_bound("k40", "k99")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = false,
+             .expect_err_substr = "expected 1 key bounds, got 2 for 3 segments",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 0,
+             .expect_first_min = "",
+             .expect_first_max = ""},
+            // 11. Negative: aggregated rowset with 0 bounds for 3 segments under strict check.
+            {.name = "neg_agg_zero_bounds_for_three_segments",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = true,
+             .src_bounds = {},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = false,
+             .expect_err_substr = "expected 1 key bounds, got 0 for 3 segments",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = true,
+             .expect_bounds_size = 0,
+             .expect_first_min = "",
+             .expect_first_max = ""},
+            // 12. Negative: unaggregated rowset with 1 bound for 3 segments under strict check.
+            {.name = "neg_unagg_one_bound_for_three_segments",
+             .is_mow = false,
+             .num_segments = 3,
+             .src_overlap = OVERLAPPING,
+             .src_aggregated = false,
+             .src_bounds = {make_key_bound("k00", "k99")},
+             .dst_agg_config = false,
+             .check_seg_num = true,
+             .expect_ok = false,
+             .expect_err_substr = "expected 3 key bounds, got 1 for 3 segments",
+             .expect_overlap = OVERLAPPING,
+             .expect_aggregated = false,
+             .expect_bounds_size = 0,
+             .expect_first_min = "",
+             .expect_first_max = ""},
     };
 
     for (size_t i = 0; i < cases.size(); ++i) {
-        const auto& c = cases[i];
-        SCOPED_TRACE(c.name);
-        test::set_config(config::enable_aggregate_non_mow_key_bounds, c.dst_agg_config);
-        test::set_config(config::check_segment_when_build_rowset_meta, c.check_seg_num);
-
-        const std::string clone_dir = _engine_data_path + "/clone_kb_" + c.name;
-        ASSERT_TRUE(io::global_local_filesystem()->create_directory(clone_dir).ok());
-
-        const int64_t src_tablet_id = 30000 + static_cast<int64_t>(i);
-        const int64_t dst_tablet_id = 40000 + static_cast<int64_t>(i);
-        const int32_t schema_hash = 65432;
-        auto tablet_meta = testutil::create_tablet_meta_pb(src_tablet_id, schema_hash, 1, 1000, 100);
-        tablet_meta.set_enable_unique_key_merge_on_write(c.is_mow);
-        auto* schema = tablet_meta.mutable_schema();
-        schema->set_keys_type(c.is_mow ? UNIQUE_KEYS : DUP_KEYS);
-        schema->set_num_short_key_columns(1);
-        schema->set_num_rows_per_row_block(1024);
-        schema->set_compress_kind(COMPRESS_LZ4);
-        testutil::add_column_pb(schema, 0, "k1", "INT", true, false);
-        testutil::add_column_pb(schema, 1, "v1", "INT", false, true);
-
-        const std::string src_rs_id = _engine->next_rowset_id().to_string();
-        create_placeholder_segments(clone_dir, src_rs_id, c.num_segments);
-
-        auto* rs = tablet_meta.add_rs_metas();
-        rs->set_rowset_id(0);
-        rs->set_rowset_id_v2(src_rs_id);
-        rs->set_tablet_id(src_tablet_id);
-        rs->set_tablet_schema_hash(schema_hash);
-        rs->set_rowset_type(BETA_ROWSET);
-        rs->set_rowset_state(VISIBLE);
-        rs->set_start_version(4);
-        rs->set_end_version(4);
-        rs->set_num_rows(c.num_segments * 100);
-        rs->set_num_segments(c.num_segments);
-        rs->set_empty(false);
-        rs->set_segments_overlap_pb(c.src_overlap);
-        rs->set_segments_key_bounds_aggregated(c.src_aggregated);
-        for (int s = 0; s < c.num_segments; ++s) {
-            rs->add_num_segment_rows(100);
-        }
-        for (const auto& kb : c.src_bounds) {
-            rs->add_segments_key_bounds()->CopyFrom(kb);
-        }
-        rs->mutable_tablet_schema()->CopyFrom(*schema);
-
-        const std::string meta_file = fmt::format("{}/{}.hdr", clone_dir, dst_tablet_id);
-        ASSERT_TRUE(TabletMeta::save(meta_file, tablet_meta).ok());
-
-        auto result = _engine->snapshot_mgr()->convert_rowset_ids(
-                clone_dir, dst_tablet_id, 2, 2000, 200, schema_hash);
-        ASSERT_TRUE(result.has_value()) << c.name << ": " << result.error();
-
-        TabletMetaPB converted;
-        ASSERT_TRUE(TabletMeta::load_from_file(meta_file, &converted).ok());
-        ASSERT_EQ(1, converted.rs_metas_size());
-        const auto& out_rs = converted.rs_metas(0);
-        EXPECT_NE(src_rs_id, out_rs.rowset_id_v2());
-        EXPECT_EQ(c.num_segments, out_rs.num_segments());
-        EXPECT_EQ(c.expect_overlap, out_rs.segments_overlap_pb());
-        EXPECT_EQ(c.expect_aggregated, out_rs.segments_key_bounds_aggregated());
-        ASSERT_EQ(c.expect_bounds_size, out_rs.segments_key_bounds_size());
-        EXPECT_EQ(c.expect_first_min, out_rs.segments_key_bounds(0).min_key());
-        EXPECT_EQ(c.expect_first_max, out_rs.segments_key_bounds(0).max_key());
+        run_convert_key_bounds_case(_engine, _engine_data_path, cases[i], i);
     }
 }
 
@@ -727,82 +932,72 @@ TEST_F(SnapshotManagerTest, AddRowsetForLinkedSchemaChangePreservesOverlapWhenAg
     auto schema = std::make_shared<TabletSchema>();
     schema->init_from_pb(schema_pb);
 
-    auto run_linked_sc = [&](const std::string& tag, bool src_aggregated, bool dst_agg_config,
-                             bool check_seg_num) {
-        SCOPED_TRACE(tag);
-        test::set_config(config::enable_aggregate_non_mow_key_bounds, dst_agg_config);
-        test::set_config(config::check_segment_when_build_rowset_meta, check_seg_num);
-
-        RowsetId src_rs_id = _engine->next_rowset_id();
-        for (int s = 0; s < 3; ++s) {
-            io::FileWriterPtr fw;
-            std::string path = fmt::format("{}/{}_{}.dat", src_dir, src_rs_id.to_string(), s);
-            ASSERT_TRUE(io::global_local_filesystem()->create_file(path, &fw).ok());
-            ASSERT_TRUE(fw->append("dummy").ok());
-            ASSERT_TRUE(fw->close().ok());
-        }
-
-        RowsetMetaPB rs_pb;
-        rs_pb.set_rowset_id(0);
-        rs_pb.set_rowset_id_v2(src_rs_id.to_string());
-        rs_pb.set_tablet_id(50001);
-        rs_pb.set_tablet_schema_hash(12345);
-        rs_pb.set_rowset_type(BETA_ROWSET);
-        rs_pb.set_rowset_state(VISIBLE);
-        rs_pb.set_start_version(4);
-        rs_pb.set_end_version(4);
-        rs_pb.set_num_rows(300);
-        rs_pb.set_num_segments(3);
-        rs_pb.set_empty(false);
-        rs_pb.set_segments_overlap_pb(OVERLAPPING);
-        rs_pb.set_segments_key_bounds_aggregated(src_aggregated);
-        for (int s = 0; s < 3; ++s) {
-            rs_pb.add_num_segment_rows(100);
-        }
-        auto* kb = rs_pb.add_segments_key_bounds();
-        kb->set_min_key("a00");
-        kb->set_max_key("z99");
-        rs_pb.mutable_tablet_schema()->CopyFrom(schema_pb);
-
-        auto src_meta = std::make_shared<RowsetMeta>();
-        src_meta->init_from_pb(rs_pb);
-        RowsetSharedPtr src_rowset;
-        ASSERT_TRUE(RowsetFactory::create_rowset(schema, src_dir, src_meta, &src_rowset).ok());
-
-        RowsetWriterContext ctx;
-        ctx.rowset_id = _engine->next_rowset_id();
-        ctx.tablet_id = 50002;
-        ctx.tablet_schema_hash = 12345;
-        ctx.partition_id = 100;
-        ctx.rowset_type = BETA_ROWSET;
-        ctx.rowset_state = VISIBLE;
-        ctx.tablet_path = dst_dir;
-        ctx.tablet_schema = schema;
-        ctx.version = Version(4, 4);
-        ctx.segments_overlap = src_meta->segments_overlap();
-        ctx.enable_unique_key_merge_on_write = false;
-
-        auto writer_res = RowsetFactory::create_rowset_writer(*_engine, ctx, false);
-        ASSERT_TRUE(writer_res.has_value()) << writer_res.error();
-        auto writer = std::move(writer_res).value();
-        ASSERT_TRUE(writer->add_rowset_for_linked_schema_change(src_rowset).ok());
-        RowsetSharedPtr dst_rowset;
-        Status build_st = writer->build(dst_rowset);
-        ASSERT_TRUE(build_st.ok()) << tag << ": " << build_st;
-        EXPECT_EQ(3, dst_rowset->num_segments());
-        EXPECT_EQ(OVERLAPPING, dst_rowset->rowset_meta()->segments_overlap());
-        EXPECT_TRUE(dst_rowset->rowset_meta()->is_segments_overlapping());
-        EXPECT_EQ(1, dst_rowset->rowset_meta()->get_segments_key_bounds().size());
-        if (src_aggregated || dst_agg_config) {
-            EXPECT_TRUE(dst_rowset->rowset_meta()->is_segments_key_bounds_aggregated());
-        }
+    const std::vector<LinkedScKeyBoundsCase> cases = {
+            {.name = "agg_src_dst_agg_on",
+             .num_segments = 3,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("a00", "z99")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = ""},
+            {.name = "agg_src_dst_agg_off",
+             .num_segments = 3,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("a00", "z99")},
+             .dst_agg_config = false,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = ""},
+            // Legacy inconsistent rowset (3 segments, 1 key bound, aggregated=false) with strict
+            // check off must preserve OVERLAPPING and keep aggregated=false when dst agg is off.
+            {.name = "legacy_size_mismatch_dst_agg_off",
+             .num_segments = 3,
+             .src_aggregated = false,
+             .src_bounds = {make_key_bound("a00", "z99")},
+             .dst_agg_config = false,
+             .check_seg_num = false,
+             .expect_ok = true,
+             .expect_err_substr = ""},
+            // Normal empty rowset under strict check.
+            {.name = "empty_rowset_strict_on",
+             .num_segments = 0,
+             .src_aggregated = false,
+             .src_bounds = {},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = true,
+             .expect_err_substr = ""},
+            // Negative cases under strict check: 3/true/2, 3/true/0, 3/false/1.
+            {.name = "neg_agg_two_bounds",
+             .num_segments = 3,
+             .src_aggregated = true,
+             .src_bounds = {make_key_bound("a00", "m50"), make_key_bound("k00", "z99")},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = false,
+             .expect_err_substr = "expected 1 key bounds, got 2 for 3 segments"},
+            {.name = "neg_agg_zero_bounds",
+             .num_segments = 3,
+             .src_aggregated = true,
+             .src_bounds = {},
+             .dst_agg_config = true,
+             .check_seg_num = true,
+             .expect_ok = false,
+             .expect_err_substr = "expected 1 key bounds, got 0 for 3 segments"},
+            {.name = "neg_unagg_one_bound",
+             .num_segments = 3,
+             .src_aggregated = false,
+             .src_bounds = {make_key_bound("a00", "z99")},
+             .dst_agg_config = false,
+             .check_seg_num = true,
+             .expect_ok = false,
+             .expect_err_substr = "expected 3 key bounds, got 1 for 3 segments"},
     };
 
-    run_linked_sc("agg_src_dst_agg_on", true, true, true);
-    run_linked_sc("agg_src_dst_agg_off", true, false, true);
-    // Legacy inconsistent rowset (3 segments, 1 key bound, aggregated=false) must still not
-    // overwrite OVERLAPPING to NONOVERLAPPING.
-    run_linked_sc("legacy_size_mismatch_dst_agg_off", false, false, false);
+    for (const auto& c : cases) {
+        run_linked_sc_key_bounds_case(_engine, src_dir, dst_dir, schema_pb, schema, c);
+    }
 }
 
 } // namespace doris

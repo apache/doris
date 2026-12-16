@@ -1139,10 +1139,10 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     // OVERLAPPING with NONOVERLAPPING, causing subsequent compaction to concatenate overlapping
     // segments sequentially without multi-way merge. Also require size == segment_num (when not
     // building a partial tmp rowset) so legacy inconsistent metadata cannot downgrade overlap.
+    const auto bounds_count = cast_set<int64_t>(segments_encoded_key_bounds.size());
     const bool has_complete_per_segment_key_bounds =
             !_segments_key_bounds_aggregated && !segments_encoded_key_bounds.empty() &&
-            (completed_segment_ids != nullptr ||
-             segments_encoded_key_bounds.size() == segment_num);
+            (completed_segment_ids != nullptr || bounds_count == segment_num);
     if (has_complete_per_segment_key_bounds &&
         !is_segment_overlapping(segments_encoded_key_bounds) &&
         _context.tablet_schema->cluster_key_uids().empty()) {
@@ -1161,24 +1161,18 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     }
 
     if (check_segment_num && config::check_segment_when_build_rowset_meta) {
-        auto segments_encoded_key_bounds_size = segments_encoded_key_bounds.size();
-        if (_segments_key_bounds_aggregated) {
-            // Linked rowsets with aggregated bounds carry a single global [min, max] entry for
-            // all segments rather than one entry per segment (e.g. 1 bound for 3 segments).
-            if (segment_num > 0 && segments_encoded_key_bounds.empty()) {
-                return Status::InternalError(
-                        "aggregated segments_encoded_key_bounds should not be empty when "
-                        "_num_seg > 0, _num_seg is: {}",
-                        segment_num);
-            }
-        } else if (segments_encoded_key_bounds_size != segment_num) {
+        // Aggregated key bounds store a single global [min, max] entry for all segments
+        // (olap_file.proto), whereas unaggregated rowsets store one entry per segment.
+        // Reject mismatched counts (e.g. 2 bounds for 3 segments) instead of silently
+        // re-aggregating corrupted metadata.
+        const int64_t expected_bounds = _segments_key_bounds_aggregated ? 1 : segment_num;
+        if (bounds_count != expected_bounds) {
             return Status::InternalError(
-                    "segments_encoded_key_bounds_size should  equal to _num_seg, "
-                    "segments_encoded_key_bounds_size "
-                    "is: {}, _num_seg is: {}",
-                    segments_encoded_key_bounds_size, segment_num);
+                    "expected {} key bounds, got {} for {} segments, tablet={}, rowset={}",
+                    expected_bounds, bounds_count, segment_num, _context.tablet_id,
+                    _context.rowset_id.to_string());
         }
-        if (segment_rows.size() != segment_num) {
+        if (cast_set<int64_t>(segment_rows.size()) != segment_num) {
             return Status::InternalError(
                     "segment_rows size should equal to _num_seg, segment_rows size is: {}, "
                     "_num_seg is {}, tablet={}, rowset={}, txn={}",
