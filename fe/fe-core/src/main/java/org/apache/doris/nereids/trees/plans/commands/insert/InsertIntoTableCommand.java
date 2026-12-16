@@ -323,6 +323,7 @@ public class InsertIntoTableCommand extends Command
             // proofs and applied policy observations must not bleed into this attempt's planning.
             ctx.getStatementContext().beginPartitionPolicyReplan();
             ctx.getStatementContext().resetAppliedDataPolicy();
+            ctx.getStatementContext().setPrivChecked(false);
             ctx.getStatementContext().getInsertTargetTables().remove(qualifiedTargetTableName);
             ctx.getStatementContext().getTables().remove(qualifiedTargetTableName);
             ctx.getStatementContext().getOneLevelTables().remove(qualifiedTargetTableName);

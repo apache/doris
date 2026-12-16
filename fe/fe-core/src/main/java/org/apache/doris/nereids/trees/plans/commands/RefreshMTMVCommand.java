@@ -26,6 +26,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
@@ -139,9 +140,20 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         Integer previousTimeoutOverride = ctx.getStatementQueryTimeoutOverrideS();
         try {
             ConnectContext internalCtx = createDryRunConnectContext(mtmv);
+            String mvDbName = mtmv.getQualifiedDbName() != null
+                    ? mtmv.getQualifiedDbName() : refreshMTMVInfo.getMvName().getDb();
+            String mvTblName = mtmv.getName() != null
+                    ? mtmv.getName() : refreshMTMVInfo.getMvName().getTbl();
+            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(internalCtx,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, mvDbName, mvTblName, PrivPredicate.CREATE)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "CREATE",
+                        internalCtx.getQualifiedUser(), internalCtx.getRemoteIP(),
+                        mvDbName + "." + mvTblName);
+            }
             if (internalCtx.isSessionVarOverridden(SessionVariable.QUERY_TIMEOUT)) {
                 ctx.setStatementQueryTimeoutOverrideS(internalCtx.getSessionVariable().getQueryTimeoutS());
             }
+            String expectedPolicySig = null;
             if (mtmv.hasMaterializedPolicyBaseline()) {
                 MTMVPlanUtil.QueryAnalysisResult analysis = MTMVPlanUtil.getBaseTableFromQuery(
                         mtmv.getQuerySql(), internalCtx);
@@ -149,8 +161,12 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
                     throw new UserException("Owner data policy changed for MV " + mtmv.getName()
                             + "; cannot perform INCREMENTAL dry run. Use COMPLETE, AUTO, or FALLBACK.");
                 }
+                expectedPolicySig = mtmv.getMaterializedPolicySignature();
             }
             StatementContext stmtCtx = createDryRunStatementContext(mtmv, internalCtx);
+            if (expectedPolicySig != null) {
+                stmtCtx.setExpectedIncrementalPolicySignature(expectedPolicySig);
+            }
 
             LogicalPlan queryPlan = createIvmIncrRefreshManager().buildQueryPlan(mtmv);
             LogicalPlanAdapter adapter = new LogicalPlanAdapter(queryPlan, stmtCtx);
