@@ -507,10 +507,30 @@ bool set_date_zone_map(const ::orc::ColumnStatistics& statistics, segment_v2::Zo
         !date_statistics->hasMaximum()) {
         return false;
     }
-    auto& date_dict = date_day_offset_dict::get();
-    return set_validated_zone_map(
-            Field::create_field<TYPE_DATEV2>(date_dict[date_statistics->getMinimum()]),
-            Field::create_field<TYPE_DATEV2>(date_dict[date_statistics->getMaximum()]), zone_map);
+    if (!epoch_days_range_is_representable(date_statistics->getMinimum(),
+                                           date_statistics->getMaximum())) {
+        return false;
+    }
+    // ORC DATE statistics are proleptic-Gregorian day ordinals, the same domain the row decoder
+    // (DataTypeDateV2SerDe::read_column_from_orc) interprets. Converting them through
+    // `date_day_offset_dict` instead would put the year-zero window one day off the rows and let a
+    // pushed-down MIN/MAX report a value no row holds. A bound with no Doris DATE disables the
+    // statistics, so MIN/MAX falls back to scanning rows.
+    const auto to_date = [](int64_t epoch_days) -> std::optional<DateV2Value<DateV2ValueType>> {
+        const int64_t daynr = epoch_days_to_daynr(epoch_days);
+        DateV2Value<DateV2ValueType> value;
+        if (daynr == 0 || !value.get_date_from_daynr(static_cast<uint64_t>(daynr))) {
+            return std::nullopt;
+        }
+        return value;
+    };
+    const auto min_value = to_date(date_statistics->getMinimum());
+    const auto max_value = to_date(date_statistics->getMaximum());
+    if (!min_value.has_value() || !max_value.has_value()) {
+        return false;
+    }
+    return set_validated_zone_map(Field::create_field<TYPE_DATEV2>(*min_value),
+                                  Field::create_field<TYPE_DATEV2>(*max_value), zone_map);
 }
 
 std::optional<DateV2Value<DateTimeV2ValueType>> datetime_v2_from_orc_millis(
@@ -858,6 +878,7 @@ struct OrcReaderScanState {
         uint64_t length = 0;
         uint64_t first_row = 0;
         uint64_t end_row = 0;
+        bool disable_sarg = false;
     };
 
     std::unique_ptr<::orc::Reader> reader;
@@ -867,6 +888,7 @@ struct OrcReaderScanState {
     int64_t footer_read_calls = 0;
     int64_t footer_cache_hits = 0;
     ::orc::RowReaderOptions row_reader_options; // projection + filter + SARG + stripe range
+    ::orc::RowReaderOptions active_row_reader_options;
     std::string timezone = TimezoneUtils::default_time_zone;
     cctz::time_zone timezone_obj;
     OrcTimestampReadPlan timestamp_plan;
@@ -893,6 +915,7 @@ struct OrcReaderScanState {
     bool orc_lazy_selection_valid = false;
     OrcSargBuildOptions sarg_build_options;
 
+    std::vector<uint64_t> decoded_date_column_ids;
     std::vector<StripeRange> selected_stripe_ranges;
     size_t current_stripe_range = 0;
     bool stripe_ranges_applied = false;
@@ -1315,6 +1338,7 @@ Status OrcReader::init(RuntimeState* state) {
         _batch_size = std::max(1, state->batch_size());
     }
     _state = std::make_unique<OrcReaderScanState>();
+    _uuid_column_ids.clear();
     DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(_state->timezone, _state->timezone_obj));
     if (state != nullptr) {
         _state->enable_lazy_materialization = state->query_options().enable_orc_lazy_mat;
@@ -1550,7 +1574,8 @@ DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
         break;
     case ::orc::TypeKind::BINARY:
         // UUID metadata takes precedence over the physical BINARY kind.
-        if ((type.hasAttributeKey("doris.logical_type") &&
+        if (_uuid_column_ids.contains(type.getColumnId()) ||
+            (type.hasAttributeKey("doris.logical_type") &&
              type.getAttributeValue("doris.logical_type") == "uuid") ||
             (type.hasAttributeKey("iceberg.binary-type") &&
              type.getAttributeValue("iceberg.binary-type") == "UUID")) {
@@ -1758,6 +1783,56 @@ Status OrcReader::get_schema(std::vector<format::ColumnDefinition>* const file_s
     if (_global_rowid_context.has_value()) {
         file_schema->push_back(nullable_global_rowid_column_definition());
     }
+    return Status::OK();
+}
+
+bool OrcReader::_apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column) {
+    DORIS_CHECK(column->children.size() == type.getSubtypeCount());
+    if (column->children.empty()) {
+        if (remove_nullable(column->type)->get_primitive_type() != TYPE_UUID) {
+            return false;
+        }
+        if (type.getKind() == ::orc::TypeKind::BINARY) {
+            // Hudi's unannotated binary UUID marker must remain local to this reader.
+            _uuid_column_ids.insert(type.getColumnId());
+        } else {
+            // STRING UUIDs retain the legacy text cast rather than a binary decoder.
+            column->type = _convert_to_doris_type(type);
+        }
+        return true;
+    }
+    bool changed = false;
+    for (size_t i = 0; i < column->children.size(); ++i) {
+        changed |= _apply_uuid_types(*type.getSubtype(i), &column->children[i]);
+    }
+    if (!changed) {
+        return false;
+    }
+    // Reuse converted children once; recursively converting every ancestor is quadratic on deep
+    // schemas and needlessly rebuilds unrelated branches.
+    DataTypePtr result;
+    if (type.getKind() == ::orc::TypeKind::LIST) {
+        result = std::make_shared<DataTypeArray>(column->children[0].type);
+    } else if (type.getKind() == ::orc::TypeKind::MAP) {
+        result = std::make_shared<DataTypeMap>(column->children[0].type, column->children[1].type);
+    } else {
+        DORIS_CHECK(type.getKind() == ::orc::TypeKind::STRUCT);
+        DataTypes elements;
+        Strings names;
+        elements.reserve(column->children.size());
+        names.reserve(column->children.size());
+        for (size_t i = 0; i < column->children.size(); ++i) {
+            elements.push_back(column->children[i].type);
+            names.push_back(type.getFieldName(i));
+        }
+        result = std::make_shared<DataTypeStruct>(elements, names);
+    }
+    column->type = make_nullable(result);
+    return true;
+}
+
+Status OrcReader::apply_uuid_types(format::ColumnDefinition* file_column) {
+    _apply_uuid_types(*_state->root_type->getSubtype(file_column->local_id), file_column);
     return Status::OK();
 }
 
@@ -1992,6 +2067,35 @@ Status OrcReader::_init_search_argument_from_local_filters() {
     }
 
     try {
+        const auto collect_dates = [&](const auto& self, const ::orc::Type& type,
+                                       const std::set<uint64_t>* projected_ids) -> void {
+            if (projected_ids != nullptr && !projected_ids->contains(type.getColumnId())) {
+                return;
+            }
+            if (type.getKind() == ::orc::TypeKind::DATE) {
+                _state->decoded_date_column_ids.push_back(type.getColumnId());
+            }
+            for (uint64_t child = 0; child < type.getSubtypeCount(); ++child) {
+                self(self, *type.getSubtype(child), projected_ids);
+            }
+        };
+        for (const auto column_id : _state->read_columns) {
+            if (is_virtual_column(column_id)) {
+                continue;
+            }
+            const auto& type =
+                    *_state->root_type->getSubtype(static_cast<uint64_t>(column_id.value()));
+            const auto* projection = find_request_projection(*_request, column_id);
+            DORIS_CHECK(projection != nullptr);
+            std::set<uint64_t> projected_ids;
+            const bool partial = has_pruned_projection(*projection);
+            if (partial) {
+                // Match includeTypes exactly: an unread DATE sibling cannot raise a conversion
+                // error and must not disable pruning for the projected columns.
+                RETURN_IF_ERROR(collect_projected_type_ids(type, *projection, &projected_ids));
+            }
+            collect_dates(collect_dates, type, partial ? &projected_ids : nullptr);
+        }
         auto builder = ::orc::SearchArgumentFactory::newBuilder();
         bool has_pushdown = false;
         builder->startAnd();
@@ -2176,12 +2280,47 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
     }
 
     std::vector<int> sarg_needed_stripes;
+    std::set<uint64_t> unsafe_date_stripes;
     try {
+        if (!_state->decoded_date_column_ids.empty()) {
+            // A metadata-only SARG proves safety without opening ROW_INDEX streams of skipped
+            // stripes, which may be malformed or belong to columns the query does not read.
+            constexpr auto date_type = ::orc::PredicateDataType::DATE;
+            auto builder = ::orc::SearchArgumentFactory::newBuilder();
+            builder->startOr();
+            for (const auto column_id : _state->decoded_date_column_ids) {
+                builder->lessThan(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MIN));
+                builder->startNot();
+                builder->lessThanEquals(column_id, date_type,
+                                        ::orc::Literal(date_type, EPOCH_DAYS_MAX));
+                builder->end();
+                builder->equals(column_id, date_type,
+                                ::orc::Literal(date_type, EPOCH_DAYS_0000_02_29));
+            }
+            builder->end();
+            // The SDK non-const copy constructor transfers ownership instead of copying.
+            ::orc::RowReaderOptions validation_options(std::as_const(_state->row_reader_options));
+            validation_options.searchArgument(builder->build());
+            const auto needs_validation = _state->reader->getNeedReadStripes(
+                    validation_options, split_stripes.front(),
+                    split_stripes.back() - split_stripes.front() + 1);
+            // The SDK caches a borrowed evaluator. Consume it while these options remain alive.
+            _state->reader->createRowReader(validation_options).reset();
+            for (const auto stripe_index : split_stripes) {
+                if (needs_validation[stripe_index - split_stripes.front()] != 0) {
+                    unsafe_date_stripes.insert(stripe_index);
+                }
+            }
+        }
         // Byte-window parents and exact-id children both evaluate only their owned interval.
         // Eight one-stripe children must not each re-evaluate all eight file stripes.
         sarg_needed_stripes = _state->reader->getNeedReadStripes(
                 _state->row_reader_options, split_stripes.front(),
                 split_stripes.back() - split_stripes.front() + 1);
+        if (!unsafe_date_stripes.empty()) {
+            // Consume the cached query evaluator before opening an unsafe range without SARG.
+            _state->reader->createRowReader(_state->row_reader_options).reset();
+        }
     } catch (const Exception& e) {
         if (is_orc_stop(_io_ctx.get(), e)) {
             return Status::EndOfFile("stop");
@@ -2205,7 +2344,9 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
     int64_t filtered_bytes = 0;
     for (const auto stripe_index : split_stripes) {
         bool drop = false;
-        if (sarg_needed_stripes[stripe_index - split_stripes.front()] == 0) {
+        // An unsafe DATE must reach decoding, preserving strict errors or conversion-generated NULLs.
+        if (!unsafe_date_stripes.contains(stripe_index) &&
+            sarg_needed_stripes[stripe_index - split_stripes.front()] == 0) {
             drop = true;
         }
         if (!drop) {
@@ -2222,7 +2363,7 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
         }
     }
 
-    if (filtered_stripes == 0) {
+    if (filtered_stripes == 0 && unsafe_date_stripes.empty()) {
         return Status::OK();
     }
 
@@ -2249,6 +2390,7 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
                     .last_stripe = last_stripe,
                     .offset = offset,
                     .length = end_offset - offset,
+                    .disable_sarg = unsafe_date_stripes.contains(first_stripe),
             });
         } catch (const std::exception& e) {
             return Status::InternalError("Failed to build ORC stripe read range: {}", e.what());
@@ -2260,7 +2402,8 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
     uint64_t previous = range_first;
     for (size_t idx = 1; idx < selected_stripes.size(); ++idx) {
         const auto stripe_index = selected_stripes[idx];
-        if (stripe_index == previous + 1) {
+        if (stripe_index == previous + 1 &&
+            unsafe_date_stripes.contains(stripe_index) == unsafe_date_stripes.contains(previous)) {
             previous = stripe_index;
             continue;
         }
@@ -2277,10 +2420,14 @@ Status OrcReader::_prepare_timestamp_stripe_ranges() {
         return Status::OK();
     }
     std::vector<uint64_t> stripes;
+    std::set<uint64_t> unsafe_date_stripes;
     if (_state->stripe_ranges_applied) {
         for (const auto& range : _state->selected_stripe_ranges) {
             for (auto stripe = range.first_stripe; stripe < range.last_stripe; ++stripe) {
                 stripes.push_back(stripe);
+                if (range.disable_sarg) {
+                    unsafe_date_stripes.insert(stripe);
+                }
             }
         }
     } else {
@@ -2310,7 +2457,8 @@ Status OrcReader::_prepare_timestamp_stripe_ranges() {
             // Each SDK RowReader scans the entire stripe directory. Reuse it across
             // adjacent stripes with the same timezone to avoid quadratic setup work.
             if (!ranges.empty() && ranges.back().last_stripe == index &&
-                previous_timezone == timezone) {
+                previous_timezone == timezone &&
+                ranges.back().disable_sarg == unsafe_date_stripes.contains(index)) {
                 auto& range = ranges.back();
                 range.last_stripe = index + 1;
                 range.length = stripe->getOffset() + stripe->getLength() - range.offset;
@@ -2323,6 +2471,7 @@ Status OrcReader::_prepare_timestamp_stripe_ranges() {
                         .length = stripe->getLength(),
                         .first_row = first_row,
                         .end_row = end_row,
+                        .disable_sarg = unsafe_date_stripes.contains(index),
                 });
             }
             previous_timezone = timezone;
@@ -2374,9 +2523,17 @@ Status OrcReader::_create_row_reader() {
         if (_state->orc_lazy_read_enabled && _orc_filter == nullptr) {
             _orc_filter = std::make_unique<OrcFilterImpl>(this);
         }
+        // The SDK retains its SARG by reference; release the previous reader before replacing
+        // the options it borrowed. Keep the original SARG for later safe stripe ranges.
+        _state->row_reader.reset();
+        auto& options = _state->active_row_reader_options;
+        options = std::as_const(_state->row_reader_options);
+        if (_state->stripe_ranges_applied && !_state->selected_stripe_ranges.empty() &&
+            _state->selected_stripe_ranges[_state->current_stripe_range].disable_sarg) {
+            options.searchArgument(nullptr);
+        }
         _state->row_reader = _state->reader->createRowReader(
-                _state->row_reader_options,
-                _state->orc_lazy_read_enabled ? _orc_filter.get() : nullptr,
+                options, _state->orc_lazy_read_enabled ? _orc_filter.get() : nullptr,
                 _string_dict_filter->empty() ? nullptr : _string_dict_filter.get());
         if (_profile != nullptr) {
             COUNTER_UPDATE(_orc_profile.row_readers_created, 1);
@@ -2941,6 +3098,17 @@ Status OrcReader::get_aggregate_result(const format::FileAggregateRequest& reque
                 _state->root_type->getSubtype(static_cast<uint64_t>(count_projection.local_id()));
         DORIS_CHECK(count_type != nullptr);
 
+        std::vector<uint32_t> date_column_ids;
+        const auto collect_dates = [&](auto&& self, const ::orc::Type& type) -> void {
+            if (type.getKind() == ::orc::TypeKind::DATE) {
+                date_column_ids.push_back(cast_set<uint32_t>(type.getColumnId()));
+            }
+            for (uint64_t i = 0; i < type.getSubtypeCount(); ++i) {
+                self(self, *type.getSubtype(i));
+            }
+        };
+        collect_dates(collect_dates, *count_type);
+
         result->count = 0;
         const auto stripe_statistics_count = _state->reader->getNumberOfStripeStatistics();
         for (const auto stripe_index : selected_stripes) {
@@ -2959,6 +3127,26 @@ Status OrcReader::get_aggregate_result(const format::FileAggregateRequest& reque
             if (stripe_statistics == nullptr) {
                 return Status::NotSupported("Missing ORC stripe statistics for stripe {}",
                                             stripe_index);
+            }
+            // COUNT skips decoding even for complex arguments. Every DATE leaf must be safe,
+            // including an unrepresentable day inside otherwise valid bounds, to preserve errors.
+            for (const auto column_id : date_column_ids) {
+                // Schema IDs can outlive truncated stripe statistics; the SDK lookup is unchecked.
+                if (column_id >= stripe_statistics->getNumberOfColumns()) {
+                    return Status::NotSupported("Missing ORC DATE statistics for COUNT");
+                }
+                const auto* date_statistics = dynamic_cast<const ::orc::DateColumnStatistics*>(
+                        stripe_statistics->getColumnStatistics(column_id));
+                if (date_statistics == nullptr ||
+                    (date_statistics->getNumberOfValues() != 0 &&
+                     (!date_statistics->hasMinimum() || !date_statistics->hasMaximum() ||
+                      !epoch_days_range_is_representable(date_statistics->getMinimum(),
+                                                         date_statistics->getMaximum())))) {
+                    return Status::NotSupported("ORC DATE COUNT requires value validation");
+                }
+            }
+            if (count_type->getColumnId() >= stripe_statistics->getNumberOfColumns()) {
+                return Status::NotSupported("Missing ORC COUNT column statistics");
             }
             const auto* column_statistics = stripe_statistics->getColumnStatistics(
                     cast_set<uint32_t>(count_type->getColumnId()));
@@ -3035,6 +3223,9 @@ Status OrcReader::get_aggregate_result(const format::FileAggregateRequest& reque
                 return Status::NotSupported("Missing ORC stripe statistics for stripe {}",
                                             stripe_index);
             }
+            if (leaf_type->getColumnId() >= stripe_statistics->getNumberOfColumns()) {
+                return Status::NotSupported("Missing ORC min/max column statistics");
+            }
             const auto* column_statistics = stripe_statistics->getColumnStatistics(
                     cast_set<uint32_t>(leaf_type->getColumnId()));
             if (column_statistics == nullptr) {
@@ -3091,8 +3282,15 @@ Status OrcReader::_decode_column_into_block(const ::orc::StructVectorBatch& stru
     const auto* selected_type = _state->selected_type->getSubtype(selected_batch_idx);
     DORIS_CHECK(selected_type != nullptr);
     auto column = file_block->get_by_position(block_position.value()).column->assert_mutable();
-    RETURN_IF_ERROR(_decode_column(*type, *selected_type, *struct_batch.fields[selected_batch_idx],
-                                   column, rows, selected_rows));
+    auto status = _decode_column(*type, *selected_type, *struct_batch.fields[selected_batch_idx],
+                                 column, rows, selected_rows);
+    if (!status.ok()) {
+        // The decoders work on a bare value buffer and cannot name the column themselves; without
+        // this the user only learns that some DATE/TIMESTAMP in some file is unrepresentable.
+        return status.prepend(fmt::format(
+                "Failed to decode ORC column '{}': ",
+                _state->root_type->getFieldName(static_cast<uint64_t>(file_column_id.value()))));
+    }
     file_block->replace_by_position(block_position.value(), std::move(column));
     return Status::OK();
 }

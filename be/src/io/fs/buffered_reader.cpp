@@ -31,6 +31,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/custom_allocator.h"
+#include "cpp/sync_point.h"
 #include "runtime/exec_env.h"
 #include "runtime/file_scan_profile.h"
 #include "runtime/runtime_profile.h"
@@ -406,7 +407,7 @@ void PrefetchBuffer::reset_offset(size_t offset) {
         if (!_prefetched.wait_for(
                     lck, std::chrono::milliseconds(config::buffered_reader_read_timeout_ms),
                     [this]() { return _buffer_status != BufferStatus::PENDING; })) {
-            _prefetch_status = Status::TimedOut("time out when reset prefetch buffer");
+            _prefetch_status.update(Status::TimedOut("time out when reset prefetch buffer"));
             return;
         }
         if (UNLIKELY(_buffer_status == BufferStatus::CLOSED)) {
@@ -437,8 +438,17 @@ void PrefetchBuffer::reset_offset(size_t offset) {
     if (_buf.empty()) {
         _buf.resize(_size);
     }
-    _prefetch_status = ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool()->submit_func(
-            [buffer_ptr = shared_from_this()]() { buffer_ptr->prefetch_buffer(); });
+    auto submit_status =
+            ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool()->submit_func(
+                    [buffer_ptr = shared_from_this()]() { buffer_ptr->prefetch_buffer(); });
+    TEST_SYNC_POINT_CALLBACK("PrefetchBuffer::after_submit", nullptr);
+    // A worker may fail before submit_func returns OK. Publish only failures, and wake a
+    // reader if submission failed: no worker will mark the buffer PREFETCHED in that case.
+    if (!submit_status.ok()) {
+        std::lock_guard lck {_lock};
+        _prefetch_status.update(submit_status);
+        _prefetched.notify_all();
+    }
 }
 
 // only this function would run concurrently in another thread
@@ -451,7 +461,7 @@ void PrefetchBuffer::prefetch_buffer() {
                         return _buffer_status == BufferStatus::RESET ||
                                _buffer_status == BufferStatus::CLOSED;
                     })) {
-            _prefetch_status = Status::TimedOut("time out when invoking prefetch buffer");
+            _prefetch_status.update(Status::TimedOut("time out when invoking prefetch buffer"));
             return;
         }
         // in case buffer is already closed
@@ -494,7 +504,7 @@ void PrefetchBuffer::prefetch_buffer() {
     if (!_prefetched.wait_for(lck,
                               std::chrono::milliseconds(config::buffered_reader_read_timeout_ms),
                               [this]() { return _buffer_status == BufferStatus::PENDING; })) {
-        _prefetch_status = Status::TimedOut("time out when invoking prefetch buffer");
+        _prefetch_status.update(Status::TimedOut("time out when invoking prefetch buffer"));
         return;
     }
     if (!s.ok() && _offset < _reader->size()) {
@@ -502,7 +512,7 @@ void PrefetchBuffer::prefetch_buffer() {
         // which would result in the status being missed
         LOG_WARNING("prefetch path {} failed, offset {}, error {}", _reader->path().native(),
                     _offset, s.to_string());
-        _prefetch_status = std::move(s);
+        _prefetch_status.update(s);
     }
     _has_unmerged_cache_stats = _prefetch_io_ctx.file_cache_stats != nullptr;
     _buffer_status = BufferStatus::PREFETCHED;
@@ -582,17 +592,20 @@ Status PrefetchBuffer::read_buffer(size_t off, const char* out, size_t buf_len,
                     lck, std::chrono::milliseconds(config::buffered_reader_read_timeout_ms),
                     [this]() {
                         return _buffer_status == BufferStatus::PREFETCHED ||
-                               _buffer_status == BufferStatus::CLOSED;
+                               _buffer_status == BufferStatus::CLOSED || !_prefetch_status.ok();
                     })) {
-            _prefetch_status = Status::TimedOut("time out when read prefetch buffer");
-            return _prefetch_status;
+            _prefetch_status.update(Status::TimedOut("time out when read prefetch buffer"));
+            return _prefetch_status.status();
         }
         if (UNLIKELY(BufferStatus::CLOSED == _buffer_status)) {
             return Status::OK();
         }
+        // Submission can fail without a worker ever reaching PREFETCHED.
+        if (!_prefetch_status.ok()) {
+            return _prefetch_status.status();
+        }
         _merge_file_cache_stats();
     }
-    RETURN_IF_ERROR(_prefetch_status);
     // there is only parquet would do not sequence read
     // it would read the end of the file first
     if (UNLIKELY(!contains(off))) {
@@ -609,6 +622,9 @@ Status PrefetchBuffer::read_buffer(size_t off, const char* out, size_t buf_len,
         size_t read_len = std::min({buf_len, _offset + _size - off, _offset + _len - off});
         {
             SCOPED_RAW_TIMER(&_statis.copy_time);
+            // A copy can take less than one tick of the clock (1 us on macOS); tests pause here to
+            // check that its time is counted.
+            TEST_SYNC_POINT("PrefetchBuffer::read_buffer:copy");
             memcpy((void*)out, _buf.data() + (off - _offset), read_len);
         }
         *bytes_read = read_len;

@@ -39,8 +39,12 @@
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/inverted/snii/format/dict_entry.h"
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
+#include "storage/index/inverted/snii/snii_query_test_util.h"
+#include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
@@ -100,6 +104,9 @@ TEST(IndexDiskUsageClassifyTest, BkdFilesMarkBkdStructure) {
 }
 
 class IndexDiskUsageCollectorTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     struct IndexSpec {
         TabletIndex index;
@@ -119,7 +126,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st;
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {
@@ -710,7 +717,7 @@ TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesSparseNormsToTheIndex) 
     };
     auto collect = [&](bool sparse, const std::string& rowset_id) {
         const bool debug_points_were_enabled = config::enable_debug_points;
-        config::enable_debug_points = !sparse;
+        test::set_config(config::enable_debug_points, !sparse);
         DebugPoints::instance()->clear();
         if (!sparse) {
             DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
@@ -721,7 +728,7 @@ TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesSparseNormsToTheIndex) 
         const std::string prefix =
                 write_segment(InvertedIndexStorageFormatPB::SNII, rowset_id, schema, &specs);
         DebugPoints::instance()->clear();
-        config::enable_debug_points = debug_points_were_enabled;
+        test::set_config(config::enable_debug_points, debug_points_were_enabled);
         return collect_snii(prefix, schema, /*position_detail=*/false);
     };
 
@@ -740,6 +747,80 @@ TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesSparseNormsToTheIndex) 
     ASSERT_NE(sparse_container, nullptr);
     EXPECT_LT(sparse_text->stats_bytes, dense_text->stats_bytes);
     EXPECT_EQ(sparse_container->total_bytes, dense_container->total_bytes);
+}
+
+// dict_gram_summary belongs to the term dictionary of its logical index, so IndexDiskUsageCollector
+// must attribute its bytes to record.dict_bytes in both unfiltered and index-filtered collection.
+static void write_snii_dict_gram_summary_file(const std::string& prefix) {
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->create_file(InvertedIndexDescriptor::get_index_file_path_v2(prefix),
+                                      &file_writer)
+                        .ok());
+    snii::writer::SniiIndexInput input;
+    input.index_id = 1;
+    input.index_suffix = "";
+    input.config = snii::format::IndexConfig::kDocsPositions;
+    input.doc_count = 3000;
+    input.target_dict_block_bytes = 512;
+    input.dict_gram_summary = true;
+    for (uint32_t i = 0; i < 3000; ++i) {
+        input.terms.push_back(snii::snii_test::make_term(
+                fmt::format("k{:05d}", i),
+                {snii::snii_test::PostingDoc {.docid = i, .positions = {0}}}));
+    }
+    snii::snii_test::MemoryFile mem_file;
+    snii::writer::SniiCompoundWriter compound(&mem_file);
+    ASSERT_TRUE(compound.add_logical_index(input).ok());
+    ASSERT_TRUE(compound.finish().ok());
+    ASSERT_TRUE(file_writer
+                        ->append(Slice(reinterpret_cast<const char*>(mem_file.data().data()),
+                                       mem_file.data().size()))
+                        .ok());
+    ASSERT_TRUE(file_writer->close().ok());
+}
+
+TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesDictGramSummaryToDictBytes) {
+    const std::string prefix {InvertedIndexDescriptor::get_index_file_path_prefix(
+            fmt::format("{}/rs_snii_dict_gram_summary_0.dat", kTestDir))};
+    write_snii_dict_gram_summary_file(prefix);
+
+    auto schema = create_schema();
+    IndexFileReader file_reader(io::global_local_filesystem(), prefix,
+                                InvertedIndexStorageFormatPB::SNII);
+    ASSERT_TRUE(file_reader.init().ok());
+    const auto entries = file_reader.snii_logical_indexes();
+    ASSERT_TRUE(entries.has_value());
+    ASSERT_EQ(entries->size(), 1U);
+    snii::format::CoreMetadata core;
+    ASSERT_TRUE(file_reader.snii_core_metadata(1, "", &core, nullptr).ok());
+    const auto& refs = core.section_refs;
+    ASSERT_GT(refs.dict_gram_summary.length, 0U);
+
+    const auto expected_dict_bytes =
+            static_cast<int64_t>(refs.dict_region.length + (*entries)[0].sampled_term_index.length +
+                                 (*entries)[0].dict_block_directory.length + refs.bsbf.length +
+                                 refs.dict_gram_summary.length);
+
+    const auto unfiltered = collect_snii(prefix, schema, /*position_detail=*/false);
+    const IndexDiskUsageRecord* text = find_record(unfiltered, 1, IndexDiskUsageStructure::kTerm);
+    const IndexDiskUsageRecord* container =
+            find_record(unfiltered, -1, IndexDiskUsageStructure::kContainer);
+    ASSERT_NE(text, nullptr);
+    ASSERT_NE(container, nullptr);
+    EXPECT_EQ(expected_dict_bytes, text->dict_bytes);
+    EXPECT_EQ(container_file_size(prefix), sum_total(unfiltered));
+    EXPECT_LT(container->total_bytes, static_cast<int64_t>(refs.dict_gram_summary.length));
+
+    IndexDiskUsageCollector filtered_collector(io::global_local_filesystem(), prefix, schema,
+                                               InvertedIndexStorageFormatPB::SNII, 1001);
+    IndexDiskUsageOptions filter_opts;
+    filter_opts.index_ids = {1};
+    std::vector<IndexDiskUsageRecord> filtered;
+    ASSERT_TRUE(filtered_collector.collect(filter_opts, &filtered).ok());
+    ASSERT_EQ(1U, filtered.size());
+    EXPECT_EQ(expected_dict_bytes, filtered[0].dict_bytes);
+    EXPECT_EQ(text->total_bytes, filtered[0].total_bytes);
 }
 
 TEST_F(IndexDiskUsageCollectorTest, CollectSniiPositionDetail) {
@@ -912,9 +993,7 @@ TEST_F(IndexDiskUsageCollectorTest, CollectUsesPersistedV1IndexFileSize) {
 
 TEST_F(IndexDiskUsageCollectorTest, CollectSniiPositionDetailChecksCancellationPerBlock) {
     // Small dictionary blocks make the position scan cross many blocks.
-    const int32_t saved_block_bytes = config::snii_target_dict_block_bytes;
-    config::snii_target_dict_block_bytes = 256;
-    Defer restore_block_bytes {[&] { config::snii_target_dict_block_bytes = saved_block_bytes; }};
+    test::set_config(config::snii_target_dict_block_bytes, 256);
     auto schema = create_schema();
     std::vector<IndexSpec> specs {
             {.index = text_index(1, true), .column_index = 1, .feed = feed_many_text}};

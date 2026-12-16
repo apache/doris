@@ -111,6 +111,8 @@ struct TColumn {
   // backfill literal. New writes must evaluate this expression at write time.
   30: optional string default_value_expr
   31: optional Types.TTypeDesc agg_state_result_type
+  // What TColumnType.variant_max_subcolumns_count == 0 means for this VARIANT column.
+  32: optional Types.TVariantSerializeType variant_serialize_type = Types.TVariantSerializeType.V1
 }
 
 struct TSlotDescriptor {
@@ -581,4 +583,26 @@ struct TDescriptorTable {
 
   // all table descriptors referenced by tupleDescriptors
   3: optional list<TTableDescriptor> tableDescriptors;
+}
+
+// Portable catalog services used when rebuilding a Java Paimon table. No serialized SDK objects.
+struct TPaimonCatalogContext {
+    1: optional map<string, string> options
+    2: optional map<string, string> hadoop_config
+    3: optional string table_uuid
+    4: optional bool catalog_loader_enabled
+    5: optional bool supports_version_management
+    6: optional bool supports_partition_modification
+}
+
+// Resolved, statement-pinned metadata shared by Paimon SDK backends.
+struct TPaimonTableDesc {
+    1: optional string table_path
+    2: optional string schema_json
+    3: optional string database_name
+    4: optional string table_name
+    5: optional string branch
+    6: optional map<string, string> storage_options
+    // Field 7 was commit_message_version; commit protocol belongs to the sink.
+    8: optional TPaimonCatalogContext catalog_context
 }

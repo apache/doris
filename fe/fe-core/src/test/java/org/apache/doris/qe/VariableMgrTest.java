@@ -580,6 +580,51 @@ public class VariableMgrTest extends TestWithFeService {
     }
 
     @Test
+    public void testIvfNprobeDefaultsAfterUpgrade() {
+        SessionVariable defaults = VariableMgr.getDefaultSessionVariable();
+        int originalVersion = GlobalVariable.variableVersion;
+        int originalNprobe = defaults.ivfNprobe;
+        double originalRatio = defaults.ivfNprobeRatio;
+        try {
+            GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_400;
+            defaults.ivfNprobe = 32;
+            defaults.ivfNprobeRatio = 0.0;
+
+            VariableMgr.forceUpdateVariables();
+
+            Assertions.assertEquals(GlobalVariable.CURRENT_VARIABLE_VERSION, GlobalVariable.variableVersion);
+            Assertions.assertEquals(-1, VariableMgr.newSessionVariable().ivfNprobe);
+            Assertions.assertEquals(0.05, VariableMgr.newSessionVariable().ivfNprobeRatio);
+        } finally {
+            defaults.ivfNprobe = originalNprobe;
+            defaults.ivfNprobeRatio = originalRatio;
+            GlobalVariable.variableVersion = originalVersion;
+        }
+    }
+
+    @Test
+    public void testIvfNprobeUpgradePreservesCustomRatio() {
+        SessionVariable defaults = VariableMgr.getDefaultSessionVariable();
+        int originalVersion = GlobalVariable.variableVersion;
+        int originalNprobe = defaults.ivfNprobe;
+        double originalRatio = defaults.ivfNprobeRatio;
+        try {
+            GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_400;
+            defaults.ivfNprobe = 32;
+            defaults.ivfNprobeRatio = 0.2;
+
+            VariableMgr.forceUpdateVariables();
+
+            Assertions.assertEquals(-1, VariableMgr.newSessionVariable().ivfNprobe);
+            Assertions.assertEquals(0.2, VariableMgr.newSessionVariable().ivfNprobeRatio);
+        } finally {
+            defaults.ivfNprobe = originalNprobe;
+            defaults.ivfNprobeRatio = originalRatio;
+            GlobalVariable.variableVersion = originalVersion;
+        }
+    }
+
+    @Test
     public void testAutoCommitConvert() throws Exception {
         // boolean var with ConvertBoolToLongMethod annotation
         VariableExpr desc = new VariableExpr("autocommit");
@@ -638,10 +683,9 @@ public class VariableMgrTest extends TestWithFeService {
             for (String name : new String[] {SessionVariable.DEBUG_VARIANT_MAX_SUBCOLUMNS_COUNT,
                     SessionVariable.DEBUG_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE,
                     SessionVariable.DEBUG_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE,
-                    SessionVariable.DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT,
+                    SessionVariable.DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
                     SessionVariable.DEBUG_VARIANT_ENABLE_DOC_MODE,
                     SessionVariable.DEBUG_VARIANT_DOC_MATERIALIZATION_MIN_ROWS,
-                    SessionVariable.DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
                     SessionVariable.DEBUG_VARIANT_ENABLE_NESTED_GROUP}) {
                 Assertions.assertNull(VariableMgr.getShownVarContext(name), name);
 

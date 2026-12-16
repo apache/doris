@@ -70,6 +70,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/string_ref.h"
+#include "cpp/sync_point.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/file_system.h"
@@ -185,6 +186,22 @@ WriteCooldownMetaExecutors::WriteCooldownMetaExecutors(size_t executor_nums)
     }
 }
 
+WriteCooldownMetaExecutors::~WriteCooldownMetaExecutors() {
+    // Members are destroyed in reverse order of declaration: _latch, _failed_tablets and
+    // _pending_tablets before _executors, whose destructors join the workers. Until then a worker
+    // may still run a task, which erases its tablet from _pending_tablets under _latch and, when
+    // the write fails with anything but ABORTED, adds the tablet to _failed_tablets under _latch.
+    // Example: the storage policy of a tablet has been dropped, so its write fails with NOT_FOUND
+    // while the executors are destroyed with ExecEnv; the task would lock the destroyed _latch
+    // (libc++ throws "mutex lock failed") and insert into a freed set. Stop every executor first,
+    // so that offer() rejects new tasks and the workers leave their loops, then join all of them
+    // while every executor still exists.
+    stop();
+    for (auto& pool_ptr : _executors) {
+        pool_ptr->join();
+    }
+}
+
 void WriteCooldownMetaExecutors::stop() {
     for (auto& pool_ptr : _executors) {
         if (pool_ptr) {
@@ -223,13 +240,20 @@ void WriteCooldownMetaExecutors::WriteCooldownMetaExecutors::submit(TabletShared
         }
         SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->orphan_mem_tracker());
         auto s = t->write_cooldown_meta();
+        TEST_SYNC_POINT_CALLBACK("WriteCooldownMetaExecutors::write_cooldown_meta", t.get(), &s);
         if (s.ok()) {
             return;
         }
         if (!s.is<ABORTED>()) {
             LOG_EVERY_SECOND(WARNING)
                     << "write tablet " << t->tablet_id() << " cooldown meta failed because: " << s;
-            submit(t);
+            // Retry in the cooldown producer's next round (resubmit_failed()), not right away: a
+            // write that keeps failing, say because its storage policy is missing or the remote
+            // storage is down, would keep the only thread of this executor busy retrying.
+            // Other workers can report failures and the cooldown producer can take the set
+            // concurrently, so every insertion into _failed_tablets needs _latch.
+            std::unique_lock<std::mutex> lck {_latch};
+            _failed_tablets.insert(t->tablet_id());
             return;
         }
         VLOG_DEBUG << "tablet " << t->tablet_id() << " is not cooldown replica";
@@ -242,6 +266,23 @@ void WriteCooldownMetaExecutors::WriteCooldownMetaExecutors::submit(TabletShared
         task();
         cooldown_processing_task << -1;
     });
+}
+
+void WriteCooldownMetaExecutors::resubmit_failed(TabletManager& tablet_manager) {
+    std::unordered_set<int64_t> failed_tablets;
+    {
+        // The swap is protected from concurrent inserts. Failures reported after it stay
+        // in _failed_tablets for the next round.
+        std::unique_lock<std::mutex> lck {_latch};
+        failed_tablets.swap(_failed_tablets);
+    }
+    // Submit after releasing _latch because submit() takes it to update _pending_tablets.
+    for (int64_t tablet_id : failed_tablets) {
+        // `tablet` is nullptr if the tablet has been dropped since its write failed.
+        if (auto tablet = tablet_manager.get_tablet(tablet_id); tablet != nullptr) {
+            submit(std::move(tablet));
+        }
+    }
 }
 
 Tablet::Tablet(StorageEngine& engine, TabletMetaSharedPtr tablet_meta, DataDir* data_dir,
@@ -1373,7 +1414,7 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_changelog_compact
     return candidate_rowsets;
 }
 
-std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_build_inverted_index(
+Result<std::vector<RowsetSharedPtr>> Tablet::pick_candidate_rowsets_to_build_inverted_index(
         const std::set<int64_t>& alter_index_uids, bool is_drop_op) {
     std::vector<RowsetSharedPtr> candidate_rowsets;
     {
@@ -1397,6 +1438,16 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_build_inverted_in
 
             if (rs->is_local()) {
                 candidate_rowsets.push_back(rs);
+                continue;
+            }
+            // IndexBuilder cannot write index files for a rowset cooled down to remote storage.
+            // Fail the build instead of skipping such a rowset with data and reporting success;
+            // a cooled rowset without segments, such as [0-1], has nothing to index.
+            if (!is_drop_op && rs->num_segments() > 0) {
+                return ResultError(Status::Error<INVERTED_INDEX_NOT_SUPPORTED>(
+                        "BUILD INDEX does not support rowsets cooled down to remote storage. "
+                        "tablet_id={} rowset_id={} version={}",
+                        tablet_id(), rs->rowset_id().to_string(), version.to_string()));
             }
         }
     }

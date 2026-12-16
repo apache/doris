@@ -47,6 +47,12 @@ public class LanceConnectorProvider implements ConnectorProvider {
         return "lance";
     }
 
+    @Override
+    public Set<String> acceptedCreateTableEngineNames() {
+        // DDL analysis consults the provider before creating a connector or loading JNI.
+        return Collections.singleton("lance");
+    }
+
     /** Binds and validates the properties this connector owns; the checking is the point. */
     @Override
     public void validateProperties(Map<String, String> properties) {

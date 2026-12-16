@@ -24,6 +24,7 @@
 
 #include "core/data_type/data_type.h"
 #include "exprs/function_context.h"
+#include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {
 
@@ -40,5 +41,7 @@ FunctionUtils::FunctionUtils(const DataTypePtr& return_type,
     _fn_ctx = FunctionContext::create_context(_state.get(), return_type, arg_types);
     _fn_ctx->set_enable_strict_mode(enable_strict_cast);
 }
+
+FunctionUtils::~FunctionUtils() = default;
 
 } // namespace doris

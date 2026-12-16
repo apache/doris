@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.trees.expressions.Add;
@@ -39,6 +40,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
@@ -47,6 +49,7 @@ import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
+import org.apache.doris.thrift.TExternalSearchRequest;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -59,6 +62,16 @@ import java.util.Optional;
 import java.util.Set;
 
 public class MaterializeProbeVisitorTest {
+
+    @Test
+    public void testVectorFileScanCannotLoseItsRequestInALazyWrapper() {
+        SlotReference slot = new SlotReference("value", IntegerType.INSTANCE);
+        PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(scan.getVectorSearch()).thenReturn(Optional.of(new ConnectorVectorSearch(
+                new TExternalSearchRequest(), "_distance", false, Optional.empty())));
+        Assertions.assertFalse(new MaterializeProbeVisitor().visitPhysicalCatalogRelation(scan,
+                new MaterializeProbeVisitor.ProbeContext(slot)).isPresent());
+    }
 
     @Test
     public void testOlapScanRejectsRequiredMaterializedSlots() {

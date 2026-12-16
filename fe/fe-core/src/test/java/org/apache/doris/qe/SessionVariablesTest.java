@@ -483,17 +483,28 @@ public class SessionVariablesTest extends TestWithFeService {
         Assertions.assertTrue(hnswException.getMessage().contains("hnsw_ef_search must be >= 1"));
         Assertions.assertEquals(1, sv.hnswEFSearch);
 
-        // ivf_nprobe: valid value accepted
+        // By default both fixed-nlist and cluster-rows IVF indexes probe by ratio.
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+        Assertions.assertEquals(0.05, sv.ivfNprobeRatio);
+
+        // A positive value explicitly selects an absolute probe count.
         VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
                 new IntLiteral(2)));
         Assertions.assertEquals(2, sv.ivfNprobe);
 
-        // ivf_nprobe: zero rejected
-        DdlException nprobeException = Assertions.assertThrows(DdlException.class,
-                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
-                        SessionVariable.IVF_NPROBE, new IntLiteral(0))));
-        Assertions.assertTrue(nprobeException.getMessage().contains("ivf_nprobe must be >= 1"));
-        Assertions.assertEquals(2, sv.ivfNprobe);
+        // -1 restores ratio-based probing.
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
+                new IntLiteral(-1)));
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+
+        // Other nonpositive values are invalid.
+        for (int invalid : new int[] {0, -2}) {
+            DdlException nprobeException = Assertions.assertThrows(DdlException.class,
+                    () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
+                            SessionVariable.IVF_NPROBE, new IntLiteral(invalid))));
+            Assertions.assertTrue(nprobeException.getMessage().contains("ivf_nprobe must be -1 or >= 1"));
+            Assertions.assertEquals(-1, sv.ivfNprobe);
+        }
     }
 
     @Test

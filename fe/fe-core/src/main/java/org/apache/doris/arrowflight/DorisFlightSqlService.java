@@ -30,8 +30,10 @@ import org.apache.doris.service.FrontendOptions;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import io.grpc.ServerBuilder;
+import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.FlightServer;
 import org.apache.arrow.flight.Location;
+import org.apache.arrow.memory.AllocationListener;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.extension.UuidType;
@@ -55,6 +57,22 @@ public class DorisFlightSqlService {
     static final int DEFAULT_TOKEN_CACHE_SIZE = 4096;
     @VisibleForTesting
     static final int DEFAULT_TOKEN_ALIVE_TIME_SECOND = 86400;
+
+    private static final int MAX_INBOUND_ARROW_BUFFER_BYTES = 16 * 1024 * 1024;
+
+    static RootAllocator inboundAllocator() {
+        // Flight uses this allocator for inbound IPC buffers. A gRPC message cap would also
+        // reject existing GetSchema, GetFlightInfo and Prepare calls with large SQL descriptors.
+        return new RootAllocator(new AllocationListener() {
+            @Override
+            public void onPreAllocation(long size) {
+                if (size > MAX_INBOUND_ARROW_BUFFER_BYTES) {
+                    throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Flight input buffer exceeds 16 MiB")
+                            .toRuntimeException();
+                }
+            }
+        }, Long.MAX_VALUE);
+    }
 
     private final FlightServer flightServer;
     private final FlightSessionsManager flightSessionsManager;
@@ -80,7 +98,7 @@ public class DorisFlightSqlService {
 
     public DorisFlightSqlService(int port) {
         ExtensionTypeRegistry.register(UuidType.INSTANCE);
-        BufferAllocator allocator = new RootAllocator();
+        BufferAllocator allocator = inboundAllocator();
         int flightMaxConnections = ConnectPoolMgr.effectiveFlightMaxConnections(
                 Config.qe_max_connection, Config.arrow_flight_max_connections);
         if (Config.arrow_flight_max_connections > Config.qe_max_connection) {

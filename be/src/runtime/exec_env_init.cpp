@@ -64,6 +64,7 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/cache/partial_block_writeback_manager.h"
+#include "io/cache/tablet_cache_policy_registry.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_range_read_scheduler.h"
 #include "io/fs/hdfs_file_writer.h"
@@ -526,6 +527,10 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     RETURN_IF_ERROR(_spill_file_mgr->init());
     RETURN_IF_ERROR(_runtime_query_statistics_mgr->start_report_thread());
     _dict_factory = new doris::DictionaryFactory();
+    // File caches open before the storage engine. Start metadata fetches only once it is ready.
+    if (config::enable_file_cache) {
+        io::TabletCachePolicyRegistry::instance()->start_refresh();
+    }
     _s_ready = true;
 
     init_simdjson_parser();
@@ -896,6 +901,11 @@ void ExecEnv::destroy() {
     }
     // Memory barrier to prevent other threads from accessing destructed resources
     _s_ready = false;
+
+    // A refresh can still be fetching tablet metadata through the storage engine.
+    if (config::enable_file_cache) {
+        io::TabletCachePolicyRegistry::instance()->stop_refresh();
+    }
 
     SAFE_STOP(_wal_manager);
     _wal_manager.reset();

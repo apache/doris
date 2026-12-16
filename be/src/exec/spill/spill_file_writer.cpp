@@ -90,8 +90,8 @@ void SpillFileWriter::_discard(SpillFile* spill_file) {
         return;
     }
     // Drop the part without a footer or close(). Destruction waits for in-flight uploads
-    // without publishing the object, before the SpillFile deletes its prefix. Incomplete
-    // multipart uploads are left to the bucket lifecycle rule.
+    // without publishing the object, before queuing the SpillFile's prefix for deletion.
+    // Incomplete multipart uploads are left to the bucket lifecycle rule.
     std::unique_ptr<io::FileWriter> writer = std::move(_file_writer);
     writer.reset();
     _on_part_closed(nullptr, /*closed=*/false, /*close_ns=*/0);

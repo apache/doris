@@ -53,6 +53,7 @@
 #include "storage/olap_define.h"
 #include "storage/tablet/tablet_column_object_pool.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 #include "storage/tablet_info.h"
 #include "storage/types.h"
 #include "storage/utils.h"
@@ -345,7 +346,7 @@ std::string TabletColumn::get_string_by_aggregation_type(FieldAggregationMethod 
     }
 }
 
-uint32_t TabletColumn::get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length) {
+uint32_t get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length) {
     switch (type) {
     case TPrimitiveType::TINYINT:
     case TPrimitiveType::BOOLEAN:
@@ -577,6 +578,9 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     if (column.has_variant_enable_nested_group()) {
         _variant.enable_nested_group = column.variant_enable_nested_group();
     }
+    if (column.has_variant_serialize_type()) {
+        _variant.serialize_type = column.variant_serialize_type();
+    }
     if (column.has_pattern_type()) {
         _pattern_type = column.pattern_type();
     }
@@ -672,6 +676,7 @@ void TabletColumn::to_schema_pb(ColumnPB* column) const {
     column->set_variant_doc_materialization_min_rows(_variant.doc_materialization_min_rows);
     column->set_variant_doc_hash_shard_count(_variant.doc_hash_shard_count);
     column->set_variant_enable_nested_group(_variant.enable_nested_group);
+    column->set_variant_serialize_type(_variant.serialize_type);
 }
 
 void TabletColumn::add_sub_column(TabletColumn& sub_column) {
@@ -1739,9 +1744,10 @@ const TabletIndex* TabletSchema::get_ngram_bf_index(int32_t col_unique_id) const
 }
 
 double TabletSchema::get_bloom_filter_fpp(int32_t col_unique_id) const {
-    const auto* bloom_filter_index = get_index(col_unique_id, IndexType::BLOOMFILTER, "");
-    if (bloom_filter_index != nullptr) {
-        const auto& properties = bloom_filter_index->properties();
+    IndexKey index_key(IndexType::BLOOMFILTER, col_unique_id, "");
+    if (auto it = _col_id_suffix_to_index.find(index_key); it != _col_id_suffix_to_index.end()) {
+        DORIS_CHECK(!it->second.empty() && it->second[0] < _indexes.size());
+        const auto& properties = _indexes[it->second[0]]->properties();
         auto iter = properties.find("bloom_filter_fpp");
         if (iter != properties.end()) {
             StringParser::ParseResult parse_result = StringParser::PARSE_FAILURE;
@@ -1761,18 +1767,6 @@ double TabletSchema::get_bloom_filter_fpp(const TabletColumn& column) const {
     const int32_t col_unique_id =
             column.is_extracted_column() ? column.parent_unique_id() : column.unique_id();
     return get_bloom_filter_fpp(col_unique_id);
-}
-
-const TabletIndex* TabletSchema::get_index(int32_t col_unique_id, IndexType index_type,
-                                           const std::string& suffix_path) const {
-    IndexKey index_key(index_type, col_unique_id, suffix_path);
-    auto it = _col_id_suffix_to_index.find(index_key);
-    if (it != _col_id_suffix_to_index.end()) {
-        if (!it->second.empty() && it->second[0] < _indexes.size()) {
-            return _indexes[it->second[0]].get();
-        }
-    }
-    return nullptr;
 }
 
 Block TabletSchema::create_storage_block(const std::vector<uint32_t>& column_ids) const {
