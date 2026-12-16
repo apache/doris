@@ -25,8 +25,6 @@ suite("test_generated_column_restart", "docker") {
     options.beNum = 1
 
     docker(options) {
-        def trueKeys = { String table -> sql("select k from ${table} where g order by k").collect { it[0] as int } }
-
         sql "drop table if exists gen_col_restart"
         sql """
             create table gen_col_restart (
@@ -43,8 +41,8 @@ suite("test_generated_column_restart", "docker") {
         """
 
         sql "insert into gen_col_restart (k, a, b, c) values (1, 0, 0, 1), (2, 1, 0, 1)"
-        assertEquals([2], trueKeys("gen_col_restart"))
-        assertEquals(0, sql("select gen_col_restart_fn(0, 0, 1)")[0][0] as int)
+        qt_gen_col_before_restart "select k from gen_col_restart where g order by k"
+        qt_alias_fn_before_restart "select gen_col_restart_fn(0, 0, 1)"
         def ddlBeforeRestart = sql("show create table gen_col_restart")[0][1]
 
         cluster.restartFrontends()
@@ -52,13 +50,13 @@ suite("test_generated_column_restart", "docker") {
         context.reconnectFe()
 
         sql "insert into gen_col_restart (k, a, b, c) values (3, 0, 0, 1), (4, 1, 0, 1)"
-        assertEquals([2, 4], trueKeys("gen_col_restart"))
-        assertEquals(0, sql("select gen_col_restart_fn(0, 0, 1)")[0][0] as int)
+        qt_gen_col_after_restart "select k from gen_col_restart where g order by k"
+        qt_alias_fn_after_restart "select gen_col_restart_fn(0, 0, 1)"
         assertEquals(ddlBeforeRestart, sql("show create table gen_col_restart")[0][1])
 
         sql "drop table if exists gen_col_restart_like"
         sql "create table gen_col_restart_like like gen_col_restart"
         sql "insert into gen_col_restart_like (k, a, b, c) values (1, 0, 0, 1), (2, 1, 0, 1)"
-        assertEquals([2], trueKeys("gen_col_restart_like"))
+        qt_create_table_like_after_restart "select k from gen_col_restart_like where g order by k"
     }
 }
