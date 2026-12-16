@@ -184,6 +184,47 @@ TxnErrorCode MemTxnKv::get_kv(const std::string& begin, const std::string& end, 
     return TxnErrorCode::TXN_OK;
 }
 
+TxnErrorCode MemTxnKv::get_range_split_points(const std::string& begin, const std::string& end,
+                                              int64_t version, int64_t chunk_size,
+                                              std::vector<std::string>* split_points) {
+    DCHECK(split_points != nullptr);
+    if (chunk_size <= 0 || begin >= end) {
+        return TxnErrorCode::TXN_INVALID_ARGUMENT;
+    }
+
+    split_points->clear();
+    split_points->push_back(begin);
+
+    std::lock_guard<std::mutex> l(lock_);
+    auto begin_iter = mem_kv_.lower_bound(begin);
+    auto end_iter = mem_kv_.lower_bound(end);
+    int64_t accum_bytes = 0;
+    for (auto it = begin_iter; it != end_iter; ++it) {
+        std::optional<std::string_view> visible_val;
+        for (const auto& entry : it->second) {
+            if (entry.commit_version > version) {
+                continue;
+            }
+            if (entry.value.has_value()) {
+                visible_val = *entry.value;
+            }
+            break;
+        }
+        if (!visible_val.has_value()) {
+            continue;
+        }
+        int64_t kv_bytes = static_cast<int64_t>(it->first.size() + visible_val->size());
+        if (accum_bytes >= chunk_size && it->first > split_points->back()) {
+            split_points->push_back(it->first);
+            accum_bytes = 0;
+        }
+        accum_bytes += kv_bytes;
+    }
+
+    split_points->push_back(end);
+    return TxnErrorCode::TXN_OK;
+}
+
 TxnErrorCode MemTxnKv::update(const std::set<std::string>& read_set,
                               const std::vector<OpTuple>& op_list, int64_t read_version,
                               int64_t* committed_version) {
@@ -859,6 +900,15 @@ TxnErrorCode Transaction::batch_scan(
     kv_->get_count_ += ranges.size();
     num_get_keys_ += ranges.size();
     return TxnErrorCode::TXN_OK;
+}
+
+TxnErrorCode Transaction::get_range_split_points(std::string_view begin, std::string_view end,
+                                                 int64_t chunk_size,
+                                                 std::vector<std::string>* split_points) {
+    DCHECK(split_points != nullptr);
+    std::lock_guard<std::mutex> l(lock_);
+    return kv_->get_range_split_points(std::string(begin), std::string(end), read_version_,
+                                       chunk_size, split_points);
 }
 
 FullRangeGetIterator::FullRangeGetIterator(std::string begin, std::string end,

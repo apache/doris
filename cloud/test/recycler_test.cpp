@@ -28,16 +28,21 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <future>
+#include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "common/bvars.h"
 #include "common/config.h"
@@ -2848,6 +2853,941 @@ TEST(RecyclerTest, bench_recycle_rowsets) {
     ASSERT_EQ(it->size(), 0);
     check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 0);
     check_delete_bitmap_file_size(accessor, tablet_id, 0);
+}
+
+TEST(RecyclerTest, build_scan_ranges) {
+    // begin >= end -> empty
+    EXPECT_TRUE(InstanceRecycler::build_scan_ranges("b", "a", {}).empty());
+    EXPECT_TRUE(InstanceRecycler::build_scan_ranges("a", "a", {}).empty());
+
+    // Empty split points -> single range [begin, end)
+    {
+        auto ranges = InstanceRecycler::build_scan_ranges("a", "z", {});
+        ASSERT_EQ(ranges.size(), 1);
+        EXPECT_EQ(ranges[0].begin_key, "a");
+        EXPECT_EQ(ranges[0].end_key, "z");
+    }
+
+    // Normal split points [begin, p1, p2, end]
+    {
+        auto ranges = InstanceRecycler::build_scan_ranges("a", "z", {"a", "f", "m", "z"});
+        ASSERT_EQ(ranges.size(), 3);
+        EXPECT_EQ(ranges[0].begin_key, "a");
+        EXPECT_EQ(ranges[0].end_key, "f");
+        EXPECT_EQ(ranges[1].begin_key, "f");
+        EXPECT_EQ(ranges[1].end_key, "m");
+        EXPECT_EQ(ranges[2].begin_key, "m");
+        EXPECT_EQ(ranges[2].end_key, "z");
+    }
+
+    // Missing outer bounds, out-of-bounds points, and adjacent duplicates are normalized
+    {
+        auto ranges = InstanceRecycler::build_scan_ranges("b", "y", {"a", "b", "f", "f", "y", "z"});
+        ASSERT_EQ(ranges.size(), 2);
+        EXPECT_EQ(ranges[0].begin_key, "b");
+        EXPECT_EQ(ranges[0].end_key, "f");
+        EXPECT_EQ(ranges[1].begin_key, "f");
+        EXPECT_EQ(ranges[1].end_key, "y");
+    }
+
+    // Unsorted split points -> fallback to single range
+    {
+        auto ranges = InstanceRecycler::build_scan_ranges("a", "z", {"a", "m", "f", "z"});
+        ASSERT_EQ(ranges.size(), 1);
+        EXPECT_EQ(ranges[0].begin_key, "a");
+        EXPECT_EQ(ranges[0].end_key, "z");
+    }
+}
+
+namespace {
+
+struct TestRangeSplitControl {
+    struct PageScan {
+        std::string begin;
+        std::string end;
+        int size = 0;
+        bool more = false;
+    };
+
+    std::mutex mu;
+    std::string target_begin;
+    std::string target_end;
+    int page_limit = 0;
+    int64_t last_chunk_size = 0;
+    std::optional<std::vector<std::string>> custom_split_points;
+    TxnErrorCode split_err = TxnErrorCode::TXN_OK;
+    int split_calls = 0;
+    int fail_next_gets = 0;
+    std::vector<PageScan> scans;
+    std::function<void(size_t scan_count)> on_page_scanned;
+};
+
+class TestRangeSplitTransaction : public memkv::Transaction {
+public:
+    TestRangeSplitTransaction(std::shared_ptr<MemTxnKv> kv, TestRangeSplitControl& ctrl)
+            : memkv::Transaction(std::move(kv)), ctrl_(ctrl) {}
+
+    TxnErrorCode get_range_split_points(std::string_view begin, std::string_view end,
+                                        int64_t chunk_size,
+                                        std::vector<std::string>* split_points) override {
+        std::optional<std::vector<std::string>> custom;
+        TxnErrorCode err = TxnErrorCode::TXN_OK;
+        {
+            std::lock_guard<std::mutex> l(ctrl_.mu);
+            ++ctrl_.split_calls;
+            ctrl_.last_chunk_size = chunk_size;
+            err = ctrl_.split_err;
+            custom = ctrl_.custom_split_points;
+        }
+        if (err != TxnErrorCode::TXN_OK) {
+            return err;
+        }
+        if (custom.has_value()) {
+            *split_points = *custom;
+            return TxnErrorCode::TXN_OK;
+        }
+        return memkv::Transaction::get_range_split_points(begin, end, chunk_size, split_points);
+    }
+
+    TxnErrorCode get(std::string_view begin, std::string_view end,
+                     std::unique_ptr<cloud::RangeGetIterator>* iter,
+                     const RangeGetOptions& opts) override {
+        RangeGetOptions adjusted_opts = opts;
+        bool matches_target = false;
+        {
+            std::lock_guard<std::mutex> l(ctrl_.mu);
+            matches_target = !ctrl_.target_end.empty() && begin >= ctrl_.target_begin &&
+                             end <= ctrl_.target_end;
+            if (matches_target) {
+                if (ctrl_.fail_next_gets > 0) {
+                    --ctrl_.fail_next_gets;
+                    return TxnErrorCode::TXN_TIMEOUT;
+                }
+                if (ctrl_.page_limit > 0) {
+                    adjusted_opts.batch_limit = ctrl_.page_limit;
+                }
+            }
+        }
+
+        TxnErrorCode err = memkv::Transaction::get(begin, end, iter, adjusted_opts);
+        if (matches_target && err == TxnErrorCode::TXN_OK && (*iter)->has_next()) {
+            size_t scan_count = 0;
+            std::function<void(size_t)> cb;
+            {
+                std::lock_guard<std::mutex> l(ctrl_.mu);
+                ctrl_.scans.push_back(TestRangeSplitControl::PageScan {
+                        std::string(begin), std::string(end), (*iter)->size(), (*iter)->more()});
+                scan_count = ctrl_.scans.size();
+                cb = ctrl_.on_page_scanned;
+            }
+            if (cb) {
+                cb(scan_count);
+            }
+        }
+        return err;
+    }
+
+private:
+    TestRangeSplitControl& ctrl_;
+};
+
+class TestRangeSplitTxnKv : public MemTxnKv {
+public:
+    TxnErrorCode create_txn(std::unique_ptr<Transaction>* txn) override {
+        auto t = std::make_unique<TestRangeSplitTransaction>(shared_from_this(), ctrl);
+        if (t->init() != 0) {
+            return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
+        }
+        *txn = std::move(t);
+        return TxnErrorCode::TXN_OK;
+    }
+
+    TestRangeSplitControl ctrl;
+};
+
+class PartitionRateLimitedAccessor final : public StorageVaultAccessor {
+public:
+    PartitionRateLimitedAccessor(std::string uri, int64_t base_tablet_id,
+                                 int64_t tablets_per_partition, size_t num_partitions,
+                                 double qps_per_partition, double max_burst, int retry_sleep_ms)
+            : StorageVaultAccessor(AccessorType::MOCK, uri, StorageRoot {.container = uri}),
+              base_tablet_id_(base_tablet_id),
+              tablets_per_partition_(tablets_per_partition),
+              qps_per_partition_(qps_per_partition),
+              max_burst_(max_burst),
+              retry_sleep_ms_(retry_sleep_ms),
+              partitions_(num_partitions) {
+        uri_ = std::move(uri);
+    }
+
+    int delete_prefix(const std::string& path_prefix, int64_t = 0) override {
+        consume_partition_quota(partition_for_path(path_prefix), 1);
+        deleted_objects_.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+
+    int delete_directory(const std::string&) override { return 0; }
+    int delete_all(int64_t = 0) override { return 0; }
+
+    int delete_files(const std::vector<std::string>& paths) override {
+        delete_files_calls_.fetch_add(1, std::memory_order_relaxed);
+        std::map<size_t, size_t> per_partition;
+        size_t dat_cnt = 0;
+        size_t idx_cnt = 0;
+        for (const auto& path : paths) {
+            ++per_partition[partition_for_path(path)];
+            if (path.ends_with(".dat")) {
+                ++dat_cnt;
+            } else if (path.ends_with(".idx")) {
+                ++idx_cnt;
+            }
+        }
+        for (const auto& [part_id, count] : per_partition) {
+            consume_partition_quota(part_id, count);
+        }
+        deleted_objects_.fetch_add(paths.size(), std::memory_order_relaxed);
+        deleted_dat_files_.fetch_add(dat_cnt, std::memory_order_relaxed);
+        deleted_idx_files_.fetch_add(idx_cnt, std::memory_order_relaxed);
+        return 0;
+    }
+
+    int delete_file(const std::string& path) override {
+        consume_partition_quota(partition_for_path(path), 1);
+        deleted_objects_.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+
+    int list_directory(const std::string&, std::unique_ptr<ListIterator>* res) override {
+        *res = std::make_unique<MockListIterator>(std::vector<std::string> {});
+        return 0;
+    }
+
+    int list_all(std::unique_ptr<ListIterator>* res) override {
+        *res = std::make_unique<MockListIterator>(std::vector<std::string> {});
+        return 0;
+    }
+
+    int put_file(const std::string&, const std::string&) override { return 0; }
+    int exists(const std::string&) override { return 1; }
+    int abort_multipart_upload(const std::string&, const std::string&) override { return 0; }
+
+    size_t deleted_objects() const { return deleted_objects_.load(std::memory_order_relaxed); }
+    size_t deleted_dat_files() const { return deleted_dat_files_.load(std::memory_order_relaxed); }
+    size_t deleted_idx_files() const { return deleted_idx_files_.load(std::memory_order_relaxed); }
+    size_t delete_files_calls() const {
+        return delete_files_calls_.load(std::memory_order_relaxed);
+    }
+    size_t throttled_retries() const { return throttled_retries_.load(std::memory_order_relaxed); }
+    size_t concurrent_partition_hits() const {
+        return concurrent_partition_hits_.load(std::memory_order_relaxed);
+    }
+
+private:
+    struct PartitionBucket {
+        std::mutex mu;
+        bool initialized = false;
+        double tokens = 0.0;
+        std::chrono::steady_clock::time_point last_refill;
+        std::atomic<int> in_flight {0};
+    };
+
+    size_t partition_for_path(std::string_view path) const {
+        size_t first_slash = path.find('/');
+        CHECK(first_slash != std::string_view::npos) << "invalid path: " << path;
+        size_t second_slash = path.find('/', first_slash + 1);
+        CHECK(second_slash != std::string_view::npos) << "invalid path: " << path;
+        int64_t tablet_id = std::stoll(
+                std::string(path.substr(first_slash + 1, second_slash - first_slash - 1)));
+        CHECK_GE(tablet_id, base_tablet_id_) << "unexpected tablet_id in path: " << path;
+        auto part_id = static_cast<size_t>((tablet_id - base_tablet_id_) / tablets_per_partition_);
+        CHECK_LT(part_id, partitions_.size()) << "partition out of range for path: " << path;
+        return part_id;
+    }
+
+    void consume_partition_quota(size_t partition_id, size_t count) {
+        auto& bucket = partitions_[partition_id];
+        if (bucket.in_flight.fetch_add(1, std::memory_order_relaxed) > 0) {
+            concurrent_partition_hits_.fetch_add(1, std::memory_order_relaxed);
+        }
+        DORIS_CLOUD_DEFER {
+            bucket.in_flight.fetch_sub(1, std::memory_order_relaxed);
+        };
+
+        size_t remaining = count;
+        while (remaining > 0) {
+            std::chrono::microseconds sleep_us {0};
+            {
+                std::lock_guard lock(bucket.mu);
+                auto now = std::chrono::steady_clock::now();
+                if (!bucket.initialized) {
+                    bucket.initialized = true;
+                    bucket.last_refill = now;
+                    bucket.tokens = max_burst_;
+                } else {
+                    double elapsed_sec =
+                            std::chrono::duration<double>(now - bucket.last_refill).count();
+                    bucket.tokens =
+                            std::min(max_burst_, bucket.tokens + elapsed_sec * qps_per_partition_);
+                    bucket.last_refill = now;
+                }
+                auto available = static_cast<size_t>(std::floor(bucket.tokens));
+                if (available > 0) {
+                    size_t take = std::min(remaining, available);
+                    bucket.tokens -= static_cast<double>(take);
+                    remaining -= take;
+                    continue;
+                }
+                double deficit = 1.0 - bucket.tokens;
+                double wait_sec = std::max(deficit / qps_per_partition_,
+                                           static_cast<double>(retry_sleep_ms_) / 1000.0);
+                sleep_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::duration<double>(wait_sec));
+            }
+            throttled_retries_.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(sleep_us);
+        }
+    }
+
+    int64_t base_tablet_id_;
+    int64_t tablets_per_partition_;
+    double qps_per_partition_;
+    double max_burst_;
+    int retry_sleep_ms_;
+    // std::deque keeps PartitionBucket non-movable (holds std::mutex) without reallocation.
+    std::deque<PartitionBucket> partitions_;
+    std::atomic<size_t> deleted_objects_ {0};
+    std::atomic<size_t> deleted_dat_files_ {0};
+    std::atomic<size_t> deleted_idx_files_ {0};
+    std::atomic<size_t> delete_files_calls_ {0};
+    std::atomic<size_t> throttled_retries_ {0};
+    std::atomic<size_t> concurrent_partition_hits_ {0};
+};
+
+} // namespace
+
+TEST(RecyclerTest, recycle_rowsets_by_range_round_robin) {
+    auto old_retention = config::retention_seconds;
+    auto old_pool_size = config::instance_recycler_worker_pool_size;
+    auto old_by_range = config::enable_recycle_rowsets_by_range;
+    auto old_mark = config::enable_mark_delete_rowset_before_recycle;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = old_retention;
+        config::instance_recycler_worker_pool_size = old_pool_size;
+        config::enable_recycle_rowsets_by_range = old_by_range;
+        config::enable_mark_delete_rowset_before_recycle = old_mark;
+    };
+
+    config::retention_seconds = 1000;
+    config::instance_recycler_worker_pool_size = 4;
+    config::enable_recycle_rowsets_by_range = true;
+    config::enable_mark_delete_rowset_before_recycle = false;
+
+    auto txn_kv = std::make_shared<TestRangeSplitTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view res_id = "recycle_rowsets_by_range_rr";
+    auto instance = create_recycler_test_instance(std::string(res_id));
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+
+    doris::TabletSchemaCloudPB schema;
+    schema.set_schema_version(1);
+
+    // Populate 4 tablets (3 keys each, page_limit = 2 -> 2 pages per range, all ranges rotate):
+    // R0 (tablet 10001): 3 expired COMPACT rowsets (num_segments=2)
+    // R1 (tablet 10002): 2 unexpired + 1 expired COMPACT rowset (num_segments=2)
+    // R2 (tablet 10003): 2 empty COMPACT rowsets (num_segments=0) + 1 expired PREPARE (num_segments=1)
+    // R3 (tablet 10004): 3 expired COMPACT rowsets (num_segments=2)
+    int64_t now = ::time(nullptr);
+    auto put_recycle_rowset_with_ctime = [&](int64_t tablet_id, int seq, int64_t num_segments,
+                                             int64_t creation_time, RecycleRowsetPB::Type type) {
+        auto rs = create_rowset(std::string(res_id), tablet_id, 10001, num_segments, schema);
+        rs.set_rowset_id_v2(fmt::format("rs_{}_{:04d}", tablet_id, seq));
+        rs.set_creation_time(creation_time);
+        RecycleRowsetPB pb;
+        pb.set_creation_time(creation_time);
+        pb.set_expiration(creation_time);
+        pb.set_tablet_id(tablet_id);
+        pb.set_type(type);
+        pb.mutable_rowset_meta()->CopyFrom(rs);
+        std::string key;
+        recycle_rowset_key({instance_id, tablet_id, rs.rowset_id_v2()}, &key);
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(key, pb.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        for (int s = 0; s < num_segments; ++s) {
+            ASSERT_EQ(accessor->put_file(segment_path(tablet_id, rs.rowset_id_v2(), s), "data"), 0);
+        }
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        put_recycle_rowset_with_ctime(10001, i, 2, now - 2000, RecycleRowsetPB::COMPACT);
+    }
+    for (int i = 0; i < 2; ++i) {
+        put_recycle_rowset_with_ctime(10002, i, 2, now + 2000, RecycleRowsetPB::COMPACT);
+    }
+    put_recycle_rowset_with_ctime(10002, 2, 2, now - 2000, RecycleRowsetPB::COMPACT);
+    for (int i = 0; i < 2; ++i) {
+        put_recycle_rowset_with_ctime(10003, i, 0, now - 2000, RecycleRowsetPB::COMPACT);
+    }
+    put_recycle_rowset_with_ctime(10003, 2, 1, now - 2000, RecycleRowsetPB::PREPARE);
+    for (int i = 0; i < 3; ++i) {
+        put_recycle_rowset_with_ctime(10004, i, 2, now - 2000, RecycleRowsetPB::COMPACT);
+    }
+
+    std::string k0, k10002, k10003, k10004, k_end;
+    recycle_rowset_key({instance_id, 0, ""}, &k0);
+    recycle_rowset_key({instance_id, 10002, ""}, &k10002);
+    recycle_rowset_key({instance_id, 10003, ""}, &k10003);
+    recycle_rowset_key({instance_id, 10004, ""}, &k10004);
+    recycle_rowset_key({instance_id, INT64_MAX, ""}, &k_end);
+
+    txn_kv->ctrl.target_begin = k0;
+    txn_kv->ctrl.target_end = k_end;
+    txn_kv->ctrl.page_limit = 2;
+    txn_kv->ctrl.custom_split_points = std::vector<std::string> {k0, k10002, k10003, k10004, k_end};
+
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    EXPECT_EQ(txn_kv->ctrl.split_calls, 1);
+
+    // Unconditional per-page FIFO round-robin across any random shuffle of [R0, R1, R2, R3]:
+    // Scans [0..3] are page 1 of all 4 distinct ranges (more == true),
+    // and scans [4..7] are page 2 in the exact same order (more == false).
+    ASSERT_EQ(txn_kv->ctrl.scans.size(), 8);
+    std::set<std::string> first_round_ends;
+    for (size_t i = 0; i < 4; ++i) {
+        first_round_ends.insert(txn_kv->ctrl.scans[i].end);
+        EXPECT_TRUE(txn_kv->ctrl.scans[i].more);
+        EXPECT_EQ(txn_kv->ctrl.scans[i].end, txn_kv->ctrl.scans[i + 4].end);
+        EXPECT_FALSE(txn_kv->ctrl.scans[i + 4].more);
+    }
+    EXPECT_EQ(first_round_ends.size(), 4);
+
+    txn_kv->ctrl.page_limit = 0;
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10001), 0);
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10002), 2);
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10003), 0);
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), 10004), 0);
+}
+
+TEST(RecyclerTest, recycle_rowsets_by_range_prepare_mark_no_rescan) {
+    auto old_retention = config::retention_seconds;
+    auto old_mark = config::enable_mark_delete_rowset_before_recycle;
+    auto old_by_range = config::enable_recycle_rowsets_by_range;
+    auto old_chunk_size = config::recycle_rowsets_range_chunk_size_bytes;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = old_retention;
+        config::enable_mark_delete_rowset_before_recycle = old_mark;
+        config::enable_recycle_rowsets_by_range = old_by_range;
+        config::recycle_rowsets_range_chunk_size_bytes = old_chunk_size;
+    };
+
+    config::retention_seconds = 0;
+    config::enable_mark_delete_rowset_before_recycle = true;
+    config::enable_recycle_rowsets_by_range = true;
+    config::recycle_rowsets_range_chunk_size_bytes = 200;
+
+    auto txn_kv = std::make_shared<TestRangeSplitTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view res_id = "recycle_rowsets_by_range_prepare_mark";
+    auto instance = create_recycler_test_instance(std::string(res_id));
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+
+    doris::TabletSchemaCloudPB schema;
+    schema.set_schema_version(1);
+    for (int64_t tid = 10001; tid <= 10003; ++tid) {
+        for (int i = 0; i < 3; ++i) {
+            auto rs = create_rowset(std::string(res_id), tid, 10001, 1, schema);
+            ASSERT_EQ(create_recycle_rowset(txn_kv.get(), accessor.get(), rs,
+                                            RecycleRowsetPB::PREPARE, true),
+                      0);
+        }
+    }
+
+    std::string k0, k_end;
+    recycle_rowset_key({instance_id, 0, ""}, &k0);
+    recycle_rowset_key({instance_id, INT64_MAX, ""}, &k_end);
+    txn_kv->ctrl.target_begin = k0;
+    txn_kv->ctrl.target_end = k_end;
+    // Round 1: only marks PREPARE rowsets as recycled without deleting them
+    txn_kv->ctrl.page_limit = 2;
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    EXPECT_EQ(txn_kv->ctrl.split_calls, 1);
+    EXPECT_EQ(txn_kv->ctrl.last_chunk_size, 200);
+    txn_kv->ctrl.page_limit = 0;
+    for (int64_t tid = 10001; tid <= 10003; ++tid) {
+        EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tid), 3);
+    }
+
+    // Round 2: deletes all marked PREPARE rowsets
+    txn_kv->ctrl.page_limit = 2;
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    EXPECT_EQ(txn_kv->ctrl.split_calls, 2);
+    txn_kv->ctrl.page_limit = 0;
+    for (int64_t tid = 10001; tid <= 10003; ++tid) {
+        EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tid), 0);
+    }
+}
+
+TEST(RecyclerTest, recycle_rowsets_by_range_fallback_and_errors) {
+    auto old_retention = config::retention_seconds;
+    auto old_by_range = config::enable_recycle_rowsets_by_range;
+    auto old_chunk_size = config::recycle_rowsets_range_chunk_size_bytes;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = old_retention;
+        config::enable_recycle_rowsets_by_range = old_by_range;
+        config::recycle_rowsets_range_chunk_size_bytes = old_chunk_size;
+    };
+
+    config::retention_seconds = 0;
+    config::enable_recycle_rowsets_by_range = true;
+
+    auto txn_kv = std::make_shared<TestRangeSplitTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view res_id = "recycle_rowsets_by_range_errors";
+    auto instance = create_recycler_test_instance(std::string(res_id));
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+
+    doris::TabletSchemaCloudPB schema;
+    schema.set_schema_version(1);
+    constexpr int64_t tablet_id = 10002;
+    for (int i = 0; i < 4; ++i) {
+        auto rs = create_rowset(std::string(res_id), tablet_id, 10001, 1, schema);
+        ASSERT_EQ(create_recycle_rowset(txn_kv.get(), accessor.get(), rs, RecycleRowsetPB::COMPACT,
+                                        true),
+                  0);
+    }
+
+    std::string k0, k_end;
+    recycle_rowset_key({instance_id, 0, ""}, &k0);
+    recycle_rowset_key({instance_id, INT64_MAX, ""}, &k_end);
+
+    // Case 1: split points fails + transient txn_get failure (retries with same cursor and succeeds)
+    txn_kv->ctrl.target_begin = k0;
+    txn_kv->ctrl.target_end = k_end;
+    txn_kv->ctrl.split_err = TxnErrorCode::TXN_TIMEOUT;
+    txn_kv->ctrl.fail_next_gets = 1;
+    txn_kv->ctrl.page_limit = 2;
+
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    EXPECT_EQ(txn_kv->ctrl.split_calls, 1);
+    EXPECT_EQ(txn_kv->ctrl.fail_next_gets, 0);
+    txn_kv->ctrl.page_limit = 0;
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tablet_id), 0);
+
+    // Case 2: non-positive recycle_rowsets_range_chunk_size_bytes falls back to single range
+    for (int i = 0; i < 2; ++i) {
+        auto rs = create_rowset(std::string(res_id), tablet_id, 10001, 1, schema);
+        ASSERT_EQ(create_recycle_rowset(txn_kv.get(), accessor.get(), rs, RecycleRowsetPB::COMPACT,
+                                        true),
+                  0);
+    }
+    txn_kv->ctrl.split_err = TxnErrorCode::TXN_OK;
+    txn_kv->ctrl.page_limit = 1;
+    config::recycle_rowsets_range_chunk_size_bytes = 0;
+
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    EXPECT_EQ(txn_kv->ctrl.split_calls, 2);
+    EXPECT_EQ(txn_kv->ctrl.last_chunk_size, 0);
+    txn_kv->ctrl.page_limit = 0;
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tablet_id), 0);
+    config::recycle_rowsets_range_chunk_size_bytes = old_chunk_size;
+
+    // Case 3: stopped() mid-scan -> returns -1 and leaves remaining rowsets for next round
+    for (int i = 0; i < 2; ++i) {
+        auto rs = create_rowset(std::string(res_id), tablet_id, 10001, 1, schema);
+        ASSERT_EQ(create_recycle_rowset(txn_kv.get(), accessor.get(), rs, RecycleRowsetPB::COMPACT,
+                                        true),
+                  0);
+    }
+    txn_kv->ctrl.split_err = TxnErrorCode::TXN_OK;
+    txn_kv->ctrl.page_limit = 1;
+    txn_kv->ctrl.on_page_scanned = [&](size_t) { recycler.stop(); };
+
+    EXPECT_EQ(recycler.recycle_rowsets(), -1);
+    txn_kv->ctrl.page_limit = 0;
+    txn_kv->ctrl.on_page_scanned = nullptr;
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tablet_id), 1);
+}
+
+TEST(RecyclerTest, scan_and_recycle_by_ranges_loop_done_lifetime) {
+    auto txn_kv = std::make_shared<TestRangeSplitTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view res_id = "scan_by_ranges_loop_done_lifetime";
+    auto instance = create_recycler_test_instance(std::string(res_id));
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+
+    const std::string prefix = "scan_by_ranges_lifetime_test_prefix_";
+    const std::string begin = prefix + "0000";
+    const std::string end = prefix + "9999";
+    std::map<std::string, std::string> expected;
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        for (int i = 0; i < 6; ++i) {
+            std::string k = fmt::format("{}{:04d}", prefix, i);
+            std::string v = fmt::format("heap_allocated_value_payload_for_asan_check_{:04d}", i);
+            txn->put(k, v);
+            expected.emplace(std::move(k), std::move(v));
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    txn_kv->ctrl.target_begin = begin;
+    txn_kv->ctrl.target_end = end;
+    txn_kv->ctrl.page_limit = 2;
+
+    std::vector<std::pair<std::string_view, std::string_view>> page_views;
+    std::map<std::string, std::string> seen;
+    int ret = recycler.scan_and_recycle_by_ranges(
+            begin, end, 150,
+            [&](std::string_view k, std::string_view v) {
+                page_views.emplace_back(k, v);
+                return 0;
+            },
+            [&]() {
+                for (const auto& [k, v] : page_views) {
+                    seen.emplace(std::string(k), std::string(v));
+                }
+                page_views.clear();
+                return 0;
+            });
+
+    ASSERT_EQ(ret, 0);
+    EXPECT_EQ(seen, expected);
+}
+
+TEST(RecyclerTest, recycle_rowsets_fallback_to_sequential) {
+    auto old_retention = config::retention_seconds;
+    auto old_by_range = config::enable_recycle_rowsets_by_range;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = old_retention;
+        config::enable_recycle_rowsets_by_range = old_by_range;
+    };
+
+    config::retention_seconds = 0;
+    config::enable_recycle_rowsets_by_range = false;
+
+    auto txn_kv = std::make_shared<TestRangeSplitTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    constexpr std::string_view res_id = "recycle_rowsets_seq_fallback";
+    auto instance = create_recycler_test_instance(std::string(res_id));
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+
+    doris::TabletSchemaCloudPB schema;
+    schema.set_schema_version(1);
+    constexpr int64_t tablet_id = 10002;
+    for (int i = 0; i < 5; ++i) {
+        auto rs = create_rowset(std::string(res_id), tablet_id, 10001, 1, schema);
+        ASSERT_EQ(create_recycle_rowset(txn_kv.get(), accessor.get(), rs, RecycleRowsetPB::COMPACT,
+                                        true),
+                  0);
+    }
+
+    ASSERT_EQ(recycler.recycle_rowsets(), 0);
+    EXPECT_EQ(txn_kv->ctrl.split_calls, 0);
+    EXPECT_EQ(count_recycle_rowsets(txn_kv.get(), tablet_id), 0);
+}
+
+TEST(RecyclerTest, DISABLED_recycle_rowsets_by_range_perf) {
+    auto old_retention = config::retention_seconds;
+    auto old_pool_size = config::instance_recycler_worker_pool_size;
+    auto old_by_range = config::enable_recycle_rowsets_by_range;
+    auto old_chunk_size = config::recycle_rowsets_range_chunk_size_bytes;
+    auto old_mark = config::enable_mark_delete_rowset_before_recycle;
+    auto old_abort = config::enable_abort_txn_and_job_for_delete_rowset_before_recycle;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = old_retention;
+        config::instance_recycler_worker_pool_size = old_pool_size;
+        config::enable_recycle_rowsets_by_range = old_by_range;
+        config::recycle_rowsets_range_chunk_size_bytes = old_chunk_size;
+        config::enable_mark_delete_rowset_before_recycle = old_mark;
+        config::enable_abort_txn_and_job_for_delete_rowset_before_recycle = old_abort;
+    };
+
+    constexpr int64_t kNumRanges = 50;
+    constexpr int64_t kTabletsPerPartition = 5;
+    constexpr int64_t kNumPartitions = kNumRanges;
+    constexpr int64_t kNumTablets = kNumPartitions * kTabletsPerPartition;
+    constexpr int64_t kRowsetsPerTablet = 200;
+    constexpr int64_t kRowsetsPerRange = kTabletsPerPartition * kRowsetsPerTablet;
+    constexpr int64_t kTotalRowsets = kNumRanges * kRowsetsPerRange;
+    constexpr int kPageLimit = 50;
+    constexpr int32_t kWorkerPoolSize = 10;
+    constexpr double kPartitionQpsLimit = 1000.0;
+    constexpr double kPartitionMaxBurst = 20.0;
+    constexpr int kRetrySleepMs = 5;
+    constexpr int kInvertedIndexCount = 10;
+    constexpr int64_t kSeedCommitBatch = 1000;
+    constexpr int64_t kBaseTabletId = 100000;
+    constexpr int64_t kTableId = 40001;
+    constexpr int64_t kPartitionId = 30001;
+    constexpr int64_t kIndexIdNoIdx = 20001;
+    constexpr int64_t kIndexIdWithIdx = 20002;
+    constexpr int32_t kSchemaVersion = 1;
+    constexpr uint64_t kShuffleSeed = 20261217ULL;
+
+    config::retention_seconds = 0;
+    config::instance_recycler_worker_pool_size = kWorkerPoolSize;
+    config::enable_mark_delete_rowset_before_recycle = false;
+    config::enable_abort_txn_and_job_for_delete_rowset_before_recycle = false;
+
+    // Deterministically select half of the tablets so both runs see the exact same object skew.
+    std::vector<int64_t> tablet_order(kNumTablets);
+    std::iota(tablet_order.begin(), tablet_order.end(), 0);
+    std::mt19937_64 rng(kShuffleSeed);
+    std::shuffle(tablet_order.begin(), tablet_order.end(), rng);
+    std::vector<bool> tablet_has_inverted_index(kNumTablets, false);
+    for (int64_t i = 0; i < kNumTablets / 2; ++i) {
+        tablet_has_inverted_index[tablet_order[i]] = true;
+    }
+
+    const size_t expected_dat_files = static_cast<size_t>(kTotalRowsets);
+    const size_t expected_idx_files =
+            static_cast<size_t>((kNumTablets / 2) * kRowsetsPerTablet * kInvertedIndexCount);
+    const size_t expected_total_objects = expected_dat_files + expected_idx_files;
+
+    struct PerfRunResult {
+        double elapsed_sec = 0.0;
+        size_t deleted_objects = 0;
+        size_t deleted_dat_files = 0;
+        size_t deleted_idx_files = 0;
+        size_t delete_files_calls = 0;
+        size_t pages_scanned = 0;
+        size_t throttled_retries = 0;
+        size_t concurrent_partition_hits = 0;
+        int split_calls = 0;
+    };
+
+    auto run_once = [&](bool enable_by_range, PerfRunResult* out) {
+        config::enable_recycle_rowsets_by_range = enable_by_range;
+
+        auto txn_kv = std::make_shared<TestRangeSplitTxnKv>();
+        ASSERT_EQ(txn_kv->init(), 0);
+
+        const std::string res_id =
+                enable_by_range ? "recycle_rowsets_perf_by_range" : "recycle_rowsets_perf_seq";
+        auto instance = create_recycler_test_instance(res_id);
+        InstanceRecycler recycler(txn_kv, instance, thread_group,
+                                  std::make_shared<TxnLazyCommitter>(txn_kv));
+        auto accessor = std::make_shared<PartitionRateLimitedAccessor>(
+                "mock://" + res_id, kBaseTabletId, kTabletsPerPartition,
+                static_cast<size_t>(kNumPartitions), kPartitionQpsLimit, kPartitionMaxBurst,
+                kRetrySleepMs);
+        recycler.TEST_add_accessor(res_id, accessor);
+        ASSERT_EQ(recycler.init(), 0);
+
+        // Seed detached schemas (0 vs 10 V1 inverted indexes) and non-MoW tablet metas so
+        // KV size stays uniform across ranges and delete_rowset_data hits partition_mow_cache.
+        {
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+
+            doris::TabletSchemaCloudPB schema_no_idx;
+            schema_no_idx.set_schema_version(kSchemaVersion);
+            schema_no_idx.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
+            std::string schema_key_no_idx;
+            meta_schema_key({instance_id, kIndexIdNoIdx, kSchemaVersion}, &schema_key_no_idx);
+            txn->put(schema_key_no_idx, schema_no_idx.SerializeAsString());
+
+            doris::TabletSchemaCloudPB schema_with_idx;
+            schema_with_idx.set_schema_version(kSchemaVersion);
+            schema_with_idx.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V1);
+            for (int idx = 1; idx <= kInvertedIndexCount; ++idx) {
+                auto* index = schema_with_idx.add_index();
+                index->set_index_id(idx);
+                index->set_index_type(IndexType::INVERTED);
+            }
+            std::string schema_key_with_idx;
+            meta_schema_key({instance_id, kIndexIdWithIdx, kSchemaVersion}, &schema_key_with_idx);
+            txn->put(schema_key_with_idx, schema_with_idx.SerializeAsString());
+
+            for (int64_t t = 0; t < kNumTablets; ++t) {
+                int64_t tablet_id = kBaseTabletId + t;
+                int64_t index_id = tablet_has_inverted_index[t] ? kIndexIdWithIdx : kIndexIdNoIdx;
+
+                TabletIndexPB tablet_idx;
+                tablet_idx.set_db_id(db_id);
+                tablet_idx.set_table_id(kTableId);
+                tablet_idx.set_index_id(index_id);
+                tablet_idx.set_partition_id(kPartitionId);
+                tablet_idx.set_tablet_id(tablet_id);
+                txn->put(meta_tablet_idx_key({instance_id, tablet_id}),
+                         tablet_idx.SerializeAsString());
+
+                doris::TabletMetaCloudPB tablet_meta;
+                tablet_meta.set_table_id(kTableId);
+                tablet_meta.set_index_id(index_id);
+                tablet_meta.set_partition_id(kPartitionId);
+                tablet_meta.set_tablet_id(tablet_id);
+                tablet_meta.set_enable_unique_key_merge_on_write(false);
+                txn->put(
+                        meta_tablet_key({instance_id, kTableId, index_id, kPartitionId, tablet_id}),
+                        tablet_meta.SerializeAsString());
+            }
+            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        }
+
+        // Seed 50,000 recycle rowset KVs in batched transactions.
+        int64_t now = ::time(nullptr);
+        int64_t sample_kv_bytes = 0;
+        int64_t seeded = 0;
+        std::unique_ptr<Transaction> txn;
+        for (int64_t t = 0; t < kNumTablets; ++t) {
+            int64_t tablet_id = kBaseTabletId + t;
+            int64_t index_id = tablet_has_inverted_index[t] ? kIndexIdWithIdx : kIndexIdNoIdx;
+            for (int64_t seq = 0; seq < kRowsetsPerTablet; ++seq) {
+                if (seeded % kSeedCommitBatch == 0) {
+                    if (txn) {
+                        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+                    }
+                    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+                }
+
+                // Avoid '_' in rowset_id because delete_rowset_data parses up to the first '_'.
+                std::string rowset_id = fmt::format("rs{:06d}{:06d}", tablet_id, seq);
+                doris::RowsetMetaCloudPB rs;
+                rs.set_rowset_id(0);
+                rs.set_rowset_id_v2(rowset_id);
+                rs.set_tablet_id(tablet_id);
+                rs.set_index_id(index_id);
+                rs.set_partition_id(kPartitionId);
+                rs.set_schema_version(kSchemaVersion);
+                rs.set_resource_id(res_id);
+                rs.set_num_segments(1);
+                rs.set_start_version(2);
+                rs.set_end_version(2);
+                rs.set_creation_time(now - 2000);
+
+                RecycleRowsetPB pb;
+                pb.set_creation_time(now - 2000);
+                pb.set_expiration(now - 2000);
+                pb.set_type(RecycleRowsetPB::COMPACT);
+                pb.mutable_rowset_meta()->CopyFrom(rs);
+
+                std::string key;
+                recycle_rowset_key({instance_id, tablet_id, rowset_id}, &key);
+                std::string val = pb.SerializeAsString();
+                auto kv_bytes = static_cast<int64_t>(key.size() + val.size());
+                if (sample_kv_bytes == 0) {
+                    sample_kv_bytes = kv_bytes;
+                }
+                ASSERT_EQ(kv_bytes, sample_kv_bytes);
+
+                txn->put(key, val);
+                ++seeded;
+            }
+        }
+        if (txn) {
+            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        }
+        ASSERT_EQ(seeded, kTotalRowsets);
+
+        std::string k0;
+        std::string k_end;
+        recycle_rowset_key({instance_id, 0, ""}, &k0);
+        recycle_rowset_key({instance_id, INT64_MAX, ""}, &k_end);
+
+        txn_kv->ctrl.target_begin = k0;
+        txn_kv->ctrl.target_end = k_end;
+        txn_kv->ctrl.page_limit = kPageLimit;
+        config::recycle_rowsets_range_chunk_size_bytes = sample_kv_bytes * kRowsetsPerRange;
+
+        if (enable_by_range) {
+            // Confirm MemTxnKv::get_range_split_points yields exact kNumRanges chunks.
+            std::vector<std::string> split_points;
+            std::unique_ptr<Transaction> check_txn;
+            ASSERT_EQ(txn_kv->create_txn(&check_txn), TxnErrorCode::TXN_OK);
+            ASSERT_EQ(check_txn->get_range_split_points(
+                              k0, k_end, config::recycle_rowsets_range_chunk_size_bytes,
+                              &split_points),
+                      TxnErrorCode::TXN_OK);
+            ASSERT_EQ(split_points.size(), static_cast<size_t>(kNumRanges + 1));
+            txn_kv->ctrl.split_calls = 0;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        ASSERT_EQ(recycler.recycle_rowsets(), 0);
+        auto t1 = std::chrono::steady_clock::now();
+
+        out->elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+        out->deleted_objects = accessor->deleted_objects();
+        out->deleted_dat_files = accessor->deleted_dat_files();
+        out->deleted_idx_files = accessor->deleted_idx_files();
+        out->delete_files_calls = accessor->delete_files_calls();
+        out->pages_scanned = txn_kv->ctrl.scans.size();
+        out->throttled_retries = accessor->throttled_retries();
+        out->concurrent_partition_hits = accessor->concurrent_partition_hits();
+        out->split_calls = txn_kv->ctrl.split_calls;
+
+        // Verify all recycle rowset KVs and expected objects were recycled cleanly.
+        txn_kv->ctrl.page_limit = 0;
+        std::unique_ptr<Transaction> verify_txn;
+        ASSERT_EQ(txn_kv->create_txn(&verify_txn), TxnErrorCode::TXN_OK);
+        std::unique_ptr<RangeGetIterator> it;
+        ASSERT_EQ(verify_txn->get(k0, k_end, &it), TxnErrorCode::TXN_OK);
+        EXPECT_FALSE(it->has_next());
+
+        EXPECT_EQ(out->split_calls, enable_by_range ? 1 : 0);
+        EXPECT_EQ(out->pages_scanned, static_cast<size_t>(kTotalRowsets / kPageLimit));
+        EXPECT_EQ(out->delete_files_calls, static_cast<size_t>(kTotalRowsets / kPageLimit));
+        EXPECT_EQ(out->deleted_dat_files, expected_dat_files);
+        EXPECT_EQ(out->deleted_idx_files, expected_idx_files);
+        EXPECT_EQ(out->deleted_objects, expected_total_objects);
+
+        std::cout << fmt::format(
+                             "[enable_recycle_rowsets_by_range={:<5}] elapsed={:.2f}s, "
+                             "obj_qps={:.1f}/s, rowset_qps={:.1f}/s, pages={}, "
+                             "throttled_retries={}, concurrent_partition_hits={}\n",
+                             enable_by_range, out->elapsed_sec,
+                             out->deleted_objects / out->elapsed_sec,
+                             kTotalRowsets / out->elapsed_sec, out->pages_scanned,
+                             out->throttled_retries, out->concurrent_partition_hits)
+                  << std::flush;
+    };
+
+    std::cout << fmt::format(
+                         "\n=== recycle_rowsets_by_range perf ===\n"
+                         "ranges={} tablets={} ({} tablets/partition, {} partitions)\n"
+                         "rowsets={} ({}/range, page_limit={}), worker_pool={}, "
+                         "partition_qps_limit={}\n"
+                         "half tablets ({}) with {} v1 inverted indexes -> total objects={} "
+                         "(.dat={}, .idx={})\n",
+                         kNumRanges, kNumTablets, kTabletsPerPartition, kNumPartitions,
+                         kTotalRowsets, kRowsetsPerRange, kPageLimit, kWorkerPoolSize,
+                         static_cast<int>(kPartitionQpsLimit), kNumTablets / 2, kInvertedIndexCount,
+                         expected_total_objects, expected_dat_files, expected_idx_files)
+              << std::flush;
+
+    PerfRunResult seq_res;
+    ASSERT_NO_FATAL_FAILURE(run_once(false, &seq_res));
+
+    PerfRunResult by_range_res;
+    ASSERT_NO_FATAL_FAILURE(run_once(true, &by_range_res));
+
+    double speedup = seq_res.elapsed_sec / by_range_res.elapsed_sec;
+    std::cout << fmt::format("speedup={:.2f}x\n", speedup) << std::flush;
+
+    EXPECT_LT(by_range_res.concurrent_partition_hits, seq_res.concurrent_partition_hits);
+    EXPECT_LT(by_range_res.elapsed_sec, seq_res.elapsed_sec * 0.4);
 }
 
 TEST(RecyclerTest, recycle_tmp_rowsets) {

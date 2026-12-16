@@ -24,6 +24,7 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1805,4 +1806,49 @@ TEST(TxnKvTest, WatchKey) {
     }
 
     std::cout << "WatchKey test completed successfully" << std::endl;
+}
+
+TEST(TxnKvTest, GetRangeSplitPointsTest) {
+    std::unique_ptr<Transaction> txn;
+    const std::string prefix = "txn_kv_split_points_ut_";
+    const std::string begin = prefix + "0000";
+    const std::string end = prefix + "9999";
+
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->remove(begin, end);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    // Invalid arguments
+    std::vector<std::string> split_points;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(txn->get_range_split_points(begin, end, 0, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT);
+    EXPECT_EQ(txn->get_range_split_points(end, begin, 1024, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT);
+
+    // Empty range returns sorted boundaries covering [begin, end)
+    ASSERT_EQ(txn->get_range_split_points(begin, end, 1024, &split_points), TxnErrorCode::TXN_OK);
+    ASSERT_GE(split_points.size(), 2);
+    EXPECT_EQ(split_points.front(), begin);
+    EXPECT_EQ(split_points.back(), end);
+    EXPECT_TRUE(std::is_sorted(split_points.begin(), split_points.end()));
+
+    // Populated range
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    for (int i = 0; i < 30; ++i) {
+        txn->put(fmt::format("{}{:04d}", prefix, i), std::string(128, 'x'));
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(txn->get_range_split_points(begin, end, 512, &split_points), TxnErrorCode::TXN_OK);
+    ASSERT_GE(split_points.size(), 2);
+    EXPECT_EQ(split_points.front(), begin);
+    EXPECT_EQ(split_points.back(), end);
+    EXPECT_TRUE(std::is_sorted(split_points.begin(), split_points.end()));
+
+    // Clean up
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->remove(begin, end);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 }

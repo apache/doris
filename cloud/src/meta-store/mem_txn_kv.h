@@ -59,6 +59,9 @@ public:
     TxnErrorCode get_kv(const std::string& begin, const std::string& end, int64_t version,
                         const RangeGetOptions& opts, bool* more,
                         std::vector<std::pair<std::string, std::string>>* kv_list);
+    TxnErrorCode get_range_split_points(const std::string& begin, const std::string& end,
+                                        int64_t version, int64_t chunk_size,
+                                        std::vector<std::string>* split_points);
 
     size_t total_kvs() const {
         std::lock_guard<std::mutex> l(lock_);
@@ -244,6 +247,10 @@ public:
     TxnErrorCode batch_scan(std::vector<std::optional<std::pair<std::string, std::string>>>* res,
                             const std::vector<std::pair<std::string, std::string>>& ranges,
                             const BatchGetOptions& opts = BatchGetOptions()) override;
+
+    TxnErrorCode get_range_split_points(std::string_view begin, std::string_view end,
+                                        int64_t chunk_size,
+                                        std::vector<std::string>* split_points) override;
 
     size_t approximate_bytes(bool = false) const override { return approximate_bytes_; }
 
