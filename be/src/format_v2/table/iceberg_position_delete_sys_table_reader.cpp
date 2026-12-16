@@ -36,7 +36,7 @@
 #include "format/table/iceberg_delete_file_reader_helper.h"
 #include "format/table/parquet_utils.h"
 #include "format_v2/parquet/parquet_profile.h"
-#include "format_v2/table/iceberg_reader.h"
+#include "format_v2/table/iceberg_initial_default.h"
 #include "format_v2/table/iceberg_schema_utils.h"
 #include "io/file_factory.h"
 #include "runtime/descriptors.h"

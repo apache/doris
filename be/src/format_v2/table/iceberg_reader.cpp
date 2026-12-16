@@ -18,15 +18,10 @@
 #include "format_v2/table/iceberg_reader.h"
 
 #include <gen_cpp/Exprs_types.h>
-#include <rapidjson/document.h>
-#include <rapidjson/stringbuffer.h>
-#include <rapidjson/writer.h>
 
 #include <algorithm>
-#include <deque>
 #include <memory>
 #include <sstream>
-#include <string_view>
 #include <utility>
 
 #include "common/cast_set.h"
@@ -51,7 +46,6 @@
 #include "exprs/vslot_ref.h"
 #include "format/format_common.h"
 #include "format/table/deletion_vector_reader.h"
-#include "format/table/iceberg_default_value.h"
 #include "format_v2/avro/avro_reader.h"
 #include "format_v2/expr/equality_delete_predicate.h"
 #include "format_v2/expr/evolution_cast.h"
@@ -60,11 +54,11 @@
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/parquet/reader/column_reader.h"
 #include "format_v2/schema_projection.h"
+#include "format_v2/table/iceberg_initial_default.h"
 #include "format_v2/table/schema_history_util.h"
 #include "io/file_factory.h"
 #include "util/debug_points.h"
 #include "util/string_util.h"
-#include "util/url_coding.h"
 
 namespace doris::format::iceberg {
 
@@ -471,429 +465,6 @@ static bool is_projected_iceberg_metadata(const format::ColumnDefinition& column
            iequal(column.name, BeConsts::ICEBERG_ROW_POSITION_COL);
 }
 
-static int iceberg_hex_value(char value) {
-    if (value >= '0' && value <= '9') {
-        return value - '0';
-    }
-    if (value >= 'a' && value <= 'f') {
-        return value - 'a' + 10;
-    }
-    if (value >= 'A' && value <= 'F') {
-        return value - 'A' + 10;
-    }
-    return -1;
-}
-
-static Status decode_iceberg_hex(std::string_view encoded, std::string* decoded) {
-    DORIS_CHECK(decoded != nullptr);
-    if ((encoded.size() & 1U) != 0) {
-        return Status::InvalidArgument("Invalid odd-length Iceberg binary default");
-    }
-    decoded->resize(encoded.size() / 2);
-    for (size_t index = 0; index < encoded.size(); index += 2) {
-        const int high = iceberg_hex_value(encoded[index]);
-        const int low = iceberg_hex_value(encoded[index + 1]);
-        if (high < 0 || low < 0) {
-            return Status::InvalidArgument("Invalid hexadecimal Iceberg binary default");
-        }
-        (*decoded)[index / 2] = static_cast<char>((high << 4) | low);
-    }
-    return Status::OK();
-}
-
-static Status decode_iceberg_json_binary(std::string_view encoded, std::string* decoded) {
-    DORIS_CHECK(decoded != nullptr);
-    const bool is_uuid = encoded.size() == 36 && encoded[8] == '-' && encoded[13] == '-' &&
-                         encoded[18] == '-' && encoded[23] == '-';
-    if (!is_uuid) {
-        return decode_iceberg_hex(encoded, decoded);
-    }
-
-    std::string uuid_hex;
-    uuid_hex.reserve(32);
-    for (size_t index = 0; index < encoded.size(); ++index) {
-        if (index != 8 && index != 13 && index != 18 && index != 23) {
-            uuid_hex.push_back(encoded[index]);
-        }
-    }
-    return decode_iceberg_hex(uuid_hex, decoded);
-}
-
-static std::string iceberg_json_scalar_text(const rapidjson::Value& value) {
-    if (value.IsString()) {
-        return {value.GetString(), value.GetStringLength()};
-    }
-    rapidjson::StringBuffer buffer;
-    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-    value.Accept(writer);
-    return {buffer.GetString(), buffer.GetSize()};
-}
-
-static void normalize_iceberg_json_timestamp(PrimitiveType primitive_type, std::string* value) {
-    if (primitive_type != TYPE_DATETIME && primitive_type != TYPE_DATETIMEV2 &&
-        primitive_type != TYPE_TIMESTAMPTZ && primitive_type != TYPE_TIMESTAMP_NS) {
-        return;
-    }
-    if (const size_t separator = value->find('T'); separator != std::string::npos) {
-        (*value)[separator] = ' ';
-    }
-    if (primitive_type == TYPE_TIMESTAMPTZ) {
-        return;
-    }
-    if (value->ends_with('Z')) {
-        value->pop_back();
-        return;
-    }
-    const size_t time_start = value->find(' ');
-    if (time_start == std::string::npos) {
-        return;
-    }
-    const size_t offset = value->find_first_of("+-", time_start + 1);
-    if (offset != std::string::npos) {
-        value->erase(offset);
-    }
-}
-
-static Status build_v2_null_default(const format::ColumnDefinition& field,
-                                    const DataTypePtr& data_type, Field* result) {
-    DORIS_CHECK(data_type != nullptr);
-    DORIS_CHECK(result != nullptr);
-    if (field.is_optional.has_value() && !*field.is_optional) {
-        return Status::InvalidArgument("Required Iceberg field '{}' has a null default",
-                                       field.name);
-    }
-    if (!data_type->is_nullable()) {
-        return Status::InternalError(
-                "Optional Iceberg field '{}' has a null default, but its Doris type '{}' is not "
-                "nullable",
-                field.name, data_type->get_name());
-    }
-    *result = Field();
-    return Status::OK();
-}
-
-static const format::ColumnDefinition* find_v2_struct_child(const format::ColumnDefinition& field,
-                                                            const std::string& name) {
-    const auto exact_child = std::ranges::find_if(
-            field.children, [&](const auto& candidate) { return iequal(candidate.name, name); });
-    if (exact_child != field.children.end()) {
-        return &*exact_child;
-    }
-    const auto aliased_child = std::ranges::find_if(field.children, [&](const auto& candidate) {
-        return std::ranges::any_of(candidate.name_mapping,
-                                   [&](const auto& alias) { return iequal(alias, name); });
-    });
-    return aliased_child == field.children.end() ? nullptr : &*aliased_child;
-}
-
-static Status build_v2_initial_default_field(const format::ColumnDefinition& field,
-                                             const DataTypePtr& data_type,
-                                             std::deque<std::string>* binary_storage,
-                                             Field* result);
-
-static Status build_v2_json_default_field(const format::ColumnDefinition& field,
-                                          const DataTypePtr& data_type,
-                                          const rapidjson::Value& json_value,
-                                          std::deque<std::string>* binary_storage, Field* result);
-
-static Status build_v2_json_struct_default(const format::ColumnDefinition& field,
-                                           const DataTypePtr& value_type,
-                                           const rapidjson::Value& json_value,
-                                           std::deque<std::string>* binary_storage, Field* result) {
-    if (!json_value.IsObject()) {
-        return Status::InvalidArgument("Invalid Iceberg struct default for field '{}'", field.name);
-    }
-
-    const auto& struct_type = assert_cast<const DataTypeStruct&>(*value_type);
-    Struct struct_value;
-    struct_value.reserve(struct_type.get_elements().size());
-    for (size_t index = 0; index < struct_type.get_elements().size(); ++index) {
-        const auto* child = find_v2_struct_child(field, struct_type.get_element_name(index));
-        if (child == nullptr || !child->has_identifier_field_id()) {
-            return Status::InvalidArgument(
-                    "Iceberg struct default for field '{}' has incomplete child metadata",
-                    field.name);
-        }
-
-        const std::string child_id = std::to_string(child->get_identifier_field_id());
-        const auto member = json_value.FindMember(child_id.c_str());
-        Field child_value;
-        if (member == json_value.MemberEnd()) {
-            RETURN_IF_ERROR(build_v2_initial_default_field(*child, struct_type.get_element(index),
-                                                           binary_storage, &child_value));
-        } else {
-            RETURN_IF_ERROR(build_v2_json_default_field(*child, struct_type.get_element(index),
-                                                        member->value, binary_storage,
-                                                        &child_value));
-        }
-        struct_value.push_back(std::move(child_value));
-    }
-    *result = Field::create_field<TYPE_STRUCT>(std::move(struct_value));
-    return Status::OK();
-}
-
-// The child ColumnDefinition, recursively transported from the item TField, describes the element
-// schema and its field-level default metadata. It cannot represent a particular list literal's
-// length or per-position values, so the parent initial-default keeps those values in Iceberg's
-// single-value JSON array.
-static Status build_v2_json_array_default(const format::ColumnDefinition& field,
-                                          const DataTypePtr& value_type,
-                                          const rapidjson::Value& json_value,
-                                          std::deque<std::string>* binary_storage, Field* result) {
-    if (!json_value.IsArray() || field.children.size() != 1) {
-        return Status::InvalidArgument("Invalid Iceberg list default for field '{}'", field.name);
-    }
-
-    const auto& array_type = assert_cast<const DataTypeArray&>(*value_type);
-    Array array_value;
-    array_value.reserve(json_value.Size());
-    for (const auto& json_element : json_value.GetArray()) {
-        Field element_value;
-        RETURN_IF_ERROR(build_v2_json_default_field(field.children.front(),
-                                                    array_type.get_nested_type(), json_element,
-                                                    binary_storage, &element_value));
-        array_value.push_back(std::move(element_value));
-    }
-    *result = Field::create_field<TYPE_ARRAY>(std::move(array_value));
-    return Status::OK();
-}
-
-// The child ColumnDefinitions, recursively transported from the key/value TFields, describe entry
-// schemas and field-level default metadata. They cannot represent the number, order, or concrete
-// values of map entries, so the parent initial-default keeps the entries in Iceberg's single-value
-// JSON key/value arrays.
-static Status build_v2_json_map_default(const format::ColumnDefinition& field,
-                                        const DataTypePtr& value_type,
-                                        const rapidjson::Value& json_value,
-                                        std::deque<std::string>* binary_storage, Field* result) {
-    if (!json_value.IsObject() || !json_value.HasMember("keys") || !json_value["keys"].IsArray() ||
-        !json_value.HasMember("values") || !json_value["values"].IsArray() ||
-        field.children.size() != 2) {
-        return Status::InvalidArgument("Invalid Iceberg map default for field '{}'", field.name);
-    }
-    const auto& keys = json_value["keys"];
-    const auto& values = json_value["values"];
-    if (keys.Size() != values.Size()) {
-        return Status::InvalidArgument(
-                "Iceberg map default for field '{}' has {} keys but {} values", field.name,
-                keys.Size(), values.Size());
-    }
-
-    const auto& map_type = assert_cast<const DataTypeMap&>(*value_type);
-    Array key_fields;
-    Array value_fields;
-    key_fields.reserve(keys.Size());
-    value_fields.reserve(values.Size());
-    for (rapidjson::SizeType index = 0; index < keys.Size(); ++index) {
-        Field key_value;
-        Field mapped_value;
-        RETURN_IF_ERROR(build_v2_json_default_field(field.children[0], map_type.get_key_type(),
-                                                    keys[index], binary_storage, &key_value));
-        RETURN_IF_ERROR(build_v2_json_default_field(field.children[1], map_type.get_value_type(),
-                                                    values[index], binary_storage, &mapped_value));
-        key_fields.push_back(std::move(key_value));
-        value_fields.push_back(std::move(mapped_value));
-    }
-    Map map_value;
-    map_value.push_back(Field::create_field<TYPE_ARRAY>(std::move(key_fields)));
-    map_value.push_back(Field::create_field<TYPE_ARRAY>(std::move(value_fields)));
-    *result = Field::create_field<TYPE_MAP>(std::move(map_value));
-    return Status::OK();
-}
-
-static Status build_v2_json_scalar_default(const format::ColumnDefinition& field,
-                                           const DataTypePtr& value_type,
-                                           const rapidjson::Value& json_value,
-                                           std::deque<std::string>* binary_storage, Field* result) {
-    const auto primitive_type = value_type->get_primitive_type();
-    if (primitive_type == TYPE_VARIANT) {
-        return Status::InvalidArgument(
-                "Iceberg VARIANT initial-default for field '{}' must be NULL", field.name);
-    }
-    std::string serialized_value = iceberg_json_scalar_text(json_value);
-    const bool binary_like =
-            field.initial_default_value_is_base64 || primitive_type == TYPE_VARBINARY;
-    if (binary_like) {
-        if (!json_value.IsString()) {
-            return Status::InvalidArgument(
-                    "Iceberg binary default for field '{}' is not a JSON string", field.name);
-        }
-        binary_storage->emplace_back();
-        RETURN_IF_ERROR(decode_iceberg_json_binary(serialized_value, &binary_storage->back()));
-        if (primitive_type == TYPE_VARBINARY) {
-            *result = Field::create_field<TYPE_VARBINARY>(StringView(binary_storage->back()));
-        } else if (is_string_type(primitive_type)) {
-            *result = Field::create_field<TYPE_STRING>(binary_storage->back());
-        } else {
-            return Status::InvalidArgument(
-                    "Iceberg binary default for field '{}' has incompatible Doris type '{}'",
-                    field.name, value_type->get_name());
-        }
-        return Status::OK();
-    }
-
-    if (is_string_type(primitive_type)) {
-        if (!json_value.IsString()) {
-            return Status::InvalidArgument("Iceberg string default for field '{}' is not a string",
-                                           field.name);
-        }
-        *result = Field::create_field<TYPE_STRING>(std::move(serialized_value));
-        return Status::OK();
-    }
-    normalize_iceberg_json_timestamp(primitive_type, &serialized_value);
-    if (doris::iceberg::detail::parse_non_finite_default(primitive_type, serialized_value,
-                                                         result)) {
-        return Status::OK();
-    }
-    RETURN_IF_ERROR(value_type->get_serde()->from_fe_string(serialized_value, *result));
-    return Status::OK();
-}
-
-static Status build_v2_json_default_field(const format::ColumnDefinition& field,
-                                          const DataTypePtr& data_type,
-                                          const rapidjson::Value& json_value,
-                                          std::deque<std::string>* binary_storage, Field* result) {
-    DORIS_CHECK(data_type != nullptr);
-    DORIS_CHECK(binary_storage != nullptr);
-    DORIS_CHECK(result != nullptr);
-    if (json_value.IsNull()) {
-        return build_v2_null_default(field, data_type, result);
-    }
-
-    const auto value_type = remove_nullable(data_type);
-    switch (value_type->get_primitive_type()) {
-    case TYPE_STRUCT:
-        return build_v2_json_struct_default(field, value_type, json_value, binary_storage, result);
-    case TYPE_ARRAY:
-        return build_v2_json_array_default(field, value_type, json_value, binary_storage, result);
-    case TYPE_MAP:
-        return build_v2_json_map_default(field, value_type, json_value, binary_storage, result);
-    default:
-        return build_v2_json_scalar_default(field, value_type, json_value, binary_storage, result);
-    }
-}
-
-static Status build_v2_initial_default_field(const format::ColumnDefinition& field,
-                                             const DataTypePtr& data_type,
-                                             std::deque<std::string>* binary_storage,
-                                             Field* result) {
-    DORIS_CHECK(data_type != nullptr);
-    DORIS_CHECK(binary_storage != nullptr);
-    DORIS_CHECK(result != nullptr);
-    if (!field.initial_default_value.has_value()) {
-        if (field.is_optional.has_value() && !*field.is_optional) {
-            return Status::InvalidArgument(
-                    "Required Iceberg field '{}' is missing from the data file and has no initial "
-                    "default",
-                    field.name);
-        }
-        return build_v2_null_default(field, data_type, result);
-    }
-
-    const auto value_type = remove_nullable(data_type);
-    const auto primitive_type = value_type->get_primitive_type();
-    if (primitive_type == TYPE_VARIANT) {
-        return Status::InvalidArgument(
-                "Iceberg VARIANT initial-default for field '{}' must be NULL", field.name);
-    }
-    if (is_complex_type(primitive_type)) {
-        rapidjson::Document document;
-        document.Parse<rapidjson::kParseFullPrecisionFlag>(field.initial_default_value->data(),
-                                                           field.initial_default_value->size());
-        if (document.HasParseError()) {
-            return Status::InvalidArgument("Invalid Iceberg JSON initial default for field '{}'",
-                                           field.name);
-        }
-        return build_v2_json_default_field(field, data_type, document, binary_storage, result);
-    }
-
-    if (field.initial_default_value_is_base64 || primitive_type == TYPE_VARBINARY) {
-        binary_storage->emplace_back();
-        if (!base64_decode(*field.initial_default_value, &binary_storage->back())) {
-            return Status::InvalidArgument("Invalid Base64 Iceberg initial default for field {}",
-                                           field.name);
-        }
-        if (primitive_type == TYPE_VARBINARY) {
-            *result = Field::create_field<TYPE_VARBINARY>(StringView(binary_storage->back()));
-        } else if (is_string_type(primitive_type)) {
-            *result = Field::create_field<TYPE_STRING>(binary_storage->back());
-        } else {
-            return Status::InvalidArgument(
-                    "Base64 Iceberg initial default has incompatible Doris type {} for field {}",
-                    data_type->get_name(), field.name);
-        }
-        return Status::OK();
-    }
-
-    if (doris::iceberg::detail::parse_non_finite_default(primitive_type,
-                                                         *field.initial_default_value, result)) {
-        return Status::OK();
-    }
-    RETURN_IF_ERROR(value_type->get_serde()->from_fe_string(*field.initial_default_value, *result));
-    return Status::OK();
-}
-
-static Status build_initial_default_literal(const format::ColumnDefinition& table_field,
-                                            VExprSPtr* literal) {
-    DORIS_CHECK(table_field.type != nullptr);
-    DORIS_CHECK(table_field.initial_default_value.has_value());
-    DORIS_CHECK(literal != nullptr);
-
-    std::deque<std::string> binary_storage;
-    Field initial_default;
-    RETURN_IF_ERROR(build_v2_initial_default_field(table_field, table_field.type, &binary_storage,
-                                                   &initial_default));
-    // VLiteral inserts the Field into an owning column before binary_storage is destroyed.
-    *literal = VLiteral::create_shared(table_field.type, initial_default);
-    return Status::OK();
-}
-
-Status prepare_iceberg_initial_default_exprs(format::ColumnDefinition* column) {
-    DORIS_CHECK(column != nullptr);
-    if (column->initial_default_value.has_value()) {
-        VExprSPtr literal;
-        RETURN_IF_ERROR(build_initial_default_literal(*column, &literal));
-        column->default_expr = VExprContext::create_shared(std::move(literal));
-    }
-    for (auto& child : column->children) {
-        RETURN_IF_ERROR(prepare_iceberg_initial_default_exprs(&child));
-    }
-    return Status::OK();
-}
-
-static Status build_missing_equality_delete_key_expr(const format::ColumnDefinition& table_field,
-                                                     const DataTypePtr& delete_key_type,
-                                                     bool require_complete_metadata,
-                                                     VExprSPtr* key_expr) {
-    DORIS_CHECK(delete_key_type != nullptr);
-    DORIS_CHECK(key_expr != nullptr);
-    if (!table_field.initial_default_value.has_value()) {
-        if (require_complete_metadata && !table_field.is_optional.has_value()) {
-            return Status::InvalidArgument(
-                    "Iceberg equality delete field '{}' is missing optionality metadata",
-                    table_field.name);
-        }
-        if (table_field.is_optional.has_value() && !*table_field.is_optional) {
-            return Status::InvalidArgument("Missing required field: {}", table_field.name);
-        }
-        // A newly added optional field without an initial default is logically NULL in older
-        // files. EqualityDeletePredicate treats NULL == NULL as a match.
-        *key_expr = VLiteral::create_shared(make_nullable(delete_key_type), Field());
-        return Status::OK();
-    }
-
-    VExprSPtr literal;
-    RETURN_IF_ERROR(build_initial_default_literal(table_field, &literal));
-    if (table_field.type->equals(*delete_key_type)) {
-        *key_expr = std::move(literal);
-        return Status::OK();
-    }
-    auto cast_expr = EvolutionCast::create_shared(delete_key_type);
-    cast_expr->add_child(literal);
-    *key_expr = std::move(cast_expr);
-    return Status::OK();
-}
-
 static bool find_equality_delete_column_path(const std::vector<format::ColumnDefinition>& fields,
                                              int32_t field_id,
                                              std::vector<const format::ColumnDefinition*>* path) {
@@ -1191,18 +762,6 @@ private:
 
 // The struct element of `parent` that holds `child` on an equality key's path: matched by field id
 // when both carry one, otherwise by name.
-static size_t equality_delete_child_index(const format::ColumnDefinition& parent,
-                                          const format::ColumnDefinition& child) {
-    const auto child_it = std::ranges::find_if(parent.children, [&child](const auto& candidate) {
-        if (candidate.has_identifier_field_id() && child.has_identifier_field_id()) {
-            return candidate.get_identifier_field_id() == child.get_identifier_field_id();
-        }
-        return candidate.name == child.name;
-    });
-    DORIS_CHECK(child_it != parent.children.end());
-    return cast_set<size_t>(child_it - parent.children.begin());
-}
-
 static Status build_nested_equality_delete_key_expr(
         const std::vector<const format::ColumnDefinition*>& path, VExprSPtr root_expr,
         VExprSPtr* key_expr) {
@@ -1227,7 +786,7 @@ static Status build_nested_equality_delete_key_expr(
                     "Iceberg equality delete field {} has non-struct ancestor {}", child->name,
                     parent->name);
         }
-        child_indexes.push_back(equality_delete_child_index(*parent, *child));
+        child_indexes.push_back(struct_child_index(*parent, *child));
         expr_name += "." + child->name;
     }
     if (!child_indexes.empty()) {
@@ -1317,37 +876,6 @@ static const format::LocalColumnIndex& equality_delete_scan_projection(
     }
     DORIS_CHECK(false) << "Missing equality delete root projection " << id.value();
     __builtin_unreachable();
-}
-
-// Whether a missing key's default is NULL. `missing_path` runs from the missing root to the key,
-// and the root's initial default is walked down it with the key expression's child matching. The
-// root having a default is not enough: a missing `payload` defaulting to the struct `{}` takes
-// each child's own default, so payload.k is NULL when `k` has none.
-static Status equality_delete_default_leaf_is_null(
-        const std::vector<const format::ColumnDefinition*>& missing_path, bool* is_null) {
-    DORIS_CHECK(!missing_path.empty());
-    DORIS_CHECK(is_null != nullptr);
-    const auto* root = missing_path.front();
-    DORIS_CHECK(root != nullptr);
-    if (!root->initial_default_value.has_value()) {
-        *is_null = true;
-        return Status::OK();
-    }
-    std::deque<std::string> binary_storage;
-    Field root_default;
-    RETURN_IF_ERROR(
-            build_v2_initial_default_field(*root, root->type, &binary_storage, &root_default));
-    const Field* value = &root_default;
-    for (size_t index = 1; index < missing_path.size() && !value->is_null(); ++index) {
-        DORIS_CHECK(value->get_type() == TYPE_STRUCT);
-        const auto& children = value->get<TYPE_STRUCT>();
-        const size_t child_index =
-                equality_delete_child_index(*missing_path[index - 1], *missing_path[index]);
-        DORIS_CHECK(child_index < children.size());
-        value = &children[child_index];
-    }
-    *is_null = value->is_null();
-    return Status::OK();
 }
 
 static int equality_delete_integer_width(PrimitiveType type) {
@@ -1756,20 +1284,24 @@ std::string IcebergTableReader::debug_string() const {
             equality_filters << ", ";
         }
         const auto& filter = _equality_delete_filters[idx];
-        const auto append_types = [&equality_filters](const std::vector<DataTypePtr>& types) {
-            for (size_t type_idx = 0; type_idx < types.size(); ++type_idx) {
-                if (type_idx > 0) {
+        const auto append_keys = [&filter, &equality_filters](auto get_value) {
+            for (size_t i = 0; i < filter.keys.size(); ++i) {
+                if (i > 0) {
                     equality_filters << ", ";
                 }
-                equality_filters << (types[type_idx] == nullptr ? "null"
-                                                                : types[type_idx]->get_name());
+                equality_filters << get_value(filter.keys[i]);
             }
         };
-        equality_filters << "EqualityDeleteFilter{field_ids="
-                         << join_values_for_debug(filter.field_ids) << ", key_types=[";
-        append_types(filter.key_types);
+        equality_filters << "EqualityDeleteFilter{field_ids=[";
+        append_keys([](const auto& key) { return key.field_id; });
+        equality_filters << "], key_types=[";
+        append_keys([](const auto& key) {
+            return key.table_type ? key.table_type->get_name() : "null";
+        });
         equality_filters << "], delete_key_types=[";
-        append_types(filter.delete_key_types);
+        append_keys([](const auto& key) {
+            return key.delete_type ? key.delete_type->get_name() : "null";
+        });
         equality_filters << "], delete_block_rows=" << filter.delete_block.rows()
                          << ", delete_block_columns=" << filter.delete_block.columns() << "}";
     }
@@ -1985,31 +1517,26 @@ Status IcebergTableReader::_append_row_position_output_column(format::FileScanRe
 }
 
 Status IcebergTableReader::_find_equality_delete_data_field(
-        const EqualityDeleteFilter& filter, size_t key_idx,
-        const std::vector<format::ColumnDefinition>& file_schema,
+        const EqualityDeleteKey& key, const std::vector<format::ColumnDefinition>& file_schema,
         EqualityDeleteColumnPath* const data_path, bool* const complete_path) const {
-    DORIS_CHECK(key_idx < filter.field_ids.size());
-    DORIS_CHECK(key_idx < filter.field_names.size());
     DORIS_CHECK(data_path != nullptr);
     DORIS_CHECK(complete_path != nullptr);
     data_path->clear();
     *complete_path = false;
 
-    auto schema_path =
-            _find_table_column_identity_path_by_field_id(filter.field_ids[key_idx], true);
+    auto schema_path = _find_table_column_identity_path_by_field_id(key.field_id, true);
     std::vector<const format::ColumnDefinition*> table_path;
     if (schema_path.has_value()) {
         for (const auto& field : *schema_path) {
             table_path.push_back(&field);
         }
     } else {
-        static_cast<void>(find_equality_delete_column_path(_projected_columns,
-                                                           filter.field_ids[key_idx], &table_path));
+        static_cast<void>(
+                find_equality_delete_column_path(_projected_columns, key.field_id, &table_path));
     }
     const auto mode = _mapping_mode(file_schema);
     if (table_path.empty() && mode != format::TableColumnMappingMode::BY_NAME) {
-        const int field_id = filter.field_ids[key_idx];
-        *complete_path = find_equality_delete_column_path(file_schema, field_id, data_path);
+        *complete_path = find_equality_delete_column_path(file_schema, key.field_id, data_path);
         return Status::OK();
     }
 
@@ -2019,15 +1546,15 @@ Status IcebergTableReader::_find_equality_delete_data_field(
     std::optional<format::ColumnDefinition> legacy_table_field;
     if (table_path.empty() && !supports_iceberg_scan_semantics_v2(_scan_params)) {
         legacy_table_field.emplace();
-        legacy_table_field->name = filter.field_names[key_idx];
-        legacy_table_field->type = filter.key_types[key_idx];
+        legacy_table_field->name = key.field_name;
+        legacy_table_field->type = key.table_type;
         table_path.push_back(&*legacy_table_field);
     }
     if (table_path.empty()) {
         return Status::InvalidArgument(
                 "Iceberg equality delete field id {} is absent from current and historical table "
                 "schema metadata",
-                filter.field_ids[key_idx]);
+                key.field_id);
     }
     const std::vector<format::ColumnDefinition>* candidates = &file_schema;
     for (size_t index = 0; index < table_path.size(); ++index) {
@@ -2049,7 +1576,7 @@ Status IcebergTableReader::_find_equality_delete_data_field(
             // snapshot's parent has expired. Retry the delete file's original leaf name, but
             // never bypass an explicit authoritative Iceberg mapping.
             format::ColumnDefinition delete_file_field;
-            delete_file_field.name = filter.field_names[key_idx];
+            delete_file_field.name = key.field_name;
             data_field = format::find_column_by_name(delete_file_field, *candidates);
         }
         if (data_field == nullptr) {
@@ -2069,22 +1596,21 @@ Status IcebergTableReader::_apply_equality_delete_data_binary_types(
         if (filter.delete_block.rows() == 0) {
             continue;
         }
-        for (size_t i = 0; i < filter.field_ids.size(); ++i) {
+        for (const auto& key : filter.keys) {
             // A BINARY equality key can be hidden from the projected table columns.
-            if (remove_nullable(filter.key_types[i])->get_primitive_type() != TYPE_VARBINARY) {
+            if (remove_nullable(key.table_type)->get_primitive_type() != TYPE_VARBINARY) {
                 continue;
             }
             EqualityDeleteColumnPath path;
             bool complete = false;
-            RETURN_IF_ERROR(
-                    _find_equality_delete_data_field(filter, i, *file_schema, &path, &complete));
+            RETURN_IF_ERROR(_find_equality_delete_data_field(key, *file_schema, &path, &complete));
             if (!complete) {
                 continue;
             }
             // The delete file's raw-byte type alone cannot identify a table BINARY field.
             // Resolve the declared type again with this data leaf as the file-type fallback.
             const auto field =
-                    _find_table_column_by_field_id(filter.field_ids[i], path.back()->type, true);
+                    _find_table_column_by_field_id(key.field_id, path.back()->type, true);
             if (field.has_value()) {
                 RETURN_IF_ERROR(apply_spatial_binary_key_type(field->type, *file_schema, path));
             }
@@ -2094,13 +1620,10 @@ Status IcebergTableReader::_apply_equality_delete_data_binary_types(
 }
 
 Status IcebergTableReader::_find_equality_delete_table_field(
-        const EqualityDeleteFilter& filter, size_t key_idx,
-        format::ColumnDefinition* table_field) const {
-    DORIS_CHECK(key_idx < filter.field_ids.size());
-    DORIS_CHECK(key_idx < filter.field_names.size());
+        const EqualityDeleteKey& key, format::ColumnDefinition* table_field) const {
     DORIS_CHECK(table_field != nullptr);
-    const int field_id = filter.field_ids[key_idx];
-    auto resolved = _find_table_column_by_field_id(field_id, filter.key_types[key_idx], true);
+    const int field_id = key.field_id;
+    auto resolved = _find_table_column_by_field_id(field_id, key.table_type, true);
     if (!resolved.has_value()) {
         const auto projected_field = std::ranges::find_if(
                 _projected_columns, [field_id](const format::ColumnDefinition& field) {
@@ -2117,8 +1640,8 @@ Status IcebergTableReader::_find_equality_delete_table_field(
     if (!resolved.has_value() && !supports_iceberg_scan_semantics_v2(_scan_params)) {
         resolved = format::ColumnDefinition {
                 .identifier = {},
-                .name = filter.field_names[key_idx],
-                .type = filter.key_types[key_idx],
+                .name = key.field_name,
+                .type = key.table_type,
         };
     }
     if (!resolved.has_value()) {
@@ -2150,7 +1673,7 @@ void IcebergTableReader::_append_equality_delete_row_count_carrier(
         format::FileScanRequest* request) {
     DORIS_CHECK(request != nullptr);
     // Columnar readers establish a filter batch's row count from predicate columns. If all
-    // equality keys are missing, the predicate consists only of NULL literals and the filter block
+    // equality keys are missing, the predicate consists only of literals and the filter block
     // would otherwise have zero rows. Use the virtual row-position column as the carrier instead
     // of an arbitrary physical column. For example, a data file may start with an unsupported
     // TIME_MILLIS leaf while the query projects only a supported `id`; selecting that TIME leaf as
@@ -2161,61 +1684,58 @@ void IcebergTableReader::_append_equality_delete_row_count_carrier(
                              &request->predicate_columns);
 }
 
-Status IcebergTableReader::_resolve_missing_equality_delete_path(
-        const EqualityDeleteFilter& filter, size_t key_idx, size_t existing_depth,
-        std::vector<format::ColumnDefinition>* missing_path) const {
-    auto table_path = _find_table_column_path_by_field_id(filter.field_ids[key_idx],
-                                                          filter.key_types[key_idx], true);
-    if (!table_path.has_value() || existing_depth >= table_path->size()) {
-        format::ColumnDefinition table_field;
-        RETURN_IF_ERROR(_find_equality_delete_table_field(filter, key_idx, &table_field));
-        table_path = std::vector<format::ColumnDefinition> {std::move(table_field)};
+Status IcebergTableReader::EqualityDeleteKeyBinding::build_expr(
+        const std::vector<format::ColumnDefinition>& projected_schema,
+        const format::FileScanRequest& request, VExprSPtr* result) const {
+    if (data_path.empty()) {
+        *result = default_expr;
+        return Status::OK();
     }
-    const size_t missing_index = existing_depth < table_path->size() ? existing_depth : 0;
-    *missing_path = std::move(*table_path);
-    missing_path->erase(missing_path->begin(), missing_path->begin() + missing_index);
+    const auto path = rebind_equality_delete_path(projected_schema, data_path);
+    const auto id = format::LocalColumnId(path.front()->file_local_id());
+    VExprSPtr expr;
+    RETURN_IF_ERROR(
+            build_equality_delete_key_expr(path, request.local_positions.at(id).value(), &expr));
+    if (!default_expr) {
+        *result = cast_equality_delete_key(std::move(expr), comparison_type);
+        return Status::OK();
+    }
+    auto combined = std::make_shared<AncestorNullDefaultExpr>(
+            make_nullable(comparison_type), expr->expr_name() + "." + key.field_name);
+    combined->add_child(expr);
+    combined->add_child(default_expr);
+    *result = std::move(combined);
     return Status::OK();
 }
 
-Status IcebergTableReader::_build_missing_equality_delete_key_expr(
-        const EqualityDeleteFilter& filter, size_t key_idx,
-        const EqualityDeleteColumnPath& data_path,
-        const std::vector<format::ColumnDefinition>& projected_schema,
-        format::FileScanRequest* const request, VExprSPtr* const key_expr,
-        DataTypePtr* const comparison_type) {
-    DORIS_CHECK(request != nullptr);
-    DORIS_CHECK(key_expr != nullptr);
-    DORIS_CHECK(comparison_type != nullptr);
-    std::vector<format::ColumnDefinition> missing_fields;
-    RETURN_IF_ERROR(_resolve_missing_equality_delete_path(filter, key_idx, data_path.size(),
-                                                          &missing_fields));
-    auto& missing_root = missing_fields.front();
-    DORIS_CHECK(missing_root.type != nullptr);
-    VExprSPtr missing_root_expr;
-    RETURN_IF_ERROR(build_missing_equality_delete_key_expr(
-            missing_root, missing_root.type, supports_iceberg_scan_semantics_v2(_scan_params),
-            &missing_root_expr));
-    std::vector<const format::ColumnDefinition*> missing_path;
-    for (const auto& field : missing_fields) {
-        missing_path.push_back(&field);
+void IcebergTableReader::EqualityDeleteKeyBinding::use_null() {
+    data_path.clear();
+    comparison_type = remove_nullable(key.delete_type);
+    default_expr = VLiteral::create_shared(make_nullable(comparison_type), Field {});
+}
+
+Status IcebergTableReader::_resolve_missing_equality_delete_key(
+        EqualityDeleteKeyBinding* binding) const {
+    const auto& key = binding->key;
+    const auto depth = binding->data_path.size();
+    auto path = _find_table_column_path_by_field_id(key.field_id, key.table_type, true);
+    if (!path.has_value() || depth >= path->size()) {
+        format::ColumnDefinition field;
+        RETURN_IF_ERROR(_find_equality_delete_table_field(key, &field));
+        path = std::vector<format::ColumnDefinition> {std::move(field)};
+    } else {
+        path->erase(path->begin(), path->begin() + depth);
     }
-    VExprSPtr default_expr;
-    RETURN_IF_ERROR(build_nested_equality_delete_key_expr(
-            missing_path, std::move(missing_root_expr), &default_expr));
-    const auto* table_leaf = missing_path.back();
-    DORIS_CHECK(table_leaf != nullptr);
-    DORIS_CHECK(table_leaf->type != nullptr);
-    bool default_is_null = false;
-    RETURN_IF_ERROR(equality_delete_default_leaf_is_null(missing_path, &default_is_null));
-    if (default_is_null) {
-        // A NULL default makes the key NULL in this file whatever its table type, so it is
-        // compared in the delete file's type, to which the table type need not convert: a dropped
-        // key whose retained schemas only typed it Iceberg `unknown` arrives as STRING, while its
-        // tombstones are, for example, DATE.
-        *comparison_type = remove_nullable(filter.delete_key_types[key_idx]);
-    } else if (remove_nullable(table_leaf->type)->get_primitive_type() == TYPE_STRING &&
-               remove_nullable(filter.delete_key_types[key_idx])->get_primitive_type() ==
-                       TYPE_TIMESTAMPTZ) {
+    RETURN_IF_ERROR(build_iceberg_missing_key_default(
+            *path, supports_iceberg_scan_semantics_v2(_scan_params), &binding->default_expr));
+    if (!binding->default_expr) {
+        // NULL is independent of the ancestor and can be compared directly in the delete type.
+        binding->use_null();
+        return Status::OK();
+    }
+    const auto& table_leaf = path->back();
+    if (remove_nullable(table_leaf.type)->get_primitive_type() == TYPE_STRING &&
+        remove_nullable(key.delete_type)->get_primitive_type() == TYPE_TIMESTAMPTZ) {
         // An Iceberg timestamptz_ns key behind the STRING placeholder. Its tombstones are read as
         // TIMESTAMPTZ(6), Parquet flooring and ORC rounding the nanoseconds, so no parse of the
         // nanosecond text default compares exactly: the default `1970-01-01 00:00:00.0000001+00:00`
@@ -2225,197 +1745,125 @@ Status IcebergTableReader::_build_missing_equality_delete_key_expr(
                 "Iceberg equality delete field id {} is a timestamptz_ns key that data file {} "
                 "does not store, with a non-NULL initial default; the delete file's values are "
                 "read as {} without their nanoseconds, so the default cannot be compared exactly",
-                filter.field_ids[key_idx], _data_file_path(),
-                remove_nullable(filter.delete_key_types[key_idx])->get_name());
-    } else if (auto placeholder_type = equality_delete_placeholder_default_type(
-                       table_leaf->type, filter.delete_key_types[key_idx]);
+                key.field_id, _data_file_path(), remove_nullable(key.delete_type)->get_name());
+    } else if (auto placeholder_type =
+                       equality_delete_placeholder_default_type(table_leaf.type, key.delete_type);
                placeholder_type != nullptr) {
         // A TIME `payload.k` added with the default `00:00` after the file was written: rows
         // under a NULL `payload` still get a NULL key from AncestorNullDefaultExpr below, the
         // others the parsed midnight, so a 00:00:00 tombstone deletes exactly those.
-        *comparison_type = std::move(placeholder_type);
+        binding->comparison_type = std::move(placeholder_type);
     } else {
         RETURN_IF_ERROR(equality_delete_comparison_type(
-                filter.field_ids[key_idx], filter.delete_key_types[key_idx], table_leaf->type,
-                table_leaf->type, _data_file_path(), comparison_type));
+                key.field_id, key.delete_type, table_leaf.type, table_leaf.type, _data_file_path(),
+                &binding->comparison_type));
     }
-    default_expr = cast_equality_delete_key(std::move(default_expr), *comparison_type);
-    // NULL remains NULL for either parent state, so no ancestor is a value dependency.
-    if (data_path.empty() || default_is_null) {
-        *key_expr = std::move(default_expr);
-        return Status::OK();
-    }
-
-    const auto* root = data_path.front();
-    const auto field_column_id = format::LocalColumnId(root->file_local_id());
-    const auto block_position = request->local_positions.at(field_column_id).value();
-    // All key/output demands have already merged. A nested ancestor can move from child 1 to 0
-    // when its unread sibling is pruned, just like a physically stored equality key.
-    const auto ancestor_path = rebind_equality_delete_path(projected_schema, data_path);
-    VExprSPtr ancestor_expr;
-    RETURN_IF_ERROR(build_equality_delete_key_expr(ancestor_path, block_position, &ancestor_expr));
-    auto combined_expr = std::make_shared<AncestorNullDefaultExpr>(
-            make_nullable(*comparison_type), ancestor_expr->expr_name() + "." + table_leaf->name);
-    combined_expr->add_child(ancestor_expr);
-    combined_expr->add_child(default_expr);
-    *key_expr = std::move(combined_expr);
+    binding->default_expr =
+            cast_equality_delete_key(std::move(binding->default_expr), binding->comparison_type);
     return Status::OK();
 }
 
-Status IcebergTableReader::_append_equality_delete_column(const EqualityDeleteFilter& filter,
-                                                          size_t idx,
-                                                          format::FileScanRequest* request,
-                                                          const format::ColumnDefinition** root) {
-    *root = nullptr;
-    if (filter.key_types[idx]->is_null_literal()) {
+Status IcebergTableReader::_resolve_equality_delete_key(format::FileScanRequest* request,
+                                                        EqualityDeleteKeyBinding* binding) {
+    const auto& key = binding->key;
+    if (key.table_type->is_null_literal()) {
+        // An Iceberg UNKNOWN key is NULL even if the file still stores the same field ID.
+        binding->use_null();
         return Status::OK();
     }
-    EqualityDeleteColumnPath path;
+    auto& path = binding->data_path;
     bool complete = false;
-    RETURN_IF_ERROR(_find_equality_delete_data_field(filter, idx, _data_reader.file_schema, &path,
-                                                     &complete));
-    if (path.empty()) {
-        return Status::OK();
-    }
-    if (!complete) {
-        std::vector<format::ColumnDefinition> missing_fields;
-        RETURN_IF_ERROR(
-                _resolve_missing_equality_delete_path(filter, idx, path.size(), &missing_fields));
-        EqualityDeleteColumnPath missing_path;
-        for (const auto& field : missing_fields) {
-            missing_path.push_back(&field);
-        }
-        bool default_is_null = false;
-        RETURN_IF_ERROR(equality_delete_default_leaf_is_null(missing_path, &default_is_null));
-        // A NULL default is independent of the parent and needs no physical read.
-        if (default_is_null) {
+    RETURN_IF_ERROR(
+            _find_equality_delete_data_field(key, _data_reader.file_schema, &path, &complete));
+    if (complete) {
+        RETURN_IF_ERROR(equality_delete_comparison_type(
+                key.field_id, key.delete_type, path.back()->type, key.table_type, _data_file_path(),
+                &binding->comparison_type));
+    } else {
+        RETURN_IF_ERROR(_resolve_missing_equality_delete_key(binding));
+        if (path.empty()) {
             return Status::OK();
         }
     }
-    *root = path.front();
-    auto projection = equality_delete_key_projection(
-            path, !complete && _data_reader.reader->supports_nullability_only_projection());
-    // Readers without presence-only decoding retain their existing complete-ancestor path.
-    // Avro can skip an unsupported nanos sibling when only payload's NULL is used.
-    if (!complete && !_data_reader.reader->supports_nullability_only_projection()) {
-        projection = equality_delete_root_projection(*path.front());
-    }
+    // A missing leaf with a non-NULL default needs only its ancestors' presence.
+    const bool null_only = !complete && _data_reader.reader->supports_nullability_only_projection();
+    auto projection = complete || null_only ? equality_delete_key_projection(path, null_only)
+                                            : equality_delete_root_projection(*path.front());
     return format::FileScanRequestBuilder(request).add_predicate_column(std::move(projection));
-}
-
-Status IcebergTableReader::_collect_equality_delete_columns(
-        format::FileScanRequest* request, std::vector<format::ColumnDefinition>* projected_schema) {
-    std::unordered_map<int32_t, const format::ColumnDefinition*> roots;
-    for (const auto& filter : _equality_delete_filters) {
-        if (filter.delete_block.rows() == 0) {
-            continue;
-        }
-        for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
-            const format::ColumnDefinition* root = nullptr;
-            RETURN_IF_ERROR(_append_equality_delete_column(filter, idx, request, &root));
-            if (root != nullptr) {
-                roots.try_emplace(root->file_local_id(), root);
-            }
-        }
-    }
-    for (const auto& [id, root] : roots) {
-        const auto& projection =
-                equality_delete_scan_projection(*request, format::LocalColumnId(id));
-        format::ColumnDefinition projected;
-        RETURN_IF_ERROR(format::project_column_definition(*root, projection, &projected));
-        projected_schema->push_back(std::move(projected));
-    }
-    return Status::OK();
 }
 
 Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRequest* request) {
     DORIS_CHECK(request != nullptr);
-    // Empty tombstones need no key values; ordinary scans must not build projection plans.
-    if (std::ranges::all_of(_equality_delete_filters,
-                            [](const auto& filter) { return filter.delete_block.rows() == 0; })) {
-        return Status::OK();
-    }
-    std::vector<format::ColumnDefinition> projected_schema;
-    RETURN_IF_ERROR(_collect_equality_delete_columns(request, &projected_schema));
+    struct BoundFilter {
+        const EqualityDeleteFilter& filter;
+        std::vector<EqualityDeleteKeyBinding> bindings;
+    };
+    std::vector<BoundFilter> filters;
+    std::unordered_map<int32_t, const format::ColumnDefinition*> roots;
     for (const auto& filter : _equality_delete_filters) {
-        DCHECK_EQ(filter.field_ids.size(), filter.key_types.size());
-        DCHECK_EQ(filter.field_ids.size(), filter.delete_key_types.size());
-        // A delete file without rows deletes nothing, but EqualityDeletePredicate evaluates its
-        // keys before it looks at the delete set, so the strict comparison casts would still run:
-        // a DATE key 1000-01-01 compared with an empty TIMESTAMP_NS delete file fails the scan
-        // with an overflow. It is skipped here rather than at load time, so the loaded filter
-        // still disables aggregate pushdown as before.
+        // Skip empty delete files before strict casts, but retain them for aggregate eligibility.
         if (filter.delete_block.rows() == 0) {
             continue;
         }
-        RETURN_IF_ERROR(_append_equality_delete_predicate(filter, projected_schema, request));
+        auto& bound = filters.emplace_back(BoundFilter {.filter = filter, .bindings = {}});
+        bound.bindings.reserve(filter.keys.size());
+        for (const auto& key : filter.keys) {
+            auto& binding = bound.bindings.emplace_back(key);
+            RETURN_IF_ERROR(_resolve_equality_delete_key(request, &binding));
+            if (!binding.data_path.empty()) {
+                const auto* root = binding.data_path.front();
+                roots.try_emplace(root->file_local_id(), root);
+            }
+        }
+    }
+    if (filters.empty()) {
+        return Status::OK();
+    }
+    if (request->predicate_columns.empty()) {
+        _append_equality_delete_row_count_carrier(request);
+    }
+    std::vector<format::ColumnDefinition> projected_schema;
+    projected_schema.reserve(roots.size());
+    for (const auto& [id, root] : roots) {
+        const auto& projection =
+                equality_delete_scan_projection(*request, format::LocalColumnId(id));
+        RETURN_IF_ERROR(format::project_column_definition(*root, projection,
+                                                          &projected_schema.emplace_back()));
+    }
+    for (const auto& [filter, bindings] : filters) {
+        RETURN_IF_ERROR(
+                _append_equality_delete_predicate(filter, bindings, projected_schema, request));
     }
     return Status::OK();
 }
 
 Status IcebergTableReader::_append_equality_delete_predicate(
-        const EqualityDeleteFilter& filter,
+        const EqualityDeleteFilter& filter, const std::vector<EqualityDeleteKeyBinding>& bindings,
         const std::vector<format::ColumnDefinition>& projected_schema,
         format::FileScanRequest* request) {
     VExprSPtrs key_exprs;
     DataTypes comparison_types;
-    bool has_missing_key = false;
-    for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
-        if (filter.key_types[idx]->is_null_literal()) {
-            // Current Iceberg UNKNOWN is NULL even when a same-ID physical field exists.
-            // Compare a typed NULL against the tombstones, never the ignored physical key.
-            // Dropped historical UNKNOWN keys retain a STRING carrier for physical resolution.
-            const auto comparison_type = remove_nullable(filter.delete_key_types[idx]);
-            key_exprs.push_back(VLiteral::create_shared(make_nullable(comparison_type), Field {}));
-            comparison_types.push_back(comparison_type);
-            has_missing_key = true;
-            continue;
-        }
-        EqualityDeleteColumnPath data_path;
-        bool complete_path = false;
-        RETURN_IF_ERROR(_find_equality_delete_data_field(filter, idx, _data_reader.file_schema,
-                                                         &data_path, &complete_path));
-        VExprSPtr key_expr;
-        DataTypePtr comparison_type;
-        if (!complete_path) {
-            RETURN_IF_ERROR(_build_missing_equality_delete_key_expr(filter, idx, data_path,
-                                                                    projected_schema, request,
-                                                                    &key_expr, &comparison_type));
-            has_missing_key = true;
-        } else {
-            // A key that was child 1 can become child 0 after pruning its unused sibling.
-            data_path = rebind_equality_delete_path(projected_schema, data_path);
-            const auto field_column_id = format::LocalColumnId(data_path.front()->file_local_id());
-            const auto block_position = request->local_positions.at(field_column_id).value();
-            RETURN_IF_ERROR(build_equality_delete_key_expr(data_path, block_position, &key_expr));
-            RETURN_IF_ERROR(equality_delete_comparison_type(
-                    filter.field_ids[idx], filter.delete_key_types[idx], key_expr->data_type(),
-                    filter.key_types[idx], _data_file_path(), &comparison_type));
-            key_expr = cast_equality_delete_key(std::move(key_expr), comparison_type);
-        }
-        key_exprs.push_back(std::move(key_expr));
-        comparison_types.push_back(std::move(comparison_type));
+    std::vector<int> field_ids;
+    bool needs_conversion = false;
+    for (const auto& binding : bindings) {
+        const auto& key = binding.key;
+        field_ids.push_back(key.field_id);
+        comparison_types.push_back(binding.comparison_type);
+        needs_conversion = needs_conversion ||
+                           !remove_nullable(key.delete_type)->equals(*binding.comparison_type);
+        VExprSPtr expr;
+        RETURN_IF_ERROR(binding.build_expr(projected_schema, *request, &expr));
+        key_exprs.push_back(std::move(expr));
     }
-    // A data file can hold a key in a wider type than the delete file, e.g. a LONG written
-    // after an INT -> LONG promotion against INT tombstones written before it. The tombstones
-    // are then widened once per scanner and cached, instead of narrowing every data value.
     EqualityDeleteFilter converted;
-    const bool needs_conversion = !std::ranges::equal(
-            filter.delete_key_types, comparison_types,
-            [](const DataTypePtr& delete_type, const DataTypePtr& comparison_type) {
-                return remove_nullable(delete_type)->equals(*comparison_type);
-            });
     if (needs_conversion) {
         RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
     }
     const auto& compared = needs_conversion ? converted : filter;
     auto delete_predicate = std::make_shared<EqualityDeletePredicate>(
-            compared.delete_block, filter.field_ids, compared.hash_index);
+            compared.delete_block, std::move(field_ids), compared.hash_index);
     for (auto& key_expr : key_exprs) {
         delete_predicate->add_child(key_expr);
-    }
-    if (has_missing_key && request->predicate_columns.empty()) {
-        _append_equality_delete_row_count_carrier(request);
     }
     request->delete_conjuncts.push_back(VExprContext::create_shared(std::move(delete_predicate)));
     return Status::OK();
@@ -2426,7 +1874,7 @@ Status IcebergTableReader::_convert_equality_delete_filter(const EqualityDeleteF
                                                            EqualityDeleteFilter* result) {
     DORIS_CHECK(_split_cache != nullptr);
     DORIS_CHECK(result != nullptr);
-    DORIS_CHECK(comparison_types.size() == filter.delete_key_types.size());
+    DORIS_CHECK(comparison_types.size() == filter.keys.size());
     if (filter.cache_key.empty()) {
         // Converted equality keys are plaintext too. An uncached encrypted filter cannot share
         // the empty identity with another file or bypass a later split's key validation.
@@ -2469,9 +1917,7 @@ Status IcebergTableReader::_build_converted_equality_delete_filter(
         const EqualityDeleteFilter& filter, const DataTypes& comparison_types,
         EqualityDeleteFilter* result) const {
     DORIS_CHECK(result != nullptr);
-    result->field_ids = filter.field_ids;
-    result->field_names = filter.field_names;
-    result->key_types = filter.key_types;
+    result->keys = filter.keys;
     Block delete_block = filter.delete_block;
     RowDescriptor row_desc;
     for (size_t index = 0; index < comparison_types.size(); ++index) {
@@ -2485,7 +1931,7 @@ Status IcebergTableReader::_build_converted_equality_delete_filter(
         ColumnWithTypeAndName key;
         RETURN_IF_ERROR(context->execute(&delete_block, key));
         key.name = entry.name;
-        result->delete_key_types.push_back(key.type);
+        result->keys[index].delete_type = key.type;
         result->delete_block.insert(std::move(key));
     }
     result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
@@ -2719,10 +2165,10 @@ Status IcebergTableReader::_resolve_equality_delete_fields(
             }
         }
         delete_paths->push_back(std::move(path));
-        result->field_ids.push_back(field_id);
-        result->field_names.push_back(field->name);
-        result->key_types.push_back(key_type);
-        result->delete_key_types.push_back(delete_file_type);
+        result->keys.push_back({.field_id = field_id,
+                                .field_name = field->name,
+                                .table_type = key_type,
+                                .delete_type = delete_file_type});
     }
     return Status::OK();
 }
@@ -2767,7 +2213,7 @@ Status IcebergTableReader::_prepare_equality_delete_read(
         VExprSPtr key_expr;
         RETURN_IF_ERROR(build_equality_delete_key_expr(
                 path, request->local_positions.at(root_column_id).value(), &key_expr));
-        DORIS_CHECK(key_expr->data_type()->equals(*filter.delete_key_types[index]));
+        DORIS_CHECK(key_expr->data_type()->equals(*filter.keys[index].delete_type));
         auto context = VExprContext::create_shared(std::move(key_expr));
         RETURN_IF_ERROR(context->prepare(_runtime_state, row_desc));
         RETURN_IF_ERROR(context->open(_runtime_state));
@@ -2783,7 +2229,7 @@ Status IcebergTableReader::_read_equality_delete_keys(
     Block delete_block_template;
     for (size_t index = 0; index < delete_paths.size(); ++index) {
         const auto* field = delete_paths[index].back();
-        const auto& key_type = result->delete_key_types[index];
+        const auto& key_type = result->keys[index].delete_type;
         delete_block_template.insert({key_type->create_column(), key_type, field->name});
     }
     MutableBlock mutable_delete_block(delete_block_template.clone_empty());
