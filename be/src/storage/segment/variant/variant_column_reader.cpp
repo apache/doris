@@ -1196,6 +1196,34 @@ Status VariantColumnReader::new_iterator(ColumnIteratorUPtr* iterator,
     return Status::OK();
 }
 
+SubcolumnMeta SubcolumnMeta::from_pb(const ColumnMetaPB& meta, int32_t ordinal) {
+    auto type = DataTypeFactory::instance().create_data_type(meta);
+    SubcolumnMeta result {.file_column_type = type, .footer_ordinal = ordinal};
+    if (type->get_primitive_type() != TYPE_DECIMAL128I) {
+        return result;
+    }
+
+    const auto scale = type->get_scale();
+    result.decimal_integer_digits = type->get_precision() - scale;
+    for (const auto& index : meta.indexes()) {
+        if (!index.has_zone_map_index()) {
+            continue;
+        }
+        const auto& zone = index.zone_map_index().segment_zone_map();
+        // DecimalV3 zone maps store signed, unscaled base-10 integers. Count both
+        // endpoints without parsing or taking abs(INT128_MIN).
+        if (!zone.pass_all() && zone.has_not_null()) {
+            auto digits = [](const std::string& value) -> UInt32 {
+                return static_cast<UInt32>(value.size() - value.starts_with('-'));
+            };
+            const auto precision = std::max(digits(zone.min()), digits(zone.max()));
+            result.decimal_integer_digits = std::max(precision, scale) - scale;
+        }
+        break;
+    }
+    return result;
+}
+
 Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAccessor* accessor,
                                  const std::shared_ptr<SegmentFooterPB>& footer, int32_t column_uid,
                                  uint64_t num_rows, io::FileReaderSPtr file_reader,
@@ -1401,11 +1429,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                 relative_path = PathInData(relative_path.get_path());
             }
         }
-        _subcolumns_meta_info->add(
-                relative_path,
-                SubcolumnMeta {
-                        .file_column_type = DataTypeFactory::instance().create_data_type(column_pb),
-                        .footer_ordinal = ordinal});
+        _subcolumns_meta_info->add(relative_path, SubcolumnMeta::from_pb(column_pb, ordinal));
     }
 
     // finalize bucket readers if any
@@ -1642,11 +1666,18 @@ TabletIndexes VariantColumnReader::find_subcolumn_tablet_indexes(const TabletCol
 }
 
 void VariantColumnReader::get_subcolumns_types(
-        std::unordered_map<PathInData, DataTypes, PathInData::Hash>* subcolumns_types) const {
+        std::unordered_map<PathInData, DataTypes, PathInData::Hash>* subcolumns_types,
+        std::unordered_map<PathInData, UInt32, PathInData::Hash>* decimal_integer_digits) const {
     std::shared_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
     for (const auto& subcolumn_reader : *_subcolumns_meta_info) {
         auto& path_types = (*subcolumns_types)[subcolumn_reader->path];
-        path_types.push_back(subcolumn_reader->data.file_column_type);
+        const auto& meta = subcolumn_reader->data;
+        path_types.push_back(meta.file_column_type);
+        if (decimal_integer_digits &&
+            meta.file_column_type->get_primitive_type() == TYPE_DECIMAL128I) {
+            auto& digits = (*decimal_integer_digits)[subcolumn_reader->path];
+            digits = std::max(digits, meta.decimal_integer_digits);
+        }
     }
 }
 

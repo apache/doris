@@ -25,7 +25,6 @@
 
 #include "common/status.h"
 #include "core/column/column_string.h"
-#include "core/data_type/data_type_factory.hpp"
 #include "cpp/sync_point.h"
 #include "storage/index/indexed_column_reader.h"
 #include "util/json/path_in_data.h"
@@ -180,9 +179,7 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
                 out_stats->subcolumns_non_null_size.emplace(relative_path.get_path(),
                                                             meta.none_null_size());
             }
-            auto file_type = DataTypeFactory::instance().create_data_type(meta);
-            out_meta_tree->add(relative_path,
-                               SubcolumnMeta {.file_column_type = file_type, .footer_ordinal = -1});
+            out_meta_tree->add(relative_path, SubcolumnMeta::from_pb(meta, -1));
         }
         built += n;
     }

@@ -232,7 +232,9 @@ public:
 
     // Get the types of all subcolumns in the variant column.
     void get_subcolumns_types(
-            std::unordered_map<PathInData, DataTypes, PathInData::Hash>* subcolumns_types) const;
+            std::unordered_map<PathInData, DataTypes, PathInData::Hash>* subcolumns_types,
+            std::unordered_map<PathInData, UInt32, PathInData::Hash>* decimal_integer_digits =
+                    nullptr) const;
 
     // Get the typed paths in the variant column.
     void get_typed_paths(std::unordered_set<std::string>* typed_paths) const;

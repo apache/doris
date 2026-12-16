@@ -30,6 +30,7 @@ namespace doris::segment_v2 {
 // maintain the tree structure to get the full JSON structure for variants.
 
 // Wrapped ColumnIterator from execution phase, the type is from read schema
+class ColumnMetaPB;
 class ColumnIterator;
 class ColumnReader;
 
@@ -52,6 +53,10 @@ using SubstreamReaderTree = SubcolumnsTree<SubstreamIterator, false>;
 struct SubcolumnMeta {
     std::shared_ptr<const IDataType> file_column_type;
     int32_t footer_ordinal = -1;
+    // Upper bound for scalar Decimal128 values, including when no zone map was written.
+    UInt32 decimal_integer_digits = 0;
+
+    static SubcolumnMeta from_pb(const ColumnMetaPB& meta, int32_t ordinal);
 };
 using SubcolumnColumnMetaInfo = SubcolumnsTree<SubcolumnMeta, true>;
 

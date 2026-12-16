@@ -871,7 +871,8 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
             }
 
             //2. agg path -> schema
-            variant_column_reader->get_subcolumns_types(&extended_info.path_to_data_types);
+            variant_column_reader->get_subcolumns_types(&extended_info.path_to_data_types,
+                                                        &extended_info.decimal_integer_digits);
 
             // 3. extract typed paths
             variant_column_reader->get_typed_paths(&extended_info.typed_paths);
@@ -1075,7 +1076,8 @@ DataTypePtr replace_compaction_decimal_leaf(const DataTypePtr& type, const DataT
     return type->is_nullable() ? make_nullable(result) : result;
 }
 
-DataTypePtr get_compaction_subcolumn_type(const DataTypes& types) {
+DataTypePtr get_compaction_subcolumn_type(const DataTypes& types, const PathInData& path,
+                                          const PathToDecimalDigits& decimal_digits) {
     DataTypePtr common_type;
     get_least_supertype_jsonb(types, &common_type);
     const auto common_leaf = remove_nullable(get_base_type_of_array(common_type));
@@ -1101,9 +1103,16 @@ DataTypePtr get_compaction_subcolumn_type(const DataTypes& types) {
     }
 
     const UInt32 precision = integer_digits + scale;
-    // The example above needs 40 digits. JSONB preserves each value's scale when Decimal128
-    // cannot hold the full range of both inputs.
-    if (precision > max_decimal_precision<TYPE_DECIMAL128I>()) {
+    constexpr UInt32 max_precision = max_decimal_precision<TYPE_DECIMAL128I>();
+    if (precision > max_precision) {
+        // Inferred scalars declare precision 38 even for small values. Keep their numeric
+        // indexes if every segment fits at the common scale. Arrays have no scalar bounds.
+        const auto bound = decimal_digits.find(path);
+        if (common_type->get_primitive_type() == TYPE_DECIMAL128I &&
+            bound != decimal_digits.end() && bound->second + scale <= max_precision) {
+            return replace_compaction_decimal_leaf(common_type,
+                                                   create_decimal(max_precision, scale, false));
+        }
         return replace_compaction_decimal_leaf(common_type, std::make_shared<DataTypeJsonb>());
     }
     // The existing type already covers every input when both parameters match.
@@ -1125,7 +1134,7 @@ Status VariantCompactionUtil::get_compaction_nested_columns(
         if (find_data_types == path_to_data_types.end() || find_data_types->second.empty()) {
             return Status::InternalError("Nested path {} has no data type", path.get_path());
         }
-        auto data_type = get_compaction_subcolumn_type(find_data_types->second);
+        auto data_type = get_compaction_subcolumn_type(find_data_types->second, path, {});
 
         const std::string& column_name = parent_column->name_lower_case() + "." + path.get_path();
         PathInDataBuilder full_path_builder;
@@ -1151,7 +1160,8 @@ Status VariantCompactionUtil::get_compaction_nested_columns(
 void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
         VariantCompactionPaths& paths_set_info, const TabletColumnPtr parent_column,
         const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
-        const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema) {
+        const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema,
+        const PathToDecimalDigits& decimal_digits) {
     auto& path_set = paths_set_info.sub_path_set;
     std::vector<StringRef> sorted_subpaths(path_set.begin(), path_set.end());
     std::sort(sorted_subpaths.begin(), sorted_subpaths.end());
@@ -1196,7 +1206,8 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
         }
         // normal case: the subcolumn type can be calculated from the data types in segments
         else {
-            auto data_type = get_compaction_subcolumn_type(find_data_types->second);
+            auto data_type = get_compaction_subcolumn_type(find_data_types->second,
+                                                           find_data_types->first, decimal_digits);
             TabletColumn sub_column =
                     get_column_by_type(data_type, column_name,
                                        ExtraInfo {.unique_id = -1,
@@ -1216,7 +1227,7 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
 void VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
         VariantCompactionPaths& paths_set_info, const TabletColumnPtr parent_column,
         const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
-        TabletSchemaSPtr& output_schema) {
+        TabletSchemaSPtr& output_schema, const PathToDecimalDigits& decimal_digits) {
     const auto& parent_indexes = target->inverted_indexs(parent_column->unique_id());
     for (const auto& [path, data_types] : path_to_data_types) {
         // Typed paths are materialized by get_compaction_typed_columns(); this helper only
@@ -1224,7 +1235,7 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
         if (data_types.empty() || path.empty() || path.get_is_typed() || path.has_nested_part()) {
             continue;
         }
-        auto data_type = get_compaction_subcolumn_type(data_types);
+        auto data_type = get_compaction_subcolumn_type(data_types, path, decimal_digits);
         auto column_name = parent_column->name_lower_case() + "." + path.get_path();
         auto column_path = make_full_subcolumn_path(parent_column, path.get_path());
         TabletColumn sub_column =
@@ -1355,7 +1366,8 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
             auto regular_path_to_data_types =
                     collect_regular_types_outside_nested_group(extended_info);
             get_compaction_subcolumns_from_data_types(paths_set_info, column, target,
-                                                      regular_path_to_data_types, output_schema);
+                                                      regular_path_to_data_types, output_schema,
+                                                      extended_info.decimal_integer_digits);
             LOG(INFO) << "Variant column uid=" << column->unique_id()
                       << " keeps nested-group root and materializes regular non-NG subcolumns in "
                          "compaction schema";
@@ -1405,14 +1417,15 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
         if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty()) {
             get_compaction_subcolumns_from_subpaths(paths_set_info, column, target,
                                                     extended_info.path_to_data_types,
-                                                    extended_info.sparse_paths, output_schema);
+                                                    extended_info.sparse_paths, output_schema,
+                                                    extended_info.decimal_integer_digits);
         }
         // variant_max_subcolumns_count == 0 and no typed paths materialized
         // under V1 it means that all subcolumns are materialized, may be from old data
         else if (column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V1) {
-            get_compaction_subcolumns_from_data_types(paths_set_info, column, target,
-                                                      extended_info.path_to_data_types,
-                                                      output_schema);
+            get_compaction_subcolumns_from_data_types(
+                    paths_set_info, column, target, extended_info.path_to_data_types, output_schema,
+                    extended_info.decimal_integer_digits);
         } else {
             // under V2 it means no subcolumn: every dynamic path stays sparse, and a path chosen to
             // be extracted would be dropped from the sparse column with no subcolumn to hold it

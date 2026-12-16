@@ -62,6 +62,7 @@ const std::string DOC_VALUE_COLUMN_PATH = "__DORIS_VARIANT_DOC_VALUE__";
 namespace doris::variant_util {
 
 using PathToNoneNullValues = std::unordered_map<std::string, int64_t>;
+using PathToDecimalDigits = std::unordered_map<PathInData, UInt32, PathInData::Hash>;
 using PathToDataTypes = std::unordered_map<PathInData, std::vector<DataTypePtr>, PathInData::Hash>;
 
 inline bool should_record_variant_path_stats(const TabletColumn& column) {
@@ -85,7 +86,8 @@ struct VariantExtendedInfo {
     std::unordered_set<PathInData, PathInData::Hash>
             nested_paths;               // nested paths in this variant column
     PathToDataTypes path_to_data_types; // key: path, value: data types
-    bool has_nested_group = false;      // whether this variant column has nested group
+    PathToDecimalDigits decimal_integer_digits;
+    bool has_nested_group = false; // whether this variant column has nested group
 };
 
 /// Returns number of dimensions in Array type. 0 if type is not array.
@@ -239,13 +241,13 @@ public:
     static void get_compaction_subcolumns_from_subpaths(
             VariantCompactionPaths& paths_set_info, const TabletColumnPtr parent_column,
             const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
-            const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema);
+            const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema,
+            const PathToDecimalDigits& decimal_digits = {});
 
-    static void get_compaction_subcolumns_from_data_types(VariantCompactionPaths& paths_set_info,
-                                                          const TabletColumnPtr parent_column,
-                                                          const TabletSchemaSPtr& target,
-                                                          const PathToDataTypes& path_to_data_types,
-                                                          TabletSchemaSPtr& output_schema);
+    static void get_compaction_subcolumns_from_data_types(
+            VariantCompactionPaths& paths_set_info, const TabletColumnPtr parent_column,
+            const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
+            TabletSchemaSPtr& output_schema, const PathToDecimalDigits& decimal_digits = {});
 
     static Status get_compaction_typed_columns(const TabletSchemaSPtr& target,
                                                const std::unordered_set<std::string>& typed_paths,
