@@ -58,6 +58,8 @@
 #include "io/fs/read_ahead_metrics.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
+#include "storage/olap_define.h"
+#include "storage/predicate/comparison_predicate.h"
 #include "storage/segment/column_read_ahead_controller.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/column_writer.h"
@@ -5613,6 +5615,62 @@ TEST_F(ColumnReaderTest, RleReadByRowidsCursorSyncAndPageTailRepeat) {
             }
         }
     }
+}
+
+// A writer before the carry fix raised a cut max p + "\xff" (p being 511 bytes) to p + "\x00",
+// below the rows it covers. A segment zone map with such a max must not prove a predicate always
+// true, or those rows come back unfiltered. Exact bounds still prove it.
+TEST_F(ColumnReaderTest, ZoneMapProvesNothingWithAWrappedCutMax) {
+    auto prune = [](const std::string& min, const std::string& max,
+                    std::shared_ptr<ColumnPredicate> predicate, bool* pruned) {
+        ColumnMetaPB meta;
+        meta.set_column_id(0);
+        meta.set_unique_id(0);
+        meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_STRING));
+        meta.set_encoding(DICT_ENCODING);
+        meta.set_compression(segment_v2::CompressionTypePB::LZ4F);
+        meta.set_is_nullable(false);
+        auto* index = meta.add_indexes();
+        index->set_type(ZONE_MAP_INDEX);
+        auto* zone_map = index->mutable_zone_map_index()->mutable_segment_zone_map();
+        zone_map->set_min(min);
+        zone_map->set_max(max);
+        zone_map->set_has_null(false);
+        zone_map->set_has_not_null(true);
+        zone_map->set_pass_all(false);
+
+        // Pruning reads only the column metadata, so the reader needs no file.
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, 0, nullptr, &reader).ok());
+        std::vector<std::shared_ptr<ColumnPredicate>> predicates {std::move(predicate)};
+        ASSERT_TRUE(reader->prune_predicates_by_zone_map(predicates, 0, pruned).ok());
+        EXPECT_EQ(*pruned, predicates.empty());
+    };
+    auto equals = [](const std::string& value) {
+        return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::EQ>>(
+                0, "s", Field::create_field<TYPE_STRING>(value));
+    };
+    auto less_than = [](const std::string& value) {
+        return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::LT>>(
+                0, "s", Field::create_field<TYPE_STRING>(value));
+    };
+
+    bool pruned = false;
+    ASSERT_NO_FATAL_FAILURE(prune("abc", "abc", equals("abc"), &pruned));
+    EXPECT_TRUE(pruned);
+    ASSERT_NO_FATAL_FAILURE(prune("a", "abc", less_than("b"), &pruned));
+    EXPECT_TRUE(pruned);
+
+    const std::string p(MAX_ZONE_MAP_INDEX_SIZE - 1, 'b');
+    const std::string wrapped = p + '\0';
+
+    // Rows p + "\x00" and p + "\xff" stored min = max = p + "\x00".
+    ASSERT_NO_FATAL_FAILURE(prune(wrapped, wrapped, equals(wrapped), &pruned));
+    EXPECT_FALSE(pruned);
+
+    // Rows "a" and p + "\xff" stored max p + "\x00", and p + "\xff" is not below p + "\x01".
+    ASSERT_NO_FATAL_FAILURE(prune("a", wrapped, less_than(p + "\x01"), &pruned));
+    EXPECT_FALSE(pruned);
 }
 
 } // namespace doris::segment_v2
