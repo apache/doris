@@ -171,8 +171,10 @@ case "$1" in
         if [[ $2 == ls ]]; then
             for v in hive2 hive3; do printf '%s\n' isolated-$v-{namenode,datanode,pgdata,state}; done
         fi ;;
+    ps) echo ci-mysql_57 ;;
     run)
         case "$*" in
+            *"source=${MYSQL_SENTINEL%/*},target=/fixture"*) rm -f "$MYSQL_SENTINEL" ;;
             *'id -u postgres'*) echo '999:999 9.5' ;;
             *'cat /snapshot/manifest.json'*)
                 [[ -z ${NO_MOUNT:-} ]] || exit 125
@@ -199,12 +201,45 @@ case "$1" in
     *) exit 91 ;;
 esac
 STUB
-chmod +x bin/docker
+cat >bin/juicefs <<'STUB'
+#!/usr/bin/env bash
+echo "JFS $1" >>"$EVENTS"
+[[ $1 != status ]]
+STUB
+chmod +x bin/docker bin/juicefs
+mkdir -p docker-compose/mysql/data
+touch docker-compose/mysql/mysql-5.7.yaml.tpl docker-compose/mysql/mysql-5.7.env
+export MYSQL_SENTINEL="$tmp/docker-compose/mysql/data/sentinel" JFS_BUCKET_DIR="$tmp/bucket"
 export PATH="$tmp/bin:$PATH"
 run() {
     : >"$EVENTS"
     bash ./run-thirdparties-docker.sh -c "$1" --load-parallel 2 --hive-mode rebuild --hive-modules all >"$tmp/launch.log" 2>&1
 }
+# The producer uses the ordinary rebuild launcher. Use the real settings
+# default here, not the Redis override used to isolate the other cases.
+(
+    unset JFS_CLUSTER_META
+    for version in hive2 hive3; do
+        touch "$MYSQL_SENTINEL"
+        THIRD_PARTY_PREBAKE_ENABLED=0 HIVE_PREBAKE_BUILD=1 run "$version"
+        [[ -e "$MYSQL_SENTINEL" ]] || { echo "export reset MySQL data" >&2; exit 1; }
+        if grep -Eq '/mysql/|^JFS ' "$EVENTS"; then exit 1; fi
+        grep -q 'init-hive-baseline.sh' "$EVENTS"
+    done
+    THIRD_PARTY_PREBAKE_ENABLED=0 HIVE_PREBAKE_BUILD=1 run mysql,hive3
+    [[ ! -e "$MYSQL_SENTINEL" ]]
+    grep -q '/mysql/.* up ' "$EVENTS"
+    if grep -q '^JFS ' "$EVENTS"; then exit 1; fi
+
+    for enabled in 0 1; do
+        THIRD_PARTY_PREBAKE_ENABLED=$enabled run hive3
+        grep -q '/mysql/.* up ' "$EVENTS"
+        grep -qx 'JFS format' "$EVENTS"
+    done
+    grep -q 'component=hive3 result=hit' logs/start_hive3.log
+)
+echo 'PASS: export isolates MySQL and JuiceFS, explicit and consumer dependencies preserved'
+
 for args in '--stop' '--hive-mode fast' '--no-load-data --hive-mode rebuild' '--hive-modules test'; do
     : >"$EVENTS"
     read -ra options <<<"$args"

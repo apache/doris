@@ -325,11 +325,15 @@ hive_requires_mysql_component() {
     [[ "${jfs_meta}" == *"@(127.0.0.1:3316)/"* || "${jfs_meta}" == *"@(localhost:3316)/"* ]]
 }
 
-if [[ "${RUN_HIVE2}" -eq 1 ]] && hive_requires_mysql_component "hive2"; then
-    RUN_MYSQL=1
-fi
-if [[ "${RUN_HIVE3}" -eq 1 ]] && hive_requires_mysql_component "hive3"; then
-    RUN_MYSQL=1
+# The four Hive volumes use HDFS and PostgreSQL. JuiceFS belongs to the
+# consumer, and implicitly starting MySQL would reset its shared data.
+if [[ ${HIVE_PREBAKE_BUILD:-0} != 1 ]]; then
+    if [[ "${RUN_HIVE2}" -eq 1 ]] && hive_requires_mysql_component "hive2"; then
+        RUN_MYSQL=1
+    fi
+    if [[ "${RUN_HIVE3}" -eq 1 ]] && hive_requires_mysql_component "hive3"; then
+        RUN_MYSQL=1
+    fi
 fi
 
 reserve_ports() {
@@ -2096,7 +2100,7 @@ if ! wait_for_started_jobs; then
     exit 1
 fi
 
-if [[ "${STOP}" -ne 1 ]]; then
+if [[ "${STOP}" -ne 1 && ${HIVE_PREBAKE_BUILD:-0} != 1 ]]; then
     if [[ "${RUN_HIVE2}" -eq 1 ]]; then
         . "${ROOT}"/docker-compose/hive/hive-2x_settings.env
         prepare_juicefs_meta_for_hive "${JFS_CLUSTER_META}" "cluster"
