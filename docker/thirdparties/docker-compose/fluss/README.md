@@ -98,8 +98,8 @@ With `THIRD_PARTY_PREBAKE_ENABLED=1`, the logical path defaults to
 `/doris/docker/thirdparties/docker-compose/fluss/data/remote`. Use that mode
 when the Doris container mounts this checkout at `/doris`. An explicit
 `FLUSS_REMOTE_DATA_DIR` overrides either default. The directory must be
-readable at that absolute path by BE. This switch only selects a path here.
-The launcher still builds the data from scratch.
+readable at that absolute path by BE. Snapshot restore requires the fixed
+path. Other paths retain the full cold build.
 
 The launcher resets the following fixture directories on startup. Stopping
 the stack leaves the bind-mounted files in place.
@@ -123,9 +123,97 @@ to remove a failed attempt's `fluss_test.db` prefix before retrying.
 sidecar that exports the exact lake snapshot IDs the Fluss coordinator has
 published as readable.
 
+## Verified snapshots
+
+Use the eight-service build to produce data on Linux amd64. A successful
+restore runs only ZooKeeper, MinIO, the coordinator and the tablet server.
+The Flink services and ZooKeeper probe are needed for building the data.
+The regular launcher still starts all eight services by default.
+
+Set `THIRD_PARTY_PREBAKE_REGISTRY` to a trusted registry host (with optional
+port). The repository is `$THIRD_PARTY_PREBAKE_NAMESPACE/fluss`.
+`FLUSS_PREBAKE_IMAGE_REPO` overrides that path. For authentication, use
+the existing Docker CLI configuration or supply both
+`THIRD_PARTY_PREBAKE_USER` and `THIRD_PARTY_PREBAKE_PASSWORD` through the
+job environment. Registry operations use a temporary Docker configuration
+when explicit credentials are supplied. Enable immutable tags on the registry.
+
+### Build and validate a candidate
+
+Run from the repository root. Use a dedicated rootless daemon, free ports,
+a clean checkout of the producer inputs and a unique container prefix.
+Export replaces the local fixture, checks all 30 tables, stops writers,
+verifies shutdown and pushes a candidate. It never promotes it.
+
+```bash
+fixture=docker/thirdparties/docker-compose/fluss
+export CONTAINER_UID=example-build-
+export THIRD_PARTY_PREBAKE_NAMESPACE=doris-prebake
+fp=$(bash "$fixture/prebake.sh" fingerprint)
+bash "$fixture/prebake.sh" export
+```
+
+The fingerprint includes the pinned image templates, JAR manifest, producer
+scripts, SQL, format revision, platform and logical root. The container prefix,
+build directory and advertised IP can change. The image carries a manifest
+and a compressed archive of the five data directories and their verification
+receipt. A single-replica server cannot transfer leadership to a peer during
+shutdown. Check that LogManager closed, the checkpoints agree and the live
+ZooKeeper registrations disappeared. Never package a killed server.
+
+Set `CANDIDATE` to the complete `repository@sha256:...` value from the
+`Candidate:` line. Use a fresh consumer workspace. Its BE must see this
+checkout at `/doris`. Use the same registry host and namespace.
+
+```bash
+export CONTAINER_UID=example-test-
+export THIRD_PARTY_PREBAKE_ENABLED=1
+FLUSS_PREBAKE_CANDIDATE="$CANDIDATE" \
+    bash docker/thirdparties/run-thirdparties-docker.sh -c fluss
+grep '^PREBAKE_SUMMARY component=fluss result=hit ' docker/thirdparties/logs/start_fluss.log
+bash "$fixture/prebake.sh" verify --mode restore
+```
+
+Require a real cold pull and a hit. Check all 63 bucket boundaries and
+exercise a dirty reset using the same candidate before promoting it.
+Promotion rejects an existing tag with a different digest. The registry
+must also enforce tag immutability against concurrent publishers.
+Then verify the published fingerprint without a candidate override.
+
+```bash
+bash "$fixture/prebake.sh" promote "$CANDIDATE" "$fp"
+unset FLUSS_PREBAKE_CANDIDATE
+bash docker/thirdparties/run-thirdparties-docker.sh -c fluss
+grep '^PREBAKE_SUMMARY component=fluss result=hit ' docker/thirdparties/logs/start_fluss.log
+```
+
+### Diagnosing a miss
+
+Read `docker/thirdparties/logs/start_fluss.log`. The summary reports
+`restore_s`, `up_s`, `verify_s` and `total_s` in seconds. On a fallback,
+startup time includes both attempts. A zero launcher exit alone can mean
+the cold build succeeded.
+
+- `cold` indicates disabled snapshots or an incompatible logical path.
+- `fallback` identifies the failed phase and return code. Check registry
+  access, the fingerprint, the archive and the data checks. The launcher
+  tears down the partial stack, resets its managed directories and runs
+  one cold build. A cleanup failure or a signal aborts startup.
+- `hit` requires clean physical state before starting, healthy services,
+  the current endpoints, exact lake and KV boundaries and matching MinIO
+  objects. The restore path uses the image mount when supported and falls
+  back to `docker cp` before extraction on older engines.
+
+Use the launcher for resets. The low-level `prebake.sh restore [DIGEST_REF]`
+requires a stopped stack and an absent or empty data directory. It verifies
+the staged files before replacing that directory. The tablet consumes
+`.fluss_cleanshutdown` on startup, so the offline checks belong before
+Compose starts. Run `prebake.sh verify --mode export` only on a producer
+with all eight services running. `--stop` skips downloads and verification.
+
 ## Fixtures
 
-The fixtures recreate database `fluss_test` on every start. Persistent tables
+Cold starts recreate database `fluss_test`. Persistent tables
 use `table.log.ttl = 0ms` so stored log tails survive time-based retention.
 The tiering job polls for work every two seconds. Table freshness stays at
 30 seconds. See `logs/start_fluss.log` under the launcher for `FLUSS_TIMING`
@@ -204,12 +292,10 @@ minutes, and startup does not report the environment ready until each
 primary-key table has one on disk (`wait_for_kv_snapshots` in
 `scripts/run-init-sql.sh`).
 
-That is not tuning: Doris BE reads those snapshot files directly, from the
-host, at the path this container wrote them to — the directory is bind mounted
-at the same absolute path on both sides — and nothing but an end-to-end run
-covers that. A primary-key table with no snapshot is read by replaying its
-whole change log instead, which is equally correct and takes a different code
-path, so without the wait the interesting path would only be exercised by luck.
+Doris BE and the servers must be able to read those files at the same
+absolute path. A primary-key table without a snapshot can still return
+the correct rows by replaying the entire log. Waiting for the snapshot
+ensures the suites exercise the file reader.
 
 Short intervals do not pile up files: a tablet whose log has not advanced since
 its last snapshot is skipped, and the fixtures stop writing when init ends.
