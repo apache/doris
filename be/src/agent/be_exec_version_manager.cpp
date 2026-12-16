@@ -166,7 +166,8 @@ void BeExecVersionManager::check_function_compatibility(int current_be_exec_vers
 
 // 21: native nullable intermediate columns for both unary and variadic aggregation.
 //     Persisted nullable AGG_STATE keeps its String column representation and reads legacy bytes.
-const int BeExecVersionManager::max_be_exec_version = USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
+// 22: pack fixed-width MIN/MAX/ANY and AVG intermediate columns. AGG_STATE keeps its layout.
+const int BeExecVersionManager::max_be_exec_version = USE_PACKED_AGGREGATE_STATES_VERSION;
 const int BeExecVersionManager::min_be_exec_version = 0;
 std::map<std::string, std::set<int>> BeExecVersionManager::_function_change_map {};
 std::map<std::string, std::set<int>> BeExecVersionManager::_function_alternative_map {};

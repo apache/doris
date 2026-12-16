@@ -291,6 +291,47 @@ void verify_avg_legacy_dirty_padding_compat(
 }
 
 template <PrimitiveType InputPT, PrimitiveType ResultPT, PrimitiveType SumPT>
+void verify_packed_avg(AggregateFunctionAvg<InputPT, ResultPT, AggregateFunctionAvgData<SumPT>>& fn,
+                       const IColumn** cols, const IColumn& legacy,
+                       const std::vector<typename PrimitiveTypeTraits<InputPT>::CppType>& values,
+                       const typename AggregateFunctionAvgData<SumPT>::ResultType& expected_sum_two,
+                       const std::vector<AggregateDataPtr>& places) {
+    using SumType = typename AggregateFunctionAvgData<SumPT>::ResultType;
+    Arena arena;
+    fn.set_version(USE_PACKED_AGGREGATE_STATES_VERSION);
+    constexpr size_t width = sizeof(SumType) + sizeof(UInt64);
+    auto packed = fn.create_serialize_column();
+    const auto& fixed = assert_cast<const ColumnFixedLengthObject&>(*packed);
+    ASSERT_EQ(fixed.item_size(), width);
+    fn.streaming_agg_serialize_to_column(cols, packed, values.size(), arena);
+    const IColumn* inputs[] = {&legacy, packed.get()};
+    for (const auto* column : inputs) {
+        PoisonedAvgStateGuard result(arena, fn, 0xAA);
+        fn.deserialize_from_column_row(result.place, *column, 1, arena);
+        EXPECT_EQ(fn.data(result.place).sum, SumType(values[1]));
+        EXPECT_EQ(fn.data(result.place).count, 1);
+        fn.reset(result.place);
+        fn.deserialize_and_merge_from_column_range(result.place, *column, 0, 1, arena);
+        EXPECT_EQ(fn.data(result.place).sum, expected_sum_two);
+        EXPECT_EQ(fn.data(result.place).count, 2);
+    }
+    fn.serialize_to_column(places, 0, packed, places.size());
+    EXPECT_EQ(std::memcmp(fixed.get_data().data(), &expected_sum_two, sizeof(SumType)), 0);
+    const UInt64 count = 2;
+    EXPECT_EQ(std::memcmp(fixed.get_data().data() + sizeof(SumType), &count, sizeof(count)), 0);
+    expect_avg_bytes_zero(fixed, 1, 0, width, "packed empty");
+    expect_avg_bytes_zero(fixed, 2, 0, width, "packed reset");
+    auto single = fn.create_serialize_column();
+    for (auto* place : places) {
+        fn.serialize_without_key_to_column(place, *single);
+    }
+    const auto& appended = assert_cast<const ColumnFixedLengthObject&>(*single);
+    ASSERT_EQ(appended.byte_size(), fixed.byte_size());
+    EXPECT_EQ(std::memcmp(appended.get_data().data(), fixed.get_data().data(), fixed.byte_size()),
+              0);
+}
+
+template <PrimitiveType InputPT, PrimitiveType ResultPT, PrimitiveType SumPT>
 void verify_avg_serialization(
         const DataTypePtr& input_type,
         const std::vector<typename PrimitiveTypeTraits<InputPT>::CppType>& values) {
@@ -303,6 +344,7 @@ void verify_avg_serialization(
     ASSERT_GE(values.size(), 2);
 
     Func fn({input_type});
+    fn.set_version(USE_PACKED_AGGREGATE_STATES_VERSION - 1);
     auto input_col = make_avg_input_column<InputPT>(input_type, values);
     const IColumn* cols[] = {input_col.get()};
     const SumType expected_sum_two = [&]() {
@@ -339,6 +381,7 @@ void verify_avg_serialization(
     verify_avg_determinism<InputPT, ResultPT, SumPT>(fn, cols);
     verify_avg_legacy_dirty_padding_compat<InputPT, ResultPT, SumPT>(
             fn, *stream_col, values, expected_sum_two, pad_begin, pad_end);
+    verify_packed_avg(fn, cols, *stream_col, values, expected_sum_two, places);
 }
 
 } // namespace avg_serialization_test_detail
@@ -378,7 +421,7 @@ TEST(AggregateFunctionAvgSerializationTest, ZeroesTrailingPaddingAcrossSumTypes)
 TEST(AggregateFunctionAvgSerializationTest, NullableV2WrapperZeroesTrailingPadding) {
     using namespace avg_serialization_test_detail;
 
-    const auto version = BeExecVersionManager::get_newest_version();
+    constexpr int version = USE_PACKED_AGGREGATE_STATES_VERSION - 1;
     auto check_nullable = [&](const DataTypePtr& nested_type, const DataTypePtr& result_type,
                               auto&& make_input) {
         const auto nullable_type = make_nullable(nested_type);

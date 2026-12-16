@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
 
@@ -34,6 +35,7 @@
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
 #include "core/types.h"
+#include "util/unaligned.h"
 
 namespace doris {
 
@@ -66,27 +68,47 @@ public:
 
     static constexpr bool UsesFixedLengthStateSerialization = true;
 
-    void serialize_to_slot(Self& dst) const {
-        static_assert(std::is_trivially_copyable_v<Self>);
-        // Zero the full fixed-length slot before populating fields so alignment padding between
-        // has_value and value is never left uninitialized in ColumnFixedLengthObject.
-        std::memset(static_cast<void*>(&dst), 0, sizeof(Self));
-        dst.has_value = has_value;
-        // Write value only when populated so empty or reset states serialize canonically as all
-        // zeros (matching ColumnFixedLengthObject::insert_default) rather than leaking sentinel or
-        // stale bytes.
+    // Byte storage keeps the value at offset 1 even for class types such as Decimal128.
+    // Never bind an unaligned field to a ValueType reference.
+    struct Packed {
+        bool has_value;
+        uint8_t value[sizeof(ValueType)];
+    };
+
+    void unpack(const Packed& src) {
+        has_value = src.has_value;
         if (has_value) {
-            dst.value = value;
+            value = unaligned_load<ValueType>(src.value);
         }
     }
 
-    static void serialize_row_to_slot(Self& dst, const IColumn& column, size_t row_num) {
+    static void write_serialized_slot(Self& dst, bool has, const ValueType& v) {
         static_assert(std::is_trivially_copyable_v<Self>);
-        // Zero the full fixed-length slot before populating fields so alignment padding between
-        // has_value and value is never left uninitialized in streaming aggregation output.
+        // Old readers expect aligned slots. Clear padding and any stale value after reset.
         std::memset(static_cast<void*>(&dst), 0, sizeof(Self));
-        dst.has_value = true;
-        dst.value = _value_at(column, row_num);
+        dst.has_value = has;
+        if (has) {
+            dst.value = v;
+        }
+    }
+
+    static void write_serialized_slot(Packed& dst, bool has, const ValueType& v) {
+        dst.has_value = has;
+        if (has) {
+            unaligned_store<ValueType>(dst.value, v);
+        } else {
+            std::memset(dst.value, 0, sizeof(dst.value));
+        }
+    }
+
+    template <typename Slot>
+    void serialize_to_slot(Slot& dst) const {
+        write_serialized_slot(dst, has_value, value);
+    }
+
+    template <typename Slot>
+    static void serialize_row_to_slot(Slot& dst, const IColumn& column, size_t row_num) {
+        write_serialized_slot(dst, true, _value_at(column, row_num));
     }
 
     void set_value_to_min() { value = Compare::min_value<ValueType>(); }

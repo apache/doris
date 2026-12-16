@@ -48,6 +48,7 @@
 #include "core/type_limit.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/fixed_aggregate_state_column.h"
 #include "exprs/aggregate/single_value_data.h"
 
 namespace doris {
@@ -137,6 +138,14 @@ private:
     const DataTypePtr& _data_type;
     using Base = IAggregateFunctionDataHelper<Data, AggregateFunctionsSingleValue<Data>>;
     using IAggregateFunction::argument_types;
+    using StateColumn = FixedAggregateStateColumn<Data>;
+
+    size_t serialized_size() const
+        requires(Data::UsesFixedLengthStateSerialization)
+    {
+        static_assert(sizeof(Data) == sizeof(typename Data::FixedBase));
+        return StateColumn::slot_size(this->version, this->is_agg_state);
+    }
 
 public:
     AggregateFunctionsSingleValue(const DataTypes& arguments)
@@ -215,13 +224,9 @@ public:
     void serialize_to_column(const std::vector<AggregateDataPtr>& places, size_t offset,
                              MutableColumnPtr& dst, const size_t num_rows) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            static_assert(sizeof(Data) == sizeof(typename Data::FixedBase));
-            auto& dst_column = assert_cast<ColumnFixedLengthObject&>(*dst);
-            dst_column.resize(num_rows);
-            auto* dst_data = reinterpret_cast<Data*>(dst_column.get_data().data());
-            for (size_t i = 0; i != num_rows; ++i) {
-                this->data(places[i] + offset).serialize_to_slot(dst_data[i]);
-            }
+            StateColumn::write(*dst, 0, num_rows, serialized_size(), [&](auto& slot, size_t i) {
+                this->data(places[i] + offset).serialize_to_slot(slot);
+            });
         } else {
             Base::serialize_to_column(places, offset, dst, num_rows);
         }
@@ -230,13 +235,9 @@ public:
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
                                            const size_t num_rows, Arena& arena) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            static_assert(sizeof(Data) == sizeof(typename Data::FixedBase));
-            auto& dst_column = assert_cast<ColumnFixedLengthObject&>(*dst);
-            dst_column.resize(num_rows);
-            auto* dst_data = reinterpret_cast<Data*>(dst_column.get_data().data());
-            for (size_t i = 0; i != num_rows; ++i) {
-                Data::serialize_row_to_slot(dst_data[i], *columns[0], i);
-            }
+            StateColumn::write(*dst, 0, num_rows, serialized_size(), [&](auto& slot, size_t i) {
+                Data::serialize_row_to_slot(slot, *columns[0], i);
+            });
         } else {
             Base::streaming_agg_serialize_to_column(columns, dst, num_rows, arena);
         }
@@ -246,10 +247,9 @@ public:
                                      size_t row, Arena& arena) const override {
         DCHECK_LT(row, column.size());
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            const auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
-            const auto* data = reinterpret_cast<const Data*>(col.get_data().data());
-            // An empty serialized state need not initialize its value payload.
-            this->data(place).change_if_better(data[row], arena);
+            StateColumn::read(column, [&](auto load) {
+                this->data(place).change_if_better(load(row), arena);
+            });
         } else {
             Base::deserialize_from_column_row(place, column, row, arena);
         }
@@ -259,13 +259,12 @@ public:
                                                  const IColumn& column, size_t begin, size_t end,
                                                  Arena& arena) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            DCHECK(end <= column.size() && begin <= end) << ", begin:" << begin << ", end:" << end
-                                                         << ", column.size():" << column.size();
-            auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
-            auto* data = reinterpret_cast<const Data*>(col.get_data().data());
-            for (size_t i = begin; i <= end; ++i) {
-                this->data(place).change_if_better(data[i], arena);
-            }
+            DCHECK(begin <= end && end < column.size());
+            StateColumn::read(column, [&](auto load) {
+                for (size_t i = begin; i <= end; ++i) {
+                    this->data(place).change_if_better(load(i), arena);
+                }
+            });
         } else {
             Base::deserialize_and_merge_from_column_range(place, column, begin, end, arena);
         }
@@ -279,9 +278,7 @@ public:
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
-            const auto* data = col.get_data().data();
-            this->merge_vec(places, offset, AggregateDataPtr(data), arena, num_rows);
+            StateColumn::template merge_vec<false>(*this, places, offset, *column, arena, num_rows);
         } else {
             this->deserialize_vec(rhs, assert_cast<const ColumnString*>(column), arena, num_rows);
             DEFER({ this->destroy_vec(rhs, num_rows); });
@@ -293,9 +290,7 @@ public:
                                             AggregateDataPtr rhs, const IColumn* column,
                                             Arena& arena, const size_t num_rows) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
-            const auto* data = col.get_data().data();
-            this->merge_vec_selected(places, offset, AggregateDataPtr(data), arena, num_rows);
+            StateColumn::template merge_vec<true>(*this, places, offset, *column, arena, num_rows);
         } else {
             // Nullable partials and selected-out destinations may have no readable payload.
             // The generic selected reader skips them before constructing or decoding a state.
@@ -306,12 +301,9 @@ public:
     void serialize_without_key_to_column(ConstAggregateDataPtr __restrict place,
                                          IColumn& to) const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            static_assert(sizeof(Data) == sizeof(typename Data::FixedBase));
-            auto& col = assert_cast<ColumnFixedLengthObject&>(to);
-            size_t old_size = col.size();
-            col.resize(old_size + 1);
-            this->data(place).serialize_to_slot(
-                    *(reinterpret_cast<Data*>(col.get_data().data()) + old_size));
+            StateColumn::write(to, to.size(), 1, serialized_size(), [&](auto& slot, size_t) {
+                this->data(place).serialize_to_slot(slot);
+            });
         } else {
             Base::serialize_without_key_to_column(place, to);
         }
@@ -319,7 +311,7 @@ public:
 
     MutableColumnPtr create_serialize_column() const override {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
-            return ColumnFixedLengthObject::create(sizeof(Data));
+            return ColumnFixedLengthObject::create(serialized_size());
         } else {
             return ColumnString::create();
         }

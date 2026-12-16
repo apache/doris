@@ -325,6 +325,10 @@ public:
 
     virtual void set_version(const int version_) { version = version_; }
 
+    // An AGG_STATE column can outlive the query that wrote it. A later _union or _merge
+    // may set a newer execution version on the same function without changing its storage.
+    void use_agg_state_storage_format() { is_agg_state = true; }
+
     virtual IAggregateFunction* transmit_to_stable() { return nullptr; }
 
     /// Verify function signature
@@ -451,6 +455,7 @@ protected:
 
     DataTypes argument_types;
     int version {};
+    bool is_agg_state = false;
 };
 
 /// Marker base for aggregate function classes that intentionally form an inheritance

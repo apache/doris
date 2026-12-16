@@ -530,6 +530,51 @@ void verify_fixed_legacy_dirty_padding_compat(
                       pad_end, "legacy re-serialize");
 }
 
+template <PrimitiveType PT, typename Data>
+void verify_packed_single_value(
+        AggregateFunctionsSingleValue<Data>& fn, const IColumn** cols, const IColumn& legacy,
+        const std::vector<typename PrimitiveTypeTraits<PT>::CppType>& values,
+        const typename PrimitiveTypeTraits<PT>::CppType& expected_merged,
+        const std::vector<AggregateDataPtr>& places) {
+    using ValueType = typename PrimitiveTypeTraits<PT>::CppType;
+    const auto type = fn.get_return_type();
+    Arena arena;
+    fn.set_version(USE_PACKED_AGGREGATE_STATES_VERSION);
+    constexpr size_t width = 1 + sizeof(ValueType);
+    auto packed = fn.create_serialize_column();
+    const auto& fixed = assert_cast<const ColumnFixedLengthObject&>(*packed);
+    ASSERT_EQ(fixed.item_size(), width);
+    fn.streaming_agg_serialize_to_column(cols, packed, values.size(), arena);
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto* slot = fixed.get_data().data() + i * width;
+        EXPECT_EQ(slot[0], 1);
+        EXPECT_EQ(std::memcmp(slot + 1, &values[i], sizeof(ValueType)), 0);
+    }
+
+    // The same reader can merge an old block and a new block, including the second row
+    // whose value is no longer naturally aligned.
+    const IColumn* inputs[] = {&legacy, packed.get()};
+    for (const auto* column : inputs) {
+        PoisonedStateGuard result(arena, fn, 0xAA);
+        fn.deserialize_from_column_row(result.place, *column, 1, arena);
+        EXPECT_EQ(extract_single_value_result<PT>(fn, type, result.place), values[1]);
+        fn.reset(result.place);
+        fn.deserialize_and_merge_from_column_range(result.place, *column, 0, 1, arena);
+        EXPECT_EQ(extract_single_value_result<PT>(fn, type, result.place), expected_merged);
+    }
+    fn.serialize_to_column(places, 0, packed, places.size());
+    expect_bytes_zero(fixed, 1, 0, width, "packed empty");
+    expect_bytes_zero(fixed, 2, 0, width, "packed reset");
+    auto single = fn.create_serialize_column();
+    for (auto* place : places) {
+        fn.serialize_without_key_to_column(place, *single);
+    }
+    const auto& appended = assert_cast<const ColumnFixedLengthObject&>(*single);
+    ASSERT_EQ(appended.byte_size(), fixed.byte_size());
+    EXPECT_EQ(std::memcmp(appended.get_data().data(), fixed.get_data().data(), fixed.byte_size()),
+              0);
+}
+
 template <PrimitiveType PT, template <typename> class DataTemplate>
 void verify_fixed_single_value_serialization(
         const DataTypePtr& type,
@@ -544,6 +589,7 @@ void verify_fixed_single_value_serialization(
     constexpr size_t pad_end = alignof(ValueType);
 
     AggregateFunctionsSingleValue<Data> fn({type});
+    fn.set_version(USE_PACKED_AGGREGATE_STATES_VERSION - 1);
     ASSERT_GE(values.size(), 2);
 
     auto input_col = make_typed_column<PT>(type, values);
@@ -574,6 +620,7 @@ void verify_fixed_single_value_serialization(
     verify_fixed_determinism(fn, cols);
     verify_fixed_legacy_dirty_padding_compat<PT>(fn, type, *stream_col, values, expected_merged,
                                                  pad_begin, pad_end);
+    verify_packed_single_value<PT>(fn, cols, *stream_col, values, expected_merged, places);
 }
 
 template <PrimitiveType PT>
@@ -679,7 +726,7 @@ TEST(SingleValueDataFixedSerializationTest, ZeroesPaddingAcrossAllAlignmentWidth
 TEST(SingleValueDataFixedSerializationTest, NullableV2WrapperZeroesPadding) {
     using namespace min_max_serialization_test_detail;
 
-    const auto version = BeExecVersionManager::get_newest_version();
+    constexpr int version = USE_PACKED_AGGREGATE_STATES_VERSION - 1;
     auto check_nullable = [&](const DataTypePtr& nested_type, size_t pad_begin, size_t pad_end,
                               auto&& make_input) {
         const auto nullable_type = make_nullable(nested_type);

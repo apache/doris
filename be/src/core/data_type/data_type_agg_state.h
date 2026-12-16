@@ -69,7 +69,7 @@ public:
                             DataTypeAggState::do_get_name());
         }
         // Keep the published AGG_STATE column/storage contract independent of query options.
-        // Only nullable byte encoding is adapted; the nested aggregate always executes V2.
+        // This pins both the nullable byte stream and the non-nullable fixed slot layout.
         _agg_function = make_agg_state_compatible_function(std::move(_agg_function));
         _agg_function->set_version(be_exec_version);
         _agg_serialized_type = _agg_function->get_serialized_type();
