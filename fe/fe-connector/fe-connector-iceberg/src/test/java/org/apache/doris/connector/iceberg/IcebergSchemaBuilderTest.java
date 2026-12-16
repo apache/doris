@@ -58,6 +58,18 @@ public class IcebergSchemaBuilderTest {
     // ---------- buildSchema: scalar type mapping (parity with DorisTypeToIcebergType.atomic) ----------
 
     @Test
+    public void rejectsExplicitPartitionDefinitions() {
+        for (ConnectorPartitionSpec.Style style : new ConnectorPartitionSpec.Style[] {
+                ConnectorPartitionSpec.Style.LIST, ConnectorPartitionSpec.Style.RANGE}) {
+            ConnectorPartitionSpec spec = new ConnectorPartitionSpec(style, Collections.singletonList(
+                    new ConnectorPartitionField("id", "identity", Collections.emptyList())), true);
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> IcebergSchemaBuilder.buildPartitionSpec(spec, partSchema()));
+            Assertions.assertTrue(failure.getMessage().contains("explicit partition definitions"));
+        }
+    }
+
+    @Test
     public void testScalarTypeMapping() {
         Schema schema = IcebergSchemaBuilder.buildSchema(Arrays.asList(
                 col("b", ConnectorType.of("BOOLEAN"), true),

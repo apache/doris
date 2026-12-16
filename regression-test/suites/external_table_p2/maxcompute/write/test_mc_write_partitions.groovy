@@ -53,6 +53,22 @@ suite("test_mc_write_partitions", "p2,external") {
     retry(10, 1000) { sql """use ${db}""" }
 
     try {
+        // The catalog must not publish a table after discarding partition bounds.
+        def rejected = "explicit_part_" + UUID.randomUUID().toString().replace("-", "")
+        try {
+            ["LIST(dt) (PARTITION p1 VALUES IN ('2026-01-01'))",
+             "RANGE(dt) (PARTITION p1 VALUES LESS THAN ('2026-01-02'))"].each { definition ->
+                test {
+                    sql """CREATE TABLE ${rejected} (id INT, dt DATE NOT NULL)
+                           PARTITION BY ${definition}"""
+                    exception "MaxCompute does not support explicit partition definitions"
+                }
+                assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
+            }
+        } finally {
+            sql "DROP TABLE IF EXISTS ${rejected}"
+        }
+
         // Test 1: Single partition column INSERT
         String tb1 = "single_part_${uuid}"
         sql """DROP TABLE IF EXISTS ${tb1}"""

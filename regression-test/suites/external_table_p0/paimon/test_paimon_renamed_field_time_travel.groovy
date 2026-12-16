@@ -75,6 +75,23 @@ suite("test_paimon_renamed_field_time_travel", "p0,external,paimon") {
 
         sql """switch ${catalogName}"""
         sql """use ${dbName}"""
+
+        // The catalog must not publish a table after discarding partition bounds.
+        def rejected = "explicit_part_" + UUID.randomUUID().toString().replace("-", "")
+        try {
+            ["LIST(dt) (PARTITION p1 VALUES IN ('2026-01-01'))",
+             "RANGE(dt) (PARTITION p1 VALUES LESS THAN ('2026-01-02'))"].each { definition ->
+                test {
+                    sql """CREATE TABLE ${rejected} (id INT, dt DATE NOT NULL)
+                           PARTITION BY ${definition}"""
+                    exception "Paimon does not support explicit partition definitions"
+                }
+                assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
+            }
+        } finally {
+            sql "DROP TABLE IF EXISTS ${rejected}"
+        }
+
         sql """refresh table sequence_timeline"""
         // A schema-only rename updates sequence.field without creating a data snapshot.
         // Latest reads must keep those two pieces of metadata from the same schema.
@@ -200,6 +217,25 @@ suite("test_paimon_renamed_field_time_travel", "p0,external,paimon") {
                 SELECT id, value FROM scan_state_history
                 FOR VERSION AS OF ${scanStateSnapshot} ORDER BY id
             """
+        }
+
+        // A tag selects an existing snapshot. Reading it must not require write privileges.
+        def reader = "tag_reader_" + UUID.randomUUID().toString().replace("-", "").take(12)
+        def password = "Tag_" + UUID.randomUUID().toString().replace("-", "") + "9x"
+        sql "CREATE USER '${reader}' IDENTIFIED BY '${password}'"
+        try {
+            sql "GRANT SELECT_PRIV ON regression_test TO '${reader}'"
+            sql "GRANT SELECT_PRIV ON ${catalogName}.${dbName}.sequence_timeline TO '${reader}'"
+            connect(reader, password, context.config.jdbcUrl) {
+                def table = "${catalogName}.${dbName}.sequence_timeline"
+                ["FOR VERSION AS OF 'sequence_base'", "@tag(sequence_base)"].each { selector ->
+                    def rows = sql """SELECT id, old_sequence, payload FROM ${table} ${selector} ORDER BY id"""
+                    assertEquals([["1", "10", "base"], ["2", "20", "retained"]],
+                            rows.collect { row -> row.collect { it.toString() } })
+                }
+            }
+        } finally {
+            sql "DROP USER IF EXISTS '${reader}'"
         }
     } finally {
         sql """set force_jni_scanner=false"""

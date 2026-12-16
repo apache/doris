@@ -42,6 +42,22 @@ suite("test_iceberg_write_transform_partitions", "p0,external") {
     sql """switch ${catalog_name}"""
     sql """use ${db_name}"""
 
+    // The catalog must not publish a table after discarding partition bounds.
+    def rejected = "explicit_part_" + UUID.randomUUID().toString().replace("-", "")
+    try {
+        ["LIST(dt) (PARTITION p1 VALUES IN ('2026-01-01'))",
+         "RANGE(dt) (PARTITION p1 VALUES LESS THAN ('2026-01-02'))"].each { definition ->
+            test {
+                sql """CREATE TABLE ${rejected} (id INT, dt DATE NOT NULL)
+                       PARTITION BY ${definition}"""
+                exception "Iceberg does not support explicit partition definitions"
+            }
+            assertEquals([], sql("SHOW TABLES LIKE '${rejected}'"))
+        }
+    } finally {
+        sql "DROP TABLE IF EXISTS ${rejected}"
+    }
+
     // While we currently cannot reset the table data, we can only test whether the INSERT statements execute successfully
     def test_write_transform_partitions = { String table ->
         sql """ insert into ${table}_copy select * from ${table}; """

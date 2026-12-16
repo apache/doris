@@ -331,6 +331,11 @@ public final class PaimonScanParams {
         TableSchema bound = table.schemaManager().schema(schemaId);
         Map<String, String> persisted = persistedSchema.options();
         Map<String, String> merged = new HashMap<>(bound.options());
+        if (bound.primaryKeys().isEmpty() && bound.numBuckets() > 0 && bound.bucketKeys().isEmpty()) {
+            // Legacy append schemas used an implicit full-row hash. Guessing a key could prune valid files.
+            merged.put(CoreOptions.BUCKET.key(), "-1");
+            merged.remove(CoreOptions.BUCKET_KEY.key());
+        }
         // Field-referencing options evolve with the schema (e.g. bucket-key and sequence.field
         // on rename). Only replay the catalog/runtime delta, never another generation's options.
         table.options().forEach((key, value) -> {

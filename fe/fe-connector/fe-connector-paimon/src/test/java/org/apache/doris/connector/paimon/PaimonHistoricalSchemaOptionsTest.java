@@ -30,6 +30,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
@@ -55,6 +56,64 @@ import java.util.List;
 import java.util.Map;
 
 public class PaimonHistoricalSchemaOptionsTest {
+    @Test
+    public void historicalAppendReadKeepsCompatibleBucketMode(@TempDir Path warehouse) throws Exception {
+        for (int bucket : new int[] {-1, 2}) {
+            try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(warehouse.resolve("buckets_" + bucket).toUri()))) {
+                catalog.createDatabase("db", false);
+                Identifier id = Identifier.create("db", "append_history");
+                Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("value", DataTypes.INT()).option("bucket", Integer.toString(bucket))
+                        .option("file.format", "parquet");
+                if (bucket > 0) {
+                    schema.option("bucket-key", "id");
+                }
+                catalog.createTable(id, schema.build(), false);
+                FileStoreTable original = (FileStoreTable) catalog.getTable(id);
+                List<String> expected = new ArrayList<>();
+                BatchWriteBuilder builder = original.newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                    for (int value = 1; value <= 16; value++) {
+                        write.write(GenericRow.of(value, value * 10));
+                        expected.add(value + ":" + value * 10);
+                    }
+                    commit.commit(write.prepareCommit());
+                }
+                Collections.sort(expected);
+                if (bucket > 0) {
+                    Assertions.assertTrue(original.newReadBuilder().newScan().plan().splits().stream()
+                            .map(split -> ((org.apache.paimon.table.source.DataSplit) split).bucket())
+                            .distinct().count() > 1);
+                }
+                original.createTag("before_alter", 1L);
+                catalog.alterTable(id, Collections.singletonList(
+                        SchemaChange.addColumn("extra", DataTypes.INT())), false);
+                FileStoreTable latest = (FileStoreTable) catalog.getTable(id);
+                TableSchema historical = original.schemaManager().schema(original.schema().id());
+                Map<String, String> legacyOptions = new HashMap<>(historical.options());
+                // Older append schemas can advertise fixed buckets without an explicit bucket key.
+                legacyOptions.put("bucket", Integer.toString(bucket > 0 ? bucket : 1));
+                legacyOptions.remove("bucket-key");
+                if (bucket > 0) {
+                    legacyOptions.put("bucket-key", "");
+                }
+                original.fileIO().overwriteFileUtf8(original.schemaManager().toSchemaPath(historical.id()),
+                        historical.copy(legacyOptions).toString());
+
+                Table selected = PaimonScanParams.applyOptions(latest,
+                        Collections.singletonMap("scan.snapshot-id", "1"));
+                Assertions.assertEquals(Arrays.asList("id", "value"), selected.rowType().getFieldNames());
+                Assertions.assertEquals("-1", selected.options().get("bucket"));
+                Assertions.assertEquals(expected, readRows(selected));
+                Table tagged = PaimonScanParams.applyOptions(latest,
+                        Collections.singletonMap("scan.tag-name", "before_alter"));
+                Assertions.assertEquals(expected, readRows(tagged));
+                Assertions.assertEquals(legacyOptions, original.schemaManager().schema(historical.id()).options());
+            }
+        }
+    }
+
     @Test
     public void snapshotReadDoesNotRestoreRemovedStartupMode(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
