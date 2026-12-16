@@ -146,7 +146,7 @@ private:
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
             // Even a probe large enough to retry can be just one page of a projected column.
             // Budget the scheduler's entire uint16_t batch and a possible null map on every
-            // attempt. Unused headroom is released as soon as the bitmap is built.
+            // attempt, including retries after a short probe.
             constexpr size_t max_batch = std::numeric_limits<uint16_t>::max();
             const size_t output_bytes =
                     PaddedPODArray<Key>::allocated_bytes_for_elements(max_batch) +
@@ -197,15 +197,18 @@ private:
         auto& memory = *thread_context()->thread_mem_tracker_mgr;
         const size_t bytes = words * sizeof(uint64_t);
         BitmapDeleter deleter {bytes, memory.limiter_mem_tracker_sptr()};
-        // Reserve the bitmap and room for a full fixed-width output column atomically.
-        // Different runtime filters can build their indexes against the same query limiter.
-        const size_t required_bytes = bytes + output_bytes;
+        // Charging the future output even briefly can fail a sibling scanner's allocation.
+        // A caller-owned reservation already includes its own output budget.
         const bool reserve_here = memory.reserved_mem() == 0;
         if (reserve_here) {
-            if (!memory.try_reserve(required_bytes).ok()) {
+            if (!memory.try_reserve(bytes,
+                                    ThreadMemTrackerMgr::TryReserveChecker::
+                                            CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS,
+                                    output_bytes)
+                         .ok()) {
                 return std::nullopt;
             }
-        } else if (memory.reserved_mem() < required_bytes) {
+        } else if (memory.reserved_mem() < bytes + output_bytes) {
             return std::nullopt;
         }
         Defer release_unused_reservation([&] {

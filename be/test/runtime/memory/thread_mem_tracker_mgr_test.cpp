@@ -506,6 +506,20 @@ TEST_F(ThreadMemTrackerMgrTest, ReserveMemoryFailed) {
         EXPECT_EQ(doris::GlobalMemoryArbitrator::process_reserved_memory(), 0);
         EXPECT_EQ(wg->wg_refresh_interval_memory_growth(), 0);
 
+        // A margin affects admission at both limits, but must remain available for
+        // ordinary reservations while the optional allocation is outstanding.
+        using Checker = ThreadMemTrackerMgr::TryReserveChecker;
+        auto& memory = *thread_context->thread_mem_tracker_mgr;
+        constexpr auto checks = Checker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS;
+        EXPECT_EQ(memory.try_reserve(512, checks, 513).code(), ErrorCode::QUERY_MEMORY_EXCEEDED);
+        EXPECT_TRUE(memory.try_reserve(512, checks, 512).ok());
+        EXPECT_EQ(t->consumption(), 512);
+        EXPECT_EQ(t->reserved_consumption(), 512);
+        EXPECT_EQ(wg->wg_refresh_interval_memory_growth(), 512);
+        EXPECT_EQ(doris::GlobalMemoryArbitrator::process_reserved_memory(), 512);
+        EXPECT_TRUE(memory.try_reserve(512).ok());
+        memory.shrink_reserved();
+
         auto st = thread_context->thread_mem_tracker_mgr->try_reserve(1024);
         EXPECT_TRUE(st.ok()) << st.to_string();
         EXPECT_EQ(t->consumption(), 1024);
@@ -519,6 +533,13 @@ TEST_F(ThreadMemTrackerMgrTest, ReserveMemoryFailed) {
         EXPECT_EQ(doris::GlobalMemoryArbitrator::process_reserved_memory(), 1024);
 
         t->set_limit(1024L * 1024);
+        // The group check runs after the query charge and must roll it back on failure.
+        EXPECT_EQ(memory.try_reserve(1024, checks, 1).code(),
+                  ErrorCode::WORKLOAD_GROUP_MEMORY_EXCEEDED);
+        EXPECT_EQ(t->consumption(), 1024);
+        EXPECT_EQ(t->reserved_consumption(), 1024);
+        EXPECT_EQ(wg->wg_refresh_interval_memory_growth(), 1024);
+        EXPECT_EQ(doris::GlobalMemoryArbitrator::process_reserved_memory(), 1024);
         st = thread_context->thread_mem_tracker_mgr->try_reserve(1024);
         EXPECT_TRUE(st.ok()) << st.to_string();
         EXPECT_EQ(t->consumption(), 2048);

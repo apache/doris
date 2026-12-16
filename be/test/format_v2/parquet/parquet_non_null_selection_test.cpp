@@ -38,6 +38,8 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
     ColumnSelectVector selection;
     // The decoder reuses this buffer across fragments, including all-pass and empty ones.
     ParquetSelection result;
+    result.ranges.reserve(sparse.size());
+    const auto capacity = result.ranges.capacity();
     for (const auto& expected :
          {sparse, std::vector<ParquetSelectionRange> {{.first = 0, .count = rows}},
           std::vector<ParquetSelectionRange> {}}) {
@@ -62,6 +64,7 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
             ASSERT_TRUE(filter.init(filter_bytes.data(), filter_bytes.size(), false).ok());
             ASSERT_TRUE(selection.init(runs, rows, nullptr, &filter, 2, skipped_indices).ok());
             selection.consume_filtered_non_null_selection(result);
+            EXPECT_EQ(result.ranges.capacity(), capacity);
             EXPECT_EQ(result.total_values, rows);
             EXPECT_EQ(result.selected_values, expected_count);
             ASSERT_EQ(result.ranges.size(), expected.size());

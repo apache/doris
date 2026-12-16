@@ -144,7 +144,9 @@ void ThreadMemTrackerMgr::detach_limiter_tracker() {
     _last_attach_snapshots_stack.pop_back();
 }
 
-doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker checker) {
+doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker checker,
+                                               int64_t headroom) {
+    DCHECK_GE(headroom, 0);
     DCHECK(size >= 0);
     CHECK(init());
     DCHECK(_limiter_tracker);
@@ -159,7 +161,7 @@ doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker c
     bool process_limit_checker = static_cast<int>(checker) & 4;
 
     if (task_limit_checker) {
-        if (!_limiter_tracker->try_reserve(size)) {
+        if (!_limiter_tracker->try_reserve(size, headroom)) {
             auto err_msg = fmt::format(
                     "reserve memory failed, size: {}, because query memory exceeded, memory "
                     "tracker: {}, "
@@ -176,7 +178,7 @@ doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker c
 
     if (wg_ptr) {
         if (workload_group_limit_checker) {
-            if (!wg_ptr->try_add_wg_refresh_interval_memory_growth(size)) {
+            if (!wg_ptr->try_add_wg_refresh_interval_memory_growth(size, headroom)) {
                 auto err_msg = fmt::format(
                         "reserve memory failed, size: {}, because workload group memory exceeded, "
                         "workload group: {}",
@@ -191,7 +193,7 @@ doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveChecker c
     }
 
     if (process_limit_checker) {
-        if (!doris::GlobalMemoryArbitrator::try_reserve_process_memory(size)) {
+        if (!doris::GlobalMemoryArbitrator::try_reserve_process_memory(size, headroom)) {
             auto err_msg = fmt::format(
                     "reserve memory failed, size: {}, because proccess memory exceeded, {}",
                     PrettyPrinter::print_bytes(size),
