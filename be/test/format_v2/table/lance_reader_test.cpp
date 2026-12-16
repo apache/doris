@@ -113,7 +113,8 @@ public:
 
 class FailingResidualPredicate final : public VExpr {
 public:
-    FailingResidualPredicate() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    FailingResidualPredicate()
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
                                ColumnPtr&) const override {

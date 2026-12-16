@@ -283,7 +283,7 @@ public:
     enum class Op { GE, GT, LT };
 
     Int32ZoneMapExpr(int column_id, Op op, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _op(op),
               _value(value) {
@@ -358,7 +358,7 @@ private:
 class Int32PairSumExpr final : public VExpr {
 public:
     Int32PairSumExpr(int left_column_id, int right_column_id, int32_t upper_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _left_column_id(left_column_id),
               _right_column_id(right_column_id),
               _upper_bound(upper_bound) {}
@@ -405,7 +405,7 @@ private:
 class Int32DirectGreaterExpr final : public VExpr {
 public:
     Int32DirectGreaterExpr(int column_id, int32_t lower_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _lower_bound(lower_bound) {}
 
@@ -451,7 +451,7 @@ private:
 class Int64DirectGreaterExpr final : public VExpr {
 public:
     Int64DirectGreaterExpr(int column_id, int64_t lower_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _lower_bound(lower_bound) {}
 
@@ -499,7 +499,8 @@ private:
 class AlwaysTrueSingleColumnExpr final : public VExpr {
 public:
     explicit AlwaysTrueSingleColumnExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _column_id(column_id) {}
 
     const std::string& expr_name() const override { return _expr_name; }
 
@@ -521,7 +522,7 @@ private:
 class ReaderValuesStringGreaterExpr final : public VExpr {
 public:
     ReaderValuesStringGreaterExpr(int column_id, std::string lower_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _lower_bound(std::move(lower_bound)) {}
 

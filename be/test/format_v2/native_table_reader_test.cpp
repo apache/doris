@@ -437,9 +437,9 @@ VExprSPtr runtime_filter_wrapper_expr(VExprSPtr impl) {
 class RecordingDigestPredicate final : public VExpr {
 public:
     RecordingDigestPredicate(size_t* calls, uint64_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _calls(calls), _value(value) {
-        set_node_type(TExprNodeType::FUNCTION_CALL);
-    }
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _calls(calls),
+              _value(value) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t count,
                                ColumnPtr& result_column) const override {
@@ -466,10 +466,8 @@ private:
 class NonDeterministicPartitionPredicate final : public VExpr {
 public:
     explicit NonDeterministicPartitionPredicate(bool* executed)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _executed(executed) {
-        // Dependency collection must not mistake this synthetic predicate for a slot reference.
-        set_node_type(TExprNodeType::FUNCTION_CALL);
-    }
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _executed(executed) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t count,
                                ColumnPtr& result_column) const override {
@@ -498,7 +496,8 @@ private:
 class NonLocalizableInt32Predicate final : public VExpr {
 public:
     explicit NonLocalizableInt32Predicate(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _column_id(column_id) {
         // The production dependency collector walks slot children. Keep the input in the tree so
         // a rejected file-local rewrite still marks its value as required by the residual filter.
         add_child(table_int32_slot_ref(column_id, column_id, "non_localizable_input"));

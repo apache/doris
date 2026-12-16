@@ -263,7 +263,7 @@ const ColumnType& nullable_nested_column(const Block& block, size_t position) {
 class Int32GreaterThanExpr final : public VExpr {
 public:
     Int32GreaterThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
         _fn.name.function_name = "gt";
@@ -319,9 +319,7 @@ class VariantPathMetadataExpr : public VExpr {
 public:
     VariantPathMetadataExpr(std::string name, DataTypePtr type,
                             TExprNodeType::type node_type = TExprNodeType::FUNCTION_CALL)
-            : VExpr(std::move(type), false), _name(std::move(name)) {
-        set_node_type(node_type);
-    }
+            : VExpr(std::move(type), node_type), _name(std::move(name)) {}
 
     const std::string& expr_name() const override { return _name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -403,7 +401,7 @@ VExprContextSPtr create_variant_int32_path_greater_than_conjunct(int column_id,
 class StructInt32ChildGreaterThanExpr final : public VExpr {
 public:
     StructInt32ChildGreaterThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _value(value) {}
 
@@ -449,7 +447,7 @@ VExprContextSPtr create_struct_int32_child_greater_than_conjunct(int column_id, 
 class Int32DictionaryEqualsExpr final : public VExpr {
 public:
     Int32DictionaryEqualsExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _value(value) {}
 
@@ -497,7 +495,8 @@ private:
 class DictionaryAcceptAllExpr final : public VExpr {
 public:
     explicit DictionaryAcceptAllExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _column_id(column_id) {}
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override {
@@ -529,7 +528,7 @@ private:
 class Int32SumGreaterThanExpr final : public VExpr {
 public:
     Int32SumGreaterThanExpr(int left_column_id, int right_column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _left_column_id(left_column_id),
               _right_column_id(right_column_id),
               _value(value) {}
@@ -567,7 +566,7 @@ private:
 class NonDeterministicCountingInt32Expr final : public VExpr {
 public:
     NonDeterministicCountingInt32Expr(int column_id, std::vector<size_t>* executed_rows)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _executed_rows(executed_rows) {}
 
@@ -600,7 +599,7 @@ private:
 class SelectedRowsUnsafeCountingInt32Expr final : public VExpr {
 public:
     SelectedRowsUnsafeCountingInt32Expr(int column_id, std::vector<size_t>* executed_rows)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _executed_rows(executed_rows) {}
 
@@ -633,7 +632,7 @@ private:
 class StringInExpr final : public VExpr {
 public:
     StringInExpr(int column_id, std::vector<std::string> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _values(std::move(values)) {}
 
@@ -686,7 +685,7 @@ private:
 class StringEqualsExpr final : public VExpr {
 public:
     StringEqualsExpr(int column_id, std::string row_value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _row_value(std::move(row_value)) {}
 
@@ -719,7 +718,7 @@ private:
 class StringEqualsOrLengthEqualsExpr final : public VExpr {
 public:
     StringEqualsOrLengthEqualsExpr(int column_id, std::string row_value, size_t length)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _row_value(std::move(row_value)),
               _length(length) {}
@@ -6865,7 +6864,8 @@ TEST_F(NewParquetReaderTest, RowPositionReaderUsesFileLocalPositionsForScanRange
 class YearZeroDatePredicate final : public VExpr {
 public:
     explicit YearZeroDatePredicate(bool is_null)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _is_null(is_null) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _is_null(is_null) {}
     const std::string& expr_name() const override { return _name; }
     void collect_slot_column_ids(std::set<int>& ids) const override { ids.insert(0); }
     bool can_evaluate_zonemap_filter() const override { return true; }
