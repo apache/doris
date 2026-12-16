@@ -32,6 +32,7 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
@@ -104,6 +105,7 @@ import org.apache.doris.qe.ShortCircuitQueryContext;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TSearchAnalyzer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -388,6 +390,8 @@ public class StatementContext implements Closeable {
     // typically
     // for high speed/concurrency point queries
     private boolean isShortCircuitQuery;
+    private boolean requiresSearchAnalyzer;
+    private final Map<String, TSearchAnalyzer> searchAnalyzers = new HashMap<>();
 
     private ShortCircuitQueryContext shortCircuitQueryContext;
 
@@ -1373,6 +1377,31 @@ public class StatementContext implements Closeable {
             supplier = cacheSupplier;
         }
         return supplier.get();
+    }
+
+    /** All fragments of one statement must agree on the query analyzer's identity. */
+    public synchronized TSearchAnalyzer bindSearchAnalyzer(String name) {
+        requiresSearchAnalyzer = true;
+        if (name == null) {
+            // Explicit index selection also uses the new expression type.
+            return null;
+        }
+        return searchAnalyzers.computeIfAbsent(name, key -> {
+            try {
+                TSearchAnalyzer binding = Env.getCurrentEnv().getIndexPolicyMgr().bindSearchAnalyzer(key);
+                if (binding.isSetPolicyId()) {
+                    // A query-only policy can change without a table version change.
+                    getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
+                }
+                return binding;
+            } catch (DdlException e) {
+                throw new AnalysisException("Invalid search_analyzer '" + key + "': " + e.getMessage(), e);
+            }
+        });
+    }
+
+    public boolean requiresSearchAnalyzer() {
+        return requiresSearchAnalyzer;
     }
 
     public synchronized void requireChangelogReferenceTso() {

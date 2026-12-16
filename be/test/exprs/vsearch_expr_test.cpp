@@ -1684,6 +1684,13 @@ TEST_F(VSearchExprTest, DigestChangesWithSearchOptions) {
     TExprNode unicode = test_node;
     unicode.search_param.field_bindings[0].__set_index_properties({{"parser", "unicode"}});
     EXPECT_NE(search_digest(english), search_digest(unicode));
+
+    TSearchAnalyzer query;
+    query.__set_name("standard");
+    auto overridden = english;
+    overridden.search_param.__set_search_analyzer(query);
+    EXPECT_NE(search_digest(english), search_digest(overridden));
+    EXPECT_EQ(search_digest(overridden), search_digest(overridden));
 }
 
 TEST_F(VSearchExprTest, DigestStillDependsOnBoundColumn) {

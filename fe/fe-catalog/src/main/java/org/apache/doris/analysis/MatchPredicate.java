@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Function.NullableMode;
 import org.apache.doris.catalog.FunctionName;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.thrift.TSearchAnalyzer;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
@@ -73,6 +74,8 @@ public class MatchPredicate extends Predicate {
     private String invertedIndexAnalyzerName = "";
     // Fields for SQL generation
     private String explicitAnalyzer = "";
+    private MatchOptions options;
+    private TSearchAnalyzer searchAnalyzer;
 
     private MatchPredicate() {
         // use for serde only
@@ -90,6 +93,8 @@ public class MatchPredicate extends Predicate {
         invertedIndexParserStopwords = other.invertedIndexParserStopwords;
         invertedIndexAnalyzerName = other.invertedIndexAnalyzerName;
         explicitAnalyzer = other.explicitAnalyzer;
+        options = other.options;
+        searchAnalyzer = other.searchAnalyzer;
     }
 
     /**
@@ -102,7 +107,15 @@ public class MatchPredicate extends Predicate {
 
     public MatchPredicate(Operator op, Expr e1, Expr e2, Type retType,
             NullableMode nullableMode, Index invertedIndex, boolean nullable, String analyzer) {
+        this(op, e1, e2, retType, nullableMode, invertedIndex, nullable, analyzer, null, null);
+    }
+
+    public MatchPredicate(Operator op, Expr e1, Expr e2, Type retType,
+            NullableMode nullableMode, Index invertedIndex, boolean nullable, String analyzer,
+            MatchOptions options, TSearchAnalyzer searchAnalyzer) {
         super();
+        this.options = options;
+        this.searchAnalyzer = searchAnalyzer;
         this.op = op;
         children.add(e1);
         children.add(e2);
@@ -131,6 +144,14 @@ public class MatchPredicate extends Predicate {
     @Override
     public Expr clone() {
         return new MatchPredicate(this);
+    }
+
+    public MatchOptions getOptions() {
+        return options;
+    }
+
+    public TSearchAnalyzer getSearchAnalyzer() {
+        return searchAnalyzer;
     }
 
     public Operator getOp() {
@@ -168,6 +189,8 @@ public class MatchPredicate extends Predicate {
         }
         MatchPredicate other = (MatchPredicate) obj;
         return other.op == op
+                && Objects.equals(options, other.options)
+                && Objects.equals(searchAnalyzer, other.searchAnalyzer)
                 && Objects.equals(explicitAnalyzer, other.explicitAnalyzer)
                 && Objects.equals(invertedIndexAnalyzerName, other.invertedIndexAnalyzerName)
                 && Objects.equals(invertedIndexParser, other.invertedIndexParser);
@@ -180,7 +203,8 @@ public class MatchPredicate extends Predicate {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), op, explicitAnalyzer, invertedIndexAnalyzerName, invertedIndexParser);
+        return Objects.hash(super.hashCode(), op, explicitAnalyzer, invertedIndexAnalyzerName, invertedIndexParser,
+                options, searchAnalyzer);
     }
 
     String analyzerSqlFragment() {

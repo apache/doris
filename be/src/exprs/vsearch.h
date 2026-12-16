@@ -45,6 +45,9 @@ public:
     uint64_t get_digest(uint64_t seed) const override;
 
     const TSearchParam& get_search_param() const { return _search_param; }
+    const InvertedIndexAnalyzerCtx* query_analyzer_ctx() const override {
+        return _search_analyzer.get();
+    }
     bool enable_cache() const { return _enable_cache; }
 
     Status prepare(RuntimeState* state, const RowDescriptor& row_desc,
@@ -52,6 +55,7 @@ public:
 
 private:
     TSearchParam _search_param;
+    std::shared_ptr<const InvertedIndexAnalyzerCtx> _search_analyzer;
     std::string _original_dsl;
     // Serialized _search_param, so every DSL field joins the digest. Empty disables the cache.
     std::string _search_param_key;

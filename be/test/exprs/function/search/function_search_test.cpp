@@ -820,6 +820,28 @@ TEST_F(FunctionSearchTest, TestEvaluateInvertedIndexWithSearchParamEmptyInputs) 
     EXPECT_EQ(ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND, status.code());
 }
 
+TEST_F(FunctionSearchTest, CacheSignatureIncludesQueryPolicyAndComponentIds) {
+    TSearchParam param;
+    param.original_dsl = "body:hello";
+    param.root = make_leaf_clause("TERM", "hello");
+    auto signature = [&] { return FunctionSearch::dsl_cache_signature(param, nullptr); };
+    const auto original = signature();
+    ASSERT_FALSE(original.empty());
+    TSearchAnalyzer binding;
+    binding.__set_name("custom");
+    binding.__set_policy_id(123);
+    binding.__set_component_ids({{"tokenizer", 456}});
+    param.__set_search_analyzer(binding);
+    const auto overridden = signature();
+    ASSERT_FALSE(overridden.empty());
+    EXPECT_NE(original, overridden);
+    param.search_analyzer.component_ids["tokenizer"] = 457;
+    EXPECT_NE(overridden, signature());
+    param.search_analyzer = binding;
+    param.search_analyzer.policy_id = 124;
+    EXPECT_NE(overridden, signature());
+}
+
 TEST_F(FunctionSearchTest, TestEmptySearchParam) {
     // Test completely empty search param
     TSearchParam empty_param;
@@ -2169,6 +2191,25 @@ TEST_F(FunctionSearchTest, TestSniiNativeReceivesTermsFromTheSelectedAnalyzer) {
     ASSERT_EQ(1U, bindings.size());
     ASSERT_NE(nullptr, bindings.begin()->second.analyzer_context);
     EXPECT_EQ(analyzer.name, bindings.begin()->second.analyzer_context->analyzer_name);
+
+    // The index splits on whitespace only. A query override splits on punctuation
+    // without changing the resolved reader or the index analyzer for later requests.
+    TSearchAnalyzer binding;
+    binding.__set_name("standard");
+    const auto override_ctx = FunctionSearch::bind_search_analyzer(binding);
+    const auto clause = make_leaf_clause("ANY", "Running,QUICKLY");
+    status = function_search->build_query_recursive(clause, context, resolver, &query, &binding_key,
+                                                    "OR", 0, 3, true, override_ctx.get());
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(2U, reader->fake_source->prepared.size());
+    EXPECT_EQ((std::vector<std::string> {"running", "quickly"}),
+              reader->fake_source->prepared.back());
+    status = function_search->build_query_recursive(clause, context, resolver, &query, &binding_key,
+                                                    "OR", 0, 3);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(3U, reader->fake_source->prepared.size());
+    EXPECT_EQ((std::vector<std::string> {"running,quickly"}), reader->fake_source->prepared.back());
+    EXPECT_EQ(1U, bindings.size());
     scoped_policy_mgr.apply_policy_changes({}, {tokenizer.id, analyzer.id});
 }
 

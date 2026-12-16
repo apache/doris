@@ -66,6 +66,15 @@ public class PipelineExecutionTaskBuilder {
             throw new IllegalStateException("Private RPC TLS requires local query workers; set "
                     + "use_arrow_flight=true on the remote Doris catalog to read its results into local workers");
         }
+        if (coordinatorContext.requiresSearchAnalyzer) {
+            for (DistributedPlanWorker worker : workerToFragmentsParam.keySet()) {
+                Backend backend = ((BackendWorker) worker).getBackend();
+                if (!backend.isSearchAnalyzerSupported()) {
+                    throw new IllegalStateException("MATCH and SEARCH analyzer options require an upgraded backend"
+                            + " with a fresh capability heartbeat. Check backend " + backend.getId());
+                }
+            }
+        }
         PipelineExecutionTask pipelineExecutionTask = new PipelineExecutionTask(
                 coordinatorContext,
                 buildMultiFragmentTasks(coordinatorContext, workerToFragmentsParam)

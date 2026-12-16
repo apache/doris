@@ -32,6 +32,10 @@
 #include "storage/index/inverted/common/query_info.h"
 #include "storage/olap_common.h"
 
+namespace doris {
+class TSearchAnalyzer;
+}
+
 namespace doris::segment_v2::inverted_index {
 
 class InvertedIndexAnalyzer {
@@ -54,6 +58,7 @@ public:
                                                         std::string* resolved_name = nullptr,
                                                         std::string* legacy_name = nullptr,
                                                         int64_t* resolved_policy_id = nullptr);
+    static AnalyzerProviderPtr create_search_analyzer(const TSearchAnalyzer& binding);
 
     // The terms of `text` with their positions, for callers that tokenize many values with one
     // stream and one batch. An empty term is dropped together with its position increment.

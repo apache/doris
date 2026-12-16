@@ -57,6 +57,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private boolean supportsNativeFileEncryption;
     @SerializedName("supportsLanceApproxMode")
     private boolean supportsLanceApproxMode;
+    @SerializedName("supportsSearchAnalyzer")
+    private boolean supportsSearchAnalyzer;
     @SerializedName("nativeFileEncryptionVersion")
     private int nativeFileEncryptionVersion;
     @SerializedName("supportsNativeAvroReader")
@@ -168,6 +170,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setPaimonRustReaderSupported(boolean supported) {
         this.supportsPaimonRustReader = supported;
+    }
+
+    public boolean isSearchAnalyzerSupported() {
+        return supportsSearchAnalyzer;
+    }
+
+    public void setSearchAnalyzerSupported(boolean supported) {
+        this.supportsSearchAnalyzer = supported;
     }
 
     public boolean isLanceApproxModeSupported() {

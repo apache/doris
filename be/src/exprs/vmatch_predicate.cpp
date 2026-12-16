@@ -104,7 +104,7 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
                             .analyzer_key;
         }
         if (bound_name != resolved.provider_name) {
-            // Reader selection and query tokenization must use the same policy binding.
+            // Reader selection and row tokenization must use the same policy binding.
             _analyzer_ctx->analyzer_key =
                     AnalyzerConfigParser::parse(bound_name, node.match_predicate.parser_type,
                                                 node.match_predicate.parser_mode,
@@ -131,6 +131,14 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
         // A light index change can leave old segments in place across a same-name policy
         // recreation. Use the ID captured with the provider, not a second lookup by name.
         _match_predicate_key.append(reinterpret_cast<const char*>(&policy_id), sizeof(policy_id));
+    }
+    if (node.match_predicate.__isset.search_analyzer) {
+        // Raw query results and in-flight requests also depend on the override.
+        THROW_IF_ERROR(st);
+        _analyzer_ctx->match_predicate_key = _match_predicate_key;
+        _analyzer_ctx->search_analyzer =
+                inverted_index::InvertedIndexAnalyzer::create_search_analyzer(
+                        node.match_predicate.search_analyzer);
     }
 }
 
