@@ -21,13 +21,16 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DNSCache;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -36,6 +39,9 @@ import org.mockito.Mockito;
 import java.lang.reflect.Constructor;
 import java.net.UnknownHostException;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Unit tests for BackendServiceProxy to verify DNS cache integration
@@ -48,6 +54,11 @@ public class BackendServiceProxyTest {
     private MockedStatic<Env> envMockedStatic;
     private boolean originalFqdnMode;
     private int originalProxyNum;
+
+    @BeforeAll
+    public static void initMetrics() {
+        MetricRepo.init();
+    }
 
     @BeforeEach
     public void setUp() {
@@ -342,6 +353,82 @@ public class BackendServiceProxyTest {
 
         RpcException exception = Assertions.assertThrows(RpcException.class, () -> proxy.syncTabletMeta(address, request));
         Assertions.assertTrue(exception.getMessage().contains(hostname));
+    }
+
+    @Test
+    public void testRemoveProxyConditionalMatchesClientIdentity() throws Exception {
+        String hostname = "backend-host.example.com";
+        String sameIp = "10.0.0.1";
+        TNetworkAddress address = new TNetworkAddress(hostname, 9060);
+        Mockito.when(mockDnsCache.get(hostname)).thenReturn(sameIp);
+
+        BackendServiceClient c1 = Mockito.mock(BackendServiceClient.class);
+        BackendServiceClient c2 = Mockito.mock(BackendServiceClient.class);
+        Mockito.when(c1.isNormalState()).thenReturn(true);
+        Mockito.when(c2.isNormalState()).thenReturn(true);
+
+        Map<TNetworkAddress, Object> serviceMap = Deencapsulation.getField(proxy, "serviceMap");
+        serviceMap.put(address, newBackendServiceClientExtIp(sameIp, c1));
+
+        proxy.removeProxy(address, c2);
+        proxy.removeProxy(address, null);
+        Assertions.assertSame(c1, Deencapsulation.invoke(proxy, "getProxy", address));
+        Mockito.verify(c1, Mockito.never()).shutdown();
+        Mockito.verify(c2, Mockito.never()).shutdown();
+
+        serviceMap.put(address, newBackendServiceClientExtIp(sameIp, c2));
+        proxy.removeProxy(address, c1);
+        Assertions.assertSame(c2, Deencapsulation.invoke(proxy, "getProxy", address));
+        Mockito.verify(c1, Mockito.never()).shutdown();
+        Mockito.verify(c2, Mockito.never()).shutdown();
+
+        ReentrantLock lock = Deencapsulation.getField(proxy, "lock");
+        Mockito.doAnswer(invocation -> {
+            Assertions.assertFalse(lock.isHeldByCurrentThread());
+            return null;
+        }).when(c2).shutdown();
+
+        proxy.removeProxy(address, c2);
+        proxy.removeProxy(address, c2);
+        Assertions.assertTrue(serviceMap.isEmpty());
+        Mockito.verify(c2, Mockito.times(1)).shutdown();
+    }
+
+    @Test
+    public void testExecPlanFragmentFuturesBindSendingClient() throws Exception {
+        String hostname = "backend-host.example.com";
+        String resolvedIp = "10.0.0.1";
+        TNetworkAddress address = new TNetworkAddress(hostname, 9060);
+        Mockito.when(mockDnsCache.get(hostname)).thenReturn(resolvedIp);
+
+        BackendServiceClient client = Mockito.mock(BackendServiceClient.class);
+        Mockito.when(client.isNormalState()).thenReturn(true);
+        InternalService.PExecPlanFragmentResult expected = InternalService.PExecPlanFragmentResult.getDefaultInstance();
+        Mockito.when(client.execPlanFragmentAsync(Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(expected));
+        Mockito.when(client.execPlanFragmentPrepareAsync(Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(expected));
+        Mockito.when(client.execPlanFragmentStartAsync(Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(expected));
+
+        Map<TNetworkAddress, Object> serviceMap = Deencapsulation.getField(proxy, "serviceMap");
+        serviceMap.put(address, newBackendServiceClientExtIp(resolvedIp, client));
+
+        Future<InternalService.PExecPlanFragmentResult> singlePhase =
+                proxy.execPlanFragmentsAsync(address, ByteString.EMPTY, false);
+        Future<InternalService.PExecPlanFragmentResult> prepare =
+                proxy.execPlanFragmentsAsync(address, ByteString.EMPTY, true);
+        Future<InternalService.PExecPlanFragmentResult> start = proxy.execPlanFragmentStartAsync(
+                address, InternalService.PExecPlanFragmentStartRequest.getDefaultInstance());
+
+        Assertions.assertSame(client, BackendServiceProxy.getRpcClient(singlePhase));
+        Assertions.assertSame(client, BackendServiceProxy.getRpcClient(prepare));
+        Assertions.assertSame(client, BackendServiceProxy.getRpcClient(start));
+        Assertions.assertSame(expected, singlePhase.get());
+        Assertions.assertSame(expected, prepare.get());
+        Assertions.assertSame(expected, start.get());
+        Assertions.assertNull(BackendServiceProxy.getRpcClient(CompletableFuture.completedFuture(expected)));
+        Assertions.assertNull(BackendServiceProxy.getRpcClient(null));
     }
 
     private Object newBackendServiceClientExtIp(String realIp, BackendServiceClient client) throws Exception {
