@@ -25,21 +25,25 @@ namespace doris {
 class DummyTaskQueue final : public MultiCoreTaskQueue {
     explicit DummyTaskQueue(int core_size) : MultiCoreTaskQueue(core_size) {}
     ~DummyTaskQueue() override = default;
-    std::shared_ptr<PipelineTask> take(int core_id) override {
+    PipelineTaskSPtr take(int core_id) {
+        int queue_level = -1;
+        return take(core_id, &queue_level);
+    }
+    PipelineTaskSPtr take(int core_id, int* queue_level) override {
         std::shared_ptr<PipelineTask> task = nullptr;
         do {
             DCHECK(_prio_task_queues.size() > core_id)
                     << " list size: " << _prio_task_queues.size() << " core_id: " << core_id
                     << " _core_size: " << _core_size << " _next_core: " << _next_core.load();
-            task = _prio_task_queues[core_id].try_take(false);
+            task = _prio_task_queues[core_id].try_take(false, queue_level);
             if (task) {
                 break;
             }
-            task = _steal_take(core_id);
+            task = _steal_take(core_id, queue_level);
             if (task) {
                 break;
             }
-            task = _prio_task_queues[core_id].take(1);
+            task = _prio_task_queues[core_id].take(queue_level, 1);
             if (task) {
                 break;
             }

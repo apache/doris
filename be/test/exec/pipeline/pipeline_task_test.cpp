@@ -835,6 +835,86 @@ TEST_F(PipelineTaskTest, TEST_CLOSED_TASK_REJECTS_HYBRID_SUBMIT_BEFORE_FINALIZE)
     EXPECT_TRUE(task->finalize().ok());
 }
 
+class SchedulerAccountingTask : public PipelineTask {
+public:
+    SchedulerAccountingTask() { _core_change_times = &_core_changes; }
+
+private:
+    RuntimeProfile::Counter _core_changes {TUnit::UNIT};
+};
+
+TEST_F(PipelineTaskTest, TEST_ENQUEUE_DURING_RUNTIME_ACCOUNTING) {
+    MultiCoreTaskQueue queue(2);
+    auto task = std::make_shared<SchedulerAccountingTask>();
+    ASSERT_FALSE(task->set_running(true));
+
+    // Leave the affinity and runtime reads unordered with respect to the worker's writes
+    // so TSan can detect a regression even if the two threads run back to back.
+    std::thread wake_up([&]() { EXPECT_TRUE(queue.push_back(task).ok()); });
+    task->set_thread_id(1);
+    queue.update_statistics(task.get(), 1, 0, 42);
+    task->set_running(false);
+    wake_up.join();
+
+    EXPECT_EQ(task->get_thread_id(2), 1);
+    EXPECT_EQ(task->get_runtime_ns(), 42);
+    queue.close();
+}
+
+TEST_F(PipelineTaskTest, TEST_SCHEDULER_ACCOUNTS_FOR_STOLEN_TASK_BEFORE_RELEASE) {
+    struct RequeuedTask final : SchedulerAccountingTask {
+        Status execute(bool* /*done*/) override {
+            on_execute();
+            // Give the timer a measurable interval even on a microsecond clock.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return Status::OK();
+        }
+
+        bool set_running(bool running) override {
+            if (!running) {
+                runtime_at_release = get_runtime_ns();
+            }
+            return PipelineTask::set_running(running);
+        }
+
+        std::function<void()> on_execute;
+        uint64_t runtime_at_release = 0;
+    };
+
+    TaskScheduler scheduler(2, "accounting", nullptr);
+    auto& queue = scheduler._task_queue;
+    auto task = std::make_shared<RequeuedTask>();
+    task->_fragment_context = _context;
+
+    // A previous slice requeued at the level-0 limit, then crossed it before releasing.
+    constexpr uint64_t level_limit = 1'000'000'000;
+    task->inc_runtime_ns(level_limit);
+    ASSERT_TRUE(queue.push_back(task, 0).ok());
+    task->inc_runtime_ns(1);
+    const auto initial_runtime = task->get_runtime_ns();
+    task->on_execute = [&]() {
+        scheduler._need_to_stop = true; // Run a single dispatch synchronously.
+        EXPECT_EQ(task->get_thread_id(2), 1);
+        ASSERT_TRUE(scheduler.submit(task).ok());
+        // Worker 0 steals the next slice before worker 1 has finished the current one.
+        int next_level = -1;
+        auto next = queue._steal_take(0, &next_level);
+        ASSERT_EQ(next, task);
+        next->pop_out_runnable_queue();
+        EXPECT_EQ(next_level, 1);
+        EXPECT_TRUE(next->set_running(true));
+    };
+    scheduler._do_work(1);
+
+    EXPECT_FALSE(task->is_running());
+    EXPECT_GE(task->runtime_at_release, initial_runtime + 1'000'000);
+    EXPECT_EQ(task->get_runtime_ns(), task->runtime_at_release);
+    EXPECT_EQ(queue._prio_task_queues[1]._sub_queues[0]._runtime.load(),
+              task->get_runtime_ns() - initial_runtime);
+    EXPECT_EQ(queue._prio_task_queues[1]._sub_queues[1]._runtime.load(), 0);
+    EXPECT_EQ(queue._prio_task_queues[0]._sub_queues[0]._runtime.load(), 0);
+}
+
 TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {
     auto num_instances = 1;
     auto pip_id = 0;
