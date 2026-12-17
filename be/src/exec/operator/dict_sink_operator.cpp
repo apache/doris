@@ -17,9 +17,11 @@
 
 #include "exec/operator/dict_sink_operator.h"
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
+#include "core/value/quantile_state.h"
 #include "exprs/function/complex_hash_map_dictionary.h"
 #include "exprs/function/dictionary_factory.h"
 #include "exprs/function/dictionary_util.h"
@@ -35,6 +37,16 @@ Status DictSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& info) {
         RETURN_IF_ERROR(p._output_vexpr_ctxs[i]->clone(state, _output_vexpr_ctxs[i]));
     }
     return Status::OK();
+}
+
+Status DictSinkLocalState::close(RuntimeState* state, Status exec_status) {
+    // Cancellation can leave buffered columns here before load_dict consumes them.
+    if (_dict_input_block.columns() != 0) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+                ExecEnv::GetInstance()->dict_factory()->mem_tracker());
+        _dict_input_block.clear();
+    }
+    return Base::close(state, exec_status);
 }
 
 Status DictSinkLocalState::load_dict(RuntimeState* state) {
@@ -170,7 +182,10 @@ Status DictSinkOperatorX::sink_impl(RuntimeState* state, Block* in_block, bool e
     }
 
     if (in_block->rows() != 0) {
+        const auto first_row = local_state._dict_input_block.rows();
         RETURN_IF_ERROR(local_state._dict_input_block.merge_ignore_overflow(std::move(*in_block)));
+        RETURN_IF_CATCH_EXCEPTION(
+                QuantileState::own_batch_digests(local_state._dict_input_block, first_row));
     }
 
     if (eos) {

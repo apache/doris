@@ -38,6 +38,7 @@
 #include "storage/tablet/tablet_schema.h"
 
 namespace doris {
+class IColumn;
 
 class SlotDescriptor;
 class TabletSchema;
@@ -277,6 +278,7 @@ private:
                           std::function<int(RowInBlock*, RowInBlock*)> cmp);
     template <bool is_final>
     void _finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, int row_pos);
+    void _add_aggregate_value(RowInBlock* dst, size_t cid, const IColumn* column, size_t row_pos);
     void _init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block);
     void _clear_row_agg(RowInBlock* row);
 

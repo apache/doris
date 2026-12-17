@@ -39,6 +39,7 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "storage/field_type.h"
 #include "storage/olap_define.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
@@ -334,9 +335,7 @@ void MemTable::_aggregate_two_row_with_sequence_map(MutableBlock& mutable_block,
         for (auto cid : it.second) {
             if (cid < _num_columns) {
                 auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-                _agg_functions[cid]->add(dst_row->agg_places(cid),
-                                         const_cast<const doris::IColumn**>(&col_ptr),
-                                         src_row->_row_pos, _arena);
+                _add_aggregate_value(dst_row, cid, col_ptr, src_row->_row_pos);
             }
         }
         if (sequence < _num_columns) {
@@ -376,9 +375,7 @@ void MemTable::_aggregate_two_row_in_block(MutableBlock& mutable_block, RowInBlo
         DCHECK(_skip_bitmap_col_idx == -1);
         for (size_t cid = _tablet_schema->num_key_columns(); cid < _num_columns; ++cid) {
             auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-            _agg_functions[cid]->add(dst_row->agg_places(cid),
-                                     const_cast<const doris::IColumn**>(&col_ptr),
-                                     src_row->_row_pos, _arena);
+            _add_aggregate_value(dst_row, cid, col_ptr, src_row->_row_pos);
         }
     } else {
         DCHECK(_skip_bitmap_col_idx != -1);
@@ -393,9 +390,7 @@ void MemTable::_aggregate_two_row_in_block(MutableBlock& mutable_block, RowInBlo
                 continue;
             }
             auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-            _agg_functions[cid]->add(dst_row->agg_places(cid),
-                                     const_cast<const doris::IColumn**>(&col_ptr),
-                                     src_row->_row_pos, _arena);
+            _add_aggregate_value(dst_row, cid, col_ptr, src_row->_row_pos);
         }
     }
 }
@@ -564,11 +559,8 @@ void MemTable::_finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, i
             row->remove_init_agg();
         } else {
             for (size_t i = _tablet_schema->num_key_columns(); i < _num_columns; ++i) {
-                auto function = _agg_functions[i];
-                auto* agg_place = row->agg_places(i);
-                auto* col_ptr = _output_mutable_block.get_column_by_position(i).get();
-                function->add(agg_place, const_cast<const doris::IColumn**>(&col_ptr), row_pos,
-                              _arena);
+                _add_aggregate_value(row, i, _output_mutable_block.get_column_by_position(i).get(),
+                                     row_pos);
             }
         }
     } else {
@@ -582,6 +574,20 @@ void MemTable::_finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, i
     if constexpr (!is_final) {
         row->_row_pos = row_pos;
     }
+}
+
+void MemTable::_add_aggregate_value(RowInBlock* dst, size_t cid, const IColumn* column,
+                                    size_t row_pos) {
+    auto* place = dst->agg_places(cid);
+    // A native quantile may share its holder with the input and sibling tables.
+    // Charge new COW buffers to this task, outside the per-table consumer. Serialized
+    // AGG_STATE values have private accumulators and keep the normal write tracker.
+    if (UNLIKELY(_tablet_schema->column(cid).type() == FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE)) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_resource_ctx->memory_context()->mem_tracker());
+        _agg_functions[cid]->add(place, &column, row_pos, _arena);
+        return;
+    }
+    _agg_functions[cid]->add(place, &column, row_pos, _arena);
 }
 
 void MemTable::_init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block) {
@@ -604,9 +610,7 @@ void MemTable::_init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block) {
     row->init_agg_places(agg_mem, _offsets_of_aggregate_states.data());
     for (cid = first_value_column; cid < _num_columns; ++cid) {
         auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-        auto* data = row->agg_places(cid);
-        _agg_functions[cid]->add(data, const_cast<const doris::IColumn**>(&col_ptr), row->_row_pos,
-                                 _arena);
+        _add_aggregate_value(row, cid, col_ptr, row->_row_pos);
     }
 }
 void MemTable::_clear_row_agg(RowInBlock* row) {

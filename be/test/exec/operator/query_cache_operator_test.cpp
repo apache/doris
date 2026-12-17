@@ -422,7 +422,7 @@ TEST_F(QueryCacheOperatorTest, test_hit_cache) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, version, result, {0, 2, 3}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, version, result, {0, 2, 3}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -487,7 +487,7 @@ TEST_F(QueryCacheOperatorTest, test_stale_full_recompute) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({100, 200});
-        query_cache->insert(cache_key, 100, result, {0}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -543,7 +543,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_merge) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -642,7 +642,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_over_entry_limit) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0).ok());
     }
 
     source->_cache_param = cache_param;
@@ -721,7 +721,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_write_back_infeasible) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4, 5});
-        query_cache->insert(cache_key, 100, result, {0}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -815,7 +815,7 @@ TEST_F(QueryCacheOperatorTest, test_incremental_fallback_reason_in_profile) {
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({100, 200});
-        query_cache->insert(cache_key, 100, result, {0}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -910,7 +910,7 @@ TEST_F(QueryCacheOperatorTest, test_hit_cache_multi_block_reordered_slots) {
         result.push_back(std::make_unique<Block>());
         *result.back() = Block({ColumnHelper::create_column_with_name<DataTypeInt32>({3}),
                                 ColumnHelper::create_column_with_name<DataTypeInt64>({30})});
-        query_cache->insert(cache_key, version, result, {11, 10}, 1);
+        EXPECT_TRUE(query_cache->insert(cache_key, version, result, {11, 10}, 1).ok());
     }
 
     source->_cache_param = cache_param;
@@ -993,7 +993,8 @@ TEST_F(QueryCacheOperatorTest, test_incremental_reordered_write_back) {
         result.push_back(std::make_unique<Block>());
         *result.back() = Block({ColumnHelper::create_column_with_name<DataTypeInt32>({3}),
                                 ColumnHelper::create_column_with_name<DataTypeInt64>({30})});
-        query_cache->insert(cache_key, 100, result, {11, 10}, 1, /*delta_count=*/0);
+        EXPECT_TRUE(
+                query_cache->insert(cache_key, 100, result, {11, 10}, 1, /*delta_count=*/0).ok());
     }
 
     source->_cache_param = cache_param;
@@ -1123,7 +1124,7 @@ TEST_F(QueryCacheOperatorTest, test_failed_final_delta_merge_publishes_nothing) 
         CacheResult result;
         result.push_back(std::make_unique<Block>());
         *result.back() = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3});
-        query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0);
+        EXPECT_TRUE(query_cache->insert(cache_key, 100, result, {0}, 1, /*delta_count=*/0).ok());
     }
 
     source->_cache_param = cache_param;

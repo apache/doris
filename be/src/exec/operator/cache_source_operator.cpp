@@ -254,16 +254,16 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
         // BEFORE the block is merged, so a deferred/unconditional commit
         // would publish an entry that is missing the failed block under the
         // current version, and a later exact hit would silently serve it.
-        auto commit_entry_if_finished = [&]() {
+        auto commit_entry_if_finished = [&]() -> Status {
             if (*eos) {
                 local_state.custom_profile()->add_info_string(
                         "InsertCache", std::to_string(local_state._need_insert_cache));
                 if (local_state._need_insert_cache) {
-                    local_state._global_cache->insert(local_state._cache_key, local_state._version,
-                                                      local_state._local_cache_blocks,
-                                                      local_state._slot_orders,
-                                                      local_state._current_query_cache_bytes,
-                                                      local_state._insert_delta_count);
+                    RETURN_IF_ERROR(local_state._global_cache->insert(
+                            local_state._cache_key, local_state._version,
+                            local_state._local_cache_blocks, local_state._slot_orders,
+                            local_state._current_query_cache_bytes, local_state._insert_delta_count,
+                            _cache_param.entry_max_bytes));
                     local_state._local_cache_blocks.clear();
                     // Latch off so the commit is exactly-once by construction:
                     // a spurious re-poll after eos (no in-tree driver does
@@ -276,14 +276,14 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
                     local_state._need_insert_cache = false;
                 }
             }
+            return Status::OK();
         };
 
         auto queue_block = DORIS_TRY(local_state._shared_state->data_queue.get_block_from_queue());
         *eos = queue_block.eos;
 
         if (!queue_block.block) {
-            commit_entry_if_finished();
-            return Status::OK();
+            return commit_entry_if_finished();
         }
 
         auto& output_block = queue_block.block;
@@ -302,7 +302,7 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
         } else {
             *block = std::move(*output_block);
         }
-        commit_entry_if_finished();
+        RETURN_IF_ERROR(commit_entry_if_finished());
     }
 
     local_state.reached_limit(block, eos);

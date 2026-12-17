@@ -50,11 +50,13 @@
 #include <iostream>
 #include <memory>
 #include <queue>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include "common/factory_creator.h"
 #include "common/logging.h"
+#include "core/custom_allocator.h"
 
 namespace doris {
 
@@ -95,9 +97,9 @@ private:
 };
 
 struct CentroidList {
-    CentroidList(const std::vector<Centroid>& s) : iter(s.cbegin()), end(s.cend()) {}
-    std::vector<Centroid>::const_iterator iter;
-    std::vector<Centroid>::const_iterator end;
+    CentroidList(const DorisVector<Centroid>& s) : iter(s.cbegin()), end(s.cend()) {}
+    DorisVector<Centroid>::const_iterator iter;
+    DorisVector<Centroid>::const_iterator end;
 
     bool advance() { return ++iter != end; }
 };
@@ -112,7 +114,7 @@ public:
 };
 
 using CentroidListQueue =
-        std::priority_queue<CentroidList, std::vector<CentroidList>, CentroidListComparator>;
+        std::priority_queue<CentroidList, DorisVector<CentroidList>, CentroidListComparator>;
 
 struct CentroidComparator {
     bool operator()(const Centroid& a, const Centroid& b) const { return a.mean() < b.mean(); }
@@ -130,7 +132,7 @@ class TDigest {
         }
     };
     using TDigestQueue =
-            std::priority_queue<const TDigest*, std::vector<const TDigest*>, TDigestComparator>;
+            std::priority_queue<const TDigest*, DorisVector<const TDigest*>, TDigestComparator>;
 
 public:
     TDigest() : TDigest(10000) {}
@@ -152,7 +154,7 @@ public:
         // exactly the same compression thresholds as before.
     }
 
-    TDigest(std::vector<Centroid>&& processed, std::vector<Centroid>&& unprocessed,
+    TDigest(DorisVector<Centroid>&& processed, DorisVector<Centroid>&& unprocessed,
             Value compression, Index unmerged_size, Index merged_size)
             : TDigest(compression, unmerged_size, merged_size) {
         _processed = std::move(processed);
@@ -167,7 +169,7 @@ public:
         _update_cumulative();
     }
 
-    static Weight weight(std::vector<Centroid>& centroids) noexcept {
+    static Weight weight(DorisVector<Centroid>& centroids) noexcept {
         Weight w = 0.0;
         for (auto centroid : centroids) {
             w += centroid.weight();
@@ -177,17 +179,11 @@ public:
 
     TDigest(const TDigest&) = default;
 
-    TDigest& operator=(TDigest&& o) {
+    TDigest& operator=(TDigest&& o) noexcept {
         _compression = o._compression;
         _max_processed = o._max_processed;
         _max_unprocessed = o._max_unprocessed;
-        _processed_weight = o._processed_weight;
-        _unprocessed_weight = o._unprocessed_weight;
-        _processed = std::move(o._processed);
-        _unprocessed = std::move(o._unprocessed);
-        _cumulative = std::move(o._cumulative);
-        _min = o._min;
-        _max = o._max;
+        _take_samples(std::move(o));
         return *this;
     }
 
@@ -204,10 +200,7 @@ public:
     }
 
     // merge in another t-digest
-    void merge(const TDigest* other) {
-        std::vector<const TDigest*> others {other};
-        add(others.cbegin(), others.cend());
-    }
+    void merge(const TDigest* other) { add(std::span(&other, 1)); }
 
     void merge_preserving_extrema(const TDigest* other) {
         // A low-C source can have min=0 while its first weighted centroid has mean=33.
@@ -240,34 +233,33 @@ public:
         // once per partial so capacities follow the compressed sizes rather than
         // the high-C source or prior geometric growth.
         // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        std::vector<Centroid>(_processed).swap(_processed);
-        std::vector<Centroid>().swap(_unprocessed);
+        DorisVector<Centroid>(_processed).swap(_processed);
+        DorisVector<Centroid>().swap(_unprocessed);
         // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        std::vector<Weight>(_cumulative).swap(_cumulative);
+        DorisVector<Weight>(_cumulative).swap(_cumulative);
     }
 
-    const std::vector<Centroid>& processed() const { return _processed; }
+    const DorisVector<Centroid>& processed() const { return _processed; }
 
-    const std::vector<Centroid>& unprocessed() const { return _unprocessed; }
+    const DorisVector<Centroid>& unprocessed() const { return _unprocessed; }
 
     Index max_unprocessed() const { return _max_unprocessed; }
 
     Index max_processed() const { return _max_processed; }
 
-    void add(std::vector<const TDigest*> digests) { add(digests.cbegin(), digests.cend()); }
+    size_t allocated_bytes() const {
+        return (_processed.capacity() + _unprocessed.capacity()) * sizeof(Centroid) +
+               _cumulative.capacity() * sizeof(Weight);
+    }
 
-    // merge in a vector of tdigests in the most efficient manner possible
-    // in constant space
-    // works for any value of K_HIGH_WATER
-    void add(std::vector<const TDigest*>::const_iterator iter,
-             std::vector<const TDigest*>::const_iterator end) {
-        if (iter != end) {
-            auto size = std::distance(iter, end);
+    void add(std::span<const TDigest* const> digests) {
+        if (!digests.empty()) {
+            auto size = digests.size();
             TDigestQueue pq(TDigestComparator {});
-            for (; iter != end; iter++) {
-                pq.push((*iter));
+            for (const auto* digest : digests) {
+                pq.push(digest);
             }
-            std::vector<const TDigest*> batch;
+            DorisVector<const TDigest*> batch;
             batch.reserve(size);
 
             size_t total_size = 0;
@@ -522,6 +514,33 @@ public:
 
     void compress() { _process(); }
 
+    // A reader can fail its memory check while building the cumulative index, after
+    // _process() has cleared the pending samples. Keep the shared digest retryable.
+    void compress_for_read() {
+        // At most n centroids survive, and the cumulative index has one extra entry.
+        // A growing window usually adds just one sample and can reuse all three buffers
+        // without another allocation check after the shared state starts changing.
+        const auto n = total_size();
+        if (_unprocessed.capacity() >= n && _processed.capacity() >= n &&
+            _cumulative.capacity() > n) {
+            _process();
+            return;
+        }
+
+        // Stage only pending samples. Merge directly from the old sorted run and
+        // rebuild the index instead of copying it. Grow with the existing run, not
+        // the configured maximum, so the next row need not allocate again.
+        TDigest next(_compression);
+        const auto growth = 2 * _processed.size();
+        next._unprocessed.reserve(std::max(n, growth));
+        next._unprocessed.assign(_unprocessed.begin(), _unprocessed.end());
+        next._processed.reserve(growth);
+        next._cumulative.reserve(growth);
+        next._process(*this);
+        // QuantileState also reads the compression settings outside its digest lock.
+        _take_samples(std::move(next));
+    }
+
     // add a single centroid to the unprocessed vector, processing previously unprocessed sorted if our limit has
     // been reached.
     bool add(Value x, Weight w) {
@@ -534,8 +553,8 @@ public:
         return true;
     }
 
-    void add(std::vector<Centroid>::const_iterator iter,
-             std::vector<Centroid>::const_iterator end) {
+    void add(DorisVector<Centroid>::const_iterator iter,
+             DorisVector<Centroid>::const_iterator end) {
         while (iter != end) {
             const size_t diff = std::distance(iter, end);
             const size_t room = _max_unprocessed - _unprocessed.size();
@@ -549,14 +568,14 @@ public:
         }
     }
 
-    uint32_t serialized_size() {
+    uint32_t serialized_size() const {
         return static_cast<uint32_t>(sizeof(uint32_t) + sizeof(Value) * 5 + sizeof(Index) * 2 +
                                      sizeof(uint32_t) * 3 + _processed.size() * sizeof(Centroid) +
                                      _unprocessed.size() * sizeof(Centroid) +
                                      _cumulative.size() * sizeof(Weight));
     }
 
-    size_t serialize(uint8_t* writer) {
+    size_t serialize(uint8_t* writer) const {
         uint8_t* dst = writer;
         uint32_t total_size = serialized_size();
         memcpy(writer, &total_size, sizeof(uint32_t));
@@ -664,11 +683,21 @@ private:
 
     Value _unprocessed_weight = 0.0;
 
-    std::vector<Centroid> _processed;
+    DorisVector<Centroid> _processed;
 
-    std::vector<Centroid> _unprocessed;
+    DorisVector<Centroid> _unprocessed;
 
-    std::vector<Weight> _cumulative;
+    DorisVector<Weight> _cumulative;
+
+    void _take_samples(TDigest&& other) noexcept {
+        _processed_weight = other._processed_weight;
+        _unprocessed_weight = other._unprocessed_weight;
+        _processed = std::move(other._processed);
+        _unprocessed = std::move(other._unprocessed);
+        _cumulative = std::move(other._cumulative);
+        _min = other._min;
+        _max = other._max;
+    }
 
     // return mean of i-th centroid
     Value _mean(int64_t i) const noexcept { return _processed[i].mean(); }
@@ -677,7 +706,7 @@ private:
     Weight _weight(int64_t i) const noexcept { return _processed[i].weight(); }
 
     // append all unprocessed centroids into current unprocessed vector
-    void _merge_unprocessed(const std::vector<const TDigest*>& tdigests) {
+    void _merge_unprocessed(const DorisVector<const TDigest*>& tdigests) {
         if (tdigests.size() == 0) {
             return;
         }
@@ -693,7 +722,7 @@ private:
     }
 
     // merge all processed centroids together into a single sorted vector
-    void _merge_processed(const std::vector<const TDigest*>& tdigests) {
+    void _merge_processed(const DorisVector<const TDigest*>& tdigests) {
         if (tdigests.size() == 0) {
             return;
         }
@@ -718,7 +747,7 @@ private:
             total += _processed.size();
         }
 
-        std::vector<Centroid> sorted;
+        DorisVector<Centroid> sorted;
         VLOG_CRITICAL << "total " << total;
         sorted.reserve(total);
 
@@ -759,18 +788,22 @@ private:
 
     // merges _unprocessed centroids and _processed centroids together and processes them
     // when complete, _unprocessed will be empty and _processed will have at most _max_processed centroids
-    void _process() {
+    void _process() { _process(*this); }
+
+    // The sorted run and its metadata may belong to a separate, read-only digest.
+    void _process(const TDigest& source) {
         CentroidComparator cc;
         // select percentile_approx(lo_orderkey,0.5) from lineorder;
         // have test pdqsort and RadixSort, find here pdqsort performance is better when data is struct Centroid
         // But when sort plain type like int/float of std::vector<T>, find RadixSort is better
         pdqsort(_unprocessed.begin(), _unprocessed.end(), cc);
         auto count = _unprocessed.size();
-        _unprocessed.insert(_unprocessed.end(), _processed.cbegin(), _processed.cend());
+        _unprocessed.insert(_unprocessed.end(), source._processed.cbegin(),
+                            source._processed.cend());
         std::inplace_merge(_unprocessed.begin(), _unprocessed.begin() + count, _unprocessed.end(),
                            cc);
 
-        _processed_weight += _unprocessed_weight;
+        _processed_weight = source._processed_weight + source._unprocessed_weight;
         _unprocessed_weight = 0;
         _processed.clear();
 
@@ -793,14 +826,14 @@ private:
             }
         }
         _unprocessed.clear();
-        _min = std::min(_min, _processed[0].mean());
+        _min = std::min(source._min, _processed[0].mean());
         VLOG_CRITICAL << "new _min " << _min;
-        _max = std::max(_max, (_processed.cend() - 1)->mean());
+        _max = std::max(source._max, (_processed.cend() - 1)->mean());
         VLOG_CRITICAL << "new _max " << _max;
         _update_cumulative();
     }
 
-    size_t _check_weights(const std::vector<Centroid>& sorted, Value total) {
+    size_t _check_weights(const DorisVector<Centroid>& sorted, Value total) {
         size_t bad_weight = 0;
         auto k1 = 0.0;
         auto q = 0.0;
