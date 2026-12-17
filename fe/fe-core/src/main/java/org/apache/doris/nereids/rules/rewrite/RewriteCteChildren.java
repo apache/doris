@@ -17,18 +17,25 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.annotation.DependsRules;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.executor.Rewriter;
 import org.apache.doris.nereids.jobs.rewrite.RewriteJob;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Score;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -37,6 +44,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
@@ -49,6 +57,7 @@ import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -68,14 +77,33 @@ public class RewriteCteChildren extends DefaultPlanRewriter<CascadesContext> imp
 
     private final List<RewriteJob> jobs;
     private final boolean runCboRules;
+    private final boolean projectMatchesOnEntry;
 
     public RewriteCteChildren(List<RewriteJob> jobs, boolean runCboRules) {
+        this(jobs, runCboRules, false);
+    }
+
+    private RewriteCteChildren(List<RewriteJob> jobs, boolean runCboRules, boolean projectMatchesOnEntry) {
         this.jobs = jobs;
         this.runCboRules = runCboRules;
+        this.projectMatchesOnEntry = projectMatchesOnEntry;
+    }
+
+    /**
+     * Keep MATCH intact for predicate pushdown, null inference and conflict simplification in the first pass.
+     * The final pass rebuilds CTE mappings after ClearContextStatus and pushes projections into scans.
+     */
+    public static RewriteCteChildren forFinalRewrite(List<RewriteJob> jobs, boolean runCboRules) {
+        return new RewriteCteChildren(jobs, runCboRules, true);
     }
 
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
+        // A MATCH projection does not produce the BM25 scores of a MATCH filter.
+        if (projectMatchesOnEntry && plan.containsType(LogicalCTEAnchor.class)
+                && plan.anyMatch(p -> isMatchOnConsumer((Plan) p)) && !plan.anyMatch(p -> hasScore((Plan) p))) {
+            plan = plan.accept(new SharedMatchProjection(plan), null);
+        }
         return plan.accept(this, jobContext.getCascadesContext());
     }
 
@@ -314,5 +342,183 @@ public class RewriteCteChildren extends DefaultPlanRewriter<CascadesContext> imp
             return pushPlanUnderAnchor(filter);
         }
         return child;
+    }
+
+    private static boolean isMatchOnConsumer(Plan plan) {
+        return plan instanceof LogicalFilter<?> filter && filter.child() instanceof LogicalCTEConsumer
+                && filter.getConjuncts().stream().anyMatch(Match.class::isInstance);
+    }
+
+    private static boolean hasScore(Plan plan) {
+        if (plan instanceof LogicalOlapScan) {
+            return BindScoreToOlapScan.findScoreSlot((LogicalOlapScan) plan).isPresent();
+        }
+        return plan.getExpressions().stream().anyMatch(e -> e.containsType(Score.class));
+    }
+
+    /** Project only the standalone predicates that ordinary pushdown placed directly on a CTE reader. */
+    private static class SharedMatchProjection extends DefaultPlanRewriter<Void> {
+        private final Map<CTEId, ProducerMatches> producers = new HashMap<>();
+
+        private SharedMatchProjection(Plan plan) {
+            // Anchors precede their readers. Collect positive requests first so a complementary NOT can
+            // reuse the same index result even when its reader occurs first in the plan.
+            plan.foreach(p -> {
+                if (p instanceof LogicalCTEProducer<?> producer) {
+                    producers.put(producer.getCteId(), new ProducerMatches(producer));
+                } else if (p instanceof LogicalFilter<?> filter
+                        && filter.child() instanceof LogicalCTEConsumer reader) {
+                    for (Expression predicate : filter.getConjuncts()) {
+                        if (predicate instanceof Match match) {
+                            request(reader, match);
+                        }
+                    }
+                }
+            });
+        }
+
+        private Optional<Slot> request(LogicalCTEConsumer reader, Match match) {
+            ProducerMatches matches = producers.get(reader.getCteId());
+            // An independently rewritten subtree can refer to an outside producer.
+            if (matches == null) {
+                return Optional.empty();
+            }
+            return matches.mapToProducer(reader, match)
+                    .map(key -> matches.outputs.computeIfAbsent(key, matches::createOutput).toSlot());
+        }
+
+        @Override
+        public Plan visitLogicalCTEProducer(LogicalCTEProducer<? extends Plan> producer, Void context) {
+            ProducerMatches matches = producers.get(producer.getCteId());
+            if (matches.outputs.isEmpty()) {
+                return super.visit(producer, context);
+            }
+            Plan child = producer.child().accept(this, context);
+            List<NamedExpression> outputs = new ArrayList<>(child.getOutput());
+            outputs.addAll(matches.outputs.values());
+            if (matches.dependency != null) {
+                child = matches.dependency.forwardThrough(child);
+            }
+            return producer.withChildren(new LogicalProject<>(outputs, child));
+        }
+
+        @Override
+        public Plan visitLogicalFilter(LogicalFilter<? extends Plan> filter, Void context) {
+            if (!(filter.child() instanceof LogicalCTEConsumer consumer)) {
+                return super.visit(filter, context);
+            }
+            ProducerMatches matches = producers.get(consumer.getCteId());
+            if (matches == null || matches.outputs.isEmpty()) {
+                return filter;
+            }
+            ReaderOutputs reader = new ReaderOutputs(consumer);
+            ImmutableSet.Builder<Expression> predicates = ImmutableSet.builder();
+            for (Expression predicate : filter.getConjuncts()) {
+                // Only unwrap a standalone NOT. Never pull MATCH out of a short-circuit expression.
+                Expression operand = predicate instanceof Not ? predicate.child(0) : predicate;
+                if (operand instanceof Match match) {
+                    Optional<Alias> output = matches.mapToProducer(consumer, match).map(matches.outputs::get);
+                    if (output.isPresent()) {
+                        Slot slot = reader.read(output.get().toSlot());
+                        predicates.add(predicate instanceof Not ? predicate.withChildren(slot) : slot);
+                        continue;
+                    }
+                }
+                predicates.add(predicate);
+            }
+            if (reader.newOutputs.isEmpty()) {
+                return filter;
+            }
+            // Keep the extra Booleans local to this filter, including for SELECT *.
+            return new LogicalProject<>(ImmutableList.copyOf(filter.getOutput()),
+                    filter.withConjunctsAndChild(predicates.build(), reader.withOutputs()));
+        }
+
+        private static class ReaderOutputs {
+            private final LogicalCTEConsumer consumer;
+            private final Map<Slot, Slot> newOutputs = new LinkedHashMap<>();
+
+            private ReaderOutputs(LogicalCTEConsumer consumer) {
+                this.consumer = consumer;
+            }
+
+            private Slot read(Slot producerSlot) {
+                return newOutputs.computeIfAbsent(producerSlot,
+                        key -> LogicalCTEConsumer.generateConsumerSlot(consumer.getName(), key));
+            }
+
+            private Plan withOutputs() {
+                Map<Slot, Slot> consumerToProducer = new LinkedHashMap<>(consumer.getConsumerToProducerOutputMap());
+                Multimap<Slot, Slot> producerToConsumer =
+                        LinkedHashMultimap.create(consumer.getProducerToConsumerOutputMap());
+                newOutputs.forEach((producerSlot, readerSlot) -> {
+                    producerToConsumer.put(producerSlot, readerSlot);
+                    consumerToProducer.put(readerSlot, producerSlot);
+                });
+                return consumer.withTwoMaps(consumerToProducer, producerToConsumer);
+            }
+
+            private Plan forwardThrough(Plan child) {
+                if (child instanceof LogicalProject<?> project) {
+                    List<NamedExpression> projects = new ArrayList<>(project.getProjects());
+                    projects.addAll(newOutputs.values());
+                    return project.withProjectsAndChild(projects, withOutputs());
+                }
+                return withOutputs();
+            }
+        }
+
+        private class ProducerMatches {
+            private final LogicalCTEProducer<?> producer;
+            private final Map<Match, Alias> outputs = new LinkedHashMap<>();
+            private ReaderOutputs dependency;
+
+            private ProducerMatches(LogicalCTEProducer<?> producer) {
+                this.producer = producer;
+            }
+
+            private Alias createOutput(Match match) {
+                // A projection over a materialized reader cannot use the underlying index. Follow only
+                // direct slots and renames, passing the Boolean back through each reader without filtering it.
+                Plan child = producer.child();
+                Expression input = match.left();
+                if (child instanceof LogicalProject<?> project && !project.isDistinct()) {
+                    input = project.getAliasToProducer().getOrDefault(input, input);
+                    child = project.child();
+                }
+                Expression value = match;
+                if (child instanceof LogicalCTEConsumer reader && input instanceof SlotReference) {
+                    Match forwarded = match.withChildren(ImmutableList.of(input, match.right()));
+                    Optional<Slot> upstream = request(reader, forwarded);
+                    if (upstream.isPresent()) {
+                        if (dependency == null) {
+                            dependency = new ReaderOutputs(reader);
+                        }
+                        value = dependency.read(upstream.get());
+                    }
+                }
+                ExprId id = StatementScopeIdGenerator.newExprId();
+                return new Alias(id, value, "__DORIS_CTE_MATCH_" + id);
+            }
+
+            private Optional<Match> mapToProducer(LogicalCTEConsumer consumer, Match match) {
+                if (!(match.left() instanceof SlotReference slot) || !(match.right() instanceof Literal)
+                        || !Match.isTextOperand(slot.getDataType()) || !consumer.getOutputSet().contains(slot)
+                        || !slot.getOriginalTable().filter(OlapTable.class::isInstance).isPresent()
+                        || !slot.getOriginalColumn().isPresent() || !slot.getSubPath().isEmpty()) {
+                    return Optional.empty();
+                }
+                // Compare the actual producer output, since a cast or computation can change the analyzer.
+                Slot mapped = consumer.getProducerSlot(slot);
+                Slot source = producer.getOutput().stream().filter(mapped::equals).findFirst().orElse(null);
+                if (!(source instanceof SlotReference original) || !slot.getDataType().equals(original.getDataType())
+                        || !slot.getOriginalTable().equals(original.getOriginalTable())
+                        || !slot.getOriginalColumn().equals(original.getOriginalColumn())
+                        || !slot.getSubPath().equals(original.getSubPath())) {
+                    return Optional.empty();
+                }
+                return Optional.of(match.withChildren(ImmutableList.of(source, match.right())));
+            }
+        }
     }
 }

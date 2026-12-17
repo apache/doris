@@ -25,6 +25,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
@@ -57,6 +58,12 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
         this.analyzer = Optional.ofNullable(analyzer)
                 .map(String::trim)
                 .filter(s -> !s.isEmpty());
+    }
+
+    /** Text operands accepted directly by MATCH. VARIANT requires separate index and path resolution. */
+    public static boolean isTextOperand(DataType type) {
+        return type.isStringLikeType()
+                || (type instanceof ArrayType array && array.getItemType().isStringLikeType());
     }
 
     /**
