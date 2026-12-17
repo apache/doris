@@ -298,7 +298,7 @@ jobs:
           TARGET_BRANCH=$(jq -er '.branch' <<< "$snapshot")
 
           ALLOWED=false
-          if [[ "${COMMENT_USER_ID}" == '27881198' || "${COMMENT_USER_ID}" == '37901441' || "${COMMENT_USER_ID}" == '61408379' ]]; then
+          if [[ "${COMMENT_USER_ID}" == '27881198' || "${COMMENT_USER_ID}" == '37901441' || "${COMMENT_USER_ID}" == '10553413' ]]; then
               ALLOWED=true
           elif [[ "${COMMENT_USER_ID}" == '9208457' && "${TARGET_BRANCH}" == *'branch-2.1'* ]]; then
               ALLOWED=true
