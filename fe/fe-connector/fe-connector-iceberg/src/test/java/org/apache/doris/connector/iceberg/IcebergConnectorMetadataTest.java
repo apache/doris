@@ -54,6 +54,8 @@ import org.apache.iceberg.view.ViewOperations;
 import org.apache.iceberg.view.ViewVersion;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.FileNotFoundException;
 import java.nio.ByteBuffer;
@@ -766,38 +768,43 @@ public class IcebergConnectorMetadataTest {
         Assertions.assertFalse(metadataWith(ops).viewExists(null, "db1", "t1"));
     }
 
-    @Test
-    public void getViewDefinitionMapsTheSavedDatabaseInItsOwningCatalog() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void getViewDefinitionMapsTheSavedDatabaseInItsOwningCatalog(boolean nested) {
         FakeIcebergViewCatalog catalog = new FakeIcebergViewCatalog();
         IcebergCatalogProperties properties = IcebergCatalogProperties.of(
-                Collections.singletonMap(IcebergCatalogProperties.EXTERNAL_CATALOG_NAME, "root"));
+                Collections.singletonMap(IcebergCatalogProperties.EXTERNAL_CATALOG_NAME, "catalog.root"));
         IcebergCatalogOps ops = new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(
-                catalog, true, true, true, properties.getExternalCatalogName());
+                catalog, true, nested, true, properties.getExternalCatalogName());
         IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops, properties,
                 new RecordingConnectorContext());
-        TableIdentifier view = TableIdentifier.of("store", "root", "v");
+        TableIdentifier view = TableIdentifier.of("catalog.root", "store", "v");
+        String viewDb = nested ? "catalog.root.store" : "store";
+        String sourceDb = nested ? "catalog.root.source" : "source";
         ViewVersion version = viewVersionWith("doris", "doris", "SELECT id FROM t");
         Map<Namespace, String> cases = Map.of(
-                Namespace.of("source", "root"), "source",
-                Namespace.of("source", "db", "root"), "source.db",
-                Namespace.of("source", "other_root"), "",
-                Namespace.of("source.db", "root"), "",
+                Namespace.of("catalog.root", "source"), sourceDb,
+                Namespace.of("catalog.root", "source", "db"), nested ? "catalog.root.source.db" : "",
+                Namespace.of("catalog.root", "source.db"), nested ? "" : "source.db",
+                Namespace.of("other_root", "source"), "",
+                Namespace.of("source", "catalog.root"), "",
+                Namespace.of("catalog.root"), "",
                 Namespace.empty(), "");
         cases.forEach((namespace, expected) -> {
             catalog.loadableViews.put(view, viewWithMetadata(ImmutableViewVersion.builder().from(version)
                     .defaultNamespace(namespace).build(), idNameSchema()));
-            ConnectorViewDefinition definition = metadata.getViewDefinition(null, "store", "v");
+            ConnectorViewDefinition definition = metadata.getViewDefinition(null, viewDb, "v");
             Assertions.assertEquals(Optional.of(expected), definition.getDefaultDatabase(), namespace.toString());
             Assertions.assertEquals("SELECT id FROM t", definition.getSql());
         });
         ViewVersion sameCatalog = ImmutableViewVersion.builder().from(version)
-                .defaultCatalog("test").defaultNamespace(Namespace.of("source", "root")).build();
+                .defaultCatalog("test").defaultNamespace(Namespace.of("catalog.root", "source")).build();
         catalog.loadableViews.put(view, viewWithMetadata(sameCatalog, idNameSchema()));
-        Assertions.assertEquals(Optional.of("source"), metadata.getViewDefinition(null, "store", "v")
+        Assertions.assertEquals(Optional.of(sourceDb), metadata.getViewDefinition(null, viewDb, "v")
                 .getDefaultDatabase());
         catalog.loadableViews.put(view, viewWithMetadata(ImmutableViewVersion.builder().from(sameCatalog)
                 .defaultCatalog("writer_catalog").build(), idNameSchema()));
-        Assertions.assertEquals(Optional.empty(), metadata.getViewDefinition(null, "store", "v").getDefaultDatabase());
+        Assertions.assertEquals(Optional.empty(), metadata.getViewDefinition(null, viewDb, "v").getDefaultDatabase());
     }
 
     @Test

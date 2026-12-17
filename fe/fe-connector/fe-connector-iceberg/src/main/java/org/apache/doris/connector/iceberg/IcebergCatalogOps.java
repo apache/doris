@@ -156,6 +156,11 @@ public interface IcebergCatalogOps {
         return List.of(dbName);
     }
 
+    /** Returns the Doris database name for a saved namespace, or empty when it cannot be represented. */
+    default String viewDatabaseName(Namespace namespace) {
+        return namespace.length() == 1 ? namespace.level(0) : "";
+    }
+
     default String viewBackendCatalog() {
         return null;
     }
@@ -1323,6 +1328,21 @@ public interface IcebergCatalogOps {
         @Override
         public List<String> viewNamespace(String dbName) {
             return Arrays.asList(toNamespace(dbName).levels());
+        }
+
+        @Override
+        public String viewDatabaseName(Namespace namespace) {
+            if (externalCatalogName.isPresent()) {
+                if (namespace.length() < 2 || !externalCatalogName.get().equals(namespace.level(0))) {
+                    return "";
+                }
+                if (!usesNestedNamespaces()) {
+                    return namespace.length() == 2 ? namespace.level(1) : "";
+                }
+            }
+            String database = namespace.toString();
+            // Reject a name that would resolve to a different set of levels.
+            return namespace.equals(toNamespace(database)) ? database : "";
         }
 
         @Override
