@@ -330,13 +330,15 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             throw new AnalysisException("do not support 'NATIVE' udf type after doris version 1.2.0,"
                     + "please use JAVA_UDF or RPC instead");
         }
-        if (binaryType == Function.BinaryType.JAVA_UDF) {
+        if (binaryType != Function.BinaryType.PYTHON_UDF) {
             if (properties.containsKey(POOL_SIZE)) {
                 throw new AnalysisException("pool_size property only supports PYTHON_UDF");
             }
             if (properties.containsKey(AUTO_SUSPEND)) {
                 throw new AnalysisException("auto_suspend property only supports PYTHON_UDF");
             }
+        }
+        if (binaryType == Function.BinaryType.JAVA_UDF) {
             FunctionUtil.checkEnableJavaUdf();
             checkUdfSupportedTypes();
             volatility = analyzeVolatility(defaultVolatility());

@@ -222,6 +222,11 @@ public class CreateFunctionTest extends TestWithFeService {
                         + "properties('type'='JAVA_UDF', 'symbol'='org.apache.doris.catalog.TimestampNsUdf', "
                         + "'pool_size'='3');",
                 "pool_size property only supports PYTHON_UDF");
+        assertCreateFunctionAnalysisException(ctx,
+                "create function java_pool_db.rpc_pool(int) returns int "
+                        + "properties('type'='RPC', 'object_file'='127.0.0.1:9000', "
+                        + "'symbol'='add_int', 'pool_size'='3');",
+                "pool_size property only supports PYTHON_UDF");
     }
 
     @Test
@@ -271,6 +276,11 @@ public class CreateFunctionTest extends TestWithFeService {
                 "create function java_auto_suspend_db.java_auto_suspend(timestamp_ns) returns timestamp_ns "
                         + "properties('type'='JAVA_UDF', 'symbol'='org.apache.doris.catalog.TimestampNsUdf', "
                         + "'auto_suspend'='0');",
+                "auto_suspend property only supports PYTHON_UDF");
+        assertCreateFunctionAnalysisException(ctx,
+                "create function java_auto_suspend_db.rpc_auto_suspend(int) returns int "
+                        + "properties('type'='RPC', 'object_file'='127.0.0.1:9000', "
+                        + "'symbol'='add_int', 'auto_suspend'='0');",
                 "auto_suspend property only supports PYTHON_UDF");
     }
 
