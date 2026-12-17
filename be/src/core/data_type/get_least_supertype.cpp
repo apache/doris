@@ -244,7 +244,7 @@ void get_least_supertype_jsonb(const DataTypes& types, DataTypePtr* type) {
 
     // Dynamic VARIANT segments may use different decimal widths even at the same scale.
     // At this point Nullable, ARRAY and Nothing have already been handled recursively.
-    if (!types.empty() && std::all_of(types.begin(), types.end(), [](const auto& t) {
+    if (!types.empty() && std::ranges::all_of(types, [](const auto& t) {
             const auto id = t->get_primitive_type();
             return id == TYPE_DECIMAL32 || id == TYPE_DECIMAL64 || id == TYPE_DECIMAL128I;
         })) {
