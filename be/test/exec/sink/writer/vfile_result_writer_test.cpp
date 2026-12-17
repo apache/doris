@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <iterator>
 #include <map>
+#include <string_view>
 
 #include "cpp/sync_point.h"
 #include "exec/operator/result_sink_operator.h"
@@ -49,8 +50,9 @@ protected:
         _fragment_id.__set_lo(0xfedcba987654321);
     }
 
-    Status open_with_mock_broker(VFileResultWriter& writer, RuntimeProfile& profile) {
-        // Back the broker with a temporary directory so the test can check the created file.
+    Status open_with_mock_storage(VFileResultWriter& writer, RuntimeProfile& profile,
+                                  const std::string& resolved_path = {}) {
+        // Back the requested storage with a temporary directory so the test can check the created file.
         // The writer still validates the requested backend before selecting the test filesystem.
         auto* sync = SyncPoint::get_instance();
         const bool was_enabled = sync->get_enable();
@@ -62,9 +64,14 @@ protected:
         SyncPoint::CallbackGuard guard;
         sync->set_call_back(
                 "VFileResultWriter::create_file_writer",
-                [](auto&& args) {
+                [&](auto&& args) {
                     auto* type = std::any_cast<TFileType::type*>(args[0]);
-                    ASSERT_EQ(TFileType::FILE_BROKER, *type);
+                    if (resolved_path.empty()) {
+                        ASSERT_EQ(TFileType::FILE_BROKER, *type);
+                    } else {
+                        ASSERT_EQ(TFileType::FILE_S3, *type);
+                        *std::any_cast<std::string*>(args[1]) = resolved_path;
+                    }
                     *type = TFileType::FILE_LOCAL;
                 },
                 &guard);
@@ -120,15 +127,14 @@ protected:
         ASSERT_EQ(expected_path, writer->_file_name);
         ASSERT_TRUE(writer->_send_result().ok());
         const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
-        EXPECT_EQ(expected_path, batch.attached_infos.at("SingleFileURL"));
-        EXPECT_EQ(prefix + "*", batch.attached_infos.at("URL"));
-        EXPECT_EQ(batch.attached_infos.at("URL"), mysql_url(batch.rows[0]));
+        EXPECT_EQ(expected_path, batch.attached_infos.at("URL"));
+        EXPECT_EQ(prefix + "*", mysql_url(batch.rows[0]));
     }
 
     void check_created_file(const std::string& expected_path) {
         RuntimeProfile profile {"VFileResultWriterTest"};
         auto writer = make_writer(TStorageBackendType::BROKER);
-        ASSERT_TRUE(open_with_mock_broker(*writer, profile).ok());
+        ASSERT_TRUE(open_with_mock_storage(*writer, profile).ok());
         ASSERT_EQ(expected_path, writer->_file_name);
         ASSERT_TRUE(writer->close(Status::OK()).ok());
         bool exists = false;
@@ -137,10 +143,9 @@ protected:
         ASSERT_EQ(1, writer->_sinker->_result_batch_queue.size());
         const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
         const auto& infos = batch.attached_infos;
-        EXPECT_EQ(expected_path, infos.at("SingleFileURL"));
+        EXPECT_EQ(expected_path, infos.at("URL"));
         EXPECT_EQ("1", infos.at("FileNumber"));
-        EXPECT_EQ('*', infos.at("URL").back());
-        EXPECT_EQ(infos.at("URL"), mysql_url(batch.rows[0]));
+        EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
     }
 
     test::ScopedTempDirectory _temp_dir {"vfile-result-writer"};
@@ -202,6 +207,38 @@ TEST_F(VFileResultWriterTest, SingleFileUrlPreservesPadding) {
     }
 }
 
+TEST_F(VFileResultWriterTest, AzureReturnsResolvedWriterPath) {
+    RuntimeProfile profile {"VFileResultWriterTest"};
+    _options.file_path = "https://account.blob.core.windows.net/container/part_";
+    auto writer = make_writer(TStorageBackendType::AZURE);
+    const auto resolved = _directory + "/resolved.csv";
+    ASSERT_TRUE(open_with_mock_storage(*writer, profile, resolved).ok());
+    ASSERT_TRUE(writer->close(Status::OK()).ok());
+    const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
+    EXPECT_EQ(resolved, batch.attached_infos.at("URL"));
+    EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
+}
+
+TEST_F(VFileResultWriterTest, SingleFileExportFitsReceiverLimit) {
+    RuntimeProfile profile {"VFileResultWriterTest"};
+    _options.file_path = "s3://bucket/";
+    _options.file_path.resize(350, 'p');
+    auto writer = make_writer(TStorageBackendType::S3);
+    writer->_state = &_state;
+    writer->_init_profile(&profile);
+    writer->_file_name = writer->_get_next_file_name();
+    writer->_written_rows_counter->set(int64_t {1});
+    ASSERT_TRUE(writer->_send_result().ok());
+    auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
+    EXPECT_EQ(writer->_file_name, batch.attached_infos.at("URL"));
+    EXPECT_EQ(0, batch.attached_infos.count("SingleFileURL"));
+    EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
+    ThriftSerializer serializer(false, 1024);
+    std::string bytes;
+    ASSERT_TRUE(serializer.serialize(&batch, &bytes).ok());
+    EXPECT_LT(bytes.size(), 1024);
+}
+
 TEST_F(VFileResultWriterTest, OutfileOmitsLongSuffixFromResult) {
     RuntimeProfile profile {"VFileResultWriterTest"};
     _options.return_single_file_url = false;
@@ -215,6 +252,7 @@ TEST_F(VFileResultWriterTest, OutfileOmitsLongSuffixFromResult) {
     ASSERT_TRUE(writer->_send_result().ok());
     const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
     EXPECT_EQ(0, batch.attached_infos.count("SingleFileURL"));
+    EXPECT_EQ(batch.attached_infos.at("URL"), mysql_url(batch.rows[0]));
     EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*", mysql_url(batch.rows[0]));
 }
 
@@ -253,7 +291,7 @@ TEST_F(VFileResultWriterTest, SharedSenderPreservesEverySingleFileUrl) {
         _state._fragment_instance_id = _fragment_id;
         RuntimeProfile profile {"VFileResultWriterTest"};
         auto writer = make_writer(TStorageBackendType::BROKER, sinker);
-        ASSERT_TRUE(open_with_mock_broker(*writer, profile).ok());
+        ASSERT_TRUE(open_with_mock_storage(*writer, profile).ok());
         const std::string path = _options.file_path + print_id(_fragment_id) + "_0.csv";
         ASSERT_EQ(path, writer->_file_name);
         ASSERT_TRUE(writer->close(Status::OK()).ok());
@@ -263,8 +301,7 @@ TEST_F(VFileResultWriterTest, SharedSenderPreservesEverySingleFileUrl) {
         expected_infos.push_back({{"FileNumber", "1"},
                                   {"TotalRows", "0"},
                                   {"FileSize", "0"},
-                                  {"URL", _options.file_path + print_id(_fragment_id) + "_*"},
-                                  {"SingleFileURL", path},
+                                  {"URL", path},
                                   {"WriteTimeSec", "0.000"},
                                   {"WriteSpeedKB", "0.00"}});
         ASSERT_EQ(i + 1, sinker->_result_batch_queue.size());
@@ -291,7 +328,9 @@ TEST_F(VFileResultWriterTest, SharedSenderPreservesEverySingleFileUrl) {
         EXPECT_TRUE(batch.__isset.attached_infos);
         EXPECT_EQ(expected_infos[i], batch.attached_infos);
         ASSERT_EQ(1, batch.rows.size());
-        EXPECT_EQ(expected_infos[i].at("URL"), mysql_url(batch.rows[0]));
+        const auto& path = expected_infos[i].at("URL");
+        EXPECT_EQ(path.substr(0, path.size() - std::string_view("0.csv").size()) + "*",
+                  mysql_url(batch.rows[0]));
     }
     EXPECT_TRUE(sinker->_result_batch_queue.empty());
     EXPECT_TRUE(sinker->_instance_rows_in_queue.empty());

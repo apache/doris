@@ -81,7 +81,7 @@ private:
 
     void _init_profile(RuntimeProfile*);
 
-    Status _create_file_writer(const std::string& file_name);
+    Status _create_file_writer(std::string file_name);
     Status _create_next_file_writer();
     // get next export file name
     std::string _get_next_file_name();
