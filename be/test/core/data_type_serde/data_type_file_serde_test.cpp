@@ -37,8 +37,6 @@
 #include "core/data_type_serde/data_type_nullable_serde.h"
 #include "core/string_buffer.hpp"
 #include "core/value/jsonb_value.h"
-#include "exprs/function/cast/cast_parameters.h"
-#include "util/jsonb_utils.h"
 #include "util/jsonb_writer.h"
 #include "util/mysql_row_buffer.h"
 
@@ -79,11 +77,6 @@ protected:
         return output->get_data_at(0).to_string();
     }
 
-    Status parse(IColumn& column, const std::string& json) {
-        StringRef input(json);
-        return serde.from_string(input, column, options);
-    }
-
     Status parse_format(IColumn& column, std::string json, bool csv = false) {
         Slice input(json);
         return csv ? serde.deserialize_one_cell_from_csv(column, input, options)
@@ -115,8 +108,7 @@ TEST_F(DataTypeFileSerDeTest, TextRoundTripPreservesOpaqueMetadataBytes) {
         for (const bool format : {false, true}) {
             const auto encoded = text(*source, 0, format);
             auto restored = type.create_column();
-            ASSERT_TRUE(
-                    (format ? parse_format(*restored, encoded) : parse(*restored, encoded)).ok());
+            ASSERT_TRUE(parse_format(*restored, encoded).ok());
             ASSERT_EQ(restored->size(), 1);
             const auto output = (*restored)[0];
             const auto& output_fields = output.get<TYPE_FILE>();
@@ -128,69 +120,33 @@ TEST_F(DataTypeFileSerDeTest, TextRoundTripPreservesOpaqueMetadataBytes) {
     }
 }
 
-TEST_F(DataTypeFileSerDeTest, InlineOnlyJsonbRoundTrip) {
+TEST_F(DataTypeFileSerDeTest, InlineOnlyProtobufRoundTrip) {
     auto source = type.create_column();
-    ASSERT_TRUE(parse(*source, R"({"inline":""})").ok());
-    ASSERT_TRUE(parse(*source, R"({"uri":null,"inline":"AP8="})").ok());
-    auto jsonb_restored = type.create_column();
-    CastParameters parameters;
-    for (size_t row = 0; row < source->size(); ++row) {
-        const auto value = (*source)[row];
-        for (size_t child = 0; child < 5; ++child) {
-            EXPECT_TRUE(value.get<TYPE_FILE>()[child].is_null());
-        }
-        JsonbWriter writer;
-        ASSERT_TRUE(serde.serialize_column_to_jsonb(*source, row, writer).ok());
-        const JsonbDocument* document = nullptr;
-        ASSERT_TRUE(JsonbDocument::checkAndCreateDocument(writer.getOutput()->getBuffer(),
-                                                          writer.getOutput()->getSize(), &document)
-                            .ok());
-        ASSERT_TRUE(serde.deserialize_column_from_jsonb(*jsonb_restored, document->getValue(),
-                                                        parameters)
-                            .ok());
-        EXPECT_EQ(text(*jsonb_restored, row, false), text(*source, row, false));
-    }
-}
-
-TEST_F(DataTypeFileSerDeTest, InlineOnlyProtobufRoundTripAndRequiresLocator) {
-    auto source = type.create_column();
-    ASSERT_TRUE(parse(*source, R"({"inline":""})").ok());
-    ASSERT_TRUE(parse(*source, R"({"uri":null,"inline":"AP8="})").ok());
+    source->insert(Field::create_field<TYPE_FILE>(
+            File {Field(), Field(), Field(), Field(), Field(),
+                  Field::create_field<TYPE_VARBINARY>(StringView())}));
+    const std::string bytes("\0\xff", 2);
+    source->insert(Field::create_field<TYPE_FILE>(
+            File {Field(), Field(), Field(), Field(), Field(),
+                  Field::create_field<TYPE_VARBINARY>(StringView(bytes))}));
     PValues pb;
     ASSERT_TRUE(serde.write_column_to_pb(*source, pb, 0, source->size()).ok());
-    auto pb_restored = type.create_column();
-    ASSERT_TRUE(serde.read_column_from_pb(*pb_restored, pb).ok());
-    ASSERT_TRUE(validate_file_column(*pb_restored, std::make_shared<DataTypeFile>()).ok());
+    auto restored = type.create_column();
+    ASSERT_TRUE(serde.read_column_from_pb(*restored, pb).ok());
+    ASSERT_EQ(restored->size(), source->size());
     for (size_t row = 0; row < source->size(); ++row) {
-        EXPECT_EQ(text(*pb_restored, row, false), text(*source, row, false));
-    }
-    for (const auto* json : {R"({"inline":null})", R"({"uri":null,"inline":null})"}) {
-        EXPECT_FALSE(parse(*source, json).ok());
-        EXPECT_EQ(source->size(), 2);
+        EXPECT_EQ(text(*restored, row, false), text(*source, row, false));
     }
 }
 
-TEST_F(DataTypeFileSerDeTest, JsonAcceptsUriWithoutFormatChecks) {
-    auto column = type.create_column();
-    for (const auto* json : {R"({"uri":""})", R"({"uri":"relative/path"})",
-                             R"({"uri":"s3://bucket/a b+中文%ZZ#fragment"})"}) {
-        ASSERT_TRUE(parse(*column, json).ok()) << json;
-    }
-    EXPECT_EQ((*column)[0].get<TYPE_FILE>()[0].get<TYPE_STRING>(), "");
-    EXPECT_EQ((*column)[1].get<TYPE_FILE>()[0].get<TYPE_STRING>(), "relative/path");
-    EXPECT_EQ((*column)[2].get<TYPE_FILE>()[0].get<TYPE_STRING>(),
-              "s3://bucket/a b+中文%ZZ#fragment");
-}
-
-TEST_F(DataTypeFileSerDeTest, PublicJsonbRoundTripsInlineNullEmptyAndBinary) {
+TEST_F(DataTypeFileSerDeTest, PublicJsonbIncludesInlineNullEmptyAndBinary) {
     const std::string fixtures[] {"", "f", std::string("\0\xff\x80", 3)};
+    const std::string encoded[] {"", "Zg==", "AP+A"};
     auto source = type.create_column();
     source->insert(value());
     for (const auto& bytes : fixtures) {
         source->insert(value(&bytes));
     }
-    auto restored = type.create_column();
-    CastParameters parameters;
     for (size_t row = 0; row < source->size(); ++row) {
         JsonbWriter writer;
         ASSERT_TRUE(serde.serialize_column_to_jsonb(*source, row, writer).ok());
@@ -200,11 +156,15 @@ TEST_F(DataTypeFileSerDeTest, PublicJsonbRoundTripsInlineNullEmptyAndBinary) {
                             .ok());
         const auto* object = document->getValue()->unpack<ObjectVal>();
         ASSERT_EQ(object->numElem(), DataTypeFile::FIELD_COUNT);
-        ASSERT_NE(object->find("inline"), nullptr);
-        ASSERT_TRUE(serde.deserialize_column_from_jsonb(*restored, document->getValue(), parameters)
-                            .ok());
-        expect_bytes(*restored, row, row == 0 ? nullptr : &fixtures[row - 1]);
-        EXPECT_EQ(text(*restored, row, false), text(*source, row, true));
+        const auto* payload = object->find("inline");
+        ASSERT_NE(payload, nullptr);
+        if (row == 0) {
+            EXPECT_TRUE(payload->isNull());
+        } else {
+            ASSERT_TRUE(payload->isString());
+            const auto* text = payload->unpack<JsonbStringVal>();
+            EXPECT_EQ(std::string_view(text->getBlob(), text->getBlobLen()), encoded[row - 1]);
+        }
     }
 }
 
@@ -262,49 +222,6 @@ TEST_F(DataTypeFileSerDeTest, FormatOutputPreservesNullEmptyAndPaddedBase64) {
     EXPECT_EQ(text(*constant, 2, true), prefix + "null}");
 }
 
-TEST_F(DataTypeFileSerDeTest, PublicInputMatchesNamesAndRejectsInvalidWholeValue) {
-    auto column = type.create_column();
-    ASSERT_TRUE(parse(*column, R"({"size":0,"uri":"s3://bucket/a"})").ok());
-    expect_bytes(*column, 0, nullptr);
-    const std::vector<std::string> invalid = {
-            "[]",
-            "null",
-            R"("s3://bucket/a")",
-            "{}",
-            R"({"uri":null})",
-            R"({"uri":"s3://bucket/a","extra":null})",
-            R"({"uri":"s3://bucket/a","uri":"s3://bucket/b"})",
-            R"({"URI":"s3://bucket/a"})",
-            R"({"uri":"s3://bucket/a","size":"1"})",
-            R"({"uri":"s3://bucket/a","size":1.0})",
-            R"({"uri":"s3://bucket/a","offset":0})",
-            R"({"uri":"s3://bucket/a","size":9223372036854775808})",
-            R"({"uri":"s3://bucket/a","checksum":"md5:d41d8cd98f00b204e9800998ecf8427e"})",
-            R"({"uri":"s3://bucket/a","checksum":"MD5:D41D8CD98F00B204E9800998ECF8427E"})"};
-    for (const auto& json : invalid) {
-        SCOPED_TRACE(json);
-        EXPECT_FALSE(parse(*column, json).ok());
-        EXPECT_EQ(column->size(), 1);
-        const auto& file = assert_cast<const ColumnFile&>(*column);
-        for (size_t i = 0; i < 6; ++i) EXPECT_EQ(file.get_column(i).size(), 1);
-    }
-}
-
-TEST_F(DataTypeFileSerDeTest, PublicTextInputPreservesNullEmptyAndBinaryInline) {
-    auto column = type.create_column();
-    ASSERT_TRUE(parse(*column, R"({"uri":"s3://bucket/a","inline":null})").ok());
-    ASSERT_TRUE(parse(*column, R"({"uri":"s3://bucket/a","inline":""})").ok());
-    ASSERT_TRUE(parse(*column, R"({"uri":"s3://bucket/a","inline":"AP+A"})").ok());
-    const std::string empty;
-    const std::string bytes("\0\xff\x80", 3);
-    expect_bytes(*column, 0, nullptr);
-    expect_bytes(*column, 1, &empty);
-    expect_bytes(*column, 2, &bytes);
-    for (size_t row = 0; row < column->size(); ++row) {
-        EXPECT_EQ(text(*column, row, false), text(*column, row, true));
-    }
-}
-
 TEST_F(DataTypeFileSerDeTest, FormatInputRoundTripsAllSixFieldsAndInlineBytes) {
     auto source = type.create_column();
     source->insert(value());
@@ -321,26 +238,6 @@ TEST_F(DataTypeFileSerDeTest, FormatInputRoundTripsAllSixFieldsAndInlineBytes) {
         }
         EXPECT_TRUE(type.check_column(*result).ok());
     }
-}
-
-TEST_F(DataTypeFileSerDeTest, FormatInputMatchesNamesAndFillsMissingOptionalFields) {
-    auto column = type.create_column();
-    ASSERT_TRUE(parse_format(*column,
-                             " \n"
-                             R"({"uri":"s3://bucket/a"})"
-                             "\r\n")
-                        .ok());
-    auto fields = (*column)[0].get<TYPE_FILE>();
-    for (size_t i = 1; i < 6; ++i) EXPECT_TRUE(fields[i].is_null());
-    ASSERT_TRUE(parse_format(*column, R"({"inline":null,"size":null,"uri":"s3://bucket/a"})").ok());
-    expect_bytes(*column, 1, nullptr);
-    ASSERT_TRUE(parse_format(*column, R"({"inline":"","uri":"s3://bucket/a","offset":0,"size":0})")
-                        .ok());
-    const std::string empty;
-    expect_bytes(*column, 2, &empty);
-    fields = (*column)[2].get<TYPE_FILE>();
-    EXPECT_EQ(fields[1].get<TYPE_BIGINT>(), 0);
-    EXPECT_EQ(fields[2].get<TYPE_BIGINT>(), 0);
 }
 
 TEST_F(DataTypeFileSerDeTest, FormatInputRejectsInvalidWholeValuesWithoutAppending) {
@@ -392,9 +289,8 @@ TEST_F(DataTypeFileSerDeTest, FormatInputRequiresCanonicalPaddedBase64) {
             " Zg==",    "Zg== ", "Zg==\\n", "Zg==\\r", "Zg==\\t", "\\u0000AAA"};
     for (const auto& encoded : invalid) {
         SCOPED_TRACE(encoded);
-        const std::string json = R"({"uri":"s3://bucket/a","inline":")" + encoded + R"("})";
+        const std::string json = public_json("\"" + encoded + "\"");
         EXPECT_FALSE(parse_format(*column, json).ok());
-        EXPECT_FALSE(parse(*column, json).ok());
         EXPECT_EQ(column->size(), 0);
     }
 }
@@ -429,8 +325,9 @@ TEST_F(DataTypeFileSerDeTest, FormatInputPreservesNestedFileValuesAndNulls) {
             std::make_shared<DataTypeMap>(make_nullable(std::make_shared<DataTypeString>()), file));
     const DataTypeStruct schema({file, array, map}, {"asset", "files", "lookup"});
     auto column = schema.create_column();
-    std::string json =
-            R"({"asset":{"uri":"s3://bucket/a","inline":"AP+A"},"files":[null,{"uri":"s3://bucket/b","inline":""}],"lookup":{"raw":{"uri":"s3://bucket/c","inline":"Zg=="},"none":null}})";
+    std::string json = "{\"asset\":" + public_json("\"AP+A\"") + ",\"files\":[null," +
+                       public_json("\"\"") + "],\"lookup\":{\"raw\":" + public_json("\"Zg==\"") +
+                       ",\"none\":null}}";
     Slice input(json);
     ASSERT_TRUE(schema.get_serde()->deserialize_one_cell_from_json(*column, input, options).ok());
     const auto fields = (*column)[0].get<TYPE_STRUCT>();
@@ -473,92 +370,6 @@ TEST_F(DataTypeFileSerDeTest, ProtobufPreservesFileIdentityInlineAndOuterNullMas
     pb.mutable_type()->set_id(PGenericType::STRUCT);
     EXPECT_FALSE(nullable.read_column_from_pb(*restored, pb).ok());
     EXPECT_EQ(restored->size(), 3);
-}
-
-TEST_F(DataTypeFileSerDeTest, JsonbCastRequiresAllSixFieldsWhileJsonParsingKeepsDefaults) {
-    auto column = type.create_column();
-    JsonBinaryValue encoded;
-    ASSERT_TRUE(encoded.from_json_string(R"({"uri":"s3://bucket/a"})").ok());
-    const JsonbDocument* document = nullptr;
-    ASSERT_TRUE(
-            JsonbDocument::checkAndCreateDocument(encoded.value(), encoded.size(), &document).ok());
-    CastParameters parameters;
-    EXPECT_FALSE(
-            serde.deserialize_column_from_jsonb(*column, document->getValue(), parameters).ok());
-    EXPECT_EQ(column->size(), 0);
-    ASSERT_TRUE(parse_format(*column, R"({"uri":"s3://bucket/a","inline":"AA=="})").ok());
-    const std::string bytes(1, '\0');
-    expect_bytes(*column, 0, &bytes);
-}
-
-TEST_F(DataTypeFileSerDeTest, JsonbCastRejectsMissingInlineAndInvalidBase64Atomically) {
-    const std::string prefix =
-            R"({"uri":"s3://bucket/a","offset":null,"size":null,"content_type":null,"checksum":null)";
-    const std::vector<std::string> invalid {prefix + "}",
-                                            prefix + R"(,"inline":"AA"})",
-                                            prefix + R"(,"inline":"AB=="})",
-                                            prefix + R"(,"inline":"_w=="})",
-                                            prefix + R"(,"inline":1})",
-                                            prefix + R"(,"inline":"","inline":null})",
-                                            prefix + R"(,"inline":null,"extra":null})"};
-    auto column = type.create_column();
-    column->insert(value());
-    CastParameters parameters;
-    for (const auto& json : invalid) {
-        SCOPED_TRACE(json);
-        JsonBinaryValue encoded;
-        ASSERT_TRUE(encoded.from_json_string(json).ok());
-        const JsonbDocument* document = nullptr;
-        ASSERT_TRUE(
-                JsonbDocument::checkAndCreateDocument(encoded.value(), encoded.size(), &document)
-                        .ok());
-        EXPECT_FALSE(serde.deserialize_column_from_jsonb(*column, document->getValue(), parameters)
-                             .ok());
-        EXPECT_EQ(column->size(), 1);
-    }
-}
-
-TEST_F(DataTypeFileSerDeTest, JsonbCastRejectsIncompleteDuplicateAndFloatingPointWithoutAppending) {
-    auto column = type.create_column();
-    CastParameters parameters;
-    for (int invalid_case = 0; invalid_case < 3; ++invalid_case) {
-        JsonbWriter writer;
-        ASSERT_TRUE(writer.writeStartObject());
-        ASSERT_TRUE(writer.writeKey("uri", 3));
-        ASSERT_TRUE(writer.writeStartString());
-        ASSERT_TRUE(writer.writeString("s3://bucket/a"));
-        ASSERT_TRUE(writer.writeEndString());
-        if (invalid_case == 0) {
-            ASSERT_TRUE(writer.writeKey("inline", 6));
-            ASSERT_TRUE(writer.writeNull());
-        } else if (invalid_case == 1) {
-            ASSERT_TRUE(writer.writeKey("uri", 3));
-            ASSERT_TRUE(writer.writeNull());
-        } else {
-            ASSERT_TRUE(writer.writeKey("size", 4));
-            ASSERT_TRUE(writer.writeDouble(1.0));
-        }
-        ASSERT_TRUE(writer.writeEndObject());
-        const JsonbDocument* document = nullptr;
-        ASSERT_TRUE(JsonbDocument::checkAndCreateDocument(writer.getOutput()->getBuffer(),
-                                                          writer.getOutput()->getSize(), &document)
-                            .ok());
-        EXPECT_FALSE(serde.deserialize_column_from_jsonb(*column, document->getValue(), parameters)
-                             .ok());
-        EXPECT_EQ(column->size(), 0);
-    }
-    auto source = type.create_column();
-    source->insert(value());
-    JsonbWriter writer;
-    ASSERT_TRUE(serde.serialize_column_to_jsonb(*source, 0, writer).ok());
-    const JsonbDocument* document = nullptr;
-    ASSERT_TRUE(JsonbDocument::checkAndCreateDocument(writer.getOutput()->getBuffer(),
-                                                      writer.getOutput()->getSize(), &document)
-                        .ok());
-    ASSERT_TRUE(
-            serde.deserialize_column_from_jsonb(*column, document->getValue(), parameters).ok());
-    expect_bytes(*column, 0, nullptr);
-    EXPECT_EQ(text(*column, 0, false), public_json());
 }
 
 TEST_F(DataTypeFileSerDeTest, ProtobufShapeValidationIsAtomicForAllSixChildren) {

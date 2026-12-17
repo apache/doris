@@ -568,14 +568,19 @@ public:
      * This function is unsafe in the sense that if you provide bad data,
      * many bytes could be read, possibly causing a buffer overflow. See also readSafe.
      */
-    static Roaring64Map read(const char* buf) {
+    static Roaring64Map read(const char* buf, size_t* bytes_read = nullptr) {
         Roaring64Map result;
+        const char* start = buf;
 
         bool is_v1 = BitmapTypeCode::BITMAP32 == *buf || BitmapTypeCode::BITMAP64 == *buf;
         bool is_bitmap32 = BitmapTypeCode::BITMAP32 == *buf || BitmapTypeCode::BITMAP32_V2 == *buf;
         bool is_bitmap64 = BitmapTypeCode::BITMAP64 == *buf || BitmapTypeCode::BITMAP64_V2 == *buf;
         if (is_bitmap32) {
-            roaring::Roaring read = roaring::Roaring::read(buf + 1, is_v1);
+            size_t roaring_bytes = 0;
+            roaring::Roaring read = read_roaring(buf + 1, is_v1, &roaring_bytes);
+            if (bytes_read != nullptr) {
+                *bytes_read = 1 + roaring_bytes;
+            }
             result.emplaceOrInsert(0, std::move(read));
             return result;
         }
@@ -594,10 +599,14 @@ public:
             uint32_t key = decode_fixed32_le(reinterpret_cast<const uint8_t*>(buf));
             buf += sizeof(uint32_t);
             // read map value Roaring
-            roaring::Roaring read_var = roaring::Roaring::read(buf, is_v1);
+            size_t roaring_bytes = 0;
+            roaring::Roaring read_var = read_roaring(buf, is_v1, &roaring_bytes);
             // forward buffer past the last Roaring Bitmap
-            buf += read_var.getSizeInBytes(is_v1);
+            buf += roaring_bytes;
             result.emplaceOrInsert(key, std::move(read_var));
+        }
+        if (bytes_read != nullptr) {
+            *bytes_read = static_cast<size_t>(buf - start);
         }
         return result;
     }
@@ -759,6 +768,34 @@ private:
 
     void emplaceOrInsert(const uint32_t key, roaring::Roaring&& value) {
         roarings.emplace(key, value);
+    }
+
+    static roaring::Roaring read_roaring(const char* buf, bool is_v1, size_t* bytes_read) {
+        if (!is_v1) {
+            // CRoaring native (v2) layout:
+            //   tag=1 (flat array): [ 1(1B) | card(4B) | uint32[card] ]
+            //   tag=2 (portable)  : [ 2(1B) | portable roaring bytes ]
+            const auto tag = static_cast<uint8_t>(buf[0]);
+            if (tag == 1) {
+                uint32_t card = 0;
+                memcpy(&card, buf + 1, sizeof(uint32_t));
+                *bytes_read = 1 + sizeof(uint32_t) + static_cast<size_t>(card) * sizeof(uint32_t);
+                return roaring::Roaring::read(buf, false);
+            }
+            if (tag != 2) [[unlikely]] {
+                throw std::runtime_error("invalid native roaring serialization tag");
+            }
+        }
+        const char* portable_buf = is_v1 ? buf : buf + 1;
+        roaring::Roaring r;
+        size_t readbytes = 0;
+        if (!roaring::internal::ra_portable_deserialize(&r.roaring.high_low_container, portable_buf,
+                                                        std::numeric_limits<size_t>::max(),
+                                                        &readbytes)) {
+            throw std::runtime_error("failed to deserialize portable roaring bitmap");
+        }
+        *bytes_read = (is_v1 ? 0 : 1) + readbytes;
+        return r;
     }
 };
 
@@ -1937,10 +1974,22 @@ public:
 
     // Deserialize a bitmap value from `src`.
     // Return false if `src` begins with unknown type code, true otherwise.
-    bool deserialize(const char* src) {
+    bool deserialize(const char* src) { return _deserialize(src); }
+
+    // Deserialize a bitmap value from `src` and return the consumed byte count, or 0 on failure.
+    size_t deserialize_with_size(const char* src) {
+        size_t consumed = 0;
+        return _deserialize(src, &consumed) ? consumed : 0;
+    }
+
+private:
+    bool _deserialize(const char* src, size_t* bytes_read = nullptr) {
         switch (*src) {
         case BitmapTypeCode::EMPTY:
             _type = EMPTY;
+            if (bytes_read != nullptr) {
+                *bytes_read = 1;
+            }
             break;
         case BitmapTypeCode::SINGLE32:
             _type = SINGLE;
@@ -1948,6 +1997,9 @@ public:
             if (config::enable_set_in_bitmap_value) {
                 _type = SET;
                 _set.insert(_sv);
+            }
+            if (bytes_read != nullptr) {
+                *bytes_read = 1 + sizeof(uint32_t);
             }
             break;
         case BitmapTypeCode::SINGLE64:
@@ -1957,6 +2009,9 @@ public:
                 _type = SET;
                 _set.insert(_sv);
             }
+            if (bytes_read != nullptr) {
+                *bytes_read = 1 + sizeof(uint64_t);
+            }
             break;
         case BitmapTypeCode::BITMAP32:
         case BitmapTypeCode::BITMAP64:
@@ -1965,7 +2020,8 @@ public:
             _type = BITMAP;
             _is_shared = false;
             try {
-                _bitmap = std::make_shared<detail::Roaring64Map>(detail::Roaring64Map::read(src));
+                _bitmap = std::make_shared<detail::Roaring64Map>(
+                        detail::Roaring64Map::read(src, bytes_read));
             } catch (const std::runtime_error& e) {
                 LOG(ERROR) << "Decode roaring bitmap failed, " << e.what();
                 return false;
@@ -1998,6 +2054,9 @@ public:
                 _type = BITMAP;
                 _set.clear();
             }
+            if (bytes_read != nullptr) {
+                *bytes_read = 1 + sizeof(count) + sizeof(uint64_t) * count;
+            }
             break;
         }
         case BitmapTypeCode::SET_V2: {
@@ -2026,6 +2085,9 @@ public:
                     src += sizeof(uint64_t);
                 }
             }
+            if (bytes_read != nullptr) {
+                *bytes_read = 1 + sizeof(uint32_t) + sizeof(uint64_t) * size;
+            }
             break;
         }
         default:
@@ -2037,6 +2099,7 @@ public:
         return true;
     }
 
+public:
     int64_t minimum() const {
         switch (_type) {
         case SINGLE:

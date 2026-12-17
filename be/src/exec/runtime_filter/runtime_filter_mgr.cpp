@@ -605,15 +605,22 @@ Status RuntimeFilterMergeControllerEntity::merge(std::shared_ptr<QueryContext> q
         RETURN_IF_ERROR(cnt_val.merger->merge_from(tmp_filter.get(), &is_ready));
 
         cnt_val.arrive_id.insert(UniqueId(request->fragment_instance_id()));
-    }
 
-    if (is_ready) {
-        return _send_rf_to_target(cnt_val,
-                                  query_ctx->ignore_runtime_filter_error()
-                                          ? std::weak_ptr<QueryContext> {}
-                                          : query_ctx,
-                                  merge_time, request->query_id(), query_ctx->execution_timeout(),
-                                  query_ctx->query_options());
+        if (is_ready) {
+            // Publish while `cnt_val.mtx` is still held. reset_global_rf() replaces and destroys
+            // `merger` under the same lock, while serialize() hands out a raw pointer into the
+            // merger's filter buffer and the publish state (`done`, `stage`,
+            // `publish_callbacks`) belongs to the current stage. Keeping the readiness check and
+            // the whole publish in one critical section makes them atomic with respect to a
+            // recursive CTE round reset; otherwise the merger can be destroyed between
+            // serialize() and the memcpy of its buffer.
+            return _send_rf_to_target(cnt_val,
+                                      query_ctx->ignore_runtime_filter_error()
+                                              ? std::weak_ptr<QueryContext> {}
+                                              : query_ctx,
+                                      merge_time, request->query_id(),
+                                      query_ctx->execution_timeout(), query_ctx->query_options());
+        }
     }
     return Status::OK();
 }

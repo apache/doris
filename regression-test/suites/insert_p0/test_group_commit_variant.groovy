@@ -15,12 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_group_commit_variant") {
+import org.awaitility.Awaitility
+import static java.util.concurrent.TimeUnit.SECONDS
+
+suite("test_group_commit_variant", "nonConcurrent") {
 
     sql "set group_commit=async_mode"
 
     def testTable = "test_group_commit_variant"
 
+    sql "DROP TABLE IF EXISTS ${testTable}"
     sql """
             CREATE TABLE IF NOT EXISTS ${testTable} (
                 k bigint,
@@ -39,5 +43,31 @@ suite("test_group_commit_variant") {
         // should not throw exception
         logger.info(e.getMessage())
         assertTrue(False)
+    }
+    Awaitility.await().atMost(60, SECONDS).pollInterval(1, SECONDS).until({
+        sql("select count(*) from ${testTable}")[0][0] == 4
+    })
+    String loadError = "LoadBlockQueue._finish_group_commit_load.load_error"
+    String replayStop = "WalTable.replay_wals.stop"
+    try {
+        GetDebugPoint().enableDebugPointForAllBEs(loadError)
+        GetDebugPoint().enableDebugPointForAllBEs(replayStop)
+
+        sql """insert into ${testTable} values (5, CAST('{"p":"replayed"}' AS JSON))"""
+        assertEquals(4L, (sql("select count(*) from ${testTable}")[0][0] as Number).longValue())
+        GetDebugPoint().disableDebugPointForAllBEs(replayStop)
+        Awaitility.await().atMost(60, SECONDS).pollInterval(1, SECONDS).until({
+            sql("select count(*) from ${testTable}")[0][0] == 5
+        })
+        def result = sql """select variant_type(var['p']), cast(var['p'] as string)
+                            from ${testTable} where k = 5"""
+        def expectedType = getFeConfig("enable_variant_v2").toBoolean() ? "string" : '{"":"string"}'
+        assertEquals([[expectedType, "replayed"]], result)
+    } finally {
+        try {
+            GetDebugPoint().disableDebugPointForAllBEs(replayStop)
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs(loadError)
+        }
     }
 }

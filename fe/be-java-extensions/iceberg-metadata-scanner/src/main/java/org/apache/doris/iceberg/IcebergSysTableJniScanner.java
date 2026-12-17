@@ -68,7 +68,10 @@ public class IcebergSysTableJniScanner extends JniScanner {
         // Deserialization gives this scanner its own FileIO; closing it must never retire FE's cached owner.
         this.fileIO = DorisMetadataTaskFileIO.fileIO(scanTask);
         try {
-            String[] requiredFields = params.get("required_fields").split(",");
+            String requiredFieldsParam = params.get("required_fields");
+            Preconditions.checkArgument(requiredFieldsParam != null && !requiredFieldsParam.isEmpty(),
+                    "required_fields should not be empty");
+            String[] requiredFields = requiredFieldsParam.split(",");
             this.fields = selectSchema(scanTask.schema().asStruct(), requiredFields);
             this.timezone = params.getOrDefault("time_zone", TimeZone.getDefault().getID());
             Map<String, String> hadoopOptionParams = params.entrySet().stream()
@@ -76,7 +79,10 @@ public class IcebergSysTableJniScanner extends JniScanner {
                     .collect(Collectors.toMap(
                             entry -> entry.getKey().substring(HADOOP_OPTION_PREFIX.length()), Map.Entry::getValue));
             this.preExecutionAuthenticator = PreExecutionAuthenticatorCache.getAuthenticator(hadoopOptionParams);
-            ColumnType[] requiredTypes = parseRequiredTypes(params.get("required_types").split("#"), requiredFields);
+            String requiredTypesParam = params.get("required_types");
+            Preconditions.checkArgument(requiredTypesParam != null && !requiredTypesParam.isEmpty(),
+                    "required_types should not be empty");
+            ColumnType[] requiredTypes = parseRequiredTypes(requiredTypesParam.split("#"), requiredFields);
             initTableInfo(requiredTypes, requiredFields, batchSize);
         } catch (RuntimeException | Error failure) {
             closeOnFailure(failure);
@@ -204,6 +210,10 @@ public class IcebergSysTableJniScanner extends JniScanner {
     }
 
     private static ColumnType[] parseRequiredTypes(String[] typeStrings, String[] requiredFields) {
+        // Validate before JNI setup: a failed constructor must still release the deserialized task owner.
+        Preconditions.checkArgument(typeStrings.length == requiredFields.length,
+                "required_types size %s does not match required_fields size %s",
+                typeStrings.length, requiredFields.length);
         ColumnType[] requiredTypes = new ColumnType[typeStrings.length];
         for (int i = 0; i < typeStrings.length; i++) {
             String type = typeStrings[i];

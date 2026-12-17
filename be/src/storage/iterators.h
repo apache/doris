@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 
 #include "common/status.h"
@@ -113,6 +114,9 @@ public:
     uint32_t block_row_max = 4096 - 32; // see https://github.com/apache/doris/pull/11816
     // Effective adaptive batch size byte budget.
     size_t preferred_block_size_bytes = 8388608UL;
+
+    // Prefix of Schema::column_ids() materialized into the Block, excluding delete-only suffixes.
+    size_t num_block_columns = std::numeric_limits<size_t>::max();
 
     TabletSchemaSPtr tablet_schema = nullptr;
     bool enable_unique_key_merge_on_write = false;

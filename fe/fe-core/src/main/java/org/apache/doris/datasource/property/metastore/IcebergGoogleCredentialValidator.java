@@ -17,6 +17,8 @@
 
 package org.apache.doris.datasource.property.metastore;
 
+import org.apache.doris.iceberg.GcsOAuthTokenValidator;
+
 import com.google.api.client.json.GenericJson;
 import com.google.api.client.json.JsonObjectParser;
 import com.google.api.client.json.gson.GsonFactory;
@@ -30,6 +32,7 @@ final class IcebergGoogleCredentialValidator {
     }
 
     static void validate(Map<String, String> properties) {
+        GcsOAuthTokenValidator.validate(properties);
         // Only operator-controlled ADC may select credential files or external-account suppliers.
         if (properties.containsKey("gcp.auth.credentials-path")) {
             throw new IllegalArgumentException("gcp.auth.credentials-path is not allowed in catalog properties; "

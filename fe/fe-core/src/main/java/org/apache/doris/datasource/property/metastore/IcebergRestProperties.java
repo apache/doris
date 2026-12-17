@@ -32,7 +32,12 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.NativeGcsResolvingFileIO;
+import org.apache.iceberg.io.ResolvingFileIO;
+import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTSessionCatalog;
+import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.rest.auth.AuthProperties;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.logging.log4j.util.Strings;
@@ -233,10 +238,23 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
 
     protected RESTSessionCatalog buildRestSessionCatalog(String catalogName, Map<String, String> catalogProps,
             Configuration configuration) {
-        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog();
+        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog(
+                props -> HTTPClient.builder(props).uri(props.get(CatalogProperties.URI))
+                        .withHeaders(RESTUtil.configHeaders(props)).build(),
+                (context, props) -> buildRestFileIO(props, configuration));
         sessionCatalog.setConf(configuration);
         sessionCatalog.initialize(catalogName, catalogProps);
         return sessionCatalog;
+    }
+
+    protected FileIO buildRestFileIO(Map<String, String> effectiveProperties, Configuration configuration) {
+        String ioImpl = effectiveProperties.get(CatalogProperties.FILE_IO_IMPL);
+        // The SDK invokes this after merging server defaults, client properties, overrides and table config.
+        // Keep explicit implementations and the merged map intact so a later table choice retains precedence.
+        if (ioImpl == null || ResolvingFileIO.class.getName().equals(ioImpl)) {
+            ioImpl = NativeGcsResolvingFileIO.class.getName();
+        }
+        return CatalogUtil.loadFileIO(ioImpl, effectiveProperties, configuration);
     }
 
     @Override

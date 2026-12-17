@@ -27,12 +27,35 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.io.FileIO;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.HashMap;
 import java.util.Map;
 
 public class VendedCredentialsFactoryTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gs.oauth2.token", "gcs.oauth2.token",
+            "gs.oauth2.token-expires-at", "gcs.oauth2.token-expires-at"})
+    void explicitNullGcsCredentialNeverFallsBackToBaseStorage(String key) {
+        IcebergRestProperties properties = Mockito.mock(IcebergRestProperties.class);
+        Mockito.when(properties.getType()).thenReturn(MetastoreProperties.Type.ICEBERG);
+        Mockito.when(properties.isIcebergRestVendedCredentialsEnabled()).thenReturn(true);
+        Table table = Mockito.mock(Table.class);
+        FileIO io = Mockito.mock(FileIO.class);
+        Mockito.when(table.io()).thenReturn(io);
+        Map<String, String> raw = new HashMap<>();
+        raw.put(key, null);
+        Mockito.when(io.properties()).thenReturn(raw);
+        Map<StorageProperties.Type, StorageProperties> base = new HashMap<>();
+        base.put(StorageProperties.Type.S3, Mockito.mock(StorageProperties.class));
+        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> VendedCredentialsFactory.getStoragePropertiesMapWithVendedCredentials(properties, base, table));
+        Assertions.assertEquals("Invalid vended GCS credential: " + key, failure.getMessage());
+        Assertions.assertNull(failure.getCause());
+    }
 
     @Test
     public void testGetStoragePropertiesMapWithVendedCredentialsForIceberg() {

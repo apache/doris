@@ -24,7 +24,6 @@ import com.google.common.collect.ImmutableList;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
-import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.io.FileIO;
@@ -78,6 +77,13 @@ class IcebergGcsRoutingCompatibilityTest {
                     raw.put("iceberg.jdbc.catalog_name", "test");
                     properties = new IcebergJdbcMetaStoreProperties(raw);
                 }
+                if ("gcs.oauth2.token".equals(key) && "".equals(value)) {
+                    // An explicit invalid identity must be rejected before selecting a FileIO route.
+                    IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                            properties::initNormalizeAndCheckProps);
+                    Assertions.assertEquals("Invalid vended GCS credential: gcs.oauth2.token", failure.getMessage());
+                    continue;
+                }
                 properties.initNormalizeAndCheckProps();
                 Map<String, String> options = new HashMap<>(raw);
                 if (rest) {
@@ -87,8 +93,14 @@ class IcebergGcsRoutingCompatibilityTest {
                 Configuration conf = new Configuration(false);
                 conf.set("fs.gs.impl", "example.GcsFileSystem");
                 properties.toFileIOProperties(ImmutableList.of(), options, conf);
-                String expected = nativeStorage ? (ioKey.isEmpty() ? null : RESOLVER) : HADOOP_GCS_RESOLVER;
-                Assertions.assertEquals(expected, options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + ioKey);
+                if (rest) {
+                    try (FileIO io = ((IcebergRestProperties) properties).buildRestFileIO(options, conf)) {
+                        Assertions.assertEquals(HADOOP_GCS_RESOLVER, io.getClass().getName(), key + ": " + ioKey);
+                    }
+                } else {
+                    Assertions.assertEquals(HADOOP_GCS_RESOLVER,
+                            options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + ioKey);
+                }
             }
         }
     }
@@ -126,7 +138,9 @@ class IcebergGcsRoutingCompatibilityTest {
         Map<String, String> options = new HashMap<>(raw);
         options.putAll(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        Assertions.assertEquals(RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+        try (FileIO io = properties.buildRestFileIO(options, new Configuration(false))) {
+            Assertions.assertEquals(HADOOP_GCS_RESOLVER, io.getClass().getName());
+        }
     }
 
     @Test
@@ -152,7 +166,9 @@ class IcebergGcsRoutingCompatibilityTest {
             properties.toFileIOProperties(ImmutableList.of(StorageProperties.createPrimary(raw)), options, conf);
             Assertions.assertEquals("test-access-key", conf.get("fs.s3a.access.key"));
             Assertions.assertFalse(raw.containsKey("fs.gs.impl"));
-            Assertions.assertEquals(HADOOP_GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+            try (FileIO io = properties.buildRestFileIO(options, conf)) {
+                Assertions.assertEquals(HADOOP_GCS_RESOLVER, io.getClass().getName());
+            }
         } finally {
             Config.hadoop_config_dir = previousDirectory;
         }
@@ -214,7 +230,7 @@ class IcebergGcsRoutingCompatibilityTest {
             properties.toFileIOProperties(ImmutableList.of(StorageProperties.createPrimary(raw)), options, conf);
             Assertions.assertFalse(raw.containsKey("fs.gs.impl"));
             Assertions.assertNotNull(conf.get("fs.gs.impl"));
-            try (FileIO io = CatalogUtil.loadFileIO(options.get(CatalogProperties.FILE_IO_IMPL), options, conf);
+            try (FileIO io = properties.buildRestFileIO(options, conf);
                     SeekableInputStream input = io.newInputFile("gs://test-bucket-" + (ioProperty.contains(".") ? "alias" : "raw")
                             + "/metadata.json", content.length)
                             .newStream()) {

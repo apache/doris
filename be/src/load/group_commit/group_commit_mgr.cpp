@@ -25,7 +25,10 @@
 #include "cloud/config.h"
 #include "common/compiler_util.h"
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
@@ -52,6 +55,19 @@ std::string LoadBlockQueue::_get_load_ids() {
     return ss.str();
 }
 
+bool LoadBlockQueue::matches_data_types(const DataTypes& data_types) const {
+    DCHECK_EQ(_data_types.size(), data_types.size());
+    for (size_t i = 0; i < _data_types.size(); ++i) {
+        // The TVF makes every column nullable. Compare the nested execution types so that
+        // NOT NULL input slots still reuse a queue, but Variant V1 and V2 never share one.
+        if (!remove_nullable(_data_types[i])->equals(*remove_nullable(data_types[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Keep the existing queue/WAL state machine and debug hooks at the atomic admission boundary.
 Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Block> block,
                                  bool write_wal, UniqueId& load_id) {
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.failed",
@@ -81,6 +97,16 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.block", DBUG_BLOCK);
     if (block->rows() > 0) {
+        // Inspect the actual columns before accepting rows or writing WAL. A plan built
+        // across enable_variant_v2 changes can otherwise label a V1 column as V2.
+        DCHECK_EQ(block->columns(), _data_types.size());
+        // V1 get_name() can throw before finalization while formatting a type mismatch.
+        // Keep that failure at this Status boundary, before any shared queue/WAL changes.
+        RETURN_IF_CATCH_EXCEPTION({
+            for (size_t i = 0; i < _data_types.size(); ++i) {
+                RETURN_IF_ERROR(_data_types[i]->check_column(*block->get_by_position(i).column));
+            }
+        });
         if (!config::group_commit_wait_replay_wal_finish) {
             _block_queue.emplace_back(block);
             _data_bytes += block->bytes();
@@ -270,9 +296,16 @@ Status GroupCommitTable::get_first_block_load_queue(
         int64_t table_id, int64_t base_schema_version, int64_t index_size, const UniqueId& load_id,
         std::shared_ptr<LoadBlockQueue>& load_block_queue, int be_exe_version,
         TGroupCommitMode::type group_commit_mode, std::shared_ptr<Dependency> create_plan_dep,
-        std::shared_ptr<Dependency> put_block_dep) {
+        std::shared_ptr<Dependency> put_block_dep, const DataTypes& data_types) {
     DCHECK(table_id == _table_id);
     std::unique_lock l(_lock);
+    // The FE can switch representations while creating a plan. Wake that request with
+    // an explicit error instead of repeatedly creating plans for its obsolete types.
+    if (_incompatible_load_ids.contains(load_id)) {
+        return Status::NotSupported(
+                "Group Commit execution types changed while creating the plan; "
+                "please retry this load");
+    }
     auto try_to_get_matched_queue = [&](bool& need_create_plan) -> Status {
         need_create_plan = false;
         for (const auto& [_, inner_block_queue] : _load_block_queues) {
@@ -286,6 +319,11 @@ Status GroupCommitTable::get_first_block_load_queue(
             if (!inner_block_queue->need_commit()) {
                 if (base_schema_version == inner_block_queue->schema_version &&
                     index_size == inner_block_queue->index_size) {
+                    // A load planned after the Variant switch needs a separate transaction.
+                    // Leave the old queue running so its already accepted rows still commit.
+                    if (!inner_block_queue->matches_data_types(data_types)) {
+                        continue;
+                    }
                     if (inner_block_queue->add_load_id(load_id, put_block_dep).ok()) {
                         load_block_queue = inner_block_queue;
                         return Status::OK();
@@ -311,8 +349,9 @@ Status GroupCommitTable::get_first_block_load_queue(
     if (_create_plan_deps.empty()) {
         _create_plan_start_time_ms = MonotonicMillis();
     }
-    _create_plan_deps.emplace(load_id, std::make_tuple(create_plan_dep, put_block_dep,
-                                                       base_schema_version, index_size));
+    _create_plan_deps.emplace(load_id,
+                              std::make_tuple(create_plan_dep, put_block_dep, base_schema_version,
+                                              index_size, data_types, false));
     [[maybe_unused]] auto submit_st = _submit_create_group_commit_load();
     RETURN_IF_ERROR(try_to_get_matched_queue(need_create_plan));
     if (need_create_plan) {
@@ -349,6 +388,7 @@ Status GroupCommitTable::submit_create_group_commit_load() {
     return _submit_create_group_commit_load();
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Preserve the existing timeout and pending-plan scheduling state machine under one lock.
 Status GroupCommitTable::_submit_create_group_commit_load() {
     if (_is_creating_plan_fragment) {
         return Status::OK();
@@ -376,6 +416,10 @@ Status GroupCommitTable::_submit_create_group_commit_load() {
 
     auto mem_tracker = _group_commit_mgr->group_commit_mem_tracker();
     int be_exe_version = _create_plan_be_exe_version;
+    // Only requests already pending at submission can be rejected by this plan.
+    for (auto& [_, info] : _create_plan_deps) {
+        std::get<5>(info) = true;
+    }
     _is_creating_plan_fragment = true;
     auto submit_st = _thread_pool->submit_func([&, be_exe_version, mem_tracker] {
         std::shared_ptr<LoadBlockQueue> created_load_block_queue;
@@ -393,7 +437,8 @@ Status GroupCommitTable::_submit_create_group_commit_load() {
                     auto create_dep = std::get<0>(load_info);
                     auto put_dep = std::get<1>(load_info);
                     if (created_load_block_queue->schema_version == std::get<2>(load_info) &&
-                        created_load_block_queue->index_size == std::get<3>(load_info)) {
+                        created_load_block_queue->index_size == std::get<3>(load_info) &&
+                        created_load_block_queue->matches_data_types(std::get<4>(load_info))) {
                         auto st = created_load_block_queue->add_load_id(id, put_dep);
                         if (!st.ok()) {
                             LOG(WARNING) << "failed to add pending load_id into created "
@@ -460,6 +505,7 @@ Status GroupCommitTable::_submit_create_group_commit_load() {
 
 void GroupCommitTable::remove_load_id(const UniqueId& load_id) {
     std::unique_lock l(_lock);
+    _incompatible_load_ids.erase(load_id);
     if (_create_plan_deps.find(load_id) != _create_plan_deps.end()) {
         _create_plan_deps.erase(load_id);
         return;
@@ -537,15 +583,35 @@ Status GroupCommitTable::_create_group_commit_load(
                    << ", label=" << label << ", txn_id=" << txn_id
                    << ", instance_id=" << print_id(instance_id);
         {
+            DataTypes data_types;
+            for (const auto& slot :
+                 pipeline_params.fragment.output_sink.olap_table_sink.schema.slot_descs) {
+                // Group Commit TVF slots are nullable even for NOT NULL table columns.
+                data_types.push_back(
+                        DataTypeFactory::instance().create_data_type(slot.slotType, true));
+            }
             auto load_block_queue = std::make_shared<LoadBlockQueue>(
                     instance_id, label, txn_id, schema_version, index_size, _all_block_queues_bytes,
                     result.wait_internal_group_commit_finish, result.group_commit_interval_ms,
-                    result.group_commit_data_bytes);
+                    result.group_commit_data_bytes, std::move(data_types));
             RETURN_IF_ERROR(load_block_queue->create_wal(
                     _db_id, _table_id, txn_id, label, _exec_env->wal_mgr(),
                     pipeline_params.fragment.output_sink.olap_table_sink.schema.slot_descs,
                     be_exe_version));
             created_load_block_queue = load_block_queue;
+            DBUG_EXECUTE_IF("GroupCommitTable.wait_for_second_request", {
+                bvar::Status<int64_t> waiting("group_commit_test_waiting_txn", txn_id);
+                auto deadline = MonotonicMillis() + 30000;
+                while (MonotonicMillis() < deadline) {
+                    {
+                        std::lock_guard lock(_lock);
+                        if (_create_plan_deps.size() >= 2) {
+                            break;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            });
 
             std::unique_lock l(_lock);
             _load_block_queues.emplace(instance_id, load_block_queue);
@@ -554,11 +620,19 @@ Status GroupCommitTable::_create_group_commit_load(
                 auto create_dep = std::get<0>(load_info);
                 auto put_dep = std::get<1>(load_info);
                 if (load_block_queue->schema_version == std::get<2>(load_info) &&
-                    load_block_queue->index_size == std::get<3>(load_info)) {
+                    load_block_queue->index_size == std::get<3>(load_info) &&
+                    load_block_queue->matches_data_types(std::get<4>(load_info))) {
                     if (load_block_queue->add_load_id(id, put_dep).ok()) {
                         create_dep->set_ready();
                         success_load_ids.emplace_back(id);
                     }
+                } else if (std::get<5>(load_info) &&
+                           load_block_queue->schema_version == std::get<2>(load_info) &&
+                           load_block_queue->index_size == std::get<3>(load_info)) {
+                    // Do not attach a request planned on the other side of a Variant switch.
+                    _incompatible_load_ids.emplace(id);
+                    create_dep->set_ready();
+                    success_load_ids.emplace_back(id);
                 } else if (load_block_queue->schema_version > std::get<2>(load_info) ||
                            (load_block_queue->schema_version == std::get<2>(load_info) &&
                             load_block_queue->index_size != std::get<3>(load_info))) {
@@ -871,7 +945,8 @@ Status GroupCommitMgr::get_first_block_load_queue(
         int64_t db_id, int64_t table_id, int64_t base_schema_version, int64_t index_size,
         const UniqueId& load_id, std::shared_ptr<LoadBlockQueue>& load_block_queue,
         int be_exe_version, TGroupCommitMode::type group_commit_mode,
-        std::shared_ptr<Dependency> create_plan_dep, std::shared_ptr<Dependency> put_block_dep) {
+        std::shared_ptr<Dependency> create_plan_dep, std::shared_ptr<Dependency> put_block_dep,
+        const DataTypes& data_types) {
     std::shared_ptr<GroupCommitTable> group_commit_table;
     {
         std::lock_guard wlock(_lock);
@@ -884,7 +959,7 @@ Status GroupCommitMgr::get_first_block_load_queue(
     }
     RETURN_IF_ERROR(group_commit_table->get_first_block_load_queue(
             table_id, base_schema_version, index_size, load_id, load_block_queue, be_exe_version,
-            group_commit_mode, create_plan_dep, put_block_dep));
+            group_commit_mode, create_plan_dep, put_block_dep, data_types));
     return Status::OK();
 }
 

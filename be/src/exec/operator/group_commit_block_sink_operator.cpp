@@ -88,10 +88,14 @@ Status GroupCommitBlockSinkLocalState::_initialize_load_queue() {
     SCOPED_TIMER(_init_load_queue_timer);
     auto& p = _parent->cast<GroupCommitBlockSinkOperatorX>();
     if (_state->exec_env()->wal_mgr()->is_running()) {
+        DataTypes data_types;
+        for (const auto* slot : p._output_tuple_desc->slots()) {
+            data_types.push_back(slot->type());
+        }
         RETURN_IF_ERROR(_state->exec_env()->group_commit_mgr()->get_first_block_load_queue(
                 p._db_id, p._table_id, p._base_schema_version, p._schema->indexes().size(),
                 p._load_id, _load_block_queue, _state->be_exec_version(), _group_commit_mode,
-                _create_plan_dependency, _put_block_dependency));
+                _create_plan_dependency, _put_block_dependency, data_types));
         _state->set_import_label(_load_block_queue->label);
         _state->set_wal_id(_load_block_queue->txn_id); // wal_id is txn_id
         return Status::OK();

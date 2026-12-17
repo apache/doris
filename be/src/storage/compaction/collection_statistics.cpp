@@ -681,7 +681,8 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset, int3
             return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                     "BM25 scoring requires norms, but segment {} was written without norms for "
                     "field {}. Norms are left out when the index sets \"norms\" = \"false\" or, "
-                    "for a variant path, when inverted_index_skip_norms_for_variant is on",
+                    "for a variant path with no explicit norms setting, when "
+                    "inverted_index_skip_norms_for_variant is on",
                     seg_path, StringHelper::to_string(ws_field_name));
         }
         // Missing term totals imply one token per row for keyword and lowercase indexes.

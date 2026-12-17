@@ -63,6 +63,11 @@ public class CheckPrivileges extends ColumnPruning {
     private JobContext jobContext;
     private final Set<CTEId> checkedCteIds = new HashSet<>();
 
+    public CheckPrivileges() {
+        // Authorization precedes scan elimination and must preserve its historical column requirements.
+        super(false);
+    }
+
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
         StatementContext stmtCtx = jobContext.getCascadesContext().getStatementContext();
