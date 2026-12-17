@@ -94,6 +94,8 @@ public class InsertTask extends AbstractTask {
     private String sql;
     @Setter
     private Long s3SqlMode;
+    @Setter
+    private String s3Catalog;
     private String currentDb;
     @SerializedName(value = "uif")
     private UserIdentity userIdentity;
@@ -158,6 +160,10 @@ public class InsertTask extends AbstractTask {
     }
 
     public static ConnectContext makeConnectContext(UserIdentity userIdentity, String currentDb) {
+        return makeConnectContext(userIdentity, currentDb, null);
+    }
+
+    private static ConnectContext makeConnectContext(UserIdentity userIdentity, String currentDb, String catalog) {
         ConnectContext ctx = new ConnectContext();
         ctx.setEnv(Env.getCurrentEnv());
         ctx.setCurrentUserIdentity(userIdentity);
@@ -167,6 +173,9 @@ public class InsertTask extends AbstractTask {
         ctx.setThreadLocalInfo();
         TUniqueId queryId = generateQueryId();
         ctx.setQueryId(queryId);
+        if (catalog != null) {
+            ctx.changeDefaultCatalog(catalog);
+        }
         if (StringUtils.isNotEmpty(currentDb)) {
             ctx.setDatabase(currentDb);
         }
@@ -182,7 +191,7 @@ public class InsertTask extends AbstractTask {
         if (isCanceled.get()) {
             throw new JobException("Export executor has been canceled, task id: {}", getTaskId());
         }
-        ctx = makeConnectContext(userIdentity, currentDb);
+        ctx = makeConnectContext(userIdentity, currentDb, s3Catalog);
         if (s3SqlMode != null) {
             ctx.getSessionVariable().setSqlMode(s3SqlMode);
         }
@@ -209,7 +218,13 @@ public class InsertTask extends AbstractTask {
             }
             LogicalPlanAdapter adapter = new LogicalPlanAdapter(command, statementContext);
             adapter.setOrigStmt(originStatement);
-            stmtExecutor = new StmtExecutor(ctx, adapter);
+            // Keep the executor bound for cleanup. Scheduled INSERTs use the query timeout.
+            stmtExecutor = new StmtExecutor(ctx, adapter) {
+                @Override
+                public boolean isSyncLoadKindStmt() {
+                    return false;
+                }
+            };
             ctx.setExecutor(stmtExecutor);
         }
 

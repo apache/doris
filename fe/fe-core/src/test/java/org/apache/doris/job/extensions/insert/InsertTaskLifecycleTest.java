@@ -37,6 +37,7 @@ import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.common.TaskType;
+import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.executor.TaskProcessor;
 import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.load.loadv2.LoadStatistic;
@@ -69,6 +70,11 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -237,6 +243,60 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
         Assertions.assertFalse(restored.isReadyForScheduling(null));
         restored.recoverInterruptedS3Job();
         Assertions.assertEquals(JobStatus.STOPPED, restored.getJobStatus());
+    }
+
+    @Test
+    public void droppedJobCannotClaimAfterSchedulerPrecheck() throws Exception {
+        InsertJob pending = Mockito.spy(new InsertJob("pending", JobStatus.RUNNING, "task_lifecycle_test", "",
+                UserIdentity.ROOT, job.getJobConfig(), System.currentTimeMillis(), SQL));
+        pending.setS3SqlMode(0L);
+        JobManager manager = Env.getCurrentEnv().getJobManager();
+        manager.replayCreateJob(pending);
+        Mockito.doAnswer(invocation -> {
+            boolean ready = (boolean) invocation.callRealMethod();
+            manager.unregisterJob(pending.getJobId());
+            return ready;
+        }).doCallRealMethod().when(pending).isReadyForScheduling(null);
+        Assertions.assertTrue(pending.commonCreateTasks(TaskType.SCHEDULED, null).isEmpty());
+        Assertions.assertEquals(JobStatus.STOPPED, pending.getJobStatus());
+        Assertions.assertTrue(persisted.isEmpty());
+    }
+
+    private InsertJob restoreJob(InsertJob source) throws IOException {
+        ByteArrayOutputStream image = new ByteArrayOutputStream();
+        source.write(new DataOutputStream(image));
+        return (InsertJob) AbstractJob.readFields(new DataInputStream(new ByteArrayInputStream(image.toByteArray())));
+    }
+
+    @Test
+    public void pausedClaimCannotResumeAfterReplay() throws Exception {
+        job.updateJobStatus(JobStatus.PAUSED);
+        Assertions.assertEquals(TaskStatus.CANCELED, task.getStatus());
+        InsertJob restored = restoreJob(job);
+        for (InsertJob paused : List.of(job, restored)) {
+            JobException error = Assertions.assertThrows(JobException.class,
+                    () -> paused.updateJobStatus(JobStatus.RUNNING));
+            Assertions.assertTrue(error.getMessage().contains("Check the output"));
+            Assertions.assertEquals(JobStatus.PAUSED, paused.getJobStatus());
+        }
+    }
+
+    @Test
+    public void unclaimedJobResumesWithCreatorCatalogAfterReplay() throws Exception {
+        InsertJob pending = new InsertJob("pending", JobStatus.PAUSED, "", "",
+                UserIdentity.ROOT, job.getJobConfig(), System.currentTimeMillis(), SQL);
+        pending.setS3Catalog("external_source");
+        pending.setS3SqlMode(0L);
+        InsertJob restored = restoreJob(pending);
+        restored.updateJobStatus(JobStatus.RUNNING);
+        InsertTask worker = restored.commonCreateTasks(TaskType.SCHEDULED, null).get(0);
+        try {
+            worker.before();
+            Assertions.assertEquals("external_source", ConnectContext.get().getDefaultCatalog());
+        } finally {
+            worker.closeOrReleaseResources();
+            connectContext.setThreadLocalInfo();
+        }
     }
 
     @Test
@@ -448,6 +508,9 @@ public class InsertTaskLifecycleTest extends TestWithFeService {
         Mockito.doAnswer(invocation -> {
             tableRuns.incrementAndGet();
             ConnectContext ctx = invocation.getArgument(0);
+            ctx.getSessionVariable().setQueryTimeoutS(7);
+            ctx.getSessionVariable().setInsertTimeoutS(900);
+            Assertions.assertEquals(7, ctx.getExecTimeoutS());
             Assertions.assertSame(invocation.getArgument(1), ctx.getExecutor());
             ctx.getState().setOk();
             return null;

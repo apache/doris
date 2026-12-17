@@ -27,6 +27,7 @@ import org.apache.doris.job.common.IntervalUnit;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.thrift.TCell;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -113,6 +114,21 @@ public class InsertJobDisplaySqlTest extends TestWithFeService {
             Assertions.assertEquals("job_display", connectContext.getDatabase());
             Assertions.assertSame(withContext ? connectContext : null, ConnectContext.get());
         }
+    }
+
+    @Test
+    public void restoredS3JobMasksWithCreatorMode() throws Exception {
+        String sql = "INSERT INTO " + TARGET.replace("secret_key", "se\\cret_key") + " SELECT 1";
+        InsertJob job = newJob(JobExecuteType.ONE_TIME, sql);
+        job.setS3SqlMode(0L);
+        String expected = job.getCommonShowInfo().get(6);
+        assertMasked(sql, expected);
+        InsertJob restored = restore(job);
+        SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> {
+            assertDisplay(restored, expected, false);
+            Assertions.assertTrue(SqlModeHelper.hasNoBackSlashEscapes());
+            return null;
+        });
     }
 
     @Test

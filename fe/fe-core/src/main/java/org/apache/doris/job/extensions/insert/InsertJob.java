@@ -52,6 +52,7 @@ import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ShowResultSetMetaData;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TCell;
 import org.apache.doris.thrift.TRow;
@@ -146,6 +147,8 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
     // Only immediate S3 jobs set this. Table INSERT jobs and old images keep the worker default.
     @SerializedName("s3SqlMode")
     private Long s3SqlMode;
+    @SerializedName("s3Catalog")
+    private String s3Catalog;
     @SerializedName("s3ExecutionClaimed")
     private volatile boolean s3ExecutionClaimed;
     @SerializedName("did")
@@ -283,6 +286,7 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
             InsertTask task = new InsertTask(labelName, getCurrentDbName(), getExecuteSql(), getCreateUser());
             if (s3SqlMode != null) {
                 task.setS3SqlMode(s3SqlMode);
+                task.setS3Catalog(s3Catalog);
                 // commonCreateTasks holds the creation lock until recordTasks journals this claim.
                 // A retry with a new query id would append a second set of objects.
                 s3ExecutionClaimed = true;
@@ -356,7 +360,27 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
 
     @Override
     public boolean isReadyForScheduling(Map<Object, Object> taskContext) {
-        return !s3ExecutionClaimed && CollectionUtils.isEmpty(getRunningTasks());
+        // commonCreateTasks repeats this check under the same lock used to stop or pause the job.
+        return (s3SqlMode == null || getJobStatus() == JobStatus.RUNNING)
+                && !s3ExecutionClaimed && CollectionUtils.isEmpty(getRunningTasks());
+    }
+
+    @Override
+    public void updateJobStatus(JobStatus newStatus) throws JobException {
+        // FINISHED is delivered with the task monitor held. Stop takes that monitor to cancel the task.
+        if (s3SqlMode == null || newStatus == JobStatus.FINISHED) {
+            super.updateJobStatus(newStatus);
+            return;
+        }
+        getCreateTaskLock().lock();
+        try {
+            if (newStatus == JobStatus.RUNNING && getJobStatus() == JobStatus.PAUSED && s3ExecutionClaimed) {
+                throw new JobException("Cannot resume a claimed S3 job. Check the output before resubmitting.");
+            }
+            super.updateJobStatus(newStatus);
+        } finally {
+            getCreateTaskLock().unlock();
+        }
     }
 
     @Override
@@ -594,7 +618,8 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
         }
         if (StringUtils.isEmpty(getEncryptedSql())) {
             try {
-                setEncryptedSql(geneEncryptionSQL(getExecuteSql()));
+                setEncryptedSql(s3SqlMode == null ? geneEncryptionSQL(getExecuteSql())
+                        : SqlModeHelper.withSqlMode(s3SqlMode, () -> geneEncryptionSQL(getExecuteSql())));
             } catch (Exception e) {
                 // Never fall back to credentials from the persisted SQL if masking fails.
                 log.warn("Failed to mask INSERT JOB SQL, job id: {}", getJobId());

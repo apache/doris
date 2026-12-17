@@ -184,6 +184,7 @@ public class InsertIntoTVFJobTest extends TestWithFeService {
             AbstractJob restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), AbstractJob.class);
             Assertions.assertEquals(connectContext.getSessionVariable().getSqlMode(),
                     ((InsertJob) restored).getS3SqlMode().longValue());
+            Assertions.assertEquals(connectContext.getDefaultCatalog(), ((InsertJob) restored).getS3Catalog());
             Assertions.assertFalse(restored.getTvfInfo().toString().contains("unit-test-secret"));
             Assertions.assertFalse(restored.getCommonShowInfo().toString().contains("unit-test-secret"));
         }
