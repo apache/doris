@@ -20,8 +20,12 @@
 #include <gmock/gmock-spec-builders.h>
 #include <gtest/gtest-matchers.h>
 
+#include <cstdint>
+#include <cstring>
 #include <memory>
+#include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/column/column_map.h"
@@ -51,6 +55,33 @@
 #include "util/jsonb_writer.h"
 
 namespace doris {
+
+namespace table_function_test {
+
+template <typename T>
+class PoisonedStorage {
+public:
+    template <typename... Args>
+    explicit PoisonedStorage(uint8_t pattern, Args&&... args) {
+        std::memset(_storage, pattern, sizeof(_storage));
+        _ptr = ::new (static_cast<void*>(_storage)) T(std::forward<Args>(args)...);
+    }
+
+    ~PoisonedStorage() { _ptr->~T(); }
+
+    PoisonedStorage(const PoisonedStorage&) = delete;
+    PoisonedStorage& operator=(const PoisonedStorage&) = delete;
+
+    T* get() { return _ptr; }
+    T& operator*() { return *_ptr; }
+    T* operator->() { return _ptr; }
+
+private:
+    alignas(T) unsigned char _storage[sizeof(T)];
+    T* _ptr = nullptr;
+};
+
+} // namespace table_function_test
 
 using ::testing::_;
 using ::testing::DoAll;
@@ -1571,7 +1602,9 @@ TEST_F(TableFunctionTest, vexplode_bitmap_cardinality_exceeds_int_max) {
 
 TEST_F(TableFunctionTest, vexplode_outer_first_row_null) {
     init_expr_context(1);
-    VExplodeTableFunction explode_outer;
+    table_function_test::PoisonedStorage<VExplodeTableFunction> explode_outer_storage(0xAA);
+    auto& explode_outer = *explode_outer_storage;
+    EXPECT_EQ(explode_outer.test_array_offset(), 0u);
     explode_outer.set_outer();
     explode_outer.set_nullable();
     explode_outer.set_expr_context(_ctx);
@@ -1601,6 +1634,7 @@ TEST_F(TableFunctionTest, vexplode_outer_first_row_null) {
 
     explode_outer.process_row(0);
     EXPECT_TRUE(explode_outer.current_empty());
+    EXPECT_EQ(explode_outer.test_array_offset(), 0u);
 
     auto same_col = elem_type->create_column();
     explode_outer.get_same_many_values(same_col, 2);
@@ -1631,11 +1665,14 @@ TEST_F(TableFunctionTest, vexplode_outer_first_row_null) {
     EXPECT_EQ(out_data[2], 20);
 
     explode_outer.process_close();
+    EXPECT_EQ(explode_outer.test_array_offset(), 0u);
 }
 
 TEST_F(TableFunctionTest, vexplode_map_outer_first_row_null) {
     init_expr_context(1);
-    VExplodeMapTableFunction explode_map_outer;
+    table_function_test::PoisonedStorage<VExplodeMapTableFunction> explode_map_outer_storage(0xAA);
+    auto& explode_map_outer = *explode_map_outer_storage;
+    EXPECT_EQ(explode_map_outer.test_collection_offset(), 0u);
     explode_map_outer.set_outer();
     explode_map_outer.set_nullable();
     explode_map_outer.set_expr_context(_ctx);
@@ -1675,6 +1712,7 @@ TEST_F(TableFunctionTest, vexplode_map_outer_first_row_null) {
 
     explode_map_outer.process_row(0);
     EXPECT_TRUE(explode_map_outer.current_empty());
+    EXPECT_EQ(explode_map_outer.test_collection_offset(), 0u);
 
     explode_map_outer.get_same_many_values(same_col, 2);
     ASSERT_EQ(same_col->size(), 2u);
@@ -1725,6 +1763,7 @@ TEST_F(TableFunctionTest, vexplode_map_outer_first_row_null) {
     }
 
     explode_map_outer.process_close();
+    EXPECT_EQ(explode_map_outer.test_collection_offset(), 0u);
 }
 
 } // namespace doris

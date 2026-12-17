@@ -211,6 +211,11 @@ public:
         column.get_data().push_back(this->data(place).get());
     }
 
+#ifdef BE_TEST
+    UInt32 test_scale() const { return scale; }
+    typename PrimitiveTypeTraits<TResult>::CppType test_multiplier() const { return multiplier; }
+#endif
+
 private:
     UInt32 scale = 0;
     typename PrimitiveTypeTraits<TResult>::CppType multiplier {};

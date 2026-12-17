@@ -123,6 +123,8 @@ void VExplodeTableFunction::process_close() {
 }
 
 void VExplodeTableFunction::get_same_many_values(MutableColumnPtr& column, int length) {
+    // NULL rows skip assigning _array_offset in process_row(), so guard current_empty() before
+    // computing pos.
     if (current_empty()) {
         column->insert_many_defaults(length);
         return;
@@ -146,6 +148,8 @@ void VExplodeTableFunction::get_same_many_values(MutableColumnPtr& column, int l
 
 int VExplodeTableFunction::get_value(MutableColumnPtr& column, int max_step) {
     max_step = std::min(max_step, (int)(_cur_size - _cur_offset));
+    // NULL rows skip assigning _array_offset in process_row(), so guard current_empty() before
+    // computing pos.
     if (current_empty()) {
         column->insert_default();
         max_step = 1;
