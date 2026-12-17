@@ -33,6 +33,7 @@ import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.NoOpFlightProducer;
 import org.apache.arrow.flight.auth.ServerAuthHandler;
 import org.apache.arrow.flight.impl.Flight.FlightData;
+import org.apache.arrow.flight.impl.Flight.FlightDescriptor;
 import org.apache.arrow.flight.impl.FlightServiceGrpc;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.ipc.message.IpcOption;
@@ -118,6 +119,21 @@ public class DorisFlightSqlServiceTest {
                     AutoCloseable message = (AutoCloseable) descriptor.parseRequest(input)) {
                 Assertions.assertEquals(frame.length, input.getCount());
             }
+        }
+    }
+
+    @Test
+    public void compressedDescriptorDoesNotExemptFollowingMetadata() throws Exception {
+        ByteString large = ByteString.copyFrom(new byte[BUFFER_LIMIT + 1]);
+        FlightDescriptor descriptor = FlightDescriptor.newBuilder().setType(FlightDescriptor.DescriptorType.CMD)
+                .setCmd(large).build();
+        byte[] frame = FlightData.newBuilder().setFlightDescriptor(descriptor).setAppMetadata(large)
+                .build().toByteArray();
+        try (BufferAllocator allocator = DorisFlightSqlService.inboundAllocator();
+                CountingInputStream input = gzipInput(frame)) {
+            assertRejected(uploadMethod(allocator, "DoPut"), input);
+            Assertions.assertEquals(frame.length - large.size(), input.getCount());
+            Assertions.assertEquals(0, allocator.getAllocatedMemory());
         }
     }
 

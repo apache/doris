@@ -32,6 +32,7 @@ import org.apache.doris.qe.OriginStatement;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.CloseSessionResult;
+import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
@@ -40,6 +41,7 @@ import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.auth2.BasicCallHeaderAuthenticator;
 import org.apache.arrow.flight.auth2.GeneratedBearerTokenAuthenticator;
+import org.apache.arrow.flight.grpc.CredentialCallOption;
 import org.apache.arrow.flight.sql.NoOpFlightSqlProducer;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.memory.BufferAllocator;
@@ -52,6 +54,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.mockito.Mockito;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -186,6 +190,20 @@ public class RemoteDorisScanNodeTest {
         statementContext.setOriginStatement(null);
         Assertions.assertTrue(node.getSplits(1).isEmpty());
         Assertions.assertTrue(remote.queries.isEmpty());
+    }
+
+    @Test
+    public void testFlightHostnameCanMatchAResolverScheme() throws Exception {
+        // Resolve the alias locally without depending on the machine's hosts file.
+        Location location = Mockito.spy(Location.forGrpcInsecure("dns", server.getPort()));
+        InetAddress alias = InetAddress.getByAddress("dns", new byte[] {127, 0, 0, 1});
+        Mockito.doReturn(new InetSocketAddress(alias, server.getPort())).when(location).toSocketAddress();
+        try (BufferAllocator allocator = new RootAllocator();
+                FlightClient client = RemoteDorisFlightSession.newClient(allocator, location)) {
+            CredentialCallOption token = client.authenticateBasicToken(USER, PASSWORD).orElseThrow();
+            client.closeSession(new CloseSessionRequest(), token);
+        }
+        Assertions.assertEquals(Collections.singletonList(USER), remote.closedSessions);
     }
 
     @Test
