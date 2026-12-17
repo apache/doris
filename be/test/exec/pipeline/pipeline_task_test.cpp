@@ -35,6 +35,7 @@
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/task_queue.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/spill/spill_file.h"
 #include "load/stream_load/new_load_stream_mgr.h"
@@ -833,6 +834,24 @@ TEST_F(PipelineTaskTest, TEST_CLOSED_TASK_REJECTS_HYBRID_SUBMIT_BEFORE_FINALIZE)
     EXPECT_EQ(blockable_checks.load(std::memory_order_relaxed), 0);
     scheduler.stop();
     EXPECT_TRUE(task->finalize().ok());
+}
+
+TEST(SubTaskQueueTest, RuntimeFloorPreservesWorkerUpdates) {
+    SubTaskQueue queue;
+    queue.set_level_factor(2);
+    queue.inc_runtime(200);
+    ASSERT_DOUBLE_EQ(queue.get_vruntime(), 100);
+
+    // The worker advances the queue past the pending floor of 101 before it is applied.
+    queue.inc_runtime(6);
+    queue.adjust_runtime(101);
+    EXPECT_DOUBLE_EQ(queue.get_vruntime(), 103);
+
+    // In the opposite order the worker adds its time on top of the adjusted runtime.
+    queue.adjust_runtime(105);
+    EXPECT_DOUBLE_EQ(queue.get_vruntime(), 105);
+    queue.inc_runtime(6);
+    EXPECT_DOUBLE_EQ(queue.get_vruntime(), 108);
 }
 
 class SchedulerAccountingTask : public PipelineTask {

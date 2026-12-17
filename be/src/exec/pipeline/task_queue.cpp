@@ -140,9 +140,9 @@ Status PriorityTaskQueue::push(PipelineTaskSPtr task) {
         return Status::InternalError("WorkTaskQueue closed");
     }
 
-    // update empty queue's  runtime, to avoid too high priority
-    if (_sub_queues[level].empty() &&
-        double(_queue_level_min_vruntime) > _sub_queues[level].get_vruntime()) {
+    // An idle subqueue should not gain priority while empty. adjust_runtime checks the
+    // floor atomically with respect to workers charging their last time slice.
+    if (_sub_queues[level].empty()) {
         _sub_queues[level].adjust_runtime(_queue_level_min_vruntime);
     }
 
