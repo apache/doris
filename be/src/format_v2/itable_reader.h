@@ -118,6 +118,10 @@ struct SplitReadOptions {
     std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr;
 };
 
+// nullopt keeps the prepared reader. A present plan replaces the source split, even when
+// pruning removed every child and the scanner only needs to record completion.
+using ScanSplitPlan = std::optional<std::vector<FileScanSplit>>;
+
 // Scanner-facing execution protocol, independent of native, JNI or Arrow implementation state.
 // The caller builds the projection before init(), then prepares and consumes one split at a time.
 // A reader is driven serially by its scanner; concurrent stop notification travels through IOContext.
@@ -137,6 +141,8 @@ public:
 
     // Replace the previous split's state with this split's range, partitions and predicate snapshot.
     // Reset EOF/count state and perform safe pruning; preparation need not open a physical reader.
+    // Return SPLIT_PRUNED when partition predicates reject the entire split. The scanner then
+    // completes the range without aborting, planning children or reading rows.
     virtual Status prepare_split(const SplitReadOptions& options) = 0;
 
     // Replace predicates for the current split, including before lazy reader creation. An optional
@@ -148,18 +154,12 @@ public:
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr) = 0;
 
-    // Report that preparation rejected the whole split without producing rows.
-    virtual bool current_split_pruned() const = 0;
-
     // Report an aggregate path actually selected for this split, not eligibility or an opcode.
     // COUNT carriers and MIN/MAX candidates must not train the scanner's physical row-width
     // predictor. Unsupported aggregates that fall back to ordinary rows report false.
     virtual bool current_split_uses_aggregate_pushdown() const = 0;
 
-    // Optionally refine the prepared source into physical children. was_split=false retains the
-    // source unchanged; true with no children means the source was completely pruned.
-    virtual Status build_physical_splits(const FileScanSplit& source_split,
-                                         std::vector<FileScanSplit>* splits, bool* was_split) = 0;
+    virtual Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) = 0;
 
     // Discard an incomplete or failed split without publishing partial cache results. Successful
     // abort leaves the reader reusable by the next prepare_split(); cleanup errors are propagated.

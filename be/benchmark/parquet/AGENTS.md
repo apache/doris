@@ -6,13 +6,17 @@ benchmark system described in the design document.
 
 ## What exists today
 
-The benchmark binary registers five groups:
+The benchmark binary registers the following Parquet benchmark families:
 
 - `ParquetDecoder`: native page decoder benchmarks using in-memory encoded pages.
 - `ParquetKernel`: isolated SIMD-sensitive decode and predicate kernels.
 - `ParquetSelection`: isolated selection initialization and predicate compaction paths.
 - `ParquetReader`: local-file benchmarks that call the format V2 Parquet reader directly.
 - `FileScannerExpr`: expression lifecycle benchmarks for split-local clone, prepare, and open.
+- `benchmark_compaction/DictionaryIds*`: dictionary ID compaction with synthetic ranges or in-place selection.
+- `raw_min_max_short_spans`: isolated fixed-width comparison binding once per batch or once per
+  span. The batch control holds one operand on the stack and excludes the reader's binding vector,
+  page decoding, and dispatch.
 
 The relevant files are:
 
@@ -20,6 +24,8 @@ The relevant files are:
 - `benchmark_parquet_selection.hpp`: selection initialization and compaction registration.
 - `benchmark_parquet_reader.hpp`: deterministic local Parquet fixtures and reader registration.
 - `benchmark_file_scanner_expr.hpp`: runtime-filter expression lifecycle registration.
+- `benchmark_dictionary_id_compaction.hpp`: dictionary ID compaction registration.
+- `benchmark_parquet_bound_raw_comparison.hpp`: fixed-width comparison binding registration.
 - `parquet_benchmark_scenarios.h`: scenario definitions and the selected matrix.
 - `README.md`: short human-oriented build and invocation examples.
 - `be/test/format_v2/parquet/parquet_benchmark_scenarios_test.cpp`: matrix invariants.
@@ -54,13 +60,22 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetKernel/'   # currently 292
 
 be/output/lib/benchmark_test --benchmark_list_tests \
-  | grep -c '^ParquetSelection/' # currently 25
+  | grep -c '^ParquetSelection/' # currently 53
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetReader/'   # currently 185
 
 be/output/lib/benchmark_test --benchmark_list_tests \
+  | grep -c '^ParquetReaderLocal/'   # currently 12
+
+be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^FileScannerExpr/' # currently 8
+
+be/output/lib/benchmark_test --benchmark_list_tests \
+  | grep -Ec '^benchmark_compaction/DictionaryIds(SyntheticRangeCopy|InPlace)/' # 16
+
+be/output/lib/benchmark_test --benchmark_list_tests \
+  | grep -Ec '^raw_min_max_short_spans/(BindPerSpan|BindOnce)/' # 10
 ```
 
 When running the binary directly from `be/build_RELEASE/bin`, make sure the JVM and third-party
@@ -98,14 +113,43 @@ be/output/lib/benchmark_test \
   --benchmark_out_format=json
 
 be/output/lib/benchmark_test \
+  --benchmark_filter='^ParquetReaderLocal/' \
+  --benchmark_min_time=0.001s \
+  --benchmark_out=parquet-reader-local-smoke.json \
+  --benchmark_out_format=json &&
+python3 - <<'PY_SMOKE'
+import json
+
+with open("parquet-reader-local-smoke.json") as report:
+    cases = json.load(report)["benchmarks"]
+names = {case["name"] for case in cases}
+if len(cases) != 12 or len(names) != 12 or any(case.get("error_occurred") for case in cases):
+    raise SystemExit("Expected 12 successful ParquetReaderLocal benchmarks")
+PY_SMOKE
+
+be/output/lib/benchmark_test \
   --benchmark_filter='^FileScannerExpr/' \
   --benchmark_min_time=0.001s \
   --benchmark_out=file-scanner-expr-smoke.json \
   --benchmark_out_format=json
+
+be/output/lib/benchmark_test \
+  --benchmark_filter='^benchmark_compaction/DictionaryIds(SyntheticRangeCopy|InPlace)/' \
+  --benchmark_min_time=0.001s \
+  --benchmark_out=parquet-dictionary-ids-smoke.json \
+  --benchmark_out_format=json
+
+be/output/lib/benchmark_test \
+  --benchmark_filter='^raw_min_max_short_spans/(BindPerSpan|BindOnce)/' \
+  --benchmark_min_time=0.001s \
+  --benchmark_out=parquet-bound-comparison-smoke.json \
+  --benchmark_out_format=json
 ```
 
 Reject a smoke run if the process is non-zero, the expected number of JSON results is absent, or
-any result contains `error_occurred`. Also run the scenario matrix unit test after changing the
+any result contains `error_occurred`. The dictionary ID smoke run must produce 16 cases
+(two implementations, four selectivities, and two selection shapes). The bound comparison smoke
+run must produce 10 cases (two binding strategies and five span lengths). Also run the scenario matrix unit test after changing the
 matrix. Never use the 1 ms smoke measurements to claim a speedup or regression.
 
 ## Run a performance comparison
@@ -160,11 +204,15 @@ identical physical ranges and null maps before timing. Treat no-NULL, low-NULL, 
 level-plan cases as negative controls: production fusion is gated to batches with at least 1,024
 rows, at least 10% NULLs, and materially fragmented definition-level runs.
 
-`ParquetSelection` contains 25 cases that isolate the selection-vector work used by Parquet
+`ParquetSelection` contains 25 row-selection cases that isolate the selection-vector work used by Parquet
 predicate evaluation. It measures identity initialization, one raw-row filter, and two successive
 filters. The filter matrix covers 0%, 1%, 10%, 50%, 90%, and 100% selectivity with clustered and
 alternating matches. These cases include `SelectionVector::resize()` in the timed region because
-initializing a new batch is part of the production predicate path.
+initializing a new batch is part of the production predicate path. Eight position-mask compaction
+cases cover dense and sparse inputs. Twenty non-null range cases compare scalar run iteration
+with the production range builder at five selectivities with
+clustered or alternating masks. The production cases are named `bitmap` on AVX2 builds and
+`scalar_fallback` on other builds. They time range construction and exclude input initialization.
 
 `FileScannerExpr` contains eight cases that clone, prepare, and open an already-prepared
 `VDirectInPredicate` with 128, 1,024, 8,192, or 65,536 integer set values. Each cardinality registers
@@ -352,7 +400,7 @@ be simulated by silently changing the local reader benchmark.
 
 ## Current validation record
 
-The current expected registration counts are 228 decoder, 292 kernel, 25 selection, 185 reader, and
+The current expected registration counts are 228 decoder, 292 kernel, 53 selection, 185 reader, and
 8 expression-lifecycle cases. A smoke run is an execution record only, not a reviewed performance
 baseline, because repetitions, host isolation, warmups, cache control, `perf` data, variance, and
 before/after comparison are not collected.

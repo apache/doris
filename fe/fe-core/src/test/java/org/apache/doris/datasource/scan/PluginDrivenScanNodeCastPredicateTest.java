@@ -278,7 +278,7 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
     private static PluginDrivenScanNode nodeWith(List<Expr> conjuncts, boolean supportsCast) {
         PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
-        Mockito.when(metadata.supportsCastPredicatePushdown(Mockito.any())).thenReturn(supportsCast);
+        Mockito.when(metadata.supportsCastPredicatePushdown(Mockito.any(), Mockito.any())).thenReturn(supportsCast);
         Deencapsulation.setField(node, "cachedMetadata", metadata);
         Deencapsulation.setField(node, "conjuncts", conjuncts);
         return node;

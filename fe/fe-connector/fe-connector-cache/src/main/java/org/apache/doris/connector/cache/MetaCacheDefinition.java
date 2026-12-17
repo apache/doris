@@ -23,6 +23,7 @@ import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
 /**
  * Declarative definition of one physical metadata cache in a catalog.
@@ -43,6 +44,7 @@ public final class MetaCacheDefinition<K, V> {
     private final Executor refreshExecutor;
     private final MetaCacheSizeEstimator<K, V> sizeEstimator;
     private final Predicate<V> retentionPredicate;
+    private final ToLongFunction<V> accessTtlSeconds;
 
     private MetaCacheDefinition(Builder<K, V> builder) {
         name = requireName(builder.name);
@@ -56,6 +58,7 @@ public final class MetaCacheDefinition<K, V> {
         refreshExecutor = builder.refreshExecutor;
         sizeEstimator = builder.sizeEstimator;
         retentionPredicate = builder.retentionPredicate;
+        accessTtlSeconds = builder.accessTtlSeconds;
         if (refreshAfterWrite != null && loader == null) {
             throw new IllegalArgumentException("refresh-after-write requires a default loader");
         }
@@ -108,6 +111,10 @@ public final class MetaCacheDefinition<K, V> {
         return sizeEstimator;
     }
 
+    ToLongFunction<V> accessTtlSeconds() {
+        return accessTtlSeconds;
+    }
+
     Predicate<V> retentionPredicate() {
         return retentionPredicate;
     }
@@ -131,6 +138,7 @@ public final class MetaCacheDefinition<K, V> {
         private Executor refreshExecutor;
         private MetaCacheSizeEstimator<K, V> sizeEstimator;
         private Predicate<V> retentionPredicate = value -> true;
+        private ToLongFunction<V> accessTtlSeconds;
         private String budgetGroup;
 
         private Builder(String name, CacheSpec cacheSpec, Function<K, ScopePath> scopeResolver) {
@@ -180,6 +188,16 @@ public final class MetaCacheDefinition<K, V> {
          */
         public Builder<K, V> retainIf(Predicate<V> predicate) {
             this.retentionPredicate = Objects.requireNonNull(predicate, "retention predicate can not be null");
+            return this;
+        }
+
+        /**
+         * For a heterogeneous cache whose access TTL is known only when loading the value.
+         * The function must be pure and non-blocking. Return a negative value for no expiry.
+         * Use retainIf to decline publication altogether.
+         */
+        public Builder<K, V> accessTtlSeconds(ToLongFunction<V> ttl) {
+            this.accessTtlSeconds = Objects.requireNonNull(ttl, "access TTL function");
             return this;
         }
 

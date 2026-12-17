@@ -78,10 +78,8 @@ public:
 
     Status init(RuntimeState* state) override;
     void set_batch_size(size_t batch_size) override;
-    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                 bool* was_split) const override;
+    Result<PhysicalSplitPlan> build_physical_splits() const override;
     Status get_schema(std::vector<format::ColumnDefinition>* const file_schema) const override;
-    Status apply_uuid_types(format::ColumnDefinition* file_column) override;
     std::unique_ptr<format::TableColumnMapper> create_column_mapper(
             format::TableColumnMapperOptions options) const override;
     bool supports_rowid_fetch() const override { return true; }
@@ -143,7 +141,8 @@ private:
     void _collect_profile() const;
 
     DataTypePtr _convert_to_doris_type(const ::orc::Type& type) const;
-    bool _apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column);
+    Status _apply_output_bindings(const ::orc::Type& root,
+                                  const std::vector<format::FileColumnReadBinding>& bindings);
     DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type) const;
