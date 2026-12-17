@@ -345,7 +345,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -363,6 +362,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.ObjLongConsumer;
 import java.util.stream.Collectors;
 
 // Frontend service used to serve all request for this frontend through
@@ -496,7 +496,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Long> dbIds = Lists.newArrayList();
         List<Long> catalogIds = Lists.newArrayList();
 
-        PatternMatcher matcher = null;
+        PatternMatcher matcher;
         if (params.isSetPattern()) {
             try {
                 matcher = PatternMatcher.createMysqlPattern(params.getPattern(),
@@ -504,6 +504,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             } catch (PatternMatcherException e) {
                 throw new TException("Pattern is in bad format: " + params.getPattern());
             }
+        } else {
+            matcher = null;
         }
 
         Env env = Env.getCurrentEnv();
@@ -517,55 +519,77 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             catalog -> new TException("Unknown catalog " + catalog)));
         }
 
+        boolean includeDbIds = params.isIncludeDbIds();
         for (CatalogIf catalog : catalogIfs) {
-            Collection<DatabaseIf> dbs = new HashSet<DatabaseIf>();
+            Collection<DatabaseIf> dbs = Collections.emptyList();
+            List<String> names = Collections.emptyList();
             try {
-                dbs = catalog.getAllDbs();
+                if (includeDbIds) {
+                    dbs = catalog.getAllDbs();
+                } else {
+                    // SCHEMATA only needs names; loading every database churns the object cache on large catalogs.
+                    names = catalog.getDbNames();
+                }
             } catch (Exception e) {
                 LOG.warn("failed to get database names for catalog {}", catalog.getName(), e);
                 // Some external catalog may fail to get databases due to wrong connection info.
             }
+            int dbCount = includeDbIds ? dbs.size() : names.size();
             if (LOG.isDebugEnabled()) {
-                LOG.debug("get db size: {}, in catalog: {}", dbs.size(), catalog.getName());
+                LOG.debug("get db size: {}, in catalog: {}", dbCount, catalog.getName());
             }
-            if (dbs.isEmpty() && params.isSetGetNullCatalog() && params.get_null_catalog) {
+            if (dbCount == 0 && params.isSetGetNullCatalog() && params.get_null_catalog) {
                 catalogNames.add(catalog.getName());
                 dbNames.add("NULL");
                 catalogIds.add(catalog.getId());
-                dbIds.add(-1L);
+                if (includeDbIds) {
+                    dbIds.add(-1L);
+                }
                 continue;
             }
-            if (dbs.isEmpty()) {
+            if (dbCount == 0) {
                 continue;
             }
-            UserIdentity currentUser = null;
+            UserIdentity currentUser;
             if (params.isSetCurrentUserIdent()) {
                 currentUser = UserIdentity.fromThrift(params.current_user_ident);
             } else {
                 currentUser = UserIdentity.createAnalyzedUserIdentWithIp(params.user, params.user_ip);
             }
-            for (DatabaseIf db : dbs) {
-                String dbName = db.getFullName();
+            ObjLongConsumer<String> addDatabase = (dbName, dbId) -> {
                 if (!env.getAccessManager()
                         .checkDbPriv(currentUser, catalog.getName(), dbName, PrivPredicate.SHOW)) {
-                    continue;
+                    return;
                 }
 
                 if (matcher != null && !matcher.match(getMysqlTableSchema(catalog.getName(), dbName))) {
-                    continue;
+                    return;
                 }
 
                 catalogNames.add(catalog.getName());
                 dbNames.add(getMysqlTableSchema(catalog.getName(), dbName));
                 catalogIds.add(catalog.getId());
-                dbIds.add(db.getId());
+                if (includeDbIds) {
+                    dbIds.add(dbId);
+                }
+            };
+            if (includeDbIds) {
+                for (DatabaseIf db : dbs) {
+                    addDatabase.accept(db.getFullName(), db.getId());
+                }
+            } else {
+                for (String dbName : names) {
+                    addDatabase.accept(dbName, -1L);
+                }
             }
         }
 
         result.setDbs(dbNames);
         result.setCatalogs(catalogNames);
         result.setCatalogIds(catalogIds);
-        result.setDbIds(dbIds);
+        if (includeDbIds) {
+            result.setDbIds(dbIds);
+        }
         return result;
     }
 
@@ -1341,6 +1365,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     private UserIdentity resolveForwardedAuthUserIdentity(String fullUserName, String passwd, String clientIp,
             ForwardedCertificateInfo certInfo) throws AuthenticationException {
+
+        if (Env.getCurrentEnv().getAuth().getAuthenticationBinding(fullUserName, clientIp) != null) {
+            throw new AuthenticationException("Authentication-bound users must authenticate through their integration");
+        }
         CertificateAuthDecision certDecision = StreamLoadCertificateAuthHelper.authenticateForwarded(
                 CERT_RUNTIME_AUTH_SERVICE, fullUserName, clientIp, certInfo);
         if (certDecision.isReject()) {
@@ -1348,7 +1376,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     ? "TLS certificate verification failed"
                     : certDecision.getErrorMessage());
         }
-        if (certDecision.shouldSkipPasswordVerification()) {
+        if (certDecision.shouldSkipPasswordVerification()
+                && !Env.getCurrentEnv().getAuth().isAuthenticationBound(certDecision.getUserIdentity())) {
             return certDecision.getUserIdentity();
         }
 
@@ -1434,9 +1463,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private TLoadTxnBeginResult loadTxnBeginImpl(TLoadTxnBeginRequest request, String clientIp) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(), request.getUserIp(), PrivPredicate.LOAD,
                     toForwardedCertificateInfo(request.getCertBasedAuth()));
@@ -1705,9 +1732,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private void loadTxnPreCommitImpl(TLoadTxnCommitRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             if (!checkToken(request.getToken())) {
                 throw new AuthenticationException("Invalid token");
             }
@@ -1895,9 +1920,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     // return true if commit success and publish success, return false if publish
     // timeout
     private boolean loadTxnCommitImpl(TLoadTxnCommitRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             if (CollectionUtils.isNotEmpty(request.getTbls())) {
@@ -2034,9 +2057,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Table> tableList = db.getTablesOnIdOrderOrThrowException(tableIdList);
 
         // Step 3: check auth
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             List<String> tables = tableList.stream().map(Table::getName).collect(Collectors.toList());
@@ -2120,9 +2141,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private void loadTxnRollbackImpl(TLoadTxnRollbackRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             // multi table load
@@ -2239,9 +2258,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Table> tableList = db.getTablesOnIdOrderOrThrowException(tableIdList);
 
         // Step 3: check auth
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             List<String> tables = tableList.stream().map(Table::getName).collect(Collectors.toList());
@@ -2274,9 +2291,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return;
         }
 
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(), request.getUserIp(), PrivPredicate.LOAD,
                     toForwardedCertificateInfo(request.getCertBasedAuth()));
@@ -2358,7 +2373,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         TStatus status = new TStatus(TStatusCode.OK);
         result.setStatus(status);
 
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result, clientAddr);
+        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result);
 
         try {
             checkGroupCommitStreamLoadAuth(request);
@@ -2430,8 +2445,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List planFragmentParamsList = new ArrayList<>();
         multiTableFragmentInstanceIdIndexMap.putIfAbsent(request.getTxnId(), new AtomicInteger(1));
         AtomicInteger index = multiTableFragmentInstanceIdIndexMap.get(request.getTxnId());
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null,
-                                                                    getClientAddrAsString());
+        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null);
         try {
             streamLoadHandler.generatePlan();
             planFragmentParamsList.addAll(streamLoadHandler.getFragmentParams());
@@ -2509,12 +2523,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         ConnectContext ctx = ConnectContext.get();
 
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(),
                     request.getUserIp(), PrivPredicate.LOAD);
+        } else {
+            checkTokenOrThrow(request.getToken());
         }
         if (request.isSetMemtableOnSinkNode()) {
             ctx.getSessionVariable().enableMemtableOnSinkNode = request.isMemtableOnSinkNode();
@@ -4733,7 +4747,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             boolean enableAdaptiveRandomBucket, String resultName) throws UserException {
         long partitionId = partition.getId();
         PartitionItem partitionItem = partitionInfo.getItem(partitionId);
-        if (partitionItem == null) {
+        // Unpartitioned temporary partitions have no partition item or boundary keys.
+        if (partitionItem == null && partitionInfo.getType() != PartitionType.UNPARTITIONED) {
             throw new UserException(String.format(
                     "partition item of %s was dropped concurrently while building %s result, please retry",
                     partitionLabel, resultName));

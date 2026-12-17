@@ -33,7 +33,6 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/field.h"
 #include "core/string_buffer.hpp"
-#include "core/value/file_value.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 
@@ -126,7 +125,6 @@ TEST(FileAggregateTest, CollectListPartialStatesPreserveOpaqueBytes) {
                   Field::create_field<TYPE_BIGINT>(Int64 {7}), Field(),
                   Field::create_field<TYPE_STRING>(std::string("ETAG:\xff\0x", 8)),
                   Field::create_field<TYPE_VARBINARY>(StringView("\xff\0x", 3))});
-    ASSERT_TRUE(validate_file(file.get<TYPE_FILE>()).ok());
     const std::vector<std::pair<DataTypePtr, Field>> cases = {
             {file_type, file},
             {std::make_shared<DataTypeArray>(nullable_file),
@@ -245,6 +243,44 @@ TEST(FileAggregateTest, CountReadsOnlyTheOuterNullMask) {
     function->insert_result_into(state.data(), *result);
     ASSERT_EQ(result->size(), 1);
     EXPECT_EQ((*result)[0].get<TYPE_BIGINT>(), 2);
+}
+
+TEST(FileAggregateTest, MinMaxByPreservesFilePayloadAcrossPartialStates) {
+    const auto file_type = std::make_shared<DataTypeFile>();
+    const auto key_type = std::make_shared<DataTypeInt32>();
+    const int version = BeExecVersionManager::get_newest_version();
+    auto files = file_type->create_column();
+    auto keys = ColumnInt32::create();
+    for (const auto& [id, key] : {std::pair {3, 20}, std::pair {1, 30}, std::pair {2, 10}}) {
+        files->insert(file_aggregate_value(id));
+        keys->insert_value(key);
+    }
+    const IColumn* columns[] = {files.get(), keys.get()};
+    for (const auto& [name, expected_id] : {std::pair {"min_by", 2}, std::pair {"max_by", 1}}) {
+        SCOPED_TRACE(name);
+        auto function = AggregateFunctionSimpleFactory::instance().get(name, {file_type, key_type},
+                                                                       file_type, false, version);
+        ASSERT_NE(function, nullptr);
+        function->set_version(version);
+        Arena arena;
+        AggregateFunctionGuard partial(function.get());
+        function->add_batch_single_place(files->size(), partial.data(), columns, arena);
+
+        ColumnString buffer;
+        VectorBufferWriter writer(buffer);
+        function->serialize(partial.data(), writer);
+        writer.commit();
+        AggregateFunctionGuard restored(function.get());
+        VectorBufferReader reader(buffer.get_data_at(0));
+        function->deserialize(restored.data(), reader, arena);
+        EXPECT_FALSE(reader.has_remaining());
+        AggregateFunctionGuard global(function.get());
+        function->add(global.data(), columns, 0, arena);
+        function->merge(global.data(), restored.data(), arena);
+        auto result = file_type->create_column();
+        function->insert_result_into(global.data(), *result);
+        expect_file_payload((*result)[0], expected_id);
+    }
 }
 
 } // namespace doris

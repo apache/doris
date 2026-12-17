@@ -151,6 +151,7 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
             delete_columns_set.empty() ? _read_context->condition_cache_digest : 0;
     // create segment iterators
     VLOG_NOTICE << "read columns size: " << read_columns.size();
+    _read_options.num_block_columns = _read_context->return_columns->size();
     _input_schema = std::make_shared<Schema>(_read_context->tablet_schema->columns(), read_columns);
     // output_schema only contains return_columns (excludes extra columns like delete-predicate columns).
     // It is used by merge/union iterators to determine how many columns to copy to the output block.

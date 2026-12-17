@@ -49,8 +49,11 @@ namespace doris {
 DataTypeVariant::DataTypeVariant(int32_t max_subcolumns_count)
         : DataTypeVariant(max_subcolumns_count, false) {}
 
-DataTypeVariant::DataTypeVariant(int32_t max_subcolumns_count, bool enable_doc_mode)
-        : _max_subcolumns_count(max_subcolumns_count), _enable_doc_mode(enable_doc_mode) {
+DataTypeVariant::DataTypeVariant(int32_t max_subcolumns_count, bool enable_doc_mode,
+                                 bool has_doc_value_serialization)
+        : _max_subcolumns_count(max_subcolumns_count),
+          _enable_doc_mode(enable_doc_mode),
+          _has_doc_value_serialization(has_doc_value_serialization) {
     name = fmt::format("Variant(max subcolumns count = {}, enable doc mode = {})",
                        max_subcolumns_count, enable_doc_mode);
 }
@@ -226,8 +229,15 @@ const char* DataTypeVariant::deserialize(const char* buf, MutableColumnPtr* colu
     }
 
     MutableColumnPtr doc_value_column = ColumnVariant::get_binary_column_type()->create_column();
-    buf = ColumnVariant::get_binary_column_type()->deserialize(buf, &doc_value_column,
-                                                               be_exec_version);
+    // Doris 4.0 ends the Variant payload after the sparse map. Decode a doc-value
+    // map only when the writer included its metadata marker, so the returned
+    // cursor points to the next column in either layout.
+    if (_has_doc_value_serialization) {
+        buf = ColumnVariant::get_binary_column_type()->deserialize(buf, &doc_value_column,
+                                                                   be_exec_version);
+    } else {
+        doc_value_column->resize(num_rows);
+    }
     column_variant->set_doc_value_column(std::move(doc_value_column));
 
     column_variant->set_num_rows(num_rows);

@@ -22,15 +22,11 @@
 
 namespace doris {
 
-// FILE exposes six fields in query results. PB restores query values; public JSONB supports CAST.
-// Row-store JSONB, Arrow and ORC are unsupported.
 class DataTypeFileSerDe final : public DataTypeSerDe {
 public:
     explicit DataTypeFileSerDe(int nesting_level = 1);
     std::string get_name() const override { return "File"; }
 
-    Status from_string(StringRef& str, IColumn& column,
-                       const FormatOptions& options) const override;
     void to_string(const IColumn& column, size_t row_num, BufferWritable& bw,
                    const FormatOptions& options) const override;
     Status serialize_one_cell_to_json(const IColumn& column, int64_t row_num, BufferWritable& bw,
@@ -44,8 +40,6 @@ public:
                                                const FormatOptions& options) const override;
     Status serialize_column_to_jsonb(const IColumn& column, int64_t row_num,
                                      JsonbWriter& writer) const override;
-    Status deserialize_column_from_jsonb(IColumn& column, const JsonbValue* value,
-                                         CastParameters& cast_parameters) const override;
 
     bool write_column_to_mysql_text(const IColumn& column, BufferWritable& bw, int64_t row_idx,
                                     const FormatOptions& options) const override;

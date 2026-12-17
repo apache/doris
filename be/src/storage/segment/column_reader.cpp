@@ -23,6 +23,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <ostream>
 #include <set>
@@ -279,6 +280,10 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
         : _use_index_page_cache(!config::disable_storage_page_cache),
           _opts(opts),
           _num_rows(num_rows),
+          // The protobuf UID is unsigned and represents the invalid -1 UID as UINT32_MAX.
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1)
+                                  ? meta.raw_data_bytes()
+                                  : 0),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(UNKNOWN_DICT_ENCODING) {
     _meta_length = meta.length();

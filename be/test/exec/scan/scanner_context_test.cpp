@@ -23,13 +23,17 @@
 #include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <tuple>
 
 #include "common/object_pool.h"
 #include "core/block/block.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/olap_scan_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/scan/mock_simplified_scan_scheduler.h"
@@ -858,6 +862,209 @@ TEST_F(ScannerContextTest, get_block_from_queue) {
                                                0);
     EXPECT_TRUE(st.ok());
     EXPECT_EQ(scanner_context->_num_finished_scanners, 1);
+}
+
+namespace scanner_context_test_detail {
+
+void burn_thread_cpu_ns(int64_t min_cpu_ns) {
+    ThreadCpuStopWatch watch;
+    watch.start();
+    std::atomic<uint64_t> sink {0};
+    while (watch.elapsed_time() < min_cpu_ns) {
+        for (uint64_t i = 0; i < 4096; ++i) {
+            sink.store(sink.load(std::memory_order_relaxed) + i * 2654435761ULL,
+                       std::memory_order_relaxed);
+        }
+    }
+}
+
+class YieldingCpuScanner final : public Scanner {
+public:
+    YieldingCpuScanner(RuntimeState* state, ScanLocalStateBase* local_state, int64_t limit,
+                       RuntimeProfile* profile, int64_t per_round_cpu_ns)
+            : Scanner(state, local_state, limit, profile), _per_round_cpu_ns(per_round_cpu_ns) {}
+
+    void update_realtime_counters() override { ++realtime_update_calls; }
+
+    std::atomic<int> get_block_calls {0};
+    std::atomic<int> realtime_update_calls {0};
+
+protected:
+    Status _get_block_impl(RuntimeState* /*state*/, Block* block, bool* eof) override {
+        int round = get_block_calls.fetch_add(1) + 1;
+        burn_thread_cpu_ns(_per_round_cpu_ns);
+        if (round == 1) {
+            auto col = IColumn::mutate(std::move(block->get_by_position(0).column));
+            col->insert_default();
+            block->get_by_position(0).column = std::move(col);
+            *eof = false;
+            return Status::OK();
+        }
+        *eof = true;
+        return Status::OK();
+    }
+
+private:
+    int64_t _per_round_cpu_ns = 0;
+};
+
+struct HandoffScenarioResult {
+    int get_block_calls = 0;
+    int64_t cpu_at_round1_publish = -1;
+    int realtime_updates_at_round1_publish = -1;
+    int total_realtime_updates = 0;
+    bool is_eos = false;
+    int64_t scanner_cpu_ns = 0;
+    int64_t profile_cpu_ns = 0;
+    int64_t query_cpu_ns = 0;
+};
+
+struct HandoffTestHarness {
+    MockRuntimeState local_runtime_state;
+    RuntimeProfile local_profile {"ScannerCpuHandoffProfile"};
+    std::unique_ptr<OlapScanOperatorX> scan_operator;
+    std::unique_ptr<PipelineXLocalStateBase> local_state_base;
+    OlapScanLocalState* olap_scan_local_state = nullptr;
+    RuntimeProfile::Counter* scan_cpu_timer = nullptr;
+    std::shared_ptr<YieldingCpuScanner> scanner;
+    std::shared_ptr<ScannerDelegate> delegate;
+    std::shared_ptr<Dependency> dependency;
+    std::shared_ptr<ScannerContext> scanner_context;
+    std::shared_ptr<ScanTask> scan_task;
+
+    HandoffTestHarness(ObjectPool* obj_pool, const TPlanNode& tnode, const DescriptorTbl& descs,
+                       TupleDescriptor* output_tuple_desc, int64_t per_round_cpu_ns) {
+        const int parallel_tasks = 1;
+        scan_operator = std::make_unique<OlapScanOperatorX>(obj_pool, tnode, 0, descs,
+                                                            parallel_tasks, TQueryCacheParam {});
+        scan_operator->_output_tuple_desc = output_tuple_desc;
+        local_state_base =
+                OlapScanLocalState::create_unique(&local_runtime_state, scan_operator.get());
+        olap_scan_local_state = static_cast<OlapScanLocalState*>(local_state_base.get());
+        olap_scan_local_state->_parent = scan_operator.get();
+
+        olap_scan_local_state->_peak_running_scanner =
+                local_profile.AddHighWaterMarkCounter("RunningScanner", TUnit::UNIT);
+        olap_scan_local_state->_scan_timer = ADD_TIMER(&local_profile, "ScannerGetBlockTime");
+        olap_scan_local_state->_filter_timer = ADD_TIMER(&local_profile, "ScannerFilterTime");
+        scan_cpu_timer = ADD_TIMER(&local_profile, "ScannerCpuTime");
+        olap_scan_local_state->_scan_cpu_timer = scan_cpu_timer;
+        olap_scan_local_state->_rows_read_counter =
+                ADD_COUNTER(&local_profile, "RowsRead", TUnit::UNIT);
+
+        // limit = 2 (< batch_size 4096) makes _scanner_scan yield after 1 block with eos = false
+        // on round 1 (1 row < limit 2), and finish with eos = true on round 2.
+        const int64_t limit = 2;
+        scanner = std::make_shared<YieldingCpuScanner>(&local_runtime_state, olap_scan_local_state,
+                                                       limit, &local_profile, per_round_cpu_ns);
+
+        std::list<std::shared_ptr<ScannerDelegate>> scanners;
+        std::shared_ptr<Scanner> base_scanner = scanner;
+        delegate = std::make_shared<ScannerDelegate>(base_scanner);
+        scanners.push_back(delegate);
+
+        dependency = Dependency::create_shared(0, 0, "CpuHandoffDependency");
+        scanner_context = ScannerContext::create_shared(&local_runtime_state, olap_scan_local_state,
+                                                        output_tuple_desc, nullptr, scanners, limit,
+                                                        dependency, parallel_tasks);
+        scanner_context->_newly_create_free_blocks_num =
+                ADD_COUNTER(&local_profile, "NewlyCreateFreeBlocksNum", TUnit::UNIT);
+        scanner_context->_scanner_memory_used_counter =
+                ADD_COUNTER(&local_profile, "ScannerMemoryUsed", TUnit::BYTES);
+        scanner_context->_max_bytes_in_queue = 10 * 1024 * 1024;
+        scanner_context->_num_scheduled_scanners = 1;
+        scan_task = std::make_shared<ScanTask>(delegate);
+    }
+
+    HandoffScenarioResult run(int64_t worker_a_pre_burn_ns, int64_t worker_b_pre_burn_ns) {
+        auto* sp = SyncPoint::get_instance();
+        const bool was_enabled = sp->get_enable();
+        std::atomic<int> publish_calls {0};
+        HandoffScenarioResult result;
+
+        sp->set_call_back("ScannerScheduler::_scanner_scan:after_push_back_scan_task",
+                          [&](auto&& /*args*/) {
+                              if (publish_calls.fetch_add(1) != 0) {
+                                  return;
+                              }
+                              result.cpu_at_round1_publish = scanner->_scan_cpu_timer;
+                              result.realtime_updates_at_round1_publish =
+                                      scanner->realtime_update_calls.load();
+
+                              // Simulate immediate consumer re-submission to another pool worker
+                              // thread before Worker A exits _scanner_scan.
+                              std::thread worker_b([&]() {
+                                  if (worker_b_pre_burn_ns > 0) {
+                                      burn_thread_cpu_ns(worker_b_pre_burn_ns);
+                                  }
+                                  scan_task->cached_blocks.clear();
+                                  scanner_context->_num_scheduled_scanners++;
+                                  scanner->start_wait_worker_timer();
+                                  ScannerScheduler::_scanner_scan(scanner_context, scan_task);
+                              });
+                              worker_b.join();
+                          });
+        sp->enable_processing();
+        Defer cleanup([&]() {
+            sp->clear_call_back("ScannerScheduler::_scanner_scan:after_push_back_scan_task");
+            if (!was_enabled) {
+                sp->disable_processing();
+            }
+        });
+
+        std::thread worker_a([&]() {
+            if (worker_a_pre_burn_ns > 0) {
+                burn_thread_cpu_ns(worker_a_pre_burn_ns);
+            }
+            scanner->start_wait_worker_timer();
+            ScannerScheduler::_scanner_scan(scanner_context, scan_task);
+        });
+        worker_a.join();
+
+        auto* cpu_ctx = local_runtime_state.get_query_ctx()->resource_ctx()->cpu_context();
+        result.get_block_calls = scanner->get_block_calls.load();
+        result.total_realtime_updates = scanner->realtime_update_calls.load();
+        result.is_eos = scan_task->is_eos();
+        result.scanner_cpu_ns = scanner->_scan_cpu_timer;
+        result.profile_cpu_ns = scan_cpu_timer->value();
+        result.query_cpu_ns = cpu_ctx->cpu_cost_ms();
+        return result;
+    }
+};
+
+void verify_handoff_result(const HandoffScenarioResult& res, int64_t per_round_cpu_ns,
+                           int64_t pre_burn_cpu_ns) {
+    EXPECT_EQ(res.get_block_calls, 2);
+    EXPECT_GE(res.cpu_at_round1_publish, per_round_cpu_ns);
+    EXPECT_EQ(res.realtime_updates_at_round1_publish, 1);
+    EXPECT_EQ(res.total_realtime_updates, 2);
+    EXPECT_TRUE(res.is_eos);
+
+    // Total CPU must reflect the two ~2ms rounds, neither negative nor inflated by the
+    // 25ms pre-burn CPU time on Worker A or Worker B.
+    EXPECT_GE(res.scanner_cpu_ns, 2 * per_round_cpu_ns);
+    EXPECT_LT(res.scanner_cpu_ns, pre_burn_cpu_ns);
+    EXPECT_EQ(res.profile_cpu_ns, res.scanner_cpu_ns);
+    EXPECT_EQ(res.query_cpu_ns, res.scanner_cpu_ns);
+}
+
+} // namespace scanner_context_test_detail
+
+TEST_F(ScannerContextTest, non_eos_yield_handoff_does_not_produce_negative_or_inflated_cpu_time) {
+    constexpr int64_t kPerRoundCpuNs = 2 * 1000 * 1000; // 2ms per scan round
+    constexpr int64_t kPreBurnCpuNs = 25 * 1000 * 1000; // 25ms prior thread CPU skew
+
+    // Case 1: Worker B has 25ms more thread CPU time than Worker A (reproduces negative CPU time).
+    scanner_context_test_detail::HandoffTestHarness harness1(obj_pool.get(), tnode, *descs,
+                                                             output_tuple_desc, kPerRoundCpuNs);
+    auto case1 = harness1.run(/*worker_a_pre_burn_ns=*/0, /*worker_b_pre_burn_ns=*/kPreBurnCpuNs);
+    scanner_context_test_detail::verify_handoff_result(case1, kPerRoundCpuNs, kPreBurnCpuNs);
+
+    // Case 2: Worker A has 25ms more thread CPU time than Worker B (reproduces inflated CPU time).
+    scanner_context_test_detail::HandoffTestHarness harness2(obj_pool.get(), tnode, *descs,
+                                                             output_tuple_desc, kPerRoundCpuNs);
+    auto case2 = harness2.run(/*worker_a_pre_burn_ns=*/kPreBurnCpuNs, /*worker_b_pre_burn_ns=*/0);
+    scanner_context_test_detail::verify_handoff_result(case2, kPerRoundCpuNs, kPreBurnCpuNs);
 }
 
 } // namespace doris

@@ -53,7 +53,9 @@ public:
 
     DataTypePtr create_data_type(const TabletColumn& col_desc, bool is_nullable = false);
 
-    DataTypePtr create_data_type(const PColumnMeta& pcolumn);
+    // A reader can request a compatible execution type while preserving the original wire layout.
+    DataTypePtr create_data_type(const PColumnMeta& pcolumn,
+                                 const DataTypePtr& preferred_type = {});
     DataTypePtr create_data_type(const segment_v2::ColumnMetaPB& pcolumn);
 
     DataTypePtr create_data_type(const TTypeDesc& t);

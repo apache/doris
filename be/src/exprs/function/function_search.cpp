@@ -405,6 +405,12 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
         top_k = index_query_context->query_limit;
     }
 
+    // A SEARCH that is a whole conjunct reads only the rows the scan still holds. Scored, it
+    // keeps every match, as the scores of the rows it returns do not depend on them.
+    const roaring::Roaring* root_candidates = !enable_scoring && index_query_context != nullptr
+                                                      ? index_query_context->search_root_candidates
+                                                      : nullptr;
+
     auto weight = root_query->weight(enable_scoring);
     if (!weight) {
         LOG(WARNING) << "search: Failed to build query weight";
@@ -435,7 +441,7 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
             query_v2::collect_multi_segment_doc_set(
                     weight, exec_ctx, root_binding_key, roaring,
                     index_query_context ? index_query_context->collection_similarity : nullptr,
-                    enable_scoring);
+                    enable_scoring, root_candidates);
         }
     }
 
@@ -443,7 +449,8 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
 
     bitmap_result =
             InvertedIndexResultBitmap(std::move(roaring), std::make_shared<roaring::Roaring>());
-    if (dsl_cache && cache_usable) {
+    // A result read within candidates is partial and stays out of the cache.
+    if (dsl_cache && cache_usable && root_candidates == nullptr) {
         InvertedIndexQueryCacheHandle insert_handle;
         dsl_cache->insert(dsl_cache_key,
                           std::make_shared<roaring::Roaring>(*bitmap_result.get_data_bitmap()),
@@ -760,6 +767,10 @@ Status FunctionSearch::build_leaf_query(const TSearchClause& clause,
         param.query_type = direct_query_type;
         param.num_rows = num_rows;
         param.roaring = std::make_shared<roaring::Roaring>();
+        // SEARCH has no row-by-row fallback, so a BKD leaf must not take the
+        // inverted_index_skip_threshold bypass: a bypassed leaf would be evaluated without
+        // the index and fail.
+        param.skip_try = true;
         RETURN_IF_ERROR(iterator->read_from_index(segment_v2::IndexParam {&param}));
 
         return finish_leaf_query(std::make_shared<query_v2::BitSetQuery>(std::move(param.roaring)));

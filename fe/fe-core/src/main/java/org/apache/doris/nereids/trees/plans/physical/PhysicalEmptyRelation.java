@@ -117,6 +117,11 @@ public class PhysicalEmptyRelation extends PhysicalRelation
     }
 
     @Override
+    public boolean canComputeResultInFe(List<Slot> outputSlots) {
+        return true;
+    }
+
+    @Override
     public Optional<ResultSet> computeResultInFe(CascadesContext cascadesContext,
             Optional<SqlCacheContext> sqlCacheContext, List<Slot> outputSlots) {
         List<Column> columns = Lists.newArrayList();

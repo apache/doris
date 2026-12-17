@@ -444,7 +444,14 @@ void CloudStorageEngine::sync_storage_vault() {
 
     if (auto& id = std::get<0>(vault_infos.back());
         (latest_fs() == nullptr || latest_fs()->id() != id) && !enable_storage_vault) {
-        set_latest_fs(get_filesystem(id));
+        // Keep the current latest fs when the newest vault could not be initialized (for
+        // example an Azure vault on a BE built without Azure): never publish a null fs.
+        if (auto fs = get_filesystem(id); fs != nullptr) {
+            set_latest_fs(fs);
+        } else {
+            LOG(WARNING) << "the newest storage vault " << id
+                         << " is not initialized, the previous latest filesystem keeps serving";
+        }
     }
 }
 
