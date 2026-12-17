@@ -298,7 +298,17 @@ void collect_projected_leaf_column_ids(const ParquetColumnSchema& column_schema,
                                        const format::LocalColumnIndex& projection,
                                        std::unordered_set<int>* leaf_column_ids) {
     DORIS_CHECK(leaf_column_ids != nullptr);
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_null_only()) {
+        // A single descendant supplies the STRUCT repetition and definition levels.
+        const auto* leaf = &column_schema;
+        while (!leaf->children.empty()) {
+            leaf = leaf->children.front().get();
+        }
+        DORIS_CHECK(leaf->leaf_column_id >= 0);
+        leaf_column_ids->insert(leaf->leaf_column_id);
+        return;
+    }
+    if (projection.is_full() || projection.children.empty()) {
         collect_all_leaf_column_ids(column_schema, leaf_column_ids);
         return;
     }
@@ -409,7 +419,7 @@ void apply_variant_projection_decisions(const ParquetColumnSchema& schema,
         if (std::ranges::binary_search(prunable_ordinals, *candidate_ordinal)) {
             detail::prune_variant_residual_columns(schema, projection);
         } else if (std::ranges::binary_search(full_ordinals, *candidate_ordinal)) {
-            projection->project_all_children = true;
+            projection->mode = ProjectionMode::FULL;
             projection->children.clear();
         }
         ++*candidate_ordinal;
@@ -463,11 +473,11 @@ void collect_physical_leaf_column_ids(const ParquetColumnSchema& schema,
                                       const format::LocalColumnIndex& projection,
                                       std::unordered_set<int>* leaf_column_ids) {
     DORIS_CHECK(leaf_column_ids != nullptr);
-    if (projection.project_all_children) {
+    if (projection.is_full()) {
         collect_all_leaf_column_ids(schema, leaf_column_ids);
         return;
     }
-    if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
+    if (projection.is_null_only() || schema.kind == ParquetColumnSchemaKind::VARIANT) {
         collect_projected_leaf_column_ids(schema, projection, leaf_column_ids);
         return;
     }

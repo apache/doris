@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/native_table_reader.h"
 
 namespace doris {
@@ -44,7 +44,7 @@ public:
 using EsScrollStreamFactory = std::function<std::unique_ptr<EsScrollStream>(
         const std::string&, const std::map<std::string, std::string>&, bool)>;
 
-class EsFileReader final : public FileReader {
+class EsFileReader final : public MaterializedFileReader {
 public:
     EsFileReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
                  std::unique_ptr<io::FileDescription>& file_description,
@@ -60,14 +60,14 @@ public:
             TableColumnMapperOptions options) const override;
     void set_batch_size(size_t batch_size) override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
-    Status get_block(Block* block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
+    Status _read_block(Block* block, size_t* rows, bool* eof) override;
     void _init_profile() override;
     Status _open_stream();
     Status _next_page();
-    Status _read_block(Block* block, size_t* rows, bool* eof);
+    Status _read_rows(Block* block, size_t* rows, bool* eof);
 
     const TFileRangeDesc _range;
     const TFileScanRangeParams& _params;

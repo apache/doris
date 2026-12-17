@@ -44,8 +44,7 @@ namespace {
 
 class WalColumnMapper final : public TableColumnMapper {
 public:
-    explicit WalColumnMapper(TableColumnMapperOptions options)
-            : TableColumnMapper(options, NestedProjection::FULL) {}
+    using TableColumnMapper::TableColumnMapper;
 
     Status create_mapping(const std::vector<ColumnDefinition>& projected_columns,
                           const std::map<std::string, Field>& partition_values,
@@ -151,7 +150,7 @@ WalReader::WalReader(std::shared_ptr<io::FileSystemProperties>& system_propertie
                      std::unique_ptr<io::FileDescription>& file_description,
                      std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                      const std::vector<ColumnDefinition>& projected_columns)
-        : FileReader(system_properties, file_description, std::move(io_ctx), profile),
+        : MaterializedFileReader(system_properties, file_description, std::move(io_ctx), profile),
           _projected_columns(projected_columns) {}
 
 WalReader::~WalReader() {
@@ -190,13 +189,13 @@ std::unique_ptr<TableColumnMapper> WalReader::create_column_mapper(
 }
 
 Status WalReader::open(std::shared_ptr<FileScanRequest> request) {
-    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
     _first_block_consumed = false;
     _eof = false;
     return Status::OK();
 }
 
-Status WalReader::get_block(Block* file_block, size_t* rows, bool* eof) {
+Status WalReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
     DORIS_CHECK(file_block != nullptr);
     DORIS_CHECK(rows != nullptr);
     DORIS_CHECK(eof != nullptr);
@@ -245,8 +244,7 @@ Status WalReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     RETURN_IF_ERROR(_materialize_requested_columns(&source_block, file_block));
     *rows = source_rows;
     _record_scan_rows(cast_set<int64_t>(*rows));
-    RETURN_IF_ERROR(
-            apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows));
+    RETURN_IF_ERROR(_project_and_filter(file_block, rows));
     return Status::OK();
 }
 

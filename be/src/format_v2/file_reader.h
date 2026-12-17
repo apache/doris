@@ -271,7 +271,7 @@ private:
 
     static void _sort_projection_children_by_file_id(LocalColumnIndex* projection) {
         DORIS_CHECK(projection != nullptr);
-        if (projection->project_all_children) {
+        if (projection->is_full()) {
             return;
         }
         for (auto& child : projection->children) {

@@ -28,7 +28,7 @@
 #include <vector>
 
 #include "common/status.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 
@@ -54,7 +54,7 @@ public:
 using RemoteDorisStreamFactory =
         std::function<Status(const TFileRangeDesc&, std::unique_ptr<RemoteDorisStream>*)>;
 
-class RemoteDorisFileReader final : public FileReader {
+class RemoteDorisFileReader final : public MaterializedFileReader {
 public:
     RemoteDorisFileReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
                           std::unique_ptr<io::FileDescription>& file_description,
@@ -67,10 +67,10 @@ public:
     Status init(RuntimeState* state) override;
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
-    Status get_block(Block* file_block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
+    Status _read_block(Block* file_block, size_t* rows, bool* eof) override;
     void _init_profile() override;
     Status _open_stream();
     Status _materialize_record_batch(const arrow::RecordBatch& batch, Block* file_block,

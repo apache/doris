@@ -3917,11 +3917,11 @@ Status NativeTableReader::build_aggregate_projection(const ColumnMapping& mappin
     DORIS_CHECK(mapping.file_local_id.has_value());
     *projection = LocalColumnIndex::local(*mapping.file_local_id);
     projection->children.clear();
-    projection->project_all_children = true;
+    projection->mode = ProjectionMode::FULL;
     if (mapping.child_mappings.empty()) {
         return Status::OK();
     }
-    projection->project_all_children = false;
+    projection->mode = ProjectionMode::PARTIAL;
     for (const auto& child_mapping : mapping.child_mappings) {
         if (!child_mapping.file_local_id.has_value()) {
             continue;
@@ -3943,7 +3943,7 @@ Status NativeTableReader::_insert_aggregate_projection_value(const LocalColumnIn
         nullable_column->get_null_map_data().push_back(0);
         return Status::OK();
     }
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         column->insert(value);
         return Status::OK();
     }

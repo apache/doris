@@ -30,7 +30,7 @@
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/simdjson_read_context.h"
 #include "exprs/json_functions.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 
@@ -82,7 +82,7 @@ struct CaseInsensitiveStringEqual {
 // JSON files do not carry an embedded physical schema. The v2 table layer still needs a
 // file-local schema and FileScanRequest contract, so this reader exposes FE-provided file slots as
 // v2 file-local columns and performs JSON parsing/materialization directly in the v2 path.
-class JsonReader final : public FileReader {
+class JsonReader final : public MaterializedFileReader {
 public:
     // `file_slot_descs` is the FE-planned file schema. JSON has no physical schema, so the reader
     // exposes these slots as synthetic file-local columns and materializes only the columns
@@ -105,9 +105,6 @@ public:
     // Opens the underlying file or stream and binds requested local column ids to output block
     // positions. After this call, `get_block` can be called until it returns eof.
     Status open(std::shared_ptr<FileScanRequest> request) override;
-    // Appends rows into `file_block` according to the FileScanRequest order. The block must already
-    // contain columns matching the requested positions.
-    Status get_block(Block* file_block, size_t* rows, bool* eof) override;
     Status close() override;
 
 #ifdef BE_TEST
@@ -118,6 +115,9 @@ public:
 #endif
 
 private:
+    // Appends rows into `file_block` according to the FileScanRequest order. The block must already
+    // contain columns matching the requested positions.
+    Status _read_block(Block* file_block, size_t* rows, bool* eof) override;
     void _init_profile() override;
     // A requested column keeps both identities:
     // - `source_index`: index in FE file slots, used for jsonpaths and SerDe lookup.
@@ -165,7 +165,6 @@ private:
     Status _append_null_for_malformed_json(Block* block);
     Status _handle_json_error(const Status& status, Block* block, size_t original_rows,
                               bool* is_empty_row);
-    Status _apply_filters(Block* file_block, size_t* rows);
     void _truncate_block_to_rows(Block* block, size_t num_rows);
     void _pop_back_last_inserted_value(Block* block, size_t column_index);
     size_t _column_index(std::string_view key, size_t key_index);

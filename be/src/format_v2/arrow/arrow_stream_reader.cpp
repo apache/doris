@@ -393,7 +393,7 @@ ArrowStreamReader::ArrowStreamReader(std::shared_ptr<io::FileSystemProperties>& 
                                      std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                                      std::vector<SlotDescriptor*> file_slots,
                                      std::optional<TUniqueId> load_id)
-        : FileReader(properties, file, std::move(io_ctx), profile),
+        : MaterializedFileReader(properties, file, std::move(io_ctx), profile),
           _file_slots(std::move(file_slots)),
           _load_id(std::move(load_id)),
           _arrow_pool(std::make_unique<ArrowMemoryPool<>>()) {}
@@ -451,7 +451,7 @@ std::unique_ptr<TableColumnMapper> ArrowStreamReader::create_column_mapper(
 }
 
 Status ArrowStreamReader::open(std::shared_ptr<FileScanRequest> request) {
-    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
     RETURN_IF_ERROR(FileFactory::create_pipe_reader(*_load_id, &_file_reader, _state, false));
     _tracing_file_reader = _io_ctx && _io_ctx->file_reader_stats
                                    ? std::make_shared<io::TracingFileReader>(
@@ -570,7 +570,7 @@ Status ArrowStreamReader::_next_batch() {
     return Status::OK();
 }
 
-Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
+Status ArrowStreamReader::_read_block(Block* block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     *rows = 0;
     *eof = false;
@@ -609,7 +609,7 @@ Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
     *rows = cast_set<size_t>(end - _batch_offset);
     _batch_offset = end;
     _record_scan_rows(cast_set<int64_t>(*rows));
-    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
+    return _project_and_filter(block, rows);
 }
 
 Status ArrowStreamReader::close() {

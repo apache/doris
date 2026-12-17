@@ -63,7 +63,7 @@ EsFileReader::EsFileReader(std::shared_ptr<io::FileSystemProperties>& system_pro
                            TFileRangeDesc range, const TFileScanRangeParams& params,
                            std::vector<SlotDescriptor*> file_slot_descs,
                            EsScrollStreamFactory stream_factory)
-        : FileReader(system_properties, file_description, std::move(io_ctx), profile),
+        : MaterializedFileReader(system_properties, file_description, std::move(io_ctx), profile),
           _range(std::move(range)),
           _params(params),
           _file_slots(std::move(file_slot_descs)),
@@ -124,7 +124,7 @@ void EsFileReader::set_batch_size(size_t batch_size) {
 
 Status EsFileReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_total_time);
-    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
     auto status = _open_stream();
     if (!status.ok()) {
         WARN_IF_ERROR(close(), "Failed to clear ES scroll after open error");
@@ -200,7 +200,7 @@ Status EsFileReader::_next_page() {
     return Status::OK();
 }
 
-Status EsFileReader::get_block(Block* block, size_t* rows, bool* eof) {
+Status EsFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     DORIS_CHECK(block != nullptr && rows != nullptr && eof != nullptr);
     *rows = 0;
@@ -209,7 +209,7 @@ Status EsFileReader::get_block(Block* block, size_t* rows, bool* eof) {
         *eof = true;
         return Status::OK();
     }
-    auto status = _read_block(block, rows, eof);
+    auto status = _read_rows(block, rows, eof);
     if (!status.ok()) {
         WARN_IF_ERROR(close(), "Failed to clear ES scroll after read error");
         return status;
@@ -220,7 +220,7 @@ Status EsFileReader::get_block(Block* block, size_t* rows, bool* eof) {
     return Status::OK();
 }
 
-Status EsFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
+Status EsFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
     {
         auto guard = block->mutate_columns_scoped();
         auto& columns = guard.mutable_columns();
@@ -256,7 +256,7 @@ Status EsFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
     }
     *eof = _source_eof && *rows == 0;
     SCOPED_TIMER(_filter_time);
-    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
+    return _project_and_filter(block, rows);
 }
 
 Status EsFileReader::close() {

@@ -498,27 +498,31 @@ void mark_local_timestamp_defaults_for_test(const NativeFieldSchema& field,
 }
 #endif
 
-static void fill_struct_null_map(NativeFieldSchema* field, NullMap& null_map,
-                                 const std::vector<level_t>& rep_levels,
-                                 const std::vector<level_t>& def_levels) {
-    size_t num_levels = def_levels.size();
-    DCHECK_EQ(num_levels, rep_levels.size());
-    size_t origin_size = null_map.size();
-    null_map.resize(origin_size + num_levels);
-    size_t pos = origin_size;
-    for (size_t i = 0; i < num_levels; ++i) {
-        // skip the levels affect its ancestor or its descendants
+// Count elements at the STRUCT boundary, which can differ from the number of top-level
+// rows. Required structs need the same count but have no null map to append to.
+static size_t append_struct_presence(const NativeFieldSchema* field, NullMap* nulls,
+                                     const std::vector<level_t>& rep_levels,
+                                     const std::vector<level_t>& def_levels) {
+    DORIS_CHECK_EQ(rep_levels.size(), def_levels.size());
+    const size_t before = nulls == nullptr ? 0 : nulls->size();
+    if (nulls != nullptr) {
+        nulls->resize(before + def_levels.size());
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < def_levels.size(); ++i) {
         if (def_levels[i] < field->repeated_parent_def_level ||
             rep_levels[i] > field->repetition_level) {
             continue;
         }
-        if (def_levels[i] >= field->definition_level) {
-            null_map[pos++] = 0;
-        } else {
-            null_map[pos++] = 1;
+        if (nulls != nullptr) {
+            (*nulls)[before + count] = def_levels[i] < field->definition_level;
         }
+        ++count;
     }
-    null_map.resize(pos);
+    if (nulls != nullptr) {
+        nulls->resize(before + count);
+    }
+    return count;
 }
 
 static Status fill_array_offset(NativeFieldSchema* field, ColumnArray::Offsets64& offsets_data,
@@ -2112,6 +2116,13 @@ Status StructColumnReader::read_column_data(ColumnPtr& doris_column, const DataT
         }
         data_column = doris_column->assert_mutable();
     }
+    if (type->get_primitive_type() == TYPE_BOOLEAN) {
+        // Only level entries at this STRUCT boundary produce rows, including inside collections.
+        RETURN_IF_ERROR(read_column_levels(filter_map, batch_size, read_rows, eof));
+        data_column->insert_many_defaults(append_struct_presence(_field_schema, null_map_ptr,
+                                                                 get_rep_level(), get_def_level()));
+        return Status::OK();
+    }
     if (type->get_primitive_type() != PrimitiveType::TYPE_STRUCT) {
         return Status::Corruption(
                 "Wrong data type for column '{}', expected Struct type, actual type id {}.",
@@ -2230,66 +2241,19 @@ Status StructColumnReader::read_column_data(ColumnPtr& doris_column, const DataT
         }
     }
 
-    int64_t missing_column_sz = -1;
-
+    size_t missing_column_sz = 0;
     if (not_missing_column_id == -1) {
-        // All queried columns are missing in the file (e.g., all added after schema change)
-        // We need to pick a column from _field_schema children that exists in the file for RL/DL reference
-        std::string reference_file_column_name;
-        std::unique_ptr<ColumnReader>* reference_reader = nullptr;
-
-        for (const auto& child : _field_schema->children) {
-            auto it = _child_readers.find(child.name);
-            if (it != _child_readers.end()) {
-                // Skip SkipReadingReader as they don't have valid RL/DL
-                bool is_skip_reader = dynamic_cast<SkipReadingReader*>(it->second.get()) != nullptr;
-                if (!is_skip_reader) {
-                    reference_file_column_name = child.name;
-                    reference_reader = &(it->second);
-                    break;
-                }
-            }
-        }
-
-        if (reference_reader != nullptr) {
-            size_t field_rows = 0;
-            bool field_eof = false;
-            RETURN_IF_ERROR(
-                    (*reference_reader)
-                            ->read_column_levels(filter_map, batch_size, &field_rows, &field_eof));
-
-            *read_rows = field_rows;
-            *eof = field_eof;
-            _read_column_names.emplace_back(reference_file_column_name);
-            missing_column_sz = 0;
-            const auto& rep_levels = (*reference_reader)->get_rep_level();
-            const auto& def_levels = (*reference_reader)->get_def_level();
-            DORIS_CHECK_EQ(rep_levels.size(), def_levels.size());
-            for (size_t level_index = 0; level_index < def_levels.size(); ++level_index) {
-                if (def_levels[level_index] >= _field_schema->repeated_parent_def_level &&
-                    rep_levels[level_index] <= _field_schema->repetition_level) {
-                    ++missing_column_sz;
-                }
-            }
-        } else {
-            return Status::Corruption(
-                    "Cannot read struct '{}': all queried columns are missing and no reference "
-                    "column found in file",
-                    _field_schema->name);
-        }
-    }
-
-    //  This missing_column_sz is not *read_rows. Because read_rows returns the number of rows.
-    //  For example: suppose we have a column array<struct<a:int,b:string>>,
-    //  where b is a newly added column, that is, a missing column.
-    //  There are two rows of data in this column,
-    //      [{1,null},{2,null},{3,null}]
-    //      [{4,null},{5,null}]
-    //  When you first read subcolumn a, you read 5 data items and the value of *read_rows is 2.
-    //  You should insert 5 records into subcolumn b instead of 2.
-    if (missing_column_sz == -1) {
+        // Schema evolution can leave only synthetic children. Use the same physical
+        // reference as a NULL_ONLY projection to preserve both presence and element count.
+        RETURN_IF_ERROR(read_column_levels(filter_map, batch_size, read_rows, eof));
+        missing_column_sz = append_struct_presence(_field_schema, null_map_ptr, get_rep_level(),
+                                                   get_def_level());
+    } else {
         missing_column_sz = doris_struct.get_column(not_missing_column_id).size() -
                             not_missing_orig_column_size;
+        if (null_map_ptr != nullptr) {
+            append_struct_presence(_field_schema, null_map_ptr, get_rep_level(), get_def_level());
+        }
     }
 
     // Fill SkipReadingReader columns with the correct amount of data based on reference column
@@ -2318,10 +2282,6 @@ Status StructColumnReader::read_column_data(ColumnPtr& doris_column, const DataT
         nullable_column->insert_many_defaults(missing_column_sz);
     }
 
-    if (null_map_ptr != nullptr) {
-        fill_struct_null_map(_field_schema, *null_map_ptr, this->get_rep_level(),
-                             this->get_def_level());
-    }
 #ifndef NDEBUG
     doris_column->sanity_check();
 #endif

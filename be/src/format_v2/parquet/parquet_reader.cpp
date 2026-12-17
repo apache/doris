@@ -271,7 +271,7 @@ size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::Ro
         // Nothing proves the residual is empty and the projection cannot read it. Restore the
         // complete Variant wrapper for only this reader so another row group can still keep its
         // typed-leaf projection.
-        projection->project_all_children = true;
+        projection->mode = ProjectionMode::FULL;
         projection->children.clear();
         if (full_projections != nullptr) {
             ++*full_projections;
@@ -345,8 +345,17 @@ Status validate_all_projected_leaves_supported(const ParquetColumnSchema& column
 
 Status validate_projected_leaves_supported(const ParquetColumnSchema& column_schema,
                                            const format::LocalColumnIndex& projection) {
-    if (column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE ||
-        projection.project_all_children || projection.children.empty()) {
+    if (projection.is_null_only()) {
+        if (column_schema.kind != ParquetColumnSchemaKind::STRUCT ||
+            column_schema.children.empty()) {
+            return Status::InvalidArgument(
+                    "Parquet nullability projection requires a nonempty STRUCT");
+        }
+        // No child payload is decoded, so unsupported logical leaf types are immaterial.
+        return Status::OK();
+    }
+    if (column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE || projection.is_full() ||
+        projection.children.empty()) {
         return validate_all_projected_leaves_supported(column_schema);
     }
     for (const auto& child_projection : projection.children) {
@@ -611,7 +620,7 @@ static Status find_projected_minmax_leaf(const ParquetColumnSchema& column_schem
                                          const format::LocalColumnIndex& projection,
                                          const ParquetColumnSchema** leaf_schema) {
     DORIS_CHECK(leaf_schema != nullptr);
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         if (column_schema.leaf_column_id < 0) {
             return Status::NotSupported(
                     "Parquet aggregate pushdown only supports primitive column {}",
