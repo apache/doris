@@ -53,6 +53,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
+import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.qe.ConnectContext;
@@ -739,10 +740,18 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertTrue(unknownProperty.getMessage().contains("Unknown properties: [unknown]"));
 
             for (String options : List.of("", " PROPERTIES('swap' = 'false') FORCE")) {
-                AnalysisException replacementDenied = Assertions.assertThrows(AnalysisException.class,
-                        () -> alterTable(sql + options, connectContext));
-                Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, replacementDenied.getMysqlErrorCode());
-                Assertions.assertTrue(replacementDenied.getMessage().contains("'test: replace_priv_source'"));
+                String statement = sql + options;
+                AlterTableCommand command = (AlterTableCommand) new NereidsParser().parseSingle(statement);
+                ReplaceTableOp op = (ReplaceTableOp) command.getOps().get(0);
+                StmtExecutor executor = new StmtExecutor(connectContext, statement);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    connectContext.setStatementContext(new StatementContext());
+                    AnalysisException denied = Assertions.assertThrows(AnalysisException.class,
+                            () -> command.run(connectContext, executor));
+                    Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, denied.getMysqlErrorCode());
+                    Assertions.assertTrue(denied.getMessage().contains("'test: replace_priv_source'"));
+                    Assertions.assertEquals(options.isEmpty(), op.isSwapTable());
+                }
             }
             Assertions.assertEquals(targetId, db.getTableOrDdlException("replace_priv_target").getId());
             Assertions.assertEquals(sourceId, db.getTableOrDdlException("replace_priv_source").getId());
