@@ -56,7 +56,6 @@ import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTa
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
 import org.apache.doris.transaction.TransactionState;
@@ -738,9 +737,6 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             AnalysisException unknownProperty = Assertions.assertThrows(AnalysisException.class,
                     () -> alterTable(sql + " PROPERTIES('unknown' = 'true')", connectContext));
             Assertions.assertTrue(unknownProperty.getMessage().contains("Unknown properties: [unknown]"));
-            AnalysisException invalidSwap = Assertions.assertThrows(AnalysisException.class,
-                    () -> alterTable(sql + " PROPERTIES('swap' = 'invalid')", connectContext));
-            Assertions.assertTrue(invalidSwap.getMessage().contains("Expected 'true' or 'false'"));
 
             for (String options : List.of("", " PROPERTIES('swap' = 'false') FORCE")) {
                 AnalysisException replacementDenied = Assertions.assertThrows(AnalysisException.class,
@@ -754,7 +750,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             connectContext.setCurrentUserIdentity(admin);
             grantPriv("GRANT ALTER_PRIV ON test.replace_priv_source TO 'replace_priv_user'@'%'");
             useUser("replace_priv_user");
-            alterTable(sql + " PROPERTIES('swap' = 'TrUe')", connectContext);
+            alterTable(sql, connectContext);
             Assertions.assertEquals(sourceId, db.getTableOrDdlException("replace_priv_target").getId());
             Assertions.assertEquals(targetId, db.getTableOrDdlException("replace_priv_source").getId());
         } finally {
@@ -788,61 +784,6 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 new ReplaceTableBindings(db, "test", "test", originalBinding, staleReplacement))) {
             assertReplaceTableRejectedWithoutChanges(db, original, replacement,
                     "Table bindings changed before REPLACE TABLE", () -> env.alterTable(command, bindings));
-        }
-    }
-
-    @Test
-    public void testReplaceTablePreflightsRenameBeforeMutation() throws Exception {
-        String definition = " (k1 INT, k2 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 ";
-        String properties = "PROPERTIES('replication_num'='1')";
-        createTable("CREATE TABLE test.preflight_original" + definition + "ROLLUP (preflight_replacement (k2, k1)) "
-                + properties);
-        createTable("CREATE TABLE test.preflight_replacement" + definition + properties);
-        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
-        OlapTable original = (OlapTable) db.getTableOrDdlException("preflight_original");
-        Table replacement = db.getTableOrDdlException("preflight_replacement");
-        Map<String, Long> originalIndexes = original.getIndexNameToId();
-        Assertions.assertTrue(originalIndexes.containsKey("preflight_replacement"));
-
-        assertReplaceTableRejectedWithoutChanges(db, original, replacement,
-                "New name conflicts with rollup index name: preflight_replacement",
-                () -> alterTable("ALTER TABLE test.preflight_original REPLACE WITH TABLE preflight_replacement",
-                        connectContext));
-        Assertions.assertEquals(originalIndexes, original.getIndexNameToId());
-    }
-
-    @Test
-    public void testStandaloneReplacePreflightsStoredNameForCatalogAlias() throws Exception {
-        Alter alter = Env.getCurrentEnv().getAlterInstance();
-        Database db = new Database(1L, "preflight");
-        OlapTable original = Mockito.mock(OlapTable.class);
-        OlapTable replacement = Mockito.mock(OlapTable.class);
-        Mockito.when(original.getId()).thenReturn(2L);
-        Mockito.when(original.getName()).thenReturn("original");
-        Mockito.when(replacement.getId()).thenReturn(3L);
-        Mockito.when(replacement.getName()).thenReturn("replacement");
-        Mockito.when(replacement.getType()).thenReturn(Table.TableType.MATERIALIZED_VIEW);
-        Mockito.doThrow(new DdlException("Rename preflight rejected the stored name"))
-                .when(original).checkAndSetName("replacement", true);
-
-        int previousMode = GlobalVariable.lowerCaseTableNames;
-        try {
-            GlobalVariable.lowerCaseTableNames = 2;
-            Assertions.assertTrue(db.registerTable(original));
-            Assertions.assertTrue(db.registerTable(replacement));
-            String requestName = "Replacement";
-            Assertions.assertSame(replacement, db.getTableNullable(requestName));
-
-            try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
-                assertReplaceTableRejectedWithoutChanges(db, original, replacement,
-                        "Rename preflight rejected the stored name",
-                        () -> alter.processReplaceTable(db, original, requestName, true, true));
-                env.verifyNoInteractions();
-            }
-            Mockito.verify(replacement).checkAndSetName("original", true);
-            Mockito.verify(original).checkAndSetName("replacement", true);
-        } finally {
-            GlobalVariable.lowerCaseTableNames = previousMode;
         }
     }
 

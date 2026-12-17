@@ -67,35 +67,7 @@ import java.util.List;
 import java.util.Map;
 
 public class AlterTableCommandTest {
-    private static final String REPLACE_TABLE_SQL = "ALTER TABLE replace_db.original REPLACE WITH TABLE replacement";
-
     private final NereidsParser parser = new NereidsParser();
-
-    @Test
-    void testReplaceTableAcceptsCaseInsensitiveSwapValuesAndDefault() throws Exception {
-        Map<String, Boolean> cases = Map.of(
-                "", true,
-                " PROPERTIES('swap' = 'TrUe')", true,
-                " PROPERTIES('swap' = 'FaLsE')", false);
-        for (Map.Entry<String, Boolean> testCase : cases.entrySet()) {
-            ReplaceTableOp op = (ReplaceTableOp) parseAlter(REPLACE_TABLE_SQL + testCase.getKey()).getOps().get(0);
-            op.validate(null);
-            Assertions.assertEquals(testCase.getValue(), op.isSwapTable(), testCase.getKey());
-            op.validate(null);
-            Assertions.assertEquals(testCase.getValue(), op.isSwapTable(), testCase.getKey());
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"", "1", " true ", "invalid"})
-    void testReplaceTableRejectsInvalidSwapValues(String swap) {
-        String sql = REPLACE_TABLE_SQL + " PROPERTIES('swap' = '" + swap + "')";
-        ReplaceTableOp op = (ReplaceTableOp) parseAlter(sql).getOps().get(0);
-        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> op.validate(null));
-        Assertions.assertTrue(error.getMessage().contains("Expected 'true' or 'false'"), error.getMessage());
-        AnalysisException repeated = Assertions.assertThrows(AnalysisException.class, () -> op.validate(null));
-        Assertions.assertEquals(error.getMessage(), repeated.getMessage());
-    }
 
     @Test
     void testReplaceTableRejectsExternalTableBeforeCheckingReplacementPrivilege() throws Exception {

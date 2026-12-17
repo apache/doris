@@ -42,7 +42,6 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
@@ -245,7 +244,7 @@ public class Alter {
 
         olapTable.checkNormalStateForAlter();
         boolean needProcessOutsideTableLock = false;
-        BaseTableInfo oldBaseTableInfo = currentAlterOps.hasReplaceTableOp() ? null : new BaseTableInfo(olapTable);
+        BaseTableInfo oldBaseTableInfo = new BaseTableInfo(olapTable);
         Optional<BaseTableInfo> newBaseTableInfo = Optional.empty();
         if (currentAlterOps.checkTableStoragePolicy(alterOps)) {
             String tableStoragePolicy = olapTable.getStoragePolicy();
@@ -365,9 +364,11 @@ public class Alter {
             processRename(db, olapTable, alterOps);
             newBaseTableInfo = Optional.of(new BaseTableInfo(olapTable));
         } else if (currentAlterOps.hasReplaceTableOp()) {
-            Pair<BaseTableInfo, BaseTableInfo> replacement = processReplaceTable(db, olapTable, alterOps, bindings);
-            oldBaseTableInfo = replacement.first;
-            newBaseTableInfo = Optional.of(replacement.second);
+            processReplaceTable(db, olapTable, alterOps, bindings);
+            oldBaseTableInfo.setTableName(bindings.original().name());
+            newBaseTableInfo = Optional.of(new BaseTableInfo(olapTable));
+            // The original object may have been dropped by a non-swap replacement.
+            newBaseTableInfo.get().setTableName(bindings.replacement().name());
         } else if (currentAlterOps.contains(AlterOpType.MODIFY_TABLE_PROPERTY_SYNC)) {
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.contains(AlterOpType.MODIFY_DISTRIBUTION)) {
@@ -744,7 +745,7 @@ public class Alter {
     }
 
     // entry of processing replace table
-    private Pair<BaseTableInfo, BaseTableInfo> processReplaceTable(Database db, OlapTable origTable,
+    private void processReplaceTable(Database db, OlapTable origTable,
             List<AlterOp> alterOps, ReplaceTableBindings bindings) throws UserException {
         if (bindings == null) {
             throw new DdlException("Missing authorized table bindings for REPLACE TABLE");
@@ -758,7 +759,7 @@ public class Alter {
         if (newTable.getType() != TableType.OLAP) {
             throw new MetaNotFoundException("Type of " + newTblName + " doesn't match, expected a regular OLAP table");
         }
-        return processReplaceTable(db, origTable, newTblName, clause.isSwapTable(), clause.isForce(), bindings);
+        processReplaceTable(db, origTable, newTblName, clause.isSwapTable(), clause.isForce(), bindings);
     }
 
     public void processReplaceTable(Database db, OlapTable origTable, String newTblName,
@@ -767,7 +768,7 @@ public class Alter {
         processReplaceTable(db, origTable, newTblName, swapTable, isForce, null);
     }
 
-    private Pair<BaseTableInfo, BaseTableInfo> processReplaceTable(Database db, OlapTable origTable, String newTblName,
+    private void processReplaceTable(Database db, OlapTable origTable, String newTblName,
             boolean swapTable, boolean isForce, ReplaceTableBindings bindings) throws UserException {
         db.writeLockOrDdlException();
         try {
@@ -786,32 +787,23 @@ public class Alter {
                     checkReplaceTableBindings(db, bindings);
                 }
                 String oldTblName = origTable.getName();
-                String replacementName = olapNewTbl.getName();
                 // First, we need to check whether the table to be operated on can be renamed
                 olapNewTbl.checkAndSetName(oldTblName, true);
                 if (swapTable) {
-                    origTable.checkAndSetName(replacementName, true);
+                    origTable.checkAndSetName(newTblName, true);
                 }
                 // REPLACE TABLE affects dependencies of both logical names. Persist both
                 // barriers before changing the catalog or journaling the replacement.
-                BaseTableInfo originalInfo = new BaseTableInfo(origTable);
                 Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuild(
-                        originalInfo, "Base table replace changed IVM baseline");
+                        new BaseTableInfo(origTable), "Base table replace changed IVM baseline");
                 Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuild(
                         new BaseTableInfo(olapNewTbl), "Base table replace changed IVM baseline");
                 replaceTableInternal(db, origTable, olapNewTbl, swapTable, false, isForce);
                 // write edit log
                 ReplaceTableOperationLog log = new ReplaceTableOperationLog(db.getId(),
-                        origTable.getId(), oldTblName, olapNewTbl.getId(), replacementName, swapTable, isForce);
+                        origTable.getId(), oldTblName, olapNewTbl.getId(), newTblName, swapTable, isForce);
                 Env.getCurrentEnv().getEditLog().logReplaceTable(log);
-                LOG.info("finish replacing table {} with table {}, is swap: {}",
-                        oldTblName, replacementName, swapTable);
-                if (bindings == null) {
-                    return null;
-                }
-                BaseTableInfo swappedInfo = new BaseTableInfo(origTable);
-                swappedInfo.setTableName(replacementName);
-                return Pair.of(originalInfo, swappedInfo);
+                LOG.info("finish replacing table {} with table {}, is swap: {}", oldTblName, newTblName, swapTable);
             } finally {
                 MetaLockUtils.writeUnlockTables(tableList);
             }
