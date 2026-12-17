@@ -22,6 +22,7 @@ import hashlib
 import jsonpickle
 import os
 import os.path
+import string
 import uuid
 import utils
 import time
@@ -631,6 +632,8 @@ class FE(Node):
     def docker_env(self):
         envs = super().docker_env()
         if self.cluster.is_cloud:
+            if self.cluster.external_ms_cluster and not self.cluster.sql_mode_node_mgr:
+                envs["DORIS_CLOUD_PREFIX"] = self.cluster.instance_storage_prefix()
             envs["CLOUD_UNIQUE_ID"] = self.cloud_unique_id()
             if self.meta["is_cloud_follower"]:
                 envs["IS_FE_FOLLOWER"] = 1
@@ -819,18 +822,9 @@ class MS(CLOUD):
 
     def docker_env(self):
         envs = super().docker_env()
-        for key, value in self.cluster.cloud_store_config.items():
-            envs[key] = value
-        prefix = 'doris_docker_env_{}_{}_{}'.format(
-            self.cluster.name,
-            time.strftime("%Y%m%d_%H%M%S"),
-            uuid.uuid4().hex[:8],
-        )
-        base_prefix = envs.get('DORIS_CLOUD_PREFIX', '').strip().strip('/')
-        if base_prefix:
-            prefix = '{}/{}'.format(base_prefix, prefix)
-        envs['DORIS_CLOUD_PREFIX'] = prefix
-        LOG.info(f"Set DORIS_CLOUD_PREFIX to {prefix}")
+        envs.update(self.cluster.cloud_store_config)
+        if not self.cluster.sql_mode_node_mgr:
+            envs["DORIS_CLOUD_PREFIX"] = self.cluster.instance_storage_prefix()
         return envs
 
 
@@ -918,7 +912,14 @@ class Cluster(object):
         self.extra_hosts = extra_hosts
         self.env = env
         self.coverage_dir = coverage_dir
-        self.cloud_store_config = cloud_store_config
+        self.cloud_store_config = dict(cloud_store_config or {})
+        if is_cloud:
+            # --cloud-config has already been merged into cloud.ini. An empty
+            # optional key must not shadow a prefix supplied via --env.
+            self.cloud_store_config["DORIS_CLOUD_PREFIX"] = self.storage_parent()
+            if not sql_mode_node_mgr:
+                # Persist the same prefix for all nodes before the first save.
+                self.instance_storage_prefix()
         self.external_ms_cluster = external_ms_cluster
         self.instance_id = instance_id
         if not self.instance_id:
@@ -943,6 +944,25 @@ class Cluster(object):
         self.tde_aws_sk = tde_aws_sk
         self.tde_aliyun_ak = tde_aliyun_ak
         self.tde_aliyun_sk = tde_aliyun_sk
+
+    def storage_parent(self):
+        key = "DORIS_CLOUD_PREFIX"
+        # A slash-only path is empty and must not shadow the --env prefix.
+        trim_chars = string.whitespace + "/"
+        parent = self.cloud_store_config.get(key, "").strip(trim_chars)
+        if parent:
+            return parent
+        env_prefix = get_env_value(reversed(getattr(self, "env", None) or []), key)
+        return (env_prefix or "").strip(trim_chars)
+
+    def instance_storage_prefix(self):
+        # Older cluster metadata does not contain a generated prefix.
+        if not hasattr(self, "_instance_storage_prefix"):
+            parent = self.storage_parent()
+            child = "doris_docker_env_{}_{}_{}".format(
+                self.name, time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:8])
+            self._instance_storage_prefix = f"{parent}/{child}" if parent else child
+        return self._instance_storage_prefix
 
     @staticmethod
     def new(name, image, is_cloud, is_root_user, fe_config, be_config,
