@@ -6276,8 +6276,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             + "fallback to currentBeId={}, tableId={}, queryId={}",
                     partition.getId(), currentBeId, tableId, queryId);
         }
-        if (LOG.isInfoEnabled()) {
-            LOG.info("Adaptive random bucket replanning partition={}, currentBeId={}, tableId={}, queryId={}, "
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Adaptive random bucket replanning partition={}, currentBeId={}, tableId={}, queryId={}, "
                             + "sinkBackendIds={}, sinkInstanceNum={}",
                     partition.getId(), currentBeId, tableId, queryId, sinkContext.sinkBackendIds,
                     sinkContext.sinkInstanceNum);
@@ -6297,8 +6297,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         if (partitionAssignments != null && partitionAssignments.containsKey(partition.getId())) {
             OlapTableSink.AdaptiveBucketAssignment assignment = partitionAssignments.get(partition.getId());
-            if (LOG.isInfoEnabled()) {
-                LOG.info("Adaptive random bucket replan result partition={}, currentBeId={}, tableId={}, "
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Adaptive random bucket replan result partition={}, currentBeId={}, tableId={}, "
                                 + "bucketBeId={}, loadTabletIdx={}, localBucketSeqs={}",
                         partition.getId(), currentBeId, tableId, assignment.getBucketBeId(),
                         assignment.getLoadTabletIdx(), assignment.getLocalBucketSeqs());
