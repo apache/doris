@@ -1650,6 +1650,11 @@ public:
         return std::make_shared<DataTypeFloat64>();
     }
 
+    // Replace masked NULL payloads with ColumnVector::default_value() (1970-01-01 for DateV2,
+    // epoch 0 for TimestampNs, false for Bool) so uninitialized 4-bit DateV2 month bits (13..15)
+    // never read past S_DAYS_IN_MONTH[13].
+    bool need_replace_null_data_to_default() const override { return true; }
+
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         CHECK_EQ(arguments.size(), 3);

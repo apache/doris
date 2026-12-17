@@ -30,8 +30,11 @@
 
 #include "common/status.h"
 #include "core/column/column.h"
+#include "core/column/column_execute_util.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/define_primitive_type.h"
@@ -554,18 +557,23 @@ struct PowImpl {
 struct LogImpl {
     static constexpr PrimitiveType type = TYPE_DOUBLE;
     static constexpr auto name = "log";
-    static constexpr bool need_replace_null_data_to_default = false;
+    static constexpr bool need_replace_null_data_to_default = true;
     static constexpr bool is_nullable = true;
     static constexpr double EPSILON = 1e-9;
     static inline double apply(double a, double b, UInt8& is_null) {
         is_null = a <= 0 || b <= 0 || std::fabs(a - 1.0) < EPSILON;
+        // Skip libm log for invalid/NULL-default inputs and write 0.0 so output NULL slots stay
+        // initialized without dividing by log(0.0) or log(1.0).
+        if (is_null) {
+            return 0.0;
+        }
         return std::log(b) / std::log(a);
     }
 };
 struct Atan2Impl {
     static constexpr PrimitiveType type = TYPE_DOUBLE;
     static constexpr auto name = "atan2";
-    static constexpr bool need_replace_null_data_to_default = false;
+    static constexpr bool need_replace_null_data_to_default = true;
     static constexpr bool is_nullable = false;
     static inline double apply(double a, double b) { return std::atan2(a, b); }
 };
@@ -579,6 +587,12 @@ public:
     static constexpr auto name = Impl::name;
     static constexpr bool has_variadic_argument =
             !std::is_void_v<decltype(has_variadic_argument_types(std::declval<Impl>()))>;
+    static constexpr bool use_default_nulls = []() {
+        if constexpr (requires { Impl::use_default_implementation_for_nulls; }) {
+            return Impl::use_default_implementation_for_nulls;
+        }
+        return true;
+    }();
 
     String get_name() const override { return name; }
 
@@ -595,8 +609,19 @@ public:
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         auto res = std::make_shared<DataTypeNumber<Impl::type>>();
-        return Impl::is_nullable ? make_nullable(res) : res;
+        if constexpr (Impl::is_nullable) {
+            return make_nullable(std::move(res));
+        }
+        if constexpr (!use_default_nulls) {
+            for (const auto& arg : arguments) {
+                if (arg->is_nullable()) {
+                    return make_nullable(std::move(res));
+                }
+            }
+        }
+        return res;
     }
+    bool use_default_implementation_for_nulls() const override { return use_default_nulls; }
     bool need_replace_null_data_to_default() const override {
         return Impl::need_replace_null_data_to_default;
     }
@@ -605,6 +630,9 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
+        if constexpr (!use_default_nulls) {
+            return execute_skip_nulls(block, arguments, result, input_rows_count);
+        }
         auto& column_left = block.get_by_position(arguments[0]).column;
         auto& column_right = block.get_by_position(arguments[1]).column;
         bool is_const_left = is_column_const(*column_left);
@@ -626,6 +654,57 @@ public:
     }
 
 private:
+    static Status execute_skip_nulls(Block& block, const ColumnNumbers& arguments, uint32_t result,
+                                     size_t input_rows_count) {
+        const auto& result_col = block.get_by_position(result);
+        if (input_rows_count == 0) {
+            block.replace_by_position(result, result_col.type->create_column());
+            return Status::OK();
+        }
+        // Short-circuit all-NULL arguments before unpacking ColumnViews or calling Impl::apply
+        // (e.g. std::gcd/std::lcm abort on INT_MIN even if the other operand were replaced with 0).
+        for (auto arg : arguments) {
+            if (block.get_by_position(arg).column->only_null()) {
+                block.replace_by_position(
+                        result, result_col.type->create_column_const(input_rows_count, Field()));
+                return Status::OK();
+            }
+        }
+
+        const auto left_view =
+                ColumnView<Impl::type>::create(block.get_by_position(arguments[0]).column);
+        const auto right_view =
+                ColumnView<Impl::type>::create(block.get_by_position(arguments[1]).column);
+
+        auto res_column = column_type::create(input_rows_count);
+        auto& res_data = res_column->get_data();
+        const bool result_nullable = result_col.type->is_nullable();
+        ColumnUInt8::MutablePtr null_map;
+        if (result_nullable) {
+            null_map = ColumnUInt8::create(input_rows_count, 0);
+        }
+        auto* null_map_data = null_map ? &null_map->get_data() : nullptr;
+
+        for (size_t i = 0; i < input_rows_count; ++i) {
+            // Skip rows where either operand is NULL so masked payloads (and valid INT_MIN paired
+            // with NULL) never reach std::gcd/std::lcm.
+            if (null_map_data != nullptr && (left_view.is_null_at(i) || right_view.is_null_at(i))) {
+                (*null_map_data)[i] = 1;
+                res_data[i] = cpp_type {};
+                continue;
+            }
+            res_data[i] = Impl::apply(left_view.value_at(i), right_view.value_at(i));
+        }
+
+        if (result_nullable) {
+            block.replace_by_position(
+                    result, ColumnNullable::create(std::move(res_column), std::move(null_map)));
+        } else {
+            block.replace_by_position(result, std::move(res_column));
+        }
+        return Status::OK();
+    }
+
     ColumnPtr vector_constant(ColumnPtr column_left, ColumnPtr column_right) const {
         const auto* column_right_ptr = assert_cast<const ColumnConst*>(column_right.get());
         const auto* column_left_ptr = assert_cast<const column_type*>(column_left.get());
@@ -833,6 +912,9 @@ struct GcdImpl {
 
     static constexpr PrimitiveType type = A;
     static constexpr auto name = "gcd";
+    // Skip NULL rows directly: replacing NULL with 0 still invokes std::gcd(0, INT_MIN) (SIGABRT)
+    // when the non-NULL operand is INT_MIN.
+    static constexpr bool use_default_implementation_for_nulls = false;
     static constexpr bool need_replace_null_data_to_default = false;
     static constexpr bool is_nullable = false;
 
@@ -852,6 +934,9 @@ struct LcmImpl {
 
     static constexpr PrimitiveType type = A;
     static constexpr auto name = "lcm";
+    // Skip NULL rows directly: replacing NULL with 0 still invokes std::lcm(0, INT_MIN) (SIGABRT)
+    // when the non-NULL operand is INT_MIN.
+    static constexpr bool use_default_implementation_for_nulls = false;
     static constexpr bool need_replace_null_data_to_default = false;
     static constexpr bool is_nullable = false;
 

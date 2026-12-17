@@ -1291,4 +1291,322 @@ TEST(MathFunctionTest, factorial_test) {
         }
     }
 }
+
+TEST(MathFunctionTest, log_unary_null_payload_test) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto nullable_double_type = make_nullable(double_type);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    for (const std::string& func_name : {"ln", "log2", "log10"}) {
+        auto nested =
+                ColumnHelper::create_column<DataTypeFloat64>({1.0, 100.0, 0.0, -2.0, 8.0, nan});
+        ColumnPtr input_col = ColumnNullable::create(
+                nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 0, 0, 0}));
+
+        Block block;
+        block.insert({input_col, nullable_double_type, "x"});
+        FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+                func_name, block.get_columns_with_type_and_name(), nullable_double_type);
+        ASSERT_NE(func, nullptr);
+        block.insert({nullptr, nullable_double_type, "result"});
+
+        Status st = func->execute(nullptr, block, {0}, 1, block.rows());
+        ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        const auto& res_data =
+                assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_DOUBLE_EQ(res_data[0], 0.0);
+        // NULL input and non-positive inputs must produce NULL with initialized 0.0 slots.
+        for (size_t idx : {size_t {1}, size_t {2}, size_t {3}}) {
+            EXPECT_TRUE(res.is_null_at(idx)) << func_name << " row " << idx;
+            EXPECT_DOUBLE_EQ(res_data[idx], 0.0) << func_name << " row " << idx;
+        }
+        EXPECT_FALSE(res.is_null_at(4));
+        if (func_name == "log2") {
+            EXPECT_NEAR(res_data[4], 3.0, 1e-12);
+        } else if (func_name == "ln") {
+            EXPECT_NEAR(res_data[4], std::log(8.0), 1e-12);
+        } else {
+            EXPECT_NEAR(res_data[4], std::log10(8.0), 1e-12);
+        }
+        // NaN preserves existing behavior (non-NULL NaN).
+        EXPECT_FALSE(res.is_null_at(5));
+        EXPECT_TRUE(std::isnan(res_data[5]));
+        // Shared nested input column must be preserved by COW.
+        EXPECT_DOUBLE_EQ(assert_cast<const ColumnFloat64&>(*nested).get_data()[1], 100.0);
+    }
+}
+
+TEST(MathFunctionTest, binary_math_null_payload_test) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto nullable_double_type = make_nullable(double_type);
+    auto int64_type = std::make_shared<DataTypeInt64>();
+    auto nullable_int64_type = make_nullable(int64_type);
+
+    auto run_binary = [](const std::string& func_name, ColumnPtr left_col, DataTypePtr left_type,
+                         ColumnPtr right_col, DataTypePtr right_type, DataTypePtr return_type,
+                         Block& block) {
+        block.clear();
+        block.insert({std::move(left_col), left_type, "a"});
+        block.insert({std::move(right_col), right_type, "b"});
+        FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+                func_name, block.get_columns_with_type_and_name(), return_type);
+        EXPECT_NE(func, nullptr);
+        block.insert({nullptr, return_type, "result"});
+        return func->execute(nullptr, block, {0, 1}, 2, block.rows());
+    };
+
+    // atan2 and log with masked NaN/Inf payloads under NULL and shared input column COW check.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        auto left_nested = ColumnHelper::create_column<DataTypeFloat64>({0.0, nan, 1.0});
+        ColumnPtr left_col = ColumnNullable::create(
+                left_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0}));
+        auto right_col =
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({1.0, 2.0, inf}, {0, 0, 1});
+
+        Block block;
+        Status st = run_binary("atan2", left_col, nullable_double_type, right_col,
+                               nullable_double_type, nullable_double_type, block);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        const auto& res_data =
+                assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_DOUBLE_EQ(res_data[0], 0.0);
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_TRUE(res.is_null_at(2));
+        EXPECT_TRUE(std::isnan(assert_cast<const ColumnFloat64&>(*left_nested).get_data()[1]));
+    }
+
+    {
+        auto left_col = ColumnHelper::create_nullable_column<DataTypeFloat64>({10.0, -5.0, 10.0},
+                                                                              {0, 1, 0});
+        auto right_col = ColumnHelper::create_nullable_column<DataTypeFloat64>({100.0, 100.0, -1.0},
+                                                                               {0, 0, 1});
+
+        Block block;
+        Status st = run_binary("log", left_col, nullable_double_type, right_col,
+                               nullable_double_type, nullable_double_type, block);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        const auto& res_data =
+                assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_NEAR(res_data[0], 2.0, 1e-12);
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_DOUBLE_EQ(res_data[1], 0.0);
+        EXPECT_TRUE(res.is_null_at(2));
+        EXPECT_DOUBLE_EQ(res_data[2], 0.0);
+    }
+
+    // gcd and lcm skip NULL rows directly so neither masked INT64_MIN under NULL nor a valid
+    // non-NULL INT64_MIN paired with NULL invokes std::gcd/std::lcm (which aborts on INT_MIN).
+    {
+        const auto min_int64 = std::numeric_limits<int64_t>::min();
+        for (const std::string& func_name : {"gcd", "lcm"}) {
+            // Vector-vector: masked INT64_MIN under NULL and valid non-NULL INT64_MIN paired with
+            // NULL on the opposite side; shared input storage must remain untouched.
+            {
+                auto left_nested = ColumnHelper::create_column<DataTypeInt64>(
+                        {12, min_int64, 6, min_int64, 4, min_int64});
+                ColumnPtr left_col = ColumnNullable::create(
+                        left_nested,
+                        ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 1, 1, 0}));
+                auto right_col = ColumnHelper::create_nullable_column<DataTypeInt64>(
+                        {18, 4, min_int64, min_int64, min_int64, 4}, {0, 0, 1, 1, 0, 1});
+
+                Block block;
+                Status st = run_binary(func_name, left_col, nullable_int64_type, right_col,
+                                       nullable_int64_type, nullable_int64_type, block);
+                ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+
+                const auto& res =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+                const auto& res_data =
+                        assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
+                EXPECT_FALSE(res.is_null_at(0));
+                EXPECT_EQ(res_data[0], func_name == "gcd" ? 6 : 36);
+                for (size_t idx : {size_t {1}, size_t {2}, size_t {3}, size_t {4}, size_t {5}}) {
+                    EXPECT_TRUE(res.is_null_at(idx)) << func_name << " row " << idx;
+                    EXPECT_EQ(res_data[idx], 0) << func_name << " row " << idx;
+                }
+                EXPECT_EQ(assert_cast<const ColumnInt64&>(*left_nested).get_data()[1], min_int64);
+            }
+
+            // Mixed-NULL vector-const and all-NULL paired with constant INT64_MIN.
+            {
+                auto left_col = ColumnHelper::create_nullable_column<DataTypeInt64>({12, min_int64},
+                                                                                    {0, 1});
+                ColumnPtr right_col =
+                        ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({18}), 2);
+
+                Block block;
+                Status st = run_binary(func_name, left_col, nullable_int64_type, right_col,
+                                       int64_type, nullable_int64_type, block);
+                ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+                const auto& res =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+                const auto& res_data =
+                        assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
+                EXPECT_FALSE(res.is_null_at(0));
+                EXPECT_EQ(res_data[0], func_name == "gcd" ? 6 : 36);
+                EXPECT_TRUE(res.is_null_at(1));
+                EXPECT_EQ(res_data[1], 0);
+            }
+
+            {
+                auto left_col =
+                        ColumnHelper::create_nullable_column<DataTypeInt64>({12, 4}, {1, 1});
+                ColumnPtr right_col = ColumnConst::create(
+                        ColumnHelper::create_column<DataTypeInt64>({min_int64}), 2);
+
+                Block block;
+                Status st = run_binary(func_name, left_col, nullable_int64_type, right_col,
+                                       int64_type, nullable_int64_type, block);
+                ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+                EXPECT_TRUE(block.get_by_position(2).column->only_null());
+                EXPECT_EQ(block.get_by_position(2).column->size(), 2);
+            }
+
+            // Non-nullable inputs return a non-nullable ColumnInt64.
+            {
+                Block block;
+                Status st = run_binary(func_name, ColumnHelper::create_column<DataTypeInt64>({12}),
+                                       int64_type, ColumnHelper::create_column<DataTypeInt64>({18}),
+                                       int64_type, int64_type, block);
+                ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+                EXPECT_FALSE(is_column_nullable(*block.get_by_position(2).column));
+                EXPECT_EQ(assert_cast<const ColumnInt64&>(*block.get_by_position(2).column)
+                                  .get_data()[0],
+                          func_name == "gcd" ? 6 : 36);
+            }
+
+            // Empty 0-row batch returns an empty nullable column.
+            {
+                Block block;
+                Status st = run_binary(func_name, nullable_int64_type->create_column(),
+                                       nullable_int64_type, int64_type->create_column(), int64_type,
+                                       nullable_int64_type, block);
+                ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+                EXPECT_EQ(block.get_by_position(2).column->size(), 0);
+                EXPECT_TRUE(is_column_nullable(*block.get_by_position(2).column));
+            }
+        }
+    }
+}
+
+TEST(MathFunctionTest, uniform_nullable_seed_and_bounds_test) {
+    auto int64_type = std::make_shared<DataTypeInt64>();
+    auto nullable_int64_type = make_nullable(int64_type);
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto nullable_double_type = make_nullable(double_type);
+
+    auto run_uniform = [](Block& block, const DataTypePtr& return_type) {
+        FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+                "uniform", block.get_columns_with_type_and_name(), return_type);
+        EXPECT_NE(func, nullptr);
+        block.insert({nullptr, return_type, "result"});
+        return func->execute(nullptr, block, {0, 1, 2}, 3, block.rows());
+    };
+
+    // BIGINT overload with mixed NULL seed column and shared nested seed untouched.
+    {
+        auto seed_nested = ColumnHelper::create_column<DataTypeInt64>({101, 999999, 303});
+        ColumnPtr seed_col = ColumnNullable::create(
+                seed_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0}));
+
+        Block block;
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({1}), 3),
+                      int64_type, "min"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({10}), 3),
+                      int64_type, "max"});
+        block.insert({seed_col, nullable_int64_type, "gen"});
+
+        Status st = run_uniform(block, nullable_int64_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        auto expected = [](int64_t seed) {
+            std::mt19937_64 generator(seed);
+            std::uniform_int_distribution<int64_t> distribution(1, 10);
+            return distribution(generator);
+        };
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(3).column);
+        const auto& res_data = assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_EQ(res_data[0], expected(101));
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_EQ(res_data[1], 0);
+        EXPECT_FALSE(res.is_null_at(2));
+        EXPECT_EQ(res_data[2], expected(303));
+        EXPECT_EQ(assert_cast<const ColumnInt64&>(*seed_nested).get_data()[1], 999999);
+    }
+
+    // DOUBLE overload with nullable const bounds and mixed NULL seed column.
+    {
+        ColumnPtr min_col = ColumnConst::create(
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({1.0}, {0}), 3);
+        ColumnPtr max_col = ColumnConst::create(
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({10.0}, {0}), 3);
+        auto seed_col =
+                ColumnHelper::create_nullable_column<DataTypeInt64>({101, 202, 303}, {0, 1, 0});
+
+        Block block;
+        block.insert({min_col, nullable_double_type, "min"});
+        block.insert({max_col, nullable_double_type, "max"});
+        block.insert({seed_col, nullable_int64_type, "gen"});
+
+        Status st = run_uniform(block, nullable_double_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        auto expected = [](int64_t seed) {
+            std::mt19937_64 generator(seed);
+            std::uniform_real_distribution<double> distribution(1.0, 10.0);
+            return distribution(generator);
+        };
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(3).column);
+        const auto& res_data =
+                assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_DOUBLE_EQ(res_data[0], expected(101));
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_DOUBLE_EQ(res_data[1], 0.0);
+        EXPECT_FALSE(res.is_null_at(2));
+        EXPECT_DOUBLE_EQ(res_data[2], expected(303));
+    }
+
+    // All-NULL constant min/max or seed short-circuits to all-NULL without failing min >= max.
+    {
+        Block block;
+        block.insert({ColumnConst::create(
+                              ColumnHelper::create_nullable_column<DataTypeInt64>({10}, {1}), 2),
+                      nullable_int64_type, "min"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({1}), 2),
+                      int64_type, "max"});
+        block.insert({ColumnHelper::create_column<DataTypeInt64>({101, 202}), int64_type, "gen"});
+
+        Status st = run_uniform(block, nullable_int64_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_TRUE(block.get_by_position(3).column->only_null());
+        EXPECT_EQ(block.get_by_position(3).column->size(), 2);
+    }
+
+    // Empty 0-row batch returns empty nullable column.
+    {
+        Block block;
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({1}), 0),
+                      int64_type, "min"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({10}), 0),
+                      int64_type, "max"});
+        block.insert({nullable_int64_type->create_column(), nullable_int64_type, "gen"});
+
+        Status st = run_uniform(block, nullable_int64_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_EQ(block.get_by_position(3).column->size(), 0);
+        EXPECT_TRUE(is_column_nullable(*block.get_by_position(3).column));
+    }
+}
 } // namespace doris

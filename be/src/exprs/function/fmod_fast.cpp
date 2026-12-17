@@ -19,6 +19,7 @@
 
 #include <string.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include "common/compiler_util.h"
@@ -96,6 +97,8 @@ ALWAYS_INLINE inline void vector_constant_impl(const T* lhs, T rhs, T* result, u
     uint8_t is_null = rhs == T(0);
     memset(null_map, is_null, size);
     if (is_null) {
+        // Keep output slots initialized when constant divisor 0 produces an all-NULL result.
+        std::fill_n(result, size, T(0));
         return;
     }
 

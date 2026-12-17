@@ -366,7 +366,9 @@ struct ModNumericImpl {
     using DataTypeA = typename Impl::DataTypeA;
     using DataTypeB = typename Impl::DataTypeB;
 
-    constexpr static bool need_replace_null_data_to_default = false;
+    // Replace masked NULL payloads with 0 before integer FPE checks (e.g. NULLIF(x, INT64_MIN) % -1)
+    // and floating-point fmod_fast branches.
+    constexpr static bool need_replace_null_data_to_default = true;
 
     static DataTypes get_variadic_argument_types() { return Impl::get_variadic_argument_types(); }
 
@@ -456,6 +458,8 @@ struct ModuloNumericImpl {
             UInt8 is_null = b == 0;
             memset(null_map.data(), is_null, sizeof(UInt8) * size);
             if (is_null) {
+                // Keep output slots initialized when constant divisor 0 produces an all-NULL result.
+                std::fill(c.begin(), c.end(), ArgA {});
                 return;
             }
             for (size_t i = 0; i < size; i++) {
@@ -534,6 +538,9 @@ struct PModuloNumericImpl {
                     c[i] = (a[i] % b + b) % b;
                 }
             }
+        } else {
+            // Keep output slots initialized when constant divisor 0 produces an all-NULL result.
+            std::fill(c.begin(), c.end(), ArgA {});
         }
     }
 

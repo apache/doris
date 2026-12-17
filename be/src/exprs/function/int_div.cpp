@@ -53,6 +53,10 @@ public:
 
     bool use_default_implementation_for_constants() const final { return false; }
 
+    // Replace masked NULL payloads with 0 so integer division and FPE checks never read
+    // uninitialized NULL slots.
+    bool need_replace_null_data_to_default() const override { return true; }
+
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         auto& column_left = block.get_by_position(arguments[0]).column;
@@ -162,6 +166,9 @@ struct DivideIntegralImpl {
                     c[i] = typename PrimitiveTypeTraits<ResultType>::CppType(a[i] / b);
                 }
             }
+        } else {
+            // Keep output slots initialized when constant divisor 0 produces an all-NULL result.
+            std::fill(c.begin(), c.end(), Arg {});
         }
     }
 
