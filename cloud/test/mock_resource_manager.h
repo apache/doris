@@ -56,6 +56,12 @@ public:
         return std::make_pair(MetaServiceCode::OK, "");
     }
 
+    std::pair<MetaServiceCode, std::string> refresh_instance_with_state(
+            const std::string& instance_id, std::string* raw_val,
+            uint64_t* refresh_seq) override {
+        return refresh_instance(instance_id);
+    }
+
     std::string update_cluster(
             const std::string& instance_id, const ClusterInfo& cluster,
             std::function<bool(const ClusterPB&)> filter,
