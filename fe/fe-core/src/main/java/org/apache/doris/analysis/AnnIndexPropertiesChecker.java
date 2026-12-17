@@ -98,9 +98,11 @@ public class AnnIndexPropertiesChecker {
                     if (!quantizer.equals("flat")
                             && !quantizer.equals("sq4")
                             && !quantizer.equals("sq8")
-                            && !quantizer.equals("pq")) {
+                            && !quantizer.equals("pq")
+                            && !quantizer.equals("rabitq")) {
                         throw new AnalysisException(
-                                "only support ann index with quantizer flat, sq4, sq8 or pq, got: " + quantizer);
+                                "only support ann index with quantizer flat, sq4, sq8, pq or rabitq, got: "
+                                        + quantizer);
                     }
                     break;
                 case "pq_m":
@@ -175,6 +177,9 @@ public class AnnIndexPropertiesChecker {
         if (isIvf && nlist == 0) {
             // properties is the definition's own mutable copy that becomes the catalog Index properties
             properties.putIfAbsent(IVF_CLUSTER_ROWS, String.valueOf(DEFAULT_IVF_CLUSTER_ROWS));
+        }
+        if ("rabitq".equals(quantizer) && type != null && !type.equals("ivf") && !type.equals("ivf_on_disk")) {
+            throw new AnalysisException("quantizer rabitq only supports ivf or ivf_on_disk index type");
         }
 
         if (type == null) {
