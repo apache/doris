@@ -890,13 +890,22 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         double selectivity;
         if (!newCompareExprStats.isMinMaxInvalid()) {
             Map<Literal, Float> hotValues = compareExprStats.getHotValues();
-            if (hotValues == null || hotValues.isEmpty()) {
-                selectivity = Statistics.getValidSelectivity(
-                        Math.min(StatsMathUtil.divide(newCompareExprStats.ndv, compareExprStats.ndv), 1));
-            } else {
-                Map<Literal, Float> matched = newCompareExprStats.getHotValues();
+            Map<Literal, Float> matched = newCompareExprStats.getHotValues();
+            if (hotValues != null && !hotValues.isEmpty() && inPredicate.optionsAreLiterals()) {
                 selectivity = estimateSkewedValueSelectivity(compareExprStats, context.statistics.getRowCount(),
                         newCompareExprStats.ndv, matched == null ? List.of() : matched.values());
+            } else if (matched == null || matched.isEmpty()) {
+                // A runtime option can match any hot key, even when none of the literals do.
+                selectivity = Statistics.getValidSelectivity(
+                        StatsMathUtil.divide(newCompareExprStats.ndv, compareExprStats.ndv));
+            } else {
+                // Preserve the original estimate for mixed lists with known hot matches.
+                selectivity = matched.values().stream().mapToDouble(Float::doubleValue).sum();
+                double remainingRatio = 1 - hotValues.values().stream().mapToDouble(Float::doubleValue).sum();
+                if (remainingRatio > 0 && compareExprStats.ndv > hotValues.size()) {
+                    selectivity += remainingRatio * (newCompareExprStats.ndv - matched.size())
+                            / (compareExprStats.ndv - hotValues.size());
+                }
             }
         } else {
             selectivity = Statistics.getValidSelectivity(

@@ -2220,6 +2220,37 @@ class FilterEstimationTest {
     }
 
     @Test
+    public void testInWithRuntimeOption() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        ColumnStatistic column = new ColumnStatisticBuilder(1_000).setNdv(2).setMinValue(0).setMaxValue(2)
+                .setHotValues(Map.of(new IntegerLiteral(0), 0.75f, new IntegerLiteral(2), 0.25f)).build();
+        Statistics input = new StatisticsBuilder().setRowCount(1_000)
+                .putColumnStatistics(a, column).putColumnStatistics(b, column).build();
+        // Above the extraction limit, b remains in the list and may match either hot key.
+        List<Expression> options = new ArrayList<>();
+        options.add(b);
+        for (int i = 1; i < 400; i += 2) {
+            options.add(new IntegerLiteral(i));
+        }
+        FilterEstimation estimator = new FilterEstimation();
+        Assertions.assertEquals(1_000, estimator.estimate(new InPredicate(a, options), input).getRowCount());
+
+        options.set(1, new IntegerLiteral(0));
+        Assertions.assertEquals(750, estimator.estimate(new InPredicate(a, options), input).getRowCount());
+
+        // A partial map distinguishes the uniform estimate from the residual cold frequency.
+        options.set(1, new IntegerLiteral(1));
+        ColumnStatistic partial = new ColumnStatisticBuilder(1_000).setNdv(4).setMinValue(0).setMaxValue(4)
+                .setHotValues(Map.of(new IntegerLiteral(0), 0.7f)).build();
+        input = new StatisticsBuilder().setRowCount(1_000)
+                .putColumnStatistics(a, partial).putColumnStatistics(b, partial).build();
+        Assertions.assertEquals(750, estimator.estimate(new InPredicate(a, options), input).getRowCount());
+        options.set(1, new IntegerLiteral(0));
+        Assertions.assertEquals(900, estimator.estimate(new InPredicate(a, options), input).getRowCount(), 0.001);
+    }
+
+    @Test
     public void testInPredicateSkew() {
         double rowCount = 1000;
         Pair<Expression, ArrayList<SlotReference>> pair = StatsTestUtil.instance.createExpr("ia in (1, 2, 3)");
