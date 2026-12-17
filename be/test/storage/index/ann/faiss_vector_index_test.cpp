@@ -514,13 +514,17 @@ TEST_F(VectorSearchTest, IvfMapWidthsAndVersion) {
                 header.ParseFromArray(bytes.data() + sizeof(uint32_t), cast_set<int>(header_size)));
         EXPECT_EQ(header.version(), 1);
         EXPECT_EQ(header.bytes_per_entry(), width);
-        IvfRowIdMap map;
-        roaring::Roaring indexed;
-        ASSERT_TRUE(map.load(**input, 3, lists, nullptr, &indexed).ok());
-        EXPECT_EQ(indexed, roaring::Roaring::bitmapOf(1, 1));
-        EXPECT_EQ(map.entry(0), 0);
-        EXPECT_EQ(map.entry(1), lists);
-        EXPECT_EQ(map.entry(2), 0);
+        // Empty lists ensure membership comes from the persisted map for every width.
+        FaissVectorIndex reader;
+        reader._index = std::make_unique<faiss::IndexIVFFlat>(&quantizer, 1, lists);
+        reader._ivf_map_input = std::move(*input);
+        ASSERT_TRUE(reader._init_row_metadata(3, nullptr).ok());
+        ASSERT_NE(reader._indexed_rows, nullptr);
+        EXPECT_EQ(*reader._indexed_rows, roaring::Roaring::bitmapOf(1, 1));
+        ASSERT_NE(reader._ivf_map, nullptr);
+        EXPECT_EQ(reader._ivf_map->entry(0), 0);
+        EXPECT_EQ(reader._ivf_map->entry(1), lists);
+        EXPECT_EQ(reader._ivf_map->entry(2), 0);
 
         auto read_modified = [&](const std::vector<uint8_t>& data) -> Status {
             auto copy = std::make_shared<lucene::store::RAMDirectory>();

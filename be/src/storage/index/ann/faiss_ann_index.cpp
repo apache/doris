@@ -1034,23 +1034,30 @@ Status FaissVectorIndex::_init_row_metadata(size_t rows_of_segment, const io::IO
 
     std::unique_ptr<IvfRowIdMap> map;
     std::unique_ptr<roaring::Roaring> rows;
-    if (cast_set<size_t>(_index->ntotal) != rows_of_segment) {
-        rows = std::make_unique<roaring::Roaring>();
-    }
-
     try {
         RETURN_IF_CATCH_EXCEPTION({
             if (const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(_index.get())) {
                 map = std::make_unique<IvfRowIdMap>();
                 if (_ivf_map_input) {
-                    RETURN_IF_ERROR(map->load(*_ivf_map_input, rows_of_segment, ivf->nlist, io_ctx,
-                                              rows.get()));
+                    RETURN_IF_ERROR(
+                            map->load(*_ivf_map_input, rows_of_segment, ivf->nlist, io_ctx));
                 } else {
-                    // Legacy segments reconstruct both outputs in one pass over the list IDs.
-                    RETURN_IF_ERROR(map->build(*ivf, rows_of_segment, rows.get()));
+                    RETURN_IF_ERROR(map->build(*ivf, rows_of_segment));
                 }
-            } else if (rows) {
-                if (const auto* mapped = dynamic_cast<const faiss::IndexIDMap*>(_index.get())) {
+            }
+
+            if (cast_set<size_t>(_index->ntotal) != rows_of_segment) {
+                rows = std::make_unique<roaring::Roaring>();
+                if (map) {
+                    // Both persisted and rebuilt maps use zero for unindexed rows.
+                    for (size_t row = 0; row < rows_of_segment; ++row) {
+                        const auto id = cast_set<uint32_t>(row);
+                        if (map->entry(id) != 0) {
+                            rows->add(id);
+                        }
+                    }
+                } else if (const auto* mapped =
+                                   dynamic_cast<const faiss::IndexIDMap*>(_index.get())) {
                     for (auto id : mapped->id_map) {
                         rows->add(cast_set<uint32_t>(id));
                     }
@@ -1059,8 +1066,6 @@ Status FaissVectorIndex::_init_row_metadata(size_t rows_of_segment, const io::IO
                     DORIS_CHECK(dynamic_cast<const faiss::IndexHNSW*>(_index.get()) != nullptr);
                     rows->addRange(0, cast_set<uint64_t>(_index->ntotal));
                 }
-            }
-            if (rows) {
                 rows->runOptimize();
             }
         });

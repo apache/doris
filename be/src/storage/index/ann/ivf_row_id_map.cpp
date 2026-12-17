@@ -23,7 +23,6 @@
 #include <gen_cpp/snii.pb.h>
 
 #include <cstring>
-#include <roaring/roaring.hh>
 #include <string>
 
 #include "common/cast_set.h"
@@ -42,7 +41,7 @@ size_t ivf_map_width(size_t nlist) {
 
 } // namespace
 
-Status IvfRowIdMap::build(const faiss::IndexIVF& ivf, size_t rows, roaring::Roaring* indexed_rows) {
+Status IvfRowIdMap::build(const faiss::IndexIVF& ivf, size_t rows) {
     _width = ivf_map_width(ivf.nlist);
     _data.assign(rows * _width, 0);
     const auto* lists = ivf.invlists;
@@ -55,9 +54,6 @@ Status IvfRowIdMap::build(const faiss::IndexIVF& ivf, size_t rows, roaring::Roar
         auto encode = [&](faiss::idx_t id) -> Status {
             if (id < 0 || cast_set<size_t>(id) >= rows) {
                 return Status::Corruption("IVF label {} exceeds segment size {}", id, rows);
-            }
-            if (indexed_rows) {
-                indexed_rows->add(cast_set<uint32_t>(id));
             }
             uint8_t* dst = _data.data() + cast_set<size_t>(id) * _width;
             if (_width == 1) {
@@ -112,7 +108,7 @@ Status IvfRowIdMap::write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t
 }
 
 Status IvfRowIdMap::load(AnnIndexInput& input, size_t rows, size_t nlist,
-                         const io::IOContext* io_ctx, roaring::Roaring* indexed_rows) {
+                         const io::IOContext* io_ctx) {
     uint8_t length[sizeof(uint32_t)];
     RETURN_IF_ERROR(input.read_at(0, length, sizeof(length), io_ctx));
     const size_t header_size = decode_fixed32_le(length);
@@ -143,14 +139,6 @@ Status IvfRowIdMap::load(AnnIndexInput& input, size_t rows, size_t nlist,
     if (!header.has_payload_crc32c() ||
         ::crc32c::Crc32c(_data.data(), _data.size()) != header.payload_crc32c()) {
         return Status::Corruption("Invalid ann.ivfmap checksum");
-    }
-    if (indexed_rows) {
-        for (size_t row = 0; row < rows; ++row) {
-            const auto id = cast_set<uint32_t>(row);
-            if (entry(id) != 0) {
-                indexed_rows->add(id);
-            }
-        }
     }
     return Status::OK();
 }
