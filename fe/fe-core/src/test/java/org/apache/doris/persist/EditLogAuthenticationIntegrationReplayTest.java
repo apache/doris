@@ -59,6 +59,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class EditLogAuthenticationIntegrationReplayTest {
     private static final String CREATE_USER = "creator";
@@ -377,6 +378,201 @@ public class EditLogAuthenticationIntegrationReplayTest {
         }
     }
 
+    @Test
+    public void testReplayAndImageLoadIgnorePluginCloseRuntimeException() throws Exception {
+        List<String> initializedMarkers = new CopyOnWriteArrayList<>();
+        List<String> closedMarkers = new CopyOnWriteArrayList<>();
+        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
+        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers));
+        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
+        AuthenticationIntegrationMgr initialMgr = new AuthenticationIntegrationMgr();
+
+        Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(env, "authenticationIntegrationMgr", initialMgr);
+        Deencapsulation.setField(env, "authenticationIntegrationRuntime", runtime);
+        Deencapsulation.setField(env, "roleMappingMgr", new RoleMappingMgr());
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+
+            AuthenticationIntegrationMeta failV1 = AuthenticationIntegrationMeta.fromCreateSql(
+                    "corp_fail", map("type", "recording", "marker", "v1", "fail_close", "true"),
+                    null, CREATE_USER);
+            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, failV1));
+            AuthenticationOutcome warmed = runtime.authenticate(Collections.singletonList(failV1), request());
+            Assertions.assertTrue(warmed.isSuccess());
+            Assertions.assertEquals(Collections.singletonList("v1"), initializedMarkers);
+
+            AuthenticationIntegrationMeta failV2 = failV1.withAlterProperties(
+                    map("marker", "v2", "fail_close", "true"), ALTER_USER);
+            EditLog.loadJournal(env, 2L, entity(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, failV2));
+            Assertions.assertEquals("v2",
+                    env.getAuthenticationIntegrationMgr().getAuthenticationIntegration("corp_fail")
+                            .getProperties().get("marker"));
+            Assertions.assertEquals(Collections.singletonList("v1"), closedMarkers);
+            Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+
+            AuthenticationOutcome reloaded = runtime.authenticate(Collections.singletonList(failV1), request());
+            Assertions.assertTrue(reloaded.isSuccess());
+            Assertions.assertEquals("v2", reloaded.getPrincipal().orElseThrow().getAuthenticator());
+
+            EditLog.loadJournal(env, 3L, entity(
+                    OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
+                    new DropAuthenticationIntegrationOperationLog("corp_fail")));
+            Assertions.assertNull(env.getAuthenticationIntegrationMgr().getAuthenticationIntegration("corp_fail"));
+            Assertions.assertEquals(Arrays.asList("v1", "v2"), closedMarkers);
+            Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+
+            AuthenticationIntegrationMeta imgFail = AuthenticationIntegrationMeta.fromCreateSql(
+                    "img_fail_name", map("type", "recording", "marker", "img_fail", "fail_close", "true"),
+                    null, CREATE_USER);
+            AuthenticationIntegrationMeta imgOk = AuthenticationIntegrationMeta.fromCreateSql(
+                    "img_ok_name", map("type", "recording", "marker", "img_ok"),
+                    null, CREATE_USER);
+            EditLog.loadJournal(env, 4L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, imgFail));
+            EditLog.loadJournal(env, 5L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, imgOk));
+            Assertions.assertTrue(runtime.authenticate(Collections.singletonList(imgFail), request()).isSuccess());
+            Assertions.assertTrue(runtime.authenticate(Collections.singletonList(imgOk), request()).isSuccess());
+            Assertions.assertEquals(2, pluginManager.getCachedPluginCount());
+
+            AuthenticationIntegrationMgr snapshotMgr = new AuthenticationIntegrationMgr();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try (DataOutputStream dos = new DataOutputStream(bos)) {
+                snapshotMgr.write(dos);
+            }
+            try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bos.toByteArray()))) {
+                long checksum = env.loadAuthenticationIntegrations(dis, 42L);
+                Assertions.assertEquals(42L, checksum);
+            }
+
+            Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+            Assertions.assertTrue(closedMarkers.containsAll(Arrays.asList("img_fail", "img_ok")));
+        }
+    }
+
+    @Test
+    public void testAlterReplayPreservesPluginAlreadyInitializedFromReplayedMetadata() throws Exception {
+        List<String> initializedMarkers = new CopyOnWriteArrayList<>();
+        List<String> closedMarkers = new CopyOnWriteArrayList<>();
+        List<RecordingPlugin> createdPlugins = new CopyOnWriteArrayList<>();
+        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
+        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers, createdPlugins));
+        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
+        AuthenticationIntegrationMgr mgr = new AuthenticationIntegrationMgr();
+
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getAuthenticationIntegrationMgr()).thenReturn(mgr);
+        Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(runtime);
+        Mockito.when(env.getRoleMappingMgr()).thenReturn(new RoleMappingMgr());
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+
+            AuthenticationIntegrationMeta v1 = AuthenticationIntegrationMeta.fromCreateSql(
+                    "corp_rec", map("type", "recording", "marker", "v1"), null, CREATE_USER);
+            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1));
+            Assertions.assertTrue(runtime.authenticate(Collections.singletonList(v1), request()).isSuccess());
+            Assertions.assertEquals(1, createdPlugins.size());
+            Assertions.assertEquals(1, createdPlugins.get(0).getAuthCount());
+
+            // Simulate mgr updating metadata and releasing its lock before EditLog notifies runtime.
+            AuthenticationIntegrationMeta v2 = v1.withAlterProperties(map("marker", "v2"), ALTER_USER);
+            AuthenticationIntegrationMeta previous = mgr.replayAlterAuthenticationIntegration(v2);
+            Assertions.assertNotNull(previous);
+
+            // A concurrent login sees v2, initializes plugin_v2, and mutates live per-plugin state.
+            AuthenticationOutcome concurrentOutcome = runtime.authenticate(Collections.singletonList(v1), request());
+            Assertions.assertTrue(concurrentOutcome.isSuccess());
+            Assertions.assertEquals("v2", concurrentOutcome.getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals(Collections.singletonList("v1"), closedMarkers);
+            Assertions.assertEquals(2, createdPlugins.size());
+            Assertions.assertEquals(1, createdPlugins.get(1).getAuthCount());
+
+            // Replay upsert for v2 must preserve the already-matching plugin_v2 instance and its state.
+            runtime.replayUpsertAuthenticationIntegration(v2);
+            Assertions.assertEquals(Collections.singletonList("v1"), closedMarkers);
+            Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
+            Assertions.assertEquals(AuthenticationIntegrationRuntime.RuntimeState.AVAILABLE,
+                    runtime.getRuntimeState("corp_rec"));
+
+            AuthenticationOutcome followUp = runtime.authenticate(Collections.singletonList(v1), request());
+            Assertions.assertTrue(followUp.isSuccess());
+            Assertions.assertEquals("v2", followUp.getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals(Arrays.asList("v1", "v2"), initializedMarkers);
+            Assertions.assertEquals(2, createdPlugins.size());
+            Assertions.assertEquals(2, createdPlugins.get(1).getAuthCount());
+        }
+    }
+
+    @Test
+    public void testSlowColdPluginInitDoesNotBlockWarmLoginOrUnrelatedReplay() throws Exception {
+        List<String> initializedMarkers = new CopyOnWriteArrayList<>();
+        List<String> closedMarkers = new CopyOnWriteArrayList<>();
+        CountDownLatch slowInitEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlowInit = new CountDownLatch(1);
+        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
+        pluginManager.registerFactory(new BlockingRecordingPluginFactory(
+                initializedMarkers, closedMarkers, "a_v1", slowInitEntered, releaseSlowInit));
+        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
+        AuthenticationIntegrationMgr mgr = new AuthenticationIntegrationMgr();
+
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getAuthenticationIntegrationMgr()).thenReturn(mgr);
+        Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(runtime);
+        Mockito.when(env.getRoleMappingMgr()).thenReturn(new RoleMappingMgr());
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+
+            AuthenticationIntegrationMeta fastB = AuthenticationIntegrationMeta.fromCreateSql(
+                    "fast_b", map("type", "recording-block", "marker", "b_v1"), null, CREATE_USER);
+            AuthenticationIntegrationMeta slowA = AuthenticationIntegrationMeta.fromCreateSql(
+                    "slow_a", map("type", "recording-block", "marker", "a_v1"), null, CREATE_USER);
+            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, fastB));
+            EditLog.loadJournal(env, 2L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, slowA));
+
+            // Warm fast_b before starting cold init for slow_a.
+            AuthenticationOutcome warmedB = runtime.authenticate(Collections.singletonList(fastB), request());
+            Assertions.assertTrue(warmedB.isSuccess());
+            Assertions.assertEquals("b_v1", warmedB.getPrincipal().orElseThrow().getAuthenticator());
+
+            Future<AuthenticationOutcome> slowFuture = executor.submit(() -> {
+                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
+                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
+                    return runtime.authenticate(Collections.singletonList(slowA), request());
+                }
+            });
+
+            Assertions.assertTrue(slowInitEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for slow_a initialize() to enter");
+
+            // While slow_a is blocked in initialize(), warm login and EditLog replay for fast_b must not block.
+            AuthenticationOutcome warmWhileBlocked = runtime.authenticate(
+                    Collections.singletonList(fastB), request());
+            Assertions.assertTrue(warmWhileBlocked.isSuccess());
+            Assertions.assertEquals("b_v1", warmWhileBlocked.getPrincipal().orElseThrow().getAuthenticator());
+
+            AuthenticationIntegrationMeta fastBV2 = fastB.withAlterProperties(map("marker", "b_v2"), ALTER_USER);
+            EditLog.loadJournal(env, 3L, entity(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, fastBV2));
+            Assertions.assertTrue(closedMarkers.contains("b_v1"));
+
+            EditLog.loadJournal(env, 4L, entity(
+                    OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
+                    new DropAuthenticationIntegrationOperationLog("fast_b")));
+
+            releaseSlowInit.countDown();
+            AuthenticationOutcome slowOutcome = slowFuture.get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(slowOutcome.isSuccess());
+            Assertions.assertEquals("a_v1", slowOutcome.getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
+            Assertions.assertTrue(closedMarkers.contains("a_v1"));
+        } finally {
+            releaseSlowInit.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     private static JournalEntity entity(short opCode, org.apache.doris.common.io.Writable data) {
         JournalEntity entity = new JournalEntity();
         entity.setOpCode(opCode);
@@ -443,10 +639,17 @@ public class EditLogAuthenticationIntegrationReplayTest {
     private static class RecordingPluginFactory implements AuthenticationPluginFactory {
         private final List<String> initializedMarkers;
         private final List<String> closedMarkers;
+        private final List<RecordingPlugin> createdPlugins;
 
         private RecordingPluginFactory(List<String> initializedMarkers, List<String> closedMarkers) {
+            this(initializedMarkers, closedMarkers, null);
+        }
+
+        private RecordingPluginFactory(List<String> initializedMarkers, List<String> closedMarkers,
+                List<RecordingPlugin> createdPlugins) {
             this.initializedMarkers = initializedMarkers;
             this.closedMarkers = closedMarkers;
+            this.createdPlugins = createdPlugins;
         }
 
         @Override
@@ -456,14 +659,20 @@ public class EditLogAuthenticationIntegrationReplayTest {
 
         @Override
         public AuthenticationPlugin create() {
-            return new RecordingPlugin(initializedMarkers, closedMarkers);
+            RecordingPlugin plugin = new RecordingPlugin(initializedMarkers, closedMarkers);
+            if (createdPlugins != null) {
+                createdPlugins.add(plugin);
+            }
+            return plugin;
         }
     }
 
     private static class RecordingPlugin implements AuthenticationPlugin {
         private final List<String> initializedMarkers;
         private final List<String> closedMarkers;
+        private final AtomicInteger authCount = new AtomicInteger(0);
         private String marker;
+        private boolean failClose;
 
         private RecordingPlugin(List<String> initializedMarkers, List<String> closedMarkers) {
             this.initializedMarkers = initializedMarkers;
@@ -473,6 +682,7 @@ public class EditLogAuthenticationIntegrationReplayTest {
         @Override
         public void initialize(AuthenticationIntegration integration) {
             marker = integration.getProperty("marker", "missing");
+            failClose = Boolean.parseBoolean(integration.getProperty("fail_close", "false"));
             initializedMarkers.add(marker);
         }
 
@@ -480,6 +690,9 @@ public class EditLogAuthenticationIntegrationReplayTest {
         public void close() {
             if (marker != null) {
                 closedMarkers.add(marker);
+            }
+            if (failClose) {
+                throw new IllegalStateException("Simulated close failure for " + marker);
             }
         }
 
@@ -496,10 +709,82 @@ public class EditLogAuthenticationIntegrationReplayTest {
         @Override
         public AuthenticationResult authenticate(
                 AuthenticationRequest request, AuthenticationIntegration integration) {
+            authCount.incrementAndGet();
             return AuthenticationResult.success(BasicPrincipal.builder()
                     .name(request.getUsername())
                     .authenticator(marker)
                     .build());
+        }
+
+        private int getAuthCount() {
+            return authCount.get();
+        }
+    }
+
+    private static class BlockingRecordingPluginFactory implements AuthenticationPluginFactory {
+        private final List<String> initializedMarkers;
+        private final List<String> closedMarkers;
+        private final String blockingMarker;
+        private final CountDownLatch slowInitEntered;
+        private final CountDownLatch releaseSlowInit;
+
+        private BlockingRecordingPluginFactory(List<String> initializedMarkers, List<String> closedMarkers,
+                String blockingMarker, CountDownLatch slowInitEntered, CountDownLatch releaseSlowInit) {
+            this.initializedMarkers = initializedMarkers;
+            this.closedMarkers = closedMarkers;
+            this.blockingMarker = blockingMarker;
+            this.slowInitEntered = slowInitEntered;
+            this.releaseSlowInit = releaseSlowInit;
+        }
+
+        @Override
+        public String name() {
+            return "recording-block";
+        }
+
+        @Override
+        public AuthenticationPlugin create() {
+            return new BlockingRecordingPlugin(
+                    initializedMarkers, closedMarkers, blockingMarker, slowInitEntered, releaseSlowInit);
+        }
+    }
+
+    private static class BlockingRecordingPlugin extends RecordingPlugin {
+        private final List<String> initializedMarkers;
+        private final String blockingMarker;
+        private final CountDownLatch slowInitEntered;
+        private final CountDownLatch releaseSlowInit;
+
+        private BlockingRecordingPlugin(List<String> initializedMarkers, List<String> closedMarkers,
+                String blockingMarker, CountDownLatch slowInitEntered, CountDownLatch releaseSlowInit) {
+            super(initializedMarkers, closedMarkers);
+            this.initializedMarkers = initializedMarkers;
+            this.blockingMarker = blockingMarker;
+            this.slowInitEntered = slowInitEntered;
+            this.releaseSlowInit = releaseSlowInit;
+        }
+
+        @Override
+        public void initialize(AuthenticationIntegration integration) {
+            String targetMarker = integration.getProperty("marker", "missing");
+            if (blockingMarker.equals(targetMarker)) {
+                slowInitEntered.countDown();
+                try {
+                    if (!releaseSlowInit.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Timed out waiting to release slow plugin init");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted while waiting to release slow plugin init", e);
+                }
+            }
+            super.initialize(integration);
+            Assertions.assertFalse(initializedMarkers.isEmpty());
+        }
+
+        @Override
+        public String name() {
+            return "recording-block";
         }
     }
 }
