@@ -35,6 +35,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_varbinary.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "exec/common/sip_hash.h"
 
 namespace doris {

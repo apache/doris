@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -54,6 +55,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "util/cpu_info.h"
 
 using namespace std;
@@ -72,10 +74,16 @@ TEST(DeleteConditionValueTest, ValidDatetimeSupportsNanosecondScale) {
     EXPECT_FALSE(valid_datetime("1970-01-01 00:00:00.1234567", 6));
 }
 
+// The config the three suites below start from; set_up() opens their engine on this root.
+static void declare_delete_handler_test_config() {
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+    config::min_file_descriptor_number = 1000;
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
+
 static void set_up() {
-    char buffer[MAX_PATH_LEN];
-    EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-    config::storage_root_path = string(buffer) + "/data_test";
     auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
     ASSERT_TRUE(st.ok()) << st;
     st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -86,10 +94,6 @@ static void set_up() {
 
     std::vector<StorePath> paths;
     paths.emplace_back(config::storage_root_path, -1);
-    config::min_file_descriptor_number = 1000;
-    config::tablet_map_shard_size = 1;
-    config::txn_map_shard_size = 1;
-    config::txn_shard_size = 1;
 
     doris::EngineOptions options;
     options.store_paths = paths;
@@ -100,9 +104,6 @@ static void set_up() {
 
 static void tear_down() {
     k_engine.reset();
-    char buffer[MAX_PATH_LEN];
-    EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-    config::storage_root_path = string(buffer) + "/data_test";
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(config::storage_root_path).ok());
     EXPECT_TRUE(io::global_local_filesystem()
                         ->delete_directory(string(getenv("DORIS_HOME")) + "/" + UNUSED_PREFIX)
@@ -314,10 +315,7 @@ static void set_create_duplicate_tablet_request(TCreateTabletReq* request) {
 
 class TestDeleteConditionHandler : public testing::Test {
 public:
-    static void SetUpTestSuite() {
-        config::min_file_descriptor_number = 100;
-        set_up();
-    }
+    static void SetUpTestSuite() { set_up(); }
 
     static void TearDownTestSuite() { tear_down(); }
 
@@ -326,7 +324,7 @@ protected:
         // Create local data dir for StorageEngine.
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = string(buffer) + "/data_delete_condition";
+        test::set_config(config::storage_root_path, string(buffer) + "/data_delete_condition");
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -368,6 +366,10 @@ protected:
     TCreateTabletReq _create_tablet;
     TCreateTabletReq _create_dup_tablet;
 };
+
+DORIS_TEST_SUITE_CONFIG(TestDeleteConditionHandler) {
+    declare_delete_handler_test_config();
+}
 
 TEST_F(TestDeleteConditionHandler, StoreCondSucceed) {
     Status success_res;
@@ -545,17 +547,14 @@ TEST_F(TestDeleteConditionHandler, StoreCondNonexistentColumn) {
 // 测试删除条件值不符合类型要求
 class TestDeleteConditionHandler2 : public testing::Test {
 protected:
-    static void SetUpTestSuite() {
-        config::min_file_descriptor_number = 100;
-        set_up();
-    }
+    static void SetUpTestSuite() { set_up(); }
 
     static void TearDownTestSuite() { tear_down(); }
     void SetUp() {
         // Create local data dir for StorageEngine.
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = string(buffer) + "/data_delete_condition";
+        test::set_config(config::storage_root_path, string(buffer) + "/data_delete_condition");
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -586,6 +585,10 @@ protected:
     TabletSharedPtr tablet;
     TCreateTabletReq _create_tablet;
 };
+
+DORIS_TEST_SUITE_CONFIG(TestDeleteConditionHandler2) {
+    declare_delete_handler_test_config();
+}
 
 TEST_F(TestDeleteConditionHandler2, ValidConditionValue) {
     Status res;
@@ -971,10 +974,7 @@ TEST_F(TestDeleteConditionHandler2, InvalidConditionValue) {
 
 class TestDeleteHandler : public testing::Test {
 public:
-    static void SetUpTestSuite() {
-        config::min_file_descriptor_number = 100;
-        set_up();
-    }
+    static void SetUpTestSuite() { set_up(); }
 
     static void TearDownTestSuite() { tear_down(); }
 
@@ -984,7 +984,7 @@ protected:
         // Create local data dir for StorageEngine.
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = string(buffer) + "/data_delete_condition";
+        test::set_config(config::storage_root_path, string(buffer) + "/data_delete_condition");
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -1111,6 +1111,10 @@ protected:
     DeleteHandler _delete_handler;
     std::string _json_rowset_meta;
 };
+
+DORIS_TEST_SUITE_CONFIG(TestDeleteHandler) {
+    declare_delete_handler_test_config();
+}
 
 TEST_F(TestDeleteHandler, ReturnsHistoricalInPredicateColumnByUid) {
     constexpr int32_t old_unique_id = 100;

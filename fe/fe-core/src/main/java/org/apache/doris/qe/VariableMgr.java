@@ -192,6 +192,15 @@ public class VariableMgr {
         return defaultSessionVariable;
     }
 
+    public static long getDefaultSqlMode() {
+        rlock.lock();
+        try {
+            return defaultSessionVariable.getSqlMode();
+        } finally {
+            rlock.unlock();
+        }
+    }
+
     public static boolean isDynamicPartitionDropProtectionEnabled() {
         rlock.lock();
         try {
@@ -585,6 +594,14 @@ public class VariableMgr {
             return null;
         }
         return ctx;
+    }
+
+    public static String getCanonicalVarName(String name) {
+        VarContext ctx = getVarContext(name);
+        if (ctx != null) {
+            return ctx.getField().getAnnotation(VarAttrDef.VarAttr.class).name().toLowerCase();
+        }
+        return name.toLowerCase();
     }
 
     /**
@@ -1347,6 +1364,15 @@ public class VariableMgr {
             VariableMgr.refreshDefaultSessionVariables(updateInfo,
                     SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER,
                     String.valueOf(true));
+        }
+        if (currentVariableVersion < GlobalVariable.VARIABLE_VERSION_401) {
+            // Persisted session defaults retain the old absolute probe count and zero ratio on upgrade.
+            VariableMgr.refreshDefaultSessionVariables(updateInfo,
+                    SessionVariable.IVF_NPROBE, String.valueOf(-1));
+            if (defaultSessionVariable.ivfNprobeRatio == 0.0) {
+                VariableMgr.refreshDefaultSessionVariables(updateInfo,
+                        SessionVariable.IVF_NPROBE_RATIO, String.valueOf(0.05));
+            }
         }
         if (currentVariableVersion < GlobalVariable.CURRENT_VARIABLE_VERSION) {
             VariableMgr.refreshDefaultSessionVariables(updateInfo,

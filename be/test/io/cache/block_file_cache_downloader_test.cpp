@@ -29,6 +29,7 @@
 #include "cpp/sync_point.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
@@ -36,16 +37,6 @@ namespace doris::io {
 class FileCacheBlockDownloaderTest : public testing::Test {
 public:
     FileCacheBlockDownloaderTest() : _engine(CloudStorageEngine(EngineOptions {})) {}
-
-    void SetUp() override {
-        // Enable file cache for testing
-        config::enable_file_cache = true;
-        // Set reasonable thread pool size for testing
-        config::file_cache_downloader_thread_num_min = 2;
-        config::file_cache_downloader_thread_num_max = 4;
-    }
-
-    void TearDown() override { config::enable_file_cache = false; }
 
     // Helper to wait for inflight tasks to complete with timeout
     bool wait_for_task_done(FileCacheBlockDownloader& downloader, int64_t tablet_id,
@@ -105,6 +96,14 @@ public:
 protected:
     CloudStorageEngine _engine;
 };
+
+DORIS_TEST_SUITE_CONFIG(FileCacheBlockDownloaderTest) {
+    // Enable file cache for testing
+    config::enable_file_cache = true;
+    // Set reasonable thread pool size for testing
+    config::file_cache_downloader_thread_num_min = 2;
+    config::file_cache_downloader_thread_num_max = 4;
+}
 
 // Test that inflight count is correctly decremented when tablet is not found
 // This tests the bug fix where early return did not decrement inflight count
@@ -256,14 +255,6 @@ TEST_F(FileCacheBlockDownloaderTest, DownloadSegmentForcesSynchronousCacheWriteF
     ASSERT_TRUE(writer->append(Slice("x", 1)).ok());
     ASSERT_TRUE(writer->close().ok());
 
-    const bool old_dryrun_config = config::enable_reader_dryrun_when_download_file_cache;
-    const int64_t old_buffer_size = config::s3_write_buffer_size;
-    Defer restore_config {[&]() {
-        config::enable_reader_dryrun_when_download_file_cache = old_dryrun_config;
-        config::s3_write_buffer_size = old_buffer_size;
-    }};
-    config::s3_write_buffer_size = 1;
-
     std::vector<std::pair<bool, CacheWriteMode>> observed_contexts;
     auto* sync_point = SyncPoint::get_instance();
     SyncPoint::CallbackGuard guard;
@@ -284,7 +275,7 @@ TEST_F(FileCacheBlockDownloaderTest, DownloadSegmentForcesSynchronousCacheWriteF
 
     FileCacheBlockDownloader downloader(_engine);
     for (bool is_dryrun : {false, true}) {
-        config::enable_reader_dryrun_when_download_file_cache = is_dryrun;
+        test::set_config(config::enable_reader_dryrun_when_download_file_cache, is_dryrun);
         Status completion_status = Status::InternalError("download completion was not called");
         DownloadFileMeta meta {
                 .path = file,

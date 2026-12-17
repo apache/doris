@@ -76,6 +76,9 @@ public:
     void _generate_block_base_build(RuntimeState* state, Block* probe_block);
 
 private:
+    static void _materialize_scalar_cross_join(Block& output, const Block& probe,
+                                               const Block& build,
+                                               const std::set<int>* materialized_columns);
     // Whether to generate data based on the build side
     bool use_generate_block_base_build() const;
     Status _advance_lazy_probe_row(RuntimeState* state, const Block& probe_block);

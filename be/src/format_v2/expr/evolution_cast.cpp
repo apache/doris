@@ -41,7 +41,7 @@ Status EvolutionCast::execute_column_impl(VExprContext* context, const Block* bl
         auto result = _data_type->create_column();
         for (size_t row = 0; row < count; ++row) {
             if (input->is_null_at(row)) {
-                // TableReader normally keeps the cast nullable until its final alignment. A
+                // NativeTableReader normally keeps the cast nullable until its final alignment. A
                 // direct required cast must also reject NULL instead of replacing it with bytes.
                 if (!_data_type->is_nullable()) {
                     return Status::InvalidArgument(

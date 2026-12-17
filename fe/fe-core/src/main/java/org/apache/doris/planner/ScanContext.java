@@ -26,14 +26,16 @@ import com.google.common.base.Preconditions;
  * we can evolve fields incrementally in future.
  */
 public final class ScanContext {
-    public static final ScanContext EMPTY = new ScanContext("", null);
+    public static final ScanContext EMPTY = new ScanContext("", null, false);
 
     private final String clusterName;
     private final Integer beExecVersion;
+    private final boolean explainOnly;
 
-    private ScanContext(String clusterName, Integer beExecVersion) {
+    private ScanContext(String clusterName, Integer beExecVersion, boolean explainOnly) {
         this.clusterName = clusterName == null ? "" : clusterName;
         this.beExecVersion = beExecVersion;
+        this.explainOnly = explainOnly;
     }
 
     public static Builder builder() {
@@ -50,9 +52,15 @@ public final class ScanContext {
         return beExecVersion;
     }
 
+    // True for a plan that will be displayed rather than executed.
+    public boolean isExplainOnly() {
+        return explainOnly;
+    }
+
     public static final class Builder {
         private String clusterName = "";
         private Integer beExecVersion;
+        private boolean explainOnly;
 
         public Builder clusterName(String clusterName) {
             this.clusterName = clusterName;
@@ -64,8 +72,13 @@ public final class ScanContext {
             return this;
         }
 
+        public Builder explainOnly(boolean explainOnly) {
+            this.explainOnly = explainOnly;
+            return this;
+        }
+
         public ScanContext build() {
-            return new ScanContext(clusterName, beExecVersion);
+            return new ScanContext(clusterName, beExecVersion, explainOnly);
         }
     }
 }

@@ -56,6 +56,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -605,10 +606,6 @@ TEST_F(LookupConnectionCacheTest, PQTestEntryLifetime) {
 class PointQuerySegmentReuseTest : public testing::TestWithParam<bool> {
 protected:
     void SetUp() override {
-        _saved_disable_row_cache = config::disable_storage_row_cache;
-        _saved_disable_segment_cache = config::disable_segment_cache;
-        config::disable_storage_row_cache = true;
-        config::disable_segment_cache = false;
         auto* env = ExecEnv::GetInstance();
         _saved_cache_manager = env->get_cache_manager();
         _cache_manager.reset(CacheManager::create_global_instance());
@@ -642,8 +639,6 @@ protected:
         _segment_loader.reset();
         env->set_cache_manager(_saved_cache_manager);
         _cache_manager.reset();
-        config::disable_storage_row_cache = _saved_disable_row_cache;
-        config::disable_segment_cache = _saved_disable_segment_cache;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -857,11 +852,14 @@ protected:
     CacheManager* _saved_cache_manager = nullptr;
     RowCache* _saved_row_cache = nullptr;
     SegmentLoader* _saved_segment_loader = nullptr;
-    bool _saved_disable_row_cache = true;
-    bool _saved_disable_segment_cache = false;
 };
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): gtest assertions expand to branches; keep the key/data lifetime checks together.
+DORIS_TEST_SUITE_CONFIG(PointQuerySegmentReuseTest) {
+    config::disable_storage_row_cache = true;
+    config::disable_segment_cache = false;
+}
+
 TEST_P(PointQuerySegmentReuseTest, ReuseAfterKeyLookupAndCacheEviction) {
     ASSERT_EQ(Status::OK(), create_tablet());
     std::vector<std::weak_ptr<segment_v2::Segment>> retained_segments;
@@ -914,7 +912,7 @@ TEST_P(PointQuerySegmentReuseTest, ReuseAfterKeyLookupAndCacheEviction) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): compare cold and cached execution using the same request and expected result.
 TEST_P(PointQuerySegmentReuseTest, LookupUpAndRowCacheHit) {
     ASSERT_EQ(Status::OK(), create_tablet());
-    config::disable_storage_row_cache = false;
+    test::set_config(config::disable_storage_row_cache, false);
     // MySQL text rows: length-prefixed cells, with 0xfb for SQL NULL.
     const std::vector<std::string> expected_rows {"\00230\003300\0043000", "\00210\003100\0041000",
                                                   "\00240\003400\0044000", "\00211\003110\373"};
@@ -999,7 +997,7 @@ TEST_P(PointQuerySegmentReuseTest, PartialRowStoreProjectionKeepsBlockRowsAligne
 
 TEST_P(PointQuerySegmentReuseTest, PartialRowStoreBypassesIncompleteRowCache) {
     ASSERT_EQ(Status::OK(), create_tablet(true));
-    config::disable_storage_row_cache = false;
+    test::set_config(config::disable_storage_row_cache, false);
     for (bool preloaded : {false, true}) {
         PointQueryExecutor executor;
         ASSERT_EQ(Status::OK(), prepare_executor(&executor, {10}, {0, 1, 4}, {0, 1}));

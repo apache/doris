@@ -190,6 +190,14 @@ public class IcebergConnectorTest {
     }
 
     @Test
+    public void declaresNestedVarbinaryTypesCapability() {
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(
+                connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES),
+                "iceberg must declare SUPPORTS_NESTED_VARBINARY_TYPES so CREATE TABLE accepts nested VARBINARY");
+    }
+
+    @Test
     public void declaresColumnAutoAnalyzeAndTopNLazyMaterializeCapabilities() {
         // WHY: legacy IcebergExternalTable is in StatisticsUtil.supportAutoAnalyze's whitelist and is forced to
         // FULL analyze, and IcebergExternalTable.class is in MaterializeProbeVisitor's lazy-top-N supported set.

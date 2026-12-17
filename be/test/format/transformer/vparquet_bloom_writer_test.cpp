@@ -48,6 +48,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "testutil/test_config.h"
 #include "util/timezone_utils.h"
 #include "util/uid_util.h"
 
@@ -65,11 +66,9 @@ protected:
         _old_pool = ExecEnv::GetInstance()->_arrow_memory_pool;
         _pool = std::make_unique<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
         ExecEnv::GetInstance()->_arrow_memory_pool = _pool.get();
-        _old_row_group_size = config::min_row_group_size;
     }
 
     void TearDown() override {
-        config::min_row_group_size = _old_row_group_size;
         ExecEnv::GetInstance()->_arrow_memory_pool = _old_pool;
         EXPECT_EQ(0, _pool->bytes_allocated());
         EXPECT_TRUE(io::global_local_filesystem()->delete_file(_path).ok());
@@ -271,7 +270,6 @@ protected:
 
     arrow::MemoryPool* _old_pool = nullptr;
     std::unique_ptr<arrow::ProxyMemoryPool> _pool;
-    int64_t _old_row_group_size = 0;
     std::string _path;
 };
 
@@ -371,7 +369,8 @@ TEST_P(ParquetBloomWriterTest, MetadataMembershipAndRoundTrip) {
         ASSERT_TRUE(writer.open().ok());
         const int groups = multiple_groups ? 2 : 1;
         const int batches = multiple_groups ? 1 : 4;
-        config::min_row_group_size = multiple_groups ? 0 : std::numeric_limits<int64_t>::max();
+        test::set_config(config::min_row_group_size,
+                         multiple_groups ? 0 : std::numeric_limits<int64_t>::max());
         for (int group = 0; group < groups; ++group) {
             for (int batch = 0; batch < batches; ++batch) {
                 auto block = make_block(group * ROWS + batch * (ROWS / batches), ROWS / batches,

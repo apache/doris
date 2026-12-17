@@ -63,6 +63,7 @@
 #include "service/http_service.h"
 #include "testutil/http_utils.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/md5.h"
 
@@ -142,10 +143,6 @@ protected:
         sigemptyset(&no_op_pipe_action.sa_mask);
         no_op_pipe_action.sa_flags = SA_RESTART;
         ASSERT_EQ(sigaction(SIGPIPE, &no_op_pipe_action, &_original_pipe_action), 0);
-        {
-            std::scoped_lock lock(*config::get_mutable_string_config_lock());
-            _original_ca_paths = config::ca_cert_file_paths;
-        }
         EVP_PKEY* raw_key = nullptr;
         generate_key(&raw_key);
         ASSERT_FALSE(HasFatalFailure());
@@ -299,7 +296,6 @@ protected:
     }
 
     void TearDown() override {
-        set_ca_paths(_original_ca_paths);
         if (!_ca_path.empty()) {
             EXPECT_EQ(unlink(_ca_path.c_str()), 0);
         }
@@ -333,11 +329,6 @@ protected:
         ASSERT_EQ(X509_add_ext(certificate, extension.get(), -1), 1);
     }
 
-    static void set_ca_paths(const std::string& paths) {
-        std::scoped_lock lock(*config::get_mutable_string_config_lock());
-        config::ca_cert_file_paths = paths;
-    }
-
     std::string https_url(const std::string& host = "127.0.0.1") const {
         return "https://" + host + ":" + std::to_string(_port) + "/health";
     }
@@ -351,7 +342,6 @@ protected:
     int _connection_fd = -1;
     std::thread _server_thread;
     std::string _ca_path;
-    std::string _original_ca_paths;
     struct sigaction _original_pipe_action {};
 };
 
@@ -386,7 +376,7 @@ TEST_F(HttpClientTlsTest, tls_sigpipe_drain_consumes_only_pending_signals) {
 }
 
 TEST_F(HttpClientTlsTest, tls_configured_ca_survives_reinit) {
-    set_ca_paths(_ca_path + ".missing;/tmp;" + _ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path + ".missing;/tmp;" + _ca_path);
     HttpClient client;
     for (int request = 0; request < 2; ++request) {
         ASSERT_TRUE(client.init(https_url()).ok());
@@ -400,7 +390,7 @@ TEST_F(HttpClientTlsTest, tls_configured_ca_survives_reinit) {
 }
 
 TEST_F(HttpClientTlsTest, reports_tls_transfer_metrics) {
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     HttpClient client;
     ASSERT_TRUE(client.init(https_url()).ok());
     client.set_timeout_ms(5000);
@@ -429,17 +419,17 @@ TEST_F(HttpClientTlsTest, tls_ca_path_probe_is_cached_and_configuration_invalida
 
 TEST_F(HttpClientTlsTest, tls_ca_configuration_updates_on_reused_client) {
     HttpClient client;
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     ASSERT_TRUE(client.init(https_url()).ok());
     client.set_timeout_ms(5000);
     ASSERT_TRUE(client.execute().ok());
 
-    set_ca_paths(_ca_path + ".missing");
+    test::set_config(config::ca_cert_file_paths, _ca_path + ".missing");
     ASSERT_TRUE(client.init(https_url()).ok());
     client.set_timeout_ms(5000);
     EXPECT_FALSE(client.execute().ok());
 
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     ASSERT_TRUE(client.init(https_url()).ok());
     client.set_timeout_ms(5000);
     EXPECT_TRUE(client.execute().ok());
@@ -461,7 +451,7 @@ TEST_F(HttpClientTlsTest, tls_configured_ca_follows_http_redirect) {
     ASSERT_TRUE(server.register_handler(GET, "/redirect", &handler));
     server.start();
     ASSERT_GT(server.get_real_port(), 0);
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     HttpClient client;
     ASSERT_TRUE(
             client.init("http://127.0.0.1:" + std::to_string(server.get_real_port()) + "/redirect")
@@ -479,7 +469,7 @@ TEST_F(HttpClientTlsTest, tls_configured_ca_follows_http_redirect) {
 
 TEST_F(HttpClientTlsTest, tls_rejects_untrusted_certificate) {
     for (const auto& paths : {std::string(), _ca_path + ".missing"}) {
-        set_ca_paths(paths);
+        test::set_config(config::ca_cert_file_paths, paths);
         HttpClient client;
         ASSERT_TRUE(client.init(https_url()).ok());
         client.set_timeout_ms(5000);
@@ -491,7 +481,7 @@ TEST_F(HttpClientTlsTest, tls_rejects_untrusted_certificate) {
 }
 
 TEST_F(HttpClientTlsTest, tls_rejects_hostname_mismatch) {
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     HttpClient client;
     ASSERT_TRUE(client.init(https_url("localhost")).ok());
     client.set_timeout_ms(5000);
@@ -936,15 +926,12 @@ TEST_F(HttpClientTest, escape_url) {
 
 TEST_F(HttpClientTest, enable_http_auth) {
     std::string origin_hostname = hostname;
-    Defer defer {[&origin_hostname]() {
-        hostname = origin_hostname;
-        config::enable_all_http_auth = false;
-    }};
+    Defer defer {[&origin_hostname]() { hostname = origin_hostname; }};
 
-    hostname = doris::global_test_http_host;
+    hostname = test_http_server_url();
 
     {
-        config::enable_all_http_auth = false;
+        test::set_config(config::enable_all_http_auth, false);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -958,7 +945,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -974,7 +961,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -989,7 +976,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -1006,7 +993,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = false;
+        test::set_config(config::enable_all_http_auth, false);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -1020,7 +1007,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -1035,7 +1022,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
         EXPECT_TRUE(st.msg().find("The requested URL returned error") != std::string::npos);
     }
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -1050,7 +1037,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -1068,7 +1055,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
 
     // valid token
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -1083,7 +1070,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
 
     // invalid token
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -1097,7 +1084,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/glog/adjust";
         HttpClient client;
         auto st = client.init(url);
@@ -1126,7 +1113,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
         std::cout << "endpint = " << endpoint << "\n";
 
         {
-            config::enable_all_http_auth = true;
+            test::set_config(config::enable_all_http_auth, true);
             std::string url = hostname + endpoint;
             HttpClient client;
             auto st = client.init(url);
@@ -1142,7 +1129,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
         }
 
         {
-            config::enable_all_http_auth = true;
+            test::set_config(config::enable_all_http_auth, true);
             std::string url = hostname + endpoint;
             HttpClient client;
             auto st = client.init(url);

@@ -394,12 +394,10 @@ VExpr::VExpr(const TExprNode& node)
 
 VExpr::VExpr(const VExpr& vexpr) = default;
 
-VExpr::VExpr(DataTypePtr type, bool is_slotref)
-        : _opcode(TExprOpcode::INVALID_OPCODE), _data_type(std::move(type)) {
-    if (is_slotref) {
-        _node_type = TExprNodeType::SLOT_REF;
-    }
-}
+VExpr::VExpr(DataTypePtr type, TExprNodeType::type node_type)
+        : _node_type(node_type),
+          _opcode(TExprOpcode::INVALID_OPCODE),
+          _data_type(std::move(type)) {}
 
 TExprNode VExpr::clone_texpr_node() const {
     TExprNode node;

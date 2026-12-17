@@ -23,6 +23,7 @@ import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.Pair;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.PluginMetadataTableFunction;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
 import org.apache.doris.datasource.VariantWritePlanValidator;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteValidator;
@@ -41,6 +42,7 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.LogicalPlanBuilder;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.AppliedAwareRule.AppliedAwareRuleCondition;
@@ -60,6 +62,7 @@ import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
@@ -1999,17 +2002,47 @@ public class BindExpression implements AnalysisRuleFactory {
         LogicalTVFRelation relation = new LogicalTVFRelation(
                 unboundTVFRelation.getRelationId(), search, ImmutableList.of());
         // Each range of the scan returns its own best top_k + offset candidates. This TopN keeps the best of all
-        // of them. PushDownWhereThroughSearchTopN moves the WHERE written on the function below it, so that the
-        // WHERE filters the candidates as a scan residual, after the connector's search and before the merge.
+        // of them. The connector's WHERE policy determines whether PushDownWhereThroughSearchTopN moves the
+        // function's outer WHERE below this merge to filter candidates or keeps it above the merged results.
         ExternalSearchTableValuedFunction function = search.getSearchFunction();
+        Plan input = relation;
+        LogicalFilter<Plan> postfilter = null;
+        if (function.getEngineFilter().isPresent()) {
+            ConnectorSearchFilter filter = function.getEngineFilter().get();
+            Expression parsedFilter = new NereidsParser().parseExpression(filter.getExpression());
+            if (parsedFilter.anyMatch(expression -> expression instanceof SubqueryExpr
+                    || expression instanceof WindowExpression)) {
+                throw new AnalysisException(functionName + " filter requires scalar predicates over search columns");
+            }
+            Expression predicate = buildSimpleExprAnalyzer(relation, ctx.cascadesContext,
+                    ImmutableList.of(relation)).analyze(parsedFilter);
+            if (predicate.anyMatch(expression -> expression instanceof SubqueryExpr
+                    || expression instanceof AggregateFunction || expression instanceof WindowExpression)) {
+                throw new AnalysisException(functionName + " filter requires scalar predicates over search columns");
+            }
+            LogicalFilter<Plan> filtered = new LogicalFilter<>(
+                    ImmutableSet.copyOf(ExpressionUtils.extractConjunction(predicate)), relation);
+            if (filter.getPlacement() == ConnectorSearchFilter.Placement.BEFORE_SEARCH) {
+                ExternalSearchTableValuedFunction.BoundFilter boundFilter =
+                        function.bindFilter(filtered, ctx.cascadesContext);
+                search = search.withSearchFunction(boundFilter.function());
+                relation = relation.withBoundSearch(search, boundFilter.predicates());
+                filtered = filtered.withConjunctsAndChild(filtered.getConjuncts(), relation);
+                input = filtered;
+            } else {
+                postfilter = filtered;
+            }
+        }
         Slot result = relation.getOutput().stream()
                 .filter(slot -> slot.getName().equalsIgnoreCase(function.getResultColumn()))
                 .findFirst()
                 .orElseThrow(() -> new IllegalStateException(functionName + "() output is missing '"
                         + function.getResultColumn() + "'"));
-        return new LogicalTopN<>(
+        Plan merge = new LogicalTopN<>(
                 ImmutableList.of(new OrderKey(result, function.getFunction().isResultAscending(), false)),
-                function.getTopK(), function.getOffset(), relation);
+                function.getTopK(), function.getOffset(), input);
+        // The scan-provider vector path applies its postfilter after the global candidate merge.
+        return postfilter == null ? merge : postfilter.withChildren(merge);
     }
 
     private void checkIfOutputAliasNameDuplicatedForGroupBy(Collection<Expression> expressions,

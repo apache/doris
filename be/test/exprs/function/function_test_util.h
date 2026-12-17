@@ -20,23 +20,18 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
-#include <mysql/mysql.h>
 
-#include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <memory>
-#include <optional>
 #include <string>
-#include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
-#include "core/block/block.h"
+#include "common/status.h"
 #include "core/column/column.h"
-#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
-#include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_bitmap.h"
@@ -44,11 +39,9 @@
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_date_time.h"
 #include "core/data_type/data_type_decimal.h"
-#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_hll.h"
 #include "core/data_type/data_type_ipv4.h"
 #include "core/data_type/data_type_ipv6.h"
-#include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -60,9 +53,6 @@
 #include "core/types.h"
 #include "core/value/bitmap_value.h"
 #include "core/value/hll.h"
-#include "exprs/function/simple_function_factory.h"
-#include "exprs/function_context.h"
-#include "storage/olap_common.h"
 #include "testutil/any_type.h"
 #include "testutil/function_utils.h"
 #include "testutil/test_util.h"
@@ -253,91 +243,20 @@ void check_vec_table_function(TableFunction* fn, const InputTypeSet& input_types
                               const InputDataSet& input_set, const InputTypeSet& output_types,
                               const InputDataSet& output_set, bool test_get_value_func = false);
 
-template <typename ReturnType>
-DataTypePtr get_return_type_descriptor(int scale, int precision) {
-    if constexpr (std::is_same_v<ReturnType, DataTypeUInt8>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_BOOLEAN,
-                                                            false);
-    } else if constexpr (std::is_same_v<ReturnType, DataTypeInt8>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_TINYINT,
-                                                            false);
-    } else if constexpr (std::is_same_v<ReturnType, DataTypeInt32>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_INT, false);
-    } else if constexpr (std::is_same_v<ReturnType, DataTypeInt64>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_BIGINT,
-                                                            false);
-    } else if constexpr (std::is_same_v<ReturnType, DataTypeFloat64>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DOUBLE,
-                                                            false);
-    } else if constexpr (std::is_same_v<ReturnType, DataTypeTimeV2>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_TIMEV2,
-                                                            false, precision, scale);
-    } else if constexpr (std::is_same_v<ReturnType, DataTypeDateTime>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DATETIME,
-                                                            false);
-    } else if (std::is_same_v<ReturnType, DataTypeDateV2>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DATEV2,
-                                                            false);
-    } else if (std::is_same_v<ReturnType, DataTypeDateTimeV2>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DATETIMEV2,
-                                                            false, precision, scale);
-    } else if (std::is_same_v<ReturnType, DataTypeTimeStampNs>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_TIMESTAMP_NS,
-                                                            false);
-    } else if (std::is_same_v<ReturnType, DataTypeDecimalV2>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMALV2,
-                                                            false, precision, scale);
-    } else if (std::is_same_v<ReturnType, DataTypeDecimal32>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL32,
-                                                            false, precision, scale);
-    } else if (std::is_same_v<ReturnType, DataTypeDecimal64>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL64,
-                                                            false, precision, scale);
-    } else if (std::is_same_v<ReturnType, DataTypeDecimal128>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL128I,
-                                                            false, precision, scale);
-    } else if (std::is_same_v<ReturnType, DataTypeDecimal256>) {
-        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL256,
-                                                            false, precision, scale);
-    } else {
-        return std::make_shared<DataTypeNothing>();
-    }
-}
-
-inline std::string debug_hex_string(const std::string& str) {
-    return ut_type::VARBINARY(str).dump_hex();
-}
-
-// Whether the Float64 result in `row` is at most `max_ulps` representable values away from the
-// expected one. Null or NaN on either side never matches here (compare_at() decides those).
-inline bool float64_within_ulps(const IColumn& actual, const IColumn& expected, size_t row,
-                                int max_ulps) {
-    auto value_at = [row](const IColumn& column) -> std::optional<double> {
-        if (const auto* nullable = check_and_get_column<ColumnNullable>(&column)) {
-            if (nullable->is_null_at(row)) {
-                return std::nullopt;
-            }
-            return assert_cast<const ColumnFloat64&>(nullable->get_nested_column())
-                    .get_element(row);
-        }
-        return assert_cast<const ColumnFloat64&>(column).get_element(row);
-    };
-    const auto actual_value = value_at(actual);
-    const auto expected_value = value_at(expected);
-    if (!actual_value || !expected_value || std::isnan(*actual_value) ||
-        std::isnan(*expected_value)) {
-        return false;
-    }
-    double value = *expected_value;
-    for (int step = 0; step < max_ulps && value != *actual_value; ++step) {
-        value = std::nextafter(value, *actual_value);
-    }
-    return value == *actual_value;
-}
-
 struct Consted {
     PrimitiveType tp;
 };
+
+namespace function_test_detail {
+
+Status check_function_impl(const std::string& func_name, const InputTypeSet& input_types,
+                           const DataSet& data_set, const std::type_info& result_cpp_type,
+                           DataTypePtr (*make_result_type)(int scale, int precision),
+                           int result_scale, int result_precision, bool expect_execute_fail,
+                           bool expect_result_ne, bool is_strict_mode,
+                           bool datetime_is_string_format, int max_ulps);
+
+} // namespace function_test_detail
 
 /**
  * Null values are represented by Null()
@@ -356,182 +275,30 @@ struct Consted {
     For Decimal output, you need sepecific output's scale and precision:
         check_function<DataTypeDecimal<Decimal64>, true>(func_name, input_types, data_set, 6, 9);
 */
-// NOLINTBEGIN(readability-function-size)
-// NOLINTBEGIN(readability-function-cognitive-complexity)
 template <typename ResultType, bool ResultNullable = false, bool datetime_is_string_format = true>
 Status check_function(const std::string& func_name, const InputTypeSet& input_types,
                       const DataSet& data_set, int result_scale = -1, int result_precision = -1,
                       bool expect_execute_fail = false, bool expect_result_ne = false,
                       bool is_strict_mode = false, int max_ulps = 0) {
-    TestCaseInfo::arg_size = static_cast<int>(input_types.size());
-    TestCaseInfo::func_call_index++;
-    // 1.0 create data type
-    ut_type::UTDataTypeDescs descs;
-    // desc get type's precision and scale here. FIXME: replace by DataTypePtr inputs directly.
-    EXPECT_TRUE(parse_ut_data_type(input_types, descs));
-
-    // 1.1 insert data and create block
-    auto row_size = data_set.size();
-    Block block;
-    for (size_t i = 0; i < descs.size(); ++i) {
-        auto& desc = descs[i];
-        auto column = desc.data_type->create_column();
-        column->reserve(row_size);
-
-        // for function cast, the second column is const but there's many rows in block. so we only insert one row
-        // for the second column.
-        for (int j = 0; j < ((func_name == "CAST" && i == 1) ? 1 : row_size); j++) {
-            // null dealed in insert_cell
-            EXPECT_TRUE(insert_cell(column, desc.data_type, data_set[j].first[i],
-                                    datetime_is_string_format));
-        }
-
-        if (desc.is_const) {
-            column = ColumnConst::create(std::move(column), row_size);
-        }
-        block.insert({std::move(column), desc.data_type, desc.col_name});
-    }
-
-    // 1.2 prepare args for function call
-    ColumnNumbers arguments;
-    std::vector<DataTypePtr> arg_types;
-    std::vector<std::shared_ptr<ConstantExprResult>> constant_col_ptrs;
-    std::vector<std::shared_ptr<ConstantExprResult>> constant_cols;
-    for (size_t i = 0; i < descs.size(); ++i) {
-        auto& desc = descs[i];
-        arguments.push_back(static_cast<unsigned int>(i));
-        arg_types.push_back(desc.data_type);
-        if (desc.is_const) {
-            constant_col_ptrs.push_back(
-                    std::make_shared<ConstantExprResult>(block.get_by_position(i).column));
-            constant_cols.push_back(constant_col_ptrs.back());
+    auto make_result_type = [](int scale, int precision) -> DataTypePtr {
+        DataTypePtr type;
+        if constexpr (IsDataTypeDecimal<ResultType>) {
+            type = std::make_shared<ResultType>(precision, scale);
+        } else if constexpr (IsDataTypeDateTimeV2<ResultType> || IsTimeV2Type<ResultType>) {
+            type = std::make_shared<ResultType>(scale == -1 ? 0 : static_cast<UInt32>(scale));
         } else {
-            constant_cols.push_back(nullptr);
+            type = std::make_shared<ResultType>();
         }
-    }
-
-    // 2. execute function
-    auto return_type = [&]() {
-        if constexpr (IsDataTypeDecimal<ResultType>) { // decimal
-            return ResultNullable ? make_nullable(std::make_shared<ResultType>(result_precision,
-                                                                               result_scale))
-                                  : std::make_shared<ResultType>(result_precision, result_scale);
-        } else if constexpr (IsDataTypeDateTimeV2<ResultType> ||
-                             IsTimeV2Type<ResultType>) { // datetimev2 or timev2
-            UInt32 real_scale = 0;
-            if (result_scale != -1) {
-                real_scale = static_cast<UInt32>(result_scale);
-            }
-            return ResultNullable ? make_nullable(std::make_shared<ResultType>(real_scale))
-                                  : std::make_shared<ResultType>(real_scale);
-        } else {
-            return ResultNullable ? make_nullable(std::make_shared<ResultType>())
-                                  : std::make_shared<ResultType>();
+        if constexpr (ResultNullable) {
+            return make_nullable(type);
         }
-    }();
-    FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
-            func_name, block.get_columns_with_type_and_name(), return_type);
-    assert(func.get() != nullptr);
-
-    // this may be useless now. for some type like array, it's wrong. TODO: need more details explainations
-    auto fn_ctx_return = get_return_type_descriptor<ResultType>(std::max(0, result_scale),
-                                                                std::max(0, result_precision));
-
-    FunctionUtils fn_utils(fn_ctx_return, arg_types, is_strict_mode);
-    auto* fn_ctx = fn_utils.get_fn_ctx();
-    fn_ctx->set_constant_cols(constant_cols);
-    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
-    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
-
-    block.insert({nullptr, return_type, "result"});
-
-    auto result = block.columns() - 1;
-    auto st = func->execute(fn_ctx, block, arguments, result, row_size);
-    if (expect_execute_fail) {
-        EXPECT_NE(Status::OK(), st);
-        return st;
-    } else {
-        EXPECT_EQ(Status::OK(), st);
-        // avoid subsequent visit
-        if (st != Status::OK()) {
-            return st;
-        }
-    }
-
-    static_cast<void>(func->close(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
-    static_cast<void>(func->close(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
-
-    // 3.0. create expected result column in block
-    DataTypePtr result_type_ptr;
-    if constexpr (IsDataTypeDecimal<ResultType>) { // decimal
-        result_type_ptr = ResultNullable
-                                  ? make_nullable(std::make_shared<ResultType>(result_precision,
-                                                                               result_scale))
-                                  : std::make_shared<ResultType>(result_precision, result_scale);
-    } else if constexpr (IsDataTypeDateTimeV2<ResultType> ||
-                         IsTimeV2Type<ResultType>) { // datetimev2
-        UInt32 real_scale = 0;
-        if (result_scale != -1) {
-            real_scale = static_cast<UInt32>(result_scale);
-        }
-        result_type_ptr = ResultNullable ? make_nullable(std::make_shared<ResultType>(real_scale))
-                                         : std::make_shared<ResultType>(real_scale);
-    } else {
-        result_type_ptr = ResultNullable ? make_nullable(std::make_shared<ResultType>())
-                                         : std::make_shared<ResultType>();
-    }
-    MutableColumnPtr expected_col_ptr = result_type_ptr->create_column();
-    for (int i = 0; i < row_size; i++) {
-        EXPECT_TRUE(insert_cell(expected_col_ptr, result_type_ptr, data_set[i].second,
-                                datetime_is_string_format));
-    }
-
-    // 3.1. check the result of function
-    ColumnPtr column = block.get_columns()[result];
-    EXPECT_TRUE(column);
-    if (const auto* column_str = check_and_get_column<ColumnString>(column.get());
-        column_str && !expect_result_ne) {
-        column_str->sanity_check();
-    }
-
-    for (int i = 0; i < row_size; ++i) {
-        TestCaseInfo::error_line_number = i; // for failure report
-
-        if (expect_result_ne) {
-            EXPECT_NE(0, column->compare_at(i, i, *expected_col_ptr, 1))
-                    << ", function result: "
-                    << block.get_data_types()[result]->to_string(*column, i)
-                    << ", expected result: " << result_type_ptr->to_string(*expected_col_ptr, i);
-        } else {
-            auto comp_res = column->compare_at(i, i, *expected_col_ptr, 1);
-            if constexpr (std::is_same_v<ResultType, DataTypeFloat64>) {
-                if (comp_res != 0 && max_ulps > 0 &&
-                    float64_within_ulps(*column, *expected_col_ptr, i, max_ulps)) {
-                    comp_res = 0;
-                }
-            }
-            if (std::is_same_v<ResultType, DataTypeVarbinary>) {
-                EXPECT_EQ(0, comp_res)
-                        << ", function " << func_name << ". input row:\n"
-                        << block.dump_data(i, 1) << "result: "
-                        << debug_hex_string(block.get_data_types()[result]->to_string(*column, i))
-                        << ", expected result: "
-                        << debug_hex_string(result_type_ptr->to_string(*expected_col_ptr, i));
-            } else {
-                EXPECT_EQ(0, comp_res)
-                        << ", function " << func_name << ". input row:\n"
-                        << block.dump_data(i, 1)
-                        << "result: " << block.get_data_types()[result]->to_string(*column, i)
-                        << ", expected result: "
-                        << result_type_ptr->to_string(*expected_col_ptr, i);
-            }
-        }
-    }
-
-    return Status::OK();
+        return type;
+    };
+    return function_test_detail::check_function_impl(
+            func_name, input_types, data_set, typeid(ResultType), make_result_type, result_scale,
+            result_precision, expect_execute_fail, expect_result_ne, is_strict_mode,
+            datetime_is_string_format, max_ulps);
 }
-// NOLINTEND(readability-function-cognitive-complexity)
-// NOLINTEND(readability-function-size)
 
 // Each parameter may be decorated with 'const', but each invocation of 'check_function' can only handle one state of the parameters.
 // If there are 'n' parameters, it would require manually calling 'check_function' 2^n times, whereas through this function, only one

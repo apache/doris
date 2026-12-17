@@ -29,6 +29,7 @@
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 #include "util/debug_points.h"
 
@@ -40,8 +41,6 @@ protected:
 
     void SetUp() override {
         // Enable debug points for testing
-        _original_enable_debug_points = config::enable_debug_points;
-        config::enable_debug_points = true;
 
         _tmp_dir = scoped_temp_dir_.path() / "doris_fs_directory_test";
         std::filesystem::remove_all(_tmp_dir);
@@ -54,14 +53,16 @@ protected:
     void TearDown() override {
         _directory.reset();
         std::filesystem::remove_all(_tmp_dir);
-        config::enable_debug_points = _original_enable_debug_points;
     }
 
     std::filesystem::path _tmp_dir;
     io::FileSystemSPtr _fs;
     std::unique_ptr<DorisFSDirectory> _directory;
-    bool _original_enable_debug_points;
 };
+
+DORIS_TEST_SUITE_CONFIG(DorisFSDirectoryTest) {
+    config::enable_debug_points = true;
+}
 
 // Test 1: LOG_AND_THROW_IF_ERROR macro error handling in list()
 TEST_F(DorisFSDirectoryTest, ListErrorHandling) {
@@ -430,21 +431,18 @@ TEST_F(DorisFSDirectoryTest, DorisFSDirectoryFactoryGetDirectoryWithNullFile) {
 
 // Test 26: DorisFSDirectoryFactory getDirectory exists error
 TEST_F(DorisFSDirectoryTest, DorisFSDirectoryFactoryGetDirectoryExistsError) {
-    bool original_inverted_index_ram_dir_enable = config::inverted_index_ram_dir_enable;
-    config::inverted_index_ram_dir_enable = false;
+    test::set_config(config::inverted_index_ram_dir_enable, false);
     DebugPoints::instance()->add("DorisFSDirectoryFactory::getDirectory_exists_status_is_not_ok");
 
     EXPECT_THROW(DorisFSDirectoryFactory::getDirectory(_fs, "test_path", false), CLuceneError);
 
     DebugPoints::instance()->remove(
             "DorisFSDirectoryFactory::getDirectory_exists_status_is_not_ok");
-    config::inverted_index_ram_dir_enable = original_inverted_index_ram_dir_enable;
 }
 
 // Test 27: DorisFSDirectoryFactory getDirectory create directory error
 TEST_F(DorisFSDirectoryTest, DorisFSDirectoryFactoryGetDirectoryCreateDirectoryError) {
-    bool original_inverted_index_ram_dir_enable = config::inverted_index_ram_dir_enable;
-    config::inverted_index_ram_dir_enable = false;
+    test::set_config(config::inverted_index_ram_dir_enable, false);
     DebugPoints::instance()->add(
             "DorisFSDirectoryFactory::getDirectory_create_directory_status_is_not_ok");
 
@@ -454,7 +452,6 @@ TEST_F(DorisFSDirectoryTest, DorisFSDirectoryFactoryGetDirectoryCreateDirectoryE
 
     DebugPoints::instance()->remove(
             "DorisFSDirectoryFactory::getDirectory_create_directory_status_is_not_ok");
-    config::inverted_index_ram_dir_enable = original_inverted_index_ram_dir_enable;
 }
 
 // Test 28: Buffer size setting in FSIndexInput::open (U+8986 U+76D6 U+7B2C 92-93U+884C)

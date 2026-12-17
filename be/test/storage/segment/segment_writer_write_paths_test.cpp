@@ -54,6 +54,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/transform/block_transform.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2 {
 
@@ -296,11 +297,9 @@ public:
         auto st = fs->delete_directory(kSegmentDir);
         ASSERT_TRUE(st.ok() || st.is<ErrorCode::NOT_FOUND>()) << st;
         ASSERT_TRUE(fs->create_directory(kSegmentDir).ok());
-        _saved_primary_key_data_page_size = config::primary_key_data_page_size;
     }
 
     void TearDown() override {
-        config::primary_key_data_page_size = _saved_primary_key_data_page_size;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kSegmentDir).ok());
     }
 
@@ -308,7 +307,7 @@ protected:
     // Makes the primary key index fill several data pages at kNumRows, so the
     // tests cover a segment whose index really is written page by page.
     static void shrink_primary_key_index_pages() {
-        config::primary_key_data_page_size = kPrimaryKeyDataPageSize;
+        test::set_config(config::primary_key_data_page_size, kPrimaryKeyDataPageSize);
     }
 
     struct WrittenSegment {
@@ -528,7 +527,6 @@ protected:
     }
 
 private:
-    int32_t _saved_primary_key_data_page_size = 0;
 };
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DupKeysColumnGroupsMatchWholeSchema) {
