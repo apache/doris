@@ -137,11 +137,12 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
                             + Util.getTempTableDisplayName(targetTableIf.getName()));
         }
 
+        StatementContext statementContext = ctx.getStatementContext();
+        boolean prepareConnectorRewrite = statementContext.getRewriteSourceFilePaths() != null
+                && targetTableIf instanceof PluginDrivenMvccExternalTable;
         BuildResult buildResult;
         try {
-            StatementContext statementContext = ctx.getStatementContext();
-            if (statementContext.getRewriteSourceFilePaths() != null
-                    && targetTableIf instanceof PluginDrivenMvccExternalTable) {
+            if (prepareConnectorRewrite) {
                 PluginDrivenMvccExternalTable rewriteTable = (PluginDrivenMvccExternalTable) targetTableIf;
                 PluginDrivenMvccSnapshot readSnapshot = (PluginDrivenMvccSnapshot) statementContext
                         .getSnapshot(rewriteTable, Optional.empty(), Optional.empty())
@@ -158,6 +159,10 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
             }
             buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
         } catch (Throwable e) {
+            if (prepareConnectorRewrite) {
+                // Early worker planning can exit before scan cleanup has been registered.
+                statementContext.closeConnectorStatementScope();
+            }
             Throwables.throwIfInstanceOf(e, RuntimeException.class);
             throw new IllegalStateException(e.getMessage(), e);
         }

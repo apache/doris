@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands.execute;
 
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -27,13 +28,18 @@ import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.scheduler.exception.JobException;
@@ -41,9 +47,11 @@ import org.apache.doris.scheduler.exception.JobException;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -94,6 +102,62 @@ public class ConnectorRewriteGroupTaskTest {
             }
             Mockito.verify((MvccTable) table, Mockito.never()).loadSnapshot(Mockito.any(), Mockito.any());
             Mockito.verify(metadata, Mockito.times(2)).applySnapshot(session, input, identity);
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void cancellationDuringRewriteProjectionClosesTheWorkerScope() {
+        PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        Mockito.when(table.getDbName()).thenReturn("db");
+        Mockito.when(table.getName()).thenReturn("events");
+        Mockito.doReturn(catalog).when(table).getCatalog();
+        Mockito.when(database.getFullName()).thenReturn("db");
+        Mockito.when(database.getCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getName()).thenReturn("catalog");
+        List<String> name = List.of("catalog", "db", "events");
+        ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
+        PluginDrivenMvccSnapshot snapshot = PluginDrivenMvccSnapshot.deferred(identity);
+        ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
+        ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
+                Mockito.mock(ConnectorTransaction.class), table, new ConnectContext(), Optional.of(snapshot), null);
+
+        AtomicBoolean released = new AtomicBoolean(false);
+        Mockito.when(table.loadRewriteGroupSnapshot(snapshot)).thenAnswer(invocation -> {
+            ConnectContext.get().getStatementContext().getOrCreateConnectorStatementScope().computeIfAbsent(
+                    "rewrite-test:borrowed-table", () -> (AutoCloseable) () -> released.set(true));
+            task.cancel();
+            return snapshot;
+        });
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(internalCatalog.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
+        Mockito.when(env.getInternalCatalog()).thenReturn(internalCatalog);
+        AccessControllerManager privileges = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(env.getAccessManager()).thenReturn(privileges);
+        Mockito.when(privileges.checkTblPriv(Mockito.any(ConnectContext.class),
+                Mockito.eq("catalog"), Mockito.eq("db"), Mockito.eq("events"), Mockito.eq(PrivPredicate.LOAD)))
+                .thenReturn(true);
+
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
+                MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            relations.when(() -> RelationUtil.getQualifierName(Mockito.any(ConnectContext.class), Mockito.eq(name)))
+                    .thenReturn(name);
+            relations.when(() -> RelationUtil.getTable(name, env, Optional.empty())).thenReturn(table);
+
+            JobException failure = Assertions.assertThrows(JobException.class, task::execute);
+            Assertions.assertTrue(failure.getMessage().contains("Rewrite is cancelled"), failure::getMessage);
+            Assertions.assertTrue(released.get(), "early cancellation must release the acquired table");
         } finally {
             if (previous == null) {
                 ConnectContext.remove();
