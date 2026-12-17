@@ -102,8 +102,7 @@ Status GroupJoinBuildSinkLocalState::close(RuntimeState* state, Status exec_stat
         return Status::OK();
     }
     if (_filter_helper) {
-        if (!_terminated && !state->is_cancelled() && exec_status.ok() && _filter_size_sent &&
-            _shared_state->build_block.rows() > 1) {
+        if (!_terminated && !state->is_cancelled() && exec_status.ok() && _filter_size_sent) {
             // Decoupled RF expressions may append columns: never mutate the published build Block.
             Block filter_block = _shared_state->build_block;
             std::map<int, std::shared_ptr<RuntimeFilterWrapper>> unused_shared_filters;
@@ -243,7 +242,9 @@ Status GroupJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* block,
         auto* shared = local._shared_state;
         shared->build_block = local._build_rows.to_block();
         RETURN_IF_ERROR(_build_hash_table(state, local));
-        if (local._filter_helper && shared->build_block.rows() > 1) {
+        // A sentinel-only partition must publish an empty filter. Skipping it disables
+        // the merged filter for all partitions.
+        if (local._filter_helper) {
             RETURN_IF_ERROR(local._filter_helper->send_filter_size(
                     state, shared->build_block.rows() - 1, local._finish_dependency));
             local._filter_size_sent = true;
