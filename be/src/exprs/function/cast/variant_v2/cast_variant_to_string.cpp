@@ -166,10 +166,16 @@ Status cast_typed_variant_to_string(FunctionContext* context, const ColumnVarian
     const auto& typed = assert_cast<const ColumnNullable&>(source.typed_column());
     const PrimitiveType source_primitive = source.typed_type()->get_primitive_type();
     const NullMap& inner_nulls = typed.get_null_map_data();
-    if (is_string_type(source_primitive) && !typed.has_null()) {
-        // The physical payload already has the requested representation. An inner null is a
-        // Variant null and must still stringify as literal "null".
-        return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
+    if (is_string_type(source_primitive)) {
+        // A nullable scalar wrapped as Variant carries the same nulls in both layers.
+        // Only a visible inner null needs to be rendered as the literal "null".
+        if (std::ranges::equal(inner_nulls, forced_nulls)) {
+            *output = typed.get_ptr();
+            return Status::OK();
+        }
+        if (!typed.has_null()) {
+            return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
+        }
     }
 
     const DataTypePtr string_type = std::make_shared<DataTypeString>();

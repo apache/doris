@@ -707,6 +707,17 @@ void ColumnVariantV2::validate_typed_rows() const {
     case TYPE_IPV4:
     case TYPE_IPV6:
         return;
+    case TYPE_CHAR:
+    case TYPE_VARCHAR:
+    case TYPE_STRING: {
+        // ColumnString has 32-bit offsets. ASCII is valid UTF-8 at every row boundary,
+        // so a single scan suffices. Other bytes require the per-row checks below.
+        const auto& nullable = assert_cast<const ColumnNullable&>(*_typed);
+        if (assert_cast<const ColumnString&>(nullable.get_nested_column()).is_ascii()) {
+            return;
+        }
+        break;
+    }
     default:
         break;
     }
