@@ -1,0 +1,94 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+import com.amazonaws.auth.AWSStaticCredentialsProvider
+import com.amazonaws.auth.BasicAWSCredentials
+import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
+import com.amazonaws.services.s3.AmazonS3ClientBuilder
+
+suite("test_variant_decimal_widths", "p0,external,iceberg,external_docker,external_docker_iceberg,nonConcurrent") {
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest"))) {
+        return
+    }
+    // Use the Iceberg test MinIO instance. Native Parquet VARIANT encodes n as
+    // DECIMAL4(-123,2), DECIMAL8(12345678901,4), DECIMAL16(-123456789012345678901,6).
+    // The second path r has the same values in reverse order.
+    def conf = context.config.otherConfigs
+    def endpoint = "http://${conf.get('externalEnvIp')}:${conf.get('iceberg_minio_port')}"
+    def key = "doris-regression/iceberg-variant/variant_decimal_widths.parquet"
+    def client = AmazonS3ClientBuilder.standard()
+            .withEndpointConfiguration(new EndpointConfiguration(endpoint, "us-east-1"))
+            .withPathStyleAccessEnabled(true)
+            .withCredentials(new AWSStaticCredentialsProvider(new BasicAWSCredentials("admin", "password")))
+            .build()
+    try {
+        client.putObject("warehouse", key, new File(context.dataPath, "variant_decimal_widths.parquet"))
+    } finally {
+        client.shutdown()
+    }
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
+    sql "DROP TABLE IF EXISTS test_variant_decimal_widths"
+    sql """
+        CREATE TABLE test_variant_decimal_widths (
+            id BIGINT,
+            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "8",
+                                 "variant_enable_doc_mode" = "false",
+                                 "variant_doc_materialization_min_rows" = "0")>,
+            INDEX idx_v(v) USING INVERTED
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",
+                    "variant_escape_dots_in_keys" = "true")
+    """
+    def loadRow = { id ->
+        sql """
+            INSERT INTO test_variant_decimal_widths
+            SELECT id, v FROM s3("uri"="${endpoint}/warehouse/${key}", "s3.endpoint"="${endpoint}",
+                "s3.region"="us-east-1", "s3.access_key"="admin", "s3.secret_key"="password",
+                "use_path_style"="true", "format"="parquet") WHERE id = ${id}
+        """
+    }
+    // Compare exact values as strings because the regression framework compares decimals as doubles.
+    def values = """
+        SELECT id, variant_type(v['n']), cast(cast(v['n'] AS DECIMAL(21,6)) AS STRING),
+               variant_type(v['r']), cast(cast(v['r'] AS DECIMAL(21,6)) AS STRING)
+        FROM test_variant_decimal_widths ORDER BY id
+    """
+    def indexed = """
+        SELECT id FROM test_variant_decimal_widths
+        WHERE v IS NOT NULL AND SEARCH('v.n:*') AND SEARCH('v.r:*') ORDER BY id
+    """
+    def equality = """
+        SELECT id FROM test_variant_decimal_widths
+        WHERE cast(v['n'] AS DECIMAL(21,6)) = 1234567.8901 ORDER BY id
+    """
+    loadRow(1)
+    loadRow(2)
+    sql "INSERT INTO test_variant_decimal_widths VALUES (4, NULL)"
+    qt_before values
+    qt_index_before indexed
+    qt_equality_before equality
+    trigger_and_wait_compaction("test_variant_decimal_widths", "full")
+    qt_after values
+    qt_index_after indexed
+    qt_equality_after equality
+    loadRow(3)
+    trigger_and_wait_compaction("test_variant_decimal_widths", "full")
+    qt_repeat values
+    qt_index_repeat indexed
+    qt_equality_repeat equality
+}
