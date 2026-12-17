@@ -20,6 +20,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -28,6 +29,7 @@
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "cpp/sync_point.h"
+#include "runtime/thread_context.h"
 #include "storage/index/indexed_column_reader.h"
 #include "util/faststring.h"
 #include "util/json/path_in_data.h"
@@ -159,7 +161,12 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
 
     // Bound temporary memory without splitting a single oversized protobuf.
     constexpr uint64_t max_batch_bytes = 1 << 20;
-    faststring buf;
+    std::optional<faststring> batch_buffer;
+    auto release_batch_buffer = [&] {
+        batch_buffer.reset();
+        // Publish batched releases before the next allocation checks the query limit.
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    };
     for (uint32_t col_id = first; col_id < end;) {
         uint32_t next = col_id;
         uint64_t bytes = 0;
@@ -171,14 +178,24 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             bytes += entry.length();
             ++next;
         }
-        RETURN_IF_CATCH_EXCEPTION(RETURN_IF_ERROR(ExternalColMetaUtil::read_meta_range(
-                _file_reader, _meta_ptrs, col_id, pos, bytes, &buf, stats, source_io_ctx)));
+        const bool oversized = bytes > max_batch_bytes;
+        if (batch_buffer && (oversized || batch_buffer->capacity() < bytes)) {
+            release_batch_buffer();
+        }
+        if (!batch_buffer) {
+            // Let read_meta_range validate an oversized entry before allocating for it.
+            const size_t capacity = oversized ? 0 : static_cast<size_t>(bytes);
+            RETURN_IF_CATCH_EXCEPTION(batch_buffer.emplace(capacity));
+        }
+        RETURN_IF_CATCH_EXCEPTION(RETURN_IF_ERROR(
+                ExternalColMetaUtil::read_meta_range(_file_reader, _meta_ptrs, col_id, pos, bytes,
+                                                     &*batch_buffer, stats, source_io_ctx)));
         pos += bytes;
         size_t offset = 0;
         for (; col_id < next; ++col_id) {
             const auto length = _footer->column_meta_entries(col_id).length();
             ColumnMetaPB meta;
-            if (!meta.ParseFromArray(buf.data() + offset, static_cast<int>(length))) {
+            if (!meta.ParseFromArray(batch_buffer->data() + offset, static_cast<int>(length))) {
                 return Status::Corruption("failed to parse ColumnMetaPB, col_id={}", col_id);
             }
             offset += length;
@@ -201,6 +218,9 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             auto file_type = DataTypeFactory::instance().create_data_type(meta);
             out_meta_tree->add(relative_path,
                                SubcolumnMeta {.file_column_type = file_type, .footer_ordinal = -1});
+        }
+        if (oversized) {
+            release_batch_buffer();
         }
     }
     return Status::OK();
