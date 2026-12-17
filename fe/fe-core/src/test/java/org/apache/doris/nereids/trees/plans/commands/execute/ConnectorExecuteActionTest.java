@@ -267,9 +267,8 @@ public class ConnectorExecuteActionTest {
                         "", Collections.singletonMap(ConnectorTableSchema.PARTITION_COLUMNS_KEY, "a")));
         Mockito.when(f.metadata.fromRemoteColumnName(f.session, REMOTE_DB, REMOTE_TBL, "a")).thenReturn("a");
         Mockito.when(f.metadata.getPartitionViewVersion(f.session, pinnedHandle)).thenReturn(Optional.empty());
-        Mockito.when(f.metadata.getMvccPartitionView(f.session, pinnedHandle)).thenReturn(Optional.empty());
-        Mockito.when(f.metadata.listPartitions(Mockito.eq(f.session), Mockito.eq(pinnedHandle), Mockito.any()))
-                .thenReturn(Collections.emptyList());
+        Mockito.when(f.metadata.getMvccPartitionView(f.session, pinnedHandle))
+                .thenThrow(new AssertionError("A rewrite with no groups must skip partition enumeration"));
         PluginDrivenMvccExternalTable table = new PluginDrivenMvccExternalTable(
                 1L, "local_tbl", REMOTE_TBL, catalog, f.db) {
             @Override

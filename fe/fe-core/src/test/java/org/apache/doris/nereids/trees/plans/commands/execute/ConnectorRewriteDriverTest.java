@@ -94,7 +94,7 @@ public class ConnectorRewriteDriverTest {
     }
 
     @Test
-    public void pinsOnceBeforePlanningAndSharesThePinWithAllGroups() throws Exception {
+    public void preparesOnePinnedPartitionViewBeforeStartingGroups() throws Exception {
         ConnectorProcedureOps procedureOps = Mockito.mock(ConnectorProcedureOps.class);
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
         ConnectorSession session = Mockito.mock(ConnectorSession.class);
@@ -107,7 +107,10 @@ public class ConnectorRewriteDriverTest {
         ExternalTable table = mvccTable(catalog);
         MvccTable mvccTable = (MvccTable) table;
         ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
-        PluginDrivenMvccSnapshot snapshot = PluginDrivenMvccSnapshot.deferred(identity);
+        PluginDrivenMvccSnapshot snapshot = Mockito.spy(PluginDrivenMvccSnapshot.deferred(identity));
+        PluginDrivenMvccSnapshot groupSnapshot = new PluginDrivenMvccSnapshot(
+                identity, Collections.emptyMap(), Collections.emptyMap());
+        Mockito.doReturn(groupSnapshot).when(snapshot).forRewriteGroup();
         PluginDrivenMvccSnapshot later = PluginDrivenMvccSnapshot.deferred(
                 ConnectorMvccSnapshot.builder().snapshotId(200L).schemaId(8L).build());
         Mockito.when(mvccTable.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(snapshot, later);
@@ -134,7 +137,7 @@ public class ConnectorRewriteDriverTest {
         try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
                 MockedConstruction<ConnectorRewriteGroupTask> construction = Mockito.mockConstruction(
                         ConnectorRewriteGroupTask.class, (task, arguments) -> {
-                            Assertions.assertEquals(Optional.of(snapshot), arguments.arguments().get(5));
+                            Assertions.assertEquals(Optional.of(groupSnapshot), arguments.arguments().get(5));
                             Mockito.when(task.getId()).thenReturn((long) ids.incrementAndGet());
                             callbacks.put(task, (ConnectorRewriteGroupTask.RewriteResultCallback)
                                     arguments.arguments().get(6));
@@ -153,13 +156,48 @@ public class ConnectorRewriteDriverTest {
             Mockito.verify((RewriteCapableTransaction) transaction)
                     .registerRewriteSourceFiles(ImmutableSet.of("a.parquet", "b.parquet"));
         }
-        InOrder order = Mockito.inOrder(mvccTable, metadata, procedureOps);
+        InOrder order = Mockito.inOrder(mvccTable, metadata, procedureOps, snapshot);
         order.verify(mvccTable).loadSnapshot(Optional.empty(), Optional.empty());
         order.verify(metadata).applySnapshot(session, input, identity);
         order.verify(procedureOps).planRewrite(session, pinned, "rewrite_data_files", Collections.emptyMap(),
                 null, Collections.emptyList());
+        order.verify(snapshot).forRewriteGroup();
         order.verify(metadata).beginTransaction(session, pinned);
         Mockito.verify(mvccTable, Mockito.times(1)).loadSnapshot(Optional.empty(), Optional.empty());
+    }
+
+    @Test
+    public void exhaustedPartitionPreparationBudgetStopsBeforeTheTransaction() {
+        ConnectorProcedureOps procedureOps = Mockito.mock(ConnectorProcedureOps.class);
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        ConnectorSession session = Mockito.mock(ConnectorSession.class);
+        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        ExternalTable table = mvccTable(catalog);
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext(context, null);
+        context.setStatementContext(statement);
+        // Force an exhausted timeout without sleeping or depending on the clock resolution.
+        context.getSessionVariable().setInsertTimeoutS(0);
+
+        ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
+        PluginDrivenMvccSnapshot snapshot = Mockito.spy(PluginDrivenMvccSnapshot.deferred(identity));
+        Mockito.doReturn(new PluginDrivenMvccSnapshot(identity, Collections.emptyMap(), Collections.emptyMap()))
+                .when(snapshot).forRewriteGroup();
+        statement.setSnapshot(new MvccTableInfo(table), snapshot);
+        Mockito.when(metadata.applySnapshot(session, handle, identity)).thenReturn(handle);
+        Mockito.when(procedureOps.planRewrite(session, handle, "rewrite_data_files", Collections.emptyMap(),
+                null, Collections.emptyList())).thenReturn(Collections.singletonList(
+                        new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0)));
+        Mockito.when(metadata.beginTransaction(session, handle))
+                .thenThrow(new DorisConnectorException("opened a rewrite transaction after the timeout"));
+
+        ConnectorRewriteDriver driver = new ConnectorRewriteDriver(context, table, catalog, metadata, procedureOps,
+                session, handle, "rewrite_data_files", Collections.emptyMap(), Collections.emptyList(), null, null);
+        UserException ex = Assertions.assertThrows(UserException.class, driver::run);
+        Assertions.assertEquals("Rewrite tasks did not complete within timeout", ex.getDetailMessage());
+        Mockito.verify(snapshot).forRewriteGroup();
+        Mockito.verify(metadata, Mockito.never()).beginTransaction(Mockito.any(), Mockito.any());
     }
 
     @Test
