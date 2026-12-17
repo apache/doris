@@ -76,18 +76,38 @@ suite("test_variant_decimal_widths", "p0,external,iceberg,external_docker,extern
         SELECT id FROM test_variant_decimal_widths
         WHERE cast(v['n'] AS DECIMAL(21,6)) = 1234567.8901 ORDER BY id
     """
+    // The shared waiter also returns when an asynchronous compaction fails.
+    // Check this single-bucket, single-replica tablet after each rewrite.
+    def backendIps = [:]
+    def backendPorts = [:]
+    getBackendIpHttpPort(backendIps, backendPorts)
+    def tablet = sql_return_maparray("SHOW TABLETS FROM test_variant_decimal_widths").first()
+    def readStatus = {
+        def (code, stdout, stderr) = be_show_tablet_status(
+                backendIps["${tablet.BackendId}"], backendPorts["${tablet.BackendId}"], tablet.TabletId)
+        assert code == 0: "Failed to read tablet ${tablet.TabletId}: ${stderr}"
+        parseJson(stdout.trim())
+    }
+    def compactAndCheck = {
+        def previous = readStatus()["last full success time"]
+        trigger_and_wait_compaction("test_variant_decimal_widths", "full")
+        def status = readStatus()
+        assert status["last full status"] == "[OK]": "Full compaction failed: ${status}"
+        assert status["last full success time"] > previous:
+                "No new successful full compaction for tablet ${tablet.TabletId}: ${status}"
+    }
     loadRow(1)
     loadRow(2)
     sql "INSERT INTO test_variant_decimal_widths VALUES (4, NULL)"
     qt_before values
     qt_index_before indexed
     qt_equality_before equality
-    trigger_and_wait_compaction("test_variant_decimal_widths", "full")
+    compactAndCheck()
     qt_after values
     qt_index_after indexed
     qt_equality_after equality
     loadRow(3)
-    trigger_and_wait_compaction("test_variant_decimal_widths", "full")
+    compactAndCheck()
     qt_repeat values
     qt_index_repeat indexed
     qt_equality_repeat equality
