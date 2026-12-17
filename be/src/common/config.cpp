@@ -299,6 +299,11 @@ DEFINE_mInt32(download_binlog_meta_timeout_ms, "30000");
 // the interval time(seconds) for agent report index policy to FE
 DEFINE_mInt32(report_index_policy_interval_seconds, "10");
 
+// DNS cache: seconds between two background lookups of every cached hostname.
+DEFINE_mInt32(dns_cache_refresh_interval_seconds, "60");
+DEFINE_Validator(dns_cache_refresh_interval_seconds,
+                 [](const int config) -> bool { return config > 0; });
+
 DEFINE_String(sys_log_dir, "");
 DEFINE_String(user_function_dir, "${DORIS_HOME}/lib/udf");
 // INFO, WARNING, ERROR, FATAL
