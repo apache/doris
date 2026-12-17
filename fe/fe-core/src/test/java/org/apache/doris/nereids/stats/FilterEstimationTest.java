@@ -53,6 +53,7 @@ import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
@@ -2248,6 +2249,45 @@ class FilterEstimationTest {
         Assertions.assertEquals(750, estimator.estimate(new InPredicate(a, options), input).getRowCount());
         options.set(1, new IntegerLiteral(0));
         Assertions.assertEquals(900, estimator.estimate(new InPredicate(a, options), input).getRowCount(), 0.001);
+    }
+
+    @Test
+    public void testCastStringToDateTimeHotValues() {
+        SlotReference slot = new SlotReference("s", StringType.INSTANCE);
+        StringLiteral hot = new StringLiteral("2020-01-01");
+        ColumnStatisticBuilder column = new ColumnStatisticBuilder(100_000).setNdv(1_000)
+                .setMinExpr(hot.toLegacyLiteral()).setMaxExpr(new StringLiteral("2023-01-01").toLegacyLiteral())
+                .setHotValues(Map.of(hot, 0.9f));
+        Statistics input = new StatisticsBuilder().setRowCount(100_000)
+                .putColumnStatistics(slot, column.build()).build();
+        DateTimeV2Type type = DateTimeV2Type.of(0);
+        Cast cast = new Cast(slot, type);
+        DateTimeV2Literal midnight = new DateTimeV2Literal(type, "2020-01-01 00:00:00");
+        Assertions.assertEquals(Map.of(midnight, 0.9f), ExpressionEstimation.estimate(cast, input).getHotValues());
+        Assertions.assertEquals(90_000, new FilterEstimation().estimate(new EqualTo(cast, midnight), input)
+                .getRowCount(), 0.01);
+
+        column.setHotValues(Map.of(hot, 0.5f, new StringLiteral("2020-01-01 00:00:00"), 0.25f));
+        input = new StatisticsBuilder().setRowCount(100_000).putColumnStatistics(slot, column.build()).build();
+        Assertions.assertEquals(Map.of(midnight, 0.75f), ExpressionEstimation.estimate(cast, input).getHotValues());
+
+        column.setHotValues(Map.of(hot, 0.5f, new StringLiteral("invalid-date"), 0.25f));
+        input = new StatisticsBuilder().setRowCount(100_000).putColumnStatistics(slot, column.build()).build();
+        Assertions.assertNull(ExpressionEstimation.estimate(cast, input).getHotValues());
+    }
+
+    @Test
+    public void testCastStringToFractionalDateTimeHotValue() {
+        SlotReference slot = new SlotReference("s", StringType.INSTANCE);
+        StringLiteral hot = new StringLiteral("2020-01-01 12:34:56.1");
+        ColumnStatistic column = new ColumnStatisticBuilder(1_000).setNdv(10)
+                .setMinExpr(new StringLiteral("2020-01-01 00:00:00.0").toLegacyLiteral())
+                .setMaxExpr(hot.toLegacyLiteral()).setHotValues(Map.of(hot, 0.75f)).build();
+        Statistics input = new StatisticsBuilder().setRowCount(1_000).putColumnStatistics(slot, column).build();
+        DateTimeV2Type type = DateTimeV2Type.of(1);
+        Cast cast = new Cast(slot, type);
+        DateTimeV2Literal literal = new DateTimeV2Literal(type, hot.getValue());
+        Assertions.assertEquals(750, new FilterEstimation().estimate(new EqualTo(cast, literal), input).getRowCount());
     }
 
     @Test
