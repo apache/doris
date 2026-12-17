@@ -19,145 +19,140 @@ package org.apache.doris.connector.hudi;
 
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
-import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.cache.MetaCache;
 import org.apache.doris.connector.cache.MetaCacheDefinition;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
 import org.apache.doris.connector.cache.ScopePath;
 
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
-import org.apache.hudi.common.model.FileSlice;
-import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.timeline.HoodieInstant;
-import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
-import java.util.List;
-import java.util.Map;
-
-/**
- * Cache only the immutable output of Hudi's partition view. Readers and metadata clients belong
- * to a scan; schema IDs, storage URI normalization and JNI parameters are resolved by each caller.
- */
+/** Doris owns view lifetime. Hudi owns partition listings and incremental timeline sync. */
 final class HudiFileSystemViewCache {
-    private static final long DEFAULT_MAX_BYTES = 64L * 1024 * 1024;
-    private final MetaCache<Key, List<Slice>> partitions;
+    private record Key(String db, String table, String path, boolean metadataEnabled) {
+    }
 
-    HudiFileSystemViewCache(CatalogMetaCache owner, Map<String, String> properties) {
-        CacheSpec spec = CacheSpec.fromProperties(properties, "hudi", "fs_view", CacheSpec.of(true, 300, 10000));
-        partitions = owner.create(MetaCacheDefinition.<Key, List<Slice>>builder("hudi-fs-view",
-                CacheSpec.ofWeight(spec.isEnable(), spec.getTtlSecond(), spec.getCapacity(),
-                        spec.getMaxWeight().orElse(DEFAULT_MAX_BYTES)),
-                key -> ScopePath.partition(key.db(), key.table(), key.partition()))
-                .sizeEstimator(HudiFileSystemViewCache::estimate)
+    private final MetaCache<Key, Entry> views;
+    private final FileSystemViewStorageConfig config;
+
+    HudiFileSystemViewCache(CatalogMetaCache owner, HudiCatalogProperties properties) {
+        config = properties.getViewConfig();
+        CacheSpec spec = CacheSpec.fromProperties(properties.getRaw(), "hudi", "fs_view",
+                CacheSpec.of(true, 300, 100));
+        if (!config.isIncrementalTimelineSyncEnabled() || !spec.isCacheEnabled()) {
+            views = null;
+            return;
+        }
+        views = owner.create(MetaCacheDefinition.<Key, Entry>builder("hudi-fs-view", spec,
+                k -> ScopePath.table(k.db(), k.table()))
+                .removalListener((k, entry, reason) -> entry.retire())
+                .discardListener((k, entry) -> entry.retire())
+                .sizeEstimator((k, entry) -> MetaCacheSizeEstimate.incomplete("mutable Hudi filesystem view"))
                 .build());
     }
 
-    private record Key(String db, String table, String basePath, String partition, String instant,
-            String timeline, boolean baseFilesOnly) {
-    }
-
-    record Slice(String path, long length, List<String> logs) {
-        static Slice from(FileSlice slice) {
-            HoodieBaseFile base = slice.getBaseFile().orElse(null);
-            return new Slice(base == null ? "" : base.getPath(), base == null ? 0L : base.getFileSize(),
-                    slice.getLogFiles().map(log -> log.getPath().toString()).toList());
-        }
-    }
-
-    private static MetaCacheSizeEstimate estimate(Key key, List<Slice> slices) {
-        long bytes = JvmSizeUtils.instanceSize(Key.class) + JvmSizeUtils.stringSize(key.db())
-                + JvmSizeUtils.stringSize(key.table()) + JvmSizeUtils.stringSize(key.basePath())
-                + JvmSizeUtils.stringSize(key.partition()) + JvmSizeUtils.stringSize(key.instant())
-                + JvmSizeUtils.stringSize(key.timeline()) + JvmSizeUtils.arrayListSize(slices.size());
-        for (Slice slice : slices) {
-            bytes += JvmSizeUtils.instanceSize(Slice.class) + JvmSizeUtils.stringSize(slice.path())
-                    + JvmSizeUtils.arrayListSize(slice.logs().size());
-            for (String log : slice.logs()) {
-                bytes += JvmSizeUtils.stringSize(log);
+    static Lease acquire(HudiFileSystemViewCache cache, HudiTableHandle handle, HoodieTableMetaClient client) {
+        boolean metadataEnabled = HoodieTableMetadataUtil.isFilesPartitionAvailable(client);
+        // A live view grows after admission. A load-time estimate cannot enforce a byte budget.
+        if (cache != null && cache.views != null && !cache.views.isWeightBounded()
+                && handle.getQueryInstant() == null && handle.getBeginInstant() == null) {
+            Key key = new Key(handle.getDbName(), handle.getTableName(), handle.getBasePath(), metadataEnabled);
+            Entry entry = cache.views.get(key, k -> new Entry(cache.create(client, metadataEnabled)));
+            Lease lease = entry.acquire();
+            if (lease != null) {
+                try {
+                    lease.view.sync();
+                    return lease;
+                } catch (RuntimeException | Error e) {
+                    // Do not reuse a partially synchronized view or evict its replacement.
+                    try (lease) {
+                        cache.views.observe(key, entry).ifPresent(o -> o.invalidateIfCurrent(() -> true));
+                    }
+                    throw e;
+                }
             }
+            // Refresh or eviction won the race before the lease was pinned.
         }
-        return MetaCacheSizeEstimate.complete(bytes);
+        HoodieMetadataConfig metadata = HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build();
+        HoodieTableFileSystemView local = FileSystemViewManager.createInMemoryFileSystemView(
+                new HoodieLocalEngineContext(client.getStorageConf()), client, metadata);
+        return new Lease(local, local::close);
     }
 
-    // A late completion can change files without advancing the latest requested time. Hudi's
-    // timeline hash includes requested times, actions and states but omits completion times.
-    static String fingerprint(HoodieTimeline timeline) {
-        MessageDigest digest;
-        try {
-            digest = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
+    private HoodieTableFileSystemView create(HoodieTableMetaClient source, boolean metadataEnabled) {
+        // sync() reloads the active timeline. Never mutate the statement's schema/scan client.
+        HoodieTableMetaClient client = HoodieTableMetaClient.reload(source);
+        HoodieMetadataConfig metadata = HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build();
+        HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(client.getStorageConf());
+        FileSystemViewManager manager = FileSystemViewManager.createViewManager(ctx, metadata, config,
+                HoodieCommonConfig.newBuilder().build(),
+                c -> HoodieTableMetadata.create(ctx, c.getStorage(), metadata, c.getBasePath().toString()));
+        return (HoodieTableFileSystemView) manager.getFileSystemView(client);
+    }
+
+    // Eviction prevents new leases immediately. Existing scans keep the view open until their last close.
+    private static final class Entry {
+        private final HoodieTableFileSystemView view;
+        private boolean retired;
+        private int readers;
+
+        Entry(HoodieTableFileSystemView view) {
+            this.view = view;
         }
-        digest.update(timeline.getTimelineHash().getBytes(StandardCharsets.UTF_8));
-        for (HoodieInstant instant : timeline.getInstants()) {
-            if (!instant.isCompleted() || instant.getCompletionTime() == null) {
+
+        synchronized Lease acquire() {
+            if (retired) {
                 return null;
             }
-            digest.update((byte) 0);
-            digest.update(instant.getCompletionTime().getBytes(StandardCharsets.UTF_8));
+            readers++;
+            return new Lease(view, this::release);
         }
-        return HexFormat.of().formatHex(digest.digest());
+
+        void retire() {
+            synchronized (this) {
+                if (retired) {
+                    return;
+                }
+                retired = true;
+                if (readers > 0) {
+                    return;
+                }
+            }
+            view.close();
+        }
+
+        private void release() {
+            synchronized (this) {
+                if (--readers > 0 || !retired) {
+                    return;
+                }
+            }
+            view.close();
+        }
     }
 
-    /** One planning invocation. Open at most one view, and only when a partition misses. */
-    static final class Listing implements AutoCloseable {
-        private final HudiFileSystemViewCache cache;
-        private final HoodieTableMetaClient client;
-        private final HudiTableHandle handle;
-        private final String instant;
-        private final boolean baseFilesOnly;
-        private final String timeline;
-        private HoodieTableFileSystemView view;
+    static final class Lease implements AutoCloseable {
+        final HoodieTableFileSystemView view;
+        private Runnable release;
 
-        Listing(HudiFileSystemViewCache cache, HoodieTableMetaClient client, HudiTableHandle handle,
-                String instant, boolean baseFilesOnly) {
-            this.cache = cache;
-            this.client = client;
-            this.handle = handle;
-            this.instant = instant;
-            this.baseFilesOnly = baseFilesOnly;
-            // Leave time travel and incremental fallback on their original per-scan path.
-            this.timeline = cache != null && cache.partitions.isEnabled()
-                    && handle.getQueryInstant() == null && handle.getBeginInstant() == null
-                    ? fingerprint(client.getActiveTimeline()) : null;
-        }
-
-        List<Slice> files(String partition) {
-            if (timeline == null) {
-                return load(partition);
-            }
-            Key key = new Key(handle.getDbName(), handle.getTableName(), handle.getBasePath(),
-                    partition, instant, timeline, baseFilesOnly);
-            return cache.partitions.get(key, ignored -> load(partition));
-        }
-
-        private List<Slice> load(String partition) {
-            if (view == null) {
-                HoodieMetadataConfig config = HoodieMetadataConfig.newBuilder()
-                        .enable(HoodieTableMetadataUtil.isFilesPartitionAvailable(client)).build();
-                view = FileSystemViewManager.createInMemoryFileSystemView(
-                        new HoodieLocalEngineContext(client.getStorageConf()), client, config);
-            }
-            if (baseFilesOnly) {
-                return view.getLatestBaseFilesBeforeOrOn(partition, instant)
-                        .map(file -> new Slice(file.getPath(), file.getFileSize(), List.of())).toList();
-            }
-            return view.getLatestMergedFileSlicesBeforeOrOn(partition, instant).map(Slice::from).toList();
+        private Lease(HoodieTableFileSystemView view, Runnable release) {
+            this.view = view;
+            this.release = release;
         }
 
         @Override
-        public void close() {
-            if (view != null) {
-                view.close();
+        public synchronized void close() {
+            if (release != null) {
+                Runnable action = release;
+                release = null;
+                action.run();
             }
         }
     }
