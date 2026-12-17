@@ -554,17 +554,21 @@ public class InsertOverwriteTableCommand extends Command
             ConnectContext ctx, StmtExecutor executor) throws Exception {
         InsertIntoTableCommand insertCommand = new InsertIntoTableCommand(logicalQuery, labelName,
                 Optional.of(insertCtx), Optional.empty(), false, branchName);
-        // Re-enable authorization for the executing source plan (skipAuth only exempts internal
-        // temp-partition creation and atomic partition replacement on the target table).
+        // Re-enable authorization for the executing source plan of an internal MTMV refresh
+        // (skipAuth only exempts internal temp-partition creation and atomic replacement on the target MV).
+        boolean isInternalMvRefresh = ctx.getStatementContext() != null
+                && ctx.getStatementContext().getMtmvRefreshTargetId() != -1L;
         boolean prevSkipAuth = ctx.isSkipAuth();
-        ctx.setSkipAuth(false);
-        if (ctx.getStatementContext() != null) {
+        if (isInternalMvRefresh) {
+            ctx.setSkipAuth(false);
             ctx.getStatementContext().setPrivChecked(false);
         }
         try {
             insertCommand.run(ctx, executor);
         } finally {
-            ctx.setSkipAuth(prevSkipAuth);
+            if (isInternalMvRefresh) {
+                ctx.setSkipAuth(prevSkipAuth);
+            }
         }
         if (ctx.getState().getStateType() == MysqlStateType.ERR) {
             if (insertCtx.hasCommitted()) {
