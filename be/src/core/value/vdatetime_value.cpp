@@ -1799,8 +1799,8 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
     const char* val = value;
     const char* val_end = value + value_len;
 
-    bool already_set_time_part = false; // skip time part in the end's setting.
-
+    DateV2Value<DateTimeV2ValueType> composite_time;
+    bool has_composite_time = false;
     uint32_t part_used = 0;
     constexpr int YEAR_PART = 1U << 0;
     constexpr int MONTH_PART = 1U << 1;
@@ -1839,7 +1839,8 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
             const char* tmp = nullptr;
             int64_t int_value = 0;
             ptr++;
-            switch (*ptr++) {
+            const char specifier = *ptr++;
+            switch (specifier) {
                 // Year
             case 'y':
                 // Year, numeric (two digits)
@@ -2058,35 +2059,17 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
                 val = tmp;
                 part_used |= WEEK_NUM_PART;
                 break;
-            case 'r': {
-                if constexpr (is_datetime) {
-                    DateV2Value<DateTimeV2ValueType> tmp_val;
-                    if (!tmp_val.from_date_format_str("%I:%i:%S %p", 11, val, val_end - val,
-                                                      &tmp)) {
-                        return false;
-                    }
-                    this->date_v2_value_.hour_ = tmp_val.hour();
-                    this->date_v2_value_.minute_ = tmp_val.minute();
-                    this->date_v2_value_.second_ = tmp_val.second();
-                    val = tmp;
-                    part_used |= TIME_PART;
-                    already_set_time_part = true;
-                    break;
-                } else {
-                    return false;
-                }
-            }
+            case 'r':
             case 'T': {
                 if constexpr (is_datetime) {
-                    DateV2Value<DateTimeV2ValueType> tmp_val;
-                    if (!tmp_val.from_date_format_str("%H:%i:%S", 8, val, val_end - val, &tmp)) {
+                    const std::string_view time_format =
+                            specifier == 'r' ? "%I:%i:%S %p" : "%H:%i:%S";
+                    if (!composite_time.from_date_format_str(time_format.data(), time_format.size(),
+                                                             val, val_end - val, &tmp)) {
                         return false;
                     }
-                    this->date_v2_value_.hour_ = tmp_val.hour();
-                    this->date_v2_value_.minute_ = tmp_val.minute();
-                    this->date_v2_value_.second_ = tmp_val.second();
+                    has_composite_time = true;
                     part_used |= TIME_PART;
-                    already_set_time_part = true;
                     val = tmp;
                     break;
                 } else {
@@ -2165,6 +2148,12 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
         }
         hour = (hour % 12) + half_day;
     }
+    // %T and %r take precedence over individual clock fields, but never supply %f.
+    if (has_composite_time) {
+        hour = composite_time.hour();
+        minute = composite_time.minute();
+        second = composite_time.second();
+    }
     if (sub_val_end) {
         *sub_val_end = val;
     }
@@ -2180,10 +2169,13 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
         }
     }
 
+    // get_date_from_daynr preserves the existing time. A fresh result slot has no time yet,
+    // so resolve %j and week dates in a date-only value before applying the parsed time.
+    DateV2Value<DateV2ValueType> date;
     // Year day
     if (yearday > 0) {
         uint64_t days = doris::calc_daynr(year, 1, 1) + yearday - 1;
-        if (!get_date_from_daynr(days)) {
+        if (!date.get_date_from_daynr(days)) {
             return false;
         }
     }
@@ -2205,26 +2197,14 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
         } else {
             days += ((weekday_b <= 3) ? 0 : 7) - weekday_b + (week_num - 1) * 7 + weekday - 1;
         }
-        if (!get_date_from_daynr(days)) {
+        if (!date.get_date_from_daynr(days)) {
             return false;
         }
     }
-    // 1. already_set_date_part means _year, _month, _day be set, so we only set time part
-    // 2. already_set_time_part means _hour, _minute, _second, _microsecond be set,
-    //    so we only need to set date part
-    // 3. if both are true, means all part of date_time be set, no need check_range_and_set_time
-    bool already_set_date_part = yearday > 0 || (week_num >= 0 && weekday > 0);
-    if (already_set_date_part && already_set_time_part) {
-        return true;
-    }
-    if (already_set_date_part) {
-        if constexpr (is_datetime) {
-            return check_range_and_set_time(date_v2_value_.year_, date_v2_value_.month_,
-                                            date_v2_value_.day_, hour, minute, second, microsecond);
-        } else {
-            return check_range_and_set_time(date_v2_value_.year_, date_v2_value_.month_,
-                                            date_v2_value_.day_, 0, 0, 0, 0);
-        }
+    if (yearday > 0 || (week_num >= 0 && weekday > 0)) {
+        year = date.year();
+        month = date.month();
+        day = date.day();
     }
     // complete default month/day
     if (!(part_used & ~NORMAL_DATE_PART)) { // Ymd part only
@@ -2240,15 +2220,6 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
     // year/month/day remain 0. Skip date validation in that case to avoid false rejection.
     bool only_time_part = sub_val_end && !(part_used & (NORMAL_DATE_PART | SPECIAL_DATE_PART));
 
-    if (already_set_time_part) {
-        if constexpr (is_datetime) {
-            return check_range_and_set_time(year, month, day, date_v2_value_.hour_,
-                                            date_v2_value_.minute_, date_v2_value_.second_,
-                                            microsecond, only_time_part);
-        } else {
-            return check_range_and_set_time(year, month, day, 0, 0, 0, 0, only_time_part);
-        }
-    }
     if constexpr (is_datetime) {
         return check_range_and_set_time(year, month, day, hour, minute, second, microsecond,
                                         only_time_part);

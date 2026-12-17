@@ -459,6 +459,25 @@ TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {
     }
 }
 
+TEST(VDateTimeValueTest, ParseOrdinalDateIgnoresPreviousTime) {
+    // Outside the lookup table, day number conversion validates the time in the destination.
+    DateV2Value<DateTimeV2ValueType> value(UINT64_MAX);
+    const std::string format = "%Y-%j %H:%i:%s";
+    const std::string input = "2100-060 12:34:56";
+    ASSERT_TRUE(
+            value.from_date_format_str(format.data(), format.size(), input.data(), input.size()));
+    EXPECT_EQ("2100-03-01 12:34:56.000000", value.to_string(6));
+}
+
+TEST(VDateTimeValueTest, ParseOrdinalDateWithCompositeTimeAndFraction) {
+    DateV2Value<DateTimeV2ValueType> value;
+    const std::string format = "%Y-%j %T.%f";
+    const std::string input = "2024-060 12:34:56.123456";
+    ASSERT_TRUE(
+            value.from_date_format_str(format.data(), format.size(), input.data(), input.size()));
+    EXPECT_EQ("2024-02-29 12:34:56.123456", value.to_string(6));
+}
+
 TEST(VDateTimeValueTest, datetime_v2_from_date_format_str_test) {
     uint16_t year = 2022;
     uint8_t month = 5;
