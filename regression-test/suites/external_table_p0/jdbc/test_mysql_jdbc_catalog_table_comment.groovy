@@ -61,7 +61,7 @@ suite("test_jdbc_mysql_catalog_table_comment") {
     }
 
     // doris catalog
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_doris_catalog"
     String jdbcPassword = "C123_567p"
     driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.3.0.jar"

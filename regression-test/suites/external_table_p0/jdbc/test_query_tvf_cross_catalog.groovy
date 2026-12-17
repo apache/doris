@@ -16,7 +16,7 @@
 // under the License.
 
 suite("test_query_tvf_cross_catalog", "p0,external,mysql,external_docker,external_docker_mysql") {
-    String jdbcUrl = context.config.jdbcUrl + "&jdbcCompliantTruncation=false&sessionVariables=return_object_data_as_binary=true"
+    String jdbcUrl = context.config.catalogJdbcUrl + "&jdbcCompliantTruncation=false&sessionVariables=return_object_data_as_binary=true"
     String jdbcUser = context.config.jdbcUser
     String jdbcPassword = context.config.jdbcPassword
     String enabled = context.config.otherConfigs.get("enableJdbcTest")

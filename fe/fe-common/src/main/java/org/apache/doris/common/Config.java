@@ -191,6 +191,15 @@ public class Config extends ConfigBase {
                     + "are matched structurally, so path traversal and prefix confusion are rejected."})
     public static String jdbc_driver_secure_path = "*";
 
+    @ConfField(description = "Comma-separated, case-insensitive MySQL JDBC URL parameter "
+            + "names restricted during CREATE CATALOG and when ALTER CATALOG sets the effective URL. "
+            + "The list is loaded at FE startup, with fe_custom.conf overriding fe.conf. "
+            + "Changes require an FE restart. "
+            + "The two default LOCAL INFILE flags only allow disabled values, the directory option only allows "
+            + "an empty value, and other listed names are blocked.")
+    public static String[] jdbc_mysql_restricted_url_parameters = {
+            "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"};
+
     @ConfField(description = {"MySQL Jdbc Catalog mysql 不支持下推的函数",
             "MySQL Jdbc Catalog mysql does not support pushdown functions"})
     public static String[] jdbc_mysql_unsupported_pushdown_functions = {"date_trunc", "money_format", "negative"};
@@ -1878,11 +1887,11 @@ public class Config extends ConfigBase {
     public static boolean enable_restore_snapshot_rpc_compression = true;
 
     /**
-     * A internal config, to indicate whether to reset the index id when restore olap table.
-     *
-     * The inverted index saves the index id in the file path/header, so the index id between
-     * two clusters must be the same.
+     * @deprecated No-op: secondary table index IDs are table-scoped and embedded in inverted index
+     *     file names and compound headers, so restore never resets them. Retained so existing
+     *     fe.conf files and external callers (e.g. ccr-syncer) that set it do not fail.
      */
+    @Deprecated
     @ConfField(mutable = true, masterOnly = true)
     public static boolean restore_reset_index_id = false;
 
@@ -2293,8 +2302,11 @@ public class Config extends ConfigBase {
     /**
      * Max data version of backends serialize block.
      */
+    // Older backends serialize map_agg_v2 keys with the legacy padded frame format.
+    public static final int MAP_AGG_V2_EXACT_FRAME_MIN_BE_EXEC_VERSION = 17;
+
     @ConfField(mutable = false)
-    public static int max_be_exec_version = 13;
+    public static int max_be_exec_version = MAP_AGG_V2_EXACT_FRAME_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.
@@ -2819,6 +2831,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static long stats_cache_size = 50_0000;
 
+    @ConfField(mutable = false, description = "Maximum queued statistics cache loads. Must be positive. "
+            + "When full, new lookups use unknown statistics. Takes effect after restarting FE.")
+    public static int stats_fetch_queue_size = 100000;
+
     /**
      * This config used for ranger cache data mask/row policy
      */
@@ -2881,6 +2897,42 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static long statistics_sql_mem_limit_in_bytes = 2L * 1024 * 1024 * 1024;
+
+    public static final int MAX_SQL_SCANNER_CONCURRENCY = 256;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = {"统计 SQL 中内表的每个扫描实例的最大扫描并发数。0 表示继承全局 max_scanners_concurrency。",
+                    "Maximum scanner concurrency per scan instance for internal tables in statistics SQL. "
+                            + "0 inherits the global max_scanners_concurrency session default."})
+    public static volatile int statistics_sql_max_scanners_concurrency = 1;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = {"统计 SQL 中每个文件扫描实例的最大扫描并发数。0 表示继承全局 max_file_scanners_concurrency。",
+                    "Maximum scanner concurrency per file scan instance in statistics SQL. "
+                            + "0 inherits the global max_file_scanners_concurrency session default."})
+    public static volatile int statistics_sql_max_file_scanners_concurrency = 1;
+
+    public static class StatisticsScannerConcurrencyConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String value) throws Exception {
+            int concurrency = Integer.parseInt(value.trim());
+            validateStatisticsScannerConcurrency(field.getName(), concurrency);
+            field.setInt(null, concurrency);
+        }
+    }
+
+    public static void validateStatisticsScannerConcurrency() throws ConfigException {
+        validateStatisticsScannerConcurrency("statistics_sql_max_scanners_concurrency",
+                statistics_sql_max_scanners_concurrency);
+        validateStatisticsScannerConcurrency("statistics_sql_max_file_scanners_concurrency",
+                statistics_sql_max_file_scanners_concurrency);
+    }
+
+    private static void validateStatisticsScannerConcurrency(String name, int concurrency) throws ConfigException {
+        if (concurrency < 0 || concurrency > MAX_SQL_SCANNER_CONCURRENCY) {
+            throw new ConfigException(name + " must be between 0 and " + MAX_SQL_SCANNER_CONCURRENCY);
+        }
+    }
 
     @ConfField(mutable = true, masterOnly = true, description = {
             "用于强制设定内表的副本数，如果该参数大于零，则用户在建表时指定的副本数将被忽略，而使用本参数设置的值。"
@@ -4135,10 +4187,16 @@ public class Config extends ConfigBase {
     public static String doris_tde_key_region = "";
 
     @ConfField(mutable = true, description = {
-        "TDE（透明数据加密）的密钥提供方，目前支持 aws_kms",
-        "The key provider for TDE (Transparent Data Encryption), currently supports aws_kms"
+        "TDE（透明数据加密）的密钥提供方，可选 aws_kms 或 local。使用 local 时须设置 doris_tde_root_key_file。",
+        "The TDE key provider (aws_kms or local). For local mode, set doris_tde_root_key_file to a key file path."
     })
     public static String doris_tde_key_provider = "";
+
+    @ConfField(description = {
+        "TDE 本地根密钥文件的路径，文件内容为 Base64 编码的密钥。",
+        "Path to the root key file for TDE local mode. The file content must be a Base64-encoded key."
+    })
+    public static String doris_tde_root_key_file = "";
 
     @ConfField(mutable = true, description = {
         "数据加密所使用的算法，默认 AES256，后续可能置空由 KMS 自动决定",

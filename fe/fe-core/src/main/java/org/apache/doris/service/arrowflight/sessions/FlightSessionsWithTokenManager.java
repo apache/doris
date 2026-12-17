@@ -20,6 +20,7 @@ package org.apache.doris.service.arrowflight.sessions;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.util.TokenMasker;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.mysql.authenticate.AuthenticatorManager;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectScheduler;
 import org.apache.doris.service.ExecuteEnv;
@@ -69,6 +70,8 @@ public class FlightSessionsWithTokenManager implements FlightSessionsManager {
         flightTokenDetails.setCreatedSession(true);
         ConnectContext connectContext = FlightSessionsManager.buildConnectContext(peerIdentity,
                 flightTokenDetails.getUserIdentity(), flightTokenDetails.getRemoteIp());
+        AuthenticatorManager.applyAuthenticateResponse(connectContext, flightTokenDetails.getRemoteIp(),
+                flightTokenDetails.getAuthentication());
         ConnectScheduler connectScheduler = ExecuteEnv.getInstance().getScheduler();
         connectScheduler.submit(connectContext);
         int res = connectScheduler.getFlightSqlConnectPoolMgr().registerConnection(connectContext);

@@ -53,6 +53,9 @@ import java.util.Optional;
   * </pre>
   */
 public interface ComputeResultSet {
+    /** Check FE execution eligibility without materializing or formatting the requested values. */
+    boolean canComputeResultInFe(List<Slot> outputSlots);
+
     Optional<ResultSet> computeResultInFe(CascadesContext cascadesContext, Optional<SqlCacheContext> sqlCacheContext,
             List<Slot> outputSlots);
 }

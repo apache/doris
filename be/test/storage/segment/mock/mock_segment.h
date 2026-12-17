@@ -36,7 +36,8 @@ class ColumnReaderCache;
 
 class MockSegment : public Segment {
 public:
-    MockSegment() : Segment(1, RowsetId(), std::make_shared<TabletSchema>(), {}) {}
+    explicit MockSegment(TabletSchemaSPtr schema = std::make_shared<TabletSchema>())
+            : Segment(1, RowsetId(), std::move(schema), {}) {}
     ~MockSegment() override = default;
 
     // Mock methods for file reader
@@ -68,10 +69,6 @@ public:
     Status parse_footer_for_test(std::shared_ptr<SegmentFooterPB>& footer,
                                  OlapReaderStatistics* stats = nullptr) {
         return _parse_footer(footer, stats);
-    }
-
-    void set_column_raw_data_bytes(int32_t uid, uint64_t bytes) {
-        _column_uid_to_raw_bytes[uid] = bytes;
     }
 
     std::shared_ptr<SegmentFooterPB> get_footer() const { return _footer; }

@@ -182,14 +182,6 @@ Field DataTypeVariant::get_field(const TExprNode& node) const {
 
 const char* DataTypeVariant::deserialize(const char* buf, MutableColumnPtr* column,
                                          int be_exec_version) const {
-    // Older V1 senders omit both this metadata field and the trailing doc-value Map.
-    // Even doc_mode=false senders on this branch serialize that Map, so check presence.
-    if (!_has_doc_value_serialization) {
-        throw Exception(Status::NotSupported(
-                "Unsupported VARIANT block format: Variant V1 blocks without doc-value data "
-                "cannot be decoded by this backend; use compatible backend versions for "
-                "Variant block transfer"));
-    }
     auto column_variant = assert_cast<ColumnVariant*>(column->get());
 
     // 1. deserialize num of subcolumns
@@ -237,8 +229,15 @@ const char* DataTypeVariant::deserialize(const char* buf, MutableColumnPtr* colu
     }
 
     MutableColumnPtr doc_value_column = ColumnVariant::get_binary_column_type()->create_column();
-    buf = ColumnVariant::get_binary_column_type()->deserialize(buf, &doc_value_column,
-                                                               be_exec_version);
+    // Doris 4.0 ends the Variant payload after the sparse map. Decode a doc-value
+    // map only when the writer included its metadata marker, so the returned
+    // cursor points to the next column in either layout.
+    if (_has_doc_value_serialization) {
+        buf = ColumnVariant::get_binary_column_type()->deserialize(buf, &doc_value_column,
+                                                                   be_exec_version);
+    } else {
+        doc_value_column->resize(num_rows);
+    }
     column_variant->set_doc_value_column(std::move(doc_value_column));
 
     column_variant->set_num_rows(num_rows);

@@ -39,4 +39,8 @@ bool is_variant_sparse_row_sorted(const ColumnString& sparse_paths, size_t start
 // readers share this rule when deciding whether a materialized nested value contributes a path.
 bool is_variant_jsonb_value_semantically_empty(const JsonbValue* value);
 
+// The legacy (V1) and V2 Variant columns have different physical layouts and cannot be appended
+// to each other. Report a normal load error instead of calling into the other implementation.
+[[noreturn]] void throw_incompatible_variant_layout();
+
 } // namespace doris

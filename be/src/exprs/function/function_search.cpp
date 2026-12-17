@@ -405,6 +405,12 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
         top_k = index_query_context->query_limit;
     }
 
+    // A SEARCH that is a whole conjunct reads only the rows the scan still holds. Scored, it
+    // keeps every match, as the scores of the rows it returns do not depend on them.
+    const roaring::Roaring* root_candidates = !enable_scoring && index_query_context != nullptr
+                                                      ? index_query_context->search_root_candidates
+                                                      : nullptr;
+
     auto weight = root_query->weight(enable_scoring);
     if (!weight) {
         LOG(WARNING) << "search: Failed to build query weight";
@@ -435,7 +441,7 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
             query_v2::collect_multi_segment_doc_set(
                     weight, exec_ctx, root_binding_key, roaring,
                     index_query_context ? index_query_context->collection_similarity : nullptr,
-                    enable_scoring);
+                    enable_scoring, root_candidates);
         }
     }
 
@@ -443,7 +449,8 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
 
     bitmap_result =
             InvertedIndexResultBitmap(std::move(roaring), std::make_shared<roaring::Roaring>());
-    if (dsl_cache && cache_usable) {
+    // A result read within candidates is partial and stays out of the cache.
+    if (dsl_cache && cache_usable && root_candidates == nullptr) {
         InvertedIndexQueryCacheHandle insert_handle;
         dsl_cache->insert(dsl_cache_key,
                           std::make_shared<roaring::Roaring>(*bitmap_result.get_data_bitmap()),

@@ -27,14 +27,18 @@
 #include "core/data_type_serde/data_type_variant_v2_serde.h"
 #include "core/field.h"
 #include "core/typeid_cast.h"
+#include "core/value/variant/variant_v1_wire_reader.h"
 
 namespace doris {
 
 DataTypeVariantV2::DataTypeVariantV2(int32_t max_subcolumns_count)
         : DataTypeVariantV2(max_subcolumns_count, false) {}
 
-DataTypeVariantV2::DataTypeVariantV2(int32_t max_subcolumns_count, bool enable_doc_mode)
-        : _max_subcolumns_count(max_subcolumns_count), _enable_doc_mode(enable_doc_mode) {
+DataTypeVariantV2::DataTypeVariantV2(int32_t max_subcolumns_count, bool enable_doc_mode,
+                                     WireFormat wire_format)
+        : _max_subcolumns_count(max_subcolumns_count),
+          _enable_doc_mode(enable_doc_mode),
+          _wire_format(wire_format) {
     _name = fmt::format("Variant(max subcolumns count = {}, enable doc mode = {})",
                         max_subcolumns_count, enable_doc_mode);
 }
@@ -65,6 +69,12 @@ char* DataTypeVariantV2::serialize(const IColumn& column, char* buf, int be_exec
 
 const char* DataTypeVariantV2::deserialize(const char* buf, MutableColumnPtr* column,
                                            int be_exec_version) const {
+    // A V1 WAL starts with a subcolumn count where the V2 decoder expects its
+    // const/row header. Dispatch before consuming any bytes.
+    if (_wire_format != WireFormat::V2) {
+        return deserialize_variant_v1(buf, column, be_exec_version,
+                                      _wire_format == WireFormat::V1_WITH_DOC_VALUE);
+    }
     return DataTypeVariantV2SerDe::deserialize(buf, column, be_exec_version);
 }
 

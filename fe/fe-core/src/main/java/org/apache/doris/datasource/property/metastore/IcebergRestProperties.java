@@ -32,7 +32,13 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.NativeGcsResolvingFileIO;
+import org.apache.iceberg.io.ResolvingFileIO;
+import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTSessionCatalog;
+import org.apache.iceberg.rest.RESTUtil;
+import org.apache.iceberg.rest.auth.AuthProperties;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.logging.log4j.util.Strings;
 
@@ -42,6 +48,8 @@ import java.util.List;
 import java.util.Map;
 
 public class IcebergRestProperties extends AbstractIcebergProperties {
+
+    public static final String DROP_WITH_PURGE_ENABLED = "iceberg.rest.drop-with-purge-enabled";
 
     // REST catalog property constants
     private static final String PREFIX_PROPERTY = "prefix";
@@ -53,6 +61,12 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     private Map<String, String> icebergRestCatalogProperties;
     private S3Properties s3Properties;
     private OSSProperties ossProperties;
+
+    @Getter
+    @ConnectorProperty(names = {DROP_WITH_PURGE_ENABLED},
+            required = false,
+            description = "Delete table data and metadata files when dropping an Iceberg REST table. Default: true.")
+    private boolean icebergRestDropWithPurgeEnabled = true;
 
     @Getter
     @ConnectorProperty(names = {"iceberg.rest.uri", "uri"},
@@ -67,8 +81,16 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     @ConnectorProperty(names = {"iceberg.rest.security.type"},
             required = false,
             description = "The security type of the iceberg rest catalog service,"
-                    + "optional: (none, oauth2), default: none.")
+                    + "optional: (none, oauth2, google), default: none.")
     private String icebergRestSecurityType = "none";
+
+    @ConnectorProperty(names = {"iceberg.rest.io-impl"}, required = false,
+            description = "The FileIO implementation for the iceberg rest catalog service.")
+    private String icebergRestIoImpl;
+
+    @ConnectorProperty(names = {"iceberg.rest.google.user-project"}, required = false,
+            description = "The Google project billed for using the iceberg rest catalog service.")
+    private String icebergRestGoogleUserProject;
 
     @ConnectorProperty(names = {"iceberg.rest.session"},
             required = false,
@@ -216,10 +238,23 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
 
     protected RESTSessionCatalog buildRestSessionCatalog(String catalogName, Map<String, String> catalogProps,
             Configuration configuration) {
-        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog();
+        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog(
+                props -> HTTPClient.builder(props).uri(props.get(CatalogProperties.URI))
+                        .withHeaders(RESTUtil.configHeaders(props)).build(),
+                (context, props) -> buildRestFileIO(props, configuration));
         sessionCatalog.setConf(configuration);
         sessionCatalog.initialize(catalogName, catalogProps);
         return sessionCatalog;
+    }
+
+    protected FileIO buildRestFileIO(Map<String, String> effectiveProperties, Configuration configuration) {
+        String ioImpl = effectiveProperties.get(CatalogProperties.FILE_IO_IMPL);
+        // The SDK invokes this after merging server defaults, client properties, overrides and table config.
+        // Keep explicit implementations and the merged map intact so a later table choice retains precedence.
+        if (ioImpl == null || ResolvingFileIO.class.getName().equals(ioImpl)) {
+            ioImpl = NativeGcsResolvingFileIO.class.getName();
+        }
+        return CatalogUtil.loadFileIO(ioImpl, effectiveProperties, configuration);
     }
 
     @Override
@@ -248,7 +283,7 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
             Security.valueOf(icebergRestSecurityType.toUpperCase());
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Invalid security type: " + icebergRestSecurityType
-                    + ". Supported values are: none, oauth2");
+                    + ". Supported values are: none, oauth2, google");
         }
     }
 
@@ -323,6 +358,13 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     }
 
     private void addOptionalProperties() {
+        if (Strings.isNotBlank(icebergRestIoImpl)) {
+            icebergRestCatalogProperties.put(CatalogProperties.FILE_IO_IMPL, icebergRestIoImpl);
+        }
+        if (Strings.isNotBlank(icebergRestGoogleUserProject)) {
+            icebergRestCatalogProperties.put("header.x-goog-user-project", icebergRestGoogleUserProject);
+        }
+
         if (Strings.isNotBlank(icebergRestPrefix)) {
             icebergRestCatalogProperties.put(PREFIX_PROPERTY, icebergRestPrefix);
         }
@@ -347,6 +389,8 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
         Security security = Security.valueOf(icebergRestSecurityType.toUpperCase());
         if (security == Security.OAUTH2) {
             addOAuth2Properties();
+        } else if (security == Security.GOOGLE) {
+            icebergRestCatalogProperties.put(AuthProperties.AUTH_TYPE, AuthProperties.AUTH_MANAGER_IMPL_GOOGLE);
         }
     }
 
@@ -421,5 +465,6 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     public enum Security {
         NONE,
         OAUTH2,
+        GOOGLE,
     }
 }

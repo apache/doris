@@ -67,11 +67,12 @@ protected:
     bool force_full_complex_scan_projection() const override { return true; }
 };
 
-ColumnDefinition build_wal_column_definition(const PColumnMeta& meta, int32_t local_id) {
+ColumnDefinition build_wal_column_definition(const PColumnMeta& meta, int32_t local_id,
+                                             const DataTypePtr& preferred_type = {}) {
     ColumnDefinition field;
     field.local_id = local_id;
     field.name = meta.name();
-    field.type = make_nullable(DataTypeFactory::instance().create_data_type(meta));
+    field.type = make_nullable(DataTypeFactory::instance().create_data_type(meta, preferred_type));
     field.children.reserve(meta.children_size());
     for (int child_idx = 0; child_idx < meta.children_size(); ++child_idx) {
         field.children.push_back(build_wal_column_definition(meta.children(child_idx), child_idx));
@@ -184,14 +185,30 @@ Status WalReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     }
     RETURN_IF_ERROR(_validate_block_version(pblock));
 
+    if (cast_set<size_t>(pblock.column_metas_size()) != _column_ids.size()) {
+        return Status::Corruption("WAL block has {} columns but header declares {}",
+                                  pblock.column_metas_size(), _column_ids.size());
+    }
+    std::vector<DataTypePtr> preferred_types;
+    if (!_request->local_positions.empty()) {
+        preferred_types.resize(_column_ids.size());
+        for (const auto& [local_id, position] : _request->local_positions) {
+            if (local_id.value() < 0 || cast_set<size_t>(local_id.value()) >= _column_ids.size()) {
+                return Status::Corruption("WAL request refers to invalid local column {}",
+                                          local_id.value());
+            }
+            if (position.value() >= file_block->columns()) {
+                return Status::InternalError("WAL request has invalid block position {}",
+                                             position.value());
+            }
+            preferred_types[local_id.value()] = file_block->get_by_position(position.value()).type;
+        }
+    }
     Block source_block;
     size_t uncompressed_size = 0;
     int64_t decompress_time = 0;
-    RETURN_IF_ERROR(source_block.deserialize(pblock, &uncompressed_size, &decompress_time));
-    if (source_block.columns() != _column_ids.size()) {
-        return Status::Corruption("WAL block has {} columns but header declares {}",
-                                  source_block.columns(), _column_ids.size());
-    }
+    RETURN_IF_ERROR(source_block.deserialize(pblock, &uncompressed_size, &decompress_time,
+                                             preferred_types));
     // Empty projections still contribute every WAL row. Capture the count before materialization
     // moves source columns into the output block and can leave the source with no owned columns.
     const size_t source_rows = source_block.rows();
@@ -248,23 +265,26 @@ Status WalReader::_init_schema_from_block(const PBlock* pblock) const {
                                   pblock->column_metas_size(), _column_ids.size());
     }
 
+    const auto find_projected = [this](int32_t column_id) {
+        return std::ranges::find_if(_projected_columns, [column_id](const auto& candidate) {
+            return candidate.has_identifier_field_id() &&
+                   candidate.get_identifier_field_id() == column_id;
+        });
+    };
     _file_schema.clear();
     for (size_t idx = 0; idx < _column_ids.size(); ++idx) {
         ColumnDefinition field;
         field.identifier = Field::create_field<TYPE_INT>(_column_ids[idx]);
         field.local_id = cast_set<int32_t>(idx);
+        const auto projected = find_projected(_column_ids[idx]);
         if (pblock != nullptr) {
             const auto& meta = pblock->column_metas(cast_set<int>(idx));
-            // WAL metadata is the file-local schema; preserve its complete nested shape so the
-            // mapper can validate ARRAY/MAP/STRUCT projections instead of seeing an empty shell.
-            field = build_wal_column_definition(meta, cast_set<int32_t>(idx));
+            // Use the file's nested shape and the same execution type selection as block decoding.
+            field = build_wal_column_definition(
+                    meta, cast_set<int32_t>(idx),
+                    projected == _projected_columns.end() ? DataTypePtr {} : projected->type);
             field.identifier = Field::create_field<TYPE_INT>(_column_ids[idx]);
         } else {
-            const auto projected =
-                    std::ranges::find_if(_projected_columns, [&](const auto& candidate) {
-                        return candidate.has_identifier_field_id() &&
-                               candidate.get_identifier_field_id() == _column_ids[idx];
-                    });
             if (projected == _projected_columns.end()) {
                 continue;
             }
@@ -281,17 +301,11 @@ Status WalReader::_materialize_requested_columns(Block* source_block, Block* fil
     DORIS_CHECK(source_block != nullptr);
     for (const auto& [file_column_id, block_position] : _request->local_positions) {
         const auto source_idx = file_column_id.value();
-        if (source_idx < 0 || cast_set<size_t>(source_idx) >= source_block->columns()) {
-            return Status::Corruption("WAL request refers to invalid local column {}", source_idx);
-        }
-        if (block_position.value() >= file_block->columns()) {
-            return Status::InternalError("WAL request has invalid block position {}",
-                                         block_position.value());
-        }
         const auto& target = file_block->get_by_position(block_position.value());
         // Deserialized WAL columns have a single owner. Move that ownership into the output block
         // before mutate() so wide payloads do not trigger copy-on-write deep clones.
-        auto column = std::move(source_block->get_by_position(source_idx).column);
+        auto& source = source_block->get_by_position(source_idx);
+        auto column = std::move(source.column);
         column = make_column_nullable_if_needed(std::move(column), target.type);
         file_block->replace_by_position(block_position.value(), IColumn::mutate(std::move(column)));
     }
