@@ -48,7 +48,6 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
-#include "core/memcmp_small.h"
 #include "core/types.h"
 #include "exprs/function/function.h"
 #include "util/simd/bits.h"
@@ -107,7 +106,7 @@ public:
                 Less<ColumnString> less {*strings};
                 if (nullable.has_null()) {
                     dest_column_ptr = _sort_permutation(
-                            array, NullableStringLess {less, nullable.get_null_map_data()});
+                            array, NullableLess<ColumnString> {less, nullable.get_null_map_data()});
                 } else {
                     dest_column_ptr = _sort_permutation(array, less);
                 }
@@ -205,23 +204,14 @@ private:
         const ColumnType& column;
 
         bool operator()(size_t lhs, size_t rhs) const {
-            if constexpr (std::is_same_v<ColumnType, ColumnString>) {
-                // Both strings belong to the same padded column. Skip the cast in compare_at.
-                const auto a = column.get_data_at(lhs);
-                const auto b = column.get_data_at(rhs);
-                const int cmp = memcmp_small_allow_overflow15(
-                        reinterpret_cast<const uint8_t*>(a.data), a.size,
-                        reinterpret_cast<const uint8_t*>(b.data), b.size);
-                return Positive ? cmp < 0 : cmp > 0;
-            } else {
-                const int cmp = column.compare_at(lhs, rhs, column, -1);
-                return Positive ? cmp < 0 : cmp > 0;
-            }
+            const int cmp = column.compare_at(lhs, rhs, column, -1);
+            return Positive ? cmp < 0 : cmp > 0;
         }
     };
 
-    struct NullableStringLess {
-        Less<ColumnString> less;
+    template <typename ColumnType>
+    struct NullableLess {
+        Less<ColumnType> less;
         const NullMap& null_map;
 
         bool operator()(size_t lhs, size_t rhs) const {
