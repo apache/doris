@@ -17,6 +17,10 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.authorization.AccessDeniedException;
+import org.apache.doris.authorization.AuthorizedResource;
+import org.apache.doris.authorization.spi.AuthorizationPlugin;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
@@ -25,11 +29,12 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
-import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -99,8 +104,32 @@ public class AlterTableCommandTest {
         Mockito.when(original.getName()).thenReturn("original");
 
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                () -> runReplaceTable("external_catalog", original, null, null));
+                () -> runReplaceTable("external_catalog", original, null, "original"));
         Assertions.assertTrue(error.getMessage().contains("do not support REPLACE_TABLE clause"), error.getMessage());
+    }
+
+    @Test
+    void testReplaceTableAuthorizesCaseVariantExternalCatalogBeforeLookup() {
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        Env env = Mockito.mock(Env.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
+        Mockito.when(ctx.getState()).thenReturn(new QueryState());
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+
+        String catalogName = "Internal";
+        AlterTableCommand command = new AlterTableCommand(new TableNameInfo(catalogName, "replace_db", "original"),
+                List.of(new ReplaceTableOp("replacement", Map.of(), false)));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedContext.when(ConnectContext::get).thenReturn(ctx);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> command.run(ctx, null));
+            Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, error.getMysqlErrorCode());
+        }
+        Mockito.verify(accessManager).checkTblPriv(ctx, catalogName, "replace_db", "original", PrivPredicate.ALTER);
+        Mockito.verifyNoInteractions(catalogMgr);
     }
 
     @Test
@@ -112,7 +141,7 @@ public class AlterTableCommandTest {
         Mockito.when(replacement.getName()).thenReturn("replacement");
 
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                () -> runReplaceTable("internal", original, replacement, null));
+                () -> runReplaceTable("internal", original, replacement, "original"));
         Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, error.getMysqlErrorCode());
         Assertions.assertTrue(error.getMessage().contains("'replace_db: replacement'"), error.getMessage());
     }
@@ -124,7 +153,7 @@ public class AlterTableCommandTest {
         Mockito.when(original.getName()).thenReturn("Original");
         Mockito.when(replacement.getName()).thenReturn("Replacement");
 
-        ReplaceTableBindings bindings = runReplaceTable("internal", original, replacement, "Replacement");
+        ReplaceTableBindings bindings = runReplaceTable("internal", original, replacement, "Original", "Replacement");
         Assertions.assertSame(original, bindings.original().table());
         Assertions.assertEquals("original", bindings.original().lookupName());
         Assertions.assertEquals("Original", bindings.original().name());
@@ -133,47 +162,112 @@ public class AlterTableCommandTest {
         Assertions.assertEquals("Replacement", bindings.replacement().name());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testReplaceTablePluginDenialMatchesMissingOperand(boolean denyOriginal) throws Exception {
+        OlapTable original = Mockito.mock(OlapTable.class);
+        TableIf replacement = Mockito.mock(TableIf.class);
+        Mockito.when(original.getName()).thenReturn("Original");
+        Mockito.when(replacement.getName()).thenReturn("Replacement");
+        String requestedName = denyOriginal ? "original" : "replacement";
+        for (boolean requestGranted : List.of(false, true)) {
+            AuthorizationPlugin plugin = Mockito.mock(AuthorizationPlugin.class);
+            Mockito.doAnswer(invocation -> {
+                AuthorizedResource.Table resource = invocation.getArgument(1);
+                String table = resource.getTable();
+                if ((!denyOriginal && table.equals("Original")) || (requestGranted && table.equals(requestedName))) {
+                    return null;
+                }
+                throw AccessDeniedException.withMessage("Refused by test policy", resource, "test-policy");
+            }).when(plugin).checkPrivilege(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+            AccessControllerManager accessManager = Mockito.spy(new AccessControllerManager(Mockito.mock(Auth.class),
+                    true));
+            Mockito.doReturn(plugin).when(accessManager).getAccessControllerOrDefault("internal");
+
+            UserException denied = Assertions.assertThrows(UserException.class,
+                    () -> runReplaceTable("internal", original, replacement, accessManager));
+            UserException missing = Assertions.assertThrows(UserException.class,
+                    () -> runReplaceTable("internal", denyOriginal ? null : original,
+                            denyOriginal ? replacement : null, accessManager));
+            ErrorCode expected = requestGranted ? ErrorCode.ERR_BAD_TABLE_ERROR
+                    : ErrorCode.ERR_TABLEACCESS_DENIED_ERROR;
+            Assertions.assertEquals(expected, denied.getMysqlErrorCode());
+            Assertions.assertEquals(denied.getMysqlErrorCode(), missing.getMysqlErrorCode());
+            Assertions.assertEquals(denied.getMessage(), missing.getMessage());
+            Assertions.assertTrue(denied.getMessage().contains(requestedName), denied.getMessage());
+        }
+    }
+
     @Test
     void testReplaceTableChecksPrivilegeBeforeReportingUnresolvedReplacement() {
         OlapTable original = Mockito.mock(OlapTable.class);
         Mockito.when(original.getName()).thenReturn("original");
 
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                () -> runReplaceTable("internal", original, null, null));
+                () -> runReplaceTable("internal", original, null, "original"));
         Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, error.getMysqlErrorCode());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testReplaceTableChecksPrivilegeBeforeReportingUnknownDatabase(boolean requestGranted) {
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(accessManager.checkReplaceTableAlterPriv(Mockito.any(), Mockito.eq("replace_db"),
+                Mockito.eq("original"))).thenReturn(requestGranted);
+        CatalogIf<?> missingDatabaseCatalog = Mockito.mock(CatalogIf.class);
+
+        UserException error = Assertions.assertThrows(UserException.class,
+                () -> runReplaceTable("internal", missingDatabaseCatalog, accessManager));
+        if (requestGranted) {
+            Assertions.assertEquals(ErrorCode.ERR_BAD_DB_ERROR, error.getMysqlErrorCode());
+            Assertions.assertEquals("Unknown database 'replace_db'", error.getDetailMessage());
+        } else {
+            Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, error.getMysqlErrorCode());
+            Assertions.assertTrue(error.getMessage().contains("'replace_db: original'"), error.getMessage());
+        }
+    }
+
     private ReplaceTableBindings runReplaceTable(String catalogName, TableIf original, TableIf replacement,
-            String authorizedReplacementName) throws Exception {
+            String... authorizedNames) throws Exception {
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        for (String name : authorizedNames) {
+            if (catalogName.equals("internal")) {
+                Mockito.when(accessManager.checkReplaceTableAlterPriv(Mockito.any(), Mockito.eq("replace_db"),
+                        Mockito.eq(name))).thenReturn(true);
+            } else {
+                Mockito.when(accessManager.checkTblPriv(Mockito.any(ConnectContext.class), Mockito.eq(catalogName),
+                        Mockito.eq("replace_db"), Mockito.eq(name), Mockito.eq(PrivPredicate.ALTER))).thenReturn(true);
+            }
+        }
+        return runReplaceTable(catalogName, original, replacement, accessManager);
+    }
+
+    private ReplaceTableBindings runReplaceTable(String catalogName, TableIf original, TableIf replacement,
+            AccessControllerManager accessManager) throws Exception {
+        CatalogIf catalog = Mockito.mock(CatalogIf.class);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.when(catalog.getDbOrDdlException("replace_db")).thenReturn(database);
+        Mockito.when(catalog.getDbNullable("replace_db")).thenReturn(database);
+        Mockito.when(database.getFullName()).thenReturn("replace_db");
+        Mockito.when(database.getTableOrDdlException("original")).thenReturn(original);
+        Mockito.when(database.getTableNullable("original")).thenReturn(original);
+        Mockito.when(database.getTableNullable("replacement")).thenReturn(replacement);
+        return runReplaceTable(catalogName, catalog, accessManager);
+    }
+
+    private ReplaceTableBindings runReplaceTable(String catalogName, CatalogIf<?> catalog,
+            AccessControllerManager accessManager) throws Exception {
         String sql = "ALTER TABLE " + catalogName + ".replace_db.original REPLACE WITH TABLE replacement";
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
         Env env = Mockito.mock(Env.class);
-        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
         CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
-        CatalogIf catalog = Mockito.mock(CatalogIf.class);
-        DatabaseIf database = Mockito.mock(DatabaseIf.class);
         Mockito.when(ctx.getEnv()).thenReturn(env);
         Mockito.when(ctx.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(ctx.getState()).thenReturn(new QueryState());
+        Mockito.when(ctx.getCurrentUserIdentity()).thenReturn(UserIdentity.createAnalyzedUserIdentWithIp("test", "%"));
         Mockito.when(env.getAccessManager()).thenReturn(accessManager);
-        Mockito.when(accessManager.checkTblPriv(ctx, catalogName, "replace_db", original.getName(),
-                PrivPredicate.ALTER))
-                .thenReturn(true);
-        if (authorizedReplacementName != null) {
-            Mockito.when(accessManager.checkTblPriv(ctx, catalogName, "replace_db",
-                    authorizedReplacementName, PrivPredicate.ALTER)).thenReturn(true);
-        }
         Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
         Mockito.when(catalogMgr.getCatalogOrException(Mockito.eq(catalogName), Mockito.any())).thenReturn(catalog);
-        Mockito.when(catalog.getDbOrDdlException("replace_db")).thenReturn(database);
-        Mockito.when(database.getFullName()).thenReturn("replace_db");
-        Mockito.when(database.getTableOrDdlException("original")).thenReturn(original);
-        if (replacement == null) {
-            Mockito.when(database.getTableOrMetaException("replacement"))
-                    .thenThrow(new MetaNotFoundException("Replacement is absent"));
-        } else {
-            Mockito.when(database.getTableOrMetaException("replacement")).thenReturn(replacement);
-        }
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
                 MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {

@@ -34,12 +34,13 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
-import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.InternalDatabaseUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
@@ -121,32 +122,21 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         String ctlName = tbl.getCtl();
         String dbName = tbl.getDb();
         String tableName = tbl.getTbl();
-        boolean replaceTable = ops != null && ops.size() == 1 && ops.get(0) instanceof ReplaceTableOp;
-        boolean authorizeResolvedName = replaceTable && InternalCatalog.INTERNAL_CATALOG_NAME.equalsIgnoreCase(ctlName);
-        if (!authorizeResolvedName) {
+        boolean replaceTable = InternalCatalog.INTERNAL_CATALOG_NAME.equals(ctlName)
+                && ops != null && ops.size() == 1 && ops.get(0) instanceof ReplaceTableOp;
+        if (!replaceTable) {
             checkAlterPrivilege(ConnectContext.get(), ctlName, dbName, tableName);
         }
         if (ops == null || ops.isEmpty()) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_ALTER_OPERATION);
         }
-        DatabaseIf<?> dbIf;
-        TableIf tableIf;
-        try {
-            dbIf = Env.getCurrentEnv().getCatalogMgr()
-                    .getCatalogOrException(ctlName, catalog -> new DdlException("Unknown catalog " + catalog))
-                    .getDbOrDdlException(dbName);
-            tableIf = dbIf.getTableOrDdlException(tableName);
-        } catch (DdlException e) {
-            if (authorizeResolvedName) {
-                checkAlterPrivilege(ctx, ctlName, dbName, tableName);
-            }
-            throw e;
-        }
-        String resolvedDbName = authorizeResolvedName ? dbIf.getFullName() : dbName;
-        String originalName = authorizeResolvedName ? tableIf.getName() : tableName;
-        if (authorizeResolvedName) {
-            checkAlterPrivilege(ctx, ctlName, resolvedDbName, originalName);
-        }
+        CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr()
+                .getCatalogOrException(ctlName, name -> new DdlException("Unknown catalog " + name));
+        DatabaseIf<?> dbIf = replaceTable ? catalog.getDbNullable(dbName) : catalog.getDbOrDdlException(dbName);
+        String resolvedDbName = replaceTable && dbIf != null ? dbIf.getFullName() : dbName;
+        ReplaceTableBinding original = replaceTable
+                ? resolveReplaceTableOperand(ctx, dbIf, dbName, resolvedDbName, tableName) : null;
+        TableIf tableIf = replaceTable ? original.table() : dbIf.getTableOrDdlException(tableName);
         if (tableIf.isTemporary()) {
             throw new AnalysisException("Do not support alter temporary table[" + tableName + "]");
         }
@@ -159,12 +149,9 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
             rewriteAlterOpForOlapTable(ctx, (OlapTable) tableIf);
             if (replaceTable) {
                 ReplaceTableOp op = (ReplaceTableOp) ops.get(0);
-                TableIf replacement = resolveReplacement(ctx, ctlName, resolvedDbName, dbIf, op.getTblName());
-                String replacementName = replacement.getName();
-                checkAlterPrivilege(ctx, ctlName, resolvedDbName, replacementName);
-                return new ReplaceTableBindings(dbIf, dbName, resolvedDbName,
-                        new ReplaceTableBinding(tableIf, tableName, originalName),
-                        new ReplaceTableBinding(replacement, op.getTblName(), replacementName));
+                ReplaceTableBinding replacement = resolveReplaceTableOperand(ctx, dbIf, dbName, resolvedDbName,
+                        op.getTblName());
+                return new ReplaceTableBindings(dbIf, dbName, resolvedDbName, original, replacement);
             }
         } else {
             checkExternalTableOperationAllow(tableIf);
@@ -172,23 +159,38 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         return null;
     }
 
-    private static TableIf resolveReplacement(ConnectContext ctx, String catalog, String database, DatabaseIf<?> db,
-            String name) throws UserException {
-        try {
-            return db.getTableOrMetaException(name);
-        } catch (MetaNotFoundException e) {
-            // Preserve access-denied precedence when there is no resolved table to authorize.
-            checkAlterPrivilege(ctx, catalog, database, name);
-            throw e;
+    private static ReplaceTableBinding resolveReplaceTableOperand(ConnectContext ctx, DatabaseIf<?> db,
+            String requestedDatabase, String resolvedDatabase, String requestedName) throws UserException {
+        AccessControllerManager accessManager = Env.getCurrentEnv().getAccessManager();
+        TableIf table = db == null ? null : db.getTableNullable(requestedName);
+        String resolvedName = table == null ? null : table.getName();
+        if (table != null && accessManager.checkReplaceTableAlterPriv(ctx, resolvedDatabase, resolvedName)) {
+            return new ReplaceTableBinding(table, requestedName, resolvedName);
         }
+        // Use the request's policy decision only to choose a diagnostic for an invisible operand.
+        boolean requestAlreadyDenied = requestedDatabase.equals(resolvedDatabase) && requestedName.equals(resolvedName);
+        if (requestAlreadyDenied || !accessManager.checkReplaceTableAlterPriv(ctx, requestedDatabase, requestedName)) {
+            reportAlterAccessDenied(ctx, requestedDatabase, requestedName);
+        }
+        if (db == null) {
+            throw new DdlException(ErrorCode.ERR_BAD_DB_ERROR.formatErrorMsg(requestedDatabase),
+                    ErrorCode.ERR_BAD_DB_ERROR);
+        }
+        throw new DdlException(ErrorCode.ERR_BAD_TABLE_ERROR.formatErrorMsg(requestedName),
+                ErrorCode.ERR_BAD_TABLE_ERROR);
     }
 
     private static void checkAlterPrivilege(ConnectContext ctx, String catalog, String database, String name)
             throws AnalysisException {
         if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, catalog, database, name, PrivPredicate.ALTER)) {
-            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "ALTER TABLE",
-                    ctx.getQualifiedUser(), ctx.getRemoteIP(), database + ": " + name);
+            reportAlterAccessDenied(ctx, database, name);
         }
+    }
+
+    private static void reportAlterAccessDenied(ConnectContext ctx, String database, String name)
+            throws AnalysisException {
+        ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "ALTER TABLE",
+                ctx.getQualifiedUser(), ctx.getRemoteIP(), database + ": " + name);
     }
 
     static void checkColumnOperationsSupported(TableIf table, List<AlterTableOp> alterTableOps)
