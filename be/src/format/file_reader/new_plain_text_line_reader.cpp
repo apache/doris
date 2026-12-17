@@ -124,7 +124,7 @@ const uint8_t* EncloseCsvLineReaderCtx::look_for_column_sep_pos(const uint8_t* c
     const uint8_t* col_sep_pos = nullptr;
 
     if constexpr (SingleChar) {
-        char sep = column_sep[0];
+        const auto sep = static_cast<uint8_t>(column_sep[0]);
         // note(tsy): tests show that simple `for + if` performs better than native memchr or memmem under normal `short feilds` case.
         for (size_t i = 0; i < curr_len; ++i) {
             if (curr_start[i] == sep) {

@@ -70,6 +70,18 @@ class MongoPredicateTranslatorTest {
     }
 
     @Test
+    void uuidComparisonsRemainResidualUntilBinarySemanticsAreSupported() {
+        var schema = schema("UUID", "binData", "null");
+        var literal = new ConnectorLiteral(ConnectorType.of("UUID"), "00112233-4455-6677-8899-aabbccddeeff");
+        for (ConnectorComparison.Operator op : ConnectorComparison.Operator.values()) {
+            Assertions.assertEquals(MongoPredicateTranslator.Kind.UNSUPPORTED,
+                    translate(schema, comparison(schema, op, literal)).kind());
+        }
+        Assertions.assertEquals(MongoPredicateTranslator.Kind.UNSUPPORTED,
+                translate(schema, new ConnectorIn(column(schema), List.of(literal), false)).kind());
+    }
+
+    @Test
     void integerComparisonPreservesLongAboveDoublePrecisionAndSourceCase() {
         var schema = schema("BIGINT", "long", "null");
         long value = 9007199254740993L;

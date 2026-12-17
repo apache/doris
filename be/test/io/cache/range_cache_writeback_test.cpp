@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "io/cache/cache_context.h"
 #include "io/cache/inflight_write_buffer_index.h"
 #include "io/cache/partial_block_writeback_manager.h"
 #include "io/fs/path.h"
@@ -158,7 +159,8 @@ protected:
         auto cache =
                 std::make_unique<BlockFileCache>(path.string(), range_writeback_cache_settings());
         EXPECT_TRUE(cache->initialize().ok());
-        wait_until_cache_ready(*cache);
+        const auto ready = wait_until_cache_ready(*cache);
+        CHECK(ready) << ready.message();
         auto* manager = cache->async_write_manager();
         EXPECT_TRUE(manager->start().ok());
         auto options = manager->options();

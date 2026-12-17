@@ -928,7 +928,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     std::string origin_hostname = hostname;
     Defer defer {[&origin_hostname]() { hostname = origin_hostname; }};
 
-    hostname = doris::global_test_http_host;
+    hostname = test_http_server_url();
 
     {
         test::set_config(config::enable_all_http_auth, false);

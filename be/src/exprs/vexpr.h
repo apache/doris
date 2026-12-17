@@ -39,6 +39,7 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_ipv6.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "core/extended_types.h"
 #include "core/string_view.h"
 #include "core/types.h"
@@ -108,7 +109,7 @@ public:
 
     VExpr(const TExprNode& node);
     VExpr(const VExpr& vexpr);
-    VExpr(DataTypePtr type, bool is_slotref);
+    VExpr(DataTypePtr type, TExprNodeType::type node_type);
     // only used for test
     VExpr() = default;
     virtual ~VExpr() = default;

@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/DataSinks_types.h>
+#include <google/protobuf/stubs/callback.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <utility>
@@ -27,7 +30,9 @@
 #include "load/channel/load_stream_mgr.h"
 #include "runtime/exec_env.h"
 #include "service/internal_service.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/thrift_util.h"
 
 namespace doris {
 namespace {
@@ -73,6 +78,9 @@ protected:
     void SetUp() override {
         _exec_env._load_stream_mgr = std::make_unique<LoadStreamMgr>(1);
         _service = std::make_unique<PInternalService>(&_exec_env);
+    }
+
+    void pause_work_pools() {
         for (auto* pool : {&_service->_heavy_work_pool, &_service->_light_work_pool,
                            &_service->_load_light_work_pool}) {
             _paused_pools.push_back(std::make_unique<PausedLoadRpcPool>(*pool));
@@ -107,6 +115,7 @@ DORIS_TEST_SUITE_CONFIG(InternalServiceLoadWorkPoolTest) {
 }
 
 TEST_F(InternalServiceLoadWorkPoolTest, CancelBypassesFullHeavyPool) {
+    pause_work_pools();
     EXPECT_EQ(_service->_load_light_work_pool.get_active_threads(), 3);
     ASSERT_TRUE(_service->_heavy_work_pool.try_offer([] {}));
 
@@ -124,6 +133,7 @@ TEST_F(InternalServiceLoadWorkPoolTest, CancelBypassesFullHeavyPool) {
 }
 
 TEST_P(InternalServiceLoadWorkPoolTest, OpenAndAddBlockKeepUsingHeavyPool) {
+    pause_work_pools();
     ASSERT_TRUE(_service->_load_light_work_pool.try_offer([] {}));
 
     PTabletWriterOpenRequest open_request;
@@ -168,6 +178,32 @@ INSTANTIATE_TEST_SUITE_P(HeavyLoadRequests, InternalServiceLoadWorkPoolTest,
 TEST_F(InternalServiceLoadWorkPoolTest, StreamingCloseKeepsUsingHeavyPool) {
     EXPECT_EQ(_exec_env.load_stream_mgr()->heavy_work_pool(), &_service->_heavy_work_pool);
     EXPECT_NE(_exec_env.load_stream_mgr()->heavy_work_pool(), &_service->_load_light_work_pool);
+}
+
+TEST_F(InternalServiceLoadWorkPoolTest, RejectsLegacyLocalOutfileMarker) {
+    test::ScopedTempDirectory directory("outfile-marker");
+    TResultFileSinkOptions options;
+    options.__set_file_path(directory.path().string() + "/");
+    options.__set_file_format(TFileFormatType::FORMAT_CSV_PLAIN);
+    options.__set_success_file_name("_SUCCESS");
+    TResultFileSink sink;
+    sink.__set_file_options(options);
+    sink.__set_storage_backend_type(TStorageBackendType::LOCAL);
+
+    ThriftSerializer serializer(false, 128);
+    POutfileWriteSuccessRequest request;
+    ASSERT_TRUE(serializer.serialize(&sink, request.mutable_result_file_sink()).ok());
+    POutfileWriteSuccessResult response;
+    std::promise<void> completed;
+    auto done = completed.get_future();
+    _service->outfile_write_success(
+            nullptr, &request, &response,
+            google::protobuf::NewCallback(&completed, &std::promise<void>::set_value));
+    done.get();
+
+    ASSERT_TRUE(response.has_status());
+    EXPECT_EQ(response.status().status_code(), TStatusCode::NOT_IMPLEMENTED_ERROR);
+    EXPECT_TRUE(std::filesystem::is_empty(directory.path()));
 }
 
 } // namespace doris

@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.trees.expressions.Add;
@@ -34,19 +35,23 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.VectorSearch;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
+import org.apache.doris.thrift.TExternalSearchRequest;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -59,6 +64,36 @@ import java.util.Optional;
 import java.util.Set;
 
 public class MaterializeProbeVisitorTest {
+
+    @Test
+    public void testNestedTopNReusesExternalSearchCheck() {
+        LazyMaterializeTopN rule = new LazyMaterializeTopN();
+        PhysicalTopN<Plan> inner = Mockito.mock(PhysicalTopN.class);
+        PhysicalTopN<Plan> outer = Mockito.mock(PhysicalTopN.class);
+        Plan scan = Mockito.mock(PhysicalOlapScan.class);
+        Mockito.when(inner.child()).thenReturn(scan);
+        Mockito.when(outer.child()).thenReturn(inner);
+        Assertions.assertFalse(rule.hasExternalSearch(outer));
+        Assertions.assertFalse(rule.hasExternalSearch(inner));
+        Mockito.verify(inner).child();
+
+        PhysicalTVFRelation search = Mockito.mock(PhysicalTVFRelation.class);
+        Mockito.when(search.getFunction()).thenReturn(Mockito.mock(ExternalSearch.class));
+        Plan join = Mockito.mock(Plan.class);
+        Mockito.when(join.children()).thenReturn(ImmutableList.of(inner, search));
+        Assertions.assertTrue(rule.hasExternalSearch(join));
+        Mockito.verify(inner).child();
+    }
+
+    @Test
+    public void testVectorFileScanCannotLoseItsRequestInALazyWrapper() {
+        SlotReference slot = new SlotReference("value", IntegerType.INSTANCE);
+        PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(scan.getVectorSearch()).thenReturn(Optional.of(new ConnectorVectorSearch(
+                new TExternalSearchRequest(), "_distance", false, Optional.empty())));
+        Assertions.assertFalse(new MaterializeProbeVisitor().visitPhysicalCatalogRelation(scan,
+                new MaterializeProbeVisitor.ProbeContext(slot)).isPresent());
+    }
 
     @Test
     public void testOlapScanRejectsRequiredMaterializedSlots() {

@@ -54,6 +54,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,32 +66,61 @@ import java.util.Set;
  */
 public class LazyMaterializeTopN extends PlanPostProcessor {
     private static final Logger LOG = LogManager.getLogger(LazyMaterializeTopN.class);
-    private boolean hasMaterialized = false;
+    private final Map<PhysicalTopN<?>, Boolean> externalSearchByTopN = new IdentityHashMap<>();
 
     @Override
     public Plan visitPhysicalTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
         try {
             Plan result = computeTopN(topN, ctx);
-            if (SessionVariable.isFeDebug()) {
-                Validator validator = new Validator();
-                validator.processRoot(result, ctx);
+            if (result != topN) {
+                if (SessionVariable.isFeDebug()) {
+                    new Validator().processRoot(result, ctx);
+                }
+                // Stop at the first successful TopN on this path. Sibling branches can fetch independently.
+                return result;
             }
-            return result;
         } catch (Exception e) {
             LOG.warn("lazy materialize topn failed", e);
             return topN;
         }
+        // An inner TopN can still defer columns needed by this TopN, including its order keys.
+        return super.visitPhysicalTopN(topN, ctx);
+    }
+
+    // Only TopNs can be queried again when the rewrite falls back to an inner sort.
+    @VisibleForTesting
+    boolean hasExternalSearch(Plan plan) {
+        if (plan instanceof PhysicalTopN) {
+            PhysicalTopN<?> topN = (PhysicalTopN<?>) plan;
+            Boolean cached = externalSearchByTopN.get(topN);
+            if (cached != null) {
+                return cached;
+            }
+            boolean result = hasExternalSearch(topN.child());
+            externalSearchByTopN.put(topN, result);
+            return result;
+        }
+        if (MaterializeProbeVisitor.isExternalSearch(plan)) {
+            return true;
+        }
+        for (Plan child : plan.children()) {
+            if (hasExternalSearch(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Plan computeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
-        if (hasMaterialized) {
+        // Keep the local sort directly below its merge or exchange. Only the final stage can fetch rows.
+        if (topN.getSortPhase().isLocal()) {
             return topN;
         }
         // The threshold decides for the columns of tables, and a threshold of 0 or less turns it off. The columns of
         // a search table function below this TopN are fetched late when the search's connector allowed it.
         int threshold = SessionVariable.getTopNLazyMaterializationThreshold();
         boolean thresholdAdmitsTopN = threshold > 0 && threshold >= topN.getLimit();
-        if (!thresholdAdmitsTopN && !topN.anyMatch(MaterializeProbeVisitor::isExternalSearch)) {
+        if (!thresholdAdmitsTopN && !hasExternalSearch(topN)) {
             return topN;
         }
         try {
@@ -228,7 +258,6 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             result = new PhysicalLazyMaterialize(result, result.getOutput(),
                     reOrderedMaterializedSlots, relationToLazySlotMap, relationToRowId, materializeMap,
                     null, ((AbstractPlan) result).getStats());
-            hasMaterialized = true;
         } else {
             List<Slot> reOrderedMaterializedSlots = new ArrayList<>();
             for (Slot slot : materializeInput) {
@@ -241,7 +270,6 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             result = new PhysicalLazyMaterialize(result, materializeInput,
                     reOrderedMaterializedSlots, relationToLazySlotMap, relationToRowId, materializeMap,
                     null, ((AbstractPlan) result).getStats());
-            hasMaterialized = true;
         }
         return result;
     }

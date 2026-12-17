@@ -212,11 +212,8 @@ protected:
                                                      const SegmentsOverlapPB& overlap,
                                                      uint32_t max_rows_per_segment,
                                                      Version version) {
-        static int64_t inc_id = 1000;
         RowsetWriterContext rowset_writer_context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context.rowset_type = BETA_ROWSET;
         rowset_writer_context.rowset_state = VISIBLE;
         rowset_writer_context.tablet_schema = tablet_schema;
@@ -224,7 +221,6 @@ protected:
         rowset_writer_context.version = version;
         rowset_writer_context.segments_overlap = overlap;
         rowset_writer_context.max_rows_per_segment = max_rows_per_segment;
-        inc_id++;
         return rowset_writer_context;
     }
 
@@ -1699,10 +1695,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
     std::vector<RowsetSharedPtr> input_rowsets;
     for (auto i = 0; i < num_input_rowset; i++) {
         RowsetWriterContext rowset_writer_context;
-        static int64_t inc_id = 2000;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id++);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context.tablet_id = 12345;
         rowset_writer_context.tablet_schema_hash = 1111;
         rowset_writer_context.partition_id = 10;

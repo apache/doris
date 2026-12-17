@@ -659,9 +659,33 @@ TEST(VariantPathBuilderTest, StableScalarFastPathPreservesInferenceBoundaries) {
     };
     verify_out_of_range_falls_back(
             [](auto& row, bool invalid) { row.add_date(invalid ? 3'000'000 : 0); });
+    verify_out_of_range_falls_back(
+            [](auto& row, bool invalid) { row.add_date(invalid ? -719468 : 0); });
     verify_out_of_range_falls_back([](auto& row, bool invalid) {
         row.add_timestamp_micros(invalid ? 253'402'300'800'000'000LL : 0, true);
     });
+}
+
+TEST(VariantPathBuilderTest, YearZeroDatesKeepSameTypeAcrossSegments) {
+    VariantBatchBuilder source;
+    // A year-zero date must keep the same grouping key with or without the Gregorian leap day.
+    for (int32_t days : {-719470, -719468, -719469}) {
+        auto row = source.begin_row();
+        row.add_date(days);
+        row.finish();
+    }
+    auto values = source.finish_batch();
+    segment_v2::VariantPathBuilder builder(PathInData("d"));
+    ASSERT_TRUE(builder.append(values.value_at(0), 0).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), R"("0000-02-28")");
+    ASSERT_TRUE(builder.append(values.value_at(1), 1).ok());
+    ASSERT_TRUE(builder.append(values.value_at(2), 2).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    ASSERT_EQ(builder.column()->size(), 3);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), R"("0000-02-28")");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 1), R"("0000-03-01")");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 2), R"("0000-02-29")");
 }
 
 TEST(VariantPathBuilderTest, StableScalarGuardRetainsDecimalAndAppendFailureFallbacks) {
@@ -1653,9 +1677,7 @@ protected:
     RowsetSharedPtr create_variant_rowset(const std::vector<std::vector<std::string>>& batches,
                                           int64_t version, int64_t max_rows_per_segment = 200) {
         RowsetWriterContext ctx;
-        RowsetId rowset_id;
-        rowset_id.init(version + 1000);
-        ctx.rowset_id = rowset_id;
+        ctx.rowset_id = _engine_ref->next_rowset_id();
         ctx.rowset_type = BETA_ROWSET;
         ctx.data_dir = _data_dir.get();
         ctx.rowset_state = VISIBLE;
@@ -1745,13 +1767,13 @@ protected:
     }
 
     Status compact_escaped_rowsets(const std::vector<RowsetSharedPtr>& inputs, int group_width,
-                                   int64_t rowset_id, RowsetSharedPtr* output) {
+                                   RowsetSharedPtr* output) {
         auto schema = std::make_shared<TabletSchema>(*_tablet_schema);
         auto paths = std::make_shared<VariantCompactionPathsMap>();
         RETURN_IF_ERROR(variant_util::VariantCompactionUtil::get_extended_compaction_schema(
                 inputs, schema, *paths));
         RowsetWriterContext context;
-        context.rowset_id.init(rowset_id);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -9427,9 +9449,7 @@ TEST_F(VariantColumnWriterReaderTest, test_compaction_nokey_variant_uid0) {
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     RowsetWriterContext ctx;
-    RowsetId rowset_id;
-    rowset_id.init(9999);
-    ctx.rowset_id = rowset_id;
+    ctx.rowset_id = _engine_ref->next_rowset_id();
     ctx.rowset_type = BETA_ROWSET;
     ctx.data_dir = _data_dir.get();
     ctx.rowset_state = VISIBLE;
@@ -9460,8 +9480,7 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
 
     constexpr std::string_view FIXTURE =
             "./be/test/storage/test_data/variant/legacy_v1_compaction/segment_0.dat";
-    RowsetId legacy_rowset_id;
-    legacy_rowset_id.init(12002);
+    const auto legacy_rowset_id = _engine_ref->next_rowset_id();
     const std::string legacy_segment_path =
             local_segment_path(_tablet->tablet_path(), legacy_rowset_id.to_string(), 0);
     Status status =
@@ -9524,9 +9543,7 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
     ASSERT_TRUE(status.ok()) << status;
 
     RowsetWriterContext context;
-    RowsetId output_rowset_id;
-    output_rowset_id.init(12004);
-    context.rowset_id = output_rowset_id;
+    context.rowset_id = _engine_ref->next_rowset_id();
     context.rowset_type = BETA_ROWSET;
     context.data_dir = _data_dir.get();
     context.rowset_state = VISIBLE;
@@ -10088,7 +10105,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysSurviveWholeValueAndDocCompacti
                                 .ok());
         }
         RowsetWriterContext context;
-        context.rowset_id.init(doc ? 12345 : 12344);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -10142,7 +10159,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> percent(5, R"({"a%2Eb":302})");
         auto second = create_variant_rowset({percent}, 2);
         RowsetSharedPtr output;
-        auto status = compact_escaped_rowsets({first, second}, width, 22400, &output);
+        auto status = compact_escaped_rowsets({first, second}, width, &output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -10158,7 +10175,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> dot(8, R"({"a.b":103})");
         auto third = create_variant_rowset({dot}, 3);
         RowsetSharedPtr final_output;
-        status = compact_escaped_rowsets({output, third}, width, 22401, &final_output);
+        status = compact_escaped_rowsets({output, third}, width, &final_output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -10205,7 +10222,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
         EXPECT_EQ(stats.materialized_columns, 0);
     }
     RowsetSharedPtr output;
-    auto status = compact_escaped_rowsets({first, second}, 1, 22420, &output);
+    auto status = compact_escaped_rowsets({first, second}, 1, &output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
     VariantStorageParseWriteResult stats;
@@ -10218,7 +10235,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
     EXPECT_EQ(actual, std::vector<std::string>(6, json));
     auto third = create_variant_rowset({{json}}, 3);
     RowsetSharedPtr final_output;
-    status = compact_escaped_rowsets({output, third}, 2, 22421, &final_output);
+    status = compact_escaped_rowsets({output, third}, 2, &final_output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
     collect_variant_footer_stats(metas, 0, &stats);
@@ -10240,7 +10257,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedUnlimitedAndFiniteCapsUseVerticalGr
             auto first = create_variant_rowset({{jsons[0], jsons[1]}}, 1);
             auto second = create_variant_rowset({{jsons[2]}}, 2);
             RowsetSharedPtr output;
-            auto status = compact_escaped_rowsets({first, second}, width, 22430, &output);
+            auto status = compact_escaped_rowsets({first, second}, width, &output);
             ASSERT_TRUE(status.ok()) << status;
             SegmentFooterPB metas;
             ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
@@ -10469,7 +10486,7 @@ TEST_F(VariantColumnWriterReaderTest, CrossEncodingVariantSinkPreservesObjectsAn
                     _tablet_schema = target;
                     init_tablet_from_current_schema(12611, format);
                     RowsetWriterContext context;
-                    context.rowset_id.init(12612);
+                    context.rowset_id = _engine_ref->next_rowset_id();
                     context.rowset_type = BETA_ROWSET;
                     context.rowset_state = VISIBLE;
                     context.data_dir = _data_dir.get();

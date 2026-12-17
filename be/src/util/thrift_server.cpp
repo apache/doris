@@ -446,15 +446,13 @@ Status ThriftServer::start() {
     std::shared_ptr<apache::thrift::protocol::TProtocolFactory> protocol_factory(
             new apache::thrift::protocol::TBinaryProtocolFactory());
     std::shared_ptr<apache::thrift::concurrency::ThreadManager> thread_mgr;
-    std::shared_ptr<apache::thrift::concurrency::ThreadFactory> thread_factory =
-            std::make_shared<apache::thrift::concurrency::ThreadFactory>();
     std::shared_ptr<apache::thrift::transport::TServerTransport> fe_server_transport;
     std::shared_ptr<apache::thrift::transport::TTransportFactory> transport_factory;
     std::shared_ptr<apache::thrift::transport::TNonblockingServerSocket> socket;
     if (_server_type != THREADED) {
         thread_mgr = apache::thrift::concurrency::ThreadManager::newSimpleThreadManager(
                 _num_worker_threads);
-        thread_mgr->threadFactory(thread_factory);
+        thread_mgr->threadFactory(std::make_shared<apache::thrift::concurrency::ThreadFactory>());
         thread_mgr->start();
     }
 
@@ -494,9 +492,10 @@ Status ThriftServer::start() {
             transport_factory = std::make_shared<ImprovedBufferedTransportFactory>();
         }
 
+        // TThreadedServer's default workers are joinable. Client disposal still accesses the
+        // server after the worker leaves its active-client map, so shutdown must join it.
         _server = std::make_unique<apache::thrift::server::TThreadedServer>(
-                _processor, fe_server_transport, transport_factory, protocol_factory,
-                thread_factory);
+                _processor, fe_server_transport, transport_factory, protocol_factory);
         break;
 
     default:
@@ -536,10 +535,8 @@ void ThriftServer::stop_for_testing() {
     DCHECK(_server_thread != nullptr);
     DCHECK(_server);
     DCHECK_EQ(_server_type, THREADED);
-    _server->stop();
-
-    if (_started) {
-        join();
-    }
+    stop();
+    // The serve thread can clear _started during shutdown. Join the thread unconditionally.
+    join();
 }
 } // namespace doris

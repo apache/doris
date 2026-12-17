@@ -59,6 +59,7 @@ jobs:
           thirdparty/test/download-thirdparty-fallback-test.sh
           thirdparty/test/juicefs-default-mirror-test.sh
           thirdparty/test/download-thirdparty-md5-test.sh
+          thirdparty/test/avro-source-extraction-test.sh
 
       # azure is the only package that fetches its own sources, and it is the
       # last one built, so a download that fails there costs the whole tree.
@@ -66,6 +67,8 @@ jobs:
       - name: Test build-thirdparty.sh
         run: |
           thirdparty/test/azure-vcpkg-retry-test.sh
+          # Reusing an old install must not skip newly required Avro artifacts.
+          python3 thirdparty/test/paimon-build-test.py
 
       - name: Test thirdparty configuration
         run: |

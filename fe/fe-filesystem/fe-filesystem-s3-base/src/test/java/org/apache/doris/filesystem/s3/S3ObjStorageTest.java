@@ -17,8 +17,14 @@
 
 package org.apache.doris.filesystem.s3;
 
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -44,6 +50,37 @@ class S3ObjStorageTest {
         IllegalArgumentException exception = Assertions.assertThrows(
                 IllegalArgumentException.class, () -> new S3ObjStorage(props));
         Assertions.assertTrue(exception.getMessage().startsWith("Region is not set"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            ", minio.local, https://minio.local",
+            "http, minio.local, http://minio.local",
+            "http, https://minio.local, https://minio.local"
+    })
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void getClient_resolvesEndpoint(String publishedScheme, String endpoint, String expected) throws Exception {
+        String key = ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY;
+        String previous = System.getProperty(key);
+        try {
+            if (publishedScheme == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, publishedScheme);
+            }
+            try (S3ObjStorage storage = new S3ObjStorage(Map.of(
+                    "AWS_ENDPOINT", endpoint, "AWS_REGION", "us-east-1",
+                    "AWS_ACCESS_KEY", "ak", "AWS_SECRET_KEY", "sk"))) {
+                Assertions.assertEquals(expected,
+                        storage.getClient().serviceClientConfiguration().endpointOverride().orElseThrow().toString());
+            }
+        } finally {
+            if (previous == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, previous);
+            }
+        }
     }
 
     @Test

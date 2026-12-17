@@ -19,6 +19,7 @@
 
 #include <algorithm>
 
+#include "common/check.h"
 #include "storage/index/inverted/snii/encoding/byte_source.h"
 #include "storage/index/inverted/snii/encoding/section_framer.h"
 
@@ -63,6 +64,8 @@ Status read_term_key(ByteSource* src, std::string_view prev, std::string* out) {
 } // namespace
 
 void SampledTermIndexBuilder::add_block_first_term(std::string_view first_term) {
+    // The reader rejects samples that do not strictly ascend.
+    DCHECK(first_terms_.empty() || std::string_view(first_terms_.back()) < first_term);
     first_terms_.emplace_back(first_term);
 }
 
@@ -120,6 +123,12 @@ Status parse_payload(Slice payload, std::vector<std::string>* terms) {
     for (uint32_t i = 0; i < n_blocks; ++i) {
         std::string term;
         RETURN_IF_ERROR(read_term_key(&src, prev, &term));
+        // locate() binary-searches the samples, so they must strictly ascend in unsigned byte
+        // order; samples {apple, bananas, banana} send banana to the apple block, which lacks it.
+        if (i > 0 && term <= prev) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                    "sampled_term_index: sample terms are not strictly ascending at block {}", i);
+        }
         prev = term;
         out.push_back(std::move(term));
     }

@@ -29,6 +29,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Immutable implementation of {@link ConnectorSession}.
@@ -180,6 +181,11 @@ public class ConnectorSessionImpl implements ConnectorSession {
     @Override
     public Map<String, String> getSessionProperties() {
         return sessionProperties;
+    }
+
+    @Override
+    public Set<String> getBackendCapabilities() {
+        return ConnectorBackendCapabilities.current();
     }
 
     @Override

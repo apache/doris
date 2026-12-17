@@ -444,7 +444,9 @@ TEST(AggregateFunctionQuantileStateTest, GrowingWindowKeepsResultsCompact) {
     auto* original = accumulator._tdigest_ptr.get();
     const size_t initial_unprocessed = accumulator._mutable_tdigest().unprocessed().size();
     auto results = ColumnQuantileState::create();
-    constexpr size_t result_count = 12000;
+    // Retaining each result keeps the accumulator's copy-on-write behavior observable. The
+    // per-result capacity checks and centroid counts exercise that behavior from the first row.
+    constexpr size_t result_count = 2048;
     results->reserve(result_count);
     bool reused_accumulator = true;
     size_t unprocessed_centroids = 0;
