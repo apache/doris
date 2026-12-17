@@ -339,6 +339,29 @@ class IvmDeltaRewriteState {
     }
 
     /**
+     * Returns true when a SNAPSHOT stream scan actually has pending delta partitions that require
+     * historical version reconstruction; an unchanged snapshot scan lowers to a plain OlapScan.
+     */
+    boolean requiresSnapshotRebuild(LogicalOlapTableStreamScan scan) {
+        if (!scan.isSnapshot()) {
+            return false;
+        }
+        if (includeExhaustedStreams) {
+            return true;
+        }
+        OlapTable baseTable = scan.getTable().getBaseTable();
+        OlapTableStream stream = baseTable == null ? null : streams.get(baseTable);
+        if (stream == null) {
+            return false;
+        }
+        List<Long> partitionIds = scan.getSelectedPartitionIds();
+        if (partitionIds.isEmpty()) {
+            partitionIds = new ArrayList<>(baseTable.getPartitionIds());
+        }
+        return hasPendingData(stream, partitionIds);
+    }
+
+    /**
      * Registers a CTE producer to be anchored at the rewrite root once recursive rewriting completes.
      * Keeping producers out of intermediate subtrees lets {@code LogicalPlanDeepCopier} copy
      * consumers cleanly across nested joins.
