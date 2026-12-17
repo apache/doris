@@ -647,24 +647,19 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
 
 class VariantExternalMetaBatchTest : public testing::Test {
 protected:
-    void SetUp() override {
+    void write_batches(const std::vector<size_t>& sizes) {
         footer->set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
         auto* root = footer->add_columns();
         root->set_unique_id(1);
         root->set_encoding(PLAIN_ENCODING);
         root->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
         PathInData("v").to_protobuf(root->mutable_column_path_info(), 1);
-        for (int i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < sizes.size(); ++i) {
             auto* child = footer->add_columns();
             child->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
             PathInData("v.k" + std::to_string(i)).to_protobuf(child->mutable_column_path_info(), 1);
             child->set_none_null_size(i + 1);
-            if (i == 2) {
-                // Force an entry larger than the batch budget between two small ranges.
-                child->set_function_name(std::string(1 << 20, 'x'));
-            } else if (i < 2) {
-                child->set_function_name(std::string(300 << 10, 'x'));
-            }
+            child->set_function_name(std::string(sizes[i], 'x'));
         }
         auto fs = io::global_local_filesystem();
         auto path = make_test_file_path("variant_ext_meta_batches.bin");
@@ -686,7 +681,28 @@ protected:
     io::FileReaderSPtr fr;
 };
 
+TEST_F(VariantExternalMetaBatchTest, BoundedBatchScratch) {
+    // Two increasing ordinary batches, an oversized entry, then another ordinary batch.
+    ASSERT_NO_FATAL_FAILURE(write_batches({1047900, 1047976, 1100000, 1024}));
+    auto recording = std::make_shared<RecordingFileReader>(fr);
+    VariantExternalMetaReader reader;
+    ASSERT_TRUE(reader.init_from_footer(footer, recording, 1).ok());
+    recording->clear_records();
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "BoundedBatchScratch");
+    auto scoped_tracker = SwitchThreadMemTrackerLimiter(tracker);
+    tracker->set_enable_check_limit(true);
+    tracker->set_limit(1280 << 10);
+    SubcolumnColumnMetaInfo tree;
+    VariantStatistics stats;
+    auto status = reader.load_all(&tree, &stats);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(recording->records().size(), 4);
+    EXPECT_EQ(stats.subcolumns_non_null_size.size(), 4);
+}
+
 TEST_F(VariantExternalMetaBatchTest, LoadExternalMetaAcrossBatchBoundaries) {
+    ASSERT_NO_FATAL_FAILURE(write_batches({300 << 10, 300 << 10, 1 << 20, 0}));
     auto recording = std::make_shared<RecordingFileReader>(fr);
     VariantExternalMetaReader reader;
     ASSERT_TRUE(reader.init_from_footer(footer, recording, 1).ok());
@@ -718,6 +734,7 @@ TEST_F(VariantExternalMetaBatchTest, LoadExternalMetaAcrossBatchBoundaries) {
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest assertions inflate it.
 TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedReader) {
+    ASSERT_NO_FATAL_FAILURE(write_batches({300 << 10, 300 << 10, 1 << 20, 0}));
     TabletColumn root;
     root.set_name("v");
     root.set_unique_id(1);
@@ -748,7 +765,11 @@ TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedR
         sync->set_call_back(read_point, [&](auto&& args) {
             if (++reads == 2) {
                 second_read.set_value();
-                resume.wait();
+                if (resume.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+                    *try_any_cast<Status*>(args[0]) =
+                            Status::IOError("timed out waiting to resume");
+                    return;
+                }
                 *try_any_cast<Status*>(args[0]) = injected;
             }
         });
@@ -758,27 +779,29 @@ TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedR
             sync->clear_call_back(read_point);
         });
 
-        auto first = std::async(std::launch::async, [&] {
-            SCOPED_INIT_THREAD_CONTEXT();
-            return failed->load_external_meta_once();
-        });
-        auto paused = second_read.get_future().wait_for(std::chrono::seconds(10));
-        if (paused != std::future_status::ready) {
-            resume_read.set_value();
-        }
-        ASSERT_EQ(paused, std::future_status::ready);
-
         std::promise<void> second_started;
-        auto second = std::async(std::launch::async, [&] {
-            SCOPED_INIT_THREAD_CONTEXT();
-            second_started.set_value();
-            return failed->load_external_meta_once();
-        });
-        second_started.get_future().wait();
-        auto pending = second.wait_for(std::chrono::milliseconds(50));
-        resume_read.set_value();
+        std::future<Status> first;
+        std::future<Status> second;
+        {
+            // Release the callback before either future can join during unwinding.
+            DEFER(resume_read.set_value());
+            first = std::async(std::launch::async, [&] {
+                SCOPED_INIT_THREAD_CONTEXT();
+                return failed->load_external_meta_once();
+            });
+            ASSERT_EQ(second_read.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
 
-        EXPECT_EQ(pending, std::future_status::timeout);
+            second = std::async(std::launch::async, [&] {
+                SCOPED_INIT_THREAD_CONTEXT();
+                second_started.set_value();
+                return failed->load_external_meta_once();
+            });
+            ASSERT_EQ(second_started.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+            EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+        }
+
         EXPECT_EQ(first.get().to_string(), injected.to_string());
         EXPECT_EQ(second.get().to_string(), injected.to_string());
         EXPECT_EQ(reads.load(), 2);
