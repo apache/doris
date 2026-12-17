@@ -249,6 +249,22 @@ suite("test_hive_topn_lazy_mat", "p0,external") {
             contains("row_ids: [__DORIS_GLOBAL_ROWID_COL__orc_topn_lazy_mat_table]")
         }
 
+        // Only the final projection uses name. A filter on the same column must keep it in the scan.
+        for (String table : ["orc_topn_lazy_mat_table", "parquet_topn_lazy_mat_table"]) {
+            def projection = "id, upper(name) from ${table} order by id, file_id limit 2 offset 1"
+            explain {
+                sql "select ${projection}"
+                contains("column_descs_lists[[`name` text NULL]]")
+            }
+            assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${projection}"),
+                         sql("select ${projection}"))
+            explain {
+                sql """select upper(name), value from ${table} where length(name) > 1
+                       order by id, file_id limit 2"""
+                contains("column_descs_lists[[`value` double NULL]]")
+            }
+        }
+
         // Output aliases must not be used to resolve physical Hive column indices.
         explain {
             sql "select name as lazy_alias from orc_topn_lazy_mat_table order by id limit 10;"

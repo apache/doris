@@ -35,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.table.VectorSearch;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -64,6 +65,39 @@ import java.util.Set;
 public class MaterializeProbeVisitorTest {
 
     @Test
+    public void testFileScanDefersInputUsedOnlyAboveTopN() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.supportsTopNLazyMaterialize()).thenReturn(true);
+        PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(scan.getTable()).thenReturn(table);
+        SlotReference slot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("payload", Type.STRING), ImmutableList.of());
+        Mockito.when(scan.getOutput()).thenReturn(ImmutableList.of(slot));
+        Mockito.when(scan.getOperativeSlots()).thenReturn(ImmutableList.of(slot));
+
+        MaterializeProbeVisitor probe = new MaterializeProbeVisitor();
+        Assertions.assertTrue(probe.visitPhysicalCatalogRelation(scan,
+                new MaterializeProbeVisitor.ProbeContext(slot)).isPresent());
+        Assertions.assertFalse(probe.visitPhysicalCatalogRelation(scan,
+                new MaterializeProbeVisitor.ProbeContext(slot, ImmutableSet.of(slot))).isPresent());
+    }
+
+    @Test
+    public void testTvfDefersInputUsedOnlyAboveTopN() {
+        PhysicalTVFRelation relation = mockSearchRelation(ConnectorSearchLazyMaterialization.TOP_LEVEL_COLUMNS);
+        SlotReference slot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), null,
+                new Column("payload", Type.STRING), ImmutableList.of());
+        Mockito.when(relation.getOutput()).thenReturn(ImmutableList.of(slot));
+        Mockito.when(relation.getOperativeSlots()).thenReturn(ImmutableList.of(slot));
+
+        MaterializeProbeVisitor probe = new MaterializeProbeVisitor();
+        Assertions.assertTrue(probe.visitPhysicalTVFRelation(relation,
+                new MaterializeProbeVisitor.ProbeContext(slot)).isPresent());
+        Assertions.assertFalse(probe.visitPhysicalTVFRelation(relation,
+                new MaterializeProbeVisitor.ProbeContext(slot, ImmutableSet.of(slot))).isPresent());
+    }
+
+    @Test
     public void testVectorFileScanCannotLoseItsRequestInALazyWrapper() {
         SlotReference slot = new SlotReference("value", IntegerType.INSTANCE);
         PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
@@ -75,7 +109,7 @@ public class MaterializeProbeVisitorTest {
 
     @Test
     public void testOlapScanRejectsRequiredMaterializedSlots() {
-        SlotReference baseSlot = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference baseSlot = new SlotReference("a", IntegerType.INSTANCE).withColumn(new Column("a", Type.INT));
         PhysicalOlapScan scan = mockBaseOlapScan(baseSlot);
 
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
@@ -89,7 +123,7 @@ public class MaterializeProbeVisitorTest {
 
     @Test
     public void testOlapScanRejectsSequenceMapTable() {
-        SlotReference baseSlot = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference baseSlot = new SlotReference("a", IntegerType.INSTANCE).withColumn(new Column("a", Type.INT));
         PhysicalOlapScan scan = mockBaseOlapScan(baseSlot);
         Mockito.when(scan.getTable().hasColumnSeqMapping()).thenReturn(true);
 
@@ -101,9 +135,17 @@ public class MaterializeProbeVisitorTest {
     }
 
     @Test
+    public void testOlapScanCannotFetchComputedSlotByRowId() {
+        SlotReference computed = new SlotReference("computed", IntegerType.INSTANCE);
+        PhysicalOlapScan scan = mockBaseOlapScan(computed);
+        Assertions.assertFalse(new MaterializeProbeVisitor().visitPhysicalOlapScan(scan,
+                new MaterializeProbeVisitor.ProbeContext(computed)).isPresent());
+    }
+
+    @Test
     public void testOlapScanUsesRelationSlotWithAccessPaths() {
         SlotReference contextSlot = new SlotReference("a", IntegerType.INSTANCE);
-        SlotReference relationSlot = contextSlot.withAccessPaths(
+        SlotReference relationSlot = contextSlot.withColumn(new Column("a", Type.INT)).withAccessPaths(
                 ImmutableList.of(ColumnAccessPath.data(ImmutableList.of("nested"))), ImmutableList.of());
         contextSlot = (SlotReference) contextSlot.withNullable(false);
         PhysicalOlapScan scan = mockBaseOlapScan(relationSlot);
@@ -175,7 +217,7 @@ public class MaterializeProbeVisitorTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void testPushedDownProjectSlotInputsAreRequiredMaterialized() {
+    public void testPushedDownAliasDoesNotRequireUnrelatedProjectInputs() {
         SlotReference baseSlot = new SlotReference("a", IntegerType.INSTANCE);
         SlotReference pushedDownSlot = new SlotReference("pushed", IntegerType.INSTANCE);
         Alias pushedDownAlias = new Alias(pushedDownSlot, "x");
@@ -195,7 +237,7 @@ public class MaterializeProbeVisitorTest {
         Optional<MaterializeSource> source = new MaterializeProbeVisitor().visitPhysicalProject(project, context);
 
         Assertions.assertFalse(source.isPresent());
-        Assertions.assertEquals(ImmutableSet.of(baseSlot, pushedDownSlot), requiredMaterializedSlots);
+        Assertions.assertEquals(ImmutableSet.of(pushedDownSlot), requiredMaterializedSlots);
     }
 
     @Test
@@ -307,7 +349,7 @@ public class MaterializeProbeVisitorTest {
         PhysicalTVFRelation relation = mockSearchRelation(ConnectorSearchLazyMaterialization.TOP_LEVEL_COLUMNS);
         SlotReference nestedSlot = Mockito.mock(SlotReference.class);
         Mockito.when(nestedSlot.hasSubColPath()).thenReturn(true);
-        // Backed by a base column and not operative, so only the nested access path keeps it in the scan.
+        // Backed by a base column, so only the nested access path keeps it in the scan.
         Mockito.when(nestedSlot.getOriginalColumn()).thenReturn(Optional.of(new Column("embedding", Type.INT)));
         Mockito.when(relation.getOutput()).thenReturn(ImmutableList.of(nestedSlot));
 
