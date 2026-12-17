@@ -56,6 +56,8 @@ public class JdbcConnectorProvider implements ConnectorProvider {
         // the engine's operator gate applies jdbc_driver_secure_path / the mandatory rule on CREATE + ALTER.
         // The engine masks passwords and complete JDBC connection URLs wherever it shows catalog properties.
         return ConnectorSecuritySurface.ofJdbcDriverUrls(null, "driver_url", "jdbc.driver_url")
+                .withMysqlJdbcUrlKeys(JdbcCatalogProperties.JDBC_URL,
+                        JdbcCatalogProperties.JDBC_PROPERTIES_PREFIX + JdbcCatalogProperties.JDBC_URL)
                 .withSensitiveKeys(JdbcCatalogProperties.sensitiveKeys());
     }
 }

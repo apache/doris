@@ -23,6 +23,7 @@
 
 #include "common/config.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -32,18 +33,6 @@ public:
     ~DNSCacheTest() override = default;
 
 protected:
-    void SetUp() override {
-        _saved_threshold = config::dns_cache_max_consecutive_failures;
-        _saved_log_every = config::dns_cache_log_every_n_failures;
-        _saved_negative_ttl = config::dns_cache_negative_ttl_seconds;
-    }
-
-    void TearDown() override {
-        config::dns_cache_max_consecutive_failures = _saved_threshold;
-        config::dns_cache_log_every_n_failures = _saved_log_every;
-        config::dns_cache_negative_ttl_seconds = _saved_negative_ttl;
-    }
-
     // Build a resolver whose failure behaviour can be flipped at runtime.  Failures are
     // reported as authoritative NXDOMAIN by default, which is what eviction requires.
     static DNSCache::Resolver make_resolver(bool* should_fail, const std::string& ip = "1.2.3.4",
@@ -87,9 +76,6 @@ protected:
     }
 
 private:
-    int32_t _saved_threshold = 0;
-    int32_t _saved_log_every = 0;
-    int32_t _saved_negative_ttl = 0;
 };
 
 // ── existing tests ────────────────────────────────────────────────────────────
@@ -108,9 +94,11 @@ TEST_F(DNSCacheTest, resolve_localhost) {
 }
 
 // Unresolvable hostname on first access returns InternalError and is NOT cached.
-TEST_F(DNSCacheTest, first_miss_does_not_cache) {
+DORIS_TEST_CONFIG(DNSCacheTest, first_miss_does_not_cache) {
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, first_miss_does_not_cache) {
     DNSCache cache;
     std::string ip;
     Status st = cache.get("this-host-does-not-exist.invalid", &ip);
@@ -135,9 +123,11 @@ TEST_F(DNSCacheTest, success_keeps_cache_stable) {
 // a cached host whose DNS record disappears keeps serving its stale IP forever,
 // exactly as it did before this fix.  Drive many refresh cycles (well past any
 // plausible threshold) and assert the entry is never dropped.
-TEST_F(DNSCacheTest, eviction_disabled_when_threshold_zero) {
+DORIS_TEST_CONFIG(DNSCacheTest, eviction_disabled_when_threshold_zero) {
     config::dns_cache_max_consecutive_failures = 0;
+}
 
+TEST_F(DNSCacheTest, eviction_disabled_when_threshold_zero) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail));
 
@@ -172,9 +162,11 @@ TEST_F(DNSCacheTest, eviction_disabled_when_threshold_zero) {
 
 // A hostname that was once successfully resolved is evicted from the cache after
 // dns_cache_max_consecutive_failures refresh cycles of continuous DNS failure.
-TEST_F(DNSCacheTest, evicts_after_threshold) {
+DORIS_TEST_CONFIG(DNSCacheTest, evicts_after_threshold) {
     config::dns_cache_max_consecutive_failures = 3;
+}
 
+TEST_F(DNSCacheTest, evicts_after_threshold) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail));
 
@@ -200,9 +192,11 @@ TEST_F(DNSCacheTest, evicts_after_threshold) {
 
 // One successful resolution resets the failure counter, so a full threshold of
 // additional failures is required before the next eviction.
-TEST_F(DNSCacheTest, success_resets_failure_count) {
+DORIS_TEST_CONFIG(DNSCacheTest, success_resets_failure_count) {
     config::dns_cache_max_consecutive_failures = 3;
+}
 
+TEST_F(DNSCacheTest, success_resets_failure_count) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail));
 
@@ -231,9 +225,11 @@ TEST_F(DNSCacheTest, success_resets_failure_count) {
 
 // A hostname that was never successfully cached must not accumulate entries in
 // failure_count, regardless of how many times get() is called (fix for 7.2).
-TEST_F(DNSCacheTest, failure_count_does_not_grow_for_never_cached_host) {
+DORIS_TEST_CONFIG(DNSCacheTest, failure_count_does_not_grow_for_never_cached_host) {
     config::dns_cache_negative_ttl_seconds = 0; // no tombstone, so every call reaches the resolver
+}
 
+TEST_F(DNSCacheTest, failure_count_does_not_grow_for_never_cached_host) {
     int resolver_calls = 0;
     auto always_fail = [&resolver_calls](const std::string&, std::string&, bool,
                                          int* gai_err) -> Status {
@@ -258,10 +254,12 @@ TEST_F(DNSCacheTest, failure_count_does_not_grow_for_never_cached_host) {
 
 // After a hostname is evicted, subsequent get() calls must not re-accumulate
 // entries in failure_count (fix for 7.2).
-TEST_F(DNSCacheTest, failure_count_does_not_grow_after_eviction) {
+DORIS_TEST_CONFIG(DNSCacheTest, failure_count_does_not_grow_after_eviction) {
     config::dns_cache_max_consecutive_failures = 2;
     config::dns_cache_negative_ttl_seconds = 3600; // keep negative cache active
+}
 
+TEST_F(DNSCacheTest, failure_count_does_not_grow_after_eviction) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail));
 
@@ -291,9 +289,11 @@ TEST_F(DNSCacheTest, failure_count_does_not_grow_after_eviction) {
 // The injected resolver erases the host while DNS resolution is "in flight",
 // mimicking what the refresh thread would do.  Under the cache.find() re-check
 // added to the unique_lock section, failure_count must NOT be re-introduced.
-TEST_F(DNSCacheTest, failure_count_not_reintroduced_on_eviction_race) {
+DORIS_TEST_CONFIG(DNSCacheTest, failure_count_not_reintroduced_on_eviction_race) {
     config::dns_cache_max_consecutive_failures = 1000; // disable auto-eviction
+}
 
+TEST_F(DNSCacheTest, failure_count_not_reintroduced_on_eviction_race) {
     DNSCache* cache_ptr = nullptr;
     auto racing_resolver = [&cache_ptr](const std::string& host, std::string&, bool,
                                         int* gai_err) -> Status {
@@ -336,10 +336,12 @@ TEST_F(DNSCacheTest, failure_count_not_reintroduced_on_eviction_race) {
 
 // After a hostname is evicted, get() must return an error immediately without
 // invoking the resolver, as long as the negative-cache TTL has not expired.
-TEST_F(DNSCacheTest, negative_cache_blocks_resolver_after_eviction) {
+DORIS_TEST_CONFIG(DNSCacheTest, negative_cache_blocks_resolver_after_eviction) {
     config::dns_cache_max_consecutive_failures = 2;
     config::dns_cache_negative_ttl_seconds = 3600; // will not expire during test
+}
 
+TEST_F(DNSCacheTest, negative_cache_blocks_resolver_after_eviction) {
     int resolver_calls = 0;
     bool should_fail = false;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -366,10 +368,12 @@ TEST_F(DNSCacheTest, negative_cache_blocks_resolver_after_eviction) {
 // Once the negative-cache TTL expires (simulated by clearing the map), get()
 // must attempt a fresh resolve; on success the host re-enters the main cache
 // and the negative-cache entry is removed.
-TEST_F(DNSCacheTest, negative_cache_retries_after_ttl_expiry) {
+DORIS_TEST_CONFIG(DNSCacheTest, negative_cache_retries_after_ttl_expiry) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, negative_cache_retries_after_ttl_expiry) {
     int resolver_calls = 0;
     bool should_fail = false;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -403,10 +407,12 @@ TEST_F(DNSCacheTest, negative_cache_retries_after_ttl_expiry) {
 // A concurrent successful resolution between _update() returning and the
 // threshold check must prevent eviction: _erase_if_still_failing() re-reads
 // the live failure_count under its own lock so a reset counter is not lost.
-TEST_F(DNSCacheTest, concurrent_success_prevents_stale_eviction) {
+DORIS_TEST_CONFIG(DNSCacheTest, concurrent_success_prevents_stale_eviction) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, concurrent_success_prevents_stale_eviction) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail));
 
@@ -431,10 +437,12 @@ TEST_F(DNSCacheTest, concurrent_success_prevents_stale_eviction) {
 // When _resolve_hostname returns a stale cached IP after a concurrent eviction,
 // _update must not reinsert it (which would undo the eviction and clear the
 // negative-cache tombstone).
-TEST_F(DNSCacheTest, stale_fallback_not_reinserted_after_concurrent_eviction) {
+DORIS_TEST_CONFIG(DNSCacheTest, stale_fallback_not_reinserted_after_concurrent_eviction) {
     config::dns_cache_max_consecutive_failures = 1000; // disable threshold-based eviction
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, stale_fallback_not_reinserted_after_concurrent_eviction) {
     DNSCache* cache_ptr = nullptr;
     auto racing_resolver = [&cache_ptr](const std::string& host, std::string&, bool,
                                         int* gai_err) -> Status {
@@ -470,10 +478,12 @@ TEST_F(DNSCacheTest, stale_fallback_not_reinserted_after_concurrent_eviction) {
 
 // After negative-cache TTL expiry and DNS still failing, get() must re-arm the
 // negative cache so the retry rate stays bounded at one attempt per TTL period.
-TEST_F(DNSCacheTest, negative_cache_rearms_on_continued_failure_after_ttl_expiry) {
+DORIS_TEST_CONFIG(DNSCacheTest, negative_cache_rearms_on_continued_failure_after_ttl_expiry) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, negative_cache_rearms_on_continued_failure_after_ttl_expiry) {
     int resolver_calls = 0;
     bool should_fail = false;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -510,10 +520,12 @@ TEST_F(DNSCacheTest, negative_cache_rearms_on_continued_failure_after_ttl_expiry
 
 // Setting dns_cache_negative_ttl_seconds to 0 after eviction must immediately
 // disable the negative cache for existing entries.
-TEST_F(DNSCacheTest, negative_cache_disabled_when_ttl_set_to_zero) {
+DORIS_TEST_CONFIG(DNSCacheTest, negative_cache_disabled_when_ttl_set_to_zero) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, negative_cache_disabled_when_ttl_set_to_zero) {
     int resolver_calls = 0;
     bool should_fail = false;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -533,7 +545,7 @@ TEST_F(DNSCacheTest, negative_cache_disabled_when_ttl_set_to_zero) {
     EXPECT_EQ(calls_at_eviction, resolver_calls);
 
     // Now disable negative cache by setting TTL to 0 — simulates config change.
-    config::dns_cache_negative_ttl_seconds = 0;
+    test::set_config(config::dns_cache_negative_ttl_seconds, 0);
     should_fail = false;
 
     // get() must now retry immediately (TTL disabled) and succeed.
@@ -544,10 +556,12 @@ TEST_F(DNSCacheTest, negative_cache_disabled_when_ttl_set_to_zero) {
 
 // Decreasing dns_cache_negative_ttl_seconds applies to existing tombstones:
 // a tombstone created with TTL=3600 must honor the new smaller TTL.
-TEST_F(DNSCacheTest, negative_cache_honors_decreased_ttl) {
+DORIS_TEST_CONFIG(DNSCacheTest, negative_cache_honors_decreased_ttl) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, negative_cache_honors_decreased_ttl) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail));
 
@@ -560,7 +574,7 @@ TEST_F(DNSCacheTest, negative_cache_honors_decreased_ttl) {
     ASSERT_EQ(1u, cache.negative_cache_size_for_test());
 
     // Decrease TTL to 1 second and backdate the entry to make it look older.
-    config::dns_cache_negative_ttl_seconds = 1;
+    test::set_config(config::dns_cache_negative_ttl_seconds, 1);
     cache._expire_negative_cache_for_test(); // backdate far → past any 1s deadline
 
     should_fail = false;
@@ -572,10 +586,12 @@ TEST_F(DNSCacheTest, negative_cache_honors_decreased_ttl) {
 
 // Only one thread claims the expired negative-cache retry; a second concurrent
 // caller sees the re-armed entry and gets the cheap error.
-TEST_F(DNSCacheTest, single_flight_retry_after_negative_ttl_expiry) {
+DORIS_TEST_CONFIG(DNSCacheTest, single_flight_retry_after_negative_ttl_expiry) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, single_flight_retry_after_negative_ttl_expiry) {
     int resolver_calls = 0;
     bool should_fail = false;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -604,10 +620,12 @@ TEST_F(DNSCacheTest, single_flight_retry_after_negative_ttl_expiry) {
 
 // After _refresh_once() runs, the negative-cache tombstone must still be present
 // so that get() can recognize the host as evicted and bound retry rate.
-TEST_F(DNSCacheTest, refresh_does_not_erase_negative_cache_tombstone) {
+DORIS_TEST_CONFIG(DNSCacheTest, refresh_does_not_erase_negative_cache_tombstone) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, refresh_does_not_erase_negative_cache_tombstone) {
     int resolver_calls = 0;
     bool should_fail = false;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -644,10 +662,12 @@ TEST_F(DNSCacheTest, refresh_does_not_erase_negative_cache_tombstone) {
 // A resolver outage reports transient errors (EAI_AGAIN) for every hostname at once.
 // Those must never evict: the backends are still alive at their last known IP, and
 // dropping the cache would turn a DNS incident into a cluster-wide RPC outage.
-TEST_F(DNSCacheTest, transient_failure_never_evicts) {
+DORIS_TEST_CONFIG(DNSCacheTest, transient_failure_never_evicts) {
     config::dns_cache_max_consecutive_failures = 3;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, transient_failure_never_evicts) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail, "1.2.3.4", EAI_AGAIN));
 
@@ -678,10 +698,12 @@ TEST_F(DNSCacheTest, transient_failure_never_evicts) {
 // Once the resolver comes back and authoritatively answers NXDOMAIN, the host is
 // evicted on that cycle - the failures accumulated during the outage still count
 // toward the threshold, only the eviction action was withheld.
-TEST_F(DNSCacheTest, authoritative_failure_after_transient_evicts) {
+DORIS_TEST_CONFIG(DNSCacheTest, authoritative_failure_after_transient_evicts) {
     config::dns_cache_max_consecutive_failures = 3;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, authoritative_failure_after_transient_evicts) {
     bool should_fail = false;
     int fail_gai_err = EAI_AGAIN;
     DNSCache cache([&should_fail, &fail_gai_err](const std::string&, std::string& out, bool,
@@ -716,10 +738,12 @@ TEST_F(DNSCacheTest, authoritative_failure_after_transient_evicts) {
 
 // _erase_if_still_failing() re-reads the state under the erase lock, so a host whose
 // most recent failure turned transient is spared even if the count is past threshold.
-TEST_F(DNSCacheTest, erase_skipped_when_last_failure_is_transient) {
+DORIS_TEST_CONFIG(DNSCacheTest, erase_skipped_when_last_failure_is_transient) {
     config::dns_cache_max_consecutive_failures = 1;
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, erase_skipped_when_last_failure_is_transient) {
     bool should_fail = false;
     DNSCache cache(make_resolver(&should_fail));
 
@@ -744,9 +768,11 @@ TEST_F(DNSCacheTest, erase_skipped_when_last_failure_is_transient) {
 // A hostname that has never resolved never enters `cache`, so it never reaches the
 // eviction path. It must still be tombstoned, otherwise every get() pays a full
 // blocking getaddrinfo - and many of those calls run on bthreads.
-TEST_F(DNSCacheTest, first_miss_is_negative_cached) {
+DORIS_TEST_CONFIG(DNSCacheTest, first_miss_is_negative_cached) {
     config::dns_cache_negative_ttl_seconds = 3600;
+}
 
+TEST_F(DNSCacheTest, first_miss_is_negative_cached) {
     int resolver_calls = 0;
     bool should_fail = true;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -776,9 +802,11 @@ TEST_F(DNSCacheTest, first_miss_is_negative_cached) {
 }
 
 // Setting the TTL to 0 keeps the legacy behavior: no tombstone for a first miss.
-TEST_F(DNSCacheTest, first_miss_not_negative_cached_when_ttl_disabled) {
+DORIS_TEST_CONFIG(DNSCacheTest, first_miss_not_negative_cached_when_ttl_disabled) {
     config::dns_cache_negative_ttl_seconds = 0;
+}
 
+TEST_F(DNSCacheTest, first_miss_not_negative_cached_when_ttl_disabled) {
     int resolver_calls = 0;
     bool should_fail = true;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
@@ -796,9 +824,11 @@ TEST_F(DNSCacheTest, first_miss_not_negative_cached_when_ttl_disabled) {
 // _refresh_once() must bail out as soon as the stop flag is set. Each _update() inside
 // it blocks in getaddrinfo, so a cycle over a cluster with dead DNS can run for minutes
 // and would otherwise hold up ~DNSCache()'s join() for exactly that long.
-TEST_F(DNSCacheTest, refresh_stops_early_when_stopping) {
+DORIS_TEST_CONFIG(DNSCacheTest, refresh_stops_early_when_stopping) {
     config::dns_cache_max_consecutive_failures = 0; // isolate: no eviction in play
+}
 
+TEST_F(DNSCacheTest, refresh_stops_early_when_stopping) {
     int resolver_calls = 0;
     bool should_fail = false;
     DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));

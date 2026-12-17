@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <gen_cpp/Types_types.h>
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -58,7 +60,7 @@ struct CacheAdmissionContext {
     bool is_warmup {false};
 
     /// Capture only the cache-admission fields that remain valid after the query thread returns.
-    static CacheAdmissionContext from_cache_context(const CacheContext& context, int64_t tablet_id);
+    static CacheAdmissionContext from_cache_context(const CacheContext& context);
 
     /// Recreate the worker-local cache context and attach its temporary statistics sink.
     CacheContext to_cache_context(ReadStatistics* stats) const;

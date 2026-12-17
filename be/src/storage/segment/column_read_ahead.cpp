@@ -23,6 +23,7 @@
 
 #include "common/cast_set.h"
 #include "common/logging.h"
+#include "cpp/sync_point.h"
 #include "io/fs/read_ahead_metrics.h"
 #include "runtime/runtime_profile.h"
 
@@ -91,6 +92,9 @@ void ColumnReadAhead::plan(const rowid_t* current_rowids, size_t count,
     _discard_passed_pages(_page_for_ordinal(current_rowids[_reverse ? count - 1 : 0]).page_index,
                           output);
     SCOPED_RAW_TIMER(&output->current_batch_plan_ns);
+    // This and the discard below can take less than one tick of the clock (1 us on macOS); tests
+    // pause in them to check that their time is counted.
+    TEST_SYNC_POINT("ColumnReadAhead::plan:current_batch");
     const rowid_t* begin = current_rowids;
     const rowid_t* end = current_rowids + count;
     while (begin != end) {
@@ -181,6 +185,7 @@ void ColumnReadAhead::_add_page(const ColumnReadAheadPage& page, ColumnReadAhead
 
 void ColumnReadAhead::_discard_passed_pages(int32_t page_index, ColumnReadAheadPlan* output) {
     SCOPED_RAW_TIMER(&output->window_discard_ns);
+    TEST_SYNC_POINT("ColumnReadAhead::_discard_passed_pages");
     // Only the prefix/suffix behind the reader can retire; the rest of the window stays intact.
     auto entry = _reverse ? _window.upper_bound(page_index) : _window.begin();
     while (entry != _window.end() && (_reverse || entry->first < page_index)) {

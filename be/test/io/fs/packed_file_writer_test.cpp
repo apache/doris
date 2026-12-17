@@ -28,6 +28,7 @@
 #include "io/fs/file_writer.h"
 #include "io/fs/packed_file_manager.h"
 #include "io/fs/path.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris::io {
@@ -89,11 +90,6 @@ private:
 class PackedFileWriterTest : public testing::Test {
 protected:
     void SetUp() override {
-        _old_small_threshold = config::small_file_threshold_bytes;
-        _old_merge_threshold = config::packed_file_size_threshold_bytes;
-        config::small_file_threshold_bytes = 100;
-        config::packed_file_size_threshold_bytes = 1024;
-
         // Initialize PackedFileManager for testing
         auto* manager = PackedFileManager::instance();
         static_cast<void>(manager->init());
@@ -105,16 +101,14 @@ protected:
         _append_info.txn_id = 6789;
     }
 
-    void TearDown() override {
-        config::small_file_threshold_bytes = _old_small_threshold;
-        config::packed_file_size_threshold_bytes = _old_merge_threshold;
-    }
-
-    int64_t _old_small_threshold = 0;
-    int64_t _old_merge_threshold = 0;
     std::unique_ptr<MockFileWriterForMerge> _inner_writer;
     PackedAppendContext _append_info;
 };
+
+DORIS_TEST_SUITE_CONFIG(PackedFileWriterTest) {
+    config::small_file_threshold_bytes = 100;
+    config::packed_file_size_threshold_bytes = 1024;
+}
 
 TEST_F(PackedFileWriterTest, SmallFileBuffered) {
     Path file_path("small_file");

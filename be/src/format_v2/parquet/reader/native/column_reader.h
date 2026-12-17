@@ -46,7 +46,8 @@ class time_zone;
 
 namespace doris::format::parquet {
 class ParquetFileCrypto;
-}
+struct ParquetLocalReadAhead;
+} // namespace doris::format::parquet
 
 namespace doris::io {
 struct IOContext;
@@ -59,6 +60,8 @@ using segment_v2::RowRanges;
 
 struct ColumnReaderOptions {
     size_t max_buf_size = 0;
+    // Used only during reader construction, including recursive leaf creation.
+    ParquetLocalReadAhead* local_read_ahead = nullptr;
     const cctz::time_zone* timezone = nullptr;
     std::optional<const cctz::time_zone*> int96_timezone_override = std::nullopt;
     bool enable_page_cache = false;
@@ -481,6 +484,9 @@ private:
     size_t retained_batch_scratch_bytes() const;
     size_t active_batch_scratch_bytes() const;
 
+    Status _get_page_read_ranges(int64_t* right_row, RowRanges* read_ranges,
+                                 bool reconcile_selected_header = true);
+    Status _reconcile_page_read_ranges(int64_t* right_row, RowRanges* read_ranges);
     Status _skip_values(size_t num_values);
     Status _read_values(size_t num_values, ColumnPtr& doris_column, const DataTypePtr& type,
                         FilterMap& filter_map, bool is_dict_filter);

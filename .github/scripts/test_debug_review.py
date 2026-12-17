@@ -179,13 +179,23 @@ class DebugReviewTest(unittest.TestCase):
                 self.assertIn("state=error", failed)
                 self.assertIn("context=code-review/source/automated/pr-42/base-" + "b"*40, failed)
 
-    def test_stale_snapshot_does_not_submit(self):
-        self.api.reset_mock()
-        self.fc.reset_mock()
-        self.api.return_value = dict(self.pr, base={"sha": "c"*40})
-        debug.review(42, "a"*40, "b"*40)
-        self.fc.assert_not_called()
-        self.assertEqual([], self.posts())
+    def test_superseded_snapshot_reports_failure_without_dispatch_or_status_writes(self):
+        root = self.event.parent
+        for attempt in ("1", "2"):
+            for pr in (dict(self.pr, head={"sha": "d"*40}), dict(self.pr, base={"sha": "c"*40}),
+                       dict(self.pr, state="closed")):
+                with self.subTest(attempt=attempt, pr=pr), patch.dict(
+                        os.environ, PR_NUMBER="42", HEAD_SHA="a"*40, BASE_SHA="b"*40, GITHUB_RUN_ATTEMPT=attempt,
+                        GITHUB_OUTPUT=str(root / "output"), GITHUB_STEP_SUMMARY=str(root / "summary")):
+                    (root / "output").write_text("")
+                    (root / "summary").write_text("")
+                    self.api.return_value = pr
+                    with self.assertRaisesRegex(SystemExit, "Post a new /review"):
+                        debug.submit_current_review()
+                    self.fc.assert_not_called()
+                    self.assertEqual([], self.posts())
+                    self.assertEqual(["superseded=true"], (root / "output").read_text().splitlines())
+                    self.assertIn("Review was not submitted", (root / "summary").read_text())
 
     def test_malformed_success_never_passes(self):
         for fields in (dict(state="success"), dict(review_url="https://example.org/"), dict(p1=False)):
@@ -214,5 +224,8 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertIn("queue: max", jobs)
         aggregate = jobs.split("  aggregate-review:", 1)[1]
         self.assertIn("needs: [review-inputs, cloud-review]", aggregate)
-        self.assertIn("if: always() && needs.review-inputs.outputs.head != '' && needs.cloud-review.result != 'skipped'", aggregate)
+        self.assertIn("superseded: ${{ steps.submit.outputs.superseded }}", jobs)
+        self.assertIn("id: submit", jobs)
+        self.assertIn("always() && needs.review-inputs.outputs.head != ''", aggregate)
+        self.assertIn("needs.cloud-review.result != 'skipped' && needs.cloud-review.outputs.superseded != 'true'", aggregate)
         self.assertIn("head_sha: ${{ needs.review-inputs.outputs.head }}", aggregate)

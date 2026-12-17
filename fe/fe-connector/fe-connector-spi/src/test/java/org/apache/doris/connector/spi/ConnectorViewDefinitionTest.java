@@ -75,15 +75,17 @@ public class ConnectorViewDefinitionTest {
     }
 
     @Test
-    public void equalsAndHashCodeKeyOnAllThreeFields() {
+    public void equalsAndHashCodeKeyOnAllFields() {
         List<ConnectorColumn> columns = Collections.singletonList(col("a"));
         ConnectorViewDefinition base = new ConnectorViewDefinition("SELECT 1", "spark", columns);
         Assertions.assertEquals(base, new ConnectorViewDefinition("SELECT 1", "spark",
                 Collections.singletonList(col("a"))));
         Assertions.assertEquals(base.hashCode(), new ConnectorViewDefinition("SELECT 1", "spark",
                 Collections.singletonList(col("a"))).hashCode());
-        // MUTATION: an equals/hashCode that ignores sql, dialect, OR columns would collapse distinct
+        // MUTATION: an equals/hashCode that ignores SQL, dialect, columns or database would collapse distinct
         // definitions -> one of these goes red.
+        Assertions.assertNotEquals(base, new ConnectorViewDefinition("SELECT 1", "spark", columns, "source"));
+        Assertions.assertNotEquals(base, new ConnectorViewDefinition("SELECT 1", "spark", columns, ""));
         Assertions.assertNotEquals(base, new ConnectorViewDefinition("SELECT 2", "spark", columns));
         Assertions.assertNotEquals(base, new ConnectorViewDefinition("SELECT 1", "trino", columns));
         Assertions.assertNotEquals(base, new ConnectorViewDefinition("SELECT 1", "spark",

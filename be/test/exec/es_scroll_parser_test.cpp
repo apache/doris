@@ -17,6 +17,8 @@
 
 #include "format/table/es/es_scroll_parser.h"
 
+#include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <re2/re2.h>

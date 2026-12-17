@@ -32,6 +32,7 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris {
 
@@ -40,6 +41,9 @@ constexpr int64_t LOAD_ID_HI = 2;
 constexpr int64_t NUM_STREAM = 3;
 constexpr static std::string_view tmp_dir = "./ut_dir/empty_index_file";
 class EmptyIndexFileTest : public testing::TestWithParam<InvertedIndexStorageFormatPB> {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
     struct WriteState {
         size_t bytes_appended = 0;
         int data_calls = 0;
@@ -148,7 +152,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {

@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 
+#include "core/block/block.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -28,6 +29,7 @@
 #include "core/value/bitmap_value.h"
 #include "exprs/function/array/function_array_utils.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
 
 namespace doris {
 using namespace ut_type;

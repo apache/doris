@@ -27,6 +27,7 @@
 
 #include "common/status.h"
 #include "core/column/column.h"
+#include "core/custom_allocator.h"
 #include "format_v2/file_reader.h"
 #include "runtime/runtime_profile.h"
 
@@ -77,8 +78,7 @@ public:
 
     Status init(RuntimeState* state) override;
     void set_batch_size(size_t batch_size) override;
-    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                 bool* was_split) const override;
+    Result<PhysicalSplitPlan> build_physical_splits() const override;
     Status get_schema(std::vector<format::ColumnDefinition>* const file_schema) const override;
     std::unique_ptr<format::TableColumnMapper> create_column_mapper(
             format::TableColumnMapperOptions options) const override;
@@ -141,6 +141,8 @@ private:
     void _collect_profile() const;
 
     DataTypePtr _convert_to_doris_type(const ::orc::Type& type) const;
+    Status _apply_output_bindings(const ::orc::Type& root,
+                                  const std::vector<format::FileColumnReadBinding>& bindings);
     DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type) const;
@@ -231,6 +233,7 @@ private:
     OrcProfile _orc_profile; // RuntimeProfile counters
     std::optional<format::GlobalRowIdContext> _global_rowid_context;
     bool _enable_mapping_timestamp_tz = false;
+    std::set<uint64_t, std::less<>, CustomStdAllocator<uint64_t>> _uuid_column_ids;
     size_t _batch_size = 0;
     std::shared_ptr<const FileContext> _file_context;
     int64_t _format_split_id = -1;

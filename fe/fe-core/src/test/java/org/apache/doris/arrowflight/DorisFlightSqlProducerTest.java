@@ -18,7 +18,6 @@
 package org.apache.doris.arrowflight;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.auth2.FlightAuthResult;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.results.FlightSqlChannel;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
@@ -32,6 +31,7 @@ import org.apache.doris.common.IncrWindowNotReadyException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectPoolTestSupport;
 import org.apache.doris.qe.ConnectScheduler;
@@ -61,9 +61,11 @@ import org.apache.arrow.flight.FlightProducer.CallContext;
 import org.apache.arrow.flight.FlightProducer.StreamListener;
 import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStatusCode;
+import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.GetSessionOptionsRequest;
 import org.apache.arrow.flight.GetSessionOptionsResult;
 import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.PutResult;
 import org.apache.arrow.flight.Result;
 import org.apache.arrow.flight.SessionOptionValueFactory;
 import org.apache.arrow.flight.SetSessionOptionsRequest;
@@ -73,6 +75,7 @@ import org.apache.arrow.flight.sql.FlightSqlUtils;
 import org.apache.arrow.flight.sql.impl.FlightSql.ActionCreatePreparedStatementRequest;
 import org.apache.arrow.flight.sql.impl.FlightSql.ActionCreatePreparedStatementResult;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandGetCatalogs;
+import org.apache.arrow.flight.sql.impl.FlightSql.CommandPreparedStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
@@ -205,8 +208,7 @@ public class DorisFlightSqlProducerTest {
      * <p>Before that fix, each prepare allocated a {@link org.apache.arrow.vector.VectorSchemaRoot}
      * via {@code FlightSqlChannel.createOneOneSchemaRoot("ResultMeta", ...)} and read only its
      * {@code Schema}, never closing the root, leaking one off-heap {@code VarCharVector} buffer per
-     * prepare. Because Arrow Flight has no parameter binding, every client query triggers a fresh
-     * prepare, so the leak grows monotonically until {@code MaxDirectMemorySize} is exhausted.
+     * prepare. Clients that frequently prepare statements exhaust {@code MaxDirectMemorySize} over time.
      *
      * <p>Prepare now advertises the analyzed result schema; that {@code ResultMeta} placeholder is left
      * for a statement whose schema only running it can tell, such as a request that sets a variable
@@ -224,7 +226,7 @@ public class DorisFlightSqlProducerTest {
 
         FlightSessionsManager sessionsManager = new FlightSessionsManager() {
             @Override
-            public String openSession(FlightAuthResult authResult) {
+            public String openSession(AuthenticateResponse response, String remoteIp) {
                 throw new UnsupportedOperationException("not exercised by this test");
             }
 
@@ -487,6 +489,24 @@ public class DorisFlightSqlProducerTest {
             Assertions.assertTrue(completed, "the action did not complete");
             Assertions.assertEquals(1, values.size(), "the action answered " + values);
             return values.get(0);
+        }
+    }
+
+    @Test
+    public void testParameterUploadChecksPreparedHandle() throws Exception {
+        ConnectContext ctx = ConnectContext.forFlight("token");
+        CommandPreparedStatementQuery command = CommandPreparedStatementQuery.newBuilder()
+                .setPreparedStatementHandle(ByteString.copyFromUtf8("token:missing")).build();
+        FlightStream stream = Mockito.mock(FlightStream.class);
+        Answer<PutResult> answer = new Answer<>();
+        try (DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
+                Location.forGrpcInsecure("127.0.0.1", 9090), sessionsOf(ctx))) {
+            producer.acceptPutPreparedStatementQuery(command, callOf("token"), stream, answer).run();
+            Assertions.assertEquals(FlightStatusCode.NOT_FOUND,
+                    ((FlightRuntimeException) answer.error).status().code());
+            Mockito.verifyNoInteractions(stream);
+        } finally {
+            ctx.getFlightSqlChannel().close();
         }
     }
 

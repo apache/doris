@@ -17,12 +17,15 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 
 import com.google.gson.annotations.SerializedName;
 import com.googlecode.ipv6.IPv6Address;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.regex.Pattern;
 
 public class IPv6Literal extends LiteralExpr {
@@ -121,6 +124,16 @@ public class IPv6Literal extends LiteralExpr {
     @Override
     public int hashCode() {
         return 31 * super.hashCode() + parseAddress(this.value).hashCode();
+    }
+
+    @Override
+    public ByteBuffer getHashValue(PrimitiveType type) {
+        IPv6Address address = parseAddress(value);
+        ByteBuffer buffer = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.putLong(address.getLowBits());
+        buffer.putLong(address.getHighBits());
+        buffer.flip();
+        return buffer;
     }
 
     // IPv6Address keeps the full 128-bit value for IPv4-mapped literals
