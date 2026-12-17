@@ -19,6 +19,9 @@
 
 #include <crc32c/crc32c.h>
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -28,10 +31,13 @@
 
 #include "common/exception.h"
 #include "core/field.h"
+#include "cpp/sync_point.h"
 #include "gtest/gtest.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "storage/iterators.h"
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader_cache.h"
@@ -44,6 +50,7 @@
 #include "storage/types.h"
 #include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
+#include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 
 using namespace doris;
@@ -638,41 +645,65 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     EXPECT_TRUE(has);
 }
 
-TEST(ExternalColMetaUtilTest, LoadExternalMetaAcrossBatchBoundaries) {
-    auto footer = std::make_shared<SegmentFooterPB>();
-    footer->set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
-    auto* root = footer->add_columns();
-    root->set_unique_id(1);
-    root->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
-    PathInData("v").to_protobuf(root->mutable_column_path_info(), 1);
-    for (int i = 0; i < 4; ++i) {
-        auto* child = footer->add_columns();
-        child->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
-        PathInData("v.k" + std::to_string(i)).to_protobuf(child->mutable_column_path_info(), 1);
-        child->set_none_null_size(i + 1);
-        if (i == 2) {
-            // Force an entry larger than the batch budget between two small ranges.
-            child->set_function_name(std::string(1 << 20, 'x'));
+class VariantExternalMetaBatchTest : public testing::Test {
+protected:
+    void SetUp() override {
+        footer->set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
+        auto* root = footer->add_columns();
+        root->set_unique_id(1);
+        root->set_encoding(PLAIN_ENCODING);
+        root->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
+        PathInData("v").to_protobuf(root->mutable_column_path_info(), 1);
+        for (int i = 0; i < 4; ++i) {
+            auto* child = footer->add_columns();
+            child->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
+            PathInData("v.k" + std::to_string(i)).to_protobuf(child->mutable_column_path_info(), 1);
+            child->set_none_null_size(i + 1);
+            if (i == 2) {
+                // Force an entry larger than the batch budget between two small ranges.
+                child->set_function_name(std::string(1 << 20, 'x'));
+            } else if (i < 2) {
+                child->set_function_name(std::string(300 << 10, 'x'));
+            }
         }
-    }
-    auto fs = io::global_local_filesystem();
-    auto path = make_test_file_path("variant_ext_meta_batches.bin");
-    io::FileWriterPtr fw;
-    ASSERT_TRUE(fs->create_file(path, &fw).ok());
-    ASSERT_TRUE(ExternalColMetaUtil::write_external_column_meta(
-                        fw.get(), footer.get(), CompressionTypePB::LZ4,
-                        [&](const std::vector<Slice>& slices) {
-                            return fw->appendv(slices.data(), slices.size());
-                        })
-                        .ok());
-    ASSERT_TRUE(fw->close().ok());
+        auto fs = io::global_local_filesystem();
+        auto path = make_test_file_path("variant_ext_meta_batches.bin");
+        io::FileWriterPtr fw;
+        ASSERT_TRUE(fs->create_file(path, &fw).ok());
+        ASSERT_TRUE(ExternalColMetaUtil::write_external_column_meta(
+                            fw.get(), footer.get(), CompressionTypePB::LZ4,
+                            [&](const std::vector<Slice>& slices) {
+                                return fw->appendv(slices.data(), slices.size());
+                            })
+                            .ok());
+        ASSERT_TRUE(fw->close().ok());
 
+        io::FileReaderOptions opts;
+        ASSERT_TRUE(fs->open_file(path, &fr, &opts).ok());
+    }
+
+    std::shared_ptr<SegmentFooterPB> footer = std::make_shared<SegmentFooterPB>();
     io::FileReaderSPtr fr;
-    io::FileReaderOptions opts;
-    ASSERT_TRUE(fs->open_file(path, &fr, &opts).ok());
+};
+
+TEST_F(VariantExternalMetaBatchTest, LoadExternalMetaAcrossBatchBoundaries) {
     auto recording = std::make_shared<RecordingFileReader>(fr);
     VariantExternalMetaReader reader;
     ASSERT_TRUE(reader.init_from_footer(footer, recording, 1).ok());
+    recording->clear_records();
+    {
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                        "VariantExternalMetadataBatch");
+        auto scoped_tracker = SwitchThreadMemTrackerLimiter(tracker);
+        tracker->set_enable_check_limit(true);
+        tracker->set_limit(512 << 10);
+        SubcolumnColumnMetaInfo limited_tree;
+        VariantStatistics limited_stats;
+        auto status = reader.load_all(&limited_tree, &limited_stats);
+        EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+        EXPECT_TRUE(limited_tree.empty());
+        EXPECT_TRUE(recording->records().empty());
+    }
     recording->clear_records();
     SubcolumnColumnMetaInfo tree;
     VariantStatistics stats;
@@ -682,6 +713,92 @@ TEST(ExternalColMetaUtilTest, LoadExternalMetaAcrossBatchBoundaries) {
         auto key = "k" + std::to_string(i);
         EXPECT_NE(tree.find_leaf(PathInData(key)), nullptr);
         EXPECT_EQ(stats.subcolumns_non_null_size.at(key), i + 1);
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest assertions inflate it.
+TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedReader) {
+    TabletColumn root;
+    root.set_name("v");
+    root.set_unique_id(1);
+    root.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    auto schema = std::make_shared<TabletSchema>();
+    schema->append_column(std::move(root));
+    ColumnMetaAccessor accessor;
+    ASSERT_TRUE(accessor.init(*footer, fr).ok());
+    ColumnReaderCache cache(&accessor, schema, fr, footer->num_rows(),
+                            [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
+                                const io::IOContext*) {
+                                out = footer;
+                                return Status::OK();
+                            });
+    std::shared_ptr<ColumnReader> cached;
+    OlapReaderStatistics reader_stats;
+    ASSERT_TRUE(cache.get_column_reader(1, &cached, &reader_stats).ok());
+    auto failed = std::static_pointer_cast<VariantColumnReader>(cached);
+
+    const auto injected = Status::IOError("injected failure reading second V3 metadata batch");
+    {
+        constexpr auto read_point = "ExternalColMetaUtil::read_col_meta:read_status";
+        auto* sync = SyncPoint::get_instance();
+        std::atomic<int> reads {0};
+        std::promise<void> second_read;
+        std::promise<void> resume_read;
+        auto resume = resume_read.get_future();
+        sync->set_call_back(read_point, [&](auto&& args) {
+            if (++reads == 2) {
+                second_read.set_value();
+                resume.wait();
+                *try_any_cast<Status*>(args[0]) = injected;
+            }
+        });
+        sync->enable_processing();
+        DEFER({
+            sync->disable_processing();
+            sync->clear_call_back(read_point);
+        });
+
+        auto first = std::async(std::launch::async, [&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            return failed->load_external_meta_once();
+        });
+        auto paused = second_read.get_future().wait_for(std::chrono::seconds(10));
+        if (paused != std::future_status::ready) {
+            resume_read.set_value();
+        }
+        ASSERT_EQ(paused, std::future_status::ready);
+
+        std::promise<void> second_started;
+        auto second = std::async(std::launch::async, [&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            second_started.set_value();
+            return failed->load_external_meta_once();
+        });
+        second_started.get_future().wait();
+        auto pending = second.wait_for(std::chrono::milliseconds(50));
+        resume_read.set_value();
+
+        EXPECT_EQ(pending, std::future_status::timeout);
+        EXPECT_EQ(first.get().to_string(), injected.to_string());
+        EXPECT_EQ(second.get().to_string(), injected.to_string());
+        EXPECT_EQ(reads.load(), 2);
+    }
+    EXPECT_EQ(failed->healthy_status().to_string(), injected.to_string());
+    EXPECT_NE(failed->get_subcolumn_meta_by_path(PathInData("k0")), nullptr);
+    EXPECT_NE(failed->get_subcolumn_meta_by_path(PathInData("k1")), nullptr);
+    EXPECT_EQ(failed->get_subcolumn_meta_by_path(PathInData("k2")), nullptr);
+
+    ASSERT_TRUE(cache.get_column_reader(1, &cached, &reader_stats).ok());
+    auto replacement = std::static_pointer_cast<VariantColumnReader>(cached);
+    ASSERT_NE(failed, replacement);
+    ASSERT_TRUE(replacement->load_external_meta_once().ok());
+    EXPECT_TRUE(replacement->healthy_status().ok());
+    const auto& counts = replacement->get_stats()->subcolumns_non_null_size;
+    ASSERT_EQ(counts.size(), 4);
+    for (int i = 0; i < 4; ++i) {
+        const auto key = "k" + std::to_string(i);
+        EXPECT_NE(replacement->get_subcolumn_meta_by_path(PathInData(key)), nullptr);
+        EXPECT_EQ(counts.at(key), i + 1);
     }
 }
 
