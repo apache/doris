@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -141,6 +142,10 @@ public class ConnectorRewriteGroupTaskTest {
         InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
         Mockito.when(internalCatalog.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
         Mockito.when(env.getInternalCatalog()).thenReturn(internalCatalog);
+        CatalogMgr catalogManager = Mockito.mock(CatalogMgr.class);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogManager);
+        Mockito.when(catalogManager.getCatalog(InternalCatalog.INTERNAL_CATALOG_NAME)).thenReturn(internalCatalog);
+        Mockito.when(internalCatalog.getDb(Mockito.anyString())).thenReturn(Optional.empty());
         AccessControllerManager privileges = Mockito.mock(AccessControllerManager.class);
         Mockito.when(env.getAccessManager()).thenReturn(privileges);
         Mockito.when(privileges.checkTblPriv(Mockito.any(ConnectContext.class),
