@@ -103,7 +103,7 @@ suite("test_search_analyzer_mv", "p0") {
             sql("memo plan ${legacy} UNION ALL ${viaAlias}(${foldedOptions})")
             notContains(".mv_analyzer_legacy")
         }
-        assertEquals([[1], [3]], sql("${viaAlias}(${foldedOptions}) ORDER BY id"))
+        qt_alias_search "${viaAlias}(${foldedOptions}) ORDER BY id"
     } finally {
         sql dropAlias
     }
