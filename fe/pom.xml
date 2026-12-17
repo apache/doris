@@ -300,7 +300,7 @@ under the License.
         <slf4j.version>2.0.17</slf4j.version>
         <metrics-core.version>4.0.2</metrics-core.version>
         <resilience4j.version>2.4.0</resilience4j.version>
-        <!-- Keep Netty compatible with Arrow Flight SQL 19 and other transitive Netty users. -->
+        <!-- Keep Netty compatible with Arrow Flight SQL and other transitive Netty users. -->
         <netty-all.version>4.2.18.Final</netty-all.version>
         <!-- OpenTelemetry versions before 1.62.0 allow unbounded allocation while parsing W3C
              baggage (CVE-2026-45292); align the complete OpenTelemetry graph on the fixed BOM. -->
@@ -316,8 +316,8 @@ under the License.
         <!--Need to ensure that the version is the same as in arrow/java/pom.xml or compatible with it.-->
         <grpc.version>1.75.0</grpc.version>
         <check.freamework.version>3.53.0</check.freamework.version>
-        <!-- FE-only Arrow 19 startup POC: align protobuf runtime with Arrow Java 19's protobuf BOM. -->
-        <protobuf.version>4.33.4</protobuf.version>
+        <!-- Flight's generated messages require a runtime at least as new as Arrow Java's protobuf BOM. -->
+        <protobuf.version>4.36.2</protobuf.version>
         <cel.version>0.12.0</cel.version>
         <!-- we use protoc-jar-maven-plugin to generate protobuf generated code -->
         <!-- see https://repo.maven.apache.org/maven2/com/google/protobuf/protoc/ to get correct version -->
@@ -358,8 +358,9 @@ under the License.
         <substrait.version>0.40.0</substrait.version>
         <!-- 0.56.1 has bug that "SplitMode" in query response may not be set-->
         <maxcompute.version>0.53.2-public</maxcompute.version>
-        <!-- FE-only POC: validate whether Arrow Java 19.0.0 can compile before touching BE/C++ thirdparty. -->
-        <arrow.version>19.0.0</arrow.version>
+        <arrow.version>20.0.0</arrow.version>
+        <!-- Exercise the upgraded Flight server with the same client as the regression framework. -->
+        <flight-sql-jdbc.version>19.0.0</flight-sql-jdbc.version>
         <presto.hadoop.version>2.7.4-11</presto.hadoop.version>
         <presto.hive.version>3.0.0-8</presto.hive.version>
         <!-- lakesoul -->
@@ -1947,7 +1948,7 @@ under the License.
             <dependency>
                 <groupId>org.apache.arrow</groupId>
                 <artifactId>flight-sql-jdbc-driver</artifactId>
-                <version>${arrow.version}</version>
+                <version>${flight-sql-jdbc.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.arrow</groupId>

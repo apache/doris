@@ -127,6 +127,11 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
                                 root.setRowCount(1)
                                 assertEquals([[expected.toString()]], fetch(prepared.execute(options)))
                             }
+                            // Compressed DoPut messages reach the FE without a known decompressed length.
+                            def gzip = { stub -> stub.withCompression("gzip") } as CallOptions.GrpcCallOption
+                            CallOption[] compressed = options + gzip
+                            value.setSafe(0, 23L)
+                            assertEquals([["23"]], fetch(prepared.execute(compressed)))
                             value.setNull(0)
                             assertEquals([[null]], fetch(prepared.execute(options)))
                             value.setSafe(0, 1L)

@@ -30,6 +30,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 
 import org.apache.arrow.flight.CallStatus;
+import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
@@ -38,6 +39,8 @@ import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.auth2.BasicCallHeaderAuthenticator;
 import org.apache.arrow.flight.auth2.GeneratedBearerTokenAuthenticator;
+import org.apache.arrow.flight.grpc.CredentialCallOption;
+import org.apache.arrow.flight.sql.FlightSqlClient;
 import org.apache.arrow.flight.sql.NoOpFlightSqlProducer;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.memory.BufferAllocator;
@@ -47,13 +50,20 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.mockito.Mockito;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+@Isolated
 public class RemoteDorisScanNodeTest {
     private static final String USER = "catalog_user";
     private static final String PASSWORD = "catalog_password";
@@ -127,6 +137,39 @@ public class RemoteDorisScanNodeTest {
                 ConnectContext.get().getSessionVariable(), ScanContext.builder().explainOnly(explainOnly).build());
         Deencapsulation.setField(node, "source", new RemoteDorisSource(tuple));
         return node;
+    }
+
+    @Test
+    public void testFlightHostnameCanMatchAResolverScheme() throws Exception {
+        // Resolve the alias locally without depending on the machine's hosts file.
+        Location location = Mockito.spy(Location.forGrpcInsecure("dns", server.getPort()));
+        InetAddress alias = InetAddress.getByAddress("dns", new byte[] {127, 0, 0, 1});
+        Mockito.doReturn(new InetSocketAddress(alias, server.getPort())).when(location).toSocketAddress();
+        try (BufferAllocator allocator = new RootAllocator();
+                FlightClient client = RemoteDorisScanNode.newClient(allocator, location);
+                FlightSqlClient sqlClient = new FlightSqlClient(client)) {
+            CredentialCallOption token = client.authenticateBasicToken(USER, PASSWORD).orElseThrow(AssertionError::new);
+            sqlClient.execute("select 1", token);
+        }
+        Assertions.assertEquals(Collections.singletonList("select 1"), remote.queries);
+    }
+
+    @Test
+    public void testFlightSessionConnectsDirectly() throws Exception {
+        ProxySelector original = ProxySelector.getDefault();
+        ProxySelector selector = Mockito.mock(ProxySelector.class);
+        Mockito.when(selector.select(Mockito.any(URI.class))).thenReturn(Collections.singletonList(Proxy.NO_PROXY));
+        try {
+            ProxySelector.setDefault(selector);
+            RemoteDorisScanNode node = planningScanNode(false);
+            Assertions.assertEquals(1, node.getSplits(1).size());
+            node.stop();
+            Assertions.assertEquals(1, remote.queries.size());
+            Mockito.verify(selector, Mockito.never())
+                    .select(Mockito.argThat(uri -> uri.getPort() == hostAndPort.second));
+        } finally {
+            ProxySelector.setDefault(original);
+        }
     }
 
     @Test
