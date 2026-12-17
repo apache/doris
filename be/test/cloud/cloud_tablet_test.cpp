@@ -2342,6 +2342,7 @@ TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest,
     sp->clear_all_call_backs();
     CountDownLatch trigger_clear(1);
     CountDownLatch clear_done(1);
+    bool clear_timed_out = false;
     std::atomic<bool> cancel_clear {false};
     std::atomic<int> inject_count {0};
 
@@ -2373,7 +2374,8 @@ TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest,
                               return;
                           }
                           trigger_clear.count_down();
-                          clear_done.wait();
+                          // Return on timeout so the caller can release the header lock.
+                          clear_timed_out = !clear_done.wait_for(std::chrono::seconds(5));
                       });
     sp->enable_processing();
 
@@ -2388,6 +2390,8 @@ TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest,
     cancel_clear.store(true, std::memory_order_release);
     trigger_clear.count_down();
     clear_future.get();
+    ASSERT_FALSE(clear_timed_out)
+            << "Timed out clearing alter_version under the tablet header lock";
     ASSERT_EQ(inject_count.load(std::memory_order_acquire), 1);
     ASSERT_EQ(_tablet->alter_version(), -1);
 
