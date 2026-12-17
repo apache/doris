@@ -56,6 +56,7 @@
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
+#include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/common.h"
 #include "storage/segment/encoding_info.h"
@@ -459,6 +460,10 @@ std::string get_encoding_string(doris::segment_v2::EncodingTypePB encoding) {
         return "FOR_ENCODING";
     case doris::segment_v2::PLAIN_ENCODING_V2:
         return "PLAIN_ENCODING_V2";
+    case doris::segment_v2::PLAIN_ENCODING_V3:
+        return "PLAIN_ENCODING_V3";
+    case doris::segment_v2::ADAPTIVE_DENSE_NULLS:
+        return "ADAPTIVE_DENSE_NULLS";
     default:
         return "UNKNOWN";
     }
@@ -1356,8 +1361,12 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
     auto field_type = static_cast<doris::FieldType>(column_meta.type());
     std::cout << indent << "=== " << column_name << ": type=" << get_field_type_string(field_type)
               << ", nullable=" << (column_meta.is_nullable() ? "true" : "false")
-              << ", encoding=" << get_encoding_string(column_meta.encoding())
-              << " ===" << std::endl;
+              << ", encoding=" << get_encoding_string(column_meta.encoding());
+    if (column_meta.encoding() == doris::segment_v2::ADAPTIVE_DENSE_NULLS &&
+        column_meta.has_value_encoding()) {
+        std::cout << "(" << get_encoding_string(column_meta.value_encoding()) << ")";
+    }
+    std::cout << " ===" << std::endl;
 
     // Print size info
     if (column_meta.has_compressed_data_bytes()) {
@@ -1485,11 +1494,21 @@ Status show_segment_data(const std::string& file_name) {
     uint64_t rows_to_read = 0;
     RETURN_IF_ERROR(validate_segment_data_options(footer.num_rows(), &rows_to_read));
 
+    std::vector<ColumnMetaPB> column_metas;
+    if (footer.columns_size() > 0) {
+        column_metas.assign(footer.columns().begin(), footer.columns().end());
+    } else if (footer.column_meta_entries_size() > 0) {
+        ColumnMetaAccessor accessor;
+        RETURN_IF_ERROR(accessor.init(footer, file_reader));
+        RETURN_IF_ERROR(accessor.traverse_metas(
+                footer, [&](const ColumnMetaPB& meta) { column_metas.push_back(meta); }));
+    }
+
     // Print basic info
     std::cout << "\n=== Segment File Info ===" << std::endl;
     std::cout << "File: " << file_name << std::endl;
     std::cout << "Num Rows: " << footer.num_rows() << std::endl;
-    std::cout << "Num Columns: " << footer.columns_size() << std::endl;
+    std::cout << "Num Columns: " << column_metas.size() << std::endl;
     std::cout << "Compression: " << get_compression_string(footer.compress_type()) << std::endl;
     std::cout << "Selected Row Range: [" << FLAGS_row_start << ","
               << (FLAGS_row_start + rows_to_read) << ")" << std::endl;
@@ -1510,8 +1529,7 @@ Status show_segment_data(const std::string& file_name) {
     uint32_t columns_with_dict = 0;
 
     // Print each column
-    for (int i = 0; i < footer.columns_size(); ++i) {
-        const auto& column_meta = footer.columns(i);
+    for (const auto& column_meta : column_metas) {
         RETURN_IF_ERROR(print_column_meta(column_meta, file_reader, footer.num_rows(),
                                           FLAGS_row_start, rows_to_read, 0));
 
@@ -1558,7 +1576,7 @@ Status show_segment_data(const std::string& file_name) {
     uint32_t total_indexes =
             total_ordinal_indexes + total_zone_map_indexes + total_bloom_filter_indexes;
 
-    std::cout << "Total Columns: " << footer.columns_size() << std::endl;
+    std::cout << "Total Columns: " << column_metas.size() << std::endl;
     std::cout << "Columns with Dictionary: " << columns_with_dict << std::endl;
     std::cout << "Total Indexes: " << total_indexes << std::endl;
     std::cout << "  - Ordinal Indexes: " << total_ordinal_indexes << std::endl;
@@ -1584,7 +1602,7 @@ Status show_segment_data(const std::string& file_name) {
     }
 
     std::cout << "\n=== Data Read Summary ===" << std::endl;
-    std::cout << "Columns Checked: " << footer.columns_size() << std::endl;
+    std::cout << "Columns Checked: " << column_metas.size() << std::endl;
     std::cout << "Rows Per Column: " << rows_to_read << std::endl;
     std::cout << "Row Range: [" << FLAGS_row_start << "," << (FLAGS_row_start + rows_to_read) << ")"
               << std::endl;

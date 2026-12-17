@@ -44,6 +44,15 @@ enum EncodingTypePB {
     FOR_ENCODING = 7; // Frame-Of-Reference
     PLAIN_ENCODING_V2 = 8; // Binary plain with varuint length prefix
     PLAIN_ENCODING_V3 = 9; // Binary plain with contiguous data + contiguous varuint lengths trailer
+    // Per-page adaptive dense/compact NULL layout wrapper for nullable scalar columns.
+    // The underlying value encoding is stored in ColumnMetaPB.value_encoding. Pages with
+    // DataPageFooterPB.is_dense_null=true store one value slot per logical row (zero/empty at
+    // NULLs) with a trailing bit-packed nullmap: omitted for all-valid pages, B=ceil(num_values/8)
+    // raw bytes when nullmap_size==B, otherwise a strictly smaller LZ4 raw block of B bytes.
+    // Pages with is_dense_null=false use the legacy compact value + RLE nullmap layout.
+    // Older BEs parse unknown enum 10 as UNKNOWN_ENCODING(0) and fail explicitly instead of
+    // silently misreading dense pages.
+    ADAPTIVE_DENSE_NULLS = 10;
 }
 
 enum CompressionTypePB {
@@ -77,6 +86,9 @@ message DataPageFooterPB {
     // only for array column
     // Save the offset of next page 
     optional uint64 next_array_item_ordinal = 4;
+    // For ADAPTIVE_DENSE_NULLS columns: true when this page uses dense row-aligned value slots
+    // with a bit-packed/LZ4 nullmap; false or unset when it falls back to compact RLE layout.
+    optional bool is_dense_null = 5;
 }
 
 message IndexPageFooterPB {
@@ -237,6 +249,9 @@ message ColumnMetaPB {
     // Variant root only: 0 is the legacy namespace, 1 escapes object-key components.
     optional uint32 variant_path_encoding = 28 [default = 0];
     optional doris.PTypeDesc agg_state_result_type = 29;
+    // Set iff encoding == ADAPTIVE_DENSE_NULLS: stores the underlying value encoding
+    // (BIT_SHUFFLE, PLAIN_ENCODING, PLAIN_ENCODING_V2, PLAIN_ENCODING_V3, DICT_ENCODING, or RLE).
+    optional EncodingTypePB value_encoding = 30;
 }
 
 // External column meta entry describing one top-level column's externalized

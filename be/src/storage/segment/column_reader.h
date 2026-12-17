@@ -175,6 +175,8 @@ public:
 
     bool is_nullable() const { return _meta_is_nullable; }
 
+    bool is_adaptive_dense_nulls() const { return _adaptive_dense_nulls; }
+
     const EncodingInfo* encoding_info() const { return _encoding_info; }
 
     virtual bool has_zone_map() const { return _zone_map_index != nullptr; }
@@ -301,6 +303,7 @@ private:
     FieldType _meta_type;
     FieldType _meta_children_column_type;
     bool _meta_is_nullable;
+    bool _adaptive_dense_nulls = false;
     bool _use_index_page_cache;
     int _be_exec_version = -1;
 
@@ -639,6 +642,7 @@ protected:
 
 private:
     Status _seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page) const;
+
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
     Status _read_dict_data();

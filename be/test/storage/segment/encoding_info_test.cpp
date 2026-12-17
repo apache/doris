@@ -612,6 +612,15 @@ TEST_F(EncodingInfoTest, locked_index_column_encoding_per_type) {
 // case 4: every (type, encoding) combination has the expected presence in the
 // global encoding map.
 TEST_F(EncodingInfoTest, locked_encoding_map_completeness) {
+    // ADAPTIVE_DENSE_NULLS is a column-meta wrapper whose underlying value encoding
+    // lives in ColumnMetaPB.value_encoding; it must stay enum 10 and remain absent
+    // from EncodingInfoResolver so older BEs and direct lookups fail explicitly.
+    static_assert(static_cast<int>(ADAPTIVE_DENSE_NULLS) == 10);
+    for (FieldType type : {FieldType::OLAP_FIELD_TYPE_INT, FieldType::OLAP_FIELD_TYPE_BIGINT,
+                           FieldType::OLAP_FIELD_TYPE_VARCHAR, FieldType::OLAP_FIELD_TYPE_BOOL}) {
+        const EncodingInfo* info = nullptr;
+        EXPECT_FALSE(EncodingInfo::get(type, ADAPTIVE_DENSE_NULLS, &info).ok());
+    }
     for (const auto& row : kEncodingMapEntries) {
         const EncodingInfo* info = nullptr;
         auto status = EncodingInfo::get(row.type, row.encoding, &info);
