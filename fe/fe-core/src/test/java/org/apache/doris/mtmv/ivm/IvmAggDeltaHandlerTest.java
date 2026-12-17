@@ -971,9 +971,11 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
                 "expected visible MV key conjunct plus row_id conjunct, got: " + join.getHashJoinConjuncts());
         Assertions.assertTrue(join.getHashJoinConjuncts().stream()
-                .anyMatch(c -> (c instanceof EqualTo || c instanceof NullSafeEqual)
+                .anyMatch(c -> c instanceof EqualTo
                         && c.toSql().contains("id")
-                        && !c.toSql().contains(Column.IVM_ROW_ID_COL)));
+                        && !c.toSql().contains(Column.IVM_ROW_ID_COL)),
+                "non-nullable visible MV key should use EqualTo to allow runtime-filter pushdown: "
+                        + join.getHashJoinConjuncts());
         Assertions.assertTrue(join.getHashJoinConjuncts().stream()
                 .anyMatch(c -> c instanceof NullSafeEqual && c.toSql().contains(Column.IVM_ROW_ID_COL)));
     }

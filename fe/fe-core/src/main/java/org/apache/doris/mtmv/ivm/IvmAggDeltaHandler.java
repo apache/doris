@@ -57,6 +57,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -486,8 +488,7 @@ class IvmAggDeltaHandler {
         return conjuncts.build();
     }
 
-    private boolean isApplyKeyTypeCompatible(org.apache.doris.nereids.types.DataType mvType,
-            org.apache.doris.nereids.types.DataType deltaType, boolean enableInsertStrict) {
+    private boolean isApplyKeyTypeCompatible(DataType mvType, DataType deltaType, boolean enableInsertStrict) {
         // Skip CHAR: storage CHAR decoding truncates at embedded NUL bytes (strnlen), which can
         // differ from a computed CHAR value in the delta and miss an existing MV group.
         if (mvType.isCharType() || deltaType.isCharType()) {
@@ -504,10 +505,9 @@ class IvmAggDeltaHandler {
         }
         // MV creation may widen a forwarded VARCHAR column (e.g. under
         // use_max_length_of_varchar_in_ctas); widening preserves value equality and hash routing.
-        if (mvType instanceof org.apache.doris.nereids.types.VarcharType
-                && deltaType instanceof org.apache.doris.nereids.types.VarcharType) {
-            int mvLen = ((org.apache.doris.nereids.types.VarcharType) mvType).getLen();
-            int deltaLen = ((org.apache.doris.nereids.types.VarcharType) deltaType).getLen();
+        if (mvType instanceof VarcharType && deltaType instanceof VarcharType) {
+            int mvLen = ((VarcharType) mvType).getLen();
+            int deltaLen = ((VarcharType) deltaType).getLen();
             return mvLen < 0 || (deltaLen >= 0 && mvLen >= deltaLen);
         }
         return false;
