@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <memory>
+#include <utility>
 
 #include "common/config.h"
 #include "common/exception.h"
@@ -34,6 +35,8 @@
 #include "io/cache/file_cache_common.h"
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
+#include "runtime/workload_management/memory_context.h"
+#include "runtime/workload_management/resource_context.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -78,17 +81,21 @@ Slice FileBuffer::get_slice() const {
 }
 
 FileBuffer::FileBuffer(BufferType type, std::function<FileBlocksHolderPtr()> alloc_holder,
-                       size_t offset, OperationState state)
+                       size_t offset, OperationState state,
+                       std::shared_ptr<ResourceContext> buffer_owner)
         : _type(type),
           _alloc_holder(std::move(alloc_holder)),
           _offset(offset),
           _size(0),
           _state(std::move(state)),
           _inner_data(std::make_unique<FileBuffer::PartData>()),
-          _capacity(_inner_data->size()) {}
+          _capacity(_inner_data->size()),
+          _buffer_owner(std::move(buffer_owner)) {}
 
 FileBuffer::~FileBuffer() {
-    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->obj_storage_buffer_tracker());
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+            _buffer_owner ? _buffer_owner->memory_context()->mem_tracker()
+                          : ExecEnv::GetInstance()->obj_storage_buffer_tracker());
     _inner_data.reset();
 }
 
@@ -241,14 +248,18 @@ FileBufferBuilder& FileBufferBuilder::set_allocate_file_blocks_holder(
     return *this;
 }
 
-Status FileBufferBuilder::build(std::shared_ptr<FileBuffer>* buf) {
-    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->obj_storage_buffer_tracker());
+Status FileBufferBuilder::build(std::shared_ptr<FileBuffer>* buf,
+                                const std::shared_ptr<ResourceContext>& upload_buffer_owner) {
+    const auto* owner = _type == BufferType::UPLOAD ? upload_buffer_owner.get() : nullptr;
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+            owner ? owner->memory_context()->mem_tracker()
+                  : ExecEnv::GetInstance()->obj_storage_buffer_tracker());
     OperationState state(_sync_after_complete_task, _is_cancelled);
 
     if (_type == BufferType::UPLOAD) {
         RETURN_IF_CATCH_EXCEPTION(*buf = std::make_shared<UploadFileBuffer>(
                                           std::move(_upload_cb), std::move(state), _offset,
-                                          std::move(_alloc_holder_cb)));
+                                          std::move(_alloc_holder_cb), upload_buffer_owner));
         return Status::OK();
     }
     if (_type == BufferType::DOWNLOAD) {

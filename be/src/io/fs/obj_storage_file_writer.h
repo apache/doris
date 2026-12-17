@@ -87,10 +87,14 @@ private:
 
     std::atomic_bool _failed = false;
 
+    // Upload workers publish only the first error. Readers take a synchronized snapshot.
+    AtomicStatus _upload_status;
+    // Close result, owned by the closing thread and transferred through the close future.
     Status _st;
     size_t _bytes_appended = 0;
 
     std::shared_ptr<FileBuffer> _pending_buf;
+    const std::shared_ptr<ResourceContext> _upload_buffer_owner;
 
     // S3 committer will start multipart uploading all files on BE side,
     // and then complete multipart upload these files on FE side.

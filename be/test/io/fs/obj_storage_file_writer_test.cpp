@@ -276,14 +276,30 @@ static auto test_mock_callbacks = std::array {
 
 class S3FileWriterTest : public testing::Test {
 public:
+    void SetUp() override {
+        _saved_enable_file_cache = config::enable_file_cache;
+        _saved_buffer_size = config::s3_write_buffer_size;
+        // These object-store tests do not initialize a FileCacheFactory.
+        config::enable_file_cache = false;
+        auto sp = SyncPoint::get_instance();
+        for (const auto& callback : test_mock_callbacks) {
+            sp->set_call_back(callback.point_name, callback.callback);
+        }
+    }
+
+    void TearDown() override {
+        config::enable_file_cache = _saved_enable_file_cache;
+        config::s3_write_buffer_size = _saved_buffer_size;
+        auto sp = SyncPoint::get_instance();
+        for (const auto& callback : test_mock_callbacks) {
+            sp->clear_call_back(callback.point_name);
+        }
+    }
+
     static void SetUpTestSuite() {
         auto sp = SyncPoint::get_instance();
         sp->enable_processing();
         config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-        std::for_each(test_mock_callbacks.begin(), test_mock_callbacks.end(),
-                      [sp](const MockCallback& mockcallback) {
-                          sp->set_call_back(mockcallback.point_name, mockcallback.callback);
-                      });
         std::string cur_path = std::filesystem::current_path();
         ObjStorageResourceConfig s3_conf {
                 .bucket = "fake_s3_bucket",
@@ -318,6 +334,10 @@ public:
         // The upload pool has stopped, so no upload can still use this filesystem.
         obj_fs.reset();
     }
+
+private:
+    bool _saved_enable_file_cache = false;
+    int64_t _saved_buffer_size = 0;
 };
 
 TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
@@ -517,13 +537,13 @@ TEST_F(S3FileWriterTest, put_object_io_error) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         io::ObjStorageFileWriter* writer = try_any_cast<io::ObjStorageFileWriter*>(outcome.at(0));
         auto* buf = try_any_cast<io::UploadFileBuffer*>(outcome.at(1));
-        writer->_st = Status::IOError(
+        auto status = Status::IOError(
                 "failed to put object (bucket={}, key={}, upload_id={}, exception=inject "
                 "error): "
                 "inject error",
                 writer->_obj_storage_path_opts.bucket, writer->_obj_storage_path_opts.path.native(),
                 writer->upload_id());
-        buf->set_status(writer->_st);
+        buf->set_status(status);
         bool* pred = try_any_cast<bool*>(outcome.back());
         *pred = true;
     });
@@ -960,13 +980,13 @@ TEST_F(S3FileWriterTest, close_error) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         io::ObjStorageFileWriter* writer = try_any_cast<io::ObjStorageFileWriter*>(values.at(0));
         io::UploadFileBuffer* buf = try_any_cast<io::UploadFileBuffer*>(values.at(1));
-        writer->_st = Status::IOError(
+        auto status = Status::IOError(
                 "failed to put object (bucket={}, key={}, upload_id={}, exception=inject "
                 "error): "
                 "inject error",
                 writer->_obj_storage_path_opts.bucket, writer->_obj_storage_path_opts.path.native(),
                 writer->upload_id());
-        buf->set_status(writer->_st);
+        buf->set_status(status);
         bool* pred = try_any_cast<bool*>(values.back());
         *pred = true;
     });
@@ -1431,7 +1451,9 @@ TEST_F(S3FileWriterTest, write_buffer_boundary) {
 
     auto sp = SyncPoint::get_instance();
     sp->enable_processing();
-    sp->clear_all_call_backs();
+    for (const auto& callback : test_mock_callbacks) {
+        sp->clear_call_back(callback.point_name);
+    }
 
     // s3_file_writer is the interface to write to s3
     // mock_client is a SimpleMockObjStorageClient for testing, it holds the data in memory
@@ -1547,6 +1569,45 @@ TEST_F(S3FileWriterTest, EncryptionFollowsEachWriterOnASharedClient) {
         ASSERT_FALSE(raw->create_multipart_params.empty());
         EXPECT_EQ(raw->create_multipart_params.back().sse_enabled, encrypt);
     }
+}
+
+// Exercise only the repaired writer's publication contract, without an object-store request.
+TEST(ObjStorageFileWriterStatusTest, ConcurrentFailuresKeepFirstErrorAndDrain) {
+    auto holder = std::make_shared<ObjStorageClientHolder>(ObjStorageClientConfig {});
+    holder->_client = std::make_shared<SimpleMockObjStorageClient>();
+    ObjStorageFileWriter writer(holder, "bucket", "failure-status", nullptr);
+    // Model an already submitted part; close must only drain, not submit an empty PUT.
+    writer._bytes_appended = config::s3_write_buffer_size;
+    writer._cur_part_num = 2;
+    const auto first = Status::IOError<false>("first upload failure");
+    constexpr int workers = 4;
+    constexpr int failures = 64;
+    writer._countdown_event.add_count(1 + workers * failures);
+    EXPECT_TRUE(writer._complete_part_task_callback(first));
+
+    std::vector<std::thread> uploads;
+    for (int i = 0; i < workers; ++i) {
+        uploads.emplace_back([&]() {
+            for (int j = 0; j < failures; ++j) {
+                EXPECT_TRUE(writer._complete_part_task_callback(
+                        Status::IOError<false>("later upload failure {}", j)));
+            }
+        });
+    }
+    UploadFileBuffer skipped(
+            nullptr, OperationState(nullptr, [&]() { return writer._failed.load(); }), 0, nullptr);
+    for (int i = 0; i < failures; ++i) {
+        EXPECT_EQ(writer.append("x").to_string(), first.to_string());
+        writer._upload_one_part(2, skipped);
+    }
+    for (auto& upload : uploads) {
+        upload.join();
+    }
+    writer._wait_until_finish("test uploads");
+    EXPECT_EQ(writer._complete().to_string(), first.to_string());
+    EXPECT_TRUE(writer._st.ok()); // Upload workers must not modify the close result.
+    EXPECT_EQ(writer.close().to_string(), first.to_string());
+    EXPECT_EQ(writer.try_finish_close().to_string(), first.to_string());
 }
 
 TEST_F(S3FileWriterTest, test_empty_file) {

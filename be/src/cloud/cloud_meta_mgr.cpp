@@ -1848,6 +1848,8 @@ Status CloudMetaMgr::finish_restore_job(const int64_t tablet_id, bool is_complet
 }
 
 Status CloudMetaMgr::get_storage_vault_info(StorageVaultInfos* vault_infos, bool* is_vault_mode) {
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::get_storage_vault_info", Status::OK(),
+                                      vault_infos, is_vault_mode);
     GetObjStoreInfoRequest req;
     GetObjStoreInfoResponse resp;
     req.set_cloud_unique_id(config::cloud_unique_id);
