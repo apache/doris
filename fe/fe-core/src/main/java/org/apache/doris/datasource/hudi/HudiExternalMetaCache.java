@@ -167,9 +167,12 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
             // The lease pins the exact view after the cache-generation handoff, so reset may
             // retire the entry while remote timeline I/O runs outside every lifecycle monitor.
             authenticator.execute(() -> {
-                lease.get().sync();
+                lease.syncIfNeeded();
                 return null;
             });
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted while synchronizing Hudi filesystem view", e);
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -259,7 +262,8 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
         HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().build();
         HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(tableMetaClient.getStorageConf());
         return new HudiFsViewCacheValue(
-                FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig));
+                FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig),
+                tableMetaClient);
     }
 
     private HoodieTableMetaClient createHoodieTableMetaClient(HudiMetaClientCacheKey key) {
