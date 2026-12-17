@@ -427,15 +427,21 @@ TEST(DataTypeVariantV2SerdeOutputTest, DocumentsTemporalAndColumnJsonAreExact) {
     EXPECT_EQ(orc_values(serde, *documents), document_expected);
 
     auto date = ColumnDateV2::create();
-    date->insert_value(
-            DateV2Value<DateV2ValueType>::create_from_olap_date(pack_olap_date(1970, 1, 2)));
-    const std::array<uint8_t, 1> not_null {0};
-    auto typed_date = ColumnVariantV2::create_typed(nullable(std::move(date), not_null),
+    for (auto packed : {pack_olap_date(0, 1, 1), pack_olap_date(0, 2, 28), pack_olap_date(0, 3, 1),
+                        pack_olap_date(1970, 1, 2)}) {
+        date->insert_value(DateV2Value<DateV2ValueType>::create_from_olap_date(packed));
+    }
+    const std::array<uint8_t, 4> date_not_null {};
+    auto typed_date = ColumnVariantV2::create_typed(nullable(std::move(date), date_not_null),
                                                     std::make_shared<DataTypeDateV2>());
     ColumnPtr encoded_date = encoded_copy(*typed_date);
-    const std::array<std::string_view, 1> date_expected {R"("1970-01-02")"};
-    const std::array<std::string_view, 1> date_sql {"1970-01-02"};
+    const std::array<std::string_view, 4> date_expected {R"("0000-01-01")", R"("0000-02-28")",
+                                                         R"("0000-03-01")", R"("1970-01-02")"};
+    const std::array<std::string_view, 4> date_sql {"0000-01-01", "0000-02-28", "0000-03-01",
+                                                    "1970-01-02"};
     expect_text_surfaces(serde, *encoded_date, *typed_date, date_expected, date_sql);
+
+    const std::array<uint8_t, 1> not_null {0};
 
     auto timestamp = ColumnDateTimeV2::create();
     timestamp->insert_value(

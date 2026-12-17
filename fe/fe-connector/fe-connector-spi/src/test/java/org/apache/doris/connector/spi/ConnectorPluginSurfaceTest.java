@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 50 adds the saved database to stored view definitions.
-        Assertions.assertEquals("50.0", version.getProperty("api.version"));
+        // Major 51 adds portable partition snapshot fingerprints and restoration.
+        Assertions.assertEquals("51.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -129,6 +129,9 @@ public class ConnectorPluginSurfaceTest {
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,
             Connector.class,
+            SiblingConnector.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.Builder.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
             ConnectorViewOps.class,
@@ -138,6 +141,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorViewMetadata.Version.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
+            ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,

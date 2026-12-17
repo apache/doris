@@ -35,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.VectorSearch;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -45,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.qe.ConnectContext;
@@ -62,6 +64,26 @@ import java.util.Optional;
 import java.util.Set;
 
 public class MaterializeProbeVisitorTest {
+
+    @Test
+    public void testNestedTopNReusesExternalSearchCheck() {
+        LazyMaterializeTopN rule = new LazyMaterializeTopN();
+        PhysicalTopN<Plan> inner = Mockito.mock(PhysicalTopN.class);
+        PhysicalTopN<Plan> outer = Mockito.mock(PhysicalTopN.class);
+        Plan scan = Mockito.mock(PhysicalOlapScan.class);
+        Mockito.when(inner.child()).thenReturn(scan);
+        Mockito.when(outer.child()).thenReturn(inner);
+        Assertions.assertFalse(rule.hasExternalSearch(outer));
+        Assertions.assertFalse(rule.hasExternalSearch(inner));
+        Mockito.verify(inner).child();
+
+        PhysicalTVFRelation search = Mockito.mock(PhysicalTVFRelation.class);
+        Mockito.when(search.getFunction()).thenReturn(Mockito.mock(ExternalSearch.class));
+        Plan join = Mockito.mock(Plan.class);
+        Mockito.when(join.children()).thenReturn(ImmutableList.of(inner, search));
+        Assertions.assertTrue(rule.hasExternalSearch(join));
+        Mockito.verify(inner).child();
+    }
 
     @Test
     public void testVectorFileScanCannotLoseItsRequestInALazyWrapper() {

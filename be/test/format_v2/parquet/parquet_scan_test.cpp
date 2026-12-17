@@ -3442,7 +3442,9 @@ TEST_F(ParquetScanTest, LateRequestReplansUnopenedRowGroupsWithFooterStatistics)
     ASSERT_TRUE(refreshed_builder.add_predicate_column(format::LocalColumnId(0)).ok());
     ASSERT_TRUE(refreshed_builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
     refreshed->conjuncts.push_back(create_int32_zonemap_conjunct(0, Int32ZoneMapExpr::Op::GT, 4));
-    ASSERT_TRUE(reader->queue_scan_request(refreshed).ok());
+    auto update_filters = reader->runtime_filter_updater();
+    ASSERT_TRUE(update_filters);
+    ASSERT_TRUE(update_filters(refreshed).ok());
 
     Block refreshed_block = build_file_block(schema);
     size_t refreshed_rows = 0;

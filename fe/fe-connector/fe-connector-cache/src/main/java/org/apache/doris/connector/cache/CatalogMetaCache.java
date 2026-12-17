@@ -124,7 +124,7 @@ public final class CatalogMetaCache implements AutoCloseable {
                             nonNullDefinition.discardListener(),
                             nonNullDefinition.refreshAfterWrite(), nonNullDefinition.refreshExecutor(),
                             entryBudget == null ? null : nonNullDefinition.sizeEstimator(), entryBudget,
-                            nonNullDefinition.retentionPredicate()));
+                            nonNullDefinition.retentionPredicate(), nonNullDefinition.accessTtlSeconds()));
             entries.put(nonNullDefinition.name(), created);
             return created;
         } catch (RuntimeException | Error throwable) {
