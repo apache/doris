@@ -57,6 +57,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/test_config.h"
+#include "util/jsonb_writer.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -307,6 +308,69 @@ std::shared_ptr<TabletSchema> ReusableTestHelper::tablet_schema = []() {
     schema->append_column(delete_sign);
     return schema;
 }();
+
+TEST(ReusableTest, RowStoreUsesLiteralDefaultsOnlyForMissingUids) {
+    TabletSchema schema;
+    TabletColumn delete_sign(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE,
+                             FieldType::OLAP_FIELD_TYPE_TINYINT);
+    delete_sign.set_name(DELETE_SIGN);
+    delete_sign.set_unique_id(0);
+    schema.append_column(delete_sign);
+    TabletColumn row_store(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                           FieldType::OLAP_FIELD_TYPE_STRING);
+    row_store.set_name(BeConsts::ROW_STORE_COL);
+    row_store.set_unique_id(1);
+    schema.append_column(row_store);
+
+    TDescriptorTableBuilder descriptors;
+    TTupleDescriptorBuilder tuple;
+    auto add_string = [&](int uid, const char* name, const char* value) {
+        auto slot =
+                TSlotDescriptorBuilder().string_type(30).column_name(name).nullable(true).build();
+        slot.__set_col_unique_id(uid);
+        if (value != nullptr) {
+            slot.__set_col_default_value(value);
+        }
+        tuple.add_slot(slot);
+    };
+    add_string(2, "empty_s", "");
+    add_string(3, "quoted_s", R"("abc")");
+    add_string(4, "marker_s", R"(\N)");
+    add_string(5, "no_default", nullptr);
+    tuple.build(&descriptors);
+    Reusable reusable;
+    ASSERT_TRUE(
+            reusable.init(descriptors.desc_tbl(), {}, TQueryOptions(), "+08:00", "", schema).ok());
+    auto block = reusable.get_block();
+    auto guard = block->mutate_columns_scoped();
+    auto& columns = guard.mutable_columns();
+
+    JsonbWriter old_row;
+    old_row.writeStartObject();
+    old_row.writeEndObject();
+    ASSERT_TRUE(reusable.append_row_store(Slice(old_row.getOutput()->getBuffer(),
+                                                old_row.getOutput()->getSize()),
+                                          columns)
+                        .ok());
+    EXPECT_FALSE(columns[0]->is_null_at(0));
+    EXPECT_EQ("", columns[0]->get_data_at(0).to_string());
+    EXPECT_EQ(R"("abc")", columns[1]->get_data_at(0).to_string());
+    EXPECT_EQ(R"(\N)", columns[2]->get_data_at(0).to_string());
+    EXPECT_TRUE(columns[3]->is_null_at(0));
+
+    // A row written between two schema changes can contain NULL for some of the new columns.
+    JsonbWriter newer_row;
+    newer_row.writeStartObject();
+    newer_row.writeKey(2);
+    newer_row.writeNull();
+    newer_row.writeEndObject();
+    ASSERT_TRUE(reusable.append_row_store(Slice(newer_row.getOutput()->getBuffer(),
+                                                newer_row.getOutput()->getSize()),
+                                          columns)
+                        .ok());
+    EXPECT_TRUE(columns[0]->is_null_at(1));
+    EXPECT_EQ(R"("abc")", columns[1]->get_data_at(1).to_string());
+}
 
 // Point queries only run on merge-on-write unique key tables, whose tablet schema always has the
 // hidden delete sign column. Reusable::init() looks that column up: for the block layout when the
