@@ -100,6 +100,8 @@ public:
     // serialization fails, while this one covers a segment that failed AFTER its
     // indexes staged successfully, when nothing else will ever seal them.
     void abandon_snii_staging();
+    // Discard temporary index files when a segment is abandoned before begin_close().
+    void discard_staging();
     // Write-path facts for one SNII index flush.
     struct SniiAddIndexOptions {
         // This flush serves a stream/broker load (DataWriteType::TYPE_DIRECT):

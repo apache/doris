@@ -53,6 +53,7 @@
 #include "storage/delete/calc_delete_bitmap_executor.h"
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
+#include "storage/index/index_file_writer.h"
 #include "storage/index/inverted/clucene/searcher_cache_value.h"
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
@@ -520,10 +521,32 @@ protected:
                   [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
     }
 
+    enum class RewriteLayout { SPARSE, DOC, PROMOTE_V2, PROMOTE_V3 };
+
+    void collect_key_staging_dirs(SegcompactionWorker* worker, std::vector<std::string>* dirs) {
+        const auto& indexes = worker->get_inverted_index_file_writer();
+        ASSERT_NE(indexes, nullptr);
+        for (int index : {1, 2}) {
+            auto dir = InvertedIndexDescriptor::get_temporary_index_path(
+                    indexes->_tmp_dir, indexes->_rowset_id, indexes->_seg_id, index, "");
+            EXPECT_TRUE(std::filesystem::exists(
+                    std::filesystem::path(dir) /
+                    InvertedIndexDescriptor::get_temporary_bkd_index_data_file_name()));
+            dirs->push_back(dir);
+        }
+    }
+
+    void check_external_footer(const segment_v2::SegmentSharedPtr& segment) {
+        std::shared_ptr<segment_v2::SegmentFooterPB> footer;
+        ASSERT_EQ(Status::OK(), segment->_get_segment_footer(footer, &_stats));
+        ASSERT_EQ(segment_v2::SEGMENT_FOOTER_VERSION_V3_EXT_COL_META, footer->version());
+    }
+
     // Keep the scenario and its assertions together; GTest assertion expansions dominate complexity.
     // NOLINTNEXTLINE(readability-function-cognitive-complexity, readability-function-size)
     void check_variant_sparse_rewrite(KeysType keys_type, int rows, int stats_limit, int shards,
-                                      std::string marker_document = {}) {
+                                      std::string marker_document = {},
+                                      RewriteLayout layout = RewriteLayout::SPARSE) {
         test::set_config(config::segcompaction_batch_size, 4);
         test::set_config(config::segcompaction_candidate_max_rows, rows + 1);
 
@@ -541,6 +564,13 @@ protected:
         col->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
         col->set_variant_max_sparse_column_statistics_size(stats_limit);
         col->set_variant_sparse_hash_shard_count(shards);
+        if (layout == RewriteLayout::PROMOTE_V3) {
+            pb.set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+        } else if (layout == RewriteLayout::DOC) {
+            col->set_variant_enable_doc_mode(true);
+            col->set_variant_doc_hash_shard_count(1);
+            col->set_variant_doc_materialization_min_rows(1);
+        }
         schema->init_from_pb(pb);
 
         RowsetWriterContext ctx;
@@ -549,9 +579,17 @@ protected:
         auto result = RowsetFactory::create_rowset_writer(*l_engine, ctx, false);
         ASSERT_TRUE(result.has_value()) << result.error();
         auto writer = std::move(result).value();
-        auto document = [&marker_document](int seg, int row) -> std::string {
+        const bool promote =
+                layout == RewriteLayout::PROMOTE_V2 || layout == RewriteLayout::PROMOTE_V3;
+        auto document = [&marker_document, promote](int seg, int row) -> std::string {
             if (row == 1 || row == 2) {
                 return "{}"; // Row 2 also has its SQL NULL bit set.
+            }
+            if (promote) {
+                // Excluding the two empty rows, hotN wins 100:90 locally, but the
+                // shared path wins 270:100 across the three compacted segments.
+                auto hot = fmt::format(R"({{"hot{}":0)", seg);
+                return row < 92 ? hot + "," + marker_document.substr(1) : hot + "}";
             }
             if (!marker_document.empty()) {
                 // This path wins the output's only dense slot but has no dense leaf in
@@ -609,6 +647,18 @@ protected:
         StorageReadOptions opts(_stats);
         int key = 0;
         for (const auto& segment : segments) {
+            if (layout == RewriteLayout::PROMOTE_V3) {
+                ASSERT_NO_FATAL_FAILURE(check_external_footer(segment));
+            }
+            if (promote) {
+                std::shared_ptr<segment_v2::VariantColumnReader> reader;
+                ASSERT_EQ(Status::OK(),
+                          segment->get_variant_root_reader(schema->column(2), opts, &reader));
+                ASSERT_EQ(Status::OK(), reader->load_external_meta_once());
+                const auto& dense = reader->get_stats()->subcolumns_non_null_size;
+                ASSERT_EQ(dense.size(), 1);
+                EXPECT_EQ(dense.begin()->second, segment->id() == 0 ? 270 : 100);
+            }
             segment_v2::ColumnIteratorUPtr iter;
             st = segment->new_column_iterator(schema->column(2), &iter, &opts);
             ASSERT_TRUE(st.ok()) << st;
@@ -655,6 +705,7 @@ protected:
         FAIL_BUILD,
         CANCEL_SUBMIT,
         DROP_QUEUED,
+        BUSY_SELECTOR,
         HANDOFF
     };
 
@@ -920,6 +971,12 @@ protected:
         } else if (pause == BitmapPause::FAIL_BUILD) {
             ASSERT_EQ(Status::OK(), io::global_local_filesystem()->delete_file(source_path));
         }
+        if (pause == BitmapPause::BUSY_SELECTOR) {
+            // Model a selector that saw the incomplete prefix and still owns the flag
+            // when the last callback arrives. No worker can be queued at this point.
+            test::set_config(config::max_segment_num_per_rowset, 4);
+            ASSERT_FALSE(beta->_is_doing_segcompaction.exchange(true));
+        }
         release.count_down();
         if (pending_flush.joinable()) {
             pending_flush.join();
@@ -949,6 +1006,11 @@ protected:
             EXPECT_EQ(beta->_num_ready_segments, blocked_segment);
             EXPECT_EQ(beta->_num_segcompacted, 0);
             return;
+        }
+        if (pause == BitmapPause::BUSY_SELECTOR) {
+            beta->_is_doing_segcompaction = false;
+            EXPECT_EQ(beta->_num_ready_segments, 4);
+            EXPECT_EQ(beta->_num_segcompacted, 0);
         }
         ASSERT_EQ(Status::OK(), bitmap_status);
         ASSERT_EQ(Status::OK(), beta->_wait_flying_segcompaction());
@@ -1046,7 +1108,9 @@ protected:
         create_tablet_schema(tablet_schema, DUP_KEYS, 3);
         TabletSchemaPB schema_pb;
         tablet_schema->to_schema_pb(&schema_pb);
-        schema_pb.set_is_external_segment_column_meta_used(test.external_meta);
+        if (test.external_meta) {
+            schema_pb.set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+        }
         schema_pb.set_inverted_index_storage_format(test.index_format);
         for (int cid : {2, 3}) {
             auto* col = schema_pb.mutable_column(cid);
@@ -1338,6 +1402,9 @@ protected:
         // Open a generated typed-path index in every output segment, including plain
         // segments renamed after the compacted prefix. V1 uses a file per path.
         for (const auto& segment : segments) {
+            if (test.external_meta) {
+                ASSERT_NO_FATAL_FAILURE(check_external_footer(segment));
+            }
             EXPECT_EQ(segment->num_rows(), expected_rows.at(segment->id()));
             if (!test.with_indexes) {
                 continue;
@@ -1597,7 +1664,13 @@ TEST_F(SegCompactionTest, VariantMowBitmapCompletionHandoff) {
     check_variant_mow_bitmap_lifetime(-1, BitmapPause::HANDOFF);
 }
 
+TEST_F(SegCompactionTest, LastBitmapRetriesBusySelectorAtSegmentLimit) {
+    check_variant_mow_bitmap_lifetime(2, BitmapPause::BUSY_SELECTOR);
+}
+
 TEST_F(SegCompactionTest, VariantValueReaderFailureDiscardsPartialOutput) {
+    test::set_config(config::inverted_index_ram_dir_enable, false);
+    std::vector<std::string> staging_dirs;
     auto* sync = SyncPoint::get_instance();
     const bool was_enabled = sync->get_enable();
     std::string partial_path;
@@ -1610,6 +1683,7 @@ TEST_F(SegCompactionTest, VariantValueReaderFailureDiscardsPartialOutput) {
                     auto* worker = try_any_cast<SegcompactionWorker*>(args[0]);
                     partial_path = worker->get_file_writer()->path().string();
                     EXPECT_TRUE(std::filesystem::exists(partial_path));
+                    collect_key_staging_dirs(worker, &staging_dirs);
                     *status =
                             Status::InternalError("injected value reader failure after key group");
                 }
@@ -1624,6 +1698,10 @@ TEST_F(SegCompactionTest, VariantValueReaderFailureDiscardsPartialOutput) {
     // The first group wrote pages, but all original rows and indexes must remain readable.
     compact_variant_and_read(
             {.segment_rows = {12, 12, 12, 12}, .compacted_rows = {12, 12, 12, 12}});
+    ASSERT_EQ(staging_dirs.size(), 2);
+    for (const auto& dir : staging_dirs) {
+        EXPECT_FALSE(std::filesystem::exists(dir)) << dir;
+    }
     ASSERT_FALSE(partial_path.empty());
     EXPECT_FALSE(std::filesystem::exists(partial_path));
     EXPECT_FALSE(std::filesystem::exists(InvertedIndexDescriptor::get_index_file_path_v2(
@@ -1638,6 +1716,28 @@ TEST_F(SegCompactionTest, VariantMarkerLikeKeysRemainLogical) {
 TEST_F(SegCompactionTest, VariantMarkerSubstringDoesNotSelectMapStatistics) {
     check_variant_sparse_rewrite(DUP_KEYS, 12, 10000, 1,
                                  R"({"metric__DORIS_VARIANT_SPARSE__backup":3})");
+}
+
+TEST_F(SegCompactionTest, VariantV3PromotesMarkerSubstring) {
+    check_variant_sparse_rewrite(DUP_KEYS, 102, 10000, 1,
+                                 R"({"metric__DORIS_VARIANT_SPARSE__backup":3})",
+                                 RewriteLayout::PROMOTE_V3);
+}
+
+TEST_F(SegCompactionTest, VariantV2PromotesLogicalDocMarker) {
+    check_variant_sparse_rewrite(DUP_KEYS, 102, 10000, 1,
+                                 R"({"fake":{"__DORIS_VARIANT_DOC_VALUE__":{"b0":5}}})",
+                                 RewriteLayout::PROMOTE_V2);
+}
+
+TEST_F(SegCompactionTest, VariantSparseBucketWinsOverSameNamedDenseLeaf) {
+    check_variant_sparse_rewrite(DUP_KEYS, 12, 10000, 4,
+                                 R"({"__DORIS_VARIANT_SPARSE__":{"b0":1}})");
+}
+
+TEST_F(SegCompactionTest, VariantDocBucketWinsOverSameNamedDenseLeaf) {
+    check_variant_sparse_rewrite(DUP_KEYS, 12, 10000, 1,
+                                 R"({"__DORIS_VARIANT_DOC_VALUE__":{"b0":1}})", RewriteLayout::DOC);
 }
 
 TEST_F(SegCompactionTest, VariantMultipleReadBlocks) {

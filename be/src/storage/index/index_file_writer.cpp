@@ -578,6 +578,25 @@ Result<std::unique_ptr<IndexSearcherBuilder>> IndexFileWriter::_construct_index_
     return IndexSearcherBuilder::create_index_searcher_builder(reader_type);
 }
 
+static void delete_staging_directory(lucene::store::Directory* dir) {
+    if (std::strcmp(dir->getObjectName(), "DorisFSDirectory") == 0) {
+        static_cast<DorisFSDirectory*>(dir)->deleteDirectory();
+    }
+}
+
+void IndexFileWriter::discard_staging() {
+    abandon_snii_staging();
+    for (const auto& [key, dir] : _indices_dirs) {
+        try {
+            delete_staging_directory(dir.get());
+        } catch (CLuceneError& err) {
+            // Try the remaining directories even when one index cannot be removed.
+            LOG(WARNING) << "Failed to discard staging for index " << key.first << ": "
+                         << err.what();
+        }
+    }
+}
+
 Status IndexFileWriter::begin_close() {
     DCHECK(!_closed) << debug_string();
     _index_ids.reserve(_index_ids.size() + _indices_dirs.size());
@@ -631,12 +650,7 @@ Status IndexFileWriter::begin_close() {
     try {
         RETURN_IF_ERROR(_index_storage_format->write());
         for (const auto& entry : _indices_dirs) {
-            const auto& dir = entry.second;
-            // delete index path, which contains separated inverted index files
-            if (std::strcmp(dir->getObjectName(), "DorisFSDirectory") == 0) {
-                auto* compound_dir = static_cast<DorisFSDirectory*>(dir.get());
-                compound_dir->deleteDirectory();
-            }
+            delete_staging_directory(entry.second.get());
         }
     } catch (CLuceneError& err) {
         if (_storage_format == InvertedIndexStorageFormatPB::V1) {

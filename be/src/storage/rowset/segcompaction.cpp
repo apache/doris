@@ -407,7 +407,11 @@ void SegcompactionWorker::compact_segments(SegCompactionCandidatesSharedPtr segm
             // Reader init can fail after the key group has already written pages. Drop the
             // open local writers now so their destructors abort and unlink temporary files.
             // Closing them in build() would leave an unreferenced file under a live rowset ID.
-            _index_file_writer.reset();
+            if (_index_file_writer) {
+                // BKD staging lives outside the compound file and survives writer destruction.
+                _index_file_writer->discard_staging();
+                _index_file_writer.reset();
+            }
             _file_writer.reset();
             LOG(WARNING) << "segcompaction failed, try next time:" << status;
             break;

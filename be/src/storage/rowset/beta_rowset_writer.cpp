@@ -1030,8 +1030,19 @@ Status BetaRowsetWriter::_close_file_writers() {
     if (_segment_start_id == 0) {
         // Use the same bound as build(). A queued merge may be the only way to fit the
         // remaining segments under the limit, so let it run in that case.
-        const auto unmerged = _num_segment - _segcompacted_point + 1 + _num_segcompacted;
-        RETURN_IF_ERROR(_finish_segcompaction(unmerged <= config::max_segment_num_per_rowset));
+        const auto fits = [this] {
+            return _num_segment - _segcompacted_point + 1 + _num_segcompacted <=
+                   config::max_segment_num_per_rowset;
+        };
+        const bool allow_cancel = fits();
+        RETURN_IF_ERROR(_finish_segcompaction(allow_cancel));
+        // The last bitmap callback can observe a busy selector that already checked an
+        // incomplete prefix. Once both have drained, give the complete prefix one chance
+        // to fit the rowset. A retryable worker failure must not cause an unbounded retry.
+        if (!allow_cancel && !fits()) {
+            RETURN_IF_ERROR(_segcompaction_if_necessary());
+            RETURN_IF_ERROR(_wait_flying_segcompaction());
+        }
         RETURN_NOT_OK_STATUS_WITH_WARN(_segcompaction_rename_last_segments(),
                                        "rename last segments failed when build new rowset");
         // segcompaction worker would do file wrier's close function in compact_segments

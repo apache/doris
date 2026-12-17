@@ -472,6 +472,44 @@ static DataTypePtr create_variant_storage_type(const TabletColumn& target_col) {
     return DataTypeFactory::instance().create_data_type(storage_col);
 }
 
+Status VariantColumnReader::_try_build_binary_compaction_plan(ReadPlan* plan,
+                                                              const TabletColumn& target_col,
+                                                              const PathInData& relative_path) {
+    // A dense logical leaf can have exactly the same path as its physical bucket.
+    // Resolve compaction columns by role before consulting the logical path tree.
+    const auto& rel = relative_path.get_path();
+    const bool is_map = target_col.type() == FieldType::OLAP_FIELD_TYPE_MAP;
+    if (is_map) {
+        const auto bucket = variant_util::parse_binary_bucket(rel, SPARSE_COLUMN_PATH);
+        const bool single = rel == SPARSE_COLUMN_PATH &&
+                            _binary_column_reader->get_type() == BinaryColumnType::SINGLE_SPARSE;
+        if (single || bucket) {
+            CHECK(single || _binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE);
+            plan->kind = ReadKind::SPARSE_MERGE;
+            plan->type = DataTypeFactory::instance().create_data_type(target_col);
+            plan->relative_path = relative_path;
+            plan->binary_column_reader = _binary_column_reader->select_reader(bucket.value_or(0));
+            if (!plan->binary_column_reader) {
+                return Status::NotFound("bucket sparse column reader not found: {}", rel);
+            }
+            plan->binary_cache_key = rel;
+            plan->bucket_index = bucket;
+            return Status::OK();
+        }
+    }
+    // A physical read requests the stored MAP. A rewrite requests a VARIANT snapshot.
+    if (is_map || (target_col.is_variant_type() && target_col.variant_enable_doc_mode())) {
+        if (auto bucket = variant_util::parse_binary_bucket(rel, DOC_VALUE_COLUMN_PATH)) {
+            CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_DOC_VALUE);
+            plan->kind = ReadKind::DOC_COMPACT;
+            plan->type = DataTypeFactory::instance().create_data_type(target_col);
+            plan->binary_column_reader = _binary_column_reader->select_reader(*bucket);
+            return Status::OK();
+        }
+    }
+    return Status::OK();
+}
+
 Status VariantColumnReader::_build_read_plan_flat_leaves(
         ReadPlan* plan, const TabletColumn& target_col, const StorageReadOptions* opts,
         ColumnReaderCache* column_reader_cache, PathToBinaryColumnCache* binary_column_cache_ptr) {
@@ -484,9 +522,13 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
 
     const int32_t col_uid = variant_root_uid(target_col);
     auto relative_path = target_col.path_info_ptr()->copy_pop_front();
-    const auto* node = (!relative_path.empty() && target_col.has_path_info())
-                               ? _subcolumns_meta_info->find_leaf(relative_path)
-                               : nullptr;
+    RETURN_IF_ERROR(_try_build_binary_compaction_plan(plan, target_col, relative_path));
+    if (plan->kind == ReadKind::SPARSE_MERGE || plan->kind == ReadKind::DOC_COMPACT) {
+        return Status::OK();
+    }
+
+    const auto* node =
+            relative_path.empty() ? nullptr : _subcolumns_meta_info->find_leaf(relative_path);
 
     if (!relative_path.empty() && _can_use_nested_group_read_path() &&
         _try_fill_nested_group_plan(plan, target_col, opts, col_uid, relative_path)) {
@@ -495,53 +537,6 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
 
     // compaction need to read flat leaves nodes data to prevent from amplification
     if (!node) {
-        // Handle sparse column reads in flat-leaf compaction.
-        const std::string rel = relative_path.get_path();
-        // Case 1: single sparse column path
-        // A promoted scalar path can be named exactly like a bucket. Its value still
-        // needs a sparse lookup in any input segment that has no dense leaf for it.
-        const bool is_map = target_col.type() == FieldType::OLAP_FIELD_TYPE_MAP;
-        if (is_map && rel == SPARSE_COLUMN_PATH &&
-            _binary_column_reader->get_type() == BinaryColumnType::SINGLE_SPARSE) {
-            plan->kind = ReadKind::SPARSE_MERGE;
-            plan->type = DataTypeFactory::instance().create_data_type(target_col);
-            plan->relative_path = relative_path;
-            plan->binary_column_reader = _binary_column_reader->select_reader(0);
-            plan->binary_cache_key = SPARSE_COLUMN_PATH;
-            plan->bucket_index.reset();
-            return Status::OK();
-        }
-        // Case 2: bucketized sparse column path: __DORIS_VARIANT_SPARSE__.b{i}
-        if (auto bucket = variant_util::parse_binary_bucket(rel, SPARSE_COLUMN_PATH);
-            is_map && bucket.has_value()) {
-            CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE);
-            uint32_t bucket_index = *bucket;
-            const auto& reader = _binary_column_reader->select_reader(bucket_index);
-            if (!reader) {
-                return Status::NotFound("bucket sparse column reader not found: {}", rel);
-            }
-            plan->kind = ReadKind::SPARSE_MERGE;
-            plan->type = DataTypeFactory::instance().create_data_type(target_col);
-            plan->relative_path = relative_path;
-            plan->binary_column_reader = _binary_column_reader->select_reader(bucket_index);
-            plan->binary_cache_key =
-                    std::string(SPARSE_COLUMN_PATH) + ".b" + std::to_string(bucket_index);
-            plan->bucket_index = bucket_index;
-            return Status::OK();
-        }
-
-        // case 3: doc snapshot column
-        if (auto bucket = variant_util::parse_binary_bucket(rel, DOC_VALUE_COLUMN_PATH);
-            target_col.is_variant_type() && target_col.variant_enable_doc_mode() &&
-            bucket.has_value()) {
-            CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_DOC_VALUE);
-            uint32_t bucket_value = *bucket;
-            plan->kind = ReadKind::DOC_COMPACT;
-            plan->type = DataTypeFactory::instance().create_data_type(target_col);
-            plan->binary_column_reader = _binary_column_reader->select_reader(bucket_value);
-            return Status::OK();
-        }
-
         if (target_col.is_nested_subcolumn()) {
             plan->kind = ReadKind::DEFAULT_NESTED;
             plan->type = DataTypeFactory::instance().create_data_type(target_col);

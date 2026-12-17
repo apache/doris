@@ -5679,10 +5679,7 @@ TEST_P(VariantSpecializedWriterCompatibilityTest, doc_compact_writer_round_trip)
 
     TabletColumn parent_column = _tablet_schema->column(0);
     TabletColumn extracted_doc_bucket =
-            variant_util::create_doc_value_column(parent_column, kBucket);
-    // This matches VariantCompactionUtil::get_extended_compaction_schema behavior:
-    // extracted doc bucket columns are represented as VARIANT to trigger VariantDocCompactWriter.
-    extracted_doc_bucket.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+            variant_util::create_doc_value_compaction_column(parent_column, kBucket);
     extracted_doc_bucket.set_is_nullable(false);
     _tablet_schema->append_column(extracted_doc_bucket);
 
@@ -5915,8 +5912,7 @@ TEST_F(VariantColumnWriterReaderTest, test_doc_compact_sparse_write_array_gap) {
 
     TabletColumn parent_column = _tablet_schema->column(0);
     TabletColumn extracted_doc_bucket =
-            variant_util::create_doc_value_column(parent_column, kBucket);
-    extracted_doc_bucket.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+            variant_util::create_doc_value_compaction_column(parent_column, kBucket);
     extracted_doc_bucket.set_is_nullable(false);
     _tablet_schema->append_column(extracted_doc_bucket);
 

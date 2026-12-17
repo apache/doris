@@ -354,6 +354,9 @@ private:
         std::optional<NestedGroupPathFilter> nested_group_path_filter;
     };
 
+    Status _try_build_binary_compaction_plan(ReadPlan* plan, const TabletColumn& target_col,
+                                             const PathInData& relative_path);
+
     // Build read plan for flat-leaf (compaction/checksum) mode. Only decides the
     // resulting type and how to read, without creating iterators.
     Status _build_read_plan_flat_leaves(ReadPlan* plan, const TabletColumn& col,

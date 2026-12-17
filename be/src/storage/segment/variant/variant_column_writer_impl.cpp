@@ -19,7 +19,6 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
-#include <charconv>
 #include <memory>
 #include <ranges>
 #include <span>
@@ -71,22 +70,6 @@
 namespace doris::segment_v2 {
 
 namespace {
-Status parse_doc_compact_bucket(std::string_view path, int* bucket) {
-    DORIS_CHECK(bucket != nullptr);
-    const std::string marker = "." + DOC_VALUE_COLUMN_PATH + ".b";
-    const size_t marker_pos = path.rfind(marker);
-    if (marker_pos == std::string_view::npos) {
-        return Status::Corruption("Invalid Variant doc compact path {}", path);
-    }
-    const std::string_view suffix = path.substr(marker_pos + marker.size());
-    const auto [end, error] =
-            std::from_chars(suffix.data(), suffix.data() + suffix.size(), *bucket);
-    if (error != std::errc() || end != suffix.data() + suffix.size() || *bucket < 0) {
-        return Status::Corruption("Invalid Variant doc compact bucket in path {}", path);
-    }
-    return Status::OK();
-}
-
 Status finish_and_write_column_writer(ColumnWriter* writer) {
     RETURN_IF_ERROR(writer->finish());
     RETURN_IF_ERROR(writer->write_data());
@@ -859,13 +842,14 @@ Status VariantDocCompactWriter::_initialize_v2_shredder() {
     RETURN_IF_ERROR(variant_writer_helpers::make_variant_shredder_options(
             *_opts.rowset_ctx->tablet_schema, parent_column, VariantShredderPhysicalLayout::DOC,
             &options));
-    RETURN_IF_ERROR(
-            parse_doc_compact_bucket(get_column()->path_info_ptr()->get_path(), &_bucket_value));
-    if (cast_set<uint32_t>(_bucket_value) >= options.doc_bucket_count) {
-        return Status::Corruption("Invalid Variant doc compact bucket {} in path {}", _bucket_value,
+    const auto relative = get_column()->path_info_ptr()->copy_pop_front();
+    auto bucket = variant_util::parse_binary_bucket(relative.get_path(), DOC_VALUE_COLUMN_PATH);
+    if (!bucket || *bucket >= options.doc_bucket_count) {
+        return Status::Corruption("Invalid Variant doc compact bucket in path {}",
                                   get_column()->path_info_ptr()->get_path());
     }
-    options.doc_compaction_bucket = cast_set<uint32_t>(_bucket_value);
+    _bucket_value = cast_set<int>(*bucket);
+    options.doc_compaction_bucket = *bucket;
     // Doc value columns are only in a compaction output schema, which chose the dynamic paths that
     // the column extracts for all its doc buckets.
     const auto& compaction_paths = _opts.rowset_ctx->variant_compaction_paths;
