@@ -193,6 +193,16 @@ class SuiteContextConnectTest {
     }
 
     @Test
+    void connectionUrlLoggingOmitsConnectorJHostProperties() {
+        String url = "jdbc:mysql://address=(host=be.example.org)(password='p(a)ss')/db"
+        assertEquals("jdbc:mysql://***", Config.sanitizeJdbcUrlForLogging(url))
+        assertEquals("jdbc:mysql://***", Config.sanitizeJdbcUrlForLogging(
+                "jdbc:mysql://host1:9030,ADDRESS = (host=host2)(password=secret)/db?useSSL=true"))
+        assertEquals("jdbc:mysql:replication://***", Config.sanitizeJdbcUrlForLogging(
+                "jdbc:mysql:replication://(host=host1,port=9030,password=secret)/db"))
+    }
+
+    @Test
     void tlsConnectionLogsDoNotExposeKeyStorePasswords() {
         SuiteContext context = createContext()
         LogbackLogger logger = (LogbackLogger) LoggerFactory.getLogger(SuiteContext)

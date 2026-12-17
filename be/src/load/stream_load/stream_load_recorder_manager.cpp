@@ -34,8 +34,10 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
+#include "service/backend_options.h"
 #include "service/http/http_client.h"
 #include "storage/storage_engine.h"
+#include "util/network_util.h"
 #include "util/time.h"
 
 namespace doris {
@@ -335,8 +337,12 @@ std::string StreamLoadRecorderManager::_generate_label() {
 }
 
 std::string StreamLoadRecorderManager::_generate_url() {
-    return fmt::format("{}127.0.0.1:{}/api/{}/{}/_stream_load", get_internal_http_scheme(),
-                       config::webserver_port, DEFAULT_INTERNAL_DB_NAME, STREAM_LOAD_RECORD_TABLE);
+    // The local BE certificate may cover only its advertised address, not 127.0.0.1.
+    const auto& host =
+            is_internal_http_tls_enabled() ? BackendOptions::get_localhost() : "127.0.0.1";
+    return fmt::format("{}{}/api/{}/{}/_stream_load", get_internal_http_scheme(),
+                       get_host_port(host, config::webserver_port), DEFAULT_INTERNAL_DB_NAME,
+                       STREAM_LOAD_RECORD_TABLE);
 }
 
 void StreamLoadRecorderManager::_reset_batch(int64_t current_time) {

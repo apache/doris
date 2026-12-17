@@ -408,9 +408,9 @@ public class Config extends ConfigBase {
             + "thrift,mysql,http,arrowflight.")
     public static String tls_excluded_protocols = "";
 
-    @ConfField(description = "Protocols whose internal TLS clients skip server certificate hostname verification, "
-            + "comma separated, e.g. http,thrift,brpc,arrowflight,bdbje. Only hostname verification is skipped; "
-            + "certificate chain verification is preserved.")
+    @ConfField(description = "Comma-separated protocols for which supporting TLS providers skip server hostname "
+            + "verification while retaining certificate chain verification. Supported protocols depend on the "
+            + "provider. The built-in FE Thrift and BRPC clients ignore this setting.")
     public static String tls_client_skip_hostname_verification_protocols = "";
 
     @ConfField(description = "Peer certificate DNS SAN allowlist for private protocols. Syntax: "

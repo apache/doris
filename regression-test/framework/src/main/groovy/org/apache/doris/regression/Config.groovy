@@ -1416,6 +1416,12 @@ class Config {
         if (jdbcUrl == null) {
             return null
         }
+        // Connector/J accepts passwords inside parenthesized host properties. Omit the
+        // whole host list because quoted values can themselves contain parentheses.
+        def hostProperties = jdbcUrl =~ /(?i)^(jdbc:[a-z0-9:+.-]+:\/\/)[^\/?#]*\(/
+        if (hostProperties.find()) {
+            return hostProperties.group(1) + "***"
+        }
         String sanitized = jdbcUrl.replaceFirst("(?i)^(jdbc:[^:]+://)[^/@?#]+@", '$1***@')
         return sanitized.replaceAll(
                 "(?i)([?&][^=&]*(?:password|passwd|secret|token)[^=&]*=)[^&#]*", '$1***')

@@ -18,11 +18,17 @@
 package org.apache.doris.httpv2.client;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.common.util.InternalHttpsUtils;
 
+import org.apache.http.impl.client.CloseableHttpClient;
+import org.apache.http.impl.client.HttpClientBuilder;
+import org.apache.http.impl.client.HttpClients;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 public class OssInternalHttpClientProviderTest {
     private boolean oldEnableHttps;
@@ -97,6 +103,23 @@ public class OssInternalHttpClientProviderTest {
         Assertions.assertEquals("http://be-host:8040/api/show_config",
                 provider.normalizeInternalUrl("http://be-host:8040/api/show_config",
                         InternalHttpClientProvider.Target.BE));
+    }
+
+    @Test
+    public void testSharedHttpsClientUsesInternalPoolLimits() throws Exception {
+        Config.enable_https = true;
+        OssInternalHttpClientProvider provider = new OssInternalHttpClientProvider();
+        HttpClientBuilder builder = Mockito.spy(HttpClients.custom());
+        try (MockedStatic<InternalHttpsUtils> https = Mockito.mockStatic(InternalHttpsUtils.class);
+                CloseableHttpClient plain = provider.getHttpClient(InternalHttpClientProvider.Target.BE)) {
+            https.when(InternalHttpsUtils::validatedHttpClientBuilder).thenReturn(builder);
+            try (CloseableHttpClient client = provider.getHttpClient(InternalHttpClientProvider.Target.FE)) {
+                Assertions.assertNotSame(plain, client);
+                Assertions.assertSame(client, provider.getHttpClient(InternalHttpClientProvider.Target.FE));
+                Mockito.verify(builder).setMaxConnTotal(256);
+                Mockito.verify(builder).setMaxConnPerRoute(64);
+            }
+        }
     }
 
     @Test

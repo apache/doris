@@ -24,8 +24,8 @@ import org.apache.doris.tls.server.TlsProtocolSet;
 
 import org.apache.http.conn.ssl.NoopHostnameVerifier;
 import org.apache.http.impl.client.CloseableHttpClient;
+import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.http.impl.client.HttpClients;
-import org.apache.http.impl.conn.PoolingHttpClientConnectionManager;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
 
@@ -46,15 +46,16 @@ public class OssInternalHttpClientProvider implements InternalHttpClientProvider
     private volatile HttpsClients httpsClients;
 
     public OssInternalHttpClientProvider() {
-        PoolingHttpClientConnectionManager connectionManager = new PoolingHttpClientConnectionManager();
-        connectionManager.setMaxTotal(MAX_CONN_TOTAL);
-        connectionManager.setDefaultMaxPerRoute(MAX_CONN_PER_ROUTE);
-        httpClient = HttpClients.custom()
-                .setConnectionManager(connectionManager)
+        httpClient = buildSharedClient(HttpClients.custom());
+        restTemplate = new RestTemplate();
+    }
+
+    private static CloseableHttpClient buildSharedClient(HttpClientBuilder builder) {
+        return builder.setMaxConnTotal(MAX_CONN_TOTAL)
+                .setMaxConnPerRoute(MAX_CONN_PER_ROUTE)
                 .evictExpiredConnections()
                 .evictIdleConnections(30, TimeUnit.SECONDS)
                 .build();
-        restTemplate = new RestTemplate();
     }
 
     @Override
@@ -104,7 +105,7 @@ public class OssInternalHttpClientProvider implements InternalHttpClientProvider
             clients = httpsClients;
             if (clients == null) {
                 clients = new HttpsClients(
-                        InternalHttpsUtils.createValidatedHttpClient(),
+                        buildSharedClient(InternalHttpsUtils.validatedHttpClientBuilder()),
                         new RestTemplate(new InternalHttpsClientHttpRequestFactory()));
                 httpsClients = clients;
             }
