@@ -55,6 +55,27 @@ p20240101000000	[('2024-01-01'), ('2024-01-02'))
 1
 3
 
+-- !day_coalesce_year --
+1
+
+-- !day_year_is_null --
+1
+
+-- !day_year_eq_zero --
+2
+
+-- !day_cmp_is_null --
+1
+
+-- !day_coalesce_cmp --
+1
+
+-- !day_year_eq_is_null --
+1
+
+-- !day_in_is_null --
+1
+
 -- !week_null_first_partitions --
 p00000101000000	[('0000-01-01'), ('0000-01-02'))
 p00000102000000	[('0000-01-02'), ('0000-01-09'))
@@ -104,4 +125,7 @@ p_before	[('0000-01-01 00:00:00'), ('2020-01-01 00:00:00'))
 
 -- !lt_before --
 1	\N
+
+-- !lt_cmp_is_null --
+1
 

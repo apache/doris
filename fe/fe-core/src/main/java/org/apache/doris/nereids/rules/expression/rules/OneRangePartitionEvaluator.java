@@ -28,6 +28,7 @@ import org.apache.doris.nereids.rules.expression.rules.OneRangePartitionEvaluato
 import org.apache.doris.nereids.rules.expression.rules.OneRangePartitionEvaluator.EvaluateRangeResult;
 import org.apache.doris.nereids.rules.expression.rules.PartitionRangeExpander.PartitionSlotType;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -91,6 +92,8 @@ public class OneRangePartitionEvaluator<K>
     // whether the Expression in partition range may be null.
     private final Map<Expression, Boolean> partitionSlotContainsNull;
     private final Map<Slot, PartitionSlotType> slotToType;
+    // the nullable partition slots that are NULL on some row this partition can hold
+    private final Set<Slot> nullHoldingSlots;
     // An impossible expander/evaluator state makes pruning unsafe. Production keeps the partition;
     // fe_debug throws at the point where the broken invariant is observed.
     private boolean disablePruning;
@@ -165,6 +168,14 @@ public class OneRangePartitionEvaluator<K>
             }
         }
 
+        ImmutableSet.Builder<Slot> nullHoldingSlots = ImmutableSet.builder();
+        for (Slot slot : partitionSlots) {
+            if (slot.nullable() && partitionSlotContainsNull.get(slot)) {
+                nullHoldingSlots.add(slot);
+            }
+        }
+        this.nullHoldingSlots = nullHoldingSlots.build();
+
         List<List<Expression>> expandInputs = keepNullableSlots(PartitionRangeExpander.tryExpandRange(
                 partitionSlots, lowers, uppers, partitionSlotTypes, expandThreshold));
         // after expand range, we will get 2 dimension list like list:
@@ -226,13 +237,49 @@ public class OneRangePartitionEvaluator<K>
      */
     @Override
     public Expression evaluate(Expression expression, Map<Slot, PartitionSlotInput> currentInputs) {
-        if (disablePruning) {
+        if (disablePruning
+                || (!isCompoundPredicate(expression) && readsNullOfRangeFoldedPredicate(expression))) {
             return expression;
         }
         Map<Expression, ColumnRange> defaultColumnRanges = currentInputs.values().iterator().next().columnRanges;
         Map<Expression, ColumnRange> rangeMap = new HashMap<>(defaultColumnRanges);
         EvaluateRangeResult result = expression.accept(this, new EvaluateRangeInput(currentInputs, rangeMap));
         return disablePruning ? expression : result.result;
+    }
+
+    /**
+     * Whether a predicate can tell the NULL of a range-folded sub-predicate apart from FALSE.
+     *
+     * <p>Column ranges describe non-NULL values only, so a comparison that no value of the partition satisfies
+     * folds to FALSE although it is NULL on the partition's NULL rows. Reading that NULL as FALSE is sound while
+     * every ancestor is AND, OR or NOT: a filter drops a row on NULL as on FALSE, and those three never change
+     * a definite result when a NULL input becomes definite. Any other parent can map NULL to TRUE, e.g.
+     * {@code (d > '2025-01-01') IS NULL} or {@code COALESCE(d > '2025-01-01', TRUE)}, and the folded FALSE would
+     * then prune the partition holding the NULL rows. Such a predicate is left unevaluated, which keeps the
+     * partition unless the rest of the filter prunes it.
+     *
+     * @param predicate the root of the filter, or a non-compound operand of its AND/OR/NOT tree
+     */
+    private boolean readsNullOfRangeFoldedPredicate(Expression predicate) {
+        if (nullHoldingSlots.isEmpty()) {
+            return false;
+        }
+        for (Expression child : predicate.children()) {
+            if (child.anyMatch(expr -> isRangeFoldedPredicate((Expression) expr)
+                    && ((Expression) expr).anyMatch(nullHoldingSlots::contains))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCompoundPredicate(Expression expression) {
+        return expression instanceof And || expression instanceof Or || expression instanceof Not;
+    }
+
+    private static boolean isRangeFoldedPredicate(Expression expression) {
+        return isCompoundPredicate(expression) || expression instanceof ComparisonPredicate
+                || expression instanceof InPredicate;
     }
 
     @Override
@@ -553,7 +600,11 @@ public class OneRangePartitionEvaluator<K>
         for (int i = 0; i < children.size(); i++) {
             Expression child = children.get(i);
             EvaluateRangeResult childResult;
-            if (child instanceof RangeInferable) {
+            if (isCompoundPredicate(expr) && !isCompoundPredicate(child)
+                    && readsNullOfRangeFoldedPredicate(child)) {
+                // not evaluated: it contributes no range, and NOT must not complement its siblings' ranges
+                childResult = new EvaluateRangeResult(child, ImmutableMap.of(), ImmutableList.of(), false);
+            } else if (child instanceof RangeInferable) {
                 childResult = visitRangeInferable(child, context);
             } else {
                 childResult = child.accept(this, context);

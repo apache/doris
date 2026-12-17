@@ -74,6 +74,20 @@ suite("test_auto_range_partition_nullable") {
     order_qt_day_is_not_null """ select k0 from auto_range_nullable_day where d is not null """
     order_qt_day_eq_min """ select k0 from auto_range_nullable_day where d = '0000-01-01' """
     order_qt_day_is_null_or_eq """ select k0 from auto_range_nullable_day where d is null or d = '2024-01-01' """
+    // YEAR(d) is 0 on every non-NULL value of the NULL partition but NULL on its NULL row (k0 = 1), which shares
+    // the partition with 0000-01-01 (k0 = 2): pruning must not fold YEAR(d) to the literal 0.
+    order_qt_day_coalesce_year """
+        select k0 from auto_range_nullable_day
+        where coalesce(year(d), cast(-1 as smallint)) = cast(-1 as smallint) """
+    order_qt_day_year_is_null """ select k0 from auto_range_nullable_day where year(d) is null """
+    order_qt_day_year_eq_zero """ select k0 from auto_range_nullable_day where year(d) = 0 """
+    // No value of the NULL partition satisfies these comparisons, but they are NULL, not FALSE, on its NULL row:
+    // a parent that reads NULL (IS NULL, COALESCE) must still find that row.
+    order_qt_day_cmp_is_null """ select k0 from auto_range_nullable_day where (d > '2025-01-01') is null """
+    order_qt_day_coalesce_cmp """ select k0 from auto_range_nullable_day where coalesce(d > '2025-01-01', true) """
+    order_qt_day_year_eq_is_null """ select k0 from auto_range_nullable_day where (year(d) = 2023) is null """
+    order_qt_day_in_is_null """
+        select k0 from auto_range_nullable_day where (d in ('2025-01-01', '2025-01-02')) is null """
 
     // In BE's calendar 0000-01-01 is a Sunday that date_trunc(.., 'week') leaves unchanged, and the first full
     // week starts on Monday 0000-01-02. The NULL partition ends there, so loading NULL and that week works in
@@ -163,6 +177,9 @@ suite("test_auto_range_partition_nullable") {
     sql """ insert into auto_range_nullable_lt values (1, null), (2, '2024-01-01 00:00:00'); """
     order_qt_lt_partitions partitionsSql("auto_range_nullable_lt")
     order_qt_lt_before """ select k0, d from auto_range_nullable_lt partition(p_before) """
+    // the same holds for the NULL row of a hand-written first partition
+    order_qt_lt_cmp_is_null """
+        select k0 from auto_range_nullable_lt where (d > '2025-01-01 00:00:00') is null """
 
     // NULL support covers the date and datetime types; nullable timestamp_ns and timestamptz stay rejected
     for (String type : ["timestamp_ns", "timestamptz(6)"]) {

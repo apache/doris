@@ -56,6 +56,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Year;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsSub;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -654,6 +655,79 @@ public class PartitionPrunerTest extends TestWithFeService {
         RangePartitionItem item = new RangePartitionItem(Range.closedOpen(lowerKey, upperKey));
         Assertions.assertTrue(isPrunedOut(
                 new EqualTo(new Coalesce(new Year(notNullSlot), minusOne), minusOne), notNullSlot, item));
+    }
+
+    /**
+     * A comparison that no value of the partition satisfies folds to FALSE, but it is NULL on the NULL rows of
+     * the MIN_VALUE partition. That is the same under AND/OR/NOT at the root of a filter, and wrong under any
+     * other parent, e.g. {@code (d > '2025-01-01') IS NULL} is TRUE on a NULL row.
+     */
+    @Test
+    public void testNullOfFoldedComparisonKeepsMinValueDatePartition()
+            throws AnalysisException, InvocationTargetException, IllegalAccessException {
+        Column column = new Column("d", Type.DATEV2, false, null, true, null, "");
+        SlotReference nullableSlot = new SlotReference("d", DateV2Type.INSTANCE, true);
+        SlotReference notNullSlot = new SlotReference("d", DateV2Type.INSTANCE, false);
+        DateV2Literal later = new DateV2Literal("2025-01-01");
+        SmallIntLiteral year2024 = new SmallIntLiteral((short) 2024);
+        PartitionKey lowerKey = PartitionKey.createPartitionKey(
+                ImmutableList.of(new PartitionValue("0000-01-01")), ImmutableList.of(column));
+        // a one-day and a one-month NULL partition of AUTO RANGE PARTITION, and a hand-written first partition
+        for (String upper : new String[] {"0000-01-02", "0000-02-01", "2020-01-01"}) {
+            PartitionKey upperKey = PartitionKey.createPartitionKey(
+                    ImmutableList.of(new PartitionValue(upper)), ImmutableList.of(column));
+            RangePartitionItem item = new RangePartitionItem(Range.closedOpen(lowerKey, upperKey));
+
+            GreaterThan greater = new GreaterThan(nullableSlot, later);
+            Assertions.assertFalse(isPrunedOut(new IsNull(greater), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(
+                    new Coalesce(greater, BooleanLiteral.TRUE), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(
+                    new IsNull(new EqualTo(new Year(nullableSlot), year2024)), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(
+                    new IsNull(new InPredicate(nullableSlot, ImmutableList.of(later))), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(new IsNull(new Not(greater)), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(new IsNull(new And(greater,
+                    new LessThan(nullableSlot, new DateV2Literal("2026-01-01")))), nullableSlot, item), upper);
+
+            // under AND/OR/NOT at the root NULL filters a row like FALSE does: these still prune
+            Assertions.assertTrue(isPrunedOut(greater, nullableSlot, item), upper);
+            Assertions.assertTrue(isPrunedOut(
+                    new And(greater, new Not(new IsNull(nullableSlot))), nullableSlot, item), upper);
+            Assertions.assertTrue(isPrunedOut(
+                    new EqualTo(new Year(nullableSlot), year2024), nullableSlot, item), upper);
+            // only the predicate that reads NULL is left unevaluated: the rest of the filter still prunes,
+            // and NOT does not treat the unevaluated operand as TRUE
+            Assertions.assertTrue(isPrunedOut(new And(new IsNull(greater),
+                    new EqualTo(nullableSlot, new DateV2Literal("2024-06-01"))), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(new Not(new And(new IsNull(greater),
+                    new LessThan(nullableSlot, new DateV2Literal("2026-01-01")))), nullableSlot, item), upper);
+            // a NOT NULL column has no NULL row
+            Assertions.assertTrue(isPrunedOut(
+                    new IsNull(new GreaterThan(notNullSlot, later)), notNullSlot, item), upper);
+        }
+
+        // a partition that does not start at MIN_VALUE holds no NULL row
+        PartitionKey lower2020 = PartitionKey.createPartitionKey(
+                ImmutableList.of(new PartitionValue("2020-01-01")), ImmutableList.of(column));
+        PartitionKey upper2021 = PartitionKey.createPartitionKey(
+                ImmutableList.of(new PartitionValue("2021-01-01")), ImmutableList.of(column));
+        Assertions.assertTrue(isPrunedOut(new IsNull(new GreaterThan(nullableSlot, later)), nullableSlot,
+                new RangePartitionItem(Range.closedOpen(lower2020, upper2021))));
+
+        // [(10, '2020-01-01'), (20, '2020-01-01')) holds (20, NULL): NULL sorts below every value of d
+        List<Column> columns = ImmutableList.of(new Column("a", PrimitiveType.INT), column);
+        PartitionKey lowerTuple = PartitionKey.createPartitionKey(ImmutableList.of(
+                new PartitionValue("10"), new PartitionValue("2020-01-01")), columns);
+        PartitionKey upperTuple = PartitionKey.createPartitionKey(ImmutableList.of(
+                new PartitionValue("20"), new PartitionValue("2020-01-01")), columns);
+        OneRangePartitionEvaluator<String> evaluator = new OneRangePartitionEvaluator<>("p1",
+                ImmutableList.of(slotA, nullableSlot),
+                new RangePartitionItem(Range.closedOpen(lowerTuple, upperTuple)), cascadesContext, 10);
+        Expression suffixIsNull = new And(new EqualTo(slotA, Literal.of(20)),
+                new IsNull(new GreaterThan(nullableSlot, later)));
+        Assertions.assertFalse(
+                ((Pair<Boolean, Boolean>) canBePrunedOutMethod.invoke(null, suffixIsNull, evaluator)).first);
     }
 
     private boolean isPrunedOut(Expression predicate, Slot slot, RangePartitionItem item)
