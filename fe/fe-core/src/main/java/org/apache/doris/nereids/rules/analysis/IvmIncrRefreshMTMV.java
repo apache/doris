@@ -43,10 +43,10 @@ import org.apache.doris.qe.ConnectContext;
 import com.google.common.collect.ImmutableList;
 
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 /**
  * Rewrites an internal IVM refresh INSERT query into the incremental delta query.
@@ -107,7 +107,7 @@ public class IvmIncrRefreshMTMV implements CustomRewriter {
 
     private Map<String, Expression> extractResultSinkColumnMapping(LogicalResultSink<?> resultSink) {
         List<Slot> childOutputs = resultSink.child().getOutput();
-        Map<String, Expression> mapping = new LinkedHashMap<>();
+        Map<String, Expression> mapping = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (NamedExpression sinkOutput : resultSink.getOutputExprs()) {
             Slot matched = IvmDeltaRewriteHelper.INSTANCE.findSlotByExprId(childOutputs, sinkOutput.toSlot());
             if (matched != null) {

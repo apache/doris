@@ -700,4 +700,45 @@ class IvmDeltaRewriterTest extends IvmDeltaTestBase {
         Assertions.assertTrue(outputNames.contains("__avg_2"));
     }
 
+    @Test
+    void testExternalColumnMappingMatchesColumnNamesCaseInsensitively() {
+        LogicalOlapScan scan = buildScanForTable(122, "case_insensitive_mapping");
+        bumpBaseTableTso(scan.getTable(), 20);
+        setStreamOffset(scan.getTable(), getRegisteredStream(scan.getTable(), 1L), 10);
+        Slot id = scan.getOutput().get(0);
+        Alias addExpr = new Alias(new Add(id, new IntegerLiteral(1)), "(id + 1)", true);
+        LogicalProject<LogicalOlapScan> queryProject = new LogicalProject<>(
+                ImmutableList.of(id, addExpr), scan);
+
+        ConnectContext connectContext = newConnectContext();
+        JobContext jobContext = newJobContextForRoot(queryProject, connectContext);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(queryProject, jobContext);
+        IvmRewriteResult rewriteResult = jobContext.getCascadesContext().getIvmRewriteResult().get();
+
+        // Physical MV column names differ in case from the mapping keys ("ID" vs "id", "__ADD_1" vs "__add_1").
+        List<Slot> normOutputs = normalized.getOutput();
+        List<Slot> mvSlots = ImmutableList.of(
+                normOutputs.get(0),
+                normOutputs.get(1).withName("ID"),
+                normOutputs.get(2).withName("__ADD_1"));
+        MTMV mtmv = buildMtmvFromPlan(mvSlots);
+
+        Map<String, Expression> externalMapping = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        externalMapping.put(Column.IVM_ROW_ID_COL, normOutputs.get(0));
+        externalMapping.put("id", normOutputs.get(1));
+        externalMapping.put("__add_1", normOutputs.get(2));
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalized, rewriteResult, IvmRewriteContext.incrementalDryRun(mtmv, Optional.empty()),
+                connectContext, externalMapping);
+
+        List<String> outputNames = rewritten.getOutput().stream()
+                .map(Slot::getName)
+                .collect(Collectors.toList());
+        Assertions.assertEquals(
+                ImmutableList.of(Column.IVM_ROW_ID_COL, "ID", "__ADD_1",
+                        Column.SEQUENCE_COL, Column.DELETE_SIGN),
+                outputNames);
+    }
+
 }

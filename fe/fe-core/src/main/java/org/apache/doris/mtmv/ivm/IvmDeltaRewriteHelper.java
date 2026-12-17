@@ -56,6 +56,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -248,7 +249,7 @@ public class IvmDeltaRewriteHelper {
     }
 
     private Map<String, Expression> extractAdapterColumnMapping(LogicalProject<?> adapterProject) {
-        Map<String, Expression> mapping = new LinkedHashMap<>();
+        Map<String, Expression> mapping = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (NamedExpression project : adapterProject.getProjects()) {
             if (project instanceof Alias) {
                 Alias alias = (Alias) project;
@@ -306,7 +307,7 @@ public class IvmDeltaRewriteHelper {
         }
         for (int i = 0; i < rootOutputs.size() && i < deltaOutputs.size(); i++) {
             if (rootOutputs.get(i).getExprId().equals(sourceSlot.getExprId())
-                    && deltaOutputs.get(i).getName().equals(sourceSlot.getName())) {
+                    && deltaOutputs.get(i).getName().equalsIgnoreCase(sourceSlot.getName())) {
                 return deltaOutputs.get(i);
             }
         }

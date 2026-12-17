@@ -85,6 +85,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -1365,7 +1366,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         Set<String> persistedColumns = normalizedPlan.getOutput().stream()
                 .map(Slot::getName)
-                .collect(Collectors.toSet());
+                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
         List<Slot> requiredStateSlots = new ArrayList<>();
         requiredStateSlots.add(aggMeta.getGroupCountSlot());
         for (IvmAggTarget target : aggMeta.getAggTargets()) {

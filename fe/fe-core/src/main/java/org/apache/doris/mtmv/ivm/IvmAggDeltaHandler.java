@@ -64,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -348,7 +349,7 @@ class IvmAggDeltaHandler {
         // Group keys are emitted from the delta side below, resolved by slot identity, and
         // must not enter the name-keyed map: same-named keys would overwrite each other.
 
-        Set<String> visibleColumnNames = new HashSet<>();
+        Set<String> visibleColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             visibleColumnNames.add(target.getVisibleSlot().getName());
             if (!IvmUtil.isIvmHiddenColumn(target.getValueStateColumnName())) {
