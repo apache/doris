@@ -51,8 +51,12 @@ import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
 import org.apache.doris.transaction.TransactionState;
@@ -65,6 +69,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -756,6 +761,108 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             connectContext.setCurrentUserIdentity(admin);
             connectContext.getState().reset();
         }
+    }
+
+    @Test
+    public void testReplaceTableRejectsStaleBindings() throws Exception {
+        String definition = " (k1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1')";
+        createTable("CREATE TABLE test.binding_original" + definition);
+        createTable("CREATE TABLE test.binding_replacement" + definition);
+        Env env = Env.getCurrentEnv();
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        Table original = db.getTableOrDdlException("binding_original");
+        Table replacement = db.getTableOrDdlException("binding_replacement");
+        ReplaceTableBinding originalBinding = new ReplaceTableBinding(original, "binding_original", "binding_original");
+        ReplaceTableBinding replacementBinding = new ReplaceTableBinding(
+                replacement, "binding_replacement", "binding_replacement");
+        ReplaceTableBinding staleOriginal = new ReplaceTableBinding(original, "binding_original", "stale_original");
+        ReplaceTableBinding staleReplacement = new ReplaceTableBinding(
+                replacement, "binding_original", "binding_replacement");
+        AlterTableCommand command = (AlterTableCommand) new NereidsParser().parseSingle(
+                "ALTER TABLE internal.test.binding_original REPLACE WITH TABLE binding_replacement");
+        command.getOps().get(0).validate(connectContext);
+
+        for (ReplaceTableBindings bindings : List.of(
+                new ReplaceTableBindings(db, "test", "test", staleOriginal, replacementBinding),
+                new ReplaceTableBindings(db, "test", "test", originalBinding, staleReplacement))) {
+            assertReplaceTableRejectedWithoutChanges(db, original, replacement,
+                    "Table bindings changed before REPLACE TABLE", () -> env.alterTable(command, bindings));
+        }
+    }
+
+    @Test
+    public void testReplaceTablePreflightsRenameBeforeMutation() throws Exception {
+        String definition = " (k1 INT, k2 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 ";
+        String properties = "PROPERTIES('replication_num'='1')";
+        createTable("CREATE TABLE test.preflight_original" + definition + "ROLLUP (preflight_replacement (k2, k1)) "
+                + properties);
+        createTable("CREATE TABLE test.preflight_replacement" + definition + properties);
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        OlapTable original = (OlapTable) db.getTableOrDdlException("preflight_original");
+        Table replacement = db.getTableOrDdlException("preflight_replacement");
+        Map<String, Long> originalIndexes = original.getIndexNameToId();
+        Assertions.assertTrue(originalIndexes.containsKey("preflight_replacement"));
+
+        assertReplaceTableRejectedWithoutChanges(db, original, replacement,
+                "New name conflicts with rollup index name: preflight_replacement",
+                () -> alterTable("ALTER TABLE test.preflight_original REPLACE WITH TABLE preflight_replacement",
+                        connectContext));
+        Assertions.assertEquals(originalIndexes, original.getIndexNameToId());
+    }
+
+    @Test
+    public void testStandaloneReplacePreflightsStoredNameForCatalogAlias() throws Exception {
+        Alter alter = Env.getCurrentEnv().getAlterInstance();
+        Database db = new Database(1L, "preflight");
+        OlapTable original = Mockito.mock(OlapTable.class);
+        OlapTable replacement = Mockito.mock(OlapTable.class);
+        Mockito.when(original.getId()).thenReturn(2L);
+        Mockito.when(original.getName()).thenReturn("original");
+        Mockito.when(replacement.getId()).thenReturn(3L);
+        Mockito.when(replacement.getName()).thenReturn("replacement");
+        Mockito.when(replacement.getType()).thenReturn(Table.TableType.MATERIALIZED_VIEW);
+        Mockito.doThrow(new DdlException("Rename preflight rejected the stored name"))
+                .when(original).checkAndSetName("replacement", true);
+
+        int previousMode = GlobalVariable.lowerCaseTableNames;
+        try {
+            GlobalVariable.lowerCaseTableNames = 2;
+            Assertions.assertTrue(db.registerTable(original));
+            Assertions.assertTrue(db.registerTable(replacement));
+            String requestName = "Replacement";
+            Assertions.assertSame(replacement, db.getTableNullable(requestName));
+
+            try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+                assertReplaceTableRejectedWithoutChanges(db, original, replacement,
+                        "Rename preflight rejected the stored name",
+                        () -> alter.processReplaceTable(db, original, requestName, true, true));
+                env.verifyNoInteractions();
+            }
+            Mockito.verify(replacement).checkAndSetName("original", true);
+            Mockito.verify(original).checkAndSetName("replacement", true);
+        } finally {
+            GlobalVariable.lowerCaseTableNames = previousMode;
+        }
+    }
+
+    private void assertReplaceTableRejectedWithoutChanges(Database db, Table original, Table replacement,
+            String expectedMessage, Executable action) {
+        String originalName = original.getName();
+        String replacementName = replacement.getName();
+        try (MockedConstruction<ReplaceTableOperationLog> operationLog =
+                Mockito.mockConstruction(ReplaceTableOperationLog.class)) {
+            DdlException error = Assertions.assertThrows(DdlException.class, action);
+            Assertions.assertTrue(error.getMessage().contains(expectedMessage), error.getMessage());
+            Assertions.assertTrue(operationLog.constructed().isEmpty());
+        }
+        Assertions.assertSame(original, db.getTableNullable(originalName));
+        Assertions.assertSame(replacement, db.getTableNullable(replacementName));
+        Assertions.assertEquals(originalName, original.getName());
+        Assertions.assertEquals(replacementName, replacement.getName());
+        Assertions.assertFalse(db.isWriteLockHeldByCurrentThread());
+        Assertions.assertFalse(original.isWriteLockHeldByCurrentThread());
+        Assertions.assertFalse(replacement.isWriteLockHeldByCurrentThread());
     }
 
     // In this test we should cover this following cases:

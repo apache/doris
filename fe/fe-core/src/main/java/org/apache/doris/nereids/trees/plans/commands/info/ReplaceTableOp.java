@@ -18,18 +18,15 @@
 package org.apache.doris.nereids.trees.plans.commands.info;
 
 import org.apache.doris.alter.AlterOpType;
-import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.ErrorCode;
-import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
-import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Strings;
 
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -37,7 +34,7 @@ import java.util.Map;
  */
 public class ReplaceTableOp extends AlterTableOp {
     private final String tblName;
-    private Map<String, String> properties;
+    private final Map<String, String> properties;
 
     private final boolean isForce;
 
@@ -50,7 +47,8 @@ public class ReplaceTableOp extends AlterTableOp {
     public ReplaceTableOp(String tblName, Map<String, String> properties, boolean isForce) {
         super(AlterOpType.REPLACE_TABLE);
         this.tblName = tblName;
-        this.properties = properties;
+        this.properties = properties == null ? Collections.emptyMap()
+                : Collections.unmodifiableMap(new HashMap<>(properties));
         this.isForce = isForce;
     }
 
@@ -68,29 +66,17 @@ public class ReplaceTableOp extends AlterTableOp {
             throw new AnalysisException("No table specified");
         }
 
-        String swap = "true";
-        if (properties != null) {
-            if (properties.containsKey(PropertyAnalyzer.PROPERTIES_SWAP_TABLE)) {
-                swap = properties.remove(PropertyAnalyzer.PROPERTIES_SWAP_TABLE);
-            }
-            if (!properties.isEmpty()) {
-                throw new AnalysisException("Unknown properties: " + properties.keySet());
-            }
+        Map<String, String> remaining = new HashMap<>(properties);
+        String swap = remaining.getOrDefault(PropertyAnalyzer.PROPERTIES_SWAP_TABLE, "true");
+        remaining.remove(PropertyAnalyzer.PROPERTIES_SWAP_TABLE);
+        if (!remaining.isEmpty()) {
+            throw new AnalysisException("Unknown properties: " + remaining.keySet());
         }
         if (!"true".equalsIgnoreCase(swap) && !"false".equalsIgnoreCase(swap)) {
-            throw new AnalysisException("Invalid value for 'swap': " + swap + ". Expected 'true' or 'false'");
+            // Keep invalid option values out of the diagnostic used by cloud replan classification.
+            throw new AnalysisException("Invalid value for 'swap'. Expected 'true' or 'false'");
         }
         this.swapTable = Boolean.parseBoolean(swap);
-    }
-
-    /** Requires ALTER privilege on the replacement in the original table's database. */
-    public void checkReplacementTablePrivilege(ConnectContext ctx) throws AnalysisException {
-        TableNameInfo replacementTable = new TableNameInfo(tableName.getCtl(), tableName.getDb(), tblName);
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, replacementTable, PrivPredicate.ALTER)) {
-            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "ALTER TABLE",
-                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
-                    replacementTable.getDb() + ": " + replacementTable.getTbl());
-        }
     }
 
     @Override
