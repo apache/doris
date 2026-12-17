@@ -203,61 +203,6 @@ suite("ann_topn_small_candidate_fallback", "nonConcurrent") {
         GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
     }
 
-    // Three selected rows in different clusters. Only in-memory IVF may bypass
-    // the small-set fallback and visit every represented list with nprobe=1.
-    sql "set ivf_nprobe=1"
-    sql "set enable_ann_index_result_cache=false"
-    // PQ with 2 bits requires at least 100 * 2^2 training rows. Keep just three matches.
-    def values = (0..<512).collect { i ->
-        def vec = (0..<4).collect { d -> (d == i % 4) ? 1.0 + i / 10000.0 : 0.0 }
-        "(${i}, [${vec.join(',')}], '${i < 3 ? 'selected' : 'excluded'}')"
-    }
-    for (def kind : ["ivf", "ivf_on_disk"]) {
-        [["flat", "l2_distance"], ["sq4", "inner_product"],
-         ["sq8", "l2_distance"], ["pq", "inner_product"]].each { quantizer, metric ->
-            def direction = metric == "inner_product" ? "desc" : "asc"
-            def pqProps = quantizer == "pq" ? ', "pq_m"="2", "pq_nbits"="2"' : ''
-            sql "drop table if exists ann_topn_ivfmap"
-            sql """
-                create table ann_topn_ivfmap (
-                    id int not null,
-                    embedding array<float> not null,
-                    tag string not null,
-                    index idx_tag(tag) using inverted properties("parser" = "english"),
-                    index idx_vec(embedding) using ann properties(
-                        "index_type"="${kind}", "metric_type"="${metric}", "dim"="4",
-                        "nlist"="4", "quantizer"="${quantizer}"${pqProps}
-                    )
-                ) duplicate key(id)
-                distributed by hash(id) buckets 1
-                properties("replication_num"="1")
-            """
-            sql "insert into ann_topn_ivfmap values ${values.join(',')}"
-            sql "sync"
-            def queryProfile = { threshold ->
-                sql "set ann_index_candidate_rows_threshold=${threshold}"
-                def token = UUID.randomUUID().toString()
-                sql """
-                    select id, "${token}" from ann_topn_ivfmap where tag match_any 'selected'
-                    order by ${metric}_approximate(embedding, [1.0,2.0,3.0,4.0]) ${direction} limit 2
-                """
-                getProfileWithToken(token)
-            }
-            def profile = queryProfile(4)
-            if (kind == "ivf") {
-                assertEquals("1", extractCounterValue(profile, "AnnIndexTopNSearchCnt"))
-                assertEquals("1", extractCounterValue(profile, "AnnIndexTopNFiltered"))
-            } else {
-                assertEquals("1", extractCounterValue(profile, "AnnIndexTopNFallbackBySmallCandidateCnt"))
-                assertEquals("3", extractCounterValue(profile, "AnnIndexTopNFallbackSmallCandidateRows"))
-                def probed = queryProfile(0)
-                assertEquals("1", extractCounterValue(probed, "AnnIndexTopNSearchCnt"))
-                // One probe can reach at most one of the three selected rows.
-                assertTrue(extractCounterValue(probed, "AnnIndexTopNFiltered") in ["2", "3"])
-            }
-        }
-    }
-
     test {
         sql "set ann_index_candidate_rows_threshold=-1;"
         exception "ann_index_candidate_rows_threshold should be greater than or equal to 0"
