@@ -22,7 +22,6 @@
 #include <gen_cpp/HeartbeatService_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -144,15 +143,6 @@ private:
 
     std::shared_mutex _table_lock;
     std::map<int64_t, std::shared_ptr<WalTable>> _table_map;
-
-    struct WalDirectorySlot {
-        std::mutex mutex;
-        io::Path synced_dir;
-    };
-    // Keep each level separate so a table never evicts its own database.
-    using WalDirectoryCache = std::array<WalDirectorySlot, 128>;
-    WalDirectoryCache _wal_db_directories;
-    WalDirectoryCache _wal_table_directories;
 
     std::shared_mutex _wal_path_lock;
     std::unordered_map<int64_t, std::string> _wal_path_map;

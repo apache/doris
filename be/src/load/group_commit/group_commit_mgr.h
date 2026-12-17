@@ -143,16 +143,6 @@ private:
         std::vector<std::shared_ptr<Dependency>> always_ready;
 
         bool empty() const { return ready.empty() && always_ready.empty(); }
-        void append(WakeupDeps&& other) {
-            ready.reserve(ready.size() + other.ready.size());
-            for (auto& dep : other.ready) {
-                ready.push_back(std::move(dep));
-            }
-            always_ready.reserve(always_ready.size() + other.always_ready.size());
-            for (auto& dep : other.always_ready) {
-                always_ready.push_back(std::move(dep));
-            }
-        }
         void swap(WakeupDeps& other) noexcept {
             ready.swap(other.ready);
             always_ready.swap(other.always_ready);
@@ -184,11 +174,10 @@ private:
     bool _wal_closing = false;
     std::condition_variable _wal_sync_cv;
     Status _submit_wal_sync_worker(GroupCommitMgr& mgr);
-    void _run_wal_sync(GroupCommitMgr* mgr, int64_t submit_time_us);
+    void _run_wal_sync(GroupCommitMgr& mgr, int64_t submit_time_us);
     bool _sync_wal_once(std::unique_lock<std::mutex>& lock, WakeupDeps& wakeups);
-    [[nodiscard]] WakeupDeps _fail_wal_sync(const Status& st);
-    [[nodiscard]] WakeupDeps _take_completed_wal_acks(const Status& wal_status,
-                                                      size_t* completed_count = nullptr);
+    void _fail_wal_sync(const Status& st, WakeupDeps& wakeups);
+    size_t _take_completed_wal_acks(const Status& wal_status, WakeupDeps& wakeups);
     static void _notify_wal_waiters(const WakeupDeps& deps);
     Status _remove_load_id_without_lock(const UniqueId& load_id, WakeupDeps& wakeups);
 

@@ -51,6 +51,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "service/brpc.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 #include "util/defer_op.h"
 #include "util/proto_util.h"
@@ -467,7 +468,9 @@ TEST_F(WalReaderWriterTest, LateEosPreservesWalFailure) {
     ASSERT_TRUE(queue.add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
     queue._wal_synced_offset = 100;
     queue.cancel(Status::Cancelled("internal load timed out"));
-    LoadBlockQueue::_notify_wal_waiters(queue._fail_wal_sync(Status::IOError("sync failed")));
+    LoadBlockQueue::WakeupDeps wakeups;
+    queue._fail_wal_sync(Status::IOError("sync failed"), wakeups);
+    LoadBlockQueue::_notify_wal_waiters(wakeups);
     auto waiter = std::make_shared<WalSyncWaiter>();
     EXPECT_TRUE(queue.finish_wal_load(id, 100, waiter, mgr).is<ErrorCode::IO_ERROR>());
     EXPECT_FALSE(waiter->result.has_value());
@@ -590,7 +593,9 @@ TEST_F(WalReaderWriterTest, CancelledProducerAckCannotRemoveReusedLoadId) {
     ASSERT_FALSE(queue.contain_load_id(id));
     ASSERT_TRUE(queue.add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
     queue._wal_synced_offset = 100;
-    LoadBlockQueue::_notify_wal_waiters(queue._take_completed_wal_acks(Status::OK()));
+    LoadBlockQueue::WakeupDeps first_wakeups;
+    static_cast<void>(queue._take_completed_wal_acks(Status::OK(), first_wakeups));
+    LoadBlockQueue::_notify_wal_waiters(first_wakeups);
     ASSERT_TRUE(queue.contain_load_id(id));
 
     auto second = make_waiter();
@@ -598,7 +603,9 @@ TEST_F(WalReaderWriterTest, CancelledProducerAckCannotRemoveReusedLoadId) {
     EXPECT_FALSE(second->finish_dep->ready());
     EXPECT_FALSE(second->result.has_value());
     queue._wal_synced_offset = 200;
-    LoadBlockQueue::_notify_wal_waiters(queue._take_completed_wal_acks(Status::OK()));
+    LoadBlockQueue::WakeupDeps second_wakeups;
+    static_cast<void>(queue._take_completed_wal_acks(Status::OK(), second_wakeups));
+    LoadBlockQueue::_notify_wal_waiters(second_wakeups);
     ASSERT_TRUE(second->result.has_value());
     EXPECT_TRUE(second->result->ok());
     EXPECT_TRUE(second->finish_dep->ready());
@@ -627,10 +634,11 @@ TEST_F(WalReaderWriterTest, StoppedWalSyncPoolReleasesPendingLoad) {
     EXPECT_TRUE(queue->close_wal().ok());
 }
 
-TEST_F(WalReaderWriterTest, LateEosObservesFinalSyncDuringAndAfterClose) {
-    const bool old_sync_before_ack = config::group_commit_wal_sync_before_ack;
-    Defer restore_config {[&] { config::group_commit_wal_sync_before_ack = old_sync_before_ack; }};
+DORIS_TEST_CONFIG(WalReaderWriterTest, LateEosObservesFinalSyncDuringAndAfterClose) {
     config::group_commit_wal_sync_before_ack = true;
+}
+
+TEST_F(WalReaderWriterTest, LateEosObservesFinalSyncDuringAndAfterClose) {
     const auto timeout = std::chrono::seconds(5);
     for (bool final_sync_fails : {false, true}) {
         std::string label =
@@ -759,8 +767,9 @@ TEST_F(WalReaderWriterTest, RealLocalFileWriterSyncBeforeAckAndCloseReclaimsFd) 
         EXPECT_TRUE(queue->close_wal().ok());
         {
             std::lock_guard lock(mu);
-            // LocalFileWriter::sync() already flushed all appended data; close() must not re-sync.
-            EXPECT_EQ(synced_paths, (std::vector<io::Path> {io::Path(wal_file)}));
+            // LocalFileWriter::sync() flushed before ACK; close() also runs its normal close sync.
+            EXPECT_EQ(synced_paths,
+                      (std::vector<io::Path> {io::Path(wal_file), io::Path(wal_file)}));
         }
         std::filesystem::remove(wal_file);
     }
@@ -918,10 +927,11 @@ TEST_F(WalReaderWriterTest, WalSyncWakeupAllowsReentrantCancelAndClose) {
     }
 }
 
-TEST_F(WalReaderWriterTest, HotTableYieldsWalSyncPoolToWaitingTable) {
-    const int32_t old_max_threads = config::group_commit_wal_sync_max_threads;
-    Defer restore_threads {[&] { config::group_commit_wal_sync_max_threads = old_max_threads; }};
+DORIS_TEST_CONFIG(WalReaderWriterTest, HotTableYieldsWalSyncPoolToWaitingTable) {
     config::group_commit_wal_sync_max_threads = 1;
+}
+
+TEST_F(WalReaderWriterTest, HotTableYieldsWalSyncPoolToWaitingTable) {
     const auto timeout = std::chrono::seconds(5);
 
     std::mutex order_mu;
@@ -1049,11 +1059,11 @@ TEST_F(WalReaderWriterTest, HotTableYieldsWalSyncPoolToWaitingTable) {
     EXPECT_TRUE(drain_queue->close_wal().ok());
 }
 
-TEST_F(WalReaderWriterTest, CloseWalSkipsFinalSyncWhenDisabledAndTracksPostSyncAppend) {
-    const bool old_sync_before_ack = config::group_commit_wal_sync_before_ack;
-    Defer restore_config {[&] { config::group_commit_wal_sync_before_ack = old_sync_before_ack; }};
+DORIS_TEST_CONFIG(WalReaderWriterTest, CloseWalSkipsFinalSyncWhenDisabledAndTracksPostSyncAppend) {
     config::group_commit_wal_sync_before_ack = false;
+}
 
+TEST_F(WalReaderWriterTest, CloseWalSkipsFinalSyncWhenDisabledAndTracksPostSyncAppend) {
     auto metric = [](const char* name) {
         return std::stoull(bvar::Variable::describe_exposed(name));
     };
@@ -1107,8 +1117,7 @@ TEST_F(WalReaderWriterTest, CloseWalSkipsFinalSyncWhenDisabledAndTracksPostSyncA
                 &guard);
 
         io::FileWriterPtr writer;
-        io::FileWriterOptions opts {.sync_parent_on_create = true};
-        ASSERT_TRUE(io::global_local_filesystem()->create_file(file, &writer, &opts).ok());
+        ASSERT_TRUE(io::global_local_filesystem()->create_file(file, &writer).ok());
         ASSERT_TRUE(writer->append(Slice("first")).ok());
         ASSERT_TRUE(writer->sync().ok());
         EXPECT_EQ(1, sync_count.load());

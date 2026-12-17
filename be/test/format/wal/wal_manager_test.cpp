@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
@@ -127,6 +128,10 @@ private:
 };
 } // namespace wal_manager_test
 
+DORIS_TEST_CONFIG(WalManagerTest, DefaultWalRootSyncStopsAtStorePath) {
+    config::group_commit_wal_sync_before_ack = true;
+}
+
 TEST_F(WalManagerTest, DefaultWalRootSyncStopsAtStorePath) {
     const auto store = std::filesystem::canonical(_wal_dir);
     const auto root = store / "wal";
@@ -152,6 +157,10 @@ TEST_F(WalManagerTest, DefaultWalRootSyncStopsAtStorePath) {
     synced.clear();
     ASSERT_TRUE(mgr._init_wal_dirs().ok());
     EXPECT_TRUE(synced.empty());
+}
+
+DORIS_TEST_CONFIG(WalManagerTest, PersistNestedWalRootBeforeUse) {
+    config::group_commit_wal_sync_before_ack = true;
 }
 
 TEST_F(WalManagerTest, PersistNestedWalRootBeforeUse) {
@@ -195,6 +204,10 @@ TEST_F(WalManagerTest, PersistNestedWalRootBeforeUse) {
     EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
 }
 
+DORIS_TEST_CONFIG(WalManagerTest, SyncDirectoryEntriesAtCreation) {
+    config::group_commit_wal_sync_before_ack = true;
+}
+
 TEST_F(WalManagerTest, SyncDirectoryEntriesAtCreation) {
     const io::Path root = _wal_dir;
     const auto db = root / "31";
@@ -227,19 +240,20 @@ TEST_F(WalManagerTest, SyncDirectoryEntriesAtCreation) {
         RETURN_IF_ERROR(queue._v_wal_writer->sync());
         return queue.close_wal();
     };
-    // mkdir succeeded but syncing the table entry failed. Retry must sync db again.
+    // mkdir succeeded but syncing the table entry failed. Retry must sync root and db again.
     EXPECT_FALSE(create(800).ok());
     EXPECT_EQ(synced, (std::vector<io::Path> {root, db}));
     fail_at = table;
     synced.clear();
     EXPECT_FALSE(create(800).ok());
-    EXPECT_EQ(synced, (std::vector<io::Path> {db, table}));
+    EXPECT_EQ(synced, (std::vector<io::Path> {root, db, table}));
     EXPECT_TRUE(std::filesystem::is_empty(table));
     std::string wal_path;
     EXPECT_FALSE(_env->wal_mgr()->get_wal_path(800, wal_path).ok());
     EXPECT_EQ(0, _env->wal_mgr()->get_wal_queue_size(47));
 
-    // Recreate the empty table directory. Two creators must publish its name only once.
+    // Recreate the empty table directory under concurrent creators. Both must persist
+    // root/db/table entries at creation (plus LocalFileWriter::close() syncing table).
     ASSERT_TRUE(std::filesystem::remove(table));
     synced.clear();
     fail_at.clear();
@@ -247,38 +261,47 @@ TEST_F(WalManagerTest, SyncDirectoryEntriesAtCreation) {
     auto second = std::async(std::launch::async, create, 802);
     EXPECT_TRUE(first.get().ok());
     EXPECT_TRUE(second.get().ok());
-    EXPECT_EQ(synced, (std::vector<io::Path> {db, table, table}));
+    EXPECT_EQ(2, std::count(synced.begin(), synced.end(), root));
+    EXPECT_EQ(2, std::count(synced.begin(), synced.end(), db));
+    EXPECT_EQ(4, std::count(synced.begin(), synced.end(), table));
 }
 
-TEST_F(WalManagerTest, ResyncEvictedWalDirectories) {
-    auto* mgr = _env->wal_mgr();
-    const io::Path db = io::Path(_wal_dir) / "31";
-    const auto table_count = mgr->_wal_table_directories.size() + 1;
-    size_t table_entry_syncs = 0;
+DORIS_TEST_CONFIG(WalManagerTest, DisabledWalSyncSkipsDirectorySyncAtCreation) {
+    config::group_commit_wal_sync_before_ack = false;
+}
+
+TEST_F(WalManagerTest, DisabledWalSyncSkipsDirectorySyncAtCreation) {
+    const auto store = std::filesystem::canonical(_wal_dir);
+    const auto root = store / "wal_disabled";
+    WalManager init_mgr(_env, "");
+    init_mgr._wal_dirs = {root.string()};
+
+    std::vector<io::Path> synced;
     wal_manager_test::ScopedSyncPointProcessing sp;
     SyncPoint::CallbackGuard guard;
     sp->set_call_back(
             "sync_dir",
             [&](auto&& args) {
-                if (try_any_cast<io::Path>(args[0]) == db) {
-                    ++table_entry_syncs;
-                }
+                synced.push_back(try_any_cast<io::Path>(args[0]));
                 *try_any_cast_ret<Status>(args) = {Status::OK(), true};
             },
             &guard);
 
-    for (size_t i = 0; i < table_count; ++i) {
-        ASSERT_TRUE(mgr->_create_and_sync_wal_table_dir(db / std::to_string(i)).ok());
-    }
-    ASSERT_EQ(table_count, table_entry_syncs);
+    ASSERT_TRUE(init_mgr._init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
 
-    // The most recent table is still cached, but the cache cannot hold every table.
-    ASSERT_TRUE(mgr->_create_and_sync_wal_table_dir(db / std::to_string(table_count - 1)).ok());
-    EXPECT_EQ(table_count, table_entry_syncs);
-    for (size_t i = 0; i < table_count; ++i) {
-        ASSERT_TRUE(mgr->_create_and_sync_wal_table_dir(db / std::to_string(i)).ok());
-    }
-    EXPECT_GT(table_entry_syncs, table_count);
+    std::string label = "disabled_create";
+    LoadBlockQueue queue(UniqueId(), label, 803, 0, 1, std::make_shared<std::atomic_size_t>(0),
+                         false, 1000, 1024);
+    std::vector<TSlotDescriptor> slots;
+    ASSERT_TRUE(queue.create_wal(32, 48, 803, label, _env->wal_mgr(), slots, 0).ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(queue.close_wal().ok());
+}
+
+DORIS_TEST_CONFIG(WalManagerTest, PreExistingWalRootUnderSearchOnlyParent) {
+    config::group_commit_wal_sync_before_ack = true;
 }
 
 TEST_F(WalManagerTest, PreExistingWalRootUnderSearchOnlyParent) {

@@ -1748,8 +1748,8 @@ DECLARE_mInt32(group_commit_queue_mem_limit);
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DECLARE_mString(group_commit_wal_max_disk_limit);
 DECLARE_Bool(group_commit_wait_replay_wal_finish);
-// At EOS, require async loads to wait for local WAL sync before ACK (default off).
-DECLARE_mBool(group_commit_wal_sync_before_ack);
+// Startup flag: at EOS, require async loads to wait for local WAL sync before ACK (default off).
+DECLARE_Bool(group_commit_wal_sync_before_ack);
 // Positive startup limit for WAL sync workers shared across all WALs on a BE (default 8).
 DECLARE_Int32(group_commit_wal_sync_max_threads);
 // Max WAL count for one table before rejecting async group commit loads. 0 means no limit.

@@ -126,7 +126,6 @@ Status LocalFileWriter::appendv(const Slice* data, size_t data_cnt) {
         return Status::InternalError("append to closed file: {}", _path.native());
     }
     _dirty = true;
-    _append_started.fetch_add(1, std::memory_order_release);
 
     // Convert the results into the iovec vector to request
     // and calculate the total bytes requested.
@@ -184,7 +183,6 @@ Status LocalFileWriter::appendv(const Slice* data, size_t data_cnt) {
     }
     DCHECK_EQ(0, n_left);
     _bytes_appended += bytes_req;
-    _append_finished.fetch_add(1, std::memory_order_release);
     return Status::OK();
 }
 
@@ -198,7 +196,6 @@ Status LocalFileWriter::append_iobuf(const butil::IOBuf& data) {
         return Status::OK();
     }
     _dirty = true;
-    _append_started.fetch_add(1, std::memory_order_release);
 
     butil::IOBuf payload(data);
     const size_t bytes_req = payload.length();
@@ -227,7 +224,6 @@ Status LocalFileWriter::append_iobuf(const butil::IOBuf& data) {
         }
     }
     _bytes_appended += bytes_req;
-    _append_finished.fetch_add(1, std::memory_order_release);
     return Status::OK();
 }
 
@@ -254,24 +250,10 @@ Status LocalFileWriter::sync() {
     if (_state != State::OPENED) {
         return Status::InternalError("sync on closed file: {}", _path.native());
     }
-    // A WAL sync worker can sync while another thread appends. Snapshot completed appends before
-    // fdatasync so _close() can skip a duplicate sync only if no append started after that point.
     if (_sync_status.ok()) {
-        const uint64_t finished_before_sync = _append_finished.load(std::memory_order_acquire);
         _sync_status = _sync_file_data(true);
-        if (_sync_status.ok()) {
-            _synced_gen = finished_before_sync;
-        }
     }
     return _sync_status;
-}
-
-Status LocalFileWriter::sync_parent_dir() {
-    if (!_parent_dir_synced) {
-        RETURN_IF_ERROR(sync_dir(_path.parent_path()));
-        _parent_dir_synced = true;
-    }
-    return Status::OK();
 }
 
 Status LocalFileWriter::_sync_file_data(bool open_sync) {
@@ -306,13 +288,13 @@ Status LocalFileWriter::_close(bool sync) {
         return fd_reclaim_func(_sync_status);
     }
     if (sync && config::sync_file_on_close) {
-        const bool needs_sync =
-                _dirty && _append_started.load(std::memory_order_acquire) != _synced_gen;
-        auto st = needs_sync ? _sync_file_data(false) : Status::OK();
-        if (st.ok()) {
-            st = sync_parent_dir();
+        if (_dirty) {
+            if (auto st = _sync_file_data(false); !st.ok()) {
+                return fd_reclaim_func(st);
+            }
+            _dirty = false;
         }
-        if (!st.ok()) {
+        if (auto st = sync_dir(_path.parent_path()); !st.ok()) {
             return fd_reclaim_func(st);
         }
     }

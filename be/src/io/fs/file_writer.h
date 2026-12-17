@@ -32,6 +32,7 @@ class FileSystem;
 struct FileCacheAllocatorBuilder;
 struct EncryptionInfo;
 
+// Only affects remote file writers
 struct FileWriterOptions {
     // S3 committer will start multipart uploading all files on BE side,
     // and then complete multipart upload these files on FE side.
@@ -47,7 +48,6 @@ struct FileWriterOptions {
     bool sync_file_data = true;              // Whether flush data into storage system
     uint64_t file_cache_expiration_time = 0; // Absolute time, 0 means no TTL
     uint64_t approximate_bytes_to_write = 0; // Approximate bytes to write, used for file cache
-    bool sync_parent_on_create = false;      // Local WAL files must be discoverable before use.
 };
 
 struct AsyncCloseStatusPack {

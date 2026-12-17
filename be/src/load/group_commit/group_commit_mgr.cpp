@@ -110,9 +110,10 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
         if (write_wal || config::group_commit_wait_replay_wal_finish) {
             auto st = _v_wal_writer->write_wal(block.get());
             if (!st.ok()) {
-                auto ready_deps = _fail_wal_sync(st);
+                WakeupDeps wakeups;
+                _fail_wal_sync(st, wakeups);
                 l.unlock();
-                _notify_wal_waiters(ready_deps);
+                _notify_wal_waiters(wakeups);
                 return st;
             }
             _wal_appended_offset = _v_wal_writer->bytes_appended();
@@ -149,9 +150,7 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
             _need_commit.store(true);
         }
     }
-    auto read_deps = _read_deps;
-    l.unlock();
-    for (auto& read_dep : read_deps) {
+    for (auto& read_dep : _read_deps) {
         read_dep->set_ready();
         VLOG_DEBUG << "set ready for inner load_id=" << load_instance_id;
     }
@@ -220,17 +219,14 @@ Status LoadBlockQueue::get_block(RuntimeState* runtime_state, Block* block, bool
     } else {
         *eos = false;
     }
-    WakeupDeps wakeups;
     if (_all_block_queues_bytes->load(std::memory_order_relaxed) <
         config::group_commit_queue_mem_limit) {
         for (auto& id : _load_ids_to_write_dep) {
-            wakeups.ready.push_back(id.second);
+            id.second->set_ready();
         }
         VLOG_DEBUG << "set ready for load_ids=" << _get_load_ids()
                    << ". inner load_id=" << load_instance_id << ", label=" << label;
     }
-    l.unlock();
-    _notify_wal_waiters(wakeups);
     return Status::OK();
 }
 
@@ -271,7 +267,7 @@ Status LoadBlockQueue::finish_wal_load(const UniqueId& load_id, size_t target,
         Status st = _submit_wal_sync_worker(mgr);
         if (!st.ok()) {
             _wal_sync_running = false;
-            wakeups.append(_fail_wal_sync(st));
+            _fail_wal_sync(st, wakeups);
             lock.unlock();
             _notify_wal_waiters(wakeups);
             return st;
@@ -290,13 +286,13 @@ Status LoadBlockQueue::_submit_wal_sync_worker(GroupCommitMgr& mgr) {
                                       tracker = mgr.group_commit_mem_tracker(), submit_time_us] {
                 // A failed sync can free the last reference to unread Blocks.
                 SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-                queue->_run_wal_sync(mgr_ptr, submit_time_us);
+                queue->_run_wal_sync(*mgr_ptr, submit_time_us);
             }),
             st);
     return st;
 }
 
-void LoadBlockQueue::_run_wal_sync(GroupCommitMgr* mgr, int64_t submit_time_us) {
+void LoadBlockQueue::_run_wal_sync(GroupCommitMgr& mgr, int64_t submit_time_us) {
     std::unique_lock lock(mutex);
     // The pool may retain a rejected submission after submit_wal_sync returned an error.
     if (!_wal_sync_running) {
@@ -327,8 +323,8 @@ void LoadBlockQueue::_run_wal_sync(GroupCommitMgr* mgr, int64_t submit_time_us) 
         // Yield the worker thread back to the tail of the WAL sync pool after each sync so hot
         // tables cannot starve other tables. Keep draining in place when closing or if
         // resubmission is rejected (e.g. GroupCommitMgr::stop() is draining accepted ACKs).
-        if (!_wal_closing && mgr != nullptr) {
-            Status resubmit_st = _submit_wal_sync_worker(*mgr);
+        if (!_wal_closing) {
+            Status resubmit_st = _submit_wal_sync_worker(mgr);
             if (resubmit_st.ok()) {
                 return;
             }
@@ -350,7 +346,7 @@ bool LoadBlockQueue::_sync_wal_once(std::unique_lock<std::mutex>& lock, WakeupDe
     lock.lock();
     if (!st.ok()) {
         wal_sync_failures << 1;
-        wakeups.append(_fail_wal_sync(st));
+        _fail_wal_sync(st, wakeups);
         return false;
     }
     if (!_wal_error.ok()) {
@@ -360,28 +356,23 @@ bool LoadBlockQueue::_sync_wal_once(std::unique_lock<std::mutex>& lock, WakeupDe
     wal_sync_successes << 1;
     DCHECK_GE(snapshot, _wal_synced_offset);
     _wal_synced_offset = snapshot;
-    size_t completed = 0;
-    wakeups.append(_take_completed_wal_acks(Status::OK(), &completed));
+    const size_t completed = _take_completed_wal_acks(Status::OK(), wakeups);
     wal_sync_acked_loads << completed;
     return true;
 }
 
-LoadBlockQueue::WakeupDeps LoadBlockQueue::_fail_wal_sync(const Status& st) {
+void LoadBlockQueue::_fail_wal_sync(const Status& st, WakeupDeps& wakeups) {
     // Keep the first WAL error so subsequent callers observe a consistent status.
     if (_wal_error.ok()) {
         _wal_error = st;
     }
-    auto wakeups = _take_completed_wal_acks(_wal_error);
+    static_cast<void>(_take_completed_wal_acks(_wal_error, wakeups));
     _cancel_without_lock(_wal_error, wakeups);
-    _wal_sync_cv.notify_all();
-    return wakeups;
 }
 
-LoadBlockQueue::WakeupDeps LoadBlockQueue::_take_completed_wal_acks(const Status& wal_status,
-                                                                    size_t* completed_count) {
-    WakeupDeps wakeups;
+size_t LoadBlockQueue::_take_completed_wal_acks(const Status& wal_status, WakeupDeps& wakeups) {
     if (!wait_internal_group_commit_finish) {
-        wakeups.ready.reserve(_pending_wal_acks.size());
+        wakeups.ready.reserve(wakeups.ready.size() + _pending_wal_acks.size());
     }
     size_t remaining = 0;
     size_t completed = 0;
@@ -405,10 +396,7 @@ LoadBlockQueue::WakeupDeps LoadBlockQueue::_take_completed_wal_acks(const Status
     if (_pending_wal_acks.empty()) {
         wakeups.ready.insert(wakeups.ready.end(), _read_deps.begin(), _read_deps.end());
     }
-    if (completed_count != nullptr) {
-        *completed_count = completed;
-    }
-    return wakeups;
+    return completed;
 }
 
 void LoadBlockQueue::_notify_wal_waiters(const WakeupDeps& deps) {
@@ -952,7 +940,7 @@ Status GroupCommitTable::_finish_group_commit_load(int64_t db_id, int64_t table_
                 load_block_queue->status = st.ok() ? result_status : st;
             }
             load_block_queue->process_finish = true;
-            finish_deps = load_block_queue->dependencies;
+            finish_deps.swap(load_block_queue->dependencies);
         }
         for (auto& dep : finish_deps) {
             dep->set_always_ready();

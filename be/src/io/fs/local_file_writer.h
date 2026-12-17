@@ -19,9 +19,7 @@
 
 #include <butil/iobuf.h>
 
-#include <atomic>
 #include <cstddef>
-#include <cstdint>
 
 #include "common/status.h"
 #include "io/fs/file_writer.h"
@@ -38,7 +36,6 @@ public:
     ~LocalFileWriter() override;
 
     Status sync() override;
-    Status sync_parent_dir();
     Status appendv(const Slice* data, size_t data_cnt) override;
     Status append_iobuf(const butil::IOBuf& data);
     const Path& path() const override { return _path; }
@@ -55,11 +52,7 @@ private:
     Path _path;
     int _fd; // owned
     Status _sync_status;
-    bool _parent_dir_synced = false;
     bool _dirty = false;
-    std::atomic<uint64_t> _append_started {0};
-    std::atomic<uint64_t> _append_finished {0};
-    uint64_t _synced_gen = 0;
     const bool _sync_data = true;
     size_t _bytes_appended = 0;
     State _state {State::OPENED};

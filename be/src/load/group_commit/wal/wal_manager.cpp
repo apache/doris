@@ -144,7 +144,11 @@ Status WalManager::_init_wal_dirs() {
     for (const auto& wal_dir : _wal_dirs) {
         std::string tmp_dir = wal_dir + "/" + _tmp;
         LOG(INFO) << "wal_dir:" << wal_dir << ", tmp_dir:" << tmp_dir;
-        RETURN_IF_ERROR(_create_and_sync_wal_root(wal_dir));
+        if (config::group_commit_wal_sync_before_ack) {
+            RETURN_IF_ERROR(_create_and_sync_wal_root(wal_dir));
+        } else {
+            RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(wal_dir));
+        }
         RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tmp_dir));
     }
     return Status::OK();
@@ -252,26 +256,14 @@ std::string WalManager::get_last_replay_wal_failed_reason(int64_t table_id) {
 
 Status WalManager::_create_and_sync_wal_table_dir(const io::Path& table_dir) {
     auto fs = io::global_local_filesystem();
-    auto sync_directory_entry = [&](const io::Path& dir, WalDirectoryCache& cache) -> Status {
-        auto& slot = cache[std::filesystem::hash_value(dir) % cache.size()];
-        std::lock_guard lock(slot.mutex);
-        bool exists;
-        RETURN_IF_ERROR(fs->exists(dir, &exists));
-        if (exists && slot.synced_dir == dir) {
-            return Status::OK();
-        }
-        if (!exists) {
-            // A recreated directory needs a fresh parent sync even if mkdir succeeds and sync fails.
-            slot.synced_dir.clear();
-            RETURN_IF_ERROR(fs->create_directory(dir));
-        }
-        // A collision evicts the previous path. Its next lookup will sync its parent again.
-        RETURN_IF_ERROR(io::sync_dir(dir.parent_path()));
-        slot.synced_dir = dir;
-        return Status::OK();
-    };
-    RETURN_IF_ERROR(sync_directory_entry(table_dir.parent_path(), _wal_db_directories));
-    RETURN_IF_ERROR(sync_directory_entry(table_dir, _wal_table_directories));
+    const io::Path db_dir = table_dir.parent_path();
+    // Always sync both parent directories rather than skipping when the directory already exists:
+    // if mkdir succeeded on a previous attempt or concurrent creator whose sync_dir failed or is
+    // still in flight, syncing unconditionally keeps retries and concurrent creators durable.
+    RETURN_IF_ERROR(fs->create_directory(db_dir));
+    RETURN_IF_ERROR(io::sync_dir(db_dir.parent_path()));
+    RETURN_IF_ERROR(fs->create_directory(table_dir));
+    RETURN_IF_ERROR(io::sync_dir(db_dir));
     return Status::OK();
 }
 
@@ -280,7 +272,9 @@ Status WalManager::create_wal_path(int64_t db_id, int64_t table_id, int64_t wal_
                                    uint32_t wal_version) {
     base_path = _wal_dirs_info->get_available_random_wal_dir();
     const auto table_dir = io::Path(base_path) / std::to_string(db_id) / std::to_string(table_id);
-    RETURN_IF_ERROR(_create_and_sync_wal_table_dir(table_dir));
+    if (config::group_commit_wal_sync_before_ack) {
+        RETURN_IF_ERROR(_create_and_sync_wal_table_dir(table_dir));
+    }
     std::stringstream ss;
     ss << table_dir.native() << "/" << std::to_string(wal_version) << "_"
        << _exec_env->cluster_info()->backend_id << "_" << std::to_string(wal_id) << "_" << label;
