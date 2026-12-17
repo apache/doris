@@ -101,6 +101,7 @@ class CdcTypeMapperTest {
         "_text,-1,-1,'ARRAY<STRING>'",
         "_timestamp,-1,-1,'ARRAY<DATETIME(6)>'",
         "_timestamptz,-1,-1,'ARRAY<DATETIME(6)>'",
+        "_uuid,-1,-1,'ARRAY<STRING>'",
         "_date,-1,-1,'ARRAY<DATE>'",
         "_json,-1,-1,'ARRAY<STRING>'",
         "_jsonb,-1,-1,'ARRAY<STRING>'",
@@ -165,6 +166,9 @@ class CdcTypeMapperTest {
     void unsupportedTypesAndInvalidDecimalsAreRejected() {
         for (String type : new String[] {"unsupported", "custom_type", "user_defined_enum"}) {
             assertThrows(IllegalArgumentException.class, () -> postgres(type, -1, -1));
+        }
+        for (String type : new String[] {"_bit", "_bytea", "_interval", "_varbit", "_xml", "_point"}) {
+            assertThrows(CdcTypeMapper.UnsupportedTypeException.class, () -> postgres(type, 1, -1));
         }
         assertThrows(IllegalArgumentException.class, () -> mysql("DECIMAL", 0, 0));
         assertThrows(IllegalArgumentException.class, () -> mysql("DECIMAL", 5, 6));

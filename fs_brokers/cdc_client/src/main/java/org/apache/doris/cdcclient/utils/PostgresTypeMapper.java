@@ -21,19 +21,44 @@ import org.apache.doris.cdcclient.common.DorisType;
 import org.apache.doris.cdcclient.source.schema.CdcSourceColumn;
 
 import java.util.Locale;
+import java.util.Set;
 
 import static org.apache.doris.cdcclient.utils.CdcTypeMapper.charToDorisType;
 import static org.apache.doris.cdcclient.utils.CdcTypeMapper.require;
 import static org.apache.doris.cdcclient.utils.CdcTypeMapper.value;
 
 public final class PostgresTypeMapper implements CdcTypeMapper {
+    // The reader cannot decode arrays of every supported scalar type.
+    private static final Set<String> SUPPORTED_ARRAY_TYPES =
+            Set.of(
+                    "int2",
+                    "int4",
+                    "int8",
+                    "float4",
+                    "float8",
+                    "numeric",
+                    "bool",
+                    "bpchar",
+                    "varchar",
+                    "text",
+                    "date",
+                    "timestamp",
+                    "timestamptz",
+                    "json",
+                    "jsonb",
+                    "uuid");
+
     @Override
     public String mapType(CdcSourceColumn column) {
         boolean array = column.getArrayDimensions() != null;
         String nativeType = column.getNativeType();
         if (array) {
             require(column.getArrayDimensions() == 1, column, "one-dimensional array element");
-            nativeType = nativeType.substring(1);
+            nativeType = nativeType.substring(1).toLowerCase(Locale.ROOT);
+            if (!SUPPORTED_ARRAY_TYPES.contains(nativeType)) {
+                throw CdcTypeMapper.unsupported(
+                        column, "Unsupported PostgreSQL array element type");
+            }
         }
         Integer precision =
                 "numeric".equalsIgnoreCase(nativeType) ? column.getPrecision() : column.getLength();

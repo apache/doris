@@ -493,6 +493,11 @@ public class StreamingJobUtils {
             }
         }
         Map<String, String> config = normalizeSourceTableProperties(properties);
+        // Only an omitted include_tables may default to all source tables.
+        if (config.containsKey(DataSourceConfigKeys.INCLUDE_TABLES)
+                && StringUtils.isBlank(config.get(DataSourceConfigKeys.INCLUDE_TABLES))) {
+            throw new JobException("include_tables cannot be empty");
+        }
         config.put(DataSourceConfigKeys.JDBC_URL, StreamingJdbcUrlNormalizer.normalize(sourceType,
                 config.get(DataSourceConfigKeys.JDBC_URL)));
         GetTableSchemasRequest request = new GetTableSchemasRequest();

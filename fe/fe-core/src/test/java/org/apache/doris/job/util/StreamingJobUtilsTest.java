@@ -118,6 +118,24 @@ public class StreamingJobUtilsTest {
     }
 
     @Test
+    public void testEmptyIncludeTablesRejectedBeforeSchemaDiscovery() throws Exception {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost:3306/db");
+        try (MockedStatic<CdcSchemaClient> client = Mockito.mockStatic(CdcSchemaClient.class)) {
+            for (String value : List.of("", "   ", ",,", " , , ")) {
+                properties.put(DataSourceConfigKeys.INCLUDE_TABLES, value);
+                var error = Assertions.assertThrows(JobException.class, () -> StreamingJobUtils.getTableSchemas(
+                        DataSourceType.MYSQL, properties, "1", true, "group"));
+                Assertions.assertTrue(error.getMessage().contains("include_tables cannot be empty"));
+            }
+            client.verifyNoInteractions();
+            properties.remove(DataSourceConfigKeys.INCLUDE_TABLES);
+            StreamingJobUtils.getTableSchemas(DataSourceType.MYSQL, properties, "1", true, "group");
+            client.verify(() -> CdcSchemaClient.getTableSchemas(Mockito.any(), Mockito.eq("group")));
+        }
+    }
+
+    @Test
     public void testPostgresDatabaseLengthUsesDynamicByteLimit() {
         int originalLimit = Config.streaming_pg_max_identifier_length;
         try (MockedStatic<CdcSchemaClient> client = Mockito.mockStatic(CdcSchemaClient.class)) {

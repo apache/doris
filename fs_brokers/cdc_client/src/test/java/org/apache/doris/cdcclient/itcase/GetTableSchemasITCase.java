@@ -38,6 +38,7 @@ import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -249,9 +250,9 @@ class GetTableSchemasITCase {
                     table.getColumns().stream().map(c -> c.getName()).collect(Collectors.toList()));
             assertEquals(List.of("INT", "DATETIME(0)", "DATETIME(3)", "DATETIME(6)", "DATETIME(3)",
                             "CHAR(12)", "BOOLEAN", "STRING", "STRING", "STRING", "ARRAY<DECIMAL(20,6)>",
-                            "ARRAY<DATETIME(3)>", "ARRAY<BOOLEAN>"),
-                    table.getColumns().subList(0, 13).stream().map(c -> c.getDorisType()).collect(Collectors.toList()));
-            assertEquals(List.of("matrix"), List.copyOf(table.getMappingErrors().keySet()));
+                            "ARRAY<DATETIME(3)>"),
+                    table.getColumns().subList(0, 12).stream().map(c -> c.getDorisType()).collect(Collectors.toList()));
+            assertEquals(Set.of("flags", "matrix"), table.getMappingErrors().keySet());
             assertFalse(table.getColumns().get(1).isNullable());
             assertTrue(table.getColumns().get(4).isNullable());
             request.getConfig().remove(DataSourceConfigKeys.TABLE);
