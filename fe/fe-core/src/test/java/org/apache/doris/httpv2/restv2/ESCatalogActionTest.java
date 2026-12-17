@@ -217,7 +217,7 @@ class ESCatalogActionTest {
     private static Stream<Arguments> invalidIndices() {
         return Stream.of(null, "", "orders/_delete_by_query?conflicts=proceed#", "../_search", ".", "..",
                 "orders?x=1", "orders#", "orders\\_search", "orders/", "*", "orders*", "orders,private",
-                "_all", "remote:orders", "orders private", "orders\n", "orders\u0000")
+                "_all", "remote:orders", "orders:archive", "orders private", "orders\n", "orders\u0000")
                 .flatMap(table -> Stream.of(false, true).map(search -> Arguments.of(search, table)));
     }
 

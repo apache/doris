@@ -120,6 +120,8 @@ public class ESCatalogAction extends RestBaseController {
             throw new BadRequestException(error);
         }
         // Reject URL delimiters and ES expressions that can select additional indices.
+        // ':' also selects remote clusters in search. Reject legacy ES 6.8 names such as
+        // 'orders:archive' on both routes; use a colon-free local alias for those indices.
         String forbidden = "\\/*?\"<>| ,#:";
         for (int i = 0; i < indexName.length(); i++) {
             char ch = indexName.charAt(i);
