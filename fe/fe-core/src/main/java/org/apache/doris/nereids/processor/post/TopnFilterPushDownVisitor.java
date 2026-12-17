@@ -300,6 +300,10 @@ public class TopnFilterPushDownVisitor extends AbstractRuntimeFilterPushDownVisi
             // expand expr to the other side of hash join condition:
             // T1 join T2 on T1.x = T2.y order by T2.y limit 10
             // we rewrite probeExpr from T2.y to T1.x and try to push T1.x to left side
+            if (join.getJoinType().isRightSideNullable() && ctx.probeExpr.anyMatch(e ->
+                    NullToNonNullFunction.canConvertNullToNonNull((Expression) e))) {
+                return false;
+            }
             for (Expression conj : join.getHashJoinConjuncts()) {
                 if (ctx.probeExpr.equals(conj.child(1))) {
                     // push to left child. right child is blocking operator, do not need topn-filter
