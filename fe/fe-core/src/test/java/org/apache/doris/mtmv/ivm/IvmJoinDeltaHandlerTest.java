@@ -41,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ConnectionId;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
@@ -105,6 +106,15 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         private Optional<IvmDeltaRewriteResult> exposeRewritePlanOptional(Plan plan, IvmIncrRefreshContext ctx) {
             return runWithIvmRewriteContext(ctx, () -> {
+                // Mirror production: the statement's RelationId counter is always past every
+                // RelationId already present in the input plan (constructed outside this context).
+                int maxInputRelationId = plan.collectToList(LogicalOlapScan.class::isInstance).stream()
+                        .mapToInt(node -> ((LogicalOlapScan) node).getRelationId().asInt())
+                        .max()
+                        .orElse(-1);
+                while (StatementScopeIdGenerator.newRelationId().asInt() <= maxInputRelationId) {
+                    // advance statement counter past fixture scan RelationIds
+                }
                 Map<OlapTable, OlapTableStream> streams = new HashMap<>();
                 plan.collectToList(LogicalOlapScan.class::isInstance).forEach(node -> {
                     LogicalOlapScan scan = (LogicalOlapScan) node;
@@ -1006,6 +1016,37 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
             Assertions.assertTrue(producers.containsKey(consumer.getCteId()),
                     "Consumer references unanchored CTE " + consumer.getCteId());
         }
+        assertNoDuplicateScanRelationIds(result.plan);
+    }
+
+    @Test
+    void testFullOuterJoinKeepsLeftDetailDeltaInline() {
+        LogicalOlapScan leftDelta = buildScanForTable(1341, "cte_foj_left_a");
+        LogicalOlapScan leftOther = buildSnapshotScanForTable(1342, "cte_foj_left_d");
+        LogicalOlapScan rightSnapshot = buildSnapshotScanForTable(1343, "cte_foj_right");
+        LogicalProject<Plan> complexLeft = normalizedInnerJoin(rowIdProject(leftDelta), rowIdProject(leftOther));
+        NormalizedOuterJoinPlan bundle = normalizedFullOuterJoin(complexLeft, rowIdProject(rightSnapshot));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
+                bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
+
+        // Only the repair-key aggregate is shared via CTE between pre/post repair branches; the
+        // LEFT_OUTER_JOIN detail branch keeps its left delta inline so it cannot stall a shared
+        // MultiCastDataStreamer behind the right snapshot hash build.
+        Map<CTEId, LogicalCTEProducer<?>> producers = collectRootCteProducers(result.plan);
+        Assertions.assertEquals(1, producers.size(),
+                "Expected only the repair-key aggregate CTE producer for FULL OUTER left delta: " + producers);
+        LogicalCTEProducer<?> onlyProducer = producers.values().iterator().next();
+        Assertions.assertInstanceOf(LogicalAggregate.class, onlyProducer.child(),
+                "Expected the single CTE producer to be the repair-key aggregate");
+        Map<CTEId, Long> consumerCounts = countCteConsumers(result.plan);
+        Assertions.assertEquals(ImmutableList.of(2L), new java.util.ArrayList<>(consumerCounts.values()));
+        List<LogicalJoin> detailLeftJoins = unwrapCteAnchors(result.plan).collectToList(
+                node -> node instanceof LogicalJoin
+                        && ((LogicalJoin<?, ?>) node).getJoinType() == JoinType.LEFT_OUTER_JOIN);
+        Assertions.assertEquals(1, detailLeftJoins.size());
+        Assertions.assertTrue(detailLeftJoins.get(0).left().collectToList(LogicalCTEConsumer.class::isInstance)
+                .isEmpty(), "FULL OUTER left detail probe must keep delta inline rather than reading a CTE");
         assertNoDuplicateScanRelationIds(result.plan);
     }
 
