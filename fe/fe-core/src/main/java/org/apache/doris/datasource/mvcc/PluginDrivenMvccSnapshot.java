@@ -57,7 +57,6 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
 
     public enum PartitionViewState {
         DEFERRED,
-        DEFERRED_FOR_REWRITE,
         MATERIALIZED,
         UNAVAILABLE
     }
@@ -208,11 +207,6 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
 
     PluginDrivenMvccSnapshot(ConnectorMvccSnapshot connectorSnapshot, SchemaCacheValue pinnedSchema,
             Supplier<PluginDrivenMvccSnapshot> partitionLoader) {
-        this(connectorSnapshot, pinnedSchema, partitionLoader, PartitionViewState.DEFERRED);
-    }
-
-    PluginDrivenMvccSnapshot(ConnectorMvccSnapshot connectorSnapshot, SchemaCacheValue pinnedSchema,
-            Supplier<PluginDrivenMvccSnapshot> partitionLoader, PartitionViewState partitionViewState) {
         this.connectorSnapshot = connectorSnapshot;
         this.pinnedSchema = pinnedSchema;
         this.partitionView = null;
@@ -221,12 +215,7 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
         this.newestUpdateMonotonicMarker = 0L;
         this.newestUpdateWallClockMillis = 0L;
         this.deferredPartitions = Suppliers.memoize(partitionLoader::get);
-        this.partitionViewState = partitionViewState;
-    }
-
-    /** Keeps the ordinary scan planning policy when a rewrite actually has files to process. */
-    public PluginDrivenMvccSnapshot forRewriteGroup() {
-        return partitionViewState == PartitionViewState.DEFERRED_FOR_REWRITE ? partitionSnapshot() : this;
+        this.partitionViewState = PartitionViewState.DEFERRED;
     }
 
     public boolean hasDeferredPartitions() {
@@ -273,8 +262,7 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
     }
 
     public boolean isPartitionViewDeferred() {
-        return partitionViewState == PartitionViewState.DEFERRED
-                || partitionViewState == PartitionViewState.DEFERRED_FOR_REWRITE;
+        return partitionViewState == PartitionViewState.DEFERRED;
     }
 
     public boolean isPartitionViewUnavailable() {

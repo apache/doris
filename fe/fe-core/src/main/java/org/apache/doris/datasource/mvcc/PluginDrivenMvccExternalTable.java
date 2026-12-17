@@ -159,6 +159,18 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return materializeLatest(Optional.empty(), true);
     }
 
+    /** Projects the retained read generation under the worker statement's normal partition planning policy. */
+    public PluginDrivenMvccSnapshot loadRewriteGroupSnapshot(PluginDrivenMvccSnapshot readSnapshot) {
+        ConnectorMvccSnapshot fence = readSnapshot.getConnectorSnapshot();
+        PluginDrivenMvccSnapshot groupSnapshot = materializeLatest(Optional.of(fence));
+        if (!fence.equals(groupSnapshot.getConnectorSnapshot())) {
+            // A concurrently dropped table or catalog can return the ordinary empty placeholder.
+            throw new IllegalStateException("Cannot load rewrite read snapshot " + fence.getSnapshotId()
+                    + " for " + getName());
+        }
+        return groupSnapshot;
+    }
+
     private PluginDrivenMvccSnapshot materializeLatest(Optional<ConnectorMvccSnapshot> existingFence,
             boolean deferForRewrite) {
         makeSureInitialized();
@@ -222,7 +234,7 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
             // Eager pins bypass the schema cache loader, so preserve its mapped-column validation.
             pinnedSchema.validateSchema();
         }
-        if (deferPartitionPruning) {
+        if (deferPartitionPruning || deferForRewrite) {
             return PluginDrivenMvccSnapshot.deferred(connectorSnapshot, pinnedSchema);
         }
         if (canDeferPartitionView(metadata, session, pinnedHandle)) {
@@ -235,12 +247,6 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         }
         List<Column> partitionColumns = pinnedSchema == null
                 ? getPartitionColumns() : pinnedSchema.getPartitionColumns();
-        if (deferForRewrite) {
-            PluginDrivenSchemaCacheValue schema = pinnedSchema;
-            return new PluginDrivenMvccSnapshot(connectorSnapshot, schema,
-                    () -> materializePartitionView(read, metadata, session, pinnedHandle, connectorSnapshot, schema,
-                            partitionColumns), PluginDrivenMvccSnapshot.PartitionViewState.DEFERRED_FOR_REWRITE);
-        }
         return materializePartitionView(read, metadata, session, pinnedHandle, connectorSnapshot,
                 pinnedSchema, partitionColumns);
     }

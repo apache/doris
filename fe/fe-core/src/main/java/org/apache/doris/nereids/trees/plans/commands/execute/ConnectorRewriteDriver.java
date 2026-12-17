@@ -36,7 +36,6 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.nereids.StatementContext;
@@ -80,7 +79,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class ConnectorRewriteDriver {
     private static final Logger LOG = LogManager.getLogger(ConnectorRewriteDriver.class);
-    private static final String REWRITE_TIMEOUT = "Rewrite tasks did not complete within timeout";
 
     private final ConnectContext ctx;
     private final ExternalTable table;
@@ -227,22 +225,8 @@ public class ConnectorRewriteDriver {
         PluginDrivenTransactionManager txnManager =
                 (PluginDrivenTransactionManager) catalog.getTransactionManager();
         ConnectorTransaction connectorTx;
-        Optional<MvccSnapshot> groupSnapshot;
-        long groupWaitNanos = TimeUnit.SECONDS.toNanos(ctx.getSessionVariable().getInsertTimeoutS());
         long txnId;
         try {
-            // In modes that need an eager partition view, load it once after finding files to rewrite and
-            // before any worker enters the planner. Native partition planning remains lazy.
-            long partitionViewStart = System.nanoTime();
-            groupSnapshot = operationSnapshot.map(pin -> pin instanceof PluginDrivenMvccSnapshot
-                    ? ((PluginDrivenMvccSnapshot) pin).forRewriteGroup() : pin);
-            if (groupSnapshot.orElse(null) != operationSnapshot.orElse(null)) {
-                // This preparation used to run within the groups' insert timeout.
-                groupWaitNanos -= System.nanoTime() - partitionViewStart;
-                if (groupWaitNanos <= 0) {
-                    throw new UserException(REWRITE_TIMEOUT);
-                }
-            }
             connectorTx = metadata.beginTransaction(session, rewriteHandle);
             txnId = txnManager.begin(connectorTx);
         } catch (DorisConnectorException e) {
@@ -262,7 +246,7 @@ public class ConnectorRewriteDriver {
         try {
             try {
                 // STEP 2: run one INSERT-SELECT per group concurrently, all sharing the transaction.
-                runGroups(groups, txnId, connectorTx, groupSnapshot, groupWaitNanos);
+                runGroups(groups, txnId, connectorTx, operationSnapshot);
 
                 // STEP 3: register the UNION of every group's source data files in a SINGLE call. The connector
                 // re-derives them from the table at the pinned OCC snapshot with ONE planFiles() scan; the former
@@ -353,7 +337,7 @@ public class ConnectorRewriteDriver {
     }
 
     private void runGroups(List<ConnectorRewriteGroup> groups, long txnId, ConnectorTransaction connectorTx,
-            Optional<MvccSnapshot> operationSnapshot, long groupWaitNanos)
+            Optional<MvccSnapshot> operationSnapshot)
             throws UserException {
         List<ConnectorRewriteGroupTask> tasks = Lists.newArrayList();
         RewriteResultCollector collector = new RewriteResultCollector(groups.size(), tasks);
@@ -389,7 +373,8 @@ public class ConnectorRewriteDriver {
         }
         submittedGroups = submitted;
 
-        long deadlineNanos = System.nanoTime() + groupWaitNanos;
+        long maxWaitTime = ctx.getSessionVariable().getInsertTimeoutS();
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(maxWaitTime);
         boolean completed = false;
         while (!completed) {
             // A TIMEOUT/KILL on the outer statement only reaches this driver through the handoff; poll it so
@@ -416,7 +401,7 @@ public class ConnectorRewriteDriver {
             // The owner gave up waiting: stop every live group and wait for its terminal callback so no group
             // is still reporting into the shared transaction when the caller rolls it back.
             drain(submitted, drainBudgetNanos());
-            throw new UserException(REWRITE_TIMEOUT);
+            throw new UserException("Rewrite tasks did not complete within timeout");
         }
         if (collector.getFirstError() != null) {
             throw new UserException("Some rewrite tasks failed: " + collector.getFirstError().getMessage(),

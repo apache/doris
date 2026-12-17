@@ -23,9 +23,13 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -135,6 +139,23 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
 
         BuildResult buildResult;
         try {
+            StatementContext statementContext = ctx.getStatementContext();
+            if (statementContext.getRewriteSourceFilePaths() != null
+                    && targetTableIf instanceof PluginDrivenMvccExternalTable) {
+                PluginDrivenMvccExternalTable rewriteTable = (PluginDrivenMvccExternalTable) targetTableIf;
+                PluginDrivenMvccSnapshot readSnapshot = (PluginDrivenMvccSnapshot) statementContext
+                        .getSnapshot(rewriteTable, Optional.empty(), Optional.empty())
+                        .orElseThrow(() -> new IllegalStateException(
+                                "Missing read snapshot for rewrite of " + rewriteTable.getName()));
+                // Use the group's scope and timeout. The projection can read partition metadata, so do
+                // this after authorization and before taking planner locks.
+                PluginDrivenMvccSnapshot groupSnapshot = rewriteTable.loadRewriteGroupSnapshot(readSnapshot);
+                statementContext.setSnapshot(new MvccTableInfo(rewriteTable), groupSnapshot);
+                Status cancelled = stmtExecutor.getPendingCancelReason();
+                if (cancelled != null && !cancelled.ok()) {
+                    throw new AnalysisException("Rewrite is cancelled: " + cancelled.getErrorMsg());
+                }
+            }
             buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
         } catch (Throwable e) {
             Throwables.throwIfInstanceOf(e, RuntimeException.class);
