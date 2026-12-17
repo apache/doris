@@ -287,6 +287,7 @@ Status AnnIndexColumnWriter::_build_and_save(Int64 min_train_rows, Int64 effecti
     if (min_train_rows > 0 && num_buffered_vectors != 0) {
         RETURN_IF_ERROR(_vector_index->train(num_buffered_vectors, _buffered_vectors.data()));
     }
+    _vector_index->set_segment_rows(cast_set<size_t>(_num_rows_in_data_file));
     // Index entries retain their row IDs in the data file across empty arrays and batches.
     if (!_has_empty_arrays) {
         RETURN_IF_ERROR(_vector_index->add(num_buffered_vectors, _buffered_vectors.data()));

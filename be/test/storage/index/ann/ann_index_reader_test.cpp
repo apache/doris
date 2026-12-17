@@ -82,6 +82,7 @@ public:
         _log->emplace_back("source");
     }
 
+    Result<bool> has_file(std::string_view name) const override { return _source->has_file(name); }
     Result<std::unique_ptr<segment_v2::AnnIndexInput>> open_input(std::string_view name) override {
         auto input = _source->open_input(name);
         DORIS_CHECK(input.has_value()) << input.error();
@@ -185,6 +186,7 @@ TEST(AnnTopNLimitTest, BoundsWideLimitsBeforeSearchingRealIndexes) {
                              : type == FaissBuildParameter::IndexType::IVF
                                      ? AnnIndexType::IVF
                                      : AnnIndexType::IVF_ON_DISK;
+        EXPECT_EQ(reader.may_search_by_list(), type == FaissBuildParameter::IndexType::IVF);
         for (bool filtered : {false, true}) {
             for (size_t limit : limits) {
                 SCOPED_TRACE(limit);
@@ -916,10 +918,11 @@ TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
         ASSERT_TRUE(reader->query(&io_ctx, &param, &stats).ok());
         // The search went to ann.ivfdata, through the input the index still holds.
         EXPECT_GT(stats.ivf_on_disk_cache_miss_cnt.value(), 0);
-        // ann.faiss was read and closed by the load; ann.ivfdata stays open in the index.
+        // The index keeps the postings and the lazy row-to-list map open.
         EXPECT_EQ(log, TeardownLog({"input ann.faiss"}));
     }
-    EXPECT_EQ(log, TeardownLog({"input ann.faiss", "input ann.ivfdata", "source"}));
+    EXPECT_EQ(log,
+              TeardownLog({"input ann.faiss", "input ann.ivfdata", "input ann.ivfmap", "source"}));
 }
 
 } // namespace doris

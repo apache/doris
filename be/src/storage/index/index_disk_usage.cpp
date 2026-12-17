@@ -57,7 +57,8 @@ bool is_bkd_file(std::string_view name) {
 }
 
 bool is_ann_file(std::string_view name) {
-    return name == faiss_index_fila_name || name == faiss_ivfdata_file_name;
+    return name == faiss_index_fila_name || name == faiss_ivfdata_file_name ||
+           name == ivf_map_file_name;
 }
 
 bool is_wanted(const IndexDiskUsageOptions& options, int64_t index_id) {

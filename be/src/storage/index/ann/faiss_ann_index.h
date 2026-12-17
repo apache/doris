@@ -32,6 +32,7 @@
 #include "storage/index/ann/ann_index.h"
 
 namespace doris::segment_v2 {
+class IvfRowIdMap;
 struct IndexSearchParameters;
 struct IVFSearchParameters;
 struct IndexSearchResult;
@@ -239,6 +240,8 @@ public:
      */
     int effective_ivf_nprobe(const IVFSearchParameters& params) const;
 
+    bool can_search_by_list(size_t candidates) const override;
+
     /// Real nlist of the built or loaded IVF index (0 if not IVF).
     int64_t ivf_nlist() const;
 
@@ -320,6 +323,9 @@ public:
 
 private:
     Status _init_indexed_rows();
+    Status _search_by_list(const float* query, int k, const IndexSearchParameters& params,
+                           float* distances, faiss::idx_t* labels) const;
+    std::unique_ptr<IvfRowIdMap> _ivf_map;
 
     // Built lazily for range-search complements. Never serialized: FAISS owns the labels.
     std::mutex _indexed_rows_mutex;

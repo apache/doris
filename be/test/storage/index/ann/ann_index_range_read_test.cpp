@@ -24,11 +24,11 @@
 // remote storage changes cost. The reads are cold and bypass the file cache: every reader opens
 // with NO_CACHE, and these local files never reach the file cache anyway.
 //
-// The sizes are chosen so that every file of these indexes is over the 128 KiB V1 keeps in its
-// header, except the small ann.faiss of IVF_ON_DISK: V1 then loads that one from memory, and
-// reads every other file through the compound file like V2 does.
+// V1 embeds the small ann.ivfmap and the IVF_ON_DISK ann.faiss in its header.
+// The posting data and the other indexes' ann.faiss are larger than 128 KiB.
 
 #include <gen_cpp/olap_file.pb.h>
+#include <gen_cpp/snii.pb.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -47,6 +47,7 @@
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
+#include "storage/index/ann/ann_index_files.h"
 #include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/ann/ann_index_writer.h"
 #include "storage/index/ann/ann_search_params.h"
@@ -139,8 +140,9 @@ std::ostream& operator<<(std::ostream& os, const CaseReads& reads) {
 
 // Recorded on the CLucene-directory code (6e41ceb8f93) with inverted_index_read_buffer_size 4096.
 // HNSW and IVF searches run in memory, so only their loads read: the large vectors in one read
-// each, the small fields coalesced by the 4 KiB buffer. IVF_ON_DISK loads only metadata, which the
-// first 4 KiB of the file already hold, and reads its lists at search time, two borrows per list
+// each, the small fields coalesced by the 4 KiB buffer. The row map precedes ann.faiss in
+// size-sorted V1/V2. Together they span two 4 KiB buffers for IVF_ON_DISK. The search still
+// reads its lists at search time, two borrows per list
 // through the list cache: about 16 KiB of codes in one direct read, then the ids from one refill.
 // The narrow search reads 4 lists (8 reads), the range search the other 12 (24 reads).
 //
@@ -166,7 +168,7 @@ const std::map<std::string, CaseReads>& expected_reads() {
               .wide_range = kNone,
               .wide_topn = kNone}},
             {"v1/ivf_on_disk",
-             {.load = {.count = 1, .bytes = 4096},
+             {.load = {.count = 2, .bytes = 8192},
               .narrow_topn = {.count = 8, .bytes = 81400},
               .wide_range = {.count = 24, .bytes = 240248},
               .wide_topn = kNone}},
@@ -181,7 +183,7 @@ const std::map<std::string, CaseReads>& expected_reads() {
               .wide_range = kNone,
               .wide_topn = kNone}},
             {"v2/ivf_on_disk",
-             {.load = {.count = 1, .bytes = 4096},
+             {.load = {.count = 2, .bytes = 8192},
               .narrow_topn = {.count = 8, .bytes = 81400},
               .wide_range = {.count = 24, .bytes = 240248},
               .wide_topn = kNone}},
@@ -399,7 +401,36 @@ TEST_F(AnnIndexRangeReadTest, LoadAndSearchIssueTheRecordedReads) {
                 ADD_FAILURE() << "no recorded reads for " << name << ", got " << actual;
                 continue;
             }
-            EXPECT_EQ(actual, it->second) << name << " reads differently from the recorded code";
+            auto expected = it->second;
+            if (name == "v1/ivf" || name == "v2/ivf") {
+                // The whole file is read exactly once, including the small map that
+                // shares the first buffer with the file table and start of ann.faiss.
+                const auto path =
+                        format.format == InvertedIndexStorageFormatPB::V1
+                                ? InvertedIndexDescriptor::get_index_file_path_v1(
+                                          prefix, meta.index_id(), meta.get_index_suffix())
+                                : InvertedIndexDescriptor::get_index_file_path_v2(prefix);
+                expected.load.bytes = static_cast<int64_t>(std::filesystem::file_size(path));
+            } else if (name == "snii/ivf" || name == "snii/ivf_on_disk") {
+                // SNII reads the additional directory entry but not the map itself.
+                // Its checksum has a variable-length protobuf encoding.
+                IndexFileReader directory(io::global_local_filesystem(), prefix, format.format);
+                ASSERT_TRUE(directory.init().ok());
+                auto entries = directory.snii_logical_indexes();
+                ASSERT_TRUE(entries.has_value());
+                ASSERT_EQ(entries->size(), 1);
+                ASSERT_FALSE(entries->front().files.empty());
+                const auto& map = entries->front().files.back();
+                ASSERT_EQ(map.name, ivf_map_file_name);
+                snii::SniiLogicalIndexMetadataPB extra;
+                auto* file = extra.add_files();
+                file->set_name(map.name);
+                file->set_offset(map.offset);
+                file->set_length(map.length);
+                file->set_crc32c(map.crc32c);
+                expected.load.bytes += static_cast<int64_t>(extra.ByteSizeLong());
+            }
+            EXPECT_EQ(actual, expected) << name << " reads differently from the recorded code";
         }
     }
 }

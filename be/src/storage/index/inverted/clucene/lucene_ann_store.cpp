@@ -133,6 +133,15 @@ private:
 LuceneAnnSource::LuceneAnnSource(std::shared_ptr<lucene::store::Directory> dir)
         : _dir(std::move(dir)) {}
 
+Result<bool> LuceneAnnSource::has_file(std::string_view name) const {
+    try {
+        return _dir->fileExists(std::string(name).c_str());
+    } catch (const CLuceneError& e) {
+        return ResultError(clucene_error_status(
+                fmt::format("Failed to check index file: {}, error: {}", name, e.what())));
+    }
+}
+
 Result<std::unique_ptr<AnnIndexInput>> LuceneAnnSource::open_input(std::string_view name) {
     std::string file_name(name);
     std::unique_ptr<lucene::store::IndexInput> input;

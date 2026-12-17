@@ -41,6 +41,16 @@ message SniiNamedBlobPB {
     optional uint32 crc32c = 4;
 }
 
+// ann.ivfmap: little-endian uint32 header length, serialized header, then one entry per row.
+message IvfRowIdMapHeaderPB {
+    optional fixed32 magic = 1; // "IVFM" in little-endian order
+    optional uint32 version = 2;
+    optional uint32 num_rows = 3;
+    optional uint32 nlist = 4;
+    optional uint32 bytes_per_entry = 5;
+    optional fixed32 payload_crc32c = 6;
+}
+
 message SniiLogicalIndexMetadataPB {
     optional uint64 index_id = 1;
     optional bytes index_suffix = 2;

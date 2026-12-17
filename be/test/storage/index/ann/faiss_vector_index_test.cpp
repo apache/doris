@@ -22,6 +22,7 @@
 #include <faiss/impl/io.h>
 #include <faiss/index_io.h>
 #include <faiss/invlists/PreadInvertedLists.h>
+#include <gen_cpp/snii.pb.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <omp.h>
@@ -48,10 +49,12 @@
 #include "storage/index/ann/ann_index_files.h"
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
-// metrics.h not used directly here
+#include "storage/index/ann/ivf_row_id_map.h"
 #include "storage/index/ann/vector_search_utils.h"
+#include "storage/index/inverted/clucene/lucene_ann_store.h"
 #include "testutil/scoped_storage_page_cache.h"
 #include "testutil/test_config.h"
+#include "util/coding.h"
 #include "util/cpu_info.h"
 #include "util/defer_op.h"
 
@@ -89,6 +92,7 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
             }
             ASSERT_TRUE(writer.train(64, vectors.data()).ok());
             ASSERT_TRUE(writer.add_with_ids(64, vectors.data(), labels.data()).ok());
+            writer.set_segment_rows(rows);
             std::shared_ptr<lucene::store::Directory> dir =
                     std::make_shared<lucene::store::RAMDirectory>();
             ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
@@ -204,6 +208,257 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
                 params.include_boundary = false;
             }
         }
+    }
+}
+
+TEST_F(VectorSearchTest, IvfMapPreassignmentOnlyForInMemoryTopN) {
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
+    using Type = FaissBuildParameter::IndexType;
+    using Metric = FaissBuildParameter::MetricType;
+    using Quantizer = FaissBuildParameter::Quantizer;
+    auto check = [&](Type type, Metric metric, Quantizer quantizer) {
+        const auto prefix = fmt::format("ivf-map-{}-{}-{}", static_cast<int>(type),
+                                        static_cast<int>(metric), static_cast<int>(quantizer));
+        SCOPED_TRACE(prefix);
+        FaissBuildParameter build;
+        build.dim = 4;
+        build.index_type = type;
+        build.metric_type = metric;
+        build.ivf_nlist = 4;
+        build.quantizer = quantizer;
+        build.pq_m = 2;
+        build.pq_nbits = 2;
+        FaissVectorIndex writer;
+        writer.build(build);
+        constexpr int n = 256;
+        std::vector<float> vectors(n * build.dim);
+        for (int i = 0; i < n; ++i) {
+            vectors[i * build.dim + i % 4] = 1.0f + (i / 4) * 0.001f;
+        }
+        ASSERT_TRUE(writer.train(n, vectors.data()).ok());
+        ASSERT_TRUE(writer.add(n, vectors.data()).ok());
+
+        // Take one posting from each of three distinct lists. nprobe=1 cannot
+        // return two of them, and a missing selector would return noncandidates.
+        auto* ivf = dynamic_cast<faiss::IndexIVF*>(writer._index.get());
+        ASSERT_NE(ivf, nullptr);
+        roaring::Roaring candidates;
+        roaring::Roaring one_per_list;
+        std::vector<uint32_t> expected_lists(n);
+        for (size_t i = 0; i < ivf->nlist; ++i) {
+            const size_t size = ivf->invlists->list_size(i);
+            ASSERT_GT(size, 0);
+            faiss::InvertedLists::ScopedIds ids(ivf->invlists, i);
+            one_per_list.add(cast_set<uint32_t>(ids[0]));
+            if (i < 3) {
+                candidates.add(cast_set<uint32_t>(ids[0]));
+            }
+            for (size_t j = 0; j < size; ++j) {
+                expected_lists[ids[j]] = cast_set<uint32_t>(i + 1);
+            }
+        }
+        const float query[] = {1, 2, 3, 4};
+        IVFSearchParameters params;
+        params.nprobe = 4;
+        params.rows_of_segment = n;
+        params.roaring = &candidates;
+        IndexSearchResult full;
+        ASSERT_TRUE(writer.ann_topn_search(query, 2, params, full).ok());
+        ASSERT_EQ(full.row_ids->size(), 2);
+
+        // Before serialization there is no list map. Distinguish an empty filter
+        // from a singleton whose maximum physical row ID is also zero.
+        roaring::Roaring first;
+        params.roaring = &first;
+        IndexSearchResult empty;
+        ASSERT_TRUE(writer.ann_topn_search(query, 1, params, empty).ok());
+        EXPECT_TRUE(empty.row_ids->empty());
+        first.add(0);
+        IndexSearchResult zero;
+        ASSERT_TRUE(writer.ann_topn_search(query, 1, params, zero).ok());
+        EXPECT_EQ(*zero.roaring, first);
+        params.roaring = &candidates;
+
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        ASSERT_TRUE(dir->fileExists(ivf_map_file_name));
+        FaissVectorIndex reader;
+        reader.set_type(type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
+                                                                    : AnnIndexType::IVF_ON_DISK);
+        reader.set_metric(metric == Metric::IP ? AnnIndexMetric::IP : AnnIndexMetric::L2);
+        reader.set_ivfdata_cache_key_prefix(prefix);
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        ASSERT_NE(reader._ivf_map, nullptr);
+        ASSERT_EQ(reader.can_search_by_list(4), type == Type::IVF);
+        EXPECT_FALSE(reader.can_search_by_list(5));
+        params.nprobe = 1;
+        if (type == Type::IVF_ON_DISK) {
+            // Exactly one eligible ID per list. A lost selector or probing every
+            // represented list would return two rows instead of one.
+            params.roaring = &one_per_list;
+            IndexSearchResult single;
+            ASSERT_TRUE(reader.ann_topn_search(query, 2, params, single).ok());
+            ASSERT_EQ(single.row_ids->size(), 1);
+            const auto row = cast_set<uint32_t>(single.row_ids->front());
+            ASSERT_TRUE(one_per_list.contains(row));
+            faiss::idx_t nearest_list;
+            ivf->quantizer->assign(1, query, &nearest_list);
+            EXPECT_EQ(expected_lists[row], nearest_list + 1);
+            params.roaring = &candidates;
+            params.nprobe = 4;
+            // The map remains available to range complements even though TopN skips it.
+            ASSERT_TRUE(reader._ivf_map->load(n, ivf->nlist, nullptr).ok());
+        }
+        IndexSearchResult result;
+        ASSERT_TRUE(reader.ann_topn_search(query, 2, params, result).ok());
+        for (uint32_t row = 0; row < n; ++row) {
+            EXPECT_EQ(reader._ivf_map->entry(row), expected_lists[row]);
+        }
+        EXPECT_EQ(*result.roaring, *full.roaring);
+        ASSERT_EQ(*result.row_ids, *full.row_ids);
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_NEAR(result.distances[i], full.distances[i], 1e-5f);
+        }
+
+        // Reuse the reader with a different filter spanning both ends of a byte,
+        // the next byte and the last row. Ask for all four to catch any dropped bit.
+        candidates = roaring::Roaring();
+        candidates.add(0);
+        candidates.add(7);
+        candidates.add(8);
+        candidates.add(n - 1);
+        IndexSearchResult boundary;
+        ASSERT_TRUE(reader.ann_topn_search(query, 4, params, boundary).ok());
+        EXPECT_EQ(*boundary.roaring, candidates);
+
+        // Five candidates reach the ordinary probe path at exactly 1.25 * nlist.
+        // ID 64 needs a second word. All later postings must be rejected.
+        candidates = roaring::Roaring::bitmapOf(5, 0, 7, 8, 63, 64);
+        ASSERT_FALSE(reader.can_search_by_list(candidates.cardinality()));
+        params.nprobe = 4;
+        IndexSearchResult ordinary;
+        ASSERT_TRUE(reader.ann_topn_search(query, 6, params, ordinary).ok());
+        EXPECT_EQ(*ordinary.roaring, candidates);
+    };
+    for (auto type : {Type::IVF, Type::IVF_ON_DISK}) {
+        for (auto metric : {Metric::IP, Metric::L2}) {
+            for (auto quantizer :
+                 {Quantizer::FLAT, Quantizer::SQ4, Quantizer::SQ8, Quantizer::PQ}) {
+                check(type, metric, quantizer);
+            }
+        }
+    }
+}
+
+TEST_F(VectorSearchTest, IvfMapSparseComplementAndLegacyFile) {
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.ivf_nlist = 1;
+    build.index_type = FaissBuildParameter::IndexType::IVF;
+    FaissVectorIndex writer;
+    writer.build(build);
+    const float vectors[] = {1, 0, 2, 0, 3, 0};
+    const Int64 ids[] = {1, 3, 8};
+    ASSERT_TRUE(writer.train(3, vectors).ok());
+    ASSERT_TRUE(writer.add_with_ids(3, vectors, ids).ok());
+    writer.set_segment_rows(10);
+    auto dir = std::make_shared<lucene::store::RAMDirectory>();
+    ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+    for (bool legacy : {false, true}) {
+        if (legacy) {
+            ASSERT_TRUE(dir->deleteFile(ivf_map_file_name));
+        }
+        FaissVectorIndex reader;
+        reader.set_type(AnnIndexType::IVF);
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        roaring::Roaring candidates;
+        candidates.addRange(0, 10);
+        candidates.remove(3);
+        IVFSearchParameters params;
+        params.rows_of_segment = 10;
+        params.roaring = &candidates;
+        params.is_le_or_lt = false;
+        IndexSearchResult result;
+        const float query[] = {0, 0};
+        ASSERT_TRUE(reader.range_search(query, 1.5f, params, result).ok());
+        ASSERT_EQ(result.roaring->cardinality(), 1);
+        EXPECT_TRUE(result.roaring->contains(8));
+        EXPECT_EQ(reader._indexed_rows != nullptr, legacy);
+
+        // The final partial byte holds physical row 8 even though ntotal is only 3.
+        // Without the map, ordinary probes must return the same physical row.
+        candidates = roaring::Roaring();
+        candidates.add(8);
+        params.nprobe = 1;
+        EXPECT_EQ(reader.can_search_by_list(candidates.cardinality()), !legacy);
+        IndexSearchResult topn;
+        ASSERT_TRUE(reader.ann_topn_search(query, 1, params, topn).ok());
+        EXPECT_EQ(*topn.roaring, candidates);
+    }
+}
+
+TEST_F(VectorSearchTest, IvfMapWidthsAndVersion) {
+    for (uint32_t lists : {255U, 256U, 65535U, 65536U}) {
+        faiss::IndexFlatL2 quantizer(1);
+        faiss::IndexIVFFlat ivf(&quantizer, 1, lists);
+        const float value = 1;
+        ivf.invlists->add_entry(lists - 1, 1, reinterpret_cast<const uint8_t*>(&value));
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        LuceneAnnSink sink(dir);
+        ASSERT_TRUE(IvfRowIdMap::write(&sink, ivf, 3).ok());
+        LuceneAnnSource source(dir);
+        auto input = source.open_input(ivf_map_file_name);
+        ASSERT_TRUE(input.has_value());
+        const size_t width = lists <= 255 ? 1 : (lists <= 65535 ? 2 : 4);
+        std::vector<uint8_t> bytes((*input)->length());
+        ASSERT_TRUE((*input)->read_at(0, bytes.data(), bytes.size(), nullptr).ok());
+        ASSERT_GE(bytes.size(), sizeof(uint32_t));
+        const size_t header_size = decode_fixed32_le(bytes.data());
+        const size_t payload_offset = sizeof(uint32_t) + header_size;
+        ASSERT_EQ(bytes.size(), payload_offset + 3 * width);
+        snii::IvfRowIdMapHeaderPB header;
+        ASSERT_TRUE(
+                header.ParseFromArray(bytes.data() + sizeof(uint32_t), cast_set<int>(header_size)));
+        EXPECT_EQ(header.version(), 1);
+        EXPECT_EQ(header.bytes_per_entry(), width);
+        IvfRowIdMap map(std::move(*input));
+        ASSERT_TRUE(map.load(3, lists, nullptr).ok());
+        EXPECT_EQ(map.entry(0), 0);
+        EXPECT_EQ(map.entry(1), lists);
+        EXPECT_EQ(map.entry(2), 0);
+
+        auto read_modified = [&](const std::vector<uint8_t>& data) -> Status {
+            auto copy = std::make_shared<lucene::store::RAMDirectory>();
+            LuceneAnnSink dest(copy);
+            auto out = DORIS_TRY(dest.create_output(ivf_map_file_name));
+            RETURN_IF_ERROR(out->append(data.data(), data.size()));
+            RETURN_IF_ERROR(out->close());
+            LuceneAnnSource src(copy);
+            auto bad_input = DORIS_TRY(src.open_input(ivf_map_file_name));
+            IvfRowIdMap bad(std::move(bad_input));
+            return bad.load(3, lists, nullptr);
+        };
+        auto with_header = [&](const snii::IvfRowIdMapHeaderPB& modified) {
+            const auto serialized = modified.SerializeAsString();
+            std::vector<uint8_t> file(sizeof(uint32_t));
+            encode_fixed32_le(file.data(), cast_set<uint32_t>(serialized.size()));
+            file.insert(file.end(), serialized.begin(), serialized.end());
+            file.insert(file.end(), bytes.begin() + payload_offset, bytes.end());
+            return file;
+        };
+        header.mutable_unknown_fields()->AddVarint(100, 42);
+        EXPECT_TRUE(read_modified(with_header(header)).ok());
+        header.set_version(2);
+        EXPECT_TRUE(read_modified(with_header(header)).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+        auto bad_header = bytes;
+        bad_header[sizeof(uint32_t)] = 0; // A protobuf field tag cannot be zero.
+        EXPECT_TRUE(read_modified(bad_header).is<ErrorCode::CORRUPTION>());
+        encode_fixed32_le(bad_header.data(), UINT32_MAX);
+        EXPECT_TRUE(read_modified(bad_header).is<ErrorCode::CORRUPTION>());
+        bytes.back() ^= 1;
+        EXPECT_TRUE(read_modified(bytes).is<ErrorCode::CORRUPTION>());
+        bytes.pop_back();
+        EXPECT_TRUE(read_modified(bytes).is<ErrorCode::CORRUPTION>());
     }
 }
 
