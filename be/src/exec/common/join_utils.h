@@ -219,13 +219,16 @@ void try_convert_to_direct_mapping(
     // [8000000, 8000001, NULL] must not widen the range by eight million buckets.
     DCHECK_EQ(key_columns.size(), 1);
     DCHECK(!is_column_nullable(*key_columns[0]));
+    const size_t num_rows = key_columns[0]->size();
+    if (num_rows <= 1) {
+        return; // No real build rows, only the mock row.
+    }
     const auto* input_keys =
             reinterpret_cast<const FieldType*>(key_columns[0]->get_raw_data().data);
-    const size_t num_rows = key_columns[0]->size();
     FieldType max_key = std::numeric_limits<FieldType>::min();
     FieldType min_key = std::numeric_limits<FieldType>::max();
 
-    // Skip the mock row at index 0. With no non-NULL keys the extrema stay inverted.
+    // Skip the mock row at index 0.
     if (null_map) {
         for (size_t i = 1; i < num_rows; i++) {
             if (null_map[i]) {
@@ -234,6 +237,12 @@ void try_convert_to_direct_mapping(
             max_key = std::max(max_key, input_keys[i]);
             min_key = std::min(min_key, input_keys[i]);
         }
+        if (max_key < min_key) {
+            // All rows use the NULL bucket. Map [0, 0] so the directory stays small;
+            // a probe for zero still hits an empty bucket, not the NULL bucket.
+            min_key = 0;
+            max_key = 0;
+        }
     } else {
         for (size_t i = 1; i < num_rows; i++) {
             max_key = std::max(max_key, input_keys[i]);
@@ -241,13 +250,17 @@ void try_convert_to_direct_mapping(
         }
     }
 
-    constexpr auto MAX_MAPPING_RANGE = 1 << 23;
-    bool allow_direct_mapping = (max_key >= min_key && max_key - min_key < MAX_MAPPING_RANGE - 1);
-    if (allow_direct_mapping) {
-        for (const auto& variant_ptr : variant_ptrs) {
-            variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(
-                    max_key, min_key);
-        }
+    // [100000000, 108000000] fits the absolute cap but needs 8M buckets instead of 8.
+    // Bound the direct range by the ordinary hash budget. Subtract the two slots from
+    // the limit rather than adding them to a potentially full-width key difference.
+    constexpr uint32_t MAX_MAPPING_RANGE = 1 << 23;
+    const auto limit = std::min(MAX_MAPPING_RANGE, hash_join_table_calc_bucket_size(num_rows));
+    if (max_key - min_key > limit - 2) {
+        return;
+    }
+    for (const auto& variant_ptr : variant_ptrs) {
+        variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(max_key,
+                                                                                          min_key);
     }
 }
 

@@ -167,11 +167,13 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
     }
 
     if (eos) {
-        const size_t rows = build_block_rows + state->batch_size();
+        // The first batch also creates the mock row. Both layouts reserve two extra
+        // bucket heads for NULL and non-matching probe keys.
+        const size_t rows = std::max<size_t>(build_block_rows, 1) + state->batch_size();
         const auto bucket_size = hash_join_table_calc_bucket_size(rows);
 
-        size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
+        size_to_reserve += (bucket_size + 2) * sizeof(uint32_t); // JoinHashTable::first
+        size_to_reserve += rows * sizeof(uint32_t);              // JoinHashTable::next
 
         auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
         if (p._join_op == TJoinOp::FULL_OUTER_JOIN || p._join_op == TJoinOp::RIGHT_OUTER_JOIN ||

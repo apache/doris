@@ -925,14 +925,13 @@ size_t PartitionedHashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* sta
                                 !local_state._current_partition.build_finished;
 
     if (about_to_build && local_state._recovered_build_block) {
-        // Estimate rows that will land in the hash table so we can reserve
-        // enough for JoinHashTable::first[] + JoinHashTable::next[].
-        size_t rows = std::max(static_cast<size_t>(state->batch_size()),
-                               static_cast<size_t>(local_state._recovered_build_block->rows()));
+        // The inner sink prepends a mock row when rebuilding the recovered partition.
+        const size_t rows = std::max<size_t>(state->batch_size(),
+                                             local_state._recovered_build_block->rows() + 1);
 
         const size_t bucket_size = hash_join_table_calc_bucket_size(rows);
-        size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
+        size_to_reserve += (bucket_size + 2) * sizeof(uint32_t); // JoinHashTable::first
+        size_to_reserve += rows * sizeof(uint32_t);              // JoinHashTable::next
 
         if (_join_op == TJoinOp::FULL_OUTER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN ||
             _join_op == TJoinOp::RIGHT_ANTI_JOIN || _join_op == TJoinOp::RIGHT_SEMI_JOIN) {

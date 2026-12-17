@@ -28,8 +28,10 @@
 
 namespace doris {
 
-inline uint32_t hash_join_table_calc_bucket_size(size_t num_elem) {
-    size_t expect_bucket_size = num_elem + (num_elem - 1) / 7;
+// Use the same row count (including the mock row) for reservation, selection and build.
+inline uint32_t hash_join_table_calc_bucket_size(size_t num_rows) {
+    const size_t num_elem = num_rows + 1;
+    const size_t expect_bucket_size = num_elem + (num_elem - 1) / 7;
     return (uint32_t)std::min(phmap::priv::NormalizeCapacity(expect_bucket_size) + 1,
                               static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1);
 }
@@ -58,7 +60,7 @@ public:
         if constexpr (DirectMapping) {
             bucket_size = force_bucket_size;
         } else {
-            bucket_size = hash_join_table_calc_bucket_size(num_elem + 1);
+            bucket_size = hash_join_table_calc_bucket_size(num_elem);
         }
         first.resize(no_match_bucket(bucket_size) + 1);
         next.resize(num_elem);

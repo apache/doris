@@ -276,8 +276,13 @@ public:
                         if constexpr (std::is_same_v<std::decay_t<decltype(ctx)>, std::monostate>) {
                             FAIL() << "Expected a built hash table";
                         } else {
-                            EXPECT_EQ(ctx.direct_mapping_range(),
-                                      *join_params.expected_direct_mapping_range);
+                            const auto range = *join_params.expected_direct_mapping_range;
+                            EXPECT_EQ(ctx.direct_mapping_range(), range);
+                            const auto& table = *ctx.hash_table;
+                            const auto buckets =
+                                    range == 0 ? hash_join_table_calc_bucket_size(table.size())
+                                               : range;
+                            EXPECT_EQ(table.get_first().size(), buckets + 2);
                         }
                     },
                     method);
@@ -397,25 +402,52 @@ TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsNullSafeMatch) {
     check_column_values(*output.get_by_position(1).column, {Field()});
 }
 
-TEST_F(HashJoinProbeOperatorTest, DirectMappingSkipsAllNullBuild) {
-    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>({42}, {1})};
-    std::vector<Block> probe = {
-            ColumnHelper::create_nullable_block<DataTypeInt32>({42, 0}, {0, 1})};
+TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsSparseRange) {
+    // Ignoring the hidden zero puts the span below the absolute cap, but only two keys are real.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>(
+            {100000000, 108000000, 0}, {0, 0, 1})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({108000000, 0})};
     Block output;
-    ASSERT_NO_FATAL_FAILURE(run_test({.null_safe_equal = true, .expected_direct_mapping_range = 0},
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 0}, {TPrimitiveType::INT},
+                                     {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 108000000);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsAllNullBuildCompact) {
+    // NULL must match once in a semi join; neither real zero nor the masked value can match.
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 42, 0, 0}, {1, 1, 1, 1})};
+    std::vector<Block> probe = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({42, 0, 0}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::LEFT_SEMI_JOIN,
+                                      .null_safe_equal = true,
+                                      .expected_direct_mapping_range = 2},
                                      {TPrimitiveType::INT}, {true}, {true}, build, probe, output));
     ASSERT_EQ(output.rows(), 1);
-    check_column_values(*output.get_by_position(1).column, {Field()});
+    check_column_values(*output.get_by_position(0).column, {Field()});
 }
 
 TEST_F(HashJoinProbeOperatorTest, DirectMappingIncludesRealZero) {
-    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>({0, 5}, {0, 0})};
+    // Two build rows get eight ordinary buckets. A direct range of exactly eight still fits.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>({0, 6}, {0, 0})};
     std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({0, 1})};
     Block output;
-    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 7}, {TPrimitiveType::INT},
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 8}, {TPrimitiveType::INT},
                                      {false}, {true}, build, probe, output));
     ASSERT_EQ(output.rows(), 1);
     check_column_value<Int32>(*output.get_by_position(1).column, 0, 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsOneExtraBucket) {
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>({0, 7})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({7, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 0}, {TPrimitiveType::INT},
+                                     {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 7);
 }
 
 TEST_F(HashJoinProbeOperatorTest, PackedStringIgnoresHiddenLongKeys) {
