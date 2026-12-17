@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -336,8 +337,8 @@ public class HiveConnectorMetadataSchemaTest {
         };
         HiveConnectorMetadata metadata = new HiveConnectorMetadata(
                 null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                () -> sibling, () -> sibling,
-                handle -> new SiblingOwner(sibling, SiblingOwner.ICEBERG_LABEL));
+                type -> new SiblingConnector(type.connectorType(), sibling),
+                handle -> new SiblingConnector("iceberg", sibling));
 
         ConnectorTableSchema delegated = metadata.getTableSchema(new TestConnectorSession(), foreignHandle);
 

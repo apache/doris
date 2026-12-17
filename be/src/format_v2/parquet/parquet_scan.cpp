@@ -55,6 +55,7 @@
 #include "format_v2/parquet/reader/native_column_reader.h"
 #include "format_v2/parquet/reader/row_position_column_reader.h"
 #include "format_v2/parquet/selection_vector.h" // count_range_rows
+#include "format_v2/predicate_snapshot.h"
 #include "runtime/runtime_state.h"
 #include "util/defer_op.h"
 #include "util/time.h"
@@ -1292,15 +1293,19 @@ void ParquetScanScheduler::reset() {
     reset_current_row_group();
 }
 
-void ParquetScanScheduler::set_scan_request(std::shared_ptr<format::FileScanRequest> request) {
+void ParquetScanScheduler::set_scan_request(
+        std::shared_ptr<format::FileScanRequest> request,
+        std::shared_ptr<ParquetAdaptiveContext> adaptive_context) {
     DORIS_CHECK(request != nullptr);
+    _adaptive_context = std::move(adaptive_context);
     _active_request = std::move(request);
     _pending_request.reset();
     _predicate_schedule_request = nullptr;
-    _restore_adaptive_state(*_active_request);
+    _restore_adaptive_state();
 }
 
-void ParquetScanScheduler::queue_scan_request(std::shared_ptr<format::FileScanRequest> request) {
+void ParquetScanScheduler::set_pending_scan_request(
+        std::shared_ptr<format::FileScanRequest> request) {
     DORIS_CHECK(request != nullptr);
     _pending_request = std::move(request);
 }
@@ -1323,31 +1328,34 @@ void ParquetScanScheduler::activate_pending_scan_request_at_row_group_boundary()
     _predicate_indices_by_position_scratch.clear();
     _materialized_predicate_positions_scratch.clear();
     _ordered_predicate_positions_scratch.clear();
-    _restore_adaptive_state(*_active_request);
+    _restore_adaptive_state();
 }
 
-void ParquetScanScheduler::_restore_adaptive_state(const format::FileScanRequest& request) {
+void ParquetScanScheduler::_restore_adaptive_state() {
     _predicate_runtime_stats.clear();
     _predicate_batch_sequence = 0;
     _predicate_survival_ratio = -1;
     _empty_predicate_batch_rows = 0;
-    if (_adaptive_context == nullptr || !request.predicate_snapshot_digest.has_value()) {
+    const auto& predicates = _active_request->predicate_snapshot;
+    _active_predicate_digest =
+            _adaptive_context && predicates ? predicates->digest() : std::nullopt;
+    if (!_active_predicate_digest.has_value()) {
         return;
     }
-    const auto snapshot = _adaptive_context->restore(*request.predicate_snapshot_digest);
+    const auto snapshot = _adaptive_context->restore(*_active_predicate_digest);
     _predicate_runtime_stats = snapshot.predicate_runtime_stats;
     _predicate_batch_sequence = snapshot.predicate_batch_sequence;
     _predicate_survival_ratio = snapshot.predicate_survival_ratio;
     _empty_predicate_batch_rows = snapshot.empty_predicate_batch_rows;
 }
 
-void ParquetScanScheduler::_publish_adaptive_state(const format::FileScanRequest& request) {
-    if (_adaptive_context == nullptr || !request.predicate_snapshot_digest.has_value()) {
+void ParquetScanScheduler::_publish_adaptive_state() {
+    if (!_active_predicate_digest.has_value()) {
         return;
     }
     // Concurrent children may publish in either order. The adaptive context keeps only monotonic
     // sample progress for this exact predicate digest, so a cold sibling cannot erase warm state.
-    _adaptive_context->publish(*request.predicate_snapshot_digest,
+    _adaptive_context->publish(*_active_predicate_digest,
                                {.predicate_runtime_stats = _predicate_runtime_stats,
                                 .predicate_survival_ratio = _predicate_survival_ratio,
                                 .predicate_batch_sequence = _predicate_batch_sequence,
@@ -3112,7 +3120,7 @@ Status ParquetScanScheduler::read_current_row_group_batch(
     _predicate_survival_ratio = _predicate_survival_ratio < 0
                                         ? batch_survival
                                         : 0.25 * batch_survival + 0.75 * _predicate_survival_ratio;
-    _publish_adaptive_state(request);
+    _publish_adaptive_state();
     if (_scan_profile.selected_rows != nullptr) {
         COUNTER_UPDATE(_scan_profile.selected_rows, selected_rows);
     }
@@ -3397,7 +3405,7 @@ Status ParquetScanScheduler::read_next_batch(
             // are materialized, so this internal width cannot escape the caller's row cap.
             predicate_batch_rows = grow_empty_predicate_batch(predicate_batch_rows);
             _empty_predicate_batch_rows = predicate_batch_rows;
-            _publish_adaptive_state(*_active_request);
+            _publish_adaptive_state();
             continue;
         }
         *eof = false;

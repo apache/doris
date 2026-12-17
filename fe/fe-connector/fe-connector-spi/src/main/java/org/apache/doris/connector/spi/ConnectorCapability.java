@@ -65,10 +65,8 @@ public enum ConnectorCapability {
      * of the single partition-name column used by connectors that only implement
      * {@code listPartitionNames}.</p>
      *
-     * <p><b>Scope: catalog-wide only.</b> Two call sites must return the SAME answer — one decides how many
-     * columns each result row carries, the other how many column headers to declare — and the header path
-     * has no resolved table in hand. A per-table answer risks a row width that disagrees with its header,
-     * which is a visibly wrong result rather than a missed optimization.</p>
+     * <p><b>Scope: table or catalog.</b> SHOW PARTITIONS resolves this once against the target table
+     * and uses that same decision for both rows and column headers.</p>
      */
     SUPPORTS_PARTITION_STATS,
     /**
@@ -111,9 +109,9 @@ public enum ConnectorCapability {
      * <b>including credentials</b> (e.g. JDBC, ES) must NOT declare it, or SHOW CREATE TABLE would leak
      * the connection password — the security control the legacy engine-name gate provided.</p>
      *
-     * <p><b>Scope: catalog-wide only.</b> Nothing needs the refinement — property safety is a property of the
-     * connector, not of one of its tables — and since this doubles as the credential-leak guard, moving it to
-     * table scope would put a security decision behind a per-table value. Widening it needs its own review.</p>
+     * <p><b>Scope: catalog, or table for delegated CREATE TABLE engines.</b> A gateway may inherit
+     * this only from a plugin that declares its properties safe, never from remote table properties.
+     * Database properties always require the catalog-wide declaration.</p>
      */
     SUPPORTS_SHOW_CREATE_DDL,
     /**
