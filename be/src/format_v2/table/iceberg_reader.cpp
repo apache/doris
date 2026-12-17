@@ -486,11 +486,9 @@ class NestedStructFieldExpr final : public VExpr {
 public:
     NestedStructFieldExpr(DataTypePtr data_type, std::vector<size_t> child_indexes,
                           std::string expr_name)
-            : VExpr(std::move(data_type), false),
+            : VExpr(std::move(data_type), TExprNodeType::FUNCTION_CALL),
               _child_indexes(std::move(child_indexes)),
-              _expr_name(std::move(expr_name)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
-    }
+              _expr_name(std::move(expr_name)) {}
 
     Status prepare(RuntimeState* state, const RowDescriptor& row_desc,
                    VExprContext* context) override {
@@ -585,9 +583,8 @@ private:
 class AncestorNullDefaultExpr final : public VExpr {
 public:
     AncestorNullDefaultExpr(DataTypePtr data_type, std::string expr_name)
-            : VExpr(std::move(data_type), false), _expr_name(std::move(expr_name)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
-    }
+            : VExpr(std::move(data_type), TExprNodeType::FUNCTION_CALL),
+              _expr_name(std::move(expr_name)) {}
 
     Status prepare(RuntimeState* state, const RowDescriptor& row_desc,
                    VExprContext* context) override {
@@ -680,8 +677,8 @@ private:
 class IcebergTimeMicrosExpr final : public VExpr {
 public:
     IcebergTimeMicrosExpr(DataTypePtr data_type, std::string expr_name)
-            : VExpr(std::move(data_type), false), _expr_name(std::move(expr_name)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
+            : VExpr(std::move(data_type), TExprNodeType::FUNCTION_CALL),
+              _expr_name(std::move(expr_name)) {
         DORIS_CHECK(remove_nullable(_data_type)->get_primitive_type() == TYPE_TIMEV2);
     }
 

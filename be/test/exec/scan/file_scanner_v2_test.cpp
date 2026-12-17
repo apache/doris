@@ -2083,7 +2083,8 @@ TExprNode bool_in_pred_node();
 
 class UndigestibleRuntimePredicate final : public VExpr {
 public:
-    UndigestibleRuntimePredicate() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    UndigestibleRuntimePredicate()
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t count,
                                ColumnPtr& result_column) const override {
