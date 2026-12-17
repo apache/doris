@@ -87,6 +87,7 @@ public class HudiConnector implements Connector {
     private final Map<String, String> properties;
     private final ConnectorContext context;
     private final CatalogMetaCache metaCache;
+    private final HudiFileSystemViewCache fsViewCache;
     private volatile HmsClient hmsClient;
 
     // HMS and storage deliberately have separate authenticators: hive.metastore.username must affect set_ugi
@@ -192,6 +193,12 @@ public class HudiConnector implements Connector {
         this.properties = props.getRaw();
         this.context = context;
         this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "hudi", this.properties);
+        try {
+            this.fsViewCache = new HudiFileSystemViewCache(metaCache, this.properties);
+        } catch (RuntimeException | Error e) {
+            metaCache.close();
+            throw e;
+        }
     }
 
     @Override
@@ -272,17 +279,11 @@ public class HudiConnector implements Connector {
      */
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider() {
-        return new HudiScanPlanProvider(properties, context, metaClientExecutor(false));
+        return new HudiScanPlanProvider(properties, context, metaClientExecutor(false), fsViewCache);
     }
 
     /**
-     * REFRESH TABLE hook: invalidate this table's cached HMS metadata (table info +
-     * partition names) so the next query re-reads it live. Reads the client field WITHOUT building it
-     * (getOrCreateClient would force a real client just to flush an empty cache; a never-queried catalog has no
-     * cache to flush). hudi is a leaf sibling (no siblings of its own) holding no file/partition-view caches, so
-     * the metastore flush is the only layer. The hive gateway forwards REFRESH to this sibling via
-     * {@code forEachBuiltSibling}, so this override is what makes REFRESH reach the sibling's own client
-     * (fe-core routes REFRESH TABLE to {@code connector.invalidateTable} for a plugin-driven catalog).
+     * The same owner invalidates HMS metadata and cached filesystem-view partitions.
      */
     @Override
     public void invalidateTable(String dbName, String tableName) {
@@ -298,7 +299,7 @@ public class HudiConnector implements Connector {
     }
 
     /**
-     * REFRESH CATALOG hook: invalidate this catalog's entire HMS metadata cache.
+     * REFRESH CATALOG hook: invalidate HMS metadata and filesystem-view partitions.
      */
     @Override
     public void invalidateAll() {
