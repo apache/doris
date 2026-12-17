@@ -172,7 +172,11 @@ class DBManager(object):
 
     def create_default_storage_vault(self, cloud_store_config):
         try:
-            # Create storage vault
+            # Keep the original UUID path for deployments without a parent prefix.
+            root_path = str(uuid.uuid4())
+            parent = cloud_store_config.get("DORIS_CLOUD_PREFIX", "").strip().strip("/")
+            if parent:
+                root_path = f"{parent}/doris_docker_env_sql_{root_path}"
             create_vault_sql = f"""
             CREATE STORAGE VAULT IF NOT EXISTS default_vault
             PROPERTIES (
@@ -182,7 +186,7 @@ class DBManager(object):
                 "s3.endpoint" = "{cloud_store_config['DORIS_CLOUD_ENDPOINT']}",
                 "s3.bucket" = "{cloud_store_config['DORIS_CLOUD_BUCKET']}",
                 "s3.region" = "{cloud_store_config['DORIS_CLOUD_REGION']}",
-                "s3.root.path" = "{str(uuid.uuid4())}",
+                "s3.root.path" = "{root_path}",
                 "provider" = "{cloud_store_config['DORIS_CLOUD_PROVIDER']}",
                 "s3_validity_check" = "false",
                 "use_path_style" = "false"
