@@ -410,7 +410,7 @@ protected:
         _state->get_query_ctx()->init_runtime_predicates({desc});
         _runtime_predicate = &_state->get_query_ctx()->get_runtime_predicate(10);
         _runtime_predicate->set_detected_source();
-        ASSERT_TRUE(_runtime_predicate->init_target(0, {{_slot->id(), _slot}}, 0).ok());
+        ASSERT_TRUE(_runtime_predicate->init_target(0, _slot, 0).ok());
         _shared_predicate = _runtime_predicate->get_predicate(0);
         if (std::get<1>(GetParam())) {
             ASSERT_TRUE(_runtime_predicate
