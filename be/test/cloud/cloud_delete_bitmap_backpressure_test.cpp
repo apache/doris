@@ -66,6 +66,7 @@
 
 namespace doris {
 extern bvar::Adder<int> g_delete_bitmap_backpressure_waiting_threads;
+extern bvar::LatencyRecorder g_delete_bitmap_backpressure_latency_ms;
 
 namespace cloud_delete_bitmap_backpressure_test {
 
@@ -519,7 +520,7 @@ TEST_F(CloudDeleteBitmapBackpressureTest, SoftLimitFlushPrefersNonMowDuringBackp
     EXPECT_EQ(dup_writer->_memtable_writer->active_memtable_mem_consumption(), dup_mem_2);
 }
 
-TEST_F(CloudDeleteBitmapBackpressureTest, CloudDeltaWriterWriteBackpressuresOnlyNormalPriorityMow) {
+TEST_F(CloudDeleteBitmapBackpressureTest, CloudDeltaWriterPoolIsolationAndNonBlockingWrite) {
     auto mow_tablet = create_tablet(81011, 80011, true);
     auto dup_tablet = create_tablet(81012, 80012, false);
 
@@ -529,9 +530,6 @@ TEST_F(CloudDeleteBitmapBackpressureTest, CloudDeltaWriterWriteBackpressuresOnly
     auto mow_high_prio = create_writer(mow_tablet, 80011, 90012, true, &obj_pool, &profile);
     auto dup_normal = create_writer(dup_tablet, 80012, 90013, false, &obj_pool, &profile);
 
-    EXPECT_TRUE(mow_normal->_is_unique_mow.load());
-    EXPECT_TRUE(mow_high_prio->_is_unique_mow.load());
-    EXPECT_FALSE(dup_normal->_is_unique_mow.load());
     EXPECT_EQ(mow_normal->_rowset_builder->_calc_delete_bitmap_token->_thread_token->_pool,
               _engine->calc_delete_bitmap_executor_for_load()->_thread_pool.get());
 
@@ -563,24 +561,20 @@ TEST_F(CloudDeleteBitmapBackpressureTest, CloudDeltaWriterWriteBackpressuresOnly
     auto dup_block = make_block(dup_tablet, 1);
     auto mow_block = make_block(mow_tablet, 1);
     const int baseline_waiters = g_delete_bitmap_backpressure_waiting_threads.get_value();
+    const int64_t baseline_count = g_delete_bitmap_backpressure_latency_ms.count();
 
-    // Non-MoW and high-priority MoW writes must bypass backpressure completely.
+    // CloudDeltaWriter::write() runs inside brpc_heavy_work_pool and must not block on
+    // delete bitmap backpressure; backpressure now runs in brpc bthread before try_offer().
     ASSERT_TRUE(dup_normal->write(&dup_block, TabletAddRowsPayload {.row_idxs = {0}}).ok());
     ASSERT_TRUE(mow_high_prio->write(&mow_block, TabletAddRowsPayload {.row_idxs = {0}}).ok());
+    ASSERT_TRUE(mow_normal->write(&mow_block, TabletAddRowsPayload {.row_idxs = {0}}).ok());
     EXPECT_EQ(g_delete_bitmap_backpressure_waiting_threads.get_value(), baseline_waiters);
 
-    // Normal-priority MoW write must enter delete bitmap backpressure and resume once drained.
-    auto write_future = std::async(std::launch::async, [&] {
-        SCOPED_ATTACH_TASK(mow_normal->resource_context());
-        return mow_normal->write(&mow_block, TabletAddRowsPayload {.row_idxs = {0}});
-    });
-    ASSERT_TRUE(wait_until([&] {
-        return g_delete_bitmap_backpressure_waiting_threads.get_value() == baseline_waiters + 1;
-    }));
-    release.count_down();
-    ASSERT_EQ(write_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    EXPECT_TRUE(write_future.get().ok());
+    // An already-cancelled caller must fast-return before entering backpressure or recording
+    // latency/logs.
+    _limiter->handle_delete_bitmap_backpressure([] { return true; });
     EXPECT_EQ(g_delete_bitmap_backpressure_waiting_threads.get_value(), baseline_waiters);
+    EXPECT_EQ(g_delete_bitmap_backpressure_latency_ms.count(), baseline_count);
 }
 
 TEST_F(CloudDeleteBitmapBackpressureTest, CloudEngineCalcDeleteBitmapTaskDropsExpiredQueuedTask) {

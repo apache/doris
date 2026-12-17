@@ -20,6 +20,9 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <glog/logging.h>
 
+#include "cloud/cloud_storage_engine.h"
+#include "cloud/cloud_tablet.h"
+#include "cloud/cloud_tablet_mgr.h"
 #include "cloud/cloud_tablets_channel.h"
 #include "cloud/config.h"
 #include "common/logging.h"
@@ -32,6 +35,7 @@
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/tablet_meta.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -163,6 +167,20 @@ Status LoadChannel::open(const PTabletWriterOpenRequest& params) {
         RETURN_IF_ERROR(channel->incremental_open(params));
     } else {
         RETURN_IF_ERROR(channel->open(params));
+    }
+
+    if (config::is_cloud_mode() && _unique_mow_state.load(std::memory_order_relaxed) < 0 &&
+        !params.tablets().empty()) {
+        auto& tablet_mgr = ExecEnv::GetInstance()->storage_engine().to_cloud().tablet_mgr();
+        const int64_t tablet_id = params.tablets(0).tablet_id();
+        TabletMetaSharedPtr tablet_meta;
+        if (tablet_mgr.peek_tablet_meta(tablet_id, &tablet_meta) && tablet_meta != nullptr) {
+            set_is_unique_mow(tablet_meta->enable_unique_key_merge_on_write());
+        } else if (auto tablet_res = tablet_mgr.get_tablet(tablet_id, /*warmup_data=*/false,
+                                                           /*sync_delete_bitmap=*/false);
+                   tablet_res.has_value()) {
+            set_is_unique_mow(tablet_res.value()->enable_unique_key_merge_on_write());
+        }
     }
 
     _opened = true;

@@ -236,6 +236,9 @@ void MemTableMemoryLimiter::handle_delete_bitmap_backpressure(std::function<bool
     if (!config::is_cloud_mode() || !config::enable_delete_bitmap_backpressure) {
         return;
     }
+    if (cancel_check && cancel_check()) {
+        return;
+    }
 
     auto snap = sample_cloud_delete_bitmap_queues();
     if (!snap.has_queued_tasks()) {
@@ -266,7 +269,7 @@ void MemTableMemoryLimiter::handle_delete_bitmap_backpressure(std::function<bool
                              << ", commit_tablet_queue=" << snap.commit_tablet_queued;
 
         if (cancel_check && cancel_check()) {
-            LOG(INFO) << "cancelled when waiting for delete bitmap backpressure";
+            LOG_EVERY_T(INFO, 1) << "cancelled when waiting for delete bitmap backpressure";
             break;
         }
 
