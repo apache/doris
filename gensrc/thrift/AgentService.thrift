@@ -557,6 +557,7 @@ struct TCalcDeleteBitmapPartitionInfo {
 struct TCalcDeleteBitmapRequest {
     1: required Types.TTransactionId transaction_id
     2: required list<TCalcDeleteBitmapPartitionInfo> partitions;
+    3: optional i64 timeout_ms
 }
 
 struct TClearAlterTaskRequest {

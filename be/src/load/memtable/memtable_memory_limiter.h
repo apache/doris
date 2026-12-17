@@ -19,6 +19,7 @@
 
 #include <stdint.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -36,6 +37,16 @@ struct WriterMemItem {
     std::weak_ptr<MemTableWriter> writer;
     int64_t mem_size;
 };
+
+struct DeleteBitmapQueueSnapshot {
+    int64_t load_queued = 0;
+    int64_t commit_seg_queued = 0;
+    int64_t commit_tablet_queued = 0;
+
+    bool has_queued_tasks() const {
+        return load_queued > 0 || commit_seg_queued > 0 || commit_tablet_queued > 0;
+    }
+};
 class MemTableMemoryLimiter {
 public:
     MemTableMemoryLimiter();
@@ -49,6 +60,8 @@ public:
     // when memory is not available.
     void handle_memtable_flush(std::function<bool()> cancel_check, WorkloadGroup* wg = nullptr);
     void handle_table_memtable_backpressure(std::function<bool()> cancel_check, int64_t table_id);
+    void handle_delete_bitmap_backpressure(std::function<bool()> cancel_check);
+    bool is_delete_bitmap_backpressure_active() const;
 
     void register_writer(std::weak_ptr<MemTableWriter> writer);
 
@@ -69,7 +82,7 @@ private:
     bool _load_usage_low();
     int64_t _need_flush();
     int64_t _table_flush_pending_memtable_count(int64_t table_id);
-    int64_t _flush_active_memtables(int64_t need_flush);
+    int64_t _flush_active_memtables(int64_t need_flush, bool hard_limit = true);
     void _refresh_mem_tracker();
     std::mutex _lock;
     std::condition_variable _hard_limit_end_cond;
@@ -90,5 +103,6 @@ private:
 
     std::vector<std::weak_ptr<MemTableWriter>> _writers;
     std::vector<std::weak_ptr<MemTableWriter>> _active_writers;
+    std::atomic<int64_t> _delete_bitmap_backpressure_waiters {0};
 };
 } // namespace doris

@@ -23,6 +23,7 @@
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
 #include "cloud/cloud_tablet_mgr.h"
+#include "common/config.h"
 #include "cpp/sync_point.h"
 #include "storage/rowset/group_rowset_writer.h"
 #include "storage/rowset/rowset_factory.h"
@@ -120,8 +121,14 @@ Status CloudRowsetBuilder::init() {
     _rowset_writer = DORIS_TRY(_tablet->create_rowset_writer(context, false));
     _rowset_id = context.rowset_id;
 
-    _calc_delete_bitmap_token =
-            _engine.calc_delete_bitmap_executor()->create_token(_req.load_cancel_status);
+    // Keep lockless BE close-phase precalculation on LoadCalcDeleteBitmapThreadPool so it cannot
+    // queue behind or block FE commit-phase tasks holding the MS DeleteBitmapUpdateLock on
+    // TabletCalcDeleteBitmapThreadPool. Both build_rowset() and wait_calc_delete_bitmap() wait on
+    // brpc worker threads rather than pool threads, so sharing the load pool cannot self-deadlock.
+    auto* delete_bitmap_executor = config::enable_delete_bitmap_pool_isolation
+                                           ? _engine.calc_delete_bitmap_executor_for_load()
+                                           : _engine.calc_delete_bitmap_executor();
+    _calc_delete_bitmap_token = delete_bitmap_executor->create_token(_req.load_cancel_status);
 
     if (!_skip_writing_rowset_metadata) {
         RETURN_IF_ERROR(_engine.meta_mgr().prepare_rowset(*_rowset_writer->rowset_meta(), "",

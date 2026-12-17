@@ -17,13 +17,19 @@
 
 #include "load/memtable/memtable_memory_limiter.h"
 
+#include <bthread/bthread.h>
 #include <bvar/bvar.h>
 
+#include "cloud/cloud_storage_engine.h"
+#include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
 #include "load/memtable/memtable.h"
 #include "load/memtable/memtable_writer.h"
+#include "runtime/exec_env.h"
+#include "storage/delete/calc_delete_bitmap_executor.h"
+#include "util/defer_op.h"
 #include "util/mem_info.h"
 
 namespace doris {
@@ -39,6 +45,16 @@ bvar::Adder<int> g_memtable_table_backpressure_waiting_threads(
         "mm_limiter_table_backpressure_waiting_threads");
 bvar::Status<int64_t> g_memtable_table_backpressure_pending_count(
         "mm_limiter_table_backpressure_pending_count", 0);
+bvar::LatencyRecorder g_delete_bitmap_backpressure_latency_ms(
+        "mm_limiter_delete_bitmap_backpressure_time_ms");
+bvar::Adder<int> g_delete_bitmap_backpressure_waiting_threads(
+        "mm_limiter_delete_bitmap_backpressure_waiting_threads");
+bvar::Status<int64_t> g_delete_bitmap_backpressure_load_queue_size(
+        "mm_limiter_delete_bitmap_load_queue_size", 0);
+bvar::Status<int64_t> g_delete_bitmap_backpressure_commit_seg_queue_size(
+        "mm_limiter_delete_bitmap_commit_seg_queue_size", 0);
+bvar::Status<int64_t> g_delete_bitmap_backpressure_commit_tablet_queue_size(
+        "mm_limiter_delete_bitmap_commit_tablet_queue_size", 0);
 bvar::Status<int64_t> g_memtable_active_memory("mm_limiter_mem_active", 0);
 bvar::Status<int64_t> g_memtable_write_memory("mm_limiter_mem_write", 0);
 bvar::Status<int64_t> g_memtable_flush_memory("mm_limiter_mem_flush", 0);
@@ -187,6 +203,86 @@ void MemTableMemoryLimiter::handle_table_memtable_backpressure(std::function<boo
               << ", limit=" << pending_count_limit << ", memtable writers num: " << _writers.size();
 }
 
+static DeleteBitmapQueueSnapshot sample_cloud_delete_bitmap_queues() {
+    DeleteBitmapQueueSnapshot snap;
+    if (!config::is_cloud_mode()) {
+        return snap;
+    }
+    auto& engine = ExecEnv::GetInstance()->storage_engine().to_cloud();
+
+    if (auto* load_exec = engine.calc_delete_bitmap_executor_for_load()) {
+        snap.load_queued = load_exec->num_queued_tasks();
+    }
+    if (auto* commit_exec = engine.calc_delete_bitmap_executor()) {
+        snap.commit_seg_queued = commit_exec->num_queued_tasks();
+    }
+    if (auto* rpc_pool = engine.calc_tablet_delete_bitmap_task_thread_pool_ptr()) {
+        snap.commit_tablet_queued = rpc_pool->get_queue_size();
+    }
+    return snap;
+}
+
+bool MemTableMemoryLimiter::is_delete_bitmap_backpressure_active() const {
+    if (!config::is_cloud_mode() || !config::enable_delete_bitmap_backpressure) {
+        return false;
+    }
+    if (_delete_bitmap_backpressure_waiters.load(std::memory_order_relaxed) > 0) {
+        return true;
+    }
+    return sample_cloud_delete_bitmap_queues().has_queued_tasks();
+}
+
+void MemTableMemoryLimiter::handle_delete_bitmap_backpressure(std::function<bool()> cancel_check) {
+    if (!config::is_cloud_mode() || !config::enable_delete_bitmap_backpressure) {
+        return;
+    }
+
+    auto snap = sample_cloud_delete_bitmap_queues();
+    if (!snap.has_queued_tasks()) {
+        return;
+    }
+
+    // Do not acquire MemTableMemoryLimiter::_lock while waiting so non-MoW table loads are
+    // never blocked from calling handle_memtable_flush() or refresh_mem_tracker().
+    constexpr int64_t kSleepIntervalUs = 10 * 1000;
+
+    MonotonicStopWatch timer;
+    timer.start();
+    _delete_bitmap_backpressure_waiters.fetch_add(1, std::memory_order_relaxed);
+    g_delete_bitmap_backpressure_waiting_threads << 1;
+    Defer defer([&]() {
+        _delete_bitmap_backpressure_waiters.fetch_sub(1, std::memory_order_relaxed);
+        g_delete_bitmap_backpressure_waiting_threads << -1;
+    });
+
+    while (config::enable_delete_bitmap_backpressure && snap.has_queued_tasks()) {
+        g_delete_bitmap_backpressure_load_queue_size.set_value(snap.load_queued);
+        g_delete_bitmap_backpressure_commit_seg_queue_size.set_value(snap.commit_seg_queued);
+        g_delete_bitmap_backpressure_commit_tablet_queue_size.set_value(snap.commit_tablet_queued);
+
+        LOG_EVERY_T(INFO, 1) << "delete bitmap backpressure active: "
+                             << "load_queue=" << snap.load_queued
+                             << ", commit_seg_queue=" << snap.commit_seg_queued
+                             << ", commit_tablet_queue=" << snap.commit_tablet_queued;
+
+        if (cancel_check && cancel_check()) {
+            LOG(INFO) << "cancelled when waiting for delete bitmap backpressure";
+            break;
+        }
+
+        bthread_usleep(kSleepIntervalUs);
+        snap = sample_cloud_delete_bitmap_queues();
+    }
+
+    g_delete_bitmap_backpressure_load_queue_size.set_value(snap.load_queued);
+    g_delete_bitmap_backpressure_commit_seg_queue_size.set_value(snap.commit_seg_queued);
+    g_delete_bitmap_backpressure_commit_tablet_queue_size.set_value(snap.commit_tablet_queued);
+
+    timer.stop();
+    int64_t time_ms = timer.elapsed_time() / 1000 / 1000;
+    g_delete_bitmap_backpressure_latency_ms << time_ms;
+}
+
 void MemTableMemoryLimiter::handle_memtable_flush(std::function<bool()> cancel_check,
                                                   WorkloadGroup*) {
     // Check the soft limit.
@@ -243,7 +339,7 @@ void MemTableMemoryLimiter::handle_memtable_flush(std::function<bool()> cancel_c
             } else {
                 // will not reach here
             }
-            _flush_active_memtables(need_flush);
+            _flush_active_memtables(need_flush, limit == Limit::HARD);
         }
     } while (_hard_limit_reached() && !_load_usage_low());
     g_memtable_memory_limit_waiting_threads << -1;
@@ -263,22 +359,39 @@ void MemTableMemoryLimiter::handle_memtable_flush(std::function<bool()> cancel_c
     }
 }
 
-int64_t MemTableMemoryLimiter::_flush_active_memtables(int64_t need_flush) {
+int64_t MemTableMemoryLimiter::_flush_active_memtables(int64_t need_flush, bool hard_limit) {
     _refresh_mem_tracker();
     if (_active_writers.size() == 0) {
         return 0;
     }
 
-    using WriterMem = std::pair<std::weak_ptr<MemTableWriter>, int64_t>;
-    auto cmp = [](WriterMem left, WriterMem right) { return left.second < right.second; };
-    std::priority_queue<WriterMem, std::vector<WriterMem>, decltype(cmp)> heap(cmp);
+    // On soft limit during delete bitmap backpressure, prefer flushing non-MoW active memtables
+    // before MoW ones (largest first within each tier) so we avoid flushing small MoW memtables
+    // that would enqueue even more fragment tasks onto LoadCalcDeleteBitmapThreadPool. Under hard
+    // limit, OOM protection takes precedence and we keep pure largest-first order.
+    const bool prefer_non_mow = !hard_limit && is_delete_bitmap_backpressure_active();
+
+    struct WriterCandidate {
+        std::weak_ptr<MemTableWriter> writer;
+        int64_t mem_size;
+        bool non_mow;
+    };
+    auto cmp = [prefer_non_mow](const WriterCandidate& left, const WriterCandidate& right) {
+        if (prefer_non_mow && left.non_mow != right.non_mow) {
+            return !left.non_mow && right.non_mow;
+        }
+        return left.mem_size < right.mem_size;
+    };
+    std::priority_queue<WriterCandidate, std::vector<WriterCandidate>, decltype(cmp)> heap(cmp);
 
     for (auto writer : _active_writers) {
         auto w = writer.lock();
         if (w == nullptr) {
             continue;
         }
-        heap.emplace(w, w->active_memtable_mem_consumption());
+        heap.push(WriterCandidate {.writer = w,
+                                   .mem_size = w->active_memtable_mem_consumption(),
+                                   .non_mow = !w->is_unique_key_mow()});
     }
 
     int64_t mem_flushed = 0;
@@ -286,7 +399,7 @@ int64_t MemTableMemoryLimiter::_flush_active_memtables(int64_t need_flush) {
     int64_t num_flushed = 0;
 
     while (mem_flushed + mem_reclaimed < need_flush && !heap.empty()) {
-        auto [writer, sort_mem] = heap.top();
+        auto [writer, sort_mem, non_mow] = heap.top();
         heap.pop();
         auto w = writer.lock();
         if (w == nullptr) {

@@ -114,13 +114,19 @@ private:
 class CalcDeleteBitmapExecutor {
 public:
     CalcDeleteBitmapExecutor() = default;
-    ~CalcDeleteBitmapExecutor() { _thread_pool->shutdown(); }
+    ~CalcDeleteBitmapExecutor() {
+        if (_thread_pool) {
+            _thread_pool->shutdown();
+        }
+    }
 
     // init should be called after storage engine is opened,
     void init(const std::string& name, int max_threads);
 
     std::unique_ptr<CalcDeleteBitmapToken> create_token(
             std::shared_ptr<AtomicStatus> load_cancel_status = nullptr);
+
+    int num_queued_tasks() const { return _thread_pool ? _thread_pool->get_queue_size() : 0; }
 
 private:
     std::unique_ptr<ThreadPool> _thread_pool;

@@ -17,6 +17,8 @@
 
 #include "cloud/cloud_delta_writer.h"
 
+#include <bthread/bthread.h>
+
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_rowset_builder.h"
 #include "cloud/cloud_storage_engine.h"
@@ -87,13 +89,17 @@ Status CloudDeltaWriter::write(const Block* block, const TabletAddRowsPayload& r
     if (rows.row_idxs.empty()) [[unlikely]] {
         return Status::OK();
     }
+    auto cancel_check = [this]() {
+        std::lock_guard lock(_mtx);
+        return _is_cancelled || !_get_load_cancel_status().ok();
+    };
     if (_req.enable_table_memtable_backpressure && !_req.is_high_priority) {
         ExecEnv::GetInstance()->memtable_memory_limiter()->handle_table_memtable_backpressure(
-                [this]() {
-                    std::lock_guard lock(_mtx);
-                    return _is_cancelled || !_get_load_cancel_status().ok();
-                },
-                table_id());
+                cancel_check, table_id());
+    }
+    if (!_req.is_high_priority && _is_unique_mow.load(std::memory_order_relaxed)) {
+        ExecEnv::GetInstance()->memtable_memory_limiter()->handle_delete_bitmap_backpressure(
+                cancel_check);
     }
     std::lock_guard lock(_mtx);
     CHECK(_is_init || _is_cancelled);
@@ -104,7 +110,7 @@ Status CloudDeltaWriter::write(const Block* block, const TabletAddRowsPayload& r
                 (_req.write_req_type == WriteRequestType::GROUP ? 2 : 1);
         while (_memtable_writer->flush_running_count() >= effective_flush_running_count_limit) {
             RETURN_IF_ERROR(_get_load_cancel_status());
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            bthread_usleep(10 * 1000);
         }
     }
     return _memtable_writer->write(block, rows, memtable_flushed);
