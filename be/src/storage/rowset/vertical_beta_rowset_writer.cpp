@@ -213,6 +213,10 @@ Status VerticalBetaRowsetWriter<T>::final_flush() {
             LOG(WARNING) << "Fail to finalize segment footer, " << st;
             return st;
         }
+        const auto& desc_fingerprint = segment_writer->variant_desc_fingerprint();
+        if (!desc_fingerprint.empty()) {
+            this->_vertical_desc_fingerprints.emplace_back(segment_id, desc_fingerprint);
+        }
         this->_total_data_size += segment_size;
         TEST_SYNC_POINT_CALLBACK("VerticalBetaRowsetWriter::final_flush_segment_writer",
                                  &segment_id);

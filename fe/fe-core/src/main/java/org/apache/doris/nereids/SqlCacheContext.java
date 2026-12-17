@@ -25,8 +25,11 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.cache.SqlCacheMetadataVersions;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.hive.HMSExternalTable;
+import org.apache.doris.datasource.mvcc.MvccReadSelector;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.DataMaskPolicy;
@@ -40,6 +43,8 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.cache.CacheProxy;
+import org.apache.doris.qe.cache.SqlCacheVersion;
+import org.apache.doris.qe.cache.SqlCacheVersionProvider;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -65,6 +70,7 @@ public class SqlCacheContext {
     private static final Logger LOG = LogManager.getLogger(SqlCacheContext.class);
 
     private final UserIdentity userIdentity;
+    private final SqlCacheMetadataVersions.Snapshot metadataVersions;
     private volatile TUniqueId queryId;
     // if contains udf/udaf/tableValuesFunction we can not process it and skip use sql cache
     private volatile boolean cannotProcessExpression;
@@ -75,7 +81,7 @@ public class SqlCacheContext {
     private volatile long latestPartitionVersion = -1;
     private volatile long sumOfPartitionNum = -1;
     // value: version of table
-    private final Map<FullTableName, TableVersion> usedTables = Maps.newLinkedHashMap();
+    private final Map<TableReference, TableVersion> usedTables = Maps.newLinkedHashMap();
     // value: ddl sql
     private final Map<FullTableName, String> usedViews = Maps.newLinkedHashMap();
     // value: usedColumns
@@ -110,6 +116,12 @@ public class SqlCacheContext {
 
     /** SqlCacheContext */
     public SqlCacheContext(UserIdentity userIdentity) {
+        this(userIdentity, new SqlCacheMetadataVersions().snapshot());
+    }
+
+    /** Capture metadata revisions from the SQL cache manager that will validate this statement. */
+    public SqlCacheContext(UserIdentity userIdentity, SqlCacheMetadataVersions.Snapshot metadataVersions) {
+        this.metadataVersions = metadataVersions;
         if (userIdentity == null) {
             ConnectContext connectContext = ConnectContext.get();
             if (connectContext != null) {
@@ -120,6 +132,10 @@ public class SqlCacheContext {
             userIdentity = new UserIdentity(Auth.ROOT_USER, "%");
         }
         this.userIdentity = userIdentity;
+    }
+
+    public boolean metadataVersionsMatch() {
+        return metadataVersions.isCurrent();
     }
 
     public String getPhysicalPlan() {
@@ -173,6 +189,17 @@ public class SqlCacheContext {
 
     /** addUsedTable */
     public synchronized void addUsedTable(TableIf tableIf) {
+        addUsedTable(tableIf, Optional.empty());
+    }
+
+    /** Record the exact MVCC generation consumed by this relation. */
+    public synchronized void addUsedTable(TableIf tableIf, Optional<MvccSnapshot> snapshot) {
+        addUsedTable(tableIf, snapshot, MvccReadSelector.LATEST);
+    }
+
+    /** Record one table reference independently of other versions of the same table. */
+    public synchronized void addUsedTable(TableIf tableIf, Optional<MvccSnapshot> snapshot,
+            MvccReadSelector selector) {
         if (tableIf == null) {
             return;
         }
@@ -186,15 +213,31 @@ public class SqlCacheContext {
             setCannotProcessExpression(true);
             return;
         }
+        metadataVersions.addTable(tableIf.getId(),
+                new FullTableName(catalog.getName(), database.getFullName(), tableIf.getName()));
         if (!catalog.isInternalCatalog() && !this.externalCatalogConfigs.containsKey(catalog.getName())) {
             this.externalCatalogConfigs.put(catalog.getName(), getCatalogConfigs(catalog));
         }
 
         long version = 0;
+        SqlCacheVersion sqlCacheVersion = null;
         try {
+            if (tableIf instanceof SqlCacheVersionProvider) {
+                sqlCacheVersion = ((SqlCacheVersionProvider) tableIf).getSqlCacheVersion(snapshot).orElse(null);
+            }
+            if (tableIf instanceof SqlCacheVersionProvider && sqlCacheVersion == null
+                    && !(tableIf instanceof HMSExternalTable)) {
+                setHasUnsupportedTables(true);
+                return;
+            }
+            if (!selector.isLatest() && sqlCacheVersion == null) {
+                // Legacy freshness is table-wide, so it cannot validate a historical/branch dependency.
+                setHasUnsupportedTables(true);
+                return;
+            }
             if (tableIf instanceof OlapTable) {
                 version = ((OlapTable) tableIf).getVisibleVersion();
-            } else if (tableIf instanceof HMSExternalTable) {
+            } else if (sqlCacheVersion == null && tableIf instanceof HMSExternalTable) {
                 HMSExternalTable hmsExternalTable = (HMSExternalTable) tableIf;
                 version = hmsExternalTable.getUpdateTime();
             }
@@ -205,14 +248,17 @@ public class SqlCacheContext {
         }
 
         usedTables.put(
-                new FullTableName(database.getCatalog().getName(), database.getFullName(), tableIf.getName()),
+                new TableReference(new FullTableName(database.getCatalog().getName(),
+                        database.getFullName(), tableIf.getName()), selector),
                 new TableVersion(
                         tableIf.getId(),
                         version,
-                        tableIf.getType(),
+                        tableIf.getType(), sqlCacheVersion,
                         usedVariables.isEmpty() && tableIf.getType() == TableType.OLAP && tableIf instanceof OlapTable
                                 && ((OlapTable) tableIf).isPartitionedTable()
-                                ? new OlapTableSqlCacheVersion((OlapTable) tableIf, version) : null
+                                ? new OlapTableSqlCacheVersion((OlapTable) tableIf, version) : null,
+                        tableIf instanceof OlapTable ? ((OlapTable) tableIf).getBaseIndexId() : -1L,
+                        tableIf instanceof OlapTable ? ((OlapTable) tableIf).getBaseSchemaVersion() : -1
                 )
         );
     }
@@ -232,6 +278,8 @@ public class SqlCacheContext {
             setCannotProcessExpression(true);
             return;
         }
+        metadataVersions.addTable(tableIf.getId(),
+                new FullTableName(catalog.getName(), database.getFullName(), tableIf.getName()));
         if (!catalog.isInternalCatalog() && !this.externalCatalogConfigs.containsKey(catalog.getName())) {
             this.externalCatalogConfigs.put(catalog.getName(), getCatalogConfigs(catalog));
         }
@@ -366,7 +414,7 @@ public class SqlCacheContext {
         this.cacheProxy = cacheProxy;
     }
 
-    public Map<FullTableName, TableVersion> getUsedTables() {
+    public Map<TableReference, TableVersion> getUsedTables() {
         return Collections.unmodifiableMap(usedTables);
     }
 
@@ -501,11 +549,13 @@ public class SqlCacheContext {
     public synchronized PUniqueId doComputeCacheKeyMd5(
             Set<Variable> usedVariables, SessionVariable sessionVariable) {
         StringBuilder cacheKey = new StringBuilder(NereidsParser.removeCommentAndTrimBlank(originSql.trim()));
-        for (Entry<FullTableName, TableVersion> entry : usedTables.entrySet()) {
+        for (Entry<TableReference, TableVersion> entry : usedTables.entrySet()) {
             TableVersion tableVersion = entry.getValue();
-            FullTableName tableName = entry.getKey();
+            TableReference reference = entry.getKey();
+            String selectorKey = reference.selector.getKey();
             cacheKey.append("|")
-                    .append(tableName)
+                    .append(reference.tableName)
+                    .append("#").append(selectorKey.length()).append(":").append(selectorKey)
                     .append("=")
                     .append(tableVersion.id)
                     .append("@")
@@ -645,6 +695,14 @@ public class SqlCacheContext {
         }
     }
 
+    /** A table dependency identified by the original read selector, not by an alias or resolved snapshot. */
+    @lombok.Data
+    @lombok.AllArgsConstructor
+    public static class TableReference {
+        public final FullTableName tableName;
+        public final MvccReadSelector selector;
+    }
+
     /** TableVersion */
     @lombok.Data
     @lombok.AllArgsConstructor
@@ -652,18 +710,27 @@ public class SqlCacheContext {
         public final long id;
         public final long version;
         public final TableType type;
+        public final SqlCacheVersion sqlCacheVersion;
         public final OlapTableSqlCacheVersion olapVersion;
+        public final long baseIndexId;
+        public final int schemaVersion;
+
+        public TableVersion(long id, long version, TableType type, SqlCacheVersion sqlCacheVersion) {
+            this(id, version, type, sqlCacheVersion, null, -1L, -1);
+        }
 
         public TableVersion(long id, long version, TableType type) {
             this(id, version, type, null);
         }
 
-        /** Data-version component shared by FE validation and BE cache lookup. */
+        /** Data-version and schema identity shared by FE validation and BE cache lookup. */
         public String getCacheKey() {
             if (olapVersion != null && olapVersion.isUsable()) {
                 return olapVersion.getCacheKey();
             }
-            return Long.toString(version);
+            String dataVersion = sqlCacheVersion == null
+                    ? Long.toString(version) : "sql-cache:" + sqlCacheVersion.getVersion();
+            return schemaVersion < 0 ? dataVersion : dataVersion + ":schema:" + baseIndexId + ":" + schemaVersion;
         }
     }
 

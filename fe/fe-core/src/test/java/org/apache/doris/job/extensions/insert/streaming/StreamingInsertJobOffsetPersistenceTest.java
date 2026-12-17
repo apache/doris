@@ -17,44 +17,291 @@
 
 package org.apache.doris.job.extensions.insert.streaming;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.CommitOffsetRequest;
+import org.apache.doris.job.cdc.split.BinlogSplit;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
+import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.job.manager.StreamingTaskManager;
 import org.apache.doris.job.offset.SourceOffsetProvider;
+import org.apache.doris.job.offset.jdbc.JdbcOffset;
 import org.apache.doris.job.offset.jdbc.JdbcSourceOffsetProvider;
 import org.apache.doris.job.offset.jdbc.JdbcTvfSourceOffsetProvider;
 import org.apache.doris.job.offset.s3.S3Offset;
 import org.apache.doris.job.offset.s3.S3SourceOffsetProvider;
+import org.apache.doris.job.util.StreamingJobUtils;
+import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.tablefunction.CdcStreamTableValuedFunction;
 import org.apache.doris.tablefunction.S3TableValuedFunction;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TxnStateCallbackFactory;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class StreamingInsertJobOffsetPersistenceTest {
+
+    @Test
+    public void testAddedSchemasAreJournaledOnIncrementalCommit() throws Exception {
+        JdbcSourceOffsetProvider provider = new JdbcSourceOffsetProvider(
+                9001L, DataSourceType.POSTGRES, new HashMap<>());
+        provider.updateOffset(new JdbcOffset(ImmutableList.of(new BinlogSplit(ImmutableMap.of("lsn", "100")))));
+        provider.setTableSchemas("[{\"i\":\"public.retained\",\"c\":{}}]");
+        provider.applyIncludeTablesChange(ImmutableList.of("retained", "added"), ImmutableList.of("added"));
+        TestStreamingInsertJob job = newJob(provider, 1017L);
+        job.setOffsetProviderPersist(provider.getPersistInfo());
+        provider.markTableSchemasPersisted(provider.getTableSchemas());
+        String schemas = "[{\"i\":\"public.retained\",\"c\":{}},{\"i\":\"public.added\",\"c\":{}}]";
+        CommitOffsetRequest request = binlogRequest(1017L, "110");
+        request.setTableSchemas(schemas);
+        job.commitOffset(request);
+
+        Assert.assertEquals(1, job.journalCount);
+        Assert.assertFalse(provider.isTableSchemasDirty());
+        JdbcSourceOffsetProvider persisted = GsonUtils.GSON.fromJson(job.getOffsetProviderPersist(),
+                JdbcSourceOffsetProvider.class);
+        Assert.assertEquals(schemas, persisted.getTableSchemas());
+        Assert.assertEquals("110", persisted.getBinlogOffsetPersist().get("lsn"));
+        Assert.assertFalse(persisted.hasPendingIncludeTablesChange());
+    }
+
+    @Test
+    public void testAlterTablesAndPropertiesUsesMergedConfiguration() throws Exception {
+        SourceOffsetProvider provider = Mockito.mock(SourceOffsetProvider.class);
+        Mockito.when(provider.getPersistInfo()).thenReturn("updated-state");
+        TestStreamingInsertJob job = Mockito.spy(newJob(provider, 1017L));
+        job.setJobStatus(JobStatus.PAUSED);
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.MYSQL);
+        Deencapsulation.setField(job, "syncTables", ImmutableList.of("retained"));
+        Map<String, String> original = ImmutableMap.of(DataSourceConfigKeys.JDBC_URL,
+                "jdbc:mysql://127.0.0.1:3306/source_db", DataSourceConfigKeys.INCLUDE_TABLES, "retained",
+                DataSourceConfigKeys.USER, "old_user", DataSourceConfigKeys.PASSWORD, "old_password");
+        Deencapsulation.setField(job, "sourceProperties", original);
+        Map<String, String> propertiesBeforeAlter = job.getProperties();
+        job.getTargetProperties().put("replication_num", "1");
+        Map<String, String> sourceChanges = ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added",
+                DataSourceConfigKeys.USER, "new_user", DataSourceConfigKeys.PASSWORD, "new_password");
+        Map<String, String> expectedSource = new HashMap<>(original);
+        expectedSource.putAll(sourceChanges);
+        Map<String, String> expectedConverted = new HashMap<>(expectedSource);
+        expectedConverted.put(DataSourceConfigKeys.JDBC_URL, StreamingJdbcUrlNormalizer.normalize(
+                DataSourceType.MYSQL, expectedSource.get(DataSourceConfigKeys.JDBC_URL)));
+        Map<String, String> expectedTarget = ImmutableMap.of("replication_num", "3");
+        AlterJobCommand command = new AlterJobCommand("test_job",
+                ImmutableMap.of(StreamingJobProperties.MAX_INTERVAL_SECOND_PROPERTY, "20"), null,
+                "mysql", null, sourceChanges, expectedTarget);
+
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
+            utilities.when(() -> StreamingJobUtils.convertCertFile(Mockito.anyLong(), Mockito.anyMap()))
+                    .thenAnswer(invocation -> new HashMap<>(invocation.<Map<String, String>>getArgument(1)));
+            ReentrantReadWriteLock jobLock = Deencapsulation.getField(job, "lock");
+            utilities.when(() -> StreamingJobUtils.validateAndCreateTables(Mockito.any(),
+                    Mockito.any(), Mockito.anyMap(), Mockito.anyMap(), Mockito.anyList(), Mockito.anyList()))
+                    .thenAnswer(invocation -> {
+                        Assert.assertFalse(jobLock.isWriteLockedByCurrentThread());
+                        Assert.assertEquals(ImmutableList.of("retained"), job.getSyncTables());
+                        Mockito.verify(provider).validateAlterIncludeTables(ImmutableList.of("retained", "added"));
+                        return null;
+                    });
+            job.prepareIncludeTables(command);
+            Assert.assertEquals(original, job.getSourceProperties());
+            Assert.assertEquals(0, job.journalCount);
+            job.alterJob(command);
+            utilities.verify(() -> StreamingJobUtils.upsertChunkList(
+                    Mockito.anyLong(), Mockito.anyString(), Mockito.anyList()), Mockito.never());
+            utilities.verify(() -> StreamingJobUtils.convertCertFile(Mockito.anyLong(), Mockito.eq(expectedSource)),
+                    Mockito.times(2));
+            utilities.verify(() -> StreamingJobUtils.validateAndCreateTables(Mockito.any(),
+                    Mockito.eq(DataSourceType.MYSQL), Mockito.eq(expectedConverted), Mockito.eq(expectedTarget),
+                    Mockito.eq(ImmutableList.of("retained", "added")), Mockito.eq(ImmutableList.of("added"))));
+        }
+        Mockito.verify(job, Mockito.never()).replayOffsetProviderIfNeed();
+        Mockito.verify(provider, Mockito.times(2)).validateAlterIncludeTables(ImmutableList.of("retained", "added"));
+        Mockito.verify(provider).ensureInitialized(9001L, expectedConverted);
+        Assert.assertEquals(expectedSource, job.getSourceProperties());
+        Assert.assertEquals(expectedTarget, job.getTargetProperties());
+        Assert.assertEquals(ImmutableList.of("retained", "added"), job.getSyncTables());
+        Assert.assertFalse(propertiesBeforeAlter.containsKey(StreamingJobProperties.MAX_INTERVAL_SECOND_PROPERTY));
+        Assert.assertEquals("20", job.getProperties().get(StreamingJobProperties.MAX_INTERVAL_SECOND_PROPERTY));
+        Assert.assertEquals("updated-state", job.getOffsetProviderPersist());
+        Assert.assertEquals(1, job.journalCount);
+    }
+
+    @Test
+    public void testPrepareRejectsOffsetChangeBeforeResources() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        job.setJobStatus(JobStatus.PAUSED);
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.POSTGRES);
+        Deencapsulation.setField(job, "sourceProperties", ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained"));
+        Deencapsulation.setField(job, "syncTables", ImmutableList.of("retained"));
+        AlterJobCommand command = new AlterJobCommand("test_job",
+                ImmutableMap.of(StreamingJobProperties.OFFSET_PROPERTY, "{\"lsn\":\"100\"}"), null,
+                "postgres", null, ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added"), ImmutableMap.of());
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class);
+                MockedStatic<PostgresResourceValidator> publications =
+                        Mockito.mockStatic(PostgresResourceValidator.class)) {
+            AnalysisException error = Assert.assertThrows(AnalysisException.class,
+                    () -> job.prepareIncludeTables(command));
+            Assert.assertEquals("Cannot alter include_tables and offset together", error.getDetailMessage());
+            utilities.verifyNoInteractions();
+            publications.verifyNoInteractions();
+            Assert.assertEquals(ImmutableList.of("retained"), job.getSyncTables());
+            Assert.assertEquals(0, job.journalCount);
+        }
+    }
+
+    @Test
+    public void testPrepareChecksComputeGroupBeforeResources() {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        job.setJobStatus(JobStatus.PAUSED);
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.MYSQL);
+        Deencapsulation.setField(job, "sourceProperties", ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained"));
+        Deencapsulation.setField(job, "syncTables", ImmutableList.of("retained"));
+        AlterJobCommand command = new AlterJobCommand("test_job",
+                ImmutableMap.of(StreamingJobProperties.COMPUTE_GROUP_PROPERTY, ""), null,
+                "mysql", null, ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added"), ImmutableMap.of());
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
+            AnalysisException error = Assert.assertThrows(AnalysisException.class,
+                    () -> job.prepareIncludeTables(command));
+            Assert.assertEquals("compute_group cannot be empty", error.getDetailMessage());
+            utilities.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testPrepareRejectsMissingIncrementalOffsetBeforeResources() {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        job.setJobStatus(JobStatus.PAUSED);
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.POSTGRES);
+        Deencapsulation.setField(job, "sourceProperties", ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained"));
+        Deencapsulation.setField(job, "syncTables", ImmutableList.of("retained"));
+        AlterJobCommand command = new AlterJobCommand("test_job", ImmutableMap.of(), null,
+                "postgres", null, ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added"), ImmutableMap.of());
+
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class);
+                MockedStatic<PostgresResourceValidator> publications =
+                        Mockito.mockStatic(PostgresResourceValidator.class)) {
+            JobException error = Assert.assertThrows(JobException.class, () -> job.prepareIncludeTables(command));
+            Assert.assertEquals("Cannot alter include_tables before an incremental offset is committed",
+                    error.getMessage());
+            utilities.verifyNoInteractions();
+            publications.verifyNoInteractions();
+            Assert.assertEquals(ImmutableList.of("retained"), job.getSyncTables());
+            Assert.assertEquals(0, job.journalCount);
+        }
+    }
+
+    @Test
+    public void testPrepareValidatesPersistedPendingTablesBeforeResources() throws Exception {
+        JdbcSourceOffsetProvider persisted = new JdbcSourceOffsetProvider();
+        persisted.updateOffset(new JdbcOffset(ImmutableList.of(new BinlogSplit(ImmutableMap.of("lsn", "100")))));
+        persisted.applyIncludeTablesChange(ImmutableList.of("retained", "added"), ImmutableList.of("added"));
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        job.setJobStatus(JobStatus.PAUSED);
+        job.setOffsetProviderPersist(persisted.getPersistInfo());
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.POSTGRES);
+        Deencapsulation.setField(job, "sourceProperties",
+                ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added"));
+        Deencapsulation.setField(job, "syncTables", ImmutableList.of("retained", "added"));
+        AlterJobCommand command = new AlterJobCommand("test_job", ImmutableMap.of(), null,
+                "postgres", null, ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained"), ImmutableMap.of());
+
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class);
+                MockedStatic<PostgresResourceValidator> publications =
+                        Mockito.mockStatic(PostgresResourceValidator.class)) {
+            JobException error = Assert.assertThrows(JobException.class, () -> job.prepareIncludeTables(command));
+            Assert.assertEquals("Cannot remove newly added tables until incremental synchronization resumes",
+                    error.getMessage());
+            utilities.verifyNoInteractions();
+            publications.verifyNoInteractions();
+            Assert.assertEquals(ImmutableList.of("retained", "added"), job.getSyncTables());
+            Assert.assertEquals(0, job.journalCount);
+        }
+    }
+
+    @Test
+    public void testAlterChecksPublicationBeforeChangingTableSet() throws Exception {
+        SourceOffsetProvider originalProvider = Mockito.mock(SourceOffsetProvider.class);
+        TestStreamingInsertJob job = Mockito.spy(newJob(originalProvider, 1017L));
+        job.setJobStatus(JobStatus.PAUSED);
+        Map<String, String> originalProperties = ImmutableMap.of(DataSourceConfigKeys.JDBC_URL,
+                "jdbc:postgresql://127.0.0.1:5432/source_db", DataSourceConfigKeys.INCLUDE_TABLES, "retained");
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.POSTGRES);
+        Deencapsulation.setField(job, "sourceProperties", originalProperties);
+        Deencapsulation.setField(job, "syncTables", Collections.singletonList("retained"));
+        job.setOffsetProviderPersist("original-state");
+        AlterJobCommand command = new AlterJobCommand("test_job", Collections.emptyMap(), null,
+                "postgres", null, Collections.singletonMap(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added"),
+                Collections.emptyMap());
+
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class);
+                MockedStatic<PostgresResourceValidator> publications =
+                        Mockito.mockStatic(PostgresResourceValidator.class)) {
+            publications.when(() -> PostgresResourceValidator.ensurePublicationCoversTables(
+                    Mockito.anyMap(), Mockito.eq("9001"), Mockito.eq(ImmutableList.of("retained", "added"))))
+                    .thenThrow(new JobException("publication test_pub is missing required tables: [public.added]"));
+            utilities.when(() -> StreamingJobUtils.convertCertFile(Mockito.anyLong(), Mockito.anyMap()))
+                    .thenAnswer(invocation -> new HashMap<>(invocation.<Map<String, String>>getArgument(1)));
+
+            JobException failure = Assert.assertThrows(JobException.class, () -> job.prepareIncludeTables(command));
+            Assert.assertTrue(failure.getMessage().contains("is missing required tables: [public.added]"));
+            Assert.assertSame(originalProvider, job.offsetProvider);
+            Assert.assertEquals(originalProperties, job.getSourceProperties());
+            Assert.assertEquals(Collections.singletonList("retained"), job.getSyncTables());
+            Assert.assertEquals("original-state", job.getOffsetProviderPersist());
+            Assert.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+            Assert.assertEquals(0, job.journalCount);
+        }
+    }
+
+    @Test
+    public void testAlterRejectsEmptyIncludeTablesWithoutMutation() {
+        for (String includeTables : ImmutableList.of("", " ", ",,")) {
+            TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+            job.setJobStatus(JobStatus.PAUSED);
+            Map<String, String> sourceProperties = ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained");
+            Deencapsulation.setField(job, "sourceProperties", sourceProperties);
+            AlterJobCommand command = new AlterJobCommand("test_job", Collections.emptyMap(), null,
+                    "mysql", null, ImmutableMap.of(DataSourceConfigKeys.INCLUDE_TABLES, includeTables),
+                    Collections.emptyMap());
+            AnalysisException error = Assert.assertThrows(AnalysisException.class, () -> job.alterJob(command));
+            Assert.assertEquals("include_tables cannot be empty", error.getDetailMessage());
+            Assert.assertEquals(sourceProperties, job.getSourceProperties());
+            Assert.assertEquals(0, job.journalCount);
+        }
+    }
 
     @Test
     public void testAlterValidatesServerIdAgainstMergedParallelismBeforeMutation() {
@@ -67,6 +314,18 @@ public class StreamingInsertJobOffsetPersistenceTest {
             original.put(DataSourceConfigKeys.SERVER_ID, "5400-5403");
             original.put(DataSourceConfigKeys.SNAPSHOT_PARALLELISM, "4");
             Deencapsulation.setField(job, "sourceProperties", original);
+            Deencapsulation.setField(job, "syncTables", ImmutableList.of("retained"));
+            Map<String, String> sourceChanges = new HashMap<>(update);
+            sourceChanges.put(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added");
+            AlterJobCommand prepareCommand = new AlterJobCommand("test_job", Collections.emptyMap(), null,
+                    "mysql", null, sourceChanges, Collections.singletonMap("replication_num", "3"));
+            try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
+                IllegalArgumentException preparationError = Assert.assertThrows(IllegalArgumentException.class,
+                        () -> job.prepareIncludeTables(prepareCommand));
+                Assert.assertTrue(preparationError.getMessage().contains("server_id range size"));
+                utilities.verifyNoInteractions();
+            }
+
             AlterJobCommand command = new AlterJobCommand("test_job", Collections.emptyMap(), null,
                     "mysql", null, update, Collections.singletonMap("replication_num", "3"));
 
@@ -119,24 +378,54 @@ public class StreamingInsertJobOffsetPersistenceTest {
     @Test
     public void testPausedTvfJobValidatesAlterOffsetAfterRestore() throws Exception {
         StreamingInsertJob job = new StreamingInsertJob();
+        Deencapsulation.setField(job, "properties", Collections.emptyMap());
         Deencapsulation.setField(job, "jobId", 9001L);
         job.setJobStatus(JobStatus.PAUSED);
         Deencapsulation.setField(job, "tvfType", CdcStreamTableValuedFunction.NAME);
-        HashMap<String, String> tvfProperties = new HashMap<>();
-        tvfProperties.put(DataSourceConfigKeys.TYPE, "postgres");
-        tvfProperties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://127.0.0.1:5432/source_db");
-        tvfProperties.put(DataSourceConfigKeys.TABLE, "source_table");
-        Deencapsulation.setField(job, "originTvfProps", tvfProperties);
+        Deencapsulation.setField(job, "createUser", UserIdentity.ROOT);
+        job.setExecuteSql("INSERT INTO internal.test_db.target_table SELECT * FROM cdc_stream("
+                + "\"type\"=\"postgres\", \"jdbc_url\"=\"jdbc:postgresql://127.0.0.1:5432/source_db\", "
+                + "\"table\"=\"source_table\")");
 
         job.gsonPostProcess();
         JdbcTvfSourceOffsetProvider provider = Deencapsulation.getField(job, "offsetProvider");
         Assert.assertNull(Deencapsulation.getField(provider, "sourceType"));
 
-        job.validateAlterOffset("{\"lsn\":\"300\"}");
+        ConnectContext previousContext = ConnectContext.get();
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            Mockito.when(env.getSqlCacheManager()).thenReturn(new NereidsSqlCacheManager());
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
+            Mockito.when(catalog.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
+            Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+            Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+            Mockito.when(catalogMgr.getCatalog(InternalCatalog.INTERNAL_CATALOG_NAME)).thenReturn(catalog);
+            envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
+            ConnectContext caller = new ConnectContext();
+            caller.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("alter_user", "%"));
+            caller.setAuthenticatedRoles(Collections.singleton("session_role"));
+            caller.setThreadLocalInfo();
 
-        Assert.assertEquals(JobStatus.PAUSED, job.getJobStatus());
-        Assert.assertThrows(AnalysisException.class,
-                () -> job.validateAlterOffset("{\"file\":\"mysql-bin.000001\",\"pos\":\"154\"}"));
+            // Restored jobs have no cached plan/TVF properties. Parsing must not replace the caller.
+            job.validateAlterOffset("{\"lsn\":\"300\"}");
+
+            Assert.assertSame(caller, ConnectContext.get());
+            Assert.assertEquals(Collections.singleton("session_role"),
+                    ConnectContext.get().getAuthenticatedRoles());
+            Assert.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+            Assert.assertThrows(AnalysisException.class,
+                    () -> job.validateAlterOffset("{\"file\":\"mysql-bin.000001\",\"pos\":\"154\"}"));
+
+            job.setExecuteSql("INSERT INTO");
+            Assert.assertThrows(ParseException.class, () -> job.initLogicalPlan(true));
+            Assert.assertSame(caller, ConnectContext.get());
+        } finally {
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test
@@ -461,6 +750,80 @@ public class StreamingInsertJobOffsetPersistenceTest {
         job.replayOnUpdated(replayJob);
 
         Assert.assertEquals(1234L, job.getStartTimeMs());
+    }
+
+    @Test
+    public void testTvfJobImageRestoresFirstBinlogAfterSnapshotCommit() throws Exception {
+        Map<String, String> source = new HashMap<>();
+        source.put(DataSourceConfigKeys.TYPE, "postgres");
+        source.put(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://127.0.0.1:5432/source_db");
+        source.put(DataSourceConfigKeys.SCHEMA, "public");
+        source.put(DataSourceConfigKeys.TABLE, "orders");
+        source.put(DataSourceConfigKeys.OFFSET, DataSourceConfigKeys.OFFSET_INITIAL);
+        for (boolean compact : new boolean[] {false, true}) {
+            StreamingInsertJob job = new StreamingInsertJob();
+            job.setJobId(9001L);
+            job.setJobStatus(JobStatus.RUNNING);
+            Deencapsulation.setField(job, "tvfType", CdcStreamTableValuedFunction.NAME);
+            Deencapsulation.setField(job, "syncTables", Collections.singletonList("orders"));
+            job.offsetProvider = new JdbcTvfSourceOffsetProvider();
+            job.offsetProvider.ensureInitialized(job.getJobId(), source);
+
+            String progress = compact ? "[{\"splitId\":\"public.orders:1\",\"lsn\":\"100\",\"_compact\":\"1\"}]"
+                    : "[{\"splitId\":\"public.orders:0\",\"lsn\":\"100\"},"
+                            + "{\"splitId\":\"public.orders:1\",\"lsn\":\"200\"}]";
+            TransactionState txn = Mockito.mock(TransactionState.class);
+            Mockito.when(txn.getTxnCommitAttachment()).thenReturn(new StreamingTaskTxnCommitAttachment(
+                    job.getJobId(), 1017L, 2L, 0L, 0L, 0L, 0L, progress));
+            job.replayOnCommitted(txn);
+
+            ByteArrayOutputStream image = new ByteArrayOutputStream();
+            job.write(new DataOutputStream(image));
+            StreamingInsertJob restored = (StreamingInsertJob) AbstractJob.readFields(
+                    new DataInputStream(new ByteArrayInputStream(image.toByteArray())));
+            Assert.assertEquals(job.getOffsetProviderPersist(), restored.getOffsetProviderPersist());
+            JdbcTvfSourceOffsetProvider provider = (JdbcTvfSourceOffsetProvider) restored.offsetProvider;
+            Assert.assertNull(provider.getCurrentOffset());
+            Deencapsulation.setField(restored, "originTvfProps", source);
+
+            SnapshotSplit first = new SnapshotSplit("public.orders:0", "public.orders",
+                    Collections.singletonList("id"), null, new Object[] {10}, null);
+            SnapshotSplit last = new SnapshotSplit("public.orders:1", "public.orders",
+                    Collections.singletonList("id"), new Object[] {10}, null, null);
+            try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+                utils.when(() -> StreamingJobUtils.restoreSplitsToJob(job.getJobId()))
+                        .thenReturn(Collections.singletonMap("orders", Arrays.asList(first, last)));
+                restored.replayOffsetProviderIfNeed();
+            }
+
+            JdbcOffset next = (JdbcOffset) provider.getNextOffset(null, source);
+            Assert.assertFalse(next.snapshotSplit());
+            BinlogSplit binlog = (BinlogSplit) next.getSplits().get(0);
+            List<SnapshotSplit> finished = binlog.getFinishedSplits();
+            Assert.assertNotNull(finished);
+            Assert.assertEquals(2, finished.size());
+            Assert.assertEquals("public.orders:0", finished.get(0).getSplitId());
+            Assert.assertArrayEquals(new Object[] {10}, finished.get(0).getSplitEnd());
+            Assert.assertEquals(Collections.singletonMap("lsn", "100"), finished.get(0).getHighWatermark());
+            Assert.assertEquals("public.orders:1", finished.get(1).getSplitId());
+            Assert.assertArrayEquals(new Object[] {10}, finished.get(1).getSplitStart());
+            Assert.assertEquals(Collections.singletonMap("lsn", compact ? "100" : "200"),
+                    finished.get(1).getHighWatermark());
+        }
+    }
+
+    @Test
+    public void testReplayUpdatedPreservesTablesWhenMissing() {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1015L);
+        Deencapsulation.setField(job, "syncTables", ImmutableList.of("retained", "added"));
+        TestStreamingInsertJob replayJob = newJob(new JdbcSourceOffsetProvider(), 1016L);
+
+        job.replayOnUpdated(replayJob);
+        Assert.assertEquals(ImmutableList.of("retained", "added"), job.getSyncTables());
+
+        Deencapsulation.setField(replayJob, "syncTables", ImmutableList.of("retained", "next"));
+        job.replayOnUpdated(replayJob);
+        Assert.assertEquals(ImmutableList.of("retained", "next"), job.getSyncTables());
     }
 
     @Test

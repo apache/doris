@@ -191,13 +191,16 @@ Status RowGroupReader::init(
     const size_t MAX_COLUMN_BUF_SIZE = config::parquet_column_max_buffer_mb << 20;
     size_t max_buf_size =
             std::min(MAX_COLUMN_BUF_SIZE, MAX_GROUP_BUF_SIZE / _read_table_columns.size());
+    const ParquetPageReadContext page_ctx(
+            !_bypass_shared_cache &&
+            (_state == nullptr || _state->query_options().enable_parquet_file_page_cache));
     for (const auto& read_table_col : _read_table_columns) {
         auto read_file_col = _table_info_node_ptr->children_file_column_name(read_table_col);
         auto* field = const_cast<FieldSchema*>(schema.get_column(read_file_col));
         std::unique_ptr<ParquetColumnReader> reader;
         RETURN_IF_ERROR(ParquetColumnReader::create(
                 _file_reader, field, _row_group_meta, _read_ranges, _ctz, _io_ctx, reader,
-                max_buf_size, col_offsets, _state, false, _column_ids, _filter_column_ids,
+                max_buf_size, col_offsets, page_ctx, false, _column_ids, _filter_column_ids,
                 _preserve_binary_uuid));
         if (reader == nullptr) {
             VLOG_DEBUG << "Init row group(" << _row_group_id << ") reader failed";

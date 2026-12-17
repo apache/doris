@@ -26,12 +26,8 @@
 #include "exprs/vexpr.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 
-namespace lucene {
-namespace analysis {
-class Analyzer;
-}
-} // namespace lucene
 namespace doris {
+class IndexExecContext;
 class RowDescriptor;
 class RuntimeState;
 class TExprNode;
@@ -66,12 +62,15 @@ public:
     FunctionBasePtr function() { return _function; }
 
 private:
+    Status _evaluate_absent_variant_path(IndexExecContext& index_context,
+                                         uint32_t segment_num_rows);
+
     FunctionBasePtr _function;
     std::string _expr_name;
     std::string _function_name;
 
     // Lifecycle management: holds ownership of the analyzer
-    std::shared_ptr<lucene::analysis::Analyzer> _analyzer;
+    segment_v2::inverted_index::TextAnalyzerPtr _analyzer;
     segment_v2::inverted_index::AnalyzerProviderPtr _analyzer_provider;
 
     // Runtime context: holds raw pointer to analyzer and necessary runtime info

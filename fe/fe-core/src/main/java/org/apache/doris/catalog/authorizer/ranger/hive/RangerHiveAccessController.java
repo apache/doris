@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -70,19 +71,24 @@ public class RangerHiveAccessController extends RangerAccessController {
 
     private RangerAccessRequestImpl createRequest(UserIdentity currentUser, HiveAccessType accessType) {
         RangerAccessRequestImpl request = createRequest(currentUser);
-        if (accessType == HiveAccessType.USE) {
-            request.setAccessType(RangerPolicyEngine.ANY_ACCESS);
-        } else {
-            request.setAccessType(accessType.name().toLowerCase());
-        }
+        request.setAccessType(toRangerAccessType(accessType));
         return request;
+    }
+
+    static String toRangerAccessType(HiveAccessType accessType) {
+        return accessType == HiveAccessType.USE
+                ? RangerPolicyEngine.ANY_ACCESS
+                : accessType.name().toLowerCase(Locale.ROOT);
     }
 
     @Override
     protected RangerAccessRequestImpl createRequest(UserIdentity currentUser) {
         RangerAccessRequestImpl request = new RangerAccessRequestImpl();
-        String user = currentUser.getQualifiedUser();
-        request.setUser(ClusterNamespace.getNameFromFullName(user));
+        String user = ClusterNamespace.getNameFromFullName(currentUser.getQualifiedUser());
+        request.setUser(user);
+        // Ranger's groups for the user, out of the user store this service's plugin downloads; a Hive
+        // service's policies are usually kept by group, and Doris has no groups of its own to send.
+        request.setUserGroups(groupsOf(user));
         Set<String> roles = Env.getCurrentEnv().getAuth().getRolesByUser(currentUser, false);
         request.setUserRoles(roles.stream().map(role -> ClusterNamespace.getNameFromFullName(role)).collect(
                 Collectors.toSet()));
@@ -92,6 +98,11 @@ public class RangerHiveAccessController extends RangerAccessController {
         request.setAccessTime(new Date());
 
         return request;
+    }
+
+    @Override
+    protected String getSelectAccessType() {
+        return toRangerAccessType(HiveAccessType.SELECT);
     }
 
     private void checkPrivileges(UserIdentity currentUser, HiveAccessType accessType,

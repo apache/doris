@@ -105,4 +105,39 @@ suite("regression_test_variant_mtmv"){
         CREATE MATERIALIZED VIEW tbl1_mv BUILD IMMEDIATE REFRESH AUTO ON MANUAL DISTRIBUTED BY RANDOM BUCKETS 10 PROPERTIES
 ('replication_num' = '1') AS SELECT * FROM tbl1;
     """
+
+    // a VARIANT the query computes is stored as a new column with the default subcolumn limit (2048),
+    // as CTAS does, and the query is still rewritten to the MV
+    sql "set debug_variant_max_subcolumns_count = 2048"
+    sql "set debug_variant_enable_doc_mode = false"
+    sql "set debug_variant_doc_materialization_min_rows = 0"
+    sql "set debug_variant_doc_hash_shard_count = 0"
+    sql "set debug_variant_max_sparse_column_statistics_size = 10000"
+    sql "set debug_variant_enable_nested_group = false"
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_parse_to_variant"""
+    sql """DROP TABLE IF EXISTS mv_parse_to_variant_src"""
+    sql """
+        CREATE TABLE mv_parse_to_variant_src (k int, s string) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ("replication_num" = "1");
+    """
+    sql """INSERT INTO mv_parse_to_variant_src VALUES (1, '{"a": 1, "b": "x"}'), (2, '{"a": 2, "b": "y"}')"""
+    // V1 needs the same VARIANT type at CREATE, at refresh and in the rewrite, and the refresh and rewrite
+    // sessions do not keep this session's debug_variant_* values (CI fuzzes them), so the CAST states its properties
+    def variantExpr = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant(s)"
+            : """CAST(s AS VARIANT<PROPERTIES("variant_max_subcolumns_count" = "2048", "variant_enable_doc_mode" = "false",
+                    "variant_sparse_hash_shard_count" = "1")>)"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_parse_to_variant BUILD IMMEDIATE REFRESH AUTO ON MANUAL
+        DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')
+        AS SELECT k, ${variantExpr} AS pv FROM mv_parse_to_variant_src;
+    """
+    def job_name_3 = getJobName(db, "mv_parse_to_variant")
+    waitingMTMVTaskFinished(job_name_3)
+    sql "set describe_extend_variant_column = true"
+    // DESC prints a V1 column in the format of the versions before the serialize type
+    quickTest(getFeConfig("enable_variant_v2").toBoolean() ? "desc_parse_to_variant_mv_v2" : "desc_parse_to_variant_mv_v1",
+            "desc mv_parse_to_variant")
+    def query_parse_to_variant = "SELECT k, ${variantExpr}, ${variantExpr}['a'] FROM mv_parse_to_variant_src"
+    mv_rewrite_success_without_check_chosen(query_parse_to_variant, "mv_parse_to_variant")
+    order_qt_select_parse_to_variant_mv query_parse_to_variant
 }

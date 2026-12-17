@@ -30,17 +30,21 @@ import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.common.util.FairTaskExecutor;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.FileQueryScanNode;
+import org.apache.doris.datasource.ScanTaskGroups;
 import org.apache.doris.datasource.SplitAssignment;
+import org.apache.doris.datasource.SplitProducer;
 import org.apache.doris.datasource.TableFormatType;
 import org.apache.doris.datasource.credentials.CredentialUtils;
 import org.apache.doris.datasource.credentials.VendedCredentialsFactory;
@@ -56,6 +60,7 @@ import org.apache.doris.datasource.iceberg.IcebergSysExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergTimestampUtils;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.datasource.iceberg.cache.IcebergManifestCacheLoader;
+import org.apache.doris.datasource.iceberg.cache.IcebergManifestLoader;
 import org.apache.doris.datasource.iceberg.cache.ManifestCacheValue;
 import org.apache.doris.datasource.iceberg.profile.IcebergMetricsReporter;
 import org.apache.doris.datasource.iceberg.source.IcebergDeleteFileFilter.EqualityDelete;
@@ -72,8 +77,11 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
+import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.cache.SqlCacheVersion;
+import org.apache.doris.qe.cache.SqlCacheVersionProvider;
 import org.apache.doris.spi.Split;
 import org.apache.doris.statistics.StatisticalType;
 import org.apache.doris.system.Backend;
@@ -99,6 +107,7 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.BatchScan;
+import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentScanTask;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
@@ -130,9 +139,13 @@ import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.InclusiveMetricsEvaluator;
 import org.apache.iceberg.expressions.ManifestEvaluator;
+import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
+import org.apache.iceberg.metrics.Counter;
+import org.apache.iceberg.metrics.ScanMetrics;
+import org.apache.iceberg.metrics.ScanMetricsUtil;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
@@ -164,16 +177,19 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public class IcebergScanNode extends FileQueryScanNode {
     private static final long MAX_RETAINED_SERIALIZED_TASK_BYTES = 16L * 1024 * 1024;
+    private static final int MAX_UNCACHED_MANIFEST_WINDOW_FILES = 30_000;
 
     public static final int MIN_DELETE_FILE_SUPPORT_VERSION = 2;
     static final int ICEBERG_SCAN_SEMANTICS_VERSION = 2;
@@ -226,6 +242,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     private long manifestCacheHits;
     private long manifestCacheMisses;
     private long manifestCacheFailures;
+    private boolean uniqueStatementScan;
     // The equality-delete preflight follows the real split path and hands its exact materialized
     // result to split dispatch instead of planning the same scan a second time.
     private List<FileScanTask> preplannedFileScanTasks;
@@ -1737,65 +1754,65 @@ public class IcebergScanNode extends FileQueryScanNode {
 
     public void doStartSplit() throws UserException {
         TableScan scan = createTableScan();
-        ExecutorService executor = Env.getCurrentEnv().getExtMetaCacheMgr().getScheduleExecutor();
+        Executor executor = getSplitTaskExecutor();
         Closeable generationLease = IcebergUtils.retainTableGenerationForAsyncPlanning(
                 source.getTargetTable(), frozenGenerationSource);
-        AsyncPlanningTask planningTask = new AsyncPlanningTask(executor, splitAssignment, generationLease, () -> {
-            AtomicReference<CloseableIterable<FileScanTask>> taskRef = new AtomicReference<>();
-            try {
-                preExecutionAuthenticator.execute(
-                        () -> {
-                            long startTime = System.currentTimeMillis();
-                            try {
-                                CloseableIterable<FileScanTask> fileScanTasks = planFileScanTask(scan);
-                                taskRef.set(fileScanTasks);
-                                CloseableIterator<FileScanTask> iterator = fileScanTasks.iterator();
-                                while (splitAssignment.needMoreSplit() && iterator.hasNext()) {
-                                    try {
-                                        splitAssignment.addToQueue(
-                                                Lists.newArrayList(createIcebergSplit(iterator.next())));
-                                    } catch (UserException e) {
-                                        throw new RuntimeException(e);
-                                    }
-                                }
-                            } finally {
-                                if (getSummaryProfile() != null) {
-                                    getSummaryProfile().addExternalTableGetFileScanTasksTime(
-                                            System.currentTimeMillis() - startTime);
-                                }
-                            }
-                        }
-                );
-                splitAssignment.finishSchedule();
-                recordManifestCacheProfile();
-            } catch (Exception e) {
-                Optional<NotSupportedException> opt = checkNotSupportedException(e);
-                if (opt.isPresent()) {
-                    splitAssignment.setException(new UserException(opt.get().getMessage(), opt.get()));
-                } else {
-                    splitAssignment.setException(new UserException(e.getMessage(), e));
-                }
-            } finally {
-                if (taskRef.get() != null) {
-                    try {
-                        taskRef.get().close();
-                    } catch (IOException e) {
-                        // ignore
+        long started = System.currentTimeMillis();
+        SplitProducer.BatchSource batches = new SplitProducer.BatchSource() {
+            private CloseableIterable<FileScanTask> tasks;
+            private CloseableIterator<FileScanTask> iterator;
+
+            @Override
+            public List<Split> getNextBatch() throws Exception {
+                return preExecutionAuthenticator.execute(() -> {
+                    if (tasks == null) {
+                        tasks = planFileScanTask(scan);
+                        iterator = tasks.iterator();
                     }
+                    List<Split> batch = SplitProducer.newBatch(splitAssignment.getSplitBatchSize());
+                    while (batch.size() < splitAssignment.getSplitBatchSize()
+                            && splitAssignment.needMoreSplit() && iterator.hasNext()) {
+                        batch.add(createIcebergSplit(iterator.next()));
+                    }
+                    return batch;
+                });
+            }
+
+            @Override
+            public void close() throws IOException {
+                try {
+                    if (tasks != null) {
+                        tasks.close();
+                    }
+                } finally {
+                    generationLease.close();
                 }
             }
-        });
-        splitAssignment.addCloseable(planningTask);
-        planningTask.submit();
+        };
+        new SplitProducer(splitAssignment, executor, batches, failure -> {
+            if (failure != null) {
+                Optional<NotSupportedException> unsupported = checkNotSupportedException(failure);
+                splitAssignment.setException(new UserException(
+                        unsupported.isPresent() ? unsupported.get().getMessage() : failure.getMessage(), failure));
+            } else {
+                splitAssignment.finishSchedule();
+            }
+            if (getSummaryProfile() != null) {
+                getSummaryProfile().addExternalTableGetFileScanTasksTime(System.currentTimeMillis() - started);
+            }
+            recordManifestCacheProfile();
+        }).start();
     }
 
     /** Owns the planner generation until the worker actually exits, including cancellation races. */
     @VisibleForTesting
     static final class AsyncPlanningTask implements Runnable, Closeable {
-        private final ExecutorService executor;
+        private final Executor executor;
         private final SplitAssignment splitAssignment;
         private final Closeable generationLease;
         private final Runnable planning;
+        private final Runnable termination;
+        private final Runnable admissionAvailable = this::submit;
         private final FutureTask<Void> submission;
         private boolean submitted;
         private boolean started;
@@ -1803,8 +1820,14 @@ public class IcebergScanNode extends FileQueryScanNode {
         private boolean finished;
         private Thread runner;
 
-        AsyncPlanningTask(ExecutorService executor, SplitAssignment splitAssignment,
+        AsyncPlanningTask(Executor executor, SplitAssignment splitAssignment,
                 Closeable generationLease, Runnable planning) {
+            this(executor, splitAssignment, generationLease, planning, () -> { });
+        }
+
+        AsyncPlanningTask(Executor executor, SplitAssignment splitAssignment,
+                Closeable generationLease, Runnable planning, Runnable termination) {
+            this.termination = termination;
             this.executor = Objects.requireNonNull(executor, "executor is null");
             this.splitAssignment = Objects.requireNonNull(splitAssignment, "splitAssignment is null");
             this.generationLease = Objects.requireNonNull(generationLease, "generationLease is null");
@@ -1820,7 +1843,12 @@ public class IcebergScanNode extends FileQueryScanNode {
                     }
                     submitted = true;
                 }
-                executor.execute(submission);
+                if (executor instanceof FairTaskExecutor.Group) {
+                    ((FairTaskExecutor.Group) executor).tryExecute(
+                            submission, failure -> close(), admissionAvailable);
+                } else {
+                    executor.execute(submission);
+                }
                 synchronized (this) {
                     if (finished && executor instanceof ThreadPoolExecutor) {
                         ((ThreadPoolExecutor) executor).remove(submission);
@@ -1889,12 +1917,17 @@ public class IcebergScanNode extends FileQueryScanNode {
                 finished = true;
                 runner = null;
             }
+            if (executor instanceof FairTaskExecutor.Group) {
+                ((FairTaskExecutor.Group) executor).removeSpaceListener(admissionAvailable);
+            }
             splitAssignment.removeCloseable(this);
             try {
                 generationLease.close();
             } catch (IOException e) {
                 splitAssignment.setException(
                         new UserException("Failed to release Iceberg planning generation", e));
+            } finally {
+                termination.run();
             }
         }
     }
@@ -2078,16 +2111,84 @@ public class IcebergScanNode extends FileQueryScanNode {
 
     @VisibleForTesting
     CloseableIterable<FileScanTask> planFileScanTaskWithoutReuse(TableScan scan) {
-        if (!IcebergUtils.isManifestCacheEnabled(source.getCatalog())) {
-            return splitFiles(scan);
+        if (IcebergUtils.isManifestCacheEnabled(source.getCatalog())) {
+            try {
+                return planFileScanTaskWithManifestCache(scan);
+            } catch (Exception e) {
+                if (isScanTaskLeaseClosed() || Thread.currentThread().isInterrupted()
+                        || (splitAssignment != null && splitAssignment.isStop())
+                        || e instanceof CancellationException) {
+                    throw new CancellationException("Iceberg scan planning was cancelled");
+                }
+                manifestCacheFailures++;
+                LOG.warn("Plan with manifest cache failed, fallback to original scan: " + e.getMessage(), e);
+                return splitFiles(scan);
+            }
         }
-        try {
-            return planFileScanTaskWithManifestCache(scan);
-        } catch (Exception e) {
-            manifestCacheFailures++;
-            LOG.warn("Plan with manifest cache failed, fallback to original scan: " + e.getMessage(), e);
-            return splitFiles(scan);
+        checkScanPlanningCancelled();
+        if (canPlanManifestsWithoutCache(scan)) {
+            targetSplitSize = sessionVariable.getFileSplitSize() > 0
+                    ? sessionVariable.getFileSplitSize() : sessionVariable.getMaxSplitSize();
+            Snapshot snapshot = scan.snapshot();
+            return splitFiles(
+                    DorisDataTableScan.planFilesWithLocalPlanner(scan, metrics -> {
+                        try {
+                            return streamFileScanTasks(scan, snapshot, false, metrics);
+                        } catch (IOException e) {
+                            throw new RuntimeException("Failed to plan Iceberg scan tasks", e);
+                        }
+                    }),
+                    targetSplitSize);
         }
+        return splitFiles(scan);
+    }
+
+    private void checkScanPlanningCancelled() {
+        if (isScanTaskLeaseClosed() || Thread.currentThread().isInterrupted()
+                || (splitAssignment != null && splitAssignment.isStop())) {
+            throw new CancellationException("Iceberg scan planning was cancelled");
+        }
+    }
+
+    private boolean canPlanManifestsWithoutCache(TableScan scan) {
+        if (!isBatchMode() || tableLevelPushDownCount) {
+            return false;
+        }
+        if (!DorisDataTableScan.supportsLocalManifestPlanning(scan)) {
+            return false;
+        }
+        if (!(source.getTargetTable() instanceof ExternalTable)) {
+            return false;
+        }
+        Snapshot snapshot = scan.snapshot();
+        return snapshot != null && canBufferManifestFiles(snapshot.dataManifests(scan.table().io()),
+                manifestReadConcurrency());
+    }
+
+    @VisibleForTesting
+    static boolean canBufferManifestFiles(List<ManifestFile> manifests, int window) {
+        // A single manifest already streams without ParallelIterable in the SDK. Preserve early delivery
+        // within large manifests too: our prefetcher drains each manifest, whereas SDK consumers can take
+        // the first file before its manifest finishes. Include deleted entries in the read-work bound:
+        // ManifestReader traverses them even though they are not retained in the live-file result.
+        if (manifests.size() <= 1) {
+            return false;
+        }
+        int filesPerManifest = MAX_UNCACHED_MANIFEST_WINDOW_FILES / Math.max(1, window);
+        for (ManifestFile manifest : manifests) {
+            Integer added = manifest.addedFilesCount();
+            Integer existing = manifest.existingFilesCount();
+            Integer deleted = manifest.deletedFilesCount();
+            if (added == null || existing == null || deleted == null
+                    || (long) added + existing + deleted > filesPerManifest) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int manifestReadConcurrency() {
+        return Math.max(1, Config.external_scan_metadata_threads);
     }
 
     private CloseableIterable<FileScanTask> splitFiles(TableScan scan) {
@@ -2118,8 +2219,25 @@ public class IcebergScanNode extends FileQueryScanNode {
         // Preserve per-task semantics: files with deletes or unsupported formats must retain the
         // legacy split size even when neighboring files can use coarse FE ranges.
         Iterable<FileScanTask> splitTasks = FluentIterable.from(tasks)
-                .transformAndConcat(task -> task.split(selectFeSplitSize(task, fallbackSize)));
+                .transformAndConcat(task -> splitFileTask(task, fallbackSize));
         return CloseableIterable.combine(splitTasks, tasks);
+    }
+
+    private Iterable<FileScanTask> splitFileTask(FileScanTask task, long fallbackSize) {
+        long coarseSize = selectFeSplitSize(task, 0);
+        if (coarseSize <= 0) {
+            return task.split(fallbackSize);
+        }
+        // The BE keeps one encrypted Parquet reader, so preserve SDK split offsets.
+        DataFile file = task.file();
+        if (task.start() == 0 && task.length() == file.fileSizeInBytes()
+                && task.length() <= coarseSize
+                && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
+            // Iceberg ignores the target size when a file has recorded split offsets.
+            // Keep the full range so the BE can coalesce adjacent physical granules.
+            return Collections.singletonList(task);
+        }
+        return task.split(coarseSize);
     }
 
     @VisibleForTesting
@@ -2186,12 +2304,31 @@ public class IcebergScanNode extends FileQueryScanNode {
         return getOrPlanSerializedIcebergTasks(cacheKey, planner);
     }
 
+    /**
+     * Count actual scans before finalization. A table can have several aliases or predicates,
+     * so repeated scans must still use the full cache key to decide whether tasks are shareable.
+     */
+    public static void prepareStatementScanTaskReuse(List<ScanNode> scanNodes) {
+        Map<Pair<Long, Long>, IcebergScanNode> firstScanByTable = new HashMap<>();
+        for (ScanNode node : scanNodes) {
+            if (node instanceof IcebergScanNode && ((IcebergScanNode) node).canReuseExternalScanTasks()) {
+                IcebergScanNode scan = (IcebergScanNode) node;
+                Pair<Long, Long> table = Pair.of(scan.source.getCatalog().getId(),
+                        scan.source.getTargetTable().getId());
+                IcebergScanNode first = firstScanByTable.putIfAbsent(table, scan);
+                scan.uniqueStatementScan = first == null;
+                if (first != null) {
+                    first.uniqueStatementScan = false;
+                }
+            }
+        }
+    }
+
     private <T> List<T> getOrPlanSerializedIcebergTasks(
             IcebergScanTaskCacheKey<IcebergSerializedScanTask<T>> cacheKey,
             Callable<List<T>> planner) throws Exception {
-        if (!canReuseExternalScanTasks()) {
-            // Reuse is off (or no statement cache): consume the native tasks directly, so an
-            // opt-out never pays the serialization cost of the cache path.
+        if (uniqueStatementScan || !canReuseExternalScanTasks()) {
+            // With one scan of this table, there is no other consumer of the serialized tasks.
             return planner.call();
         }
         try {
@@ -2387,16 +2524,21 @@ public class IcebergScanNode extends FileQueryScanNode {
     }
 
     private CloseableIterable<FileScanTask> planFileScanTaskWithManifestCache(TableScan scan) throws IOException {
-        if (sessionVariable.getFileSplitSize() > 0 || isBatchMode() || tableLevelPushDownCount) {
-            // These paths intentionally stream Iceberg tasks to keep FE memory bounded. The
-            // manifest-cache planner materializes its result, and retaining that list in the
-            // statement cache would defeat the streaming contract.
+        if (sessionVariable.getFileSplitSize() > 0) {
+            return splitFiles(scan);
+        }
+        boolean batchMode = isBatchMode();
+        if (tableLevelPushDownCount) {
             return splitFiles(scan);
         }
         // Get the snapshot from the scan; return empty if no snapshot exists
         Snapshot snapshot = scan.snapshot();
         if (snapshot == null) {
             return CloseableIterable.withNoopClose(Collections.emptyList());
+        }
+        if (batchMode) {
+            targetSplitSize = sessionVariable.getMaxSplitSize();
+            return splitFiles(streamFileScanTasksWithManifestCache(scan, snapshot), targetSplitSize);
         }
         List<FileScanTask> tasks;
         try {
@@ -2415,12 +2557,29 @@ public class IcebergScanNode extends FileQueryScanNode {
     @VisibleForTesting
     protected List<FileScanTask> loadFileScanTasksWithManifestCache(
             TableScan scan, Snapshot snapshot) throws IOException {
-        // Initialize manifest cache for efficient manifest file access
-        IcebergExternalMetaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().iceberg(source.getCatalog().getId());
+        try (CloseableIterable<FileScanTask> tasks = streamFileScanTasksWithManifestCache(scan, snapshot)) {
+            return Lists.newArrayList(tasks);
+        }
+    }
+
+    @VisibleForTesting
+    protected CloseableIterable<FileScanTask> streamFileScanTasksWithManifestCache(
+            TableScan scan, Snapshot snapshot) throws IOException {
+        return streamFileScanTasks(scan, snapshot, true, null);
+    }
+
+    private CloseableIterable<FileScanTask> streamFileScanTasks(
+            TableScan scan, Snapshot snapshot, boolean cacheEnabled, ScanMetrics scanMetrics) throws IOException {
+        checkScanPlanningCancelled();
         if (!(source.getTargetTable() instanceof ExternalTable)) {
             throw new RuntimeException("Iceberg scan target table is not an external table");
         }
-        ExternalTable targetExternalTable = (ExternalTable) source.getTargetTable();
+        List<ManifestFile> dataManifestList = snapshot.dataManifests(icebergTable.io());
+        List<ManifestFile> deleteManifests = snapshot.deleteManifests(icebergTable.io());
+        if (scanMetrics != null) {
+            scanMetrics.totalDataManifests().increment(dataManifestList.size());
+            scanMetrics.totalDeleteManifests().increment(deleteManifests.size());
+        }
         Schema scanSchema = scan.schema();
         Set<Integer> unsafeNanosFields = IcebergTimestampUtils.unsafeNanosFields(icebergTable, scanSchema);
 
@@ -2445,36 +2604,60 @@ public class IcebergScanNode extends FileQueryScanNode {
         InclusiveMetricsEvaluator metricsEvaluator =
                 new InclusiveMetricsEvaluator(scanSchema, filterExpr, caseSensitive);
 
+        Function<ManifestFile, IcebergManifestLoader.ReadFilter> filters = manifest -> {
+            PartitionSpec spec = specsById.get(manifest.partitionSpecId());
+            // Evaluators and the lazy type adapter belong to one loading worker, never to a shared cache.
+            InclusiveMetricsEvaluator metrics = new InclusiveMetricsEvaluator(scanSchema, filterExpr, caseSensitive);
+            ResidualEvaluator residual = ResidualEvaluator.of(spec, filterExpr, caseSensitive);
+            Predicate<ContentFile<?>> predicate = file -> matchesFileFilter(file, metrics, residual);
+            return new IcebergManifestLoader.ReadFilter(spec, predicate, () -> {
+                if (scanMetrics != null) {
+                    if (manifest.content() == ManifestContent.DATA) {
+                        scanMetrics.skippedDataFiles().increment();
+                    } else {
+                        scanMetrics.skippedDeleteFiles().increment();
+                    }
+                }
+            });
+        };
+
         // ========== Phase 1: Load delete files from delete manifests ==========
         List<DeleteFile> deleteFiles = new ArrayList<>();
-        List<ManifestFile> deleteManifests = snapshot.deleteManifests(icebergTable.io());
-        for (ManifestFile manifest : deleteManifests) {
-            // Skip non-delete manifests
-            if (manifest.content() != ManifestContent.DELETES) {
-                continue;
+        Set<Integer> equalityFields = new HashSet<>();
+        if (!deleteManifests.isEmpty()) {
+            Function<ManifestFile, ManifestCacheValue> deleteLoader = cacheEnabled ? null
+                    : IcebergManifestLoader.uncachedLoader(
+                            icebergTable, null, filters, this::checkScanPlanningCancelled);
+            try (CloseableIterable<ManifestFile> matchingDeletes = getMatchingManifest(
+                    deleteManifests, specsById, filterExpr, this::checkScanPlanningCancelled, scanMetrics, true);
+                    NativeManifestPrefetcher prefetch = prefetchManifests(
+                            matchingDeletes, cacheEnabled, true, deleteLoader)) {
+                for (NativeManifestPrefetcher.Result result : prefetch) {
+                    checkScanPlanningCancelled();
+                    int specId = result.manifest.partitionSpecId();
+                    ResidualEvaluator residual = residualEvaluators.get(specId);
+                    // Manifest summaries only reject whole manifests. Match the SDK's per-file row and
+                    // partition pruning before indexing, after type adaptation, without changing cached values.
+                    for (DeleteFile file : result.value.forScan(specsById.get(specId)).getDeleteFiles()) {
+                        checkScanPlanningCancelled();
+                        if (!cacheEnabled || matchesFileFilter(file, metricsEvaluator, residual)) {
+                            deleteFiles.add(cacheEnabled ? IcebergManifestLoader.copyDeleteForIndex(file) : file);
+                            if (!cacheEnabled && file.content() == FileContent.EQUALITY_DELETES) {
+                                equalityFields.addAll(file.equalityFieldIds());
+                            }
+                        } else if (scanMetrics != null) {
+                            scanMetrics.skippedDeleteFiles().increment();
+                        }
+                    }
+                }
             }
-            // Get the partition spec for this manifest
-            PartitionSpec spec = specsById.get(manifest.partitionSpecId());
-            if (spec == null) {
-                continue;
-            }
-            // Create manifest evaluator for partition-level pruning
-            ManifestEvaluator evaluator =
-                    ManifestEvaluator.forPartitionFilter(filterExpr, spec, caseSensitive);
-            // Skip manifest if it doesn't match the filter expression (partition pruning)
-            if (!evaluator.eval(manifest)) {
-                continue;
-            }
-            // Load delete files from cache (or from storage if not cached)
-            ManifestCacheValue value = IcebergManifestCacheLoader.loadDeleteFilesWithCache(cache,
-                    targetExternalTable, manifest, icebergTable, runtimeContext, this::recordManifestCacheAccess);
-            deleteFiles.addAll(value.getDeleteFiles());
         }
 
         // Build delete file index for efficient lookup of deletes applicable to each data file
         DeleteFileIndex.Builder deleteIndexBuilder = DeleteFileIndex.builderFor(deleteFiles)
                 .specsById(specsById)
-                .caseSensitive(caseSensitive);
+                .caseSensitive(caseSensitive)
+                .scanMetrics(scanMetrics == null ? ScanMetrics.noop() : scanMetrics);
         // Equality deletes may reference fields dropped from the current schema, so resolve their
         // field IDs against every historical schema. Other scans skip indexing the schema history.
         if (deleteFiles.stream().anyMatch(file -> file.content() == FileContent.EQUALITY_DELETES)) {
@@ -2482,57 +2665,171 @@ public class IcebergScanNode extends FileQueryScanNode {
         }
         DeleteFileIndex deleteIndex = deleteIndexBuilder.build();
 
-        // ========== Phase 2: Load data files and create scan tasks ==========
-        List<FileScanTask> tasks = new ArrayList<>();
-        try (CloseableIterable<ManifestFile> dataManifests =
-                     IcebergUtils.getMatchingManifest(snapshot.dataManifests(icebergTable.io()),
-                             specsById, filterExpr)) {
-            for (ManifestFile manifest : dataManifests) {
-                // Skip non-data manifests
-                if (manifest.content() != ManifestContent.DATA) {
-                    continue;
-                }
-                // Get the partition spec for this manifest
-                PartitionSpec spec = specsById.get(manifest.partitionSpecId());
-                if (spec == null) {
-                    continue;
-                }
-                // Get the residual evaluator for this partition spec
-                ResidualEvaluator residualEvaluator = residualEvaluators.get(manifest.partitionSpecId());
-                if (residualEvaluator == null) {
-                    continue;
-                }
+        // Read statistics for predicates, retain requested/equality-key statistics in the window, then
+        // discard internal equality-key maps only after delete association. Shared cached values stay complete.
+        Set<Integer> requiredStats = deleteIndex.hasEqualityDeletes() ? equalityFields : Collections.emptySet();
+        boolean hasPredicate = filterExpr != Expressions.alwaysTrue();
+        DorisDataTableScan.DataFileProjection dataProjection = cacheEnabled ? null
+                : DorisDataTableScan.dataFileProjection(scan, requiredStats, hasPredicate);
+        Function<ManifestFile, ManifestCacheValue> dataLoader = cacheEnabled ? null
+                : IcebergManifestLoader.uncachedLoader(icebergTable, dataProjection.manifestColumns(), filters,
+                        dataProjection::copyForManifest, this::checkScanPlanningCancelled);
 
-                // Load data files from cache (or from storage if not cached)
-                ManifestCacheValue value = IcebergManifestCacheLoader.loadDataFilesWithCache(cache,
-                        targetExternalTable, manifest, icebergTable, runtimeContext, this::recordManifestCacheAccess);
+        // A batch scan retains only the current manifest view and the bounded prefetch window.
+        // Errors after delivery must fail the query; restarting a full SDK scan could duplicate rows.
+        checkScanPlanningCancelled();
+        CloseableIterable<ManifestFile> dataManifests = getMatchingManifest(
+                dataManifestList, specsById, filterExpr, this::checkScanPlanningCancelled, scanMetrics, false);
+        NativeManifestPrefetcher prefetch;
+        try {
+            prefetch = prefetchManifests(dataManifests, cacheEnabled, false, dataLoader);
+        } catch (RuntimeException | Error e) {
+            dataManifests.close();
+            throw e;
+        }
+        String schemaJson = SchemaParser.toJson(scanSchema);
+        Map<Integer, String> specJson = new HashMap<>();
+        specsById.forEach((id, spec) -> specJson.put(id, PartitionSpecParser.toJson(spec)));
+        Iterable<FileScanTask> tasks = () -> new com.google.common.collect.AbstractIterator<FileScanTask>() {
+            private final java.util.Iterator<NativeManifestPrefetcher.Result> manifests = prefetch.iterator();
+            private java.util.Iterator<org.apache.iceberg.DataFile> files = Collections.emptyIterator();
+            private PartitionSpec spec;
+            private ResidualEvaluator residual;
 
-                // Process each data file in the manifest
-                for (org.apache.iceberg.DataFile dataFile : value.getDataFiles()) {
-                    // Skip file if column statistics indicate no matching rows (metrics-based pruning)
-                    if (metricsEvaluator != null && !metricsEvaluator.eval(dataFile)) {
+            @Override
+            protected FileScanTask computeNext() {
+                while (true) {
+                    checkScanPlanningCancelled();
+                    while (files.hasNext()) {
+                        checkScanPlanningCancelled();
+                        org.apache.iceberg.DataFile file = files.next();
+                        if (cacheEnabled && !matchesFileFilter(file, metricsEvaluator, residual)) {
+                            if (scanMetrics != null) {
+                                scanMetrics.skippedDataFiles().increment();
+                            }
+                            continue;
+                        }
+                        DeleteFile[] deletes = deleteIndex.forDataFile(file.dataSequenceNumber(), file);
+                        DataFile taskFile = dataProjection == null ? file : dataProjection.forTask(file);
+                        if (scanMetrics != null) {
+                            ScanMetricsUtil.fileTask(scanMetrics, taskFile, deletes);
+                        }
+                        return new BaseFileScanTask(taskFile, deletes, schemaJson, specJson.get(spec.specId()),
+                                residual);
+                    }
+                    if (!manifests.hasNext()) {
+                        return endOfData();
+                    }
+                    NativeManifestPrefetcher.Result result = manifests.next();
+                    if (result.manifest.content() != ManifestContent.DATA) {
                         continue;
                     }
-                    // Skip file if partition values don't match the residual filter
-                    if (residualEvaluator.residualFor(dataFile.partition()).equals(Expressions.alwaysFalse())) {
+                    spec = specsById.get(result.manifest.partitionSpecId());
+                    if (spec == null) {
                         continue;
                     }
-                    // Find all delete files that apply to this data file based on sequence number
-                    List<DeleteFile> deletes = Arrays.asList(
-                            deleteIndex.forDataFile(dataFile.dataSequenceNumber(), dataFile));
-
-                    // Create a FileScanTask containing the data file, associated deletes, and metadata
-                    tasks.add(new BaseFileScanTask(
-                            dataFile,
-                            deletes.toArray(new DeleteFile[0]),
-                            SchemaParser.toJson(scanSchema),
-                            PartitionSpecParser.toJson(spec),
-                            residualEvaluator));
+                    residual = residualEvaluators.get(spec.specId());
+                    files = result.value.forScan(spec).getDataFiles().iterator();
                 }
             }
-        }
+        };
+        return CloseableIterable.combine(tasks, () -> {
+            try {
+                prefetch.close();
+            } finally {
+                dataManifests.close();
+            }
+        });
+    }
 
-        return tasks;
+    private static boolean matchesFileFilter(ContentFile<?> file, InclusiveMetricsEvaluator metrics,
+            ResidualEvaluator residual) {
+        return metrics.eval(file) && !residual.residualFor(file.partition()).equals(Expressions.alwaysFalse());
+    }
+
+    private static CloseableIterable<ManifestFile> getMatchingManifest(List<ManifestFile> manifests,
+            Map<Integer, PartitionSpec> specsById, Expression dataFilter, Runnable checkCancelled,
+            ScanMetrics scanMetrics, boolean deleteManifests) {
+        ManifestContent expectedContent = deleteManifests ? ManifestContent.DELETES : ManifestContent.DATA;
+        Map<Integer, ManifestEvaluator> evalCache = new HashMap<>();
+        Counter skipped = scanMetrics == null ? null
+                : deleteManifests ? scanMetrics.skippedDeleteManifests() : scanMetrics.skippedDataManifests();
+        CloseableIterable<ManifestFile> matching = CloseableIterable.filter(
+                CloseableIterable.withNoopClose(manifests),
+                manifest -> {
+                    checkCancelled.run();
+                    if (manifest.content() != expectedContent) {
+                        return false;
+                    }
+                    PartitionSpec spec = specsById.get(manifest.partitionSpecId());
+                    if (spec == null) {
+                        return false;
+                    }
+                    boolean matches = evalCache.computeIfAbsent(manifest.partitionSpecId(), specId ->
+                            ManifestEvaluator.forPartitionFilter(
+                                    Expressions.and(Expressions.alwaysTrue(),
+                                            Projections.inclusive(spec, true).project(dataFilter)),
+                                    spec, true)).eval(manifest);
+                    if (!matches && skipped != null) {
+                        skipped.increment();
+                    }
+                    return matches;
+                });
+        CloseableIterable<ManifestFile> live = CloseableIterable.filter(matching, manifest -> {
+            boolean hasLiveFiles = manifest.hasAddedFiles() || manifest.hasExistingFiles();
+            if (!hasLiveFiles && skipped != null) {
+                skipped.increment();
+            }
+            return hasLiveFiles;
+        });
+        return scanMetrics == null ? live : CloseableIterable.count(deleteManifests
+                ? scanMetrics.scannedDeleteManifests() : scanMetrics.scannedDataManifests(), live);
+    }
+
+    private NativeManifestPrefetcher prefetchManifests(Iterable<ManifestFile> manifests, boolean cacheEnabled,
+            boolean deletes, Function<ManifestFile, ManifestCacheValue> uncachedLoader) {
+        Executor metadata = getManifestReadExecutor();
+        SplitAssignment assignment = splitAssignment == null
+                ? new SplitAssignment(backendPolicy, this, this::splitToScanRange,
+                        Collections.emptyMap(), Collections.emptyList(), true) : splitAssignment;
+        if (splitAssignment == null && metadata instanceof FairTaskExecutor.Group) {
+            ScanTaskGroups.Lease lease = getScanTaskLease();
+            if (lease != null) {
+                lease.onClose(assignment::stop);
+            }
+        }
+        ExternalTable target = (ExternalTable) source.getTargetTable();
+        IcebergExternalMetaCache cache = cacheEnabled
+                ? Env.getCurrentEnv().getExtMetaCacheMgr().iceberg(source.getCatalog().getId()) : null;
+        return new NativeManifestPrefetcher(manifests, metadata, assignment,
+                metadata instanceof FairTaskExecutor.Group && getScanTaskLease() == null,
+                manifestReadConcurrency(),
+                () -> IcebergUtils.retainTableGenerationForAsyncPlanning(target, frozenGenerationSource),
+                manifest -> {
+                    try {
+                        if (!cacheEnabled) {
+                            return preExecutionAuthenticator.execute(() -> uncachedLoader.apply(manifest));
+                        }
+                        return preExecutionAuthenticator.execute(() -> deletes
+                                ? IcebergManifestCacheLoader.loadDeleteFilesWithCache(cache, target, manifest,
+                                        icebergTable, runtimeContext, this::recordManifestCacheAccess)
+                                : IcebergManifestCacheLoader.loadDataFilesWithCache(cache, target, manifest,
+                                        icebergTable, runtimeContext, this::recordManifestCacheAccess));
+                    } catch (Exception e) {
+                        if (e instanceof CancellationException) {
+                            throw (CancellationException) e;
+                        }
+                        throw new RuntimeException(e);
+                    }
+                });
+    }
+
+    protected Executor getManifestReadExecutor() {
+        ScanTaskGroups.Lease lease = getScanTaskLease();
+        return lease == null
+                ? Env.getCurrentEnv().getExtMetaCacheMgr().getScanTaskExecutor(true)
+                        .newGroup(Config.external_scan_task_queue_capacity)
+                : lease.group(true);
     }
 
     /**
@@ -3038,7 +3335,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         if (prepareTableLevelSnapshotCount()) {
             return false;
         }
-        if (!sessionVariable.getEnableExternalTableBatchMode()) {
+        if (!isBatchModeEnabled()) {
             isBatchMode = false;
             return false;
         }
@@ -3187,7 +3484,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         return getOrderedPathPartitionKeys();
     }
 
-    private void recordManifestCacheAccess(boolean cacheHit) {
+    private synchronized void recordManifestCacheAccess(boolean cacheHit) {
         if (cacheHit) {
             manifestCacheHits++;
         } else {
@@ -3209,6 +3506,13 @@ public class IcebergScanNode extends FileQueryScanNode {
         summaryProfile.getExecutionSummary().addInfoString("Manifest Cache",
                 String.format("hits=%d, misses=%d, failures=%d",
                         manifestCacheHits, manifestCacheMisses, manifestCacheFailures));
+    }
+
+    public Optional<SqlCacheVersion> getSqlCacheVersion() {
+        TableIf table = getTargetTable();
+        return table instanceof SqlCacheVersionProvider
+                ? ((SqlCacheVersionProvider) table)
+                        .getSqlCacheVersion(getPinnedRelationSnapshot()) : Optional.empty();
     }
 
     @Override

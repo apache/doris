@@ -400,6 +400,12 @@ public abstract class DataType {
             case "variant":
                 dataType = VariantType.INSTANCE;
                 break;
+            case "file":
+                if (types.size() != 1) {
+                    throw new AnalysisException("FILE does not accept type parameters");
+                }
+                dataType = FileType.INSTANCE;
+                break;
             case "varbinary":
                 // Keep declared byte limits in table schemas and nested binary leaves.
                 if (types.size() == 1 || (types.size() == 2 && types.get(1).equals("*"))) {
@@ -435,6 +441,7 @@ public abstract class DataType {
     @Developing // should support map, struct
     public static DataType fromCatalogType(Type type) {
         switch (type.getPrimitiveType()) {
+            case FILE: return FileType.INSTANCE;
             case BOOLEAN: return BooleanType.INSTANCE;
             case TINYINT: return TinyIntType.INSTANCE;
             case SMALLINT: return SmallIntType.INSTANCE;
@@ -518,7 +525,8 @@ public abstract class DataType {
                         ((org.apache.doris.catalog.VariantType) type).getvariantDocMaterializationMinRows(),
                         ((org.apache.doris.catalog.VariantType) type).getVariantDocShardCount(),
                         ((org.apache.doris.catalog.VariantType) type).getEnableNestedGroup(),
-                        ((org.apache.doris.catalog.VariantType) type).isComputeV2());
+                        ((org.apache.doris.catalog.VariantType) type).isComputeV2(),
+                        ((org.apache.doris.catalog.VariantType) type).getVariantSerializeType());
             }
             return VariantType.INSTANCE;
         } else {
@@ -758,6 +766,43 @@ public abstract class DataType {
         return this instanceof VariantType;
     }
 
+    /** Inspect logical types, including unresolved signature placeholders, for a FILE leaf. */
+    public boolean typeContainsFile() {
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().typeContainsFile();
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().typeContainsFile()
+                    || ((MapType) this).getValueType().typeContainsFile();
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream().anyMatch(field -> field.getDataType().typeContainsFile());
+        } else if (this instanceof AggStateType) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(DataType::typeContainsFile);
+        }
+        return isFileType();
+    }
+
+    public boolean isFileType() {
+        return this instanceof FileType;
+    }
+
+    /** Key capabilities required by ordering, grouping, or deduplication operations. */
+    public enum KeyUse {
+        ORDERING,
+        GROUP_EQUALITY
+    }
+
+    /** Whether expressions of this bound type can participate in keys requiring {@code keyUse}. */
+    public boolean allowsKeyUse(KeyUse keyUse) {
+        return true;
+    }
+
+    /** Reject this bound type when {@code operation} requires an unsupported key capability. */
+    public void checkKeyUse(KeyUse keyUse, String operation) {
+        if (!allowsKeyUse(keyUse)) {
+            throw new AnalysisException(operation + " does not support type " + toSql());
+        }
+    }
+
     public boolean isStructType() {
         return this instanceof StructType;
     }
@@ -949,7 +994,12 @@ public abstract class DataType {
             if (catalogType.isMapType()) {
                 org.apache.doris.catalog.MapType mt =
                         (org.apache.doris.catalog.MapType) catalogType;
-                validateNestedType(catalogType, mt.getKeyType());
+                Type mapKeyType = mt.getKeyType();
+                if (mapKeyType.isComplexType()) {
+                    throw new AnalysisException(
+                            "MAP key type must be a primitive type but get " + mapKeyType.toSql());
+                }
+                validateNestedType(catalogType, mapKeyType);
                 validateNestedType(catalogType, mt.getValueType());
             }
             if (catalogType.isStructType()) {

@@ -46,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -57,6 +58,8 @@ import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.ReplayCommand;
 import org.apache.doris.nereids.trees.plans.commands.UpdateCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeIntoCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
@@ -73,8 +76,10 @@ import org.apache.doris.nereids.types.DecimalV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -1521,6 +1526,242 @@ public class NereidsParserTest extends ParserTestBase {
         Assertions.assertTrue(variantType.getEnableNestedGroup());
     }
 
+    private static void withVariantV2(boolean variantV2, Runnable test) {
+        boolean previousVariantV2 = Config.enable_variant_v2;
+        try {
+            Config.enable_variant_v2 = variantV2;
+            test.run();
+        } finally {
+            Config.enable_variant_v2 = previousVariantV2;
+        }
+    }
+
+    @Test
+    public void testVariantPropertyCombinations() {
+        withVariantV2(true, this::checkV2VariantPropertyCombinations);
+    }
+
+    @Test
+    public void testV1VariantPropertyCombinations() {
+        // A V1 column keeps the rules of the versions before the serialize type: the doc mode properties and the
+        // sparse column properties are not set together, whichever value of doc mode.
+        withVariantV2(false, () -> {
+            NereidsParser parser = new NereidsParser();
+            List<String> allowed = new ArrayList<>();
+            for (String template : new String[] {"", "'t':INT, "}) {
+                String head = "variant<" + template + "PROPERTIES(";
+                for (int count : new int[] {0, 3, 100}) {
+                    for (int shards : new int[] {0, 2}) {
+                        allowed.add(head + "\"variant_max_subcolumns_count\" = \"" + count
+                                + "\", \"variant_sparse_hash_shard_count\" = \"" + shards
+                                + "\", \"variant_enable_typed_paths_to_sparse\" = \"true\""
+                                + ", \"variant_max_sparse_column_statistics_size\" = \"100\")>");
+                    }
+                }
+                for (int minRows : new int[] {0, 100}) {
+                    for (int shards : new int[] {0, 2}) {
+                        allowed.add(head + "\"variant_enable_doc_mode\" = \"true\", "
+                                + "\"variant_doc_materialization_min_rows\" = \"" + minRows
+                                + "\", \"variant_doc_hash_shard_count\" = \"" + shards + "\")>");
+                    }
+                }
+                allowed.add(head + "\"variant_enable_doc_mode\" = \"false\", "
+                        + "\"variant_max_subcolumns_count\" = \"0\")>");
+                allowed.add(head + "\"variant_enable_nested_group\" = \"true\", "
+                        + "\"variant_max_subcolumns_count\" = \"0\")>");
+            }
+            for (String type : allowed) {
+                Assertions.assertDoesNotThrow(() -> parser.parseDataType(type), type);
+            }
+            String doc = "\"variant_enable_doc_mode\" = \"true\", ";
+            String nonDoc = "\"variant_enable_doc_mode\" = \"false\", ";
+            String[] rejected = {
+                    "variant<PROPERTIES(" + doc + "\"variant_max_subcolumns_count\" = \"0\")>",
+                    "variant<PROPERTIES(" + doc + "\"variant_max_subcolumns_count\" = \"3\")>",
+                    "variant<PROPERTIES(" + doc + "\"variant_enable_typed_paths_to_sparse\" = \"false\")>",
+                    "variant<PROPERTIES(" + doc + "\"variant_max_sparse_column_statistics_size\" = \"100\")>",
+                    "variant<PROPERTIES(" + doc + "\"variant_sparse_hash_shard_count\" = \"2\")>",
+                    "variant<PROPERTIES(\"variant_doc_materialization_min_rows\" = \"0\")>",
+                    "variant<PROPERTIES(\"variant_max_subcolumns_count\" = \"0\", "
+                            + "\"variant_doc_materialization_min_rows\" = \"10\")>",
+                    "variant<PROPERTIES(\"variant_doc_hash_shard_count\" = \"2\")>",
+                    "variant<PROPERTIES(" + nonDoc + "\"variant_doc_hash_shard_count\" = \"2\")>",
+                    "variant<PROPERTIES(" + doc + "\"variant_enable_nested_group\" = \"true\")>",
+                    "variant<PROPERTIES(\"variant_sparse_hash_shard_count\" = \"2000\")>",
+                    "variant<PROPERTIES(\"variant_enable_typed_paths_to_sparse\" = \"invalid\")>"};
+            for (String type : rejected) {
+                Assertions.assertThrows(Exception.class, () -> parser.parseDataType(type), type);
+            }
+        });
+    }
+
+    private void checkV2VariantPropertyCombinations() {
+        // The combinations BE VariantCompactionSchemaMatrixTest covers parse; legacy variant_sparse_hash_shard_count
+        // and variant_enable_typed_paths_to_sparse are accepted and ignored. Conflicting combinations are rejected.
+        NereidsParser parser = new NereidsParser();
+        List<String> allowed = new ArrayList<>();
+        for (String template : new String[] {"", "'t':INT, "}) {
+            String head = "variant<" + template + "PROPERTIES(";
+            for (int count : new int[] {0, 3, 100}) {
+                for (int shards : new int[] {0, 2}) {
+                    for (int minRows : new int[] {0, 10, 100}) {
+                        allowed.add(head + "\"variant_max_subcolumns_count\" = \"" + count
+                                + "\", \"variant_doc_hash_shard_count\" = \"" + shards
+                                + "\", \"variant_doc_materialization_min_rows\" = \"" + minRows + "\")>");
+                    }
+                }
+            }
+            for (int count : new int[] {0, 3}) {
+                for (int minRows : new int[] {0, 100}) {
+                    for (int shards : new int[] {1, 2}) {
+                        allowed.add(head + "\"variant_enable_doc_mode\" = \"true\", "
+                                + "\"variant_max_subcolumns_count\" = \"" + count
+                                + "\", \"variant_doc_materialization_min_rows\" = \"" + minRows
+                                + "\", \"variant_doc_hash_shard_count\" = \"" + shards + "\")>");
+                    }
+                }
+            }
+            allowed.add(head + "\"variant_enable_nested_group\" = \"true\", "
+                    + "\"variant_max_subcolumns_count\" = \"0\")>");
+            // legacy properties of older versions are accepted and ignored, with and without doc mode
+            allowed.add(head + "\"variant_enable_doc_mode\" = \"true\", \"variant_sparse_hash_shard_count\" = \"8\")>");
+            allowed.add(head + "\"variant_sparse_hash_shard_count\" = \"8\")>");
+            allowed.add(head + "\"variant_enable_typed_paths_to_sparse\" = \"true\")>");
+            allowed.add(head + "\"variant_enable_typed_paths_to_sparse\" = \"false\")>");
+            allowed.add(head + "\"variant_enable_doc_mode\" = \"true\", \"variant_enable_typed_paths_to_sparse\" = \"false\")>");
+        }
+        for (String type : allowed) {
+            Assertions.assertDoesNotThrow(() -> parser.parseDataType(type), type);
+        }
+        NotSupportedException badTypedSparse = Assertions.assertThrows(NotSupportedException.class,
+                () -> parser.parseDataType(
+                        "variant<PROPERTIES(\"variant_enable_typed_paths_to_sparse\" = \"invalid\")>"));
+        Assertions.assertTrue(
+                badTypedSparse.getMessage().contains(
+                        "variant_enable_typed_paths_to_sparse must be `true` or `false`"),
+                badTypedSparse.getMessage());
+        String doc = "\"variant_enable_doc_mode\" = \"true\"";
+        String[] rejected = {
+                "variant<PROPERTIES(" + doc + ", \"variant_max_sparse_column_statistics_size\" = \"100\")>",
+                "variant<PROPERTIES(" + doc + ", \"variant_enable_nested_group\" = \"true\")>",
+                "variant<PROPERTIES(\"variant_enable_nested_group\" = \"true\", "
+                        + "\"variant_max_subcolumns_count\" = \"3\")>",
+                "variant<PROPERTIES(\"variant_sparse_hash_shard_count\" = \"2000\")>",
+                "variant<PROPERTIES(\"variant_subcolumn_extraction_min_rows\" = \"2\")>"};
+        for (String type : rejected) {
+            Assertions.assertThrows(Exception.class, () -> parser.parseDataType(type), type);
+        }
+    }
+
+    @Test
+    public void testVariantDocModeIsASeparateSwitch() {
+        withVariantV2(true, this::checkV2DocModeIsASeparateSwitch);
+    }
+
+    private void checkV2DocModeIsASeparateSwitch() {
+        // the property sets of the VARIANT tuning examples, with doc mode stated on or off
+        NereidsParser parser = new NereidsParser();
+        org.apache.doris.nereids.types.VariantType deferred = (org.apache.doris.nereids.types.VariantType)
+                parser.parseDataType("variant<PROPERTIES(\"variant_max_subcolumns_count\" = \"128\", "
+                        + "\"variant_doc_materialization_min_rows\" = \"1000\", "
+                        + "\"variant_enable_doc_mode\" = \"false\")>");
+        Assertions.assertEquals(128, deferred.getVariantMaxSubcolumnsCount());
+        Assertions.assertEquals(1000L, deferred.getvariantDocMaterializationMinRows());
+        Assertions.assertFalse(deferred.getEnableVariantDocMode());
+
+        org.apache.doris.nereids.types.VariantType documents = (org.apache.doris.nereids.types.VariantType)
+                parser.parseDataType("variant<PROPERTIES(\"variant_max_subcolumns_count\" = \"2\", "
+                        + "\"variant_doc_materialization_min_rows\" = \"0\", "
+                        + "\"variant_enable_doc_mode\" = \"true\")>");
+        Assertions.assertEquals(2, documents.getVariantMaxSubcolumnsCount());
+        Assertions.assertTrue(documents.getEnableVariantDocMode());
+        Assertions.assertEquals(
+                Config.enable_variant_v2 ? TVariantSerializeType.V2 : TVariantSerializeType.V1,
+                documents.getVariantSerializeType());
+        Assertions.assertTrue(documents.toSql().contains("\"variant_max_subcolumns_count\" = \"2\""),
+                documents.toSql());
+
+        // one shard count, stored in the field of the mode; the sparse shard count of older versions is ignored
+        for (boolean docMode : new boolean[] {true, false}) {
+            org.apache.doris.nereids.types.VariantType sharded = (org.apache.doris.nereids.types.VariantType)
+                    parser.parseDataType("variant<PROPERTIES(\"variant_enable_doc_mode\" = \"" + docMode
+                            + "\", \"variant_doc_hash_shard_count\" = \"4\", "
+                            + "\"variant_sparse_hash_shard_count\" = \"8\")>");
+            Assertions.assertEquals(docMode ? 0 : 4, sharded.getVariantSparseHashShardCount());
+            Assertions.assertEquals(docMode ? 4 : 0, sharded.getVariantDocShardCount());
+            Assertions.assertTrue(sharded.toSql().contains("\"variant_doc_hash_shard_count\" = \"4\""),
+                    sharded.toSql());
+            Assertions.assertFalse(sharded.toSql().contains("variant_sparse_hash_shard_count"), sharded.toSql());
+        }
+    }
+
+    @Test
+    public void testVariantDdlOfReleasedVersions() {
+        withVariantV2(true, () -> checkVariantDdlOfReleasedVersions(true));
+        withVariantV2(false, () -> checkVariantDdlOfReleasedVersions(false));
+    }
+
+    private void checkVariantDdlOfReleasedVersions(boolean variantV2) {
+        // What released versions print in SHOW CREATE TABLE. With doc mode it parses and keeps its shard count.
+        NereidsParser parser = new NereidsParser();
+        org.apache.doris.nereids.types.VariantType documents = (org.apache.doris.nereids.types.VariantType)
+                parser.parseDataType("variant<PROPERTIES (\"variant_enable_doc_mode\" = \"true\","
+                        + "\"variant_doc_materialization_min_rows\" = \"100\","
+                        + "\"variant_doc_hash_shard_count\" = \"64\")>");
+        Assertions.assertTrue(documents.getEnableVariantDocMode());
+        Assertions.assertEquals(100L, documents.getvariantDocMaterializationMinRows());
+        Assertions.assertEquals(64, documents.getVariantDocShardCount());
+        Assertions.assertTrue(documents.toSql().contains("\"variant_doc_hash_shard_count\" = \"64\""),
+                documents.toSql());
+        Assertions.assertTrue(documents.toSql().contains("\"variant_doc_materialization_min_rows\" = \"100\""),
+                documents.toSql());
+
+        // without doc mode older versions printed variant_enable_typed_paths_to_sparse and
+        // variant_sparse_hash_shard_count: a V2 column ignores both, a V1 column keeps the shard count and
+        // prints them again
+        org.apache.doris.nereids.types.VariantType legacy = (org.apache.doris.nereids.types.VariantType)
+                parser.parseDataType(
+                        "variant<PROPERTIES (\"variant_max_subcolumns_count\" = \"2048\","
+                                + "\"variant_enable_typed_paths_to_sparse\" = \"false\","
+                                + "\"variant_max_sparse_column_statistics_size\" = \"10000\","
+                                + "\"variant_sparse_hash_shard_count\" = \"4\")>");
+        Assertions.assertEquals(2048, legacy.getVariantMaxSubcolumnsCount());
+        Assertions.assertEquals(variantV2 ? 0 : 4, legacy.getVariantSparseHashShardCount());
+        Assertions.assertEquals(!variantV2, legacy.toSql().contains("variant_enable_typed_paths_to_sparse"),
+                legacy.toSql());
+        Assertions.assertEquals(!variantV2,
+                legacy.toSql().contains("\"variant_sparse_hash_shard_count\" = \"4\""), legacy.toSql());
+    }
+
+    @Test
+    public void testVariantSerializeTypeIsInternal() {
+        NereidsParser parser = new NereidsParser();
+        boolean previousVariantV2 = Config.enable_variant_v2;
+        try {
+            for (boolean variantV2 : new boolean[] {false, true}) {
+                Config.enable_variant_v2 = variantV2;
+                TVariantSerializeType expected = variantV2 ? TVariantSerializeType.V2 : TVariantSerializeType.V1;
+                List<ColumnDefinition> columns = ((CreateTableCommand) parser.parseSingle(
+                        "CREATE TABLE t_variant_st (k1 INT, v VARIANT) DISTRIBUTED BY HASH(k1) BUCKETS 1"))
+                        .getCreateTableInfo().getColumnDefinitions();
+                Assertions.assertEquals(expected, ((org.apache.doris.nereids.types.VariantType)
+                        columns.get(1).getType()).getVariantSerializeType());
+
+                AlterTableCommand alter = (AlterTableCommand) parser.parseSingle("ALTER TABLE t ADD COLUMN v VARIANT");
+                Assertions.assertEquals(expected, ((org.apache.doris.nereids.types.VariantType)
+                        ((AddColumnOp) alter.getNereidsOps().get(0)).getColumnDef().getType())
+                        .getVariantSerializeType());
+            }
+        } finally {
+            Config.enable_variant_v2 = previousVariantV2;
+        }
+
+        NotSupportedException exception = Assertions.assertThrowsExactly(NotSupportedException.class,
+                () -> parser.parseSingle("CREATE TABLE t_variant_st (k1 INT, v VARIANT<PROPERTIES("
+                        + "\"variant_serialize_type\" = \"v1\")>) DISTRIBUTED BY HASH(k1) BUCKETS 1"));
+        Assertions.assertTrue(exception.getMessage().contains("only support for"), exception.getMessage());
+    }
+
     @Test
     public void testCreateTableVariantNestedGroupPropertyConflictsWithDocMode() {
         NereidsParser parser = new NereidsParser();
@@ -1532,6 +1773,51 @@ public class NereidsParserTest extends ParserTestBase {
                 Assertions.assertThrowsExactly(NotSupportedException.class, () -> parser.parseSingle(sql));
         Assertions.assertTrue(exception.getMessage()
                 .contains("variant_enable_nested_group and variant_enable_doc_mode cannot both be true"));
+    }
+
+    @Test
+    public void testCreateTableVariantSessionDefaultsOnlyWithDebugPoints() {
+        SessionVariable sessionVariable = ConnectContext.get().getSessionVariable();
+        boolean originalEnableDebugPoints = Config.enable_debug_points;
+        boolean docMode = sessionVariable.defaultVariantEnableDocMode;
+        int count = sessionVariable.defaultVariantMaxSubcolumnsCount;
+        String sql = "CREATE TABLE t_variant (k1 INT, v VARIANT<'a':INT>, n VARIANT) DISTRIBUTED BY HASH(k1) BUCKETS 1";
+        try {
+            sessionVariable.defaultVariantEnableDocMode = false;
+            sessionVariable.defaultVariantMaxSubcolumnsCount = 7;
+            Config.enable_debug_points = false;
+            // Without debug points a VARIANT column takes the built-in values, whatever the session holds.
+            List<ColumnDefinition> columns = ((CreateTableCommand) new NereidsParser().parseSingle(sql))
+                    .getCreateTableInfo().getColumnDefinitions();
+            for (int i = 1; i < 3; i++) {
+                org.apache.doris.nereids.types.VariantType type =
+                        (org.apache.doris.nereids.types.VariantType) columns.get(i).getType();
+                Assertions.assertFalse(type.getEnableVariantDocMode());
+                Assertions.assertEquals(new SessionVariable().defaultVariantMaxSubcolumnsCount,
+                        type.getVariantMaxSubcolumnsCount());
+            }
+            sessionVariable.defaultVariantEnableDocMode = true;
+            columns = ((CreateTableCommand) new NereidsParser().parseSingle(sql))
+                    .getCreateTableInfo().getColumnDefinitions();
+            Assertions.assertFalse(((org.apache.doris.nereids.types.VariantType) columns.get(2).getType())
+                    .getEnableVariantDocMode());
+
+            // The tests run with debug points enabled and use the session variables.
+            Config.enable_debug_points = true;
+            columns = ((CreateTableCommand) new NereidsParser().parseSingle(sql))
+                    .getCreateTableInfo().getColumnDefinitions();
+            Assertions.assertTrue(((org.apache.doris.nereids.types.VariantType) columns.get(2).getType())
+                    .getEnableVariantDocMode());
+            sessionVariable.defaultVariantEnableDocMode = false;
+            columns = ((CreateTableCommand) new NereidsParser().parseSingle(sql))
+                    .getCreateTableInfo().getColumnDefinitions();
+            Assertions.assertEquals(7, ((org.apache.doris.nereids.types.VariantType) columns.get(2).getType())
+                    .getVariantMaxSubcolumnsCount());
+        } finally {
+            Config.enable_debug_points = originalEnableDebugPoints;
+            sessionVariable.defaultVariantEnableDocMode = docMode;
+            sessionVariable.defaultVariantMaxSubcolumnsCount = count;
+        }
     }
 
     @Test

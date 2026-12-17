@@ -510,6 +510,21 @@ update_submodule() {
     fi
 }
 
+if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_CLOUD} -eq 0 ]]; then
+    clean_gensrc
+    clean_be
+    clean_fe
+    exit 0
+fi
+
+if [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]]; then
+    MECAB_IPADIC_DIR="${DORIS_THIRDPARTY}/installed/share/mecab-ipadic-2.7.0-20250920"
+    if [[ ! -d "${MECAB_IPADIC_DIR}" ]]; then
+        echo "Staging mecab-ipadic (kuromoji dictionary source) into thirdparty ..."
+        bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" mecab_ipadic
+    fi
+fi
+
 if [[ -z "${GLIBC_COMPATIBILITY}" ]]; then
     if [[ "${TARGET_SYSTEM}" != 'Darwin' ]]; then
         GLIBC_COMPATIBILITY='ON'
@@ -725,6 +740,8 @@ modules=()
 if [[ "${BUILD_FE}" -eq 1 ]]; then
     modules+=("fe-common")
     modules+=("fe-core")
+    # Build the dependency bundle before the native connector provider is implemented.
+    modules+=("fe-connector/fe-connector-mongodb")
     for extra_module_path in "${FE_EXTRA_MODULE_PATHS[@]}"; do
         modules+=("${extra_module_path}")
     done
@@ -771,6 +788,7 @@ if [[ "${BUILD_BE}" -eq 1 ]]; then
     update_submodule "contrib/clucene" "clucene" "https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
     update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
     update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
+    update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
     if [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/version.h" ]]; then
         rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/version.h"
     fi
@@ -960,6 +978,24 @@ function build_fe_modules() {
     return 1
 }
 
+function stamp_fe_build_version() {
+    local version_java="${DORIS_HOME}/fe/fe-core/target/generated-sources/build/org/apache/doris/common/Version.java"
+    local version_classes="${DORIS_HOME}/fe/fe-core/target/build-version"
+    local common_jar
+
+    # A Maven cache hit can restore fe-core with another commit's Version.class.
+    # Stamp only the deployed jar so volatile build metadata does not invalidate the FE cache.
+    # Cached outputs can restore Version.java too, so regenerate after restoration.
+    rm -f "${version_java}"
+    bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
+    mkdir -p "${version_classes}"
+    # env.sh also accepts Java 17 from PATH with JAVA_HOME unset; use the same selection here.
+    "${JAVA_HOME:+${JAVA_HOME}/bin/}javac" --release 17 -encoding UTF-8 -d "${version_classes}" "${version_java}"
+    for common_jar in "$1"/doris-fe.jar; do
+        "${JAVA_HOME:+${JAVA_HOME}/bin/}jar" uf "${common_jar}" -C "${version_classes}" org/apache/doris/common/Version.class
+    done
+}
+
 # FE UI must be built before building FE
 if [[ "${BUILD_FE}" -eq 1 ]]; then
     if [[ "${BUILD_UI}" -eq 1 ]]; then
@@ -973,6 +1009,11 @@ if [[ "${FE_MODULES}" != '' ]]; then
     cd "${DORIS_HOME}/fe"
     if [[ "${CLEAN}" -eq 1 ]]; then
         clean_fe
+    fi
+    if [[ "${BUILD_FE}" -eq 1 ]]; then
+        # Consumers must compile against nonconstant fields before their bytecode is cached.
+        rm -f "${DORIS_HOME}/fe/fe-core/target/generated-sources/build/org/apache/doris/common/Version.java"
+        bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
     fi
     build_fe_modules
     cd "${DORIS_HOME}"
@@ -1014,6 +1055,8 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
         shopt -u nullglob
     done
 
+    stamp_fe_build_version "${DORIS_OUTPUT}/fe/lib"
+
     #cp -r -p "${DORIS_HOME}/docs/build/help-resource.zip" "${DORIS_OUTPUT}/fe/lib"/
 
     # Third-party filesystem JARs and the Lance JNI library are packaged by post-build.sh
@@ -1031,6 +1074,11 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     mkdir -p "${DORIS_OUTPUT}/fe/plugins/connectors/"
     mkdir -p "${DORIS_OUTPUT}/fe/plugins/hadoop_conf/"
     mkdir -p "${DORIS_OUTPUT}/fe/plugins/java_extensions/"
+
+    # Stage dependencies as an archive until a connector provider is available.
+    mkdir -p "${DORIS_OUTPUT}/fe/plugins/connector"
+    cp -p "${DORIS_HOME}/fe/fe-connector/fe-connector-mongodb/target/doris-fe-connector-mongodb.zip" \
+        "${DORIS_OUTPUT}/fe/plugins/connector/mongodb.zip"
 
     if [ "${TARGET_SYSTEM}" = "Darwin" ] || [ "${TARGET_SYSTEM}" = "Linux" ]; then
       mkdir -p "${DORIS_OUTPUT}/fe/arthas"

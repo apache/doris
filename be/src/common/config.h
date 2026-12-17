@@ -123,6 +123,10 @@ DECLARE_Int32(arrow_flight_sql_port);
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DECLARE_Bool(enable_arrow_input_validation);
 
+// Only permit creating low-compression quantile states after every reader has been upgraded.
+// Disabling creation does not make existing low-compression data readable by older binaries.
+DECLARE_Bool(enable_low_compression_quantile_state);
+
 // port for cdc client scan oltp cdc data
 DECLARE_Int32(cdc_client_port);
 
@@ -329,6 +333,20 @@ DECLARE_mInt32(report_task_interval_seconds);
 DECLARE_mInt32(report_disk_state_interval_seconds);
 // the interval time(seconds) for agent report olap table to FE
 DECLARE_mInt32(report_tablet_interval_seconds);
+// Per-list cap: a report carries at most 2 * report_active_tablet_max_num entries
+// (one top-N list for queries, one for loads).
+//
+// Sizing against fe cloud_active_partition_scheduling_topn: FE reserves only topn/2 for the
+// query bucket and backfills whatever the load bucket leaves free from the query list, so
+// one dimension can claim the whole budget. The worst case -- the cluster's entire hot set
+// on a single BE -- therefore wants this >= topn. The default is deliberately half of the
+// FE default instead: FE merges across backends, so it takes a one-BE hot set for the cap
+// to bind at all, and paying 2x the report size on every BE in every cluster to cover that
+// is not worth it. Raise it if you raise the FE value, or if a BE reports
+// report.active_tablet_truncated far above zero.
+DECLARE_mInt32(report_active_tablet_max_num);
+// Only tablets queried / loaded within this window are reported as active.
+DECLARE_mInt32(report_active_tablet_window_second);
 // the max download speed(KB/s)
 DECLARE_mInt32(max_download_speed_kbps);
 // download low speed limit(KB/s)
@@ -339,6 +357,9 @@ DECLARE_mInt32(download_low_speed_time);
 DECLARE_mBool(enable_batch_download);
 // whether to enable stream load forward endpoint for cloud group commit
 DECLARE_mBool(enable_group_commit_streamload_be_forward);
+DECLARE_mString(group_commit_stream_load_plan_mode);
+enum class GroupCommitPlanMode { ROUND_ROBIN, NON_MASTER_ROUND_ROBIN, MASTER };
+GroupCommitPlanMode get_group_commit_stream_load_plan_mode();
 // whether to check md5sum when download
 DECLARE_mBool(enable_download_md5sum_check);
 // download binlog meta timeout
@@ -691,6 +712,13 @@ DECLARE_Bool(enable_all_http_auth);
 // Number of webserver workers
 DECLARE_Int32(webserver_num_workers);
 
+// Async replies: stream load only now
+// reply wait timeout only happens if:
+// 1. Stream load fragment execution times out
+//    HTTP request freed → stream load canceled
+// 2. Client disconnects
+DECLARE_mInt32(async_reply_timeout_s);
+
 DECLARE_Bool(enable_single_replica_load);
 // Number of download workers for single replica load
 DECLARE_Int32(single_replica_load_download_num_workers);
@@ -1001,6 +1029,10 @@ DECLARE_String(thrift_server_type_of_fe);
 // disable zone map index when page row is too few
 DECLARE_mInt32(zone_map_row_num_threshold);
 
+// Maximum number of IN values checked exactly against a zone map. For larger sets, only the
+// IN-set min/max range is checked.
+DECLARE_mInt32(in_zonemap_point_check_threshold);
+
 // aws sdk log level
 //    Off = 0,
 //    Fatal = 1,
@@ -1308,6 +1340,14 @@ DECLARE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent);
 DECLARE_mInt32(file_cache_evict_in_advance_interval_ms);
 DECLARE_mInt64(file_cache_evict_in_advance_batch_bytes);
 DECLARE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold);
+// Max LRU entries one cache reservation examines while holding the cache lock, across all of its
+// eviction scans (the other queues by time and by size, its own queue, and the query's own queue
+// under enable_file_cache_query_limit); evict-in-advance passes are reservations too. When the
+// budget runs out before enough space is found, the reservation fails and the block is not
+// cached. A get_or_set over several blocks reserves, and gets a budget, per block. <= 0 means
+// unbounded. The startup async-load path is not bounded by it. Entries a scan skips because
+// they are in use are moved to the end of their queue, so later reservations get past them.
+DECLARE_mInt64(file_cache_evict_max_scan_entries);
 DECLARE_mBool(enable_read_cache_file_directly);
 DECLARE_Bool(file_cache_enable_evict_from_other_queue_by_size);
 // If true, evict the ttl cache using LRU when full.
@@ -1359,6 +1399,8 @@ DECLARE_mInt64(file_cache_background_lru_log_replay_interval_ms);
 DECLARE_mBool(enable_evaluate_shadow_queue_diff);
 
 DECLARE_mBool(file_cache_enable_only_warm_up_idx);
+
+DECLARE_mDouble(file_cache_io_adaptor_skip_read_factor);
 
 // async file cache write
 DECLARE_mBool(enable_async_file_cache_write);
@@ -1464,6 +1506,8 @@ DECLARE_mInt32(snii_spill_max_run_files_per_buffer);
 DECLARE_mInt64(snii_postings_workspace_bytes);
 // dict path for chinese analyzer
 DECLARE_String(inverted_index_dict_path);
+// The kuromoji (Japanese) analyzer
+DECLARE_mBool(enable_kuromoji_analyzer);
 DECLARE_Int32(inverted_index_read_buffer_size);
 // tree depth for bkd index
 DECLARE_Int32(max_depth_in_bkd_tree);
@@ -1598,6 +1642,10 @@ DECLARE_mBool(enable_mow_compaction_correctness_check_core);
 DECLARE_mBool(enable_mow_compaction_correctness_check_fail);
 // rowid conversion correctness check when compaction for mow table
 DECLARE_mBool(enable_rowid_conversion_correctness_check);
+// Enable compression for eligible compactions above the dense-memory threshold.
+DECLARE_mBool(enable_compressed_rowid_conversion);
+// Nonnegative byte threshold for physical input rows * 8; 0 compresses any nonempty mapping.
+DECLARE_mInt64(compressed_rowid_conversion_threshold_bytes);
 // missing rows correctness check when compaction for mow table
 DECLARE_mBool(enable_missing_rows_correctness_check);
 // When the number of missing versions is more than this value, do not directly
@@ -1723,19 +1771,51 @@ DECLARE_mDouble(high_disk_avail_level_diff_usages);
 // create tablet in partition random robin idx lru size, default 10000
 DECLARE_Int32(partition_disk_index_lru_size);
 DECLARE_String(spill_storage_root_path);
-// Spill storage limit specified as number of bytes
+// Spill storage limit of each local spill path, specified as number of bytes
 // ('<int>[bB]?'), megabytes ('<float>[mM]'), gigabytes ('<float>[gG]'),
 // or percentage of capaity ('<int>%').
 // Defaults to bytes if no unit is given.
 // Must larger than 0.
 // If specified as percentage, the final limit value is:
 //   disk_capacity_bytes * storage_flood_stage_usage_percent * spill_storage_limit
+// It does not apply to the object storage store of spill_storage_type=remote, which is bounded by
+// spill_storage_limit_bytes only.
 DECLARE_String(spill_storage_limit);
+// Upper bound, in bytes, of the spill data kept by each spill store: every local spill path
+// and the object storage store of spill_storage_type=remote are limited separately. For a local
+// path the effective limit is the smaller of this and spill_storage_limit, which always
+// applies. 0 means no byte limit (a local path is then bounded by spill_storage_limit only,
+// object storage is unbounded).
+DECLARE_mInt64(spill_storage_limit_bytes);
 DECLARE_mInt32(spill_gc_interval_ms);
 DECLARE_mInt32(spill_gc_work_time_ms);
 // Maximum size of each spill part file before rotation (bytes). Default 1GB.
 DECLARE_mInt64(spill_file_part_size_bytes);
 DECLARE_Int64(spill_in_paused_queue_timeout_ms);
+// Where spill data is written: "local" (spill_storage_root_path) or "remote" (the storage vault of a
+// cloud instance). Remote spill is cloud-mode only; the old "s3" value is rejected.
+DECLARE_String(spill_storage_type);
+// Remote spill settings use the spill_remote_* prefix; migrate any pre-release spill_s3_* keys.
+// Storage vault ID (not the vault name) used by spill when remote spill is enabled. When
+// empty, an instance without storage vaults uses its latest object storage and an instance
+// with storage vaults uses the S3 vault with the largest ID (the newest one), so that changing
+// the default vault does not move spill. Files already spilled stay on the vault they were
+// written to until they are deleted.
+DECLARE_String(spill_remote_storage_vault_id);
+// Back-pressure threshold for spill uploads to object storage: spill writers pause before
+// appending another serialized block to object storage while the S3 upload queue (shared with
+// every other S3 writer of this BE) holds at least this many bytes of buffers waiting for an
+// upload thread, every buffer counted as s3_write_buffer_size. It slows down a spill that
+// produces data faster than object storage takes it, but is not a hard memory limit: buffers
+// being uploaded by a thread and buffers still being filled by open writers are not counted,
+// the buffers of one block each concurrently appending writer may add after the check and the
+// final buffer of every part are queued without waiting for the check.
+DECLARE_mInt64(spill_remote_max_inflight_upload_bytes);
+// Upper bound of one object-storage read of spill data. Adjacent spilled blocks are coalesced
+// into one GET of at most this size (further capped by the query's spill_buffer_size_bytes);
+// a single block larger than it is still read whole. 0 reads the part footer exactly and
+// every block with its own GET.
+DECLARE_mInt64(spill_remote_read_coalesce_bytes);
 DECLARE_Int64(wait_cancel_release_memory_ms);
 
 DECLARE_mBool(check_segment_when_build_rowset_meta);
@@ -1814,6 +1894,9 @@ DECLARE_mInt32(thrift_client_open_num_tries);
 
 // Default HTTP scheme used by S3Client when the endpoint has no scheme.
 DECLARE_String(s3_client_http_scheme);
+
+// Allow the AWS SDK HTTP transport to automatically follow redirects for BE S3 clients.
+DECLARE_Bool(s3_client_follow_redirects);
 
 DECLARE_mBool(ignore_schema_change_check);
 
@@ -1970,16 +2053,19 @@ DECLARE_mInt64(max_csv_line_reader_output_buffer_size);
 
 // Maximum number of OpenMP threads available for concurrent index builds.
 // -1 means auto: use 80% of detected CPU cores.
+// Auto sizing shares the CPU count captured on first use with ann_index_build_threads_per_task.
 DECLARE_Int32(omp_threads_limit);
+// OpenMP threads per ANN train/add call, capped by the global budget above.
+// -1 means auto: 1 thread below 32 available CPU cores, otherwise 4 threads.
+// The CPU count is captured once on first use and reused until BE restart.
+DECLARE_Int32(ann_index_build_threads_per_task);
 // The capacity of segment partial column cache, used to cache column readers for each segment.
 DECLARE_mInt32(max_segment_partial_column_cache_size);
-// Cache for ANN index IVF on-disk list data.
-// Default "70%" means 70% of total physical memory.
-DECLARE_String(ann_index_ivf_list_cache_limit);
-// Stale sweep time for ANN index IVF list cache in seconds.
-DECLARE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec);
 // Minimum segment rows required to persist an ANN index.
 DECLARE_mInt64(ann_index_build_min_segment_rows);
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DECLARE_mInt32(ann_index_ivf_max_nlist);
+DECLARE_mBool(enable_ann_index_empty_array);
 
 DECLARE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction);
 DECLARE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction);

@@ -394,7 +394,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = context.config.otherConfigs.get("AWSEndpoint")
     String s3_region = context.config.otherConfigs.get("AWSRegion")
-    String s3_parent_path = "selectdb-qa-datalake-test-hk/refactor-test"
+    String s3_parent_path = "${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -456,7 +456,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
     String gcs_sk = context.config.otherConfigs.get("GCSSk")
     String gcs_endpoint = "storage.googleapis.com"
     
-    String gcs_parent_path = "selectdb-qa-datalake-test";
+    String gcs_parent_path = getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test");
     String gcs_storage_old_properties = """
               'gs.access_key' = '${gcs_ak}',
               'gs.secret_key' = '${gcs_sk}',
@@ -712,7 +712,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
     String dlf_access_key = context.config.otherConfigs.get("dlf_access_key")
     String dlf_secret_key = context.config.otherConfigs.get("dlf_secret_key")
 /**************** DLF *******************/
-    String dlf_warehouse = "oss://selectdb-qa-datalake-test/hive-dlf-oss-warehouse"
+    String dlf_warehouse = "oss://${getConfigOrDefault("aliYunBucket", getS3BucketName())}/hive-dlf-oss-warehouse"
     String hive_dlf_type_properties = """
             'type'='hms',
             'hive.metastore.type'='dlf',

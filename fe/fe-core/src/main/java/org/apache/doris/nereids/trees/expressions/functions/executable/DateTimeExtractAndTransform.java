@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.executable;
 
+import org.apache.doris.common.util.TimeZoneParser;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.rules.SupportJavaDateFormatter;
 import org.apache.doris.nereids.trees.expressions.ExecFunction;
@@ -27,7 +28,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.FromSecond;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
@@ -67,9 +67,7 @@ import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
-import java.time.format.ResolverStyle;
 import java.time.format.TextStyle;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.WeekFields;
@@ -658,8 +656,15 @@ public class DateTimeExtractAndTransform {
                 year = firstDayOfWeek.getYear();
                 month = firstDayOfWeek.getMonthValue();
                 day = firstDayOfWeek.getDayOfMonth();
-            default: // CHECKSTYLE IGNORE THIS LINE
                 break;
+            case "day":
+            case "hour":
+            case "minute":
+            case "second":
+                break;
+            default:
+                // not folded, so BE reports the illegal time unit
+                throw new AnalysisException("Illegal time unit of date_trunc: " + trunc);
         }
         switch (trunc.toLowerCase()) {
             case "year":
@@ -893,7 +898,7 @@ public class DateTimeExtractAndTransform {
 
     private static String getTimestamp(LocalDateTime dateTime, int scale) {
         LocalDateTime specialLowerBound = LocalDateTime.of(1970, 1, 1, 0, 0, 0);
-        Instant instant = DateTimeLiteral.convertLocalToInstantPreservingFraction(
+        Instant instant = DateUtils.convertLocalToInstant(
                 dateTime, DateUtils.getTimeZone());
         dateTime = LocalDateTime.ofInstant(instant, ZoneId.of("UTC+0"));
         if (dateTime.isBefore(specialLowerBound)) {
@@ -1102,42 +1107,11 @@ public class DateTimeExtractAndTransform {
 
     private static LocalDateTime convertTz(LocalDateTime datetime, StringLikeLiteral fromTz,
             StringLikeLiteral toTz) {
-        // Validate timezone offset ranges before parsing
-        validateTimezoneOffset(fromTz.getStringValue());
-        validateTimezoneOffset(toTz.getStringValue());
+        ZoneId fromZone = TimeZoneParser.parse(fromTz.getStringValue(), TimeZoneParser.Usage.SESSION);
+        ZoneId toZone = TimeZoneParser.parse(toTz.getStringValue(), TimeZoneParser.Usage.SESSION);
 
-        DateTimeFormatter zoneFormatter = new DateTimeFormatterBuilder()
-                .parseCaseInsensitive()
-                .appendZoneOrOffsetId()
-                .toFormatter()
-                .withResolverStyle(ResolverStyle.STRICT);
-        ZoneId fromZone = ZoneId.from(zoneFormatter.parse(fromTz.getStringValue()));
-        ZoneId toZone = ZoneId.from(zoneFormatter.parse(toTz.getStringValue()));
-
-        Instant instant = DateTimeLiteral.convertLocalToInstant(datetime, fromZone);
+        Instant instant = DateUtils.convertLocalToInstant(datetime, fromZone);
         return LocalDateTime.ofInstant(instant, toZone);
-    }
-
-    private static void validateTimezoneOffset(String timezone) {
-        // Pattern to match offset format like +HH:MM or -HH:MM
-        if (timezone.matches("^[+-]\\d{2}:\\d{2}$")) {
-            boolean positive = timezone.charAt(0) == '+';
-            int hour = Integer.parseInt(timezone.substring(1, 3));
-            int minute = Integer.parseInt(timezone.substring(4, 6));
-
-            if (!positive && hour > 12) {
-                throw new AnalysisException("Invalid timezone offset: " + timezone
-                        + ". Timezone offsets must be between -12:00 and +14:00");
-            } else if (positive && hour > 14) {
-                throw new AnalysisException("Invalid timezone offset: " + timezone
-                        + ". Timezone offsets must be between -12:00 and +14:00");
-            }
-
-            if (minute != 0 && minute != 15 && minute != 30 && minute != 45) {
-                throw new AnalysisException("Invalid timezone offset: " + timezone
-                        + ". Minute part should be 00, 15, 30, or 45");
-            }
-        }
     }
 
     @ExecFunction(name = "weekday")
@@ -1422,12 +1396,14 @@ public class DateTimeExtractAndTransform {
 
     @ExecFunction(name = "from_second")
     public static Expression fromSecond(BigIntLiteral second) {
-        return fromMicroSecond(second.getValue() * 1000 * 1000, FromSecond.RESULT_SCALE);
+        return fromMicroSecond(toMicroSecond(second.getValue(), 1000L * 1000L, "from_second"),
+                FromSecond.RESULT_SCALE);
     }
 
     @ExecFunction(name = "from_millisecond")
     public static Expression fromMilliSecond(BigIntLiteral milliSecond) {
-        return fromMicroSecond(milliSecond.getValue() * 1000, FromMillisecond.RESULT_SCALE);
+        return fromMicroSecond(toMicroSecond(milliSecond.getValue(), 1000L, "from_millisecond"),
+                FromMillisecond.RESULT_SCALE);
     }
 
     @ExecFunction(name = "from_microsecond")
@@ -1453,6 +1429,23 @@ public class DateTimeExtractAndTransform {
         BigInteger nanos = BigInteger.valueOf(duration.getSeconds()).multiply(BigInteger.valueOf(1_000_000_000L))
                 .add(BigInteger.valueOf(duration.getNano()));
         return nanos.divide(BigInteger.valueOf(nanosPerUnit)).longValueExact();
+    }
+
+    /**
+     * Widens {@code value} to microseconds without letting the multiplication wrap.
+     *
+     * <p>The range check lives in {@link #fromMicroSecond(long, int)}, which runs after the
+     * widening, so a product that overflows long can land back inside the accepted range: a
+     * literal argument then folds to a bogus datetime instead of being reported as out of range.
+     * The BE divides rather than multiplies and rejects the same argument, so only constant
+     * folding on the FE was affected.
+     */
+    private static long toMicroSecond(long value, long ratio, String functionName) {
+        try {
+            return Math.multiplyExact(value, ratio);
+        } catch (ArithmeticException e) {
+            throw new AnalysisException("Operation " + functionName + " of " + value + " out of range");
+        }
     }
 
     @ExecFunction(name = "microseconds_diff")
@@ -1658,82 +1651,99 @@ public class DateTimeExtractAndTransform {
 
     @ExecFunction(name = "months_diff")
     public static Expression monthsDiff(DateTimeV2Literal t1, DateTimeV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS));
     }
 
     @ExecFunction(name = "months_diff")
     public static Expression monthsDiff(TimestampTzLiteral t1, TimestampTzLiteral t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS));
     }
 
     @ExecFunction(name = "months_diff")
     public static Expression monthsDiff(TimeStampNsLiteral t1, TimeStampNsLiteral t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS));
     }
 
     @ExecFunction(name = "months_diff")
     public static Expression monthsDiff(DateTimeV2Literal t1, DateV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS));
     }
 
     @ExecFunction(name = "months_diff")
     public static Expression monthsDiff(DateV2Literal t1, DateTimeV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS));
     }
 
     @ExecFunction(name = "months_diff")
     public static Expression monthsDiff(DateV2Literal t1, DateV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS));
     }
 
     @ExecFunction(name = "quarters_diff")
     public static Expression quartersDiff(DateTimeV2Literal t1, DateTimeV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()) / 3);
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS) / 3);
     }
 
     @ExecFunction(name = "quarters_diff")
     public static Expression quartersDiff(TimestampTzLiteral t1, TimestampTzLiteral t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()) / 3);
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS) / 3);
     }
 
     @ExecFunction(name = "quarters_diff")
     public static Expression quartersDiff(TimeStampNsLiteral t1, TimeStampNsLiteral t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()) / 3);
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS) / 3);
     }
 
     @ExecFunction(name = "quarters_diff")
     public static Expression quartersDiff(DateV2Literal t1, DateV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.MONTHS.between(t2.toJavaDateType(), t1.toJavaDateType()) / 3);
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.MONTHS) / 3);
     }
 
     @ExecFunction(name = "years_diff")
     public static Expression yearsDiff(DateTimeV2Literal t1, DateTimeV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.YEARS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.YEARS));
     }
 
     @ExecFunction(name = "years_diff")
     public static Expression yearsDiff(TimestampTzLiteral t1, TimestampTzLiteral t2) {
-        return new BigIntLiteral(ChronoUnit.YEARS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.YEARS));
     }
 
     @ExecFunction(name = "years_diff")
     public static Expression yearsDiff(TimeStampNsLiteral t1, TimeStampNsLiteral t2) {
-        return new BigIntLiteral(ChronoUnit.YEARS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.YEARS));
     }
 
     @ExecFunction(name = "years_diff")
     public static Expression yearsDiff(DateTimeV2Literal t1, DateV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.YEARS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.YEARS));
     }
 
     @ExecFunction(name = "years_diff")
     public static Expression yearsDiff(DateV2Literal t1, DateTimeV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.YEARS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.YEARS));
     }
 
     @ExecFunction(name = "years_diff")
     public static Expression yearsDiff(DateV2Literal t1, DateV2Literal t2) {
-        return new BigIntLiteral(ChronoUnit.YEARS.between(t2.toJavaDateType(), t1.toJavaDateType()));
+        return new BigIntLiteral(dateDiffInCalendarUnits(t1, t2, ChronoUnit.YEARS));
+    }
+
+    private static long dateDiffInCalendarUnits(DateLiteral t1, DateLiteral t2, ChronoUnit unit) {
+        // LocalDateTime.until adjusts the end date by one day before counting months or years.
+        // At a month end that can remove an extra calendar unit, unlike BE's remainder comparison.
+        long diff = unit.between(t2.toJavaDateType().toLocalDate(), t1.toJavaDateType().toLocalDate());
+        boolean sameRemainderDate = t1.getDay() == t2.getDay()
+                && (unit == ChronoUnit.MONTHS || t1.getMonth() == t2.getMonth());
+        if (sameRemainderDate) {
+            long timeDiff = t1.getTimePartInNanoseconds() - t2.getTimePartInNanoseconds();
+            if (diff > 0 && timeDiff < 0) {
+                diff--;
+            } else if (diff < 0 && timeDiff > 0) {
+                diff++;
+            }
+        }
+        return diff;
     }
 
     /**

@@ -17,6 +17,7 @@
 
 package org.apache.doris.service.arrowflight;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.service.arrowflight.auth2.FlightBearerTokenAuthenticator;
@@ -65,7 +66,8 @@ public class DorisFlightSqlService {
         flightServer = FlightServer.builder(allocator, Location.forGrpcInsecure("0.0.0.0", port), producer)
                 .transportHint(GRPC_BUILDER_CONSUMER, (Consumer<ServerBuilder<?>>) builder ->
                         builder.addStreamTracerFactory(new FlightRemoteIpServerStreamTracer.Factory()))
-                .headerAuthenticator(new FlightBearerTokenAuthenticator(flightTokenManager)).build();
+                .headerAuthenticator(new FlightBearerTokenAuthenticator(flightTokenManager,
+                        Env.getCurrentEnv().getAuthenticatorManager())).build();
         LOG.info("Arrow Flight SQL service is created, port: {}, arrow_flight_max_connections: {}，"
                         + "arrow_flight_token_alive_time_second: {}", port, Config.arrow_flight_max_connections,
                 Config.arrow_flight_token_alive_time_second);

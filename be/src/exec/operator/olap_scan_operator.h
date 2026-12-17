@@ -116,6 +116,9 @@ private:
 
     Status _init_scanners(std::list<ScannerSPtr>* scanners) override;
 
+    // Whether each segment should be scanned by a scanner of its own.
+    bool _use_scan_parallelism_by_per_segment();
+
     Status _build_key_ranges_and_filters();
 
     std::vector<std::unique_ptr<TPaloScanRange>> _scan_ranges;
@@ -132,6 +135,9 @@ private:
     std::set<int32_t> _output_column_ids;
 
     std::unique_ptr<RuntimeProfile> _segment_profile;
+    RuntimeProfile::Counter* _bytes_scanned_from_cache = nullptr;
+    RuntimeProfile::Counter* _bytes_scanned_from_remote = nullptr;
+    RuntimeProfile::Counter* _bytes_write_into_cache = nullptr;
     std::unique_ptr<RuntimeProfile> _index_filter_profile;
     snii::SniiPrxRuntimeProfileCounters _snii_prx_profile_counters;
 

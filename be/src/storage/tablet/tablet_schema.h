@@ -81,6 +81,8 @@ public:
         int32_t doc_hash_shard_count = 64;
 
         bool enable_nested_group = false;
+
+        VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     };
 
     TabletColumn();
@@ -236,6 +238,12 @@ public:
     }
 
     bool variant_is_v2() const { return _variant_is_v2; }
+    // FE executes every statement on a VARIANT column of serialize type V2 as V2, and so does BE. Compaction
+    // of a NestedGroup streams it through ColumnVariant, so it keeps ColumnVariant inside BE.
+    bool executes_as_variant_v2() const {
+        return _variant.serialize_type == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+               !_variant.enable_nested_group;
+    }
     void set_variant_is_v2(bool is_v2) { _variant_is_v2 = is_v2; }
 
     PatternTypePB pattern_type() const { return _pattern_type; }
@@ -286,6 +294,10 @@ public:
     bool variant_enable_nested_group() const { return _variant.enable_nested_group; }
 
     void set_variant_enable_nested_group(bool val) { _variant.enable_nested_group = val; }
+
+    VariantSerializeTypePB variant_serialize_type() const { return _variant.serialize_type; }
+
+    void set_variant_serialize_type(VariantSerializeTypePB val) { _variant.serialize_type = val; }
 
     bool is_decimal() const { return _is_decimal; }
 
@@ -374,9 +386,12 @@ public:
 
     const std::string& get_index_suffix() const { return _escaped_index_suffix_path; }
 
-    void set_escaped_escaped_index_suffix_path(const std::string& name);
+    void set_escaped_escaped_index_suffix_path(const std::string& name,
+                                               bool escape_percent = false);
 
     bool is_inverted_index() const { return _index_type == IndexType::INVERTED; }
+
+    bool is_variant_values_index() const;
 
     bool is_ann_index() const { return _index_type == IndexType::ANN; }
 
@@ -441,6 +456,8 @@ public:
     }
     void to_schema_pb(TabletSchemaPB* tablet_meta_pb) const;
     void append_column(TabletColumn column, ColumnType col_type = ColumnType::NORMAL);
+
+    bool variant_escape_dots_in_keys() const { return _variant_escape_dots_in_keys; }
     void append_index(TabletIndex&& index);
     void remove_index(int64_t index_id);
     void clear_index();
@@ -620,8 +637,6 @@ public:
 
     bool has_ngram_bf_index(int32_t col_unique_id) const;
     const TabletIndex* get_ngram_bf_index(int32_t col_unique_id) const;
-    const TabletIndex* get_index(int32_t col_unique_id, IndexType index_type,
-                                 const std::string& suffix_path) const;
     void update_indexes_from_thrift(const std::vector<doris::TOlapTableIndex>& indexes);
     // If schema version is not set, it should be -1
     int32_t schema_version() const { return _schema_version; }
@@ -790,6 +805,8 @@ private:
     friend bool operator!=(const TabletSchema& a, const TabletSchema& b);
     TabletSchema(const TabletSchema&) = default;
 
+    bool _requires_variant_v2(int32_t root_uid) const;
+
     KeysType _keys_type = DUP_KEYS;
     SortType _sort_type = SortType::LEXICAL;
     size_t _sort_col_num = 0;
@@ -850,6 +867,7 @@ private:
     // Contains column ids of which columns should be encoded into row store.
     // ATTN: For compability reason empty cids means all columns of tablet schema are encoded to row column
     std::vector<int32_t> _row_store_column_unique_ids;
+    bool _variant_escape_dots_in_keys = false;
     bool _deprecated_enable_variant_flatten_nested = false;
 
     std::map<size_t, int32_t> _vir_col_idx_to_unique_id;

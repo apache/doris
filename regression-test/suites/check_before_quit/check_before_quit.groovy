@@ -249,13 +249,14 @@ suite("check_before_quit", "nonConcurrent,p0") {
     sql "set enable_variant_flatten_nested = true;"
     // Pin the fuzzed variant session defaults so the CREATE -> recreate round-trip below
     // is idempotent. A property-less variant column renders bare `variant` only when
-    // default_variant_max_subcolumns_count == 0 (VariantType.toSql), and the recreate
+    // debug_variant_max_subcolumns_count == 0 (VariantType.toSql), and the recreate
     // parser bakes the current session default into the column. The per-connection
     // session-variable fuzzer randomizes these, which would otherwise make a bare-variant
     // origin re-render with PROPERTIES and break the round-trip comparison.
-    sql "set default_variant_enable_doc_mode = false;"
-    sql "set default_variant_max_subcolumns_count = 0;"
-    sql "set default_variant_sparse_hash_shard_count = 0;"
+    sql "set debug_variant_enable_doc_mode = false;"
+    sql "set debug_variant_max_subcolumns_count = 0;"
+    sql "set debug_variant_doc_hash_shard_count = 0;"
+    sql "set debug_variant_doc_materialization_min_rows = 0;"
     sql """
         ADMIN SET ALL FRONTENDS CONFIG ('enable_inverted_index_v1_for_variant' = 'true');
     """
@@ -339,6 +340,7 @@ suite("check_before_quit", "nonConcurrent,p0") {
                             def result = sql.replaceAll(/(,\s*)?"replication_allocation"\s*=\s*"tag\.location\.default:\s*[^"]*"(,\s*|\s*\))/, '$2')
                             result = result.replaceAll(/PROPERTIES\s*\(\s*,/, 'PROPERTIES (')
                             result = result.replaceAll(/,(\s*,)+/, ',')
+                            result = result.replaceAll(/\s*\/\*\s*variant_serialize_type\s*=\s*v[12]\s*\*\//, '')
                             return result.trim()
                         }
                         createTableSql = eraseReplicationAllocationProperty(createTableSql[0][1])

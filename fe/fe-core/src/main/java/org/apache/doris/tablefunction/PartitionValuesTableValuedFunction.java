@@ -17,6 +17,7 @@
 
 package org.apache.doris.tablefunction;
 
+import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -25,15 +26,21 @@ import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.maxcompute.MaxComputeExternalCatalog;
+import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TMetaScanRange;
 import org.apache.doris.thrift.TMetadataType;
 import org.apache.doris.thrift.TPartitionValuesMetadataParams;
+import org.apache.doris.thrift.TTypeDesc;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
@@ -112,7 +119,7 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
         }
         // disallow unsupported catalog
         if (!(catalog.isInternalCatalog() || catalog instanceof HMSExternalCatalog
-                || catalog instanceof MaxComputeExternalCatalog)) {
+                || catalog instanceof PaimonExternalCatalog || catalog instanceof MaxComputeExternalCatalog)) {
             throw new AnalysisException(String.format("Catalog of type '%s' is not allowed in ShowPartitionsStmt",
                     catalog.getType()));
         }
@@ -124,16 +131,17 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
         TableIf table;
         try {
             table = db.get().getTableOrMetaException(tableName, TableType.OLAP,
-                    TableType.HMS_EXTERNAL_TABLE, TableType.MAX_COMPUTE_EXTERNAL_TABLE);
+                    TableType.HMS_EXTERNAL_TABLE, TableType.MAX_COMPUTE_EXTERNAL_TABLE,
+                    TableType.PAIMON_EXTERNAL_TABLE);
         } catch (MetaNotFoundException e) {
             throw new AnalysisException(e.getMessage(), e);
         }
 
-        if (!(table instanceof HMSExternalTable)) {
-            throw new AnalysisException("Currently only support hive table's partition values meta table");
+        table = ExternalUtil.resolveForRead(table);
+        if (!(table instanceof HMSExternalTable || table instanceof PaimonExternalTable)) {
+            throw new AnalysisException("Partition values are supported only for Hive and Paimon tables");
         }
-        HMSExternalTable hmsTable = (HMSExternalTable) table;
-        if (!hmsTable.isPartitionedTable()) {
+        if (!table.isPartitionedTable()) {
             throw new AnalysisException("Table " + tableName + " is not a partitioned table");
         }
         return table;
@@ -142,6 +150,10 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
     @Override
     public TMetadataType getMetadataType() {
         return TMetadataType.PARTITION_VALUES;
+    }
+
+    public List<TTypeDesc> projectedTypes(List<SlotDescriptor> slots) {
+        return PartitionValueProjection.plan(slots, catalogName + "." + databaseName + "." + tableName);
     }
 
     @Override
@@ -167,9 +179,12 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
     @Override
     public List<Column> getTableColumns() throws AnalysisException {
         Preconditions.checkNotNull(table);
-        // TODO: support other type of sys tables
         if (schema == null) {
-            List<Column> partitionColumns = ((HMSExternalTable) table).getPartitionColumns();
+            List<Column> partitionColumns = ((ExternalTable) table).getPartitionColumns(
+                    MvccUtil.getSnapshotFromContext(table));
+            if (table instanceof PaimonExternalTable && partitionColumns.isEmpty()) {
+                throw new AnalysisException("Cannot resolve partition columns for " + tableName);
+            }
             schema = Lists.newArrayList();
             for (Column column : partitionColumns) {
                 schema.add(new Column(column));

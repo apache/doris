@@ -416,7 +416,7 @@ public:
             return Status::InvalidArgument(
                     "character argument to convert function must be constant.");
         }
-        const auto& character_data = context->get_constant_col(1)->column_ptr->get_data_at(0);
+        const auto& character_data = context->get_constant_col(1)->column().get_data_at(0);
         if (!iequal(character_data.to_string(), "gbk")) {
             return Status::RuntimeError(
                     "Illegal second argument column of function convert. now only support "
@@ -826,6 +826,13 @@ public:
         }
         auto pattern = assert_cast<const ColumnString*>(argument_columns[1].get())->get_data_at(0);
         auto gram_num = assert_cast<const ColumnInt32*>(argument_columns[2].get())->get_element(0);
+        // FE only rejects a nonpositive gram_num once it is a literal. A constant expression that
+        // FE cannot evaluate (e.g. `crc32('abc') % 3 - 3`) reaches BE unchecked when the whole
+        // call is folded on BE, so validate here before it is used as a substring length.
+        if (gram_num <= 0) {
+            return Status::InvalidArgument(
+                    "ngram_search(text,pattern,gram_num): gram_num must be a positive constant.");
+        }
         const auto* text_col = assert_cast<const ColumnString*>(argument_columns[0].get());
 
         if (col_const[0]) {
@@ -1541,7 +1548,7 @@ public:
         }
 
         auto* const_col = context->get_constant_col(1);
-        auto mode_ref = const_col->column_ptr->get_data_at(0);
+        auto mode_ref = const_col->column().get_data_at(0);
         std::string lower_mode = doris::to_lower(std::string(doris::trim(mode_ref.to_string())));
 
         UErrorCode status = U_ZERO_ERROR;

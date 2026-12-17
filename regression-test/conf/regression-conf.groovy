@@ -136,6 +136,8 @@ oceanbase_cdc_port=2883
 // See `docker/thirdparties/run-thirdparties-docker.sh`
 enableHiveTest=false
 enablePaimonTest=false
+// Required when Legacy DLF suites are enabled.
+dlfWarehouse=""
 
 // port of hive2 docker
 hive2HmsPort=9083
@@ -187,6 +189,9 @@ hadoopSecurityAutoToLocal = ""
 //paimon catalog test config for bigdata
 enableExternalPaimonTest = false
 
+// EMR fixtures: set emrCatalogCommonProp in a private config before enabling the suites.
+enableExternalEmrTest = false
+
 //mysql jdbc connector test config for bigdata
 enableExternalMysqlTest = false
 extMysqlHost = "***.**.**.**"
@@ -211,11 +216,10 @@ extMinioSk = "minioadmin"
 extMinioRegion = "us-east-1"
 extMinioBucket = "test-bucket"
 
-enableExternalHudiTest = false
-hudiEmrCatalog = "***********"
-
 enableObjStorageTest=false
 enableMaxComputeTest=false
+// Required when MaxCompute suites are enabled; use an endpoint reachable from Doris.
+mcEndpoint=""
 aliYunAk="***********"
 dlfUid="***********"
 aliYunSk="***********"
@@ -260,6 +264,12 @@ externalEnvIp="127.0.0.1"
 // trino-connector catalog test config
 enableTrinoConnectorTest = false
 
+// Optional MongoDB fixture: run-thirdparties-docker.sh -c mongodb.
+enableMongoDBTest = false
+mongodb_port = 27017
+mongodb_user = "mongodb_test"
+mongodb_password = "mongodb_test"
+
 enableKerberosTest=false
 kerberosHmsPort=9883
 kerberosHdfsPort=8820
@@ -292,9 +302,6 @@ enableExternalIcebergTest = false
 // The properties string of iceberg catalog
 icebergS3TablesCatalog = ""
 
-enableExternalHudiTest = false
-// The properties string of hudi catalog
-hudiEmrCatalog = ""
 icebergS3TablesCatalog=""
 icebergS3TablesCatalogGlueRest=""
 

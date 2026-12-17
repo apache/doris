@@ -26,9 +26,14 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheKey;
 import org.apache.doris.datasource.SchemaCacheValue;
+import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalTable;
+import org.apache.doris.datasource.metacache.paimon.PaimonTableLoader;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccUtil;
@@ -57,7 +62,6 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.partition.Partition;
-import org.apache.paimon.privilege.PrivilegedFileStoreTable;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.DataTable;
@@ -81,9 +85,21 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     private static final Logger LOG = LogManager.getLogger(PaimonExternalTable.class);
 
-    public PaimonExternalTable(long id, String name, String remoteName, PaimonExternalCatalog catalog,
-            PaimonExternalDatabase db) {
+    private transient HMSExternalTable hmsLookupOwner;
+
+    public PaimonExternalTable(long id, String name, String remoteName, ExternalCatalog catalog,
+            ExternalDatabase<?> db) {
         super(id, name, remoteName, catalog, db, TableType.PAIMON_EXTERNAL_TABLE);
+    }
+
+    public PaimonExternalTable(HMSExternalTable source) {
+        this(source.getId(), source.getName(), source.getRemoteName(), source.getCatalog(), source.getDb());
+        hmsLookupOwner = source;
+    }
+
+    @Override
+    protected ExternalTable getLookupOwner() {
+        return hmsLookupOwner == null ? this : hmsLookupOwner;
     }
 
     @Override
@@ -92,7 +108,8 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     }
 
     public String getPaimonCatalogType() {
-        return ((PaimonExternalCatalog) catalog).getCatalogType();
+        return catalog instanceof HMSExternalCatalog ? PaimonExternalCatalog.PAIMON_HMS
+                : ((PaimonExternalCatalog) catalog).getCatalogType();
     }
 
     protected synchronized void makeSureInitialized() {
@@ -224,7 +241,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             try {
                 Table baseTable = getBasePaimonTable();
                 String branch = PaimonUtil.resolvePaimonBranch(scanParams.get(), baseTable);
-                Table table = ((PaimonExternalCatalog) catalog).getPaimonTable(getOrBuildNameMapping(), branch, null);
+                Table table = PaimonTableLoader.load(catalog, getOrBuildNameMapping(), branch);
                 Optional<Snapshot> latestSnapshot = table.latestSnapshot();
                 long latestSnapshotId = PaimonSnapshot.INVALID_SNAPSHOT_ID;
                 if (latestSnapshot.isPresent()) {
@@ -278,7 +295,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     @Override
     public long fetchRowCount() {
         makeSureInitialized();
-        // Keep the reader policy consistent with scan planning, including privilege wrappers.
+        // Keep the reader policy consistent with scan planning, including fallback readers.
         Table effectiveTable = PaimonReaderOptions.runtimeSafeTable(getBasePaimonTable());
         PaimonReaderOptions.validateEffectiveTable(effectiveTable);
         if (!(effectiveTable instanceof FileStoreTable)
@@ -306,12 +323,6 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 // Incremental, file-creation-time and compacted scans do not necessarily read
                 // the complete snapshot selected by TimeTravelUtil.
                 return UNKNOWN_ROW_COUNT;
-        }
-        if (table instanceof PrivilegedFileStoreTable) {
-            // Preserve SELECT authorization without planning. TimeTravelUtil calls tagManager(),
-            // which would incorrectly require INSERT permission on the privilege wrapper.
-            table.newScan();
-            table = PaimonTableDecorators.unwrapToFallbackOrBase(table);
         }
         if (options.queryAuthEnabled()) {
             table.catalogEnvironment().tableQueryAuth(options).auth(null);
@@ -373,6 +384,18 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     public MTMVSnapshotIf getTableSnapshot(MTMVRefreshContext context, Optional<MvccSnapshot> snapshot)
             throws AnalysisException {
         return getTableSnapshot(snapshot);
+    }
+
+    /** Pin partition names, typed values and columns together for SHOW and metadata TVFs. */
+    public PaimonMvccSnapshot getPartitionMetadataSnapshot() throws AnalysisException {
+        PaimonSnapshotCacheValue value = getOrFetchSnapshotCacheValue(Optional.empty());
+        // A collision in display names or unsupported type disables the entire partition projection.
+        // Reporting its empty map would make a populated table look empty.
+        if (value.getPartitionInfo().getPruningStatus() == PaimonPartitionInfo.PruningStatus.UNPRUNABLE) {
+            throw new AnalysisException("Cannot list Paimon partitions for " + getNameWithFullQualifiers()
+                    + " because the partition metadata cannot be represented. Use the $partitions system table.");
+        }
+        return new PaimonMvccSnapshot(value);
     }
 
     public Map<String, Partition> getPartitionSnapshot(

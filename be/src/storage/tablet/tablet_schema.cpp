@@ -41,6 +41,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/string_ref.h"
 #include "exec/common/hex.h"
+#include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_state_union.h"
 #include "storage/index/index_writer.h" // IndexColumnWriter::check_support_*_index
@@ -54,6 +55,7 @@
 #include "storage/types.h"
 #include "storage/utils.h"
 #include "util/json/path_in_data.h"
+#include "util/string_util.h"
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -570,8 +572,14 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     if (column.has_variant_enable_nested_group()) {
         _variant.enable_nested_group = column.variant_enable_nested_group();
     }
+    if (column.has_variant_serialize_type()) {
+        _variant.serialize_type = column.variant_serialize_type();
+    }
     if (column.has_pattern_type()) {
         _pattern_type = column.pattern_type();
+    }
+    if (is_variant_type() && !is_extracted_column() && executes_as_variant_v2()) {
+        _variant_is_v2 = true;
     }
 }
 
@@ -644,6 +652,7 @@ void TabletColumn::to_schema_pb(ColumnPB* column) const {
     column->set_variant_doc_materialization_min_rows(_variant.doc_materialization_min_rows);
     column->set_variant_doc_hash_shard_count(_variant.doc_hash_shard_count);
     column->set_variant_enable_nested_group(_variant.enable_nested_group);
+    column->set_variant_serialize_type(_variant.serialize_type);
 }
 
 void TabletColumn::add_sub_column(TabletColumn& sub_column) {
@@ -708,13 +717,13 @@ DataTypePtr TabletColumn::get_vec_type() const {
 }
 
 // escape '.' and '_'
-std::string escape_for_path_name(const std::string& s) {
+std::string escape_for_path_name(const std::string& s, bool escape_percent = false) {
     std::string res;
     const char* pos = s.data();
     const char* end = pos + s.size();
     while (pos != end) {
         unsigned char c = *pos;
-        if (c == '.' || c == '_') {
+        if (c == '.' || c == '_' || (escape_percent && c == '%')) {
             res += '%';
             res += hex_digit_uppercase(c / 16);
             res += hex_digit_uppercase(c % 16);
@@ -726,8 +735,14 @@ std::string escape_for_path_name(const std::string& s) {
     return res;
 }
 
-void TabletIndex::set_escaped_escaped_index_suffix_path(const std::string& path_name) {
-    std::string escaped_path = escape_for_path_name(path_name);
+bool TabletIndex::is_variant_values_index() const {
+    const auto scope = _properties.find("variant_index_scope");
+    return is_inverted_index() && scope != _properties.end() && iequal(scope->second, "values");
+}
+
+void TabletIndex::set_escaped_escaped_index_suffix_path(const std::string& path_name,
+                                                        bool escape_percent) {
+    std::string escaped_path = escape_for_path_name(path_name, escape_percent);
     _escaped_index_suffix_path = escaped_path;
 }
 
@@ -867,6 +882,24 @@ int64_t TabletSchema::get_metadata_size() const {
     return sizeof(TabletSchema);
 }
 
+bool TabletSchema::_requires_variant_v2(int32_t root_uid) const {
+    if (_variant_escape_dots_in_keys) {
+        return true;
+    }
+    // a path of such a root; the root itself is marked when it is read from its ColumnPB
+    if (const int32_t root_index = field_index(root_uid);
+        root_index >= 0 && _cols[root_index]->executes_as_variant_v2()) {
+        return true;
+    }
+    if (root_uid < 0 ||
+        !variant_util::supports_values_index_format(_inverted_index_storage_format)) {
+        return false;
+    }
+    return std::ranges::any_of(inverted_indexs(root_uid, ""), [](const TabletIndex* index) {
+        return index->is_variant_values_index();
+    });
+}
+
 void TabletSchema::append_column(TabletColumn column, ColumnType col_type) {
     if (column.is_key()) {
         _num_key_columns++;
@@ -875,6 +908,11 @@ void TabletSchema::append_column(TabletColumn column, ColumnType col_type) {
         _num_null_columns++;
     }
     if (column.is_variant_type()) {
+        const int32_t root_uid =
+                column.is_extracted_column() ? column.parent_unique_id() : column.unique_id();
+        if (_requires_variant_v2(root_uid)) {
+            column.set_variant_is_v2(true);
+        }
         ++_num_variant_columns;
         if (!column.has_path_info()) {
             const std::string& col_name = column.name_lower_case();
@@ -973,6 +1011,7 @@ void TabletSchema::clear_columns() {
 void TabletSchema::init_from_pb(const TabletSchemaPB& schema, bool ignore_extracted_columns,
                                 bool reuse_cache_column) {
     _keys_type = schema.keys_type();
+    _variant_escape_dots_in_keys = schema.variant_escape_dots_in_keys();
     _num_columns = 0;
     _num_variant_columns = 0;
     _num_key_columns = 0;
@@ -987,40 +1026,13 @@ void TabletSchema::init_from_pb(const TabletSchemaPB& schema, bool ignore_extrac
     for (const auto& i : schema.cluster_key_uids()) {
         _cluster_key_uids.push_back(i);
     }
-    for (auto& column_pb : schema.column()) {
-        TabletColumnPtr column;
-        if (reuse_cache_column) {
-            auto pair = TabletColumnObjectPool::instance()->insert(
-                    deterministic_string_serialize(column_pb));
-            column = pair.second;
-            // Release the handle quickly, because we use shared ptr to manage column.
-            // It often core during tablet schema copy to another schema because handle's
-            // reference count should be managed mannually.
-            TabletColumnObjectPool::instance()->release(pair.first);
-        } else {
-            column = std::make_shared<TabletColumn>();
-            column->init_from_pb(column_pb);
-        }
-        if (ignore_extracted_columns && column->is_extracted_column()) {
-            continue;
-        }
-        if (column->is_key()) {
-            _num_key_columns++;
-        }
-        if (column->is_nullable()) {
-            _num_null_columns++;
-        }
-        if (column->is_variant_type()) {
-            ++_num_variant_columns;
-        }
-
-        _cols.emplace_back(std::move(column));
-        if (!_cols.back()->is_extracted_column()) {
-            _field_name_to_index.emplace(StringRef(_cols.back()->name()), _num_columns);
-            _field_uniqueid_to_index[_cols.back()->unique_id()] = _num_columns;
-        }
-        _num_columns++;
+    // Default to V1 inverted index storage format for backward compatibility if not specified in schema.
+    if (!schema.has_inverted_index_storage_format()) {
+        _inverted_index_storage_format = InvertedIndexStorageFormatPB::V1;
+    } else {
+        _inverted_index_storage_format = schema.inverted_index_storage_format();
     }
+
     for (const auto& index_pb : schema.index()) {
         TabletIndexPtr index;
         if (reuse_cache_column) {
@@ -1046,6 +1058,55 @@ void TabletSchema::init_from_pb(const TabletSchemaPB& schema, bool ignore_extrac
                 _col_id_suffix_to_index[key].push_back(index_pos);
             }
         }
+    }
+
+    for (auto& column_pb : schema.column()) {
+        TabletColumnPtr column;
+        bool use_variant_v2 = false;
+        if (iequal(column_pb.type(), "VARIANT")) {
+            const auto& path = column_pb.column_path_info();
+            const int32_t parent_uid =
+                    path.has_parrent_column_unique_id()
+                            ? static_cast<int32_t>(path.parrent_column_unique_id())
+                            : -1;
+            const int32_t root_uid = parent_uid >= 0 ? parent_uid : column_pb.unique_id();
+            use_variant_v2 = _requires_variant_v2(root_uid);
+        }
+        // The execution type is derived from the tablet schema and is absent from the pool key.
+        if (reuse_cache_column && !_variant_escape_dots_in_keys && !use_variant_v2) {
+            auto pair = TabletColumnObjectPool::instance()->insert(
+                    deterministic_string_serialize(column_pb));
+            column = pair.second;
+            // Release the handle quickly, because we use shared ptr to manage column.
+            // It often core during tablet schema copy to another schema because handle's
+            // reference count should be managed mannually.
+            TabletColumnObjectPool::instance()->release(pair.first);
+        } else {
+            column = std::make_shared<TabletColumn>();
+            column->init_from_pb(column_pb);
+        }
+        if (use_variant_v2) {
+            column->set_variant_is_v2(true);
+        }
+        if (ignore_extracted_columns && column->is_extracted_column()) {
+            continue;
+        }
+        if (column->is_key()) {
+            _num_key_columns++;
+        }
+        if (column->is_nullable()) {
+            _num_null_columns++;
+        }
+        if (column->is_variant_type()) {
+            ++_num_variant_columns;
+        }
+
+        _cols.emplace_back(std::move(column));
+        if (!_cols.back()->is_extracted_column()) {
+            _field_name_to_index.emplace(StringRef(_cols.back()->name()), _num_columns);
+            _field_uniqueid_to_index[_cols.back()->unique_id()] = _num_columns;
+        }
+        _num_columns++;
     }
     _num_short_key_columns = schema.num_short_key_columns();
     _num_rows_per_row_block = schema.num_rows_per_row_block();
@@ -1073,13 +1134,6 @@ void TabletSchema::init_from_pb(const TabletSchemaPB& schema, bool ignore_extrac
     _storage_page_size = schema.storage_page_size();
     _storage_dict_page_size = schema.storage_dict_page_size();
     _schema_version = schema.schema_version();
-    // Default to V1 inverted index storage format for backward compatibility if not specified in schema.
-    if (!schema.has_inverted_index_storage_format()) {
-        _inverted_index_storage_format = InvertedIndexStorageFormatPB::V1;
-    } else {
-        _inverted_index_storage_format = schema.inverted_index_storage_format();
-    }
-
     _row_store_column_unique_ids.assign(schema.row_store_column_unique_ids().begin(),
                                         schema.row_store_column_unique_ids().end());
     _deprecated_enable_variant_flatten_nested = schema.enable_variant_flatten_nested();
@@ -1148,6 +1202,8 @@ void TabletSchema::build_current_tablet_schema(int64_t index_id, int32_t version
                                                const TabletSchema& ori_tablet_schema) {
     // copy from ori_tablet_schema
     _keys_type = ori_tablet_schema.keys_type();
+    _variant_escape_dots_in_keys = ori_tablet_schema.variant_escape_dots_in_keys();
+    _inverted_index_storage_format = ori_tablet_schema.get_inverted_index_storage_format();
     _num_short_key_columns = ori_tablet_schema.num_short_key_columns();
     _num_rows_per_row_block = ori_tablet_schema.num_rows_per_row_block();
     _compress_kind = ori_tablet_schema.compress_kind();
@@ -1186,43 +1242,6 @@ void TabletSchema::build_current_tablet_schema(int64_t index_id, int32_t version
     for (const auto& i : ori_tablet_schema._cluster_key_uids) {
         _cluster_key_uids.push_back(i);
     }
-    for (auto& column : index->columns) {
-        if (column->is_key()) {
-            _num_key_columns++;
-        }
-        if (column->is_nullable()) {
-            _num_null_columns++;
-        }
-        if (column->is_bf_column()) {
-            has_bf_columns = true;
-        }
-        if (column->is_variant_type()) {
-            ++_num_variant_columns;
-        }
-        if (UNLIKELY(column->name() == DELETE_SIGN)) {
-            _delete_sign_idx = _num_columns;
-        } else if (UNLIKELY(column->name() == SEQUENCE_COL)) {
-            _sequence_col_idx = _num_columns;
-        } else if (UNLIKELY(column->name() == VERSION_COL)) {
-            _version_col_idx = _num_columns;
-        } else if (UNLIKELY(column->name() == SKIP_BITMAP_COL)) {
-            _skip_bitmap_col_idx = _num_columns;
-        }
-        // Reuse TabletColumn object from pool to reduce memory consumption
-        TabletColumnPtr new_column;
-        ColumnPB column_pb;
-        column->to_schema_pb(&column_pb);
-        auto pair = TabletColumnObjectPool::instance()->insert(
-                deterministic_string_serialize(column_pb));
-        new_column = pair.second;
-        // Release the handle quickly, because we use shared ptr to manage column
-        TabletColumnObjectPool::instance()->release(pair.first);
-        _cols.emplace_back(std::move(new_column));
-        _field_name_to_index.emplace(StringRef(_cols.back()->name()), _num_columns);
-        _field_uniqueid_to_index[_cols.back()->unique_id()] = _num_columns;
-        _num_columns++;
-    }
-
     for (const auto& i : index->indexes) {
         size_t index_pos = _indexes.size();
         // Reuse TabletIndex object from pool to reduce memory consumption
@@ -1245,6 +1264,52 @@ void TabletSchema::build_current_tablet_schema(int64_t index_id, int32_t version
                 _col_id_suffix_to_index[key].push_back(index_pos);
             }
         }
+    }
+
+    for (auto& column : index->columns) {
+        if (column->is_key()) {
+            _num_key_columns++;
+        }
+        if (column->is_nullable()) {
+            _num_null_columns++;
+        }
+        if (column->is_bf_column()) {
+            has_bf_columns = true;
+        }
+        if (column->is_variant_type()) {
+            ++_num_variant_columns;
+        }
+        if (UNLIKELY(column->name() == DELETE_SIGN)) {
+            _delete_sign_idx = _num_columns;
+        } else if (UNLIKELY(column->name() == SEQUENCE_COL)) {
+            _sequence_col_idx = _num_columns;
+        } else if (UNLIKELY(column->name() == VERSION_COL)) {
+            _version_col_idx = _num_columns;
+        } else if (UNLIKELY(column->name() == SKIP_BITMAP_COL)) {
+            _skip_bitmap_col_idx = _num_columns;
+        }
+        TabletColumnPtr new_column;
+        const int32_t root_uid =
+                column->is_extracted_column() ? column->parent_unique_id() : column->unique_id();
+        const bool use_variant_v2 = column->is_variant_type() && _requires_variant_v2(root_uid);
+        if (_variant_escape_dots_in_keys || use_variant_v2) {
+            // ColumnPB and the shared pool key do not contain the V2 execution flag.
+            new_column = std::make_shared<TabletColumn>(*column);
+            if (use_variant_v2) {
+                new_column->set_variant_is_v2(true);
+            }
+        } else {
+            ColumnPB column_pb;
+            column->to_schema_pb(&column_pb);
+            auto pair = TabletColumnObjectPool::instance()->insert(
+                    deterministic_string_serialize(column_pb));
+            new_column = pair.second;
+            TabletColumnObjectPool::instance()->release(pair.first);
+        }
+        _cols.emplace_back(std::move(new_column));
+        _field_name_to_index.emplace(StringRef(_cols.back()->name()), _num_columns);
+        _field_uniqueid_to_index[_cols.back()->unique_id()] = _num_columns;
+        _num_columns++;
     }
 
     if (has_bf_columns) {
@@ -1325,6 +1390,7 @@ void TabletSchema::reserve_extracted_columns() {
 }
 
 void TabletSchema::to_schema_pb(TabletSchemaPB* tablet_schema_pb) const {
+    tablet_schema_pb->set_variant_escape_dots_in_keys(_variant_escape_dots_in_keys);
     for (const auto& i : _cluster_key_uids) {
         tablet_schema_pb->add_cluster_key_uids(i);
     }
@@ -1504,7 +1570,8 @@ bool TabletSchema::has_inverted_index_with_index_id(int64_t index_id) const {
 std::vector<const TabletIndex*> TabletSchema::inverted_indexs(
         int32_t col_unique_id, const std::string& suffix_path) const {
     std::vector<const TabletIndex*> result;
-    const std::string escaped_suffix = escape_for_path_name(suffix_path);
+    const std::string escaped_suffix =
+            escape_for_path_name(suffix_path, _variant_escape_dots_in_keys);
     auto it = _col_id_suffix_to_index.find(
             std::make_tuple(IndexType::INVERTED, col_unique_id, escaped_suffix));
     if (it != _col_id_suffix_to_index.end()) {
@@ -1531,6 +1598,12 @@ std::vector<TabletIndexPtr> TabletSchema::inverted_index_by_field_pattern(
 }
 
 std::vector<const TabletIndex*> TabletSchema::inverted_indexs(const TabletColumn& col) const {
+    if (col.is_variant_type() && !col.is_extracted_column()) {
+        auto result = inverted_indexs(col.unique_id(), col.suffix_path());
+        std::erase_if(result,
+                      [](const TabletIndex* index) { return !index->is_variant_values_index(); });
+        return result;
+    }
     // Some columns(Float, Double, JSONB ...) from the variant do not support inverted index
     if (!segment_v2::IndexColumnWriter::check_support_inverted_index(col)) {
         return {};
@@ -1540,8 +1613,7 @@ std::vector<const TabletIndex*> TabletSchema::inverted_indexs(const TabletColumn
     // Use parent id if unique not assigned, this could happend when accessing subcolumns of variants
     int32_t col_unique_id = col.is_extracted_column() ? col.parent_unique_id() : col.unique_id();
     std::vector<const TabletIndex*> result;
-    if (result = inverted_indexs(col_unique_id, escape_for_path_name(col.suffix_path()));
-        !result.empty()) {
+    if (result = inverted_indexs(col_unique_id, col.suffix_path()); !result.empty()) {
         return result;
     }
     // variant's typed column has it's own index
@@ -1584,7 +1656,8 @@ const TabletIndex* TabletSchema::ann_index(int32_t col_unique_id,
         if (_indexes[i]->index_type() == IndexType::ANN) {
             for (int32_t id : _indexes[i]->col_unique_ids()) {
                 if (id == col_unique_id &&
-                    _indexes[i]->get_index_suffix() == escape_for_path_name(suffix_path)) {
+                    _indexes[i]->get_index_suffix() ==
+                            escape_for_path_name(suffix_path, _variant_escape_dots_in_keys)) {
                     return _indexes[i].get();
                 }
             }
@@ -1600,7 +1673,7 @@ const TabletIndex* TabletSchema::ann_index(const TabletColumn& col) const {
     // TODO use more efficient impl
     // Use parent id if unique not assigned, this could happend when accessing subcolumns of variants
     int32_t col_unique_id = col.is_extracted_column() ? col.parent_unique_id() : col.unique_id();
-    return ann_index(col_unique_id, escape_for_path_name(col.suffix_path()));
+    return ann_index(col_unique_id, col.suffix_path());
 }
 
 bool TabletSchema::has_ngram_bf_index(int32_t col_unique_id) const {
@@ -1612,18 +1685,6 @@ bool TabletSchema::has_ngram_bf_index(int32_t col_unique_id) const {
 const TabletIndex* TabletSchema::get_ngram_bf_index(int32_t col_unique_id) const {
     // Get the ngram bf index for the given column unique id
     IndexKey index_key(IndexType::NGRAM_BF, col_unique_id, "");
-    auto it = _col_id_suffix_to_index.find(index_key);
-    if (it != _col_id_suffix_to_index.end()) {
-        if (!it->second.empty() && it->second[0] < _indexes.size()) {
-            return _indexes[it->second[0]].get();
-        }
-    }
-    return nullptr;
-}
-
-const TabletIndex* TabletSchema::get_index(int32_t col_unique_id, IndexType index_type,
-                                           const std::string& suffix_path) const {
-    IndexKey index_key(index_type, col_unique_id, suffix_path);
     auto it = _col_id_suffix_to_index.find(index_key);
     if (it != _col_id_suffix_to_index.end()) {
         if (!it->second.empty() && it->second[0] < _indexes.size()) {

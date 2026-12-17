@@ -43,8 +43,8 @@ import org.apache.doris.foundation.security.JdbcDriverUrlSecurity;
 import org.apache.doris.transaction.TransactionManagerFactory;
 
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.BaseViewSessionCatalog;
 import org.apache.iceberg.catalog.Catalog;
-import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -107,7 +107,8 @@ public abstract class IcebergExternalCatalog extends ExternalCatalog {
                     getCatalogInitializationSessionContext());
             this.icebergCatalogType = msProperties.getIcebergCatalogType();
         } catch (ClassCastException e) {
-            throw new RuntimeException("Invalid properties for Iceberg catalog: " + getProperties(), e);
+            // The caller logs this exception chain; raw properties can contain private keys and tokens.
+            throw new RuntimeException("Invalid properties for Iceberg catalog", e);
         } catch (Exception e) {
             throw new RuntimeException("Unexpected error while initializing Iceberg catalog: " + e.getMessage(), e);
         }
@@ -135,6 +136,13 @@ public abstract class IcebergExternalCatalog extends ExternalCatalog {
     @Override
     protected void checkProperties(CatalogProperty property) throws DdlException {
         super.checkProperties(property);
+        if (ICEBERG_REST.equalsIgnoreCase(property.getOrDefault(ICEBERG_CATALOG_TYPE, ""))) {
+            // Validate statements only; replay binding must keep accepting persisted properties.
+            String purge = property.getOrDefault(IcebergRestProperties.DROP_WITH_PURGE_ENABLED, null);
+            if (purge != null && !"true".equalsIgnoreCase(purge) && !"false".equalsIgnoreCase(purge)) {
+                throw new DdlException(IcebergRestProperties.DROP_WITH_PURGE_ENABLED + " must be true or false");
+            }
+        }
         CacheSpec.checkBooleanProperty(property.getOrDefault(ICEBERG_TABLE_CACHE_ENABLE, null),
                 ICEBERG_TABLE_CACHE_ENABLE);
         CacheSpec.checkLongProperty(property.getOrDefault(ICEBERG_TABLE_CACHE_TTL_SECOND, null),
@@ -286,7 +294,7 @@ public abstract class IcebergExternalCatalog extends ExternalCatalog {
         ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
         cacheMgr.removeCatalogByEngine(getId(), IcebergExternalMetaCache.ENGINE);
         Catalog retiredCatalog = catalog;
-        RESTSessionCatalog retiredRestCatalog = msProperties instanceof IcebergRestProperties
+        BaseViewSessionCatalog retiredRestCatalog = msProperties instanceof IcebergRestProperties
                 ? ((IcebergRestProperties) msProperties).getRestSessionCatalog() : null;
         catalog = null;
         resourceTracker.retireCurrent(() -> {

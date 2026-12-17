@@ -54,6 +54,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -335,8 +336,14 @@ public class VariantSubPathPruning implements CustomRewriter {
                         constExprs.get(j).add(new Alias(pushDownExpr));
 
                     }
+                    DataType slotType = entry.getValue().get(0).getDataType();
+                    DataType outputSlotType = (slotType instanceof VariantType
+                            && ((VariantType) slotType).isExecutionV2())
+                            ? (((VariantType) slotType).isComputeV2()
+                                    ? VariantType.COMPUTE_V2_INSTANCE : VariantType.INSTANCE)
+                            : slotType;
                     SlotReference outputSlot = new SlotReference(StatementScopeIdGenerator.newExprId(),
-                            entry.getValue().get(0).getName(), entry.getValue().get(0).getDataType(),
+                            entry.getValue().get(0).getName(), outputSlotType,
                             true, ImmutableList.of());
                     outputs.add(outputSlot);
                     // update element to slot map

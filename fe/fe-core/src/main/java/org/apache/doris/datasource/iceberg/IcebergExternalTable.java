@@ -44,6 +44,8 @@ import org.apache.doris.mtmv.MTMVSnapshotIdSnapshot;
 import org.apache.doris.mtmv.MTMVSnapshotIf;
 import org.apache.doris.nereids.trees.plans.commands.info.SortFieldInfo;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.cache.SqlCacheVersion;
+import org.apache.doris.qe.cache.SqlCacheVersionProvider;
 import org.apache.doris.statistics.AnalysisInfo;
 import org.apache.doris.statistics.BaseAnalysisTask;
 import org.apache.doris.statistics.ExternalAnalysisTask;
@@ -56,14 +58,17 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.view.SQLViewRepresentation;
 import org.apache.iceberg.view.View;
 import org.apache.iceberg.view.ViewVersion;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,7 +76,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTableIf, MTMVBaseTableIf, MvccTable {
+public class IcebergExternalTable extends ExternalTable
+        implements MTMVRelatedTableIf, MTMVBaseTableIf, MvccTable, SqlCacheVersionProvider {
 
     private boolean isValidRelatedTableCached = false;
     private boolean isValidRelatedTable = false;
@@ -82,6 +88,27 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
     public IcebergExternalTable(long id, String name, String remoteName, IcebergExternalCatalog catalog,
             IcebergExternalDatabase db) {
         super(id, name, remoteName, catalog, db, TableType.ICEBERG_EXTERNAL_TABLE);
+    }
+
+    @Override
+    public Optional<SqlCacheVersion> getSqlCacheVersion(Optional<MvccSnapshot> snapshot) {
+        return IcebergUtils.withSnapshotCacheValue(snapshot, this, IcebergExternalTable::sqlCacheVersionOf);
+    }
+
+    static Optional<SqlCacheVersion> sqlCacheVersionOf(IcebergSnapshotCacheValue value) {
+        Optional<Table> table = value.getIcebergTable();
+        if (!table.isPresent() || !(table.get() instanceof HasTableOperations)) {
+            return Optional.empty();
+        }
+        TableMetadata metadata = ((HasTableOperations) table.get())
+                .operations().current();
+        if (metadata.uuid() == null || metadata.metadataFileLocation() == null) {
+            return Optional.empty();
+        }
+        IcebergSnapshot selected = value.getSnapshot();
+        String identity = metadata.uuid() + "|" + metadata.metadataFileLocation()
+                + "|" + selected.getSnapshotId() + "|" + selected.getSchemaId();
+        return Optional.of(new SqlCacheVersion(identity, metadata.lastUpdatedMillis()));
     }
 
     @Override
@@ -111,6 +138,10 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
     @Override
     public Optional<SchemaCacheValue> getSchemaCacheValue() {
         return withMissingTableRepair(() -> {
+            // An empty view snapshot must not fall back to the table metadata cache.
+            if (isView()) {
+                return Optional.of(IcebergUtils.getSchemaCacheValue(this, IcebergUtils.NEWEST_SCHEMA_ID));
+            }
             return Optional.of(IcebergUtils.withSnapshotCacheValue(
                     MvccUtil.getSnapshotFromContext(this), this,
                     snapshotValue -> IcebergUtils.getSchemaCacheValue(this, snapshotValue)));
@@ -169,11 +200,14 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
 
     @Override
     public Map<String, PartitionItem> getAndCopyPartitionItems(Optional<MvccSnapshot> snapshot) {
-        return Maps.newHashMap(IcebergUtils.getIcebergPartitionItems(snapshot, this));
+        return Maps.newHashMap(getNameToPartitionItems(snapshot));
     }
 
     @Override
     public Map<String, PartitionItem> getNameToPartitionItems(Optional<MvccSnapshot> snapshot) {
+        if (isView()) {
+            return Collections.emptyMap();
+        }
         return IcebergUtils.getIcebergPartitionItems(snapshot, this);
     }
 
@@ -189,27 +223,22 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
 
     @Override
     public List<Column> getPartitionColumns(Optional<MvccSnapshot> snapshot) {
+        if (isView()) {
+            return Collections.emptyList();
+        }
         return IcebergUtils.getIcebergPartitionColumns(snapshot, this);
     }
 
     @Override
     public MTMVSnapshotIf getPartitionSnapshot(String partitionName, MTMVRefreshContext context,
                                                Optional<MvccSnapshot> snapshot) throws AnalysisException {
-        IcebergSnapshotCacheValue snapshotValue = IcebergUtils.getSnapshotCacheValue(snapshot, this);
-        long latestSnapshotId = snapshotValue.getPartitionInfo().getLatestSnapshotId(partitionName);
-        // If partition snapshot ID is unavailable (<= 0), fallback to table snapshot ID
-        // This can happen when last_updated_snapshot_id is null in Iceberg metadata
-        if (latestSnapshotId <= 0) {
-            long tableSnapshotId = snapshotValue.getSnapshot().getSnapshotId();
-            // If table snapshot ID is also invalid, it means empty table
-            if (tableSnapshotId <= 0) {
-                throw new AnalysisException("can not find partition: " + partitionName
-                        + ", and table snapshot ID is also invalid");
-            }
-            // Use table snapshot ID as fallback when partition snapshot ID is unavailable
-            return new MTMVSnapshotIdSnapshot(tableSnapshotId);
-        }
-        return new MTMVSnapshotIdSnapshot(latestSnapshotId);
+        return IcebergUtils.getPartitionSnapshot(partitionName, IcebergUtils.getSnapshotCacheValue(snapshot, this));
+    }
+
+    @Override
+    public Map<String, MTMVSnapshotIf> getPartitionSnapshots(Set<String> partitionNames,
+            MTMVRefreshContext context, Optional<MvccSnapshot> snapshot) throws AnalysisException {
+        return IcebergUtils.getPartitionSnapshots(this, partitionNames, context, snapshot);
     }
 
     @Override
@@ -227,9 +256,8 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
 
     @Override
     public long getNewestUpdateVersionOrTime() {
-        return IcebergUtils.getLatestSnapshotCacheValue(this)
-                .getPartitionInfo().getNameToIcebergPartition().values().stream()
-                .mapToLong(IcebergPartition::getLastUpdateTime).max().orElse(0);
+        return IcebergUtils.withLatestSnapshotCacheValue(this,
+                IcebergSnapshotCacheValue::getNewestPartitionUpdateTime);
     }
 
     @Override
@@ -244,7 +272,9 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
      */
     @Override
     public synchronized boolean isValidRelatedTable() {
-        makeSureInitialized();
+        if (isView()) {
+            return false;
+        }
         if (isValidRelatedTableCached) {
             return isValidRelatedTable;
         }
@@ -264,6 +294,11 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
     public MvccSnapshot loadSnapshot(Optional<TableSnapshot> tableSnapshot, Optional<TableScanParams> scanParams) {
         return withMissingTableRepair(() -> {
             if (isView()) {
+                // View expansion cannot apply relation scan parameters to the base tables.
+                if (scanParams.isPresent()) {
+                    throw new UnsupportedOperationException(
+                            "view not supported with scan params: @" + scanParams.get().getParamType());
+                }
                 return new EmptyMvccSnapshot();
             } else {
                 return new IcebergMvccSnapshot(IcebergUtils.getSnapshotCacheValue(
@@ -290,6 +325,10 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
     @Override
     public List<Column> getFullSchema(Optional<MvccSnapshot> snapshot) {
         return withMissingTableRepair(() -> {
+            // Views have no physical row-id or row-lineage metadata.
+            if (isView()) {
+                return new ArrayList<>(IcebergUtils.getIcebergSchema(this, snapshot));
+            }
             return IcebergUtils.withSnapshotCacheValue(snapshot, this, this::projectFullSchema);
 
         });
@@ -346,7 +385,7 @@ public class IcebergExternalTable extends ExternalTable implements MTMVRelatedTa
 
     @Override
     public boolean supportInternalPartitionPruned() {
-        return true;
+        return !isView();
     }
 
     @Override

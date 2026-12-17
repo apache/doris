@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "common/object_pool.h"
@@ -256,6 +257,56 @@ TEST_F(BloomFilterFuncTest, RawFixedProbeUsesTheSameHashAsColumnProbe) {
     std::array<uint8_t, 4> column_matches {};
     filter.find_fixed_len(probe_column, column_matches.data());
     EXPECT_EQ(column_matches, raw_matches);
+}
+
+TEST_F(BloomFilterFuncTest, EmptyRawIntBloomRejectsRowsAcrossBatchThreshold) {
+    BloomFilterFunc<TYPE_INT> filter(false);
+    RuntimeFilterParams params {.bloom_filter_size = 1024};
+    filter.init_params(&params);
+    ASSERT_TRUE(filter.init_with_fixed_length(1024).ok());
+    const std::array<int32_t, 32> values {};
+    for (size_t rows : {31, 32}) {
+        std::array<uint8_t, 33> matches;
+        matches.fill(1);
+        ASSERT_TRUE(filter.find_batch_raw_fixed(reinterpret_cast<const uint8_t*>(values.data()),
+                                                rows, sizeof(int32_t), matches.data())
+                            .ok());
+        for (size_t i = 0; i < matches.size(); ++i) {
+            EXPECT_EQ(matches[i], i >= rows);
+        }
+    }
+}
+
+TEST_F(BloomFilterFuncTest, RawIntBatchPreservesMaskForUnalignedSignedValues) {
+    BloomFilterFunc<TYPE_INT> filter(false);
+    RuntimeFilterParams params {.bloom_filter_size = 1024};
+    filter.init_params(&params);
+    ASSERT_TRUE(filter.init_with_fixed_length(1024).ok());
+
+    constexpr size_t rows = 37;
+    auto build = ColumnInt32::create();
+    auto probes = ColumnInt32::create();
+    std::array<uint8_t, rows * sizeof(int32_t) + 1> values {};
+    std::array<uint8_t, rows> matches;
+    for (size_t row = 0; row < rows; ++row) {
+        const int32_t key = static_cast<int32_t>(row) - 20;
+        if (row % 3 == 0) {
+            build->insert_value(key);
+        }
+        probes->insert_value(key);
+        std::memcpy(values.data() + 1 + row * sizeof(key), &key, sizeof(key));
+        matches[row] = row % 5 == 0 ? 0 : 0xFF;
+    }
+    filter.insert_fixed_len(std::move(build), 0);
+    std::array<uint8_t, rows> expected {};
+    filter.find_fixed_len(std::move(probes), expected.data());
+    for (size_t row = 0; row < rows; ++row) {
+        expected[row] &= matches[row];
+    }
+    ASSERT_TRUE(
+            filter.find_batch_raw_fixed(values.data() + 1, rows, sizeof(int32_t), matches.data())
+                    .ok());
+    EXPECT_EQ(matches, expected);
 }
 
 TEST_F(BloomFilterFuncTest, RawFixedProbeMatchesBuildHashForEveryFixedRuntimeFilterType) {

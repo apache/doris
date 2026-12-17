@@ -44,7 +44,6 @@
 #include "common/factory_creator.h"
 #include "common/status.h"
 #include "exec/scan/vector_search_user_params.h"
-#include "io/fs/s3_file_system.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/task_execution_context.h"
 #include "runtime/workload_group/workload_group.h"
@@ -52,6 +51,9 @@
 #include "util/timezone_utils.h"
 
 namespace doris {
+namespace io {
+class ObjStorageFileSystem;
+} // namespace io
 class RuntimeFilter;
 
 inline int32_t get_execution_rpc_timeout_ms(int32_t execution_timeout_sec) {
@@ -218,6 +220,7 @@ public:
         TimezoneUtils::find_cctz_time_zone(_timezone, _timezone_obj);
     }
     const std::string& lc_time_names() const { return _lc_time_names; }
+    void set_lc_time_names(const std::string& lc_time_names) { _lc_time_names = lc_time_names; }
     const std::string& user() const { return _user; }
     const TUniqueId& query_id() const { return _query_id; }
     const TUniqueId& fragment_instance_id() const { return _fragment_instance_id; }
@@ -869,6 +872,8 @@ public:
         params.hnsw_check_relative_distance = _query_options.hnsw_check_relative_distance;
         params.hnsw_bounded_queue = _query_options.hnsw_bounded_queue;
         params.ivf_nprobe = _query_options.ivf_nprobe;
+        params.ivf_nprobe_ratio =
+                _query_options.__isset.ivf_nprobe_ratio ? _query_options.ivf_nprobe_ratio : 0.0;
         params.ann_index_candidate_rows_threshold =
                 _query_options.__isset.ann_index_candidate_rows_threshold
                         ? _query_options.ann_index_candidate_rows_threshold
@@ -1017,7 +1022,7 @@ private:
     RuntimeState(const RuntimeState&);
 
     // save error log to s3
-    std::shared_ptr<io::S3FileSystem> _s3_error_fs;
+    std::shared_ptr<io::ObjStorageFileSystem> _error_log_fs;
     // error file path on s3, ${bucket}/${prefix}/error_log/${label}_${fragment_instance_id}
     std::string _s3_error_log_file_path;
     // Protects the load error log stream, paths, and first error message.

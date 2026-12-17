@@ -91,7 +91,7 @@ private:
     RuntimeProfile::Counter* _insert_keys_to_column_timer = nullptr;
 
     bool _should_expand_hash_table = true;
-    int64_t _cur_num_rows_returned = 0;
+    int64_t _bypassed_input_rows = 0;
     Arena _agg_arena_pool;
     AggregatedDataVariantsUPtr _agg_data = nullptr;
     std::vector<AggFnEvaluator*> _aggregate_evaluators;
@@ -201,7 +201,7 @@ public:
     StreamingAggOperatorX(ObjectPool* pool, int operator_id, const TPlanNode& tnode,
                           const DescriptorTbl& descs);
 #ifdef BE_TEST
-    StreamingAggOperatorX() : _is_first_phase {false} {}
+    explicit StreamingAggOperatorX(bool is_first_phase = false) : _is_first_phase(is_first_phase) {}
 #endif
 
     ~StreamingAggOperatorX() override = default;
@@ -215,25 +215,7 @@ public:
     void set_low_memory_mode(RuntimeState* state) override {
         _spill_streaming_agg_mem_limit = 1024 * 1024;
     }
-    DataDistribution required_data_distribution(RuntimeState* state) const override {
-        if (_child && _child->is_hash_join_probe() &&
-            state->enable_streaming_agg_hash_join_force_passthrough()) {
-            return DataDistribution(ExchangeType::PASSTHROUGH);
-        }
-        // Keep streaming aggregation on its inherited distribution unless the dedicated switch
-        // explicitly enables a local hash exchange.
-        if (!state->enable_local_exchange_before_streaming_agg() &&
-            !child_breaks_local_key_distribution(state)) {
-            return StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(state);
-        }
-        if (_partition_exprs.empty()) {
-            return _needs_finalize
-                           ? DataDistribution(ExchangeType::NOOP)
-                           : StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(
-                                     state);
-        }
-        return DataDistribution(ExchangeType::HASH_SHUFFLE, _partition_exprs);
-    }
+    DataDistribution required_data_distribution(RuntimeState* state) const override;
 
 private:
     friend class StreamingAggLocalState;
@@ -264,6 +246,7 @@ private:
     VExprContextSPtrs _probe_expr_ctxs;
     std::vector<AggFnEvaluator*> _aggregate_evaluators;
     bool _can_short_circuit = false;
+    bool _has_distinct_aggregate = false;
     std::vector<size_t> _make_nullable_keys;
     RowDescriptor _agg_fn_output_row_descriptor;
     // For sort limit

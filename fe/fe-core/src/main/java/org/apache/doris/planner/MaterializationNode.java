@@ -137,17 +137,21 @@ public class MaterializationNode extends PlanNode {
     }
 
     public void initNodeInfo() {
-        BeSelectionPolicy policy = new BeSelectionPolicy.Builder()
-                .needQueryAvailable()
-                .setRequireAliveBe()
-                .build();
         nodesInfo = new TPaloNodesInfo();
         ConnectContext context = ConnectContext.get();
         if (context == null) {
             context = new ConnectContext();
         }
         ComputeGroup computeGroup = context.getComputeGroupSafely();
-        for (Backend backend : policy.getCandidateBackends(computeGroup.getBackendList())) {
+        List<Backend> backends = computeGroup.getBackendList();
+        // Row IDs can refer to either compute or mix nodes. Keep every eligible backend.
+        BeSelectionPolicy policy = new BeSelectionPolicy.Builder()
+                .needQueryAvailable()
+                .setRequireAliveBe()
+                .preferComputeNode(true)
+                .assignExpectBeNum(backends.size())
+                .build();
+        for (Backend backend : policy.getCandidateBackends(backends)) {
             nodesInfo.addToNodes(new TNodeInfo(backend.getId(), 0, backend.getHost(), backend.getBrpcPort()));
         }
     }

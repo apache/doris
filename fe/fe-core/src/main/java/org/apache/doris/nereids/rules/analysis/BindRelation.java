@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.AggStateType;
@@ -44,6 +45,7 @@ import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalTable.DLAType;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergSysExternalTable;
+import org.apache.doris.datasource.mvcc.MvccReadSelector;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonScanParams;
@@ -107,6 +109,7 @@ import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.AutoCloseSessionVariable;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.cache.SqlCacheVersionProvider;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -228,14 +231,17 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return getLogicalPlan(table, unboundRelation, tableQualifier, cascadesContext);
     }
 
-    private LogicalPlan makeOlapScan(TableIf table, UnboundRelation unboundRelation, List<String> qualifier,
+    private LogicalPlan makeOlapScan(OlapTable table, UnboundRelation unboundRelation, List<String> qualifier,
             CascadesContext cascadesContext) {
+        if (table.isVariantValuesIndexExecutionDisabled()) {
+            throw new AnalysisException(InvertedIndexUtil.VARIANT_VALUES_INDEX_REQUIRES_V2);
+        }
         LogicalOlapScan scan;
         List<Long> partIds = getPartitionIds(table, unboundRelation, qualifier);
         List<Long> tabletIds = unboundRelation.getTabletIds();
         if (!CollectionUtils.isEmpty(partIds) && !unboundRelation.getIndexName().isPresent()) {
             scan = new LogicalOlapScan(unboundRelation.getRelationId(),
-                    (OlapTable) table, qualifier, partIds,
+                    table, qualifier, partIds,
                     tabletIds, unboundRelation.getHints(),
                     unboundRelation.getTableSample(),
                     ImmutableList.of());
@@ -243,23 +249,22 @@ public class BindRelation extends OneAnalysisRuleFactory {
             Optional<String> indexName = unboundRelation.getIndexName();
             // For direct mv scan.
             if (indexName.isPresent()) {
-                OlapTable olapTable = (OlapTable) table;
-                Long indexId = olapTable.getIndexIdByName(indexName.get());
+                Long indexId = table.getIndexIdByName(indexName.get());
                 if (indexId == null) {
-                    throw new AnalysisException("Table " + olapTable.getName()
+                    throw new AnalysisException("Table " + table.getName()
                         + " doesn't have materialized view " + indexName.get());
                 }
-                PreAggStatus preAggStatus = olapTable.isDupKeysOrMergeOnWrite() ? PreAggStatus.unset()
+                PreAggStatus preAggStatus = table.isDupKeysOrMergeOnWrite() ? PreAggStatus.unset()
                         : PreAggStatus.off("For direct index scan on mor/agg.");
 
                 scan = new LogicalOlapScan(unboundRelation.getRelationId(),
-                    (OlapTable) table, qualifier, tabletIds,
-                    CollectionUtils.isEmpty(partIds) ? ((OlapTable) table).getPartitionIds() : partIds, indexId,
+                    table, qualifier, tabletIds,
+                    CollectionUtils.isEmpty(partIds) ? table.getPartitionIds() : partIds, indexId,
                     preAggStatus, CollectionUtils.isEmpty(partIds) ? ImmutableList.of() : partIds,
                     unboundRelation.getHints(), unboundRelation.getTableSample(), ImmutableList.of());
             } else {
                 scan = new LogicalOlapScan(unboundRelation.getRelationId(),
-                    (OlapTable) table, qualifier, tabletIds, unboundRelation.getHints(),
+                    table, qualifier, tabletIds, unboundRelation.getHints(),
                     unboundRelation.getTableSample(), ImmutableList.of());
             }
         }
@@ -277,7 +282,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         } else {
             // it's a duplicate, unique or hash distribution agg table
             // add delete sign filter on olap scan if needed
-            return checkAndAddDeleteSignFilter(scan, ConnectContext.get(), (OlapTable) table);
+            return checkAndAddDeleteSignFilter(scan, ConnectContext.get(), table);
         }
     }
 
@@ -418,6 +423,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }
 
         SysTableResolver.SysTablePlan sysTablePlan = sysTablePlanOpt.get();
+        // System tables lack SQL cache dependencies, even when a rewrite eliminates the scan.
+        cascadesContext.getStatementContext().getSqlCacheContext()
+                .ifPresent(cache -> cache.setHasUnsupportedTables(true));
 
         // Native path: create system external table and return LogicalFileScan
         if (sysTablePlan.isNative()) {
@@ -487,7 +495,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             switch (table.getType()) {
                 case OLAP:
                 case MATERIALIZED_VIEW:
-                    return makeOlapScan(table, unboundRelation, qualifierWithoutTableName, cascadesContext);
+                    return makeOlapScan((OlapTable) table, unboundRelation, qualifierWithoutTableName, cascadesContext);
                 case VIEW:
                     View view = (View) table;
                     isView = true;
@@ -635,9 +643,18 @@ public class BindRelation extends OneAnalysisRuleFactory {
                             sqlCacheContext.setHasUnsupportedTables(true);
                         } else if (table instanceof OlapTable) {
                             sqlCacheContext.addUsedTable(table);
-                        } else if (table instanceof HMSExternalTable
+                        } else if ((table instanceof HMSExternalTable || table instanceof SqlCacheVersionProvider)
                                 && cascadesContext.getConnectContext().getSessionVariable().enableHiveSqlCache) {
-                            sqlCacheContext.addUsedTable(table);
+                            TableScanParams params = unboundRelation.getScanParams();
+                            if (params != null && !params.isBranch() && !params.isTag()) {
+                                sqlCacheContext.setHasUnsupportedTables(true);
+                            } else {
+                                MvccReadSelector selector = MvccReadSelector.of(unboundRelation.getTableSnapshot(),
+                                        Optional.ofNullable(params));
+                                sqlCacheContext.addUsedTable(table, cascadesContext.getStatementContext()
+                                        .getSnapshot(table, selector.getTableSnapshot(), selector.getScanParams()),
+                                        selector);
+                            }
                         } else {
                             sqlCacheContext.setHasUnsupportedTables(true);
                         }

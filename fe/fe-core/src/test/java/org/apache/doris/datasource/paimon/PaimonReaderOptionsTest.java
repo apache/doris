@@ -17,16 +17,17 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.privilege.PrivilegeChecker;
-import org.apache.paimon.privilege.PrivilegedFileStoreTable;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.CatalogEnvironment;
@@ -44,6 +45,55 @@ import java.util.Collections;
 import java.util.Map;
 
 public class PaimonReaderOptionsTest {
+
+    @Test
+    void testRuntimeCapNormalizesEveryPlanningLeafIndependently() {
+        FileStoreTable empty = newFileStoreTable("empty", Collections.emptyMap());
+        FileStoreTable explicit = newFileStoreTable("explicit", ImmutableMap.of(
+                CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "1"));
+
+        FileStoreTable safeEmpty = (FileStoreTable) PaimonReaderOptions.runtimeSafeTable(empty, 512);
+        FallbackReadFileStoreTable explicitThenEmpty = (FallbackReadFileStoreTable)
+                PaimonReaderOptions.runtimeSafeTable(
+                        new FallbackReadFileStoreTable(explicit, empty, true), 512);
+        FallbackReadFileStoreTable emptyThenExplicit = (FallbackReadFileStoreTable)
+                PaimonReaderOptions.runtimeSafeTable(
+                        new FallbackReadFileStoreTable(empty, explicit, true), 512);
+        Assertions.assertEquals("256", safeEmpty.options()
+                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
+        Assertions.assertEquals("1", explicitThenEmpty.wrapped().options()
+                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
+        Assertions.assertEquals("256", explicitThenEmpty.other().options()
+                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
+        Assertions.assertEquals("256", emptyThenExplicit.wrapped().options()
+                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
+        Assertions.assertEquals("1", emptyThenExplicit.other().options()
+                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
+    }
+
+    @Test
+    void testHmsAppliesReaderOverridesToMainAndBranchWithoutMutatingThePhysicalTable() throws Exception {
+        String batch = CoreOptions.READ_BATCH_SIZE.key();
+        FileStoreTable physical = newFileStoreTable("events", ImmutableMap.of(batch, "0"));
+        Catalog sdk = Mockito.mock(Catalog.class);
+        NameMapping names = new NameMapping(7L, "db", "events", "remote_db", "remote_events");
+        Mockito.when(sdk.getTable(Identifier.create("remote_db", "remote_events"))).thenReturn(physical);
+        Mockito.when(sdk.getTable(new Identifier("remote_db", "remote_events", "audit", null)))
+                .thenReturn(physical);
+        try (PaimonHmsReadOps ops = new PaimonHmsReadOps(sdk, new ExecutionAuthenticator() { },
+                ImmutableMap.of(PaimonReaderOptions.TABLE_OPTION_PREFIX + batch, "1024"))) {
+            Table main = ops.loadTable(names, null);
+            Table branch = ops.loadTable(names, "audit");
+            Assertions.assertEquals("1024", main.options().get(batch));
+            Assertions.assertEquals("1024", branch.options().get(batch));
+            PaimonReaderOptions.validateEffectiveTable(main);
+            Table alias = PaimonScanParams.applyOptions(main, ImmutableMap.of(batch, "4096"));
+            Assertions.assertEquals("4096", alias.options().get(batch));
+            Assertions.assertEquals("1024", main.options().get(batch));
+            Assertions.assertEquals("0", physical.options().get(batch));
+        }
+        Mockito.verify(sdk).close();
+    }
 
     @Test
     void testSupportsSafeBatchReadOptions() {
@@ -118,39 +168,6 @@ public class PaimonReaderOptionsTest {
     }
 
     @Test
-    void testRuntimeCapNormalizesEveryPlanningLeafIndependently() {
-        FileStoreTable empty = newFileStoreTable("empty", Collections.emptyMap());
-        FileStoreTable explicit = newFileStoreTable("explicit", ImmutableMap.of(
-                CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "1"));
-
-        FileStoreTable safeEmpty = (FileStoreTable) PaimonReaderOptions.runtimeSafeTable(empty, 512);
-        FallbackReadFileStoreTable explicitThenEmpty = (FallbackReadFileStoreTable)
-                PaimonReaderOptions.runtimeSafeTable(
-                        new FallbackReadFileStoreTable(explicit, empty, true), 512);
-        FallbackReadFileStoreTable emptyThenExplicit = (FallbackReadFileStoreTable)
-                PaimonReaderOptions.runtimeSafeTable(
-                        new FallbackReadFileStoreTable(empty, explicit, true), 512);
-        FileStoreTable privileged = PrivilegedFileStoreTable.wrap(
-                new FallbackReadFileStoreTable(explicit, empty, true),
-                Mockito.mock(PrivilegeChecker.class), Identifier.create("db", "table"));
-        Table normalizedDelegate = PaimonReaderOptions.runtimeSafeTable(privileged, 512);
-
-        Assertions.assertEquals("256", safeEmpty.options()
-                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
-        Assertions.assertEquals("1", explicitThenEmpty.wrapped().options()
-                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
-        Assertions.assertEquals("256", explicitThenEmpty.other().options()
-                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
-        Assertions.assertEquals("256", emptyThenExplicit.wrapped().options()
-                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
-        Assertions.assertEquals("1", emptyThenExplicit.other().options()
-                .get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
-        Assertions.assertInstanceOf(FallbackReadFileStoreTable.class, normalizedDelegate);
-        Assertions.assertEquals("256", ((FallbackReadFileStoreTable) normalizedDelegate)
-                .other().options().get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
-    }
-
-    @Test
     void testRuntimeCapPreservesPrimaryBranchPriority() throws Exception {
         FileStoreTable main = newFileStoreTable("main", ImmutableMap.of(
                 CoreOptions.SCAN_PRIMARY_BRANCH.key(), "primary",
@@ -179,18 +196,6 @@ public class PaimonReaderOptionsTest {
         // Old FE payloads only represented fallback reads and may not carry either selector.
         Assertions.assertTrue(PaimonReaderOptions.isWrappedFirst(
                 fallbackTable(Collections.emptyMap())));
-    }
-
-    @Test
-    void testSystemSourceKeepsFallbackAsOutermostPlanningDecorator() {
-        FileStoreTable main = newFileStoreTable("main", Collections.emptyMap());
-        FileStoreTable fallback = newFileStoreTable("fallback", Collections.emptyMap());
-        FallbackReadFileStoreTable pair = new FallbackReadFileStoreTable(main, fallback, true);
-        FileStoreTable privileged = PrivilegedFileStoreTable.wrap(
-                pair, Mockito.mock(PrivilegeChecker.class),
-                Identifier.create("db", "privileged_fallback"));
-
-        Assertions.assertSame(pair, PaimonTableDecorators.unwrapToFallbackOrBase(privileged));
     }
 
     @Test
@@ -279,21 +284,6 @@ public class PaimonReaderOptionsTest {
                         PaimonReaderOptions.MAX_MANIFEST_PARALLELISM),
                 PaimonReaderOptions.backendManifestParallelismCap(
                         new FallbackReadFileStoreTable(main, fallback, true)).getAsInt());
-    }
-
-    @Test
-    void testRejectUnsafeFallbackHiddenByPrivilegeDelegate() {
-        FileStoreTable main = newFileStoreTable("privileged_main", Collections.emptyMap());
-        FileStoreTable fallback = newFileStoreTable(
-                "privileged_fallback", ImmutableMap.of("scan.manifest.parallelism", "0"));
-        FileStoreTable fallbackReadTable = new FallbackReadFileStoreTable(main, fallback, true);
-        FileStoreTable privilegedTable = PrivilegedFileStoreTable.wrap(
-                fallbackReadTable,
-                Mockito.mock(PrivilegeChecker.class),
-                Identifier.create("db", "table"));
-
-        Assertions.assertThrows(IllegalArgumentException.class,
-                () -> PaimonReaderOptions.validateEffectiveTable(privilegedTable));
     }
 
     private FileStoreTable newFileStoreTable(String name, Map<String, String> options) {

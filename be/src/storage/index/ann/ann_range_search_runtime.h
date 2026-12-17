@@ -53,7 +53,7 @@ struct AnnRangeSearchRuntime {
      * 
      * Initializes the structure with:
      * - Range search disabled by default
-     * - Less-than-or-equal comparison mode
+     * - Strict less-than comparison mode
      * - Zero radius and invalid metric type
      * - Null query vector pointer
      */
@@ -81,6 +81,7 @@ struct AnnRangeSearchRuntime {
     AnnRangeSearchRuntime(const AnnRangeSearchRuntime& other)
             : is_ann_range_search(other.is_ann_range_search),
               is_le_or_lt(other.is_le_or_lt),
+              include_boundary(other.include_boundary),
               src_col_idx(other.src_col_idx),
               dim(other.dim),
               dst_col_idx(other.dst_col_idx),
@@ -101,6 +102,7 @@ struct AnnRangeSearchRuntime {
     AnnRangeSearchRuntime& operator=(const AnnRangeSearchRuntime& other) {
         is_ann_range_search = other.is_ann_range_search;
         is_le_or_lt = other.is_le_or_lt;
+        include_boundary = other.include_boundary;
         src_col_idx = other.src_col_idx;
         dst_col_idx = other.dst_col_idx;
         radius = other.radius;
@@ -126,14 +128,15 @@ struct AnnRangeSearchRuntime {
 
     // Core search configuration
     bool is_ann_range_search = false;          ///< Flag indicating if ANN range search is enabled
-    bool is_le_or_lt = true;                   ///< Comparison mode: true for <=, false for <
+    bool is_le_or_lt = true;                   ///< true for LE/LT, false for GE/GT
+    bool include_boundary = false;             ///< true for LE/GE, false for LT/GT
     size_t src_col_idx = 0;                    ///< Source column index in the schema
     size_t dim = 0;                            ///< Dimensionality of the vector space
     int64_t dst_col_idx = -1;                  ///< Destination column index (-1 if not applicable)
     double radius = 0.0;                       ///< Search radius/distance threshold
     AnnIndexMetric metric_type;                ///< Distance metric (L2, Inner Product, etc.)
     doris::VectorSearchUserParams user_params; ///< User-defined search parameters
-    IColumn::Ptr query_value;                  ///< Query vector data (deep copied)
+    ColumnFloat32::Ptr query_value;            ///< Query vector data
 };
 #include "common/compile_check_end.h"
 } // namespace doris::segment_v2

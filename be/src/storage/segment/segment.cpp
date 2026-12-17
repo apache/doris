@@ -370,9 +370,8 @@ io::UInt128Wrapper Segment::file_cache_key(std::string_view rowset_id, uint32_t 
 }
 
 int64_t Segment::get_metadata_size() const {
-    std::shared_ptr<SegmentFooterPB> footer_pb_shared = _footer_pb.lock();
-    return sizeof(Segment) + (_pk_index_meta ? _pk_index_meta->ByteSizeLong() : 0) +
-           (footer_pb_shared ? footer_pb_shared->ByteSizeLong() : 0);
+    // The segment footer is owned and tracked by StoragePageCache, so it is not counted here.
+    return sizeof(Segment) + (_pk_index_meta ? _pk_index_meta->ByteSizeLong() : 0);
 }
 
 void Segment::update_metadata_size() {
@@ -544,7 +543,7 @@ Status Segment::new_iterator(SchemaSPtr schema, const StorageReadOptions& read_o
 }
 
 Status Segment::_write_error_file(size_t file_size, size_t offset, size_t bytes_read, char* data,
-                                  io::IOContext& io_ctx) {
+                                  io::IOContext& io_ctx) const {
     if (!config::enbale_dump_error_file || !doris::config::is_cloud_mode()) {
         return Status::OK();
     }
@@ -604,8 +603,12 @@ Status Segment::_write_error_file(size_t file_size, size_t offset, size_t bytes_
     return Status::OK(); // already exists
 };
 
+// Parses the footer into the caller-owned output object without modifying any
+// Segment member (the reason this method is const). Concurrent cache misses may
+// parse independent, content-identical footer copies; sharing is handled by
+// StoragePageCache in _get_segment_footer().
 Status Segment::_parse_footer(std::shared_ptr<SegmentFooterPB>& footer, OlapReaderStatistics* stats,
-                              const io::IOContext* source_io_ctx) {
+                              const io::IOContext* source_io_ctx) const {
     // Footer := SegmentFooterPB, FooterPBSize(4), FooterPBChecksum(4), MagicNumber(4)
     auto file_size = _file_reader->size();
     if (file_size < 12) {
@@ -837,34 +840,14 @@ Status Segment::_create_column_meta_once(OlapReaderStatistics* stats,
     return _create_column_meta_once_call.call([this, stats, source_io_ctx] {
         std::shared_ptr<SegmentFooterPB> footer_pb_shared;
         RETURN_IF_ERROR(_get_segment_footer(footer_pb_shared, stats, source_io_ctx));
-        return _create_column_meta(*footer_pb_shared, stats, source_io_ctx);
+        return _create_column_meta(*footer_pb_shared);
     });
 }
 
-Status Segment::_create_column_meta(const SegmentFooterPB& footer, OlapReaderStatistics* stats,
-                                    const io::IOContext* source_io_ctx) {
+Status Segment::_create_column_meta(const SegmentFooterPB& footer) {
     // Initialize column meta accessor which internally maintains uid -> column_ordinal mapping.
     _column_meta_accessor = std::make_unique<ColumnMetaAccessor>();
     RETURN_IF_ERROR(_column_meta_accessor->init(footer, _file_reader));
-
-    if (config::enable_adaptive_batch_size) {
-        // Cache raw_data_bytes per column uid for adaptive batch size prediction.
-        // This runs under call_once, so no thread-safety concerns.
-        auto st = _column_meta_accessor->traverse_metas(
-                footer,
-                [this](const ColumnMetaPB& meta) {
-                    if (meta.has_unique_id() && meta.unique_id() != -1 &&
-                        meta.has_raw_data_bytes()) {
-                        _column_uid_to_raw_bytes[meta.unique_id()] = meta.raw_data_bytes();
-                    }
-                },
-                stats, source_io_ctx);
-
-        if (!st.ok()) {
-            LOG(WARNING) << "Failed to traverse column metas to cache raw_data_bytes, error: "
-                         << st.to_string();
-        }
-    }
 
     _column_reader_cache = std::make_unique<ColumnReaderCache>(
             _column_meta_accessor.get(), _tablet_schema, _file_reader, _num_rows,
@@ -902,11 +885,11 @@ Status Segment::new_default_iterator(const TabletColumn& tablet_column,
 // in the new schema column c's cid == 2
 // but in the old schema column b's cid == 2
 // but they are not the same column
-Status Segment::new_column_iterator(const TabletColumn& tablet_column,
-                                    std::unique_ptr<ColumnIterator>* iter,
-                                    const StorageReadOptions* opt,
-                                    const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>*
-                                            variant_sparse_column_cache) {
+Status Segment::new_column_iterator(
+        const TabletColumn& tablet_column, std::unique_ptr<ColumnIterator>* iter,
+        const StorageReadOptions* opt,
+        const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>* variant_sparse_column_cache,
+        uint64_t* column_raw_data_bytes) {
     if (opt->runtime_state != nullptr) {
         _be_exec_version = opt->runtime_state->be_exec_version();
     }
@@ -919,6 +902,9 @@ Status Segment::new_column_iterator(const TabletColumn& tablet_column,
     // If column meta for this uid is not found in this segment, use default iterator.
     if (!_column_meta_accessor->has_column_uid(unique_id)) {
         RETURN_IF_ERROR(new_default_iterator(tablet_column, iter));
+        if (column_raw_data_bytes != nullptr) {
+            *column_raw_data_bytes = 0;
+        }
         return Status::OK();
     }
 
@@ -970,6 +956,12 @@ Status Segment::new_column_iterator(const TabletColumn& tablet_column,
                      << " column reader meta type: " << int(reader->get_meta_type());
         return Status::InternalError("different type between schema and column reader");
     }
+    // Dynamic paths such as v.a and v.b both resolve through the root reader, but must
+    // not each count the root's bytes. Only columns with their own physical uid contribute.
+    if (column_raw_data_bytes != nullptr) {
+        *column_raw_data_bytes = tablet_column.unique_id() >= 0 ? reader->raw_data_bytes() : 0;
+    }
+
     return Status::OK();
 }
 
@@ -984,6 +976,36 @@ Status Segment::get_column_reader(int32_t col_uid, std::shared_ptr<ColumnReader>
                                                           col_uid);
     }
     return _column_reader_cache->get_column_reader(col_uid, column_reader, stats, source_io_ctx);
+}
+
+Status Segment::get_variant_root_reader_for_desc(const TabletColumn& column,
+                                                 std::shared_ptr<ColumnReader>* reader,
+                                                 OlapReaderStatistics* stats) {
+    const auto uid = column.unique_id();
+    if (!_tablet_schema->has_column_unique_id(uid)) {
+        return Status::Error<ErrorCode::NOT_FOUND, false>(
+                "VARIANT root {} (uid {}) is absent from segment schema", column.name(), uid);
+    }
+
+    Status status = _create_column_meta_once(stats);
+    if (status.ok()) {
+        SCOPED_RAW_TIMER(&stats->segment_create_column_readers_timer_ns);
+        if (!_column_meta_accessor->has_column_uid(uid)) {
+            const auto& root = _tablet_schema->column_by_uid(uid);
+            if (!root.has_default_value() && !root.is_nullable()) {
+                return Status::Corruption("Required VARIANT root {} (uid {}) is missing",
+                                          root.name(), uid);
+            }
+            return Status::Error<ErrorCode::NOT_FOUND, false>(
+                    "VARIANT root {} (uid {}) has no segment metadata", root.name(), uid);
+        }
+        status = _column_reader_cache->get_column_reader(uid, reader, stats, nullptr);
+    }
+    if (status.is<ErrorCode::NOT_FOUND>()) {
+        return Status::IOError("Could not read segment metadata for VARIANT root {} (uid {}): {}",
+                               column.name(), uid, status.to_string());
+    }
+    return status;
 }
 
 Status Segment::traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor) {
@@ -1300,16 +1322,6 @@ Status Segment::seek_and_read_by_rowid(const TabletSchema& schema, SlotDescripto
 Status Segment::_get_segment_footer(std::shared_ptr<SegmentFooterPB>& footer_pb,
                                     OlapReaderStatistics* stats,
                                     const io::IOContext* source_io_ctx) {
-    std::shared_ptr<SegmentFooterPB> footer_pb_shared = _footer_pb.lock();
-    if (footer_pb_shared != nullptr) {
-        footer_pb = footer_pb_shared;
-        return Status::OK();
-    }
-
-    VLOG_DEBUG << fmt::format("Segment footer of {}:{}:{} is missing, try to load it",
-                              _file_reader->path().native(), _file_reader->size(),
-                              _file_reader->size() - 12);
-
     StoragePageCache* segment_footer_cache = ExecEnv::GetInstance()->get_storage_page_cache();
     DCHECK(segment_footer_cache != nullptr);
 
@@ -1324,6 +1336,10 @@ Status Segment::_get_segment_footer(std::shared_ptr<SegmentFooterPB>& footer_pb,
     //   as other index/metadata pages and avoids competing with DATA_PAGE budget.
     if (!segment_footer_cache->lookup(cache_key, &cache_handle,
                                       segment_v2::PageTypePB::INDEX_PAGE)) {
+        VLOG_DEBUG << fmt::format("Segment footer of {}:{}:{} is missing, try to load it",
+                                  _file_reader->path().native(), _file_reader->size(),
+                                  _file_reader->size() - 12);
+        std::shared_ptr<SegmentFooterPB> footer_pb_shared;
         RETURN_IF_ERROR(_parse_footer(footer_pb_shared, stats, source_io_ctx));
         segment_footer_cache->insert(cache_key, footer_pb_shared, footer_pb_shared->ByteSizeLong(),
                                      &cache_handle, segment_v2::PageTypePB::INDEX_PAGE);
@@ -1332,9 +1348,7 @@ Status Segment::_get_segment_footer(std::shared_ptr<SegmentFooterPB>& footer_pb,
                                   _file_reader->path().native(), _file_reader->size(),
                                   _file_reader->size() - 12);
     }
-    footer_pb_shared = cache_handle.get<std::shared_ptr<SegmentFooterPB>>();
-    _footer_pb = footer_pb_shared;
-    footer_pb = footer_pb_shared;
+    footer_pb = cache_handle.get<std::shared_ptr<SegmentFooterPB>>();
     return Status::OK();
 }
 

@@ -48,7 +48,7 @@
 #include "io/fs/broker_file_reader.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_reader.h"
-#include "io/fs/s3_file_reader.h"
+#include "io/fs/obj_storage_file_reader.h"
 #include "io/fs/tracing_file_reader.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
@@ -244,9 +244,7 @@ void CsvReader::_init_file_description() {
     if (_range.__isset.fs_name) {
         _file_description.fs_name = _range.fs_name;
     }
-    if (_range.__isset.file_cache_admission) {
-        _file_description.file_cache_admission = _range.file_cache_admission;
-    }
+    _file_description.set_cache_policy(_range, _system_properties.system_type);
 }
 
 Status CsvReader::init_reader(bool is_load) {

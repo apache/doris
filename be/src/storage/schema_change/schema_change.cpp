@@ -43,6 +43,8 @@
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "exec/common/util.hpp"
 #include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
@@ -127,44 +129,30 @@ public:
             int key_number = cast_set<int>(_tablet->num_key_columns());
 
             std::vector<AggregateFunctionPtr> agg_functions;
-            std::vector<AggregateDataPtr> agg_places;
+            // States must be destroyed before the functions they reference.
+            std::vector<std::unique_ptr<AggregateFunctionGuard>> agg_states;
+            agg_functions.reserve(columns - key_number);
+            agg_states.reserve(columns - key_number);
 
             for (int i = key_number; i < columns; i++) {
-                try {
-                    AggregateFunctionPtr function = tablet_schema->column(i).get_aggregate_function(
-                            AGG_LOAD_SUFFIX, tablet_schema->column(i).get_be_exec_version());
-                    if (!function) {
-                        return Status::InternalError(
-                                "could not find aggregate function on column {}, aggregation={}",
-                                tablet_schema->column(i).name(),
-                                tablet_schema->column(i).aggregation());
-                    }
-                    agg_functions.push_back(function);
-                    // create aggregate data
-                    auto* place = new char[function->size_of_data()];
-                    function->create(place);
-                    agg_places.push_back(place);
-                } catch (...) {
-                    for (int j = 0; j < i - key_number; ++j) {
-                        agg_functions[j]->destroy(agg_places[j]);
-                        delete[] agg_places[j];
-                    }
-                    throw;
+                AggregateFunctionPtr function = tablet_schema->column(i).get_aggregate_function(
+                        AGG_LOAD_SUFFIX, tablet_schema->column(i).get_be_exec_version());
+                if (!function) {
+                    return Status::InternalError(
+                            "could not find aggregate function on column {}, aggregation={}",
+                            tablet_schema->column(i).name(),
+                            tablet_schema->column(i).aggregation());
                 }
+                agg_functions.push_back(std::move(function));
+                agg_states.push_back(
+                        std::make_unique<AggregateFunctionGuard>(agg_functions.back().get()));
             }
-
-            DEFER({
-                for (int i = 0; i < columns - key_number; i++) {
-                    agg_functions[i]->destroy(agg_places[i]);
-                    delete[] agg_places[i];
-                }
-            });
 
             for (int i = 0; i < rows; i++) {
                 auto row_ref = row_refs[i];
                 for (int j = key_number; j < columns; j++) {
                     const auto* column_ptr = row_ref.get_column(j).get();
-                    agg_functions[j - key_number]->add(agg_places[j - key_number],
+                    agg_functions[j - key_number]->add(agg_states[j - key_number]->data(),
                                                        const_cast<const IColumn**>(&column_ptr),
                                                        row_ref.position, _arena);
                 }
@@ -181,9 +169,9 @@ public:
                         auto& column_ptr = finalized_block.get_by_position(j).column;
                         auto column = IColumn::mutate(std::move(column_ptr));
                         agg_functions[j - key_number]->insert_result_into(
-                                agg_places[j - key_number], *column);
+                                agg_states[j - key_number]->data(), *column);
                         column_ptr = std::move(column);
-                        agg_functions[j - key_number]->reset(agg_places[j - key_number]);
+                        agg_functions[j - key_number]->reset(agg_states[j - key_number]->data());
                     }
 
                     if (i == rows - 1 || finalized_block.rows() == ALTER_TABLE_BATCH_SIZE) {
@@ -363,6 +351,11 @@ Status BlockChanger::change_block(Block* ref_block, Block* new_block) const {
                 RETURN_IF_ERROR(
                         _check_cast_valid(ref_column_def.column, result_tmp_column_def.column));
             }
+            // Both the schema change and the rollup (e.g. a synchronous materialized view on
+            // MAX(CAST(v AS CHAR(1)))) write the expression result into the new column directly.
+            RETURN_IF_ERROR(check_string_length_within_schema(
+                    result_tmp_column_def.column, *_schema_mapping[idx].new_column,
+                    _schema_mapping[idx].new_column->name()));
             swap_idx_list.emplace_back(result_tmp_column_idx, idx);
         } else if (_schema_mapping[idx].ref_column_idx < 0) {
             // new column, write default value
@@ -377,6 +370,11 @@ Status BlockChanger::change_block(Block* ref_block, Block* new_block) const {
                 column->insert_duplicate_fields(value, row_num);
             }
             new_block->get_by_position(idx).column = std::move(column);
+            // An FE before the byte length check of default values may send a default value
+            // longer than the CHAR/VARCHAR length in bytes.
+            RETURN_IF_ERROR(check_string_length_within_schema(
+                    new_block->get_by_position(idx).column, *_schema_mapping[idx].new_column,
+                    _schema_mapping[idx].new_column->name()));
         } else {
             // same type, just swap column
             swap_idx_list.emplace_back(_schema_mapping[idx].ref_column_idx, idx);
@@ -494,6 +492,46 @@ Status BlockChanger::_check_cast_valid(ColumnPtr input_column, ColumnPtr output_
             return Status::DataQualityError(
                     "null map is changed after calculation, input_column={}",
                     input_column->get_name());
+        }
+    }
+    return Status::OK();
+}
+
+Status BlockChanger::check_string_length_within_schema(const ColumnPtr& column,
+                                                       const TabletColumn& new_column,
+                                                       const std::string& column_name) {
+    // The converted values (e.g. JSON to VARCHAR(n)), the rollup expression results and the default
+    // values of new columns are not truncated to the declared CHAR/VARCHAR length, so they must be
+    // checked here like the load path does.
+    // STRING has no declared length.
+    int32_t max_length = 0;
+    if (new_column.type() == FieldType::OLAP_FIELD_TYPE_CHAR) {
+        max_length = new_column.length();
+    } else if (new_column.type() == FieldType::OLAP_FIELD_TYPE_VARCHAR) {
+        // The VARCHAR length of a tablet column includes the 2-byte length prefix, see
+        // TabletColumn::get_field_length_by_type.
+        max_length = new_column.length() - cast_set<int32_t>(sizeof(OLAP_VARCHAR_MAX_LENGTH));
+    } else {
+        return Status::OK();
+    }
+    DORIS_CHECK(max_length >= 0) << "invalid length of column " << column_name << ": "
+                                 << new_column.length();
+
+    const auto* nullable = check_and_get_column<ColumnNullable>(column.get());
+    const auto& string_column = assert_cast<const ColumnString&>(
+            nullable == nullptr ? *column : nullable->get_nested_column());
+    const auto* null_map = nullable == nullptr ? nullptr : nullable->get_null_map_data().data();
+    for (size_t i = 0; i < string_column.size(); ++i) {
+        // NULL has no length, same as the load path.
+        if (null_map != nullptr && null_map[i]) {
+            continue;
+        }
+        const auto value = string_column.get_data_at(i);
+        if (value.size > cast_set<size_t>(max_length)) {
+            return Status::DataQualityError(
+                    "the length of value exceeds the length of column {} after schema change, "
+                    "schema length: {}; actual length: {}; first 32 bytes of value: [{}]",
+                    column_name, max_length, value.size, value.to_prefix(32));
         }
     }
     return Status::OK();
@@ -835,22 +873,42 @@ Status SchemaChangeJob::process_alter_tablet(const TAlterTabletReqV2& request) {
     return res;
 }
 
+TabletSchemaSPtr SchemaChangeJob::build_read_schema(const TabletSchema& base_schema,
+                                                    const std::vector<TColumn>& request_columns,
+                                                    const TabletSchema& target_schema) {
+    auto read_schema = std::make_shared<TabletSchema>();
+    read_schema->update_tablet_columns(base_schema, request_columns);
+    if (read_schema->num_variant_columns() == 0 || target_schema.num_variant_columns() == 0) {
+        return read_schema;
+    }
+    // BlockChanger passes unchanged columns through without converting their representation.
+    for (const auto& column : target_schema.columns()) {
+        if (!column->is_variant_type() || column->is_extracted_column()) {
+            continue;
+        }
+        const int32_t read_pos = read_schema->field_index(column->name());
+        if (read_pos >= 0 && read_schema->column(read_pos).is_variant_type()) {
+            read_schema->mutable_column(read_pos).set_variant_is_v2(column->variant_is_v2());
+        }
+    }
+    return read_schema;
+}
+
 SchemaChangeJob::SchemaChangeJob(StorageEngine& local_storage_engine,
                                  const TAlterTabletReqV2& request, const std::string& job_id)
         : _local_storage_engine(local_storage_engine) {
     _base_tablet = _local_storage_engine.tablet_manager()->get_tablet(request.base_tablet_id);
     _new_tablet = _local_storage_engine.tablet_manager()->get_tablet(request.new_tablet_id);
     if (_base_tablet && _new_tablet) {
-        _base_tablet_schema = std::make_shared<TabletSchema>();
-        _base_tablet_schema->update_tablet_columns(*_base_tablet->tablet_schema(), request.columns);
-        // The request only include column info, do not include bitmap or bloomfilter index info,
-        // So we also need to copy index info from the real base tablet
-        _base_tablet_schema->update_index_info_from(*_base_tablet->tablet_schema());
         // During a schema change, the extracted columns of a variant should not be included in the tablet schema.
         // This is because the schema change for a variant needs to ignore the extracted columns.
         // Otherwise, the schema types in different rowsets might be inconsistent. When performing a schema change,
         // the complete variant is constructed by reading all the sub-columns of the variant.
         _new_tablet_schema = _new_tablet->tablet_schema()->copy_without_variant_extracted_columns();
+        const auto base_schema = _base_tablet->tablet_schema();
+        _base_tablet_schema = build_read_schema(*base_schema, request.columns, *_new_tablet_schema);
+        // Restore the base tablet's bloom filter flags after applying the request columns.
+        _base_tablet_schema->update_index_info_from(*base_schema);
     }
     _job_id = job_id;
 }

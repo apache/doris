@@ -31,8 +31,17 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.iceberg.IcebergSchemaCacheValue;
 import org.apache.doris.datasource.iceberg.IcebergSnapshotCacheValue;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonSysExternalTable;
 import org.apache.doris.fs.FileSystemDirectoryLister;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.statistics.AnalysisInfo;
+import org.apache.doris.statistics.AnalysisInfoBuilder;
+import org.apache.doris.statistics.ExternalAnalysisTask;
+import org.apache.doris.statistics.util.DBObjects;
+import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableMap;
@@ -59,6 +68,76 @@ import java.util.function.Function;
  * Test class for HMSExternalTable, focusing on view-related functionality
  */
 public class HMSExternalTableTest {
+    @Test
+    public void testPaimonTableInHiveCatalog() throws Exception {
+        HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+        HMSExternalDatabase db = Mockito.mock(HMSExternalDatabase.class);
+        HMSCachedClient client = Mockito.mock(HMSCachedClient.class);
+        Mockito.when(catalog.getName()).thenReturn("mixed");
+        Mockito.doReturn(catalog).when(db).getCatalog();
+        Mockito.when(db.getFullName()).thenReturn("local_db");
+        Mockito.when(db.getRemoteName()).thenReturn("remote_db");
+        Mockito.doReturn(db).when(catalog).getDbOrAnalysisException("local_db");
+        Mockito.when(catalog.getClient()).thenReturn(client);
+        Table remote = new Table();
+        StorageDescriptor descriptor = new StorageDescriptor();
+        descriptor.setInputFormat("org.apache.paimon.hive.mapred.PaimonInputFormat");
+        descriptor.setOutputFormat("org.apache.paimon.hive.mapred.PaimonOutputFormat");
+        remote.setSd(descriptor);
+        Mockito.when(client.getTable("remote_db", "remote_table")).thenReturn(remote);
+
+        HMSExternalTable table = new HMSExternalTable(2L, "local_table", "remote_table", catalog, db);
+        Assertions.assertEquals(HMSExternalTable.DLAType.PAIMON, table.getDlaType());
+        Assertions.assertEquals("paimon", table.getMetaCacheEngine());
+        org.apache.doris.nereids.exceptions.AnalysisException rejection = Assertions.assertThrows(
+                org.apache.doris.nereids.exceptions.AnalysisException.class,
+                () -> HMSExternalTable.checkWriteTarget(table, "INSERT INTO"));
+        Assertions.assertTrue(rejection.getMessage().contains("INSERT INTO on 'mixed.local_db.local_table'"));
+        Assertions.assertFalse(rejection.getMessage().contains("remote_table"));
+        PaimonExternalTable reader = (PaimonExternalTable) table.getReadTable();
+        Assertions.assertSame(reader, table.getReadTable());
+        Assertions.assertSame(catalog, reader.getCatalog());
+        Assertions.assertSame(db, reader.getDatabase());
+        Assertions.assertEquals(table.getId(), reader.getId());
+        Assertions.assertEquals("local_table", GsonUtils.GSON.toJsonTree(reader).getAsJsonObject().get("name")
+                .getAsString());
+        Assertions.assertEquals("remote_table", reader.getRemoteName());
+        Assertions.assertEquals("remote_db", reader.getRemoteDbName());
+        Assertions.assertEquals("hms", reader.getPaimonCatalogType());
+        Assertions.assertTrue(table.supportsLatestSnapshotPreload());
+        Assertions.assertSame(reader, new PaimonSysExternalTable(reader, "snapshots").getSourceTable());
+
+        AnalysisInfo info = new AnalysisInfoBuilder().build();
+        try (MockedStatic<StatisticsUtil> statistics = Mockito.mockStatic(StatisticsUtil.class)) {
+            statistics.when(() -> StatisticsUtil.convertIdToObjects(info.catalogId, info.dbId, info.tblId))
+                    .thenReturn(new DBObjects(catalog, db, table));
+            Assertions.assertEquals(ExternalAnalysisTask.class, table.createAnalysisTask(info).getClass());
+        }
+
+        Mockito.clearInvocations(db);
+        reader.withMissingTableRepair(() -> true);
+        Mockito.verify(db).observeTableLookup(Mockito.same(table));
+        Mockito.verify(db, Mockito.never()).observeTableLookup(Mockito.same(reader));
+    }
+
+    @Test
+    public void testPaimonRecognitionRequiresBothFormatsOnADataTable() {
+        Table remote = new Table();
+        remote.putToParameters("table_type", "PAIMON");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+        StorageDescriptor sd = new StorageDescriptor();
+        remote.setSd(sd);
+        sd.setInputFormat("org.apache.paimon.hive.mapred.PaimonInputFormat");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+        sd.setOutputFormat("org.apache.paimon.hive.mapred.PaimonOutputFormat");
+        Assertions.assertTrue(PaimonDlaTable.matches(remote));
+        remote.setViewExpandedText("select 1");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+        remote.unsetViewExpandedText();
+        sd.setInputFormat("org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+    }
+
     @Test
     public void testPreloadInitializationAndShowCreateRepairOutsideTableMonitor() throws Exception {
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
@@ -166,6 +245,52 @@ public class HMSExternalTableTest {
         table.setViewOriginalText(TEST_VIEW_TEXT);
         table.setViewExpandedText("");
         Assertions.assertEquals(TEST_VIEW_TEXT, table.getViewText());
+    }
+
+    @Test
+    public void testHiveScanSelectionStaysDeferredWhilePreloadMaterializesFullView() throws Exception {
+        HMSExternalTable hiveTable = Mockito.mock(HMSExternalTable.class, Mockito.CALLS_REAL_METHODS);
+        Column partitionColumn = new Column("day", Type.INT, true);
+        PartitionItem partitionItem = new ListPartitionItem(Collections.singletonList(
+                PartitionKey.createListPartitionKeyWithTypes(
+                        Collections.singletonList(new PartitionValue("1")),
+                        Collections.singletonList(Type.INT), true)));
+        Map<String, PartitionItem> partitionItems = ImmutableMap.of("day=1", partitionItem);
+        HiveExternalMetaCache.HivePartitionValues partitionValues =
+                new HiveExternalMetaCache.HivePartitionValues(
+                        ImmutableMap.of(1L, partitionItem),
+                        HashBiMap.create(ImmutableMap.of("day=1", 1L)),
+                        ImmutableMap.of(1L, Collections.singletonList("1")));
+        partitionValues.rebuildSortedPartitionRangesForPublication();
+        Mockito.doReturn(HMSExternalTable.DLAType.HIVE).when(hiveTable).getDlaType();
+        Mockito.doReturn(Collections.singletonList(partitionColumn))
+                .when(hiveTable).getPartitionColumns(Mockito.any());
+        Mockito.doReturn(partitionValues).when(hiveTable).getHivePartitionValues(Mockito.any());
+
+        Assertions.assertSame(SelectedPartitions.DEFERRED_PARTITION_PRUNING,
+                hiveTable.initSelectedPartitions(Optional.empty()));
+        Mockito.verify(hiveTable, Mockito.never()).getHivePartitionValues(Mockito.any());
+
+        SelectedPartitions preloaded = hiveTable.preloadPartitionView(Optional.empty());
+        Assertions.assertEquals(1, preloaded.totalPartitionNum);
+        Assertions.assertEquals(partitionItems, preloaded.selectedPartitions);
+        Assertions.assertSame(partitionValues.getSortedPartitionRanges().get(),
+                preloaded.getSortedPartitionRanges().get());
+        Mockito.verify(hiveTable).getHivePartitionValues(Optional.empty());
+    }
+
+    @Test
+    public void testPartitionKeyHiveTypesRetainNativeMetastoreTypes() {
+        Table remoteTable = new Table();
+        remoteTable.setPartitionKeys(Lists.newArrayList(
+                new org.apache.hadoop.hive.metastore.api.FieldSchema("s", "string", ""),
+                new org.apache.hadoop.hive.metastore.api.FieldSchema("c", "char(10)", ""),
+                new org.apache.hadoop.hive.metastore.api.FieldSchema("v", "varchar(10)", ""),
+                new org.apache.hadoop.hive.metastore.api.FieldSchema("b", "binary", "")));
+
+        Assertions.assertEquals(ImmutableMap.of(
+                        "s", "string", "c", "char(10)", "v", "varchar(10)", "b", "binary"),
+                HMSExternalTable.partitionKeyHiveTypes(remoteTable));
     }
 
     private Table buildRemoteTableWithInputFormat(String inputFormatName) {

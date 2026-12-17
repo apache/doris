@@ -18,10 +18,13 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
+#include <list>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "common/status.h"
 #include "common/thread_safety_annotations.h"
 #include "core/block/block.h"
 #include "exec/exchange/vdata_stream_sender.h"
@@ -101,9 +104,13 @@ private:
     Status _copy_block(RuntimeState* state, int32_t sender_idx, Block* block,
                        MultiCastBlock& multi_cast_block);
 
-    Status _start_spill_task(RuntimeState* state, SpillFileSPtr spill_file) REQUIRES(_mutex);
+    struct SpillBatch {
+        std::list<MultiCastBlock> blocks;
+        std::vector<int64_t> reader_offsets;
+    };
 
-    Status _trigger_spill_if_need(RuntimeState* state, bool* triggered) REQUIRES(_mutex);
+    void _prepare_spill(RuntimeState* state, SpillBatch* batch) REQUIRES(_mutex);
+    Status _write_spill_batch(RuntimeState* state, SpillBatch batch) EXCLUDES(_mutex);
 
     RuntimeProfile* _profile = nullptr;
     std::list<MultiCastBlock> _multi_cast_blocks GUARDED_BY(_mutex);
@@ -121,9 +128,11 @@ private:
     Dependency* _write_dependency;
     std::vector<Dependency*> _dependencies;
 
-    BlockUPtr _pending_block GUARDED_BY(_mutex);
+    // A detached batch must be published before a consumer may read newer in-memory blocks.
+    bool _spill_in_progress GUARDED_BY(_mutex) = false;
+    Status _spill_status GUARDED_BY(_mutex);
 
-    std::vector<std::vector<std::shared_ptr<SpillingReader>>> _spill_readers GUARDED_BY(_mutex);
+    std::vector<std::list<std::shared_ptr<SpillingReader>>> _spill_readers GUARDED_BY(_mutex);
 
     RuntimeProfile* _sink_operator_profile;
     // operator_profile of each source operator

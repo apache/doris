@@ -171,6 +171,7 @@ public:
                    const std::set<uint64_t>& filter_column_ids);
 
     ~RowGroupReader();
+    void set_bypass_shared_cache(bool value) { _bypass_shared_cache = value; }
     void set_preserve_binary_uuid(bool value) { _preserve_binary_uuid = value; }
     Status init(const FieldDescriptor& schema, RowRanges& row_ranges,
                 std::unordered_map<int, tparquet::OffsetIndex>& col_offsets,
@@ -217,6 +218,7 @@ protected:
     }
 
 private:
+    bool _bypass_shared_cache = false;
     bool _preserve_binary_uuid = false;
     Status _read_empty_batch(size_t batch_size, size_t* read_rows, bool* batch_eof);
 

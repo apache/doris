@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -76,6 +77,10 @@ public:
     size_t num_nulls() const { return _num_nulls; }
     size_t num_filtered() const { return _num_filtered; }
     bool has_filter() const { return _has_filter; }
+
+    ParquetSelection consume_filtered_non_null_selection();
+    void consume_filtered_non_null_selection(ParquetSelection& selection);
+    size_t compact_non_null_indices(std::span<uint32_t> indices);
 
     template <bool has_filter>
     size_t get_next_run(DataReadType* data_read_type) {

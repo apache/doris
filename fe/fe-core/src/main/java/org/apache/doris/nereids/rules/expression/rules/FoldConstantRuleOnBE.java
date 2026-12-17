@@ -241,7 +241,8 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         // Frontend can not represent those types
         if (expr.getDataType().isAggStateType() || expr.getDataType().isObjectType()
                 || expr.getDataType().isVariantType() || expr.getDataType().isTimeType()
-                || expr.getDataType().isIPv6Type() || expr.getDataType().isJsonType()) {
+                || expr.getDataType().isIPv6Type() || expr.getDataType().isJsonType()
+                || expr.getDataType().typeContainsFile()) {
             return true;
         }
 
@@ -341,6 +342,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             queryGlobals.setTimestampMs(System.currentTimeMillis());
             queryGlobals.setTimeZone(
                     TimeUtils.getCanonicalTimeZone(context.getSessionVariable().getTimeZone()));
+            queryGlobals.setLcTimeNames(context.getSessionVariable().getLcTimeNames());
 
             TQueryOptions tQueryOptions = new TQueryOptions();
             tQueryOptions.setBeExecVersion(Config.be_exec_version);
@@ -348,6 +350,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             tQueryOptions.setNewVersionUnixTimestamp(true);
             tQueryOptions.setNewVersionPercentile(true);
             tQueryOptions.setEnableStrictCast(SessionVariable.enableStrictCast());
+            tQueryOptions.setEnableHyperscanFallback(context.getSessionVariable().enableHyperscanFallback);
 
             TFoldConstantParams tParams = new TFoldConstantParams(paramMap, queryGlobals);
             tParams.setVecExec(true);
@@ -552,7 +555,14 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         } else if (type.isStringLikeType()) {
             int num = resultContent.getStringValueCount();
             for (int i = 0; i < num; ++i) {
-                Literal literal = new StringLiteral(resultContent.getStringValue(i));
+                // BE sends the bytes of a string as they are, but a FE string literal holds only valid UTF-8:
+                // getStringValue(i) would turn other bytes, such as the 0xFF of unhex('FF'), into U+FFFD.
+                // Leave such a result unfolded, so that BE evaluates the expression.
+                ByteString bytesValue = resultContent.getStringValueBytes(i);
+                if (!bytesValue.isValidUtf8()) {
+                    return Collections.emptyList();
+                }
+                Literal literal = new StringLiteral(bytesValue.toStringUtf8());
                 res.add(literal);
             }
         } else if (type.isArrayType()) {

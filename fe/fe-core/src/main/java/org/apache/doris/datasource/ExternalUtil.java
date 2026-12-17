@@ -23,7 +23,9 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.schema.external.TArrayField;
 import org.apache.doris.thrift.schema.external.TField;
@@ -41,6 +43,15 @@ import java.util.Map;
 import java.util.Set;
 
 public class ExternalUtil {
+    /** Resolve the format reader before snapshot binding. Keep the lookup owner for writes and DDL. */
+    public static TableIf resolveForRead(TableIf table) {
+        return table instanceof ExternalTable ? resolveForRead((ExternalTable) table) : table;
+    }
+
+    public static ExternalTable resolveForRead(ExternalTable table) {
+        return table instanceof HMSExternalTable ? ((HMSExternalTable) table).getReadTable() : table;
+    }
+
     private static TField getExternalSchema(Column column) {
         TField root = new TField();
         root.setName(column.getName());

@@ -302,10 +302,12 @@ public:
                                             &input_bytes_read, (uint8_t*)output->data,
                                             cast_set<uint32_t>(output->size), &decompressed_len,
                                             &stream_end, &more_input_bytes, &more_output_bytes);
-        //try decompress use hadoopLz4 ,if failed fall back lz4.
-        return (st != Status::OK() || stream_end != true)
-                       ? Lz4BlockCompression::decompress(input, output)
-                       : Status::OK();
+        if (!st.ok() || !stream_end) {
+            return Lz4BlockCompression::decompress(input, output);
+        }
+        // The Parquet reader compares the bytes produced with the expected page size.
+        output->size = decompressed_len;
+        return Status::OK();
     }
 
 private:
@@ -1556,6 +1558,8 @@ public:
             //Prevent be from hanging due to orc::lzoDecompress throw exception
             return Status::InternalError("Fail to do LZO decompress, error={}", e.what());
         }
+        // The caller supplied capacity, which can exceed the sum of the decoded blocks.
+        output->size -= remain_output_size;
         return Status::OK();
     }
 };

@@ -18,7 +18,10 @@
 package org.apache.doris.load;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
@@ -27,6 +30,10 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.HttpStreamParams;
+import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TDataSink;
@@ -38,17 +45,22 @@ import org.apache.doris.thrift.TOlapTablePartitionParam;
 import org.apache.doris.thrift.TOlapTableSink;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPlanFragment;
+import org.apache.doris.thrift.TQueryOptions;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStreamLoadPutRequest;
 import org.apache.doris.thrift.TStreamLoadPutResult;
 import org.apache.doris.thrift.TTabletLocation;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
 
 import com.google.common.collect.Lists;
 import org.junit.Assert;
 import org.junit.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 public class StreamLoadHandlerTest {
@@ -89,12 +101,42 @@ public class StreamLoadHandlerTest {
             ConnectContext.remove();
 
             StreamLoadHandler handler = new StreamLoadHandler(
-                    request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                    request, null, new TStreamLoadPutResult());
             handler.setCloudCluster();
 
             Assert.assertEquals("backend_compute_group",
                     ConnectContext.get().getSessionVariable().getCloudCluster());
             Assert.assertEquals("backend_compute_group", request.getCloudCluster());
+        } finally {
+            ConnectContext.remove();
+            Config.cloud_unique_id = originalCloudUniqueId;
+            Deencapsulation.setField(Env.getCurrentEnv(), "systemInfo", originalSystemInfoService);
+        }
+    }
+
+    @Test
+    public void testStreamLoadPutRejectsMissingBackend() throws Exception {
+        SystemInfoService originalSystemInfoService = Env.getCurrentSystemInfo();
+        String originalCloudUniqueId = Config.cloud_unique_id;
+        CloudSystemInfoService systemInfoService =
+                new TestCloudSystemInfoService(Collections.emptyList());
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest();
+        request.setUser("");
+        request.setToken("test_token");
+        request.setBackendId(10001L);
+        request.setCloudCluster("header_compute_group");
+
+        try {
+            Config.cloud_unique_id = "test_cloud_unique_id";
+            Deencapsulation.setField(Env.getCurrentEnv(), "systemInfo", systemInfoService);
+            ConnectContext.remove();
+
+            TStreamLoadPutResult result = new FrontendServiceImpl(null).streamLoadPut(request);
+
+            Assert.assertEquals(TStatusCode.ANALYSIS_ERROR, result.getStatus().getStatusCode());
+            Assert.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("10001"));
+            Assert.assertFalse(result.isSetPipelineParams());
+            Assert.assertNull(ConnectContext.get());
         } finally {
             ConnectContext.remove();
             Config.cloud_unique_id = originalCloudUniqueId;
@@ -131,6 +173,7 @@ public class StreamLoadHandlerTest {
         request.setPasswd("test_password");
         request.setBackendId(backend.getId());
         request.setCloudCluster("header_compute_group");
+        request.setAuthCode(0);
         request.setGroupCommitMode("sync_mode");
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
@@ -140,7 +183,7 @@ public class StreamLoadHandlerTest {
             ConnectContext.remove();
 
             StreamLoadHandler handler = new StreamLoadHandler(
-                    request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                    request, null, new TStreamLoadPutResult());
             try {
                 handler.setCloudCluster();
                 Assert.fail("group commit should validate compute group privilege");
@@ -157,13 +200,65 @@ public class StreamLoadHandlerTest {
     }
 
     @Test
+    public void testGroupCommitLoadSqlAssignsBucketsPerPartition() throws Exception {
+        // BE 20 executes the queue. Only the second partition has a tablet on that BE.
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest().setBackendId(20L)
+                .setUser("").setToken("test_token").setLoadSql("insert into doris_internal_table_id(42) "
+                        + "select * from group_commit(\"table_id\"=\"42\")");
+        TOlapTableSink sink = createSingleBucketSink();
+        TOlapTablePartition second = new TOlapTablePartition().setId(1001L).setNumBuckets(2).setLoadTabletIdx(0);
+        second.addToIndexes(new TOlapTableIndexTablets(1L, Lists.newArrayList(101L, 102L)));
+        sink.getPartition().addToPartitions(second);
+        sink.getLocation().addToTablets(new TTabletLocation(101L, Lists.newArrayList(10L)));
+        sink.getLocation().addToTablets(new TTabletLocation(102L, Lists.newArrayList(20L)));
+        TPipelineFragmentParams fragment = buildStreamLoadParams(sink);
+
+        HttpStreamParams params = new HttpStreamParams();
+        params.setDb(Mockito.mock(Database.class));
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getTableProperty()).thenReturn(Mockito.mock(TableProperty.class));
+        params.setTable(table);
+        FrontendServiceImpl service = Mockito.spy(new FrontendServiceImpl(null));
+        Mockito.doReturn(true).when(service).checkToken("test_token");
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(Mockito.mock(InternalCatalog.class));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                        (executor, context) -> Mockito.when(executor.generateHttpStreamPlan(Mockito.any()))
+                                .thenReturn(params));
+                MockedConstruction<Coordinator> coordinators = Mockito.mockConstruction(Coordinator.class,
+                        (coord, context) -> {
+                            Mockito.when(coord.getQueryOptions()).thenReturn(new TQueryOptions());
+                            Mockito.when(coord.getStreamLoadPlan()).thenReturn(fragment);
+                        })) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedEnv.when(Env::getCurrentGlobalTransactionMgr)
+                    .thenReturn(Mockito.mock(GlobalTransactionMgrIface.class));
+            TStreamLoadPutResult result = service.streamLoadPut(request);
+            Assert.assertEquals(result.getStatus().toString(), TStatusCode.OK, result.getStatus().getStatusCode());
+            List<TOlapTablePartition> partitions = result.getPipelineParams().getFragment().getOutputSink()
+                    .getOlapTableSink().getPartition().getPartitions();
+            assertBucketAssignment(partitions.get(0), 10L, 0);
+            assertBucketAssignment(partitions.get(1), 20L, 1);
+        }
+    }
+
+    private static void assertBucketAssignment(TOlapTablePartition partition, long owner, int bucket) {
+        Assert.assertEquals(owner, partition.getBucketBeId());
+        Assert.assertEquals(bucket, partition.getLoadTabletIdx());
+        Assert.assertEquals(Collections.singletonList(bucket), partition.getLocalBucketSeqs());
+        Assert.assertEquals(owner, partition.getIndexes().get(0).getBucketBeId());
+        Assert.assertEquals(Collections.singletonList(bucket), partition.getIndexes().get(0).getLocalBucketSeqs());
+    }
+
+    @Test
     public void testAssignAdaptiveRandomBucketRoutesPartitionToTabletOwner() {
         // The load runs on backend 20, but the only tablet of the partition lives on backend 10,
         // so the sink has to route the partition to backend 10 instead of assuming self ownership.
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = buildStreamLoadParams(createSingleBucketSink());
         handler.assignAdaptiveRandomBucket(params);
@@ -181,7 +276,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(10L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = buildStreamLoadParams(createSingleBucketSink());
         handler.assignAdaptiveRandomBucket(params);
@@ -199,7 +294,7 @@ public class StreamLoadHandlerTest {
         request.setDb("test_db");
         request.setTbl("test_tbl");
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = buildStreamLoadParams(createSingleBucketSink());
         handler.assignAdaptiveRandomBucket(params);
@@ -218,7 +313,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TOlapTableSink sink = createSingleBucketSink();
         sink.getPartition().getPartitions().get(0).unsetLoadTabletIdx();
@@ -235,7 +330,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TOlapTableSink sink = createSingleBucketSink();
         sink.getPartition().setPartitionsIsFake(true);
@@ -252,7 +347,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = new TPipelineFragmentParams();
         TPlanFragment fragment = new TPlanFragment();

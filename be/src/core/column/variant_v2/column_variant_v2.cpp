@@ -38,6 +38,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/column/columns_common.h"
+#include "core/column/variant_column_utils.h"
 #include "core/column/variant_v2/column_variant_v2_typed_column.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_string.h"
@@ -1547,6 +1548,20 @@ void ColumnVariantV2::insert_many_defaults(size_t length) {
     _check_invariants();
 }
 
+void ColumnVariantV2::append_data_by_selector(IColumn::MutablePtr& res,
+                                              const IColumn::Selector& selector) const {
+    append_data_by_selector(res, selector, 0, selector.size());
+}
+
+void ColumnVariantV2::append_data_by_selector(IColumn::MutablePtr& res,
+                                              const IColumn::Selector& selector, size_t begin,
+                                              size_t end) const {
+    if (UNLIKELY(typeid_cast<const ColumnVariantV2*>(res.get()) == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    append_data_by_selector_impl<ColumnVariantV2>(res, selector, begin, end);
+}
+
 void ColumnVariantV2::insert_from(const IColumn& src, size_t row) {
     insert_range_from(src, row, 1);
 }
@@ -1554,7 +1569,11 @@ void ColumnVariantV2::insert_from(const IColumn& src, size_t row) {
 // Range insertion handles typed and encoded state pairs.
 void ColumnVariantV2::insert_range_from( // NOLINT(readability-function-size)
         const IColumn& src, size_t start, size_t length) {
-    const auto& source = assert_cast<const ColumnVariantV2&>(src);
+    const auto* source_ptr = check_and_get_column<ColumnVariantV2>(src);
+    if (UNLIKELY(source_ptr == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    const auto& source = *source_ptr;
     DORIS_CHECK_LE(start, source.size()) << "source range starts past source size";
     DORIS_CHECK_LE(length, source.size() - start) << "source range exceeds source size";
     if (length == 0) {
@@ -1683,7 +1702,11 @@ void ColumnVariantV2::insert_range_from( // NOLINT(readability-function-size)
 // Indexed insertion handles typed and encoded state pairs.
 void ColumnVariantV2::insert_indices_from( // NOLINT(readability-function-size)
         const IColumn& src, const uint32_t* indices_begin, const uint32_t* indices_end) {
-    const auto& source = assert_cast<const ColumnVariantV2&>(src);
+    const auto* source_ptr = check_and_get_column<ColumnVariantV2>(src);
+    if (UNLIKELY(source_ptr == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    const auto& source = *source_ptr;
     const size_t rows = validate_selected_indices(indices_begin, indices_end, source.size());
     if (rows == 0) {
         return;
