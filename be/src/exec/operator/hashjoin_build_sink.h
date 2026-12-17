@@ -55,7 +55,8 @@ public:
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
 
 protected:
-    Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs);
+    Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs,
+                            const uint8_t* key_null_map = nullptr);
     void _set_build_side_has_external_nullmap(Block& block, const std::vector<int>& res_col_ids);
     Status _do_evaluate(Block& block, VExprContextSPtrs& exprs,
                         RuntimeProfile::Counter& expr_call_timer, std::vector<int>& res_col_ids,
@@ -79,6 +80,9 @@ protected:
     int _task_idx;
 
     MutableBlock _build_side_mutable_block;
+    // Cached min/max bounds for a single primary key, populated during ASOF EOS
+    // memory reservation and extended over any final-block rows at hash table init.
+    PrimaryKeyBoundsVariant _build_key_bounds;
     std::shared_ptr<RuntimeFilterProducerHelper> _runtime_filter_producer_helper;
 
     /*
@@ -127,7 +131,8 @@ public:
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
 
     size_t get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
-                                     std::span<const int> key_ids = {}) const;
+                                     std::span<const int> key_ids = {},
+                                     PrimaryKeyBoundsVariant* cached_bounds = nullptr) const;
 
     [[nodiscard]] size_t get_memory_usage(RuntimeState* state) const;
 
