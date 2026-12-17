@@ -19,6 +19,7 @@
 
 #include <algorithm>
 
+#include "common/cast_set.h"
 #include "common/status.h"
 #include "core/data_type/primitive_type.h"
 #include "exec/common/util.hpp"
@@ -343,6 +344,21 @@ void OperatorXBase::configure_large_block_output(LargeBlockInput input) {
     _large_block_output = input;
 }
 
+void OperatorXBase::clear_block_for_reuse(RuntimeState* state, Block* block,
+                                          const RowDescriptor& desc) const {
+    // clear_column_data() keeps the capacity of an exclusively owned column.
+    // After COUNT(x) consumes a computed array, the task block can be its last
+    // owner. For COUNT(*) with a literal projection, the origin block can be
+    // the last owner instead. Drop these references before the next child pull
+    // allocates another array. Keep normal-sized buffers available for reuse.
+    if (_large_block_output != LargeBlockInput::DISABLED &&
+        block->rows() > cast_set<size_t>(state->batch_size())) {
+        block->clear();
+        return;
+    }
+    block->clear_column_data(desc.num_slots());
+}
+
 Status OperatorXBase::do_projections(RuntimeState* state, Block* origin_block,
                                      Block* output_block) const {
     auto* local_state = state->get_local_state(operator_id());
@@ -400,7 +416,18 @@ Status OperatorXBase::do_projections(RuntimeState* state, Block* origin_block,
                         column_ptr->size(), rows,
                         local_state->_projections[i]->root()->debug_string());
             }
-            column_ptr = column_ptr->convert_to_full_column_if_const();
+            // For SELECT count(*) FROM t, unnest(t.a) u(x), the FE projects
+            // TINYINT 1. configure_large_block_output() validated the literal and
+            // the direct COUNT(*) sink only reads block->rows(). Keep one value
+            // even for millions of rows. Slot references and conversions to
+            // nullable columns still follow the ordinary projection path.
+            const bool keep_count_literal =
+                    _large_block_output == LargeBlockInput::ROW_COUNT_ONLY &&
+                    local_state->_projections[i]->root()->is_literal() &&
+                    !is_column_nullable(*mutable_columns[i]);
+            if (!keep_count_literal) {
+                column_ptr = column_ptr->convert_to_full_column_if_const();
+            }
             if (is_column_nullable(*mutable_columns[i]) && !is_column_nullable(*column_ptr)) {
                 column_ptr = make_nullable(column_ptr, false);
             }
@@ -419,8 +446,7 @@ Status OperatorXBase::do_projections(RuntimeState* state, Block* origin_block,
         }
     }
 
-    origin_block->clear_column_data(
-            local_state->_parent->operator_row_desc_before_projection().num_slots());
+    clear_block_for_reuse(state, origin_block, operator_row_desc_before_projection());
     DCHECK_EQ(output_block->rows(), rows);
 
     return Status::OK();

@@ -970,6 +970,9 @@ public:
     // Called once after both endpoints have been prepared, before tasks start.
     void configure_large_block_output(LargeBlockInput input);
 
+    // Called after the projection or sink has finished reading this block.
+    void clear_block_for_reuse(RuntimeState* state, Block* block, const RowDescriptor& desc) const;
+
     [[nodiscard]] bool has_projection() const { return _projection.has_value(); }
 
     [[nodiscard]] bool has_intermediate_projection() const {

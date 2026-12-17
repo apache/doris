@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_explode_element_zero_copy", "unnest") {
     sql "DROP TABLE IF EXISTS tf_element_zero_copy"
     sql """
@@ -68,19 +70,36 @@ suite("test_explode_element_zero_copy", "unnest") {
     // A single update COUNT can consume the entire column. COUNT(x) must still
     // skip the NULL at the end, even though it falls in a different normal batch.
     sql "INSERT INTO tf_element_zero_copy VALUES (7, array_concat(array_range(0, 65536), [NULL]), NULL)"
+    // Result counts alone cannot detect a broken Pipeline::prepare handoff.
+    // Give each query a unique alias so getProfileBySql can wait for its
+    // completed profile even if a short query finishes before publication.
+    sql "set enable_profile = true"
+    sql "set profile_level = 2"
+    def profiles = new ProfileAction(context)
+    def token = UUID.randomUUID().toString().replace("-", "")
+    def checkLargeBlocks = { String marker, boolean expectSharing ->
+        def text = profiles.getProfileBySql(marker, ["LargeZeroCopyBlocks:"])
+        def counts = (text =~ /LargeZeroCopyBlocks: (\d+)/).collect { it[1].toLong() }
+        // Idle instances can contribute zeros even when another instance shared the column.
+        assertFalse(counts.isEmpty(), "Missing LargeZeroCopyBlocks for ${marker}")
+        assertEquals(expectSharing, counts.any { it > 0 }, "Large blocks for ${marker}: ${counts}")
+    }
     qt_large_count_rows """
-        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(*)
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(*) AS rows_${token}
         FROM tf_element_zero_copy t LATERAL VIEW explode(t.a) u AS x WHERE id = 7
     """
+    checkLargeBlocks("rows_${token}", true)
     qt_large_count_column """
-        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(x)
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(x) AS col_${token}
         FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7
     """
+    checkLargeBlocks("col_${token}", true)
     // The sink needs per-row work for a computed argument or a grouping key.
     qt_large_expression """
-        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(nullif(x, 1024))
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(nullif(x, 1024)) AS expr_${token}
         FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7
     """
+    checkLargeBlocks("expr_${token}", false)
     order_qt_large_grouped """
         SELECT /*+ SET_VAR(batch_size=1024) */ x % 2, count(*)
         FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7 GROUP BY x % 2

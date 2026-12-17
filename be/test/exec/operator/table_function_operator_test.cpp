@@ -23,13 +23,16 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/exception.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
+#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
@@ -1289,7 +1292,7 @@ struct UnnestTest : public ::testing::Test {
 
         fn_expr.nodes.emplace_back();
         fn_expr.nodes[0].node_type = TExprNodeType::FUNCTION_CALL;
-        fn_expr.nodes[0].type.types.emplace_back(type_node_int);
+        fn_expr.nodes[0].type = slot_desc_unnest_tag.slotType;
         fn_expr.nodes[0].num_children = 1;
 
         // setup TFunction of table function node
@@ -1297,11 +1300,14 @@ struct UnnestTest : public ::testing::Test {
         fn_expr.nodes[0].fn.__set_name(TFunctionName());
         fn_expr.nodes[0].fn.name.function_name = outer ? "explode_outer" : "explode";
 
-        fn_expr.nodes[0].fn.arg_types.emplace_back(type_desc_array_int);
-        fn_expr.nodes[0].fn.ret_type.types.emplace_back(type_node_int);
+        fn_expr.nodes[0].fn.arg_types.emplace_back(slot_desc_tags.slotType);
+        fn_expr.nodes[0].fn.ret_type = slot_desc_unnest_tag.slotType;
 
         fn_expr.nodes[0].fn.has_var_args = false;
-        fn_expr.nodes[0].fn.signature = outer ? "explode_outer(array<int>)" : "explode(array<int>)";
+        fn_expr.nodes[0].fn.signature =
+                fn_expr.nodes[0].fn.name.function_name +
+                (slot_desc_unnest_tag.primitive_type == TPrimitiveType::STRING ? "(array<string>)"
+                                                                               : "(array<int>)");
         fn_expr.nodes[0].fn.__set_scalar_fn(TScalarFunction());
         fn_expr.nodes[0].fn.scalar_fn.symbol = "";
         fn_expr.nodes[0].fn.id = 0;
@@ -1311,10 +1317,10 @@ struct UnnestTest : public ::testing::Test {
         fn_expr.nodes[0].fn.expiration_time = 360;
         fn_expr.nodes[0].is_nullable = true;
 
-        // explode input slot ref: array<int>
+        // Input array slot.
         fn_expr.nodes.emplace_back();
         fn_expr.nodes[1].node_type = TExprNodeType::SLOT_REF;
-        fn_expr.nodes[1].type = type_desc_array_int;
+        fn_expr.nodes[1].type = slot_desc_tags.slotType;
         fn_expr.nodes[1].num_children = 0;
         fn_expr.nodes[1].__set_slot_ref(TSlotRef());
         fn_expr.nodes[1].slot_ref = slot_ref_tags;
@@ -1394,7 +1400,7 @@ struct UnnestTest : public ::testing::Test {
         return table_func_op;
     }
 
-    void prepare_explode(TPlanNode& node, std::shared_ptr<TableFunctionOperatorX>* op) {
+    void prepare_explode(const TPlanNode& node, std::shared_ptr<TableFunctionOperatorX>* op) {
         TDescriptorTable descriptors;
         descriptors.tupleDescriptors = {tuple0, tuple1, tuple2};
         descriptors.slotDescriptors = {slot_desc_tags, slot_desc_id, slot_desc_unnest_tag,
@@ -1402,8 +1408,6 @@ struct UnnestTest : public ::testing::Test {
         setup_exec_env();
         DescriptorTbl* desc;
         ASSERT_TRUE(DescriptorTbl::create(obj_pool.get(), descriptors, &desc).ok());
-        // Inspect the block before the common projection step.
-        node.projections.clear();
         *op = create_test_operators(desc, node);
     }
 
@@ -1413,6 +1417,31 @@ struct UnnestTest : public ::testing::Test {
         node.row_tuples = {tuple1.id};
         node.table_function_node.__set_child_slot_ids({});
         node.limit = limit;
+        ASSERT_NO_FATAL_FAILURE(prepare_explode(node, op));
+    }
+
+    // Build the actual final projection from the compact COUNT(*) plan.
+    // Exercise expression preparation, the output descriptor and block reuse.
+    void prepare_count_projection(std::shared_ptr<TableFunctionOperatorX>* op) {
+        TPlanNode node;
+        setup_explode_plan_node(node, false);
+        node.row_tuples = {tuple1.id};
+        node.table_function_node.__set_child_slot_ids({});
+        node.table_function_node.outputSlotIds.clear();
+        slot_desc_id_2.primitive_type = TPrimitiveType::TINYINT;
+        slot_desc_id_2.slotType.types[0].scalar_type.type = TPrimitiveType::TINYINT;
+        slot_desc_id_2.nullIndicatorBit = -1;
+        TExpr literal;
+        auto& expr = literal.nodes.emplace_back();
+        expr.node_type = TExprNodeType::INT_LITERAL;
+        expr.type = slot_desc_id_2.slotType;
+        expr.num_children = 0;
+        expr.__set_is_nullable(false);
+        expr.__set_int_literal(TIntLiteral());
+        expr.int_literal.value = 1;
+        node.__set_projections({literal});
+        node.__set_output_tuple_id(tuple2.id);
+
         ASSERT_NO_FATAL_FAILURE(prepare_explode(node, op));
     }
 
@@ -1430,7 +1459,8 @@ struct UnnestTest : public ::testing::Test {
         }
         auto arrays = ColumnArray::create(elements, offsets->get_ptr());
         auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
-        auto array_type = make_nullable(std::make_shared<DataTypeArray>(int_type));
+        auto array_type =
+                make_nullable(std::make_shared<DataTypeArray>(op._output_slots.front()->type()));
         Block input;
         input.insert({ColumnNullable::create(std::move(arrays), std::move(parent_nulls)),
                       array_type, "tags"});
@@ -1440,6 +1470,32 @@ struct UnnestTest : public ::testing::Test {
         state._child_block->swap(input);
         state._child_eos = eos;
         ASSERT_TRUE(op.push(runtime_state.get(), state._child_block.get(), eos).ok());
+    }
+
+    void check_consumed_block(TableFunctionOperatorX& op, Block& result, bool last) const {
+        bool eos = false;
+        // Simulate an array expression whose buffer has no other owner once
+        // the child block is finished. Holding a test reference hides the bug.
+        constexpr size_t rows = 65536;
+        ColumnPtr values =
+                ColumnNullable::create(ColumnInt32::create(rows, 42), ColumnUInt8::create(rows, 0));
+        ASSERT_NO_FATAL_FAILURE(push_arrays(op, values, {rows}, {0}, last));
+        values.reset();
+        ASSERT_TRUE(op.get_block_after_projects(runtime_state.get(), &result, &eos).ok());
+        ASSERT_EQ(last, eos);
+        ASSERT_EQ(rows, result.rows());
+        ASSERT_GE(result.allocated_bytes(), rows * sizeof(Int32));
+        op.clear_block_for_reuse(runtime_state.get(), &result,
+                                 op.operator_row_desc_after_projection());
+        EXPECT_EQ(0, result.allocated_bytes());
+    }
+
+    void check_consecutive_blocks(TableFunctionOperatorX& op) const {
+        op.configure_large_block_output(LargeBlockInput::DIRECT_COLUMN);
+        runtime_state->_batch_size = 2;
+        Block result;
+        ASSERT_NO_FATAL_FAILURE(check_consumed_block(op, result, false));
+        ASSERT_NO_FATAL_FAILURE(check_consumed_block(op, result, true));
     }
 
     // The child rows are ([1, 2], 2) and ([3], 4). Keeping only id moves it from
@@ -1693,6 +1749,49 @@ TEST_F(UnnestTest, large_column_row_budget) {
     EXPECT_EQ(1, op->get_local_state(runtime_state.get())._large_zero_copy_blocks->value());
 }
 
+TEST_F(UnnestTest, large_string_column_byte_budget) {
+    slot_desc_tags.slotType.types[1].scalar_type.type = TPrimitiveType::STRING;
+    slot_desc_unnest_tag.slotType.types[0].scalar_type.type = TPrimitiveType::STRING;
+    slot_desc_unnest_tag.primitive_type = TPrimitiveType::STRING;
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op));
+    op->configure_large_block_output(LargeBlockInput::DIRECT_COLUMN);
+    runtime_state->_batch_size = 16;
+
+    // At 32 elements only the byte limit can force a split. Include each string's
+    // offset and NULL flag in the 16 MiB, then lengthen the last value by one byte.
+    constexpr size_t rows = 32;
+    constexpr size_t max_bytes = 16 * 1024 * 1024;
+    constexpr size_t length = max_bytes / rows - sizeof(UInt32) - sizeof(UInt8);
+    const std::string value(length + 1, 'a');
+    for (size_t extra : {0, 1}) {
+        auto strings = ColumnString::create();
+        for (size_t i = 0; i < rows; ++i) {
+            strings->insert_data(value.data(), length + (i == rows - 1 ? extra : 0));
+        }
+        ColumnPtr elements =
+                ColumnNullable::create(std::move(strings), ColumnUInt8::create(rows, 0));
+        ASSERT_EQ(max_bytes + extra, elements->byte_size());
+        ASSERT_NO_FATAL_FAILURE(push_arrays(*op, elements, {rows}, {0}, extra == 1));
+        Block result;
+        bool eos = false;
+        ASSERT_TRUE(op->pull(runtime_state.get(), &result, &eos).ok());
+        ASSERT_FALSE(eos);
+        if (extra == 0) {
+            EXPECT_EQ(rows, result.rows());
+            EXPECT_EQ(elements.get(), result.get_by_position(0).column.get());
+        } else {
+            ASSERT_EQ(16, result.rows());
+            result.clear_column_data();
+            ASSERT_TRUE(op->pull(runtime_state.get(), &result, &eos).ok());
+            ASSERT_TRUE(eos);
+            ASSERT_EQ(16, result.rows());
+            EXPECT_EQ(length + 1, result.get_by_position(0).column->get_data_at(15).size);
+        }
+    }
+    EXPECT_EQ(1, op->get_local_state(runtime_state.get())._large_zero_copy_blocks->value());
+}
+
 TEST_F(UnnestTest, large_column_requires_safe_projection_and_no_limit) {
     std::shared_ptr<TableFunctionOperatorX> op;
     ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op, 2));
@@ -1712,6 +1811,70 @@ TEST_F(UnnestTest, large_column_requires_safe_projection_and_no_limit) {
     projection.intermediate_projections.clear();
     op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
     EXPECT_EQ(LargeBlockInput::ROW_COUNT_ONLY, op->_large_block_output);
+}
+
+TEST_F(UnnestTest, release_consumed_elements_before_next_input) {
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op));
+    check_consecutive_blocks(*op);
+}
+
+TEST_F(UnnestTest, release_projected_elements_before_next_input) {
+    TPlanNode node;
+    setup_explode_plan_node(node, false);
+    node.row_tuples = {tuple1.id};
+    node.table_function_node.__set_child_slot_ids({});
+    // Project only the generated element, without the child id.
+    node.__set_projections({node.projections.back()});
+    node.__set_output_tuple_id(tuple2.id);
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_explode(node, &op));
+    check_consecutive_blocks(*op);
+}
+
+TEST_F(UnnestTest, count_star_keeps_literal_across_large_and_small_blocks) {
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_count_projection(&op));
+    op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
+    runtime_state->_batch_size = 2;
+    Block result;
+    bool eos = false;
+    for (size_t rows : {65536, 1}) {
+        result.clear_column_data();
+        // NULL elements still contribute to COUNT(*).
+        ColumnPtr values =
+                ColumnNullable::create(ColumnInt32::create(rows, 0), ColumnUInt8::create(rows, 1));
+        ASSERT_NO_FATAL_FAILURE(push_arrays(*op, values, {rows}, {0}, rows == 1));
+        values.reset();
+        ASSERT_TRUE(op->get_block_after_projects(runtime_state.get(), &result, &eos).ok());
+        EXPECT_EQ(rows == 1, eos);
+        if (rows > 2) {
+            EXPECT_EQ(0, op->get_local_state(runtime_state.get())._origin_block.allocated_bytes());
+        }
+        ASSERT_EQ(1, result.columns());
+        ASSERT_EQ(rows, result.rows());
+        const auto& column = result.get_by_position(0).column;
+        const auto* literal = check_and_get_column<ColumnConst>(column.get());
+        ASSERT_NE(nullptr, literal);
+        EXPECT_EQ(1, literal->get_data_column().size());
+        EXPECT_EQ(1, literal->get_data_column().get_int(0));
+    }
+}
+
+TEST_F(UnnestTest, ordinary_consumer_receives_materialized_literal) {
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_count_projection(&op));
+    runtime_state->_batch_size = 2;
+    auto values = ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3}, {0, 0, 0});
+    ASSERT_NO_FATAL_FAILURE(push_arrays(*op, values, {3}, {0}, true));
+    Block result;
+    bool eos = false;
+    ASSERT_TRUE(op->get_block_after_projects(runtime_state.get(), &result, &eos).ok());
+    ASSERT_FALSE(eos);
+    ASSERT_EQ(2, result.rows());
+    const auto& column = result.get_by_position(0).column;
+    EXPECT_TRUE(is_column<ColumnInt8>(*column));
+    EXPECT_EQ(1, column->get_int(1));
 }
 
 TEST_F(UnnestTest, oversized_array_keeps_copying_until_last_batch) {
