@@ -25,12 +25,12 @@ suite("test_select_column_auth_union_distinct", "p0,auth") {
     sql """drop database if exists ${dbName}"""
     sql """create user '${user}' identified by '${pwd}'"""
 
-    //cloud-mode
     if (isCloudMode()) {
-        def clusters = sql " SHOW CLUSTERS; "
-        assertTrue(!clusters.isEmpty())
-        def validCluster = clusters[0][0]
-        sql """GRANT USAGE_PRIV ON CLUSTER `${validCluster}` TO ${user}""";
+        // The first group by name may be a standby that the new session cannot select.
+        def clusters = sql_return_maparray "show clusters"
+        def currentCluster = clusters.find { it.is_current == "TRUE" }
+        assertNotNull(currentCluster)
+        sql """GRANT USAGE_PRIV ON CLUSTER `${currentCluster.cluster}` TO ${user}"""
     }
 
     sql """create database ${dbName}"""
@@ -92,8 +92,12 @@ suite("test_select_column_auth_union_distinct", "p0,auth") {
         }
 
         // Queries over the granted column must keep working.
-        sql """select id from ${dbName}.${tableName} union select id from ${dbName}.${tableName}"""
-        sql """
+        order_qt_union_id """
+            select id from ${dbName}.${tableName}
+            union
+            select id from ${dbName}.${tableName}
+            """
+        order_qt_union_count """
             select count(*) from (
                 select id from ${dbName}.${tableName}
                 union

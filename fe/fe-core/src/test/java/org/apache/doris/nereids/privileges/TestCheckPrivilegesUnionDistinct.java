@@ -53,6 +53,8 @@ public class TestCheckPrivilegesUnionDistinct extends TestWithFeService {
             // Every branch output column is read by a DISTINCT union, so unauthorized columns
             // must be rejected in all of these shapes.
             for (String sql : ImmutableList.of(
+                    // Only the second branch reads an unauthorized column.
+                    "select id, cast(0 as bigint) from " + TABLE + " union select id, secret from " + TABLE,
                     "select name, id from " + TABLE + " union select name, id from " + TABLE,
                     "select secret, id from " + TABLE + " union select secret, id from " + TABLE,
                     "select id, name from " + TABLE + " union select id, name from " + TABLE,
