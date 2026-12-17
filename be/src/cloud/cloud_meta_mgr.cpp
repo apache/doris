@@ -2553,10 +2553,15 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
     // 2. Unexpected -235 errors during load operations
     // This allows schema change to proceed normally while still permitting hole filling for versions
     // beyond the alter_version threshold.
-    bool is_schema_change_tablet = tablet->tablet_state() == TABLET_NOTREADY;
-    if (is_schema_change_tablet && tablet->alter_version() <= 1) {
+    const bool is_schema_change_tablet = tablet->tablet_state() == TABLET_NOTREADY;
+    // Snapshot alter_version once at entry: concurrent schema-change cleanup or compaction commit
+    // can reset _alter_version to -1 without holding the tablet header lock. Re-reading it inside
+    // the loop after passing the entry guard would fill remaining historical versions with empty
+    // hole rowsets.
+    const int64_t alter_version = tablet->alter_version();
+    if (is_schema_change_tablet && alter_version <= 1) {
         LOG(INFO) << "Skip version hole filling for new schema change tablet "
-                  << tablet->tablet_id() << " with alter_version " << tablet->alter_version();
+                  << tablet->tablet_id() << " with alter_version " << alter_version;
         return Status::OK();
     }
 
@@ -2569,8 +2574,12 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
             // there is a hole between versions
             auto prev_non_hole_rowset = tablet->get_rowset_by_version(version);
             for (int64_t ver = last_version + 1; ver < version.first; ++ver) {
+#ifdef BE_TEST
+                TEST_SYNC_POINT_CALLBACK(
+                        "CloudMetaMgr::fill_version_holes.before_check_alter_version", tablet, ver);
+#endif
                 // Skip hole filling for versions <= alter_version during schema change
-                if (is_schema_change_tablet && ver <= tablet->alter_version()) {
+                if (is_schema_change_tablet && ver <= alter_version) {
                     continue;
                 }
                 RowsetSharedPtr hole_rowset;
@@ -2582,7 +2591,7 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
                       << " to " << version.first - 1 << " for tablet " << tablet->tablet_id()
                       << (is_schema_change_tablet
                                   ? (", schema change tablet skipped filling versions <= " +
-                                     std::to_string(tablet->alter_version()))
+                                     std::to_string(alter_version))
                                   : "");
         }
         last_version = version.second;
@@ -2593,12 +2602,12 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
                   << max_version << " for tablet " << tablet->tablet_id()
                   << (is_schema_change_tablet
                               ? (", schema change tablet skipped filling versions <= " +
-                                 std::to_string(tablet->alter_version()))
+                                 std::to_string(alter_version))
                               : "");
         // there is a hole after the last existing version
         for (; last_version + 1 <= max_version; ++last_version) {
             // Skip hole filling for versions <= alter_version during schema change
-            if (is_schema_change_tablet && last_version + 1 <= tablet->alter_version()) {
+            if (is_schema_change_tablet && last_version + 1 <= alter_version) {
                 continue;
             }
             RowsetSharedPtr hole_rowset;
