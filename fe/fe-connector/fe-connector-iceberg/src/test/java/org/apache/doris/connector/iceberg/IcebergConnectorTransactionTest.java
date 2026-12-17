@@ -54,7 +54,6 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -1764,46 +1763,6 @@ public class IcebergConnectorTransactionTest {
             Assertions.assertEquals(0, refreshes.get(), ctx.getWriteOperation() + " opened a transaction");
         }
         Assertions.assertNull(reloadCurrentSnapshot(catalog, id));
-    }
-
-    @Test
-    public void restRewriteKeepsPublishedFilesWhenCommitReplayReportsFailure() throws Exception {
-        InMemoryCatalog catalog = freshCatalog();
-        TableIdentifier id = TableIdentifier.of("db1", "rest_rewrite_replay");
-        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
-                props(TableProperties.COMMIT_NUM_RETRIES, "0"));
-        String original = COMMIT_LOCATION + "/original.parquet";
-        String replacement = COMMIT_LOCATION + "/replacement-" + UUID.randomUUID() + ".parquet";
-        table.newFastAppend().appendFile(dataFile(table.spec(), original, 5L)).commit();
-        long startingSnapshot = table.currentSnapshot().snapshotId();
-        try (PositionOutputStream output = table.io().newOutputFile(replacement).create()) {
-            output.write(1);
-        }
-
-        TableOperations realOps = ((HasTableOperations) table).operations();
-        Table writeTable = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
-                new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
-                    Object result = invokeUnwrapped(realOps, method, args);
-                    if ("commit".equals(method.getName())) {
-                        // The first request published the update. Its response was lost, and replay
-                        // reported a conflict on the ref requirement that the first request changed.
-                        throw new CommitFailedException("replayed REST commit no longer matches the current snapshot");
-                    }
-                    return result;
-                }), table.name());
-        IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, opsReturning(writeTable),
-                new RecordingConnectorContext(), null, IcebergCatalogProperties.TYPE_REST);
-        txn.addCommitLocation(COMMIT_LOCATION);
-        txn.beginWrite(SESSION, "db1", id.name(), rewriteCtx(table));
-        txn.registerRewriteSourceFiles(Collections.singleton(original));
-        txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 1L)));
-
-        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
-        Assertions.assertInstanceOf(CommitFailedException.class, failure.getCause());
-        Snapshot published = reloadCurrentSnapshot(catalog, id);
-        Assertions.assertNotEquals(startingSnapshot, published.snapshotId());
-        Assertions.assertEquals("replace", published.operation());
-        Assertions.assertTrue(table.io().newInputFile(replacement).exists());
     }
 
     @ParameterizedTest

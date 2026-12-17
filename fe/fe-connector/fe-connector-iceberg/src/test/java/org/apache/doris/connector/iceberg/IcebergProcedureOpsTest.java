@@ -50,7 +50,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -196,23 +195,6 @@ public class IcebergProcedureOpsTest {
     }
 
     @Test
-    public void planRewriteExcludesFilesAppendedAfterTheOperationSnapshot() {
-        InMemoryCatalog catalog = tableWithThreeSmallFiles();
-        Table table = catalog.loadTable(TableIdentifier.of("db1", "t"));
-        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(
-                table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
-        append(catalog, "later", 1L);
-
-        List<ConnectorRewriteGroup> groups = planPinnedRewrite(catalog, handle, null, true);
-
-        Assertions.assertEquals(3, groups.size());
-        Set<String> paths = groups.stream().flatMap(group -> group.getDataFilePaths().stream())
-                .collect(Collectors.toSet());
-        Assertions.assertEquals(ImmutableSet.of("s3://b/db1/f1.parquet", "s3://b/db1/f2.parquet",
-                "s3://b/db1/f3.parquet"), paths);
-    }
-
-    @Test
     public void planRewriteKeepsAnExplicitEmptySnapshotAfterTheFirstAppend() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
@@ -253,21 +235,6 @@ public class IcebergProcedureOpsTest {
                 new ConnectorLiteral(ConnectorType.of("INT"), 1L)));
 
         Assertions.assertEquals(3, planPinnedRewrite(catalog, handle, where, true).size());
-    }
-
-    @Test
-    public void planRewriteRejectsAnExpiredOperationSnapshot() {
-        InMemoryCatalog catalog = tableWithThreeSmallFiles();
-        Table table = catalog.loadTable(TableIdentifier.of("db1", "t"));
-        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(
-                table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
-        append(catalog, "later", 1L);
-        catalog.loadTable(TableIdentifier.of("db1", "t")).expireSnapshots()
-                .expireSnapshotId(handle.getSnapshotId()).commit();
-
-        DorisConnectorException exception = Assertions.assertThrows(DorisConnectorException.class,
-                () -> planPinnedRewrite(catalog, handle, null, true));
-        Assertions.assertTrue(exception.getMessage().contains(String.valueOf(handle.getSnapshotId())));
     }
 
     @Test
@@ -598,7 +565,7 @@ public class IcebergProcedureOpsTest {
                 () -> releases.add("catalog-generation"), () -> { });
         ops.onTableCleanup = () -> releases.add("table");
         IcebergProcedureOps procOps = new IcebergProcedureOps(
-                Collections.emptyMap(), session -> ops, new RecordingConnectorContext(), tracker, table -> () -> { });
+                Collections.emptyMap(), session -> ops, new RecordingConnectorContext(), tracker);
 
         procOps.execute(SESSION, new IcebergTableHandle("db1", "t"), "rollback_to_snapshot",
                 ImmutableMap.of("snapshot_id", String.valueOf(snapshot)), null, Collections.emptyList());

@@ -34,22 +34,17 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 import org.apache.doris.connector.spi.procedure.ProcedureExecutionMode;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.connector.converter.UnboundExpressionToConnectorPredicateConverter;
-import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
-import org.apache.doris.datasource.mvcc.MvccTableInfo;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.qe.CommonResultSet;
 import org.apache.doris.qe.ConnectContext;
@@ -162,30 +157,22 @@ public class ConnectorExecuteAction implements ExecuteAction {
         // here (engine half, no iceberg types); the converter is fail-loud, so an unrepresentable WHERE throws
         // rather than silently widening the rewrite scope.
         if (mode == ProcedureExecutionMode.DISTRIBUTED) {
+            // Distributed rewriting plans file scans; acquire the scan-capable read handle only for this mode.
+            tableHandle = metadata.getTableHandle(session, table.getRemoteDbName(), table.getRemoteName())
+                    .orElseThrow(() -> new AnalysisException("Table not found: " + table.getRemoteDbName()
+                            + "." + table.getRemoteName() + " in catalog " + catalog.getName()));
             ConnectContext ctx = ConnectContext.get();
+            if (whereCondition.isPresent() && table instanceof MvccTable) {
+                // WHERE column lookup uses the ambient schema. Seed the same read pin the driver will use.
+                ctx.getStatementContext().loadSnapshots(table, Optional.empty(), Optional.empty());
+            }
+            ConnectorPredicate loweredWhere = whereCondition.isPresent()
+                    ? UnboundExpressionToConnectorPredicateConverter.convert(whereCondition.get(), table)
+                    : null;
+            ConnectorRewriteDriver driver = new ConnectorRewriteDriver(ctx, table, catalog,
+                    metadata, procedureOps, session, tableHandle, actionType, properties, partitionNames,
+                    loweredWhere, ctx == null ? null : ctx.getExecutor());
             try {
-                if (table instanceof MvccTable) {
-                    StatementContext statement = ctx.getStatementContext();
-                    Optional<ConnectorMvccSnapshot> pin =
-                            procedureOps.prepareRewriteSnapshot(session, tableHandle, session);
-                    if (pin.isPresent()) {
-                        MvccSnapshot snapshot = ((MvccTable) table).loadSnapshot(Optional.empty(), Optional.empty(),
-                                Optional.of(PluginDrivenMvccSnapshot.deferred(pin.get())));
-                        statement.setSnapshot(new MvccTableInfo(table), snapshot);
-                    } else if (whereCondition.isPresent()) {
-                        statement.loadSnapshots(table, Optional.empty(), Optional.empty());
-                    }
-                }
-                // The read handle and WHERE now see the same generation the groups will scan.
-                tableHandle = metadata.getTableHandle(session, table.getRemoteDbName(), table.getRemoteName())
-                        .orElseThrow(() -> new AnalysisException("Table not found: " + table.getRemoteDbName()
-                                + "." + table.getRemoteName() + " in catalog " + catalog.getName()));
-                ConnectorPredicate loweredWhere = whereCondition.isPresent()
-                        ? UnboundExpressionToConnectorPredicateConverter.convert(whereCondition.get(), table)
-                        : null;
-                ConnectorRewriteDriver driver = new ConnectorRewriteDriver(ctx, table, catalog,
-                        metadata, procedureOps, session, tableHandle, actionType, properties, partitionNames,
-                        loweredWhere, ctx == null ? null : ctx.getExecutor());
                 ConnectorProcedureResult result = driver.run();
                 return wrapResult(result);
             } catch (DorisConnectorException e) {

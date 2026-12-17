@@ -276,12 +276,6 @@ org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#schemaId(long)
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#snapshotId(long):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion#getUpdateTimeMillis():long
 org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion#getVersion():java.lang.String
-org.apache.doris.connector.spi.procedure.ConnectorProcedureOps#buildRewriteResult(java.lang.String,org.apache.doris.connector.spi.procedure.ConnectorRewriteStatistics):org.apache.doris.connector.spi.procedure.ConnectorProcedureResult
-org.apache.doris.connector.spi.procedure.ConnectorProcedureOps#execute(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.lang.String,java.util.Map,org.apache.doris.connector.spi.pushdown.ConnectorPredicate,java.util.List):org.apache.doris.connector.spi.procedure.ConnectorProcedureResult
-org.apache.doris.connector.spi.procedure.ConnectorProcedureOps#getExecutionMode(java.lang.String):org.apache.doris.connector.spi.procedure.ProcedureExecutionMode
-org.apache.doris.connector.spi.procedure.ConnectorProcedureOps#getSupportedProcedures():java.util.List
-org.apache.doris.connector.spi.procedure.ConnectorProcedureOps#planRewrite(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.lang.String,java.util.Map,org.apache.doris.connector.spi.pushdown.ConnectorPredicate,java.util.List):java.util.List
-org.apache.doris.connector.spi.procedure.ConnectorProcedureOps#prepareRewriteSnapshot(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,org.apache.doris.connector.spi.ConnectorSession):java.util.Optional
 org.apache.doris.connector.spi.scan.ConnectorScanContext#cancel():void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#checkCancelled():void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#describeProgress():java.lang.String

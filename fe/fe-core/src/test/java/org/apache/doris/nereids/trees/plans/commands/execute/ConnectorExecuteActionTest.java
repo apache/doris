@@ -35,7 +35,6 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 import org.apache.doris.connector.spi.procedure.ProcedureExecutionMode;
@@ -44,9 +43,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -254,26 +251,9 @@ public class ConnectorExecuteActionTest {
         Mockito.doReturn(f.table.getCatalog()).when(table).getCatalog();
         Mockito.when(table.getRemoteDbName()).thenReturn(REMOTE_DB);
         Mockito.when(table.getRemoteName()).thenReturn(REMOTE_TBL);
-        Mockito.doReturn(f.db).when(table).getDatabase();
-        Mockito.doReturn(f.table.getCatalog()).when(f.db).getCatalog();
-        ConnectorMvccSnapshot livePin = ConnectorMvccSnapshot.builder().snapshotId(200L).schemaId(7L).build();
-        PluginDrivenMvccSnapshot expected = PluginDrivenMvccSnapshot.deferred(livePin);
-        ConnectorTableHandle pinned = Mockito.mock(ConnectorTableHandle.class);
-        Mockito.when(f.procedureOps.prepareRewriteSnapshot(f.session, f.handle, f.session))
-                .thenReturn(Optional.of(livePin));
-        Mockito.when(table.loadSnapshot(Mockito.eq(Optional.empty()), Mockito.eq(Optional.empty()), Mockito.any()))
-                .thenAnswer(invocation -> {
-                    Optional<PluginDrivenMvccSnapshot> pin = invocation.getArgument(2);
-                    Assertions.assertSame(livePin, pin.orElseThrow().getConnectorSnapshot());
-                    return expected;
-                });
-        Mockito.when(f.metadata.applySnapshot(f.session, scanHandle, livePin)).thenReturn(pinned);
-        StatementContext statementContext = new StatementContext();
-        statementContext.setSnapshot(new MvccTableInfo(table),
-                PluginDrivenMvccSnapshot.deferred(ConnectorMvccSnapshot.builder().snapshotId(100L).build()));
+        StatementContext statementContext = Mockito.mock(StatementContext.class);
         Mockito.when(table.getColumn("a")).thenAnswer(invocation -> {
-            Assertions.assertSame(expected,
-                    statementContext.getSnapshot(table, Optional.empty(), Optional.empty()).orElseThrow());
+            Mockito.verify(statementContext).loadSnapshots(table, Optional.empty(), Optional.empty());
             return f.table.getColumn("a");
         });
 
@@ -290,7 +270,7 @@ public class ConnectorExecuteActionTest {
         Mockito.verify(f.metadata).getTableHandle(f.session, REMOTE_DB, REMOTE_TBL);
 
         ArgumentCaptor<ConnectorPredicate> captor = ArgumentCaptor.forClass(ConnectorPredicate.class);
-        Mockito.verify(f.procedureOps).planRewrite(Mockito.eq(f.session), Mockito.eq(pinned),
+        Mockito.verify(f.procedureOps).planRewrite(Mockito.eq(f.session), Mockito.eq(scanHandle),
                 Mockito.eq("rewrite_data_files"), Mockito.anyMap(), captor.capture(), Mockito.anyList());
         ConnectorPredicate lowered = captor.getValue();
         Assertions.assertNotNull(lowered,

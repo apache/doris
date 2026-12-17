@@ -18,10 +18,8 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.WriteOperation;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergCommitData;
@@ -35,8 +33,6 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.exceptions.CommitStateUnknownException;
-import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
@@ -46,7 +42,6 @@ import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -54,62 +49,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public class IcebergRewriteSnapshotTest {
     private static final TableIdentifier IDENTIFIER = TableIdentifier.of("db", "events");
     private static final String ORIGINAL = "s3://bucket/events/original.parquet";
     private static final String REPLACEMENT = "s3://bucket/events/replacement.parquet";
     private static final String UNRELATED = "s3://bucket/events/unrelated.parquet";
-
-    @Test
-    public void preparesLiveSnapshotAfterRollbackAndRetainsItForTheGroup() throws Exception {
-        Fixture fixture = new Fixture();
-        fixture.appendUnrelatedFile();
-        Table stale = fixture.currentTable();
-        IcebergTableHandle handle = new IcebergTableHandle("db", "events");
-        IcebergStatementScope.sharedTable(fixture, "db", "events", () -> stale);
-
-        fixture.currentTable().manageSnapshots().rollbackTo(fixture.readSnapshot).commit();
-        fixture.ops.table = fixture.currentTable();
-
-        AtomicInteger cleanup = new AtomicInteger();
-        IcebergCatalogResourceTracker tracker = new IcebergCatalogResourceTracker();
-        IcebergProcedureOps procedures = new IcebergProcedureOps(Collections.emptyMap(), session -> fixture.ops,
-                fixture.context, tracker, table -> cleanup::incrementAndGet);
-        TestStatementScope groupScope = new TestStatementScope();
-        ConnectorSession group = new IcebergStatementScopeTest.ScopeSession(42L, "group", groupScope);
-        // The fixture and group share the same Iceberg user and catalog.
-        try {
-            ConnectorMvccSnapshot operation = procedures.prepareRewriteSnapshot(fixture, handle, fixture)
-                    .orElseThrow();
-            Assertions.assertEquals(fixture.readSnapshot, operation.getSnapshotId());
-            Assertions.assertNotEquals(stale.currentSnapshot().snapshotId(), operation.getSnapshotId());
-            fixture.appendUnrelatedFile();
-            fixture.ops.table = fixture.currentTable();
-
-            ConnectorMvccSnapshot groupPin = procedures.prepareRewriteSnapshot(group, handle, fixture).orElseThrow();
-            Assertions.assertEquals(operation.getSnapshotId(), groupPin.getSnapshotId());
-            Assertions.assertEquals(operation.getSchemaId(), groupPin.getSchemaId());
-            List<ConnectorRewriteGroup> groups = procedures.planRewrite(fixture,
-                    handle.withSnapshot(operation.getSnapshotId(), null, operation.getSchemaId()),
-                    "rewrite_data_files", Map.of("rewrite-all", "true"), null, Collections.emptyList());
-            Assertions.assertEquals(1, groups.size());
-            Assertions.assertEquals(Collections.singleton(ORIGINAL), groups.get(0).getDataFilePaths());
-
-            try (AutoCloseable scan = IcebergStatementScope.readTableLeaseFactory(group, "db", "events").get()) {
-                fixture.scope.closeAll();
-                groupScope.closeAll();
-                Assertions.assertEquals(0, cleanup.get());
-            }
-            Assertions.assertEquals(1, cleanup.get());
-        } finally {
-            groupScope.closeAll();
-            fixture.scope.closeAll();
-            tracker.close(() -> { });
-        }
-    }
 
     @Test
     public void groupsShareTheOperationSnapshotAcrossAnUnrelatedAppend() throws Exception {
@@ -149,29 +94,9 @@ public class IcebergRewriteSnapshotTest {
         Fixture fixture = new Fixture();
         fixture.deleteOriginalRow();
         fixture.begin(fixture.readSnapshot);
-        String replacement = fixture.addPhysicalReplacement();
+        fixture.addReplacement(5L);
         assertDeleteConflict(fixture.transaction);
         Assertions.assertEquals(Collections.singleton(ORIGINAL), fixture.currentPaths());
-        Assertions.assertThrows(NotFoundException.class,
-                () -> fixture.currentTable().io().newInputFile(replacement));
-    }
-
-    @Test
-    public void keepsReplacementWhenCommitStateIsUnknown() throws Exception {
-        Fixture fixture = new Fixture();
-        fixture.begin(fixture.readSnapshot);
-        String replacement = fixture.addPhysicalReplacement();
-        // Simulate losing the response after the metastore published the new snapshot.
-        fixture.context.beforeScopeExit = () -> {
-            throw new CommitStateUnknownException(new ValidationException("commit response lost"));
-        };
-
-        DorisConnectorException exception = Assertions.assertThrows(
-                DorisConnectorException.class, fixture.transaction::commit);
-
-        Assertions.assertInstanceOf(CommitStateUnknownException.class, exception.getCause());
-        Assertions.assertEquals(Collections.singleton(replacement), fixture.currentPaths());
-        Assertions.assertTrue(fixture.currentTable().io().newInputFile(replacement).exists());
     }
 
     @Test
@@ -204,16 +129,6 @@ public class IcebergRewriteSnapshotTest {
         fixture.addReplacement(5L);
         fixture.transaction.commit();
         Assertions.assertEquals(new HashSet<>(Arrays.asList(REPLACEMENT, UNRELATED)), fixture.currentPaths());
-    }
-
-    @Test
-    public void rejectsOlderReadFromAnotherGroup() {
-        Fixture fixture = new Fixture();
-        fixture.deleteOriginalRow();
-        fixture.begin(fixture.currentSnapshot());
-        DorisConnectorException exception = Assertions.assertThrows(DorisConnectorException.class,
-                () -> fixture.begin(fixture.readSnapshot));
-        Assertions.assertTrue(exception.getMessage().contains("does not match starting snapshot"));
     }
 
     @Test
@@ -284,11 +199,10 @@ public class IcebergRewriteSnapshotTest {
     }
 
     private static final class Fixture implements ConnectorSession {
-        private final TestStatementScope scope = new TestStatementScope();
         private final InMemoryCatalog catalog = new InMemoryCatalog();
         private final RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
-        private final RecordingConnectorContext context = new RecordingConnectorContext();
-        private final IcebergConnectorTransaction transaction = new IcebergConnectorTransaction(42L, ops, context);
+        private final IcebergConnectorTransaction transaction =
+                new IcebergConnectorTransaction(42L, ops, new RecordingConnectorContext());
         private final long readSnapshot;
 
         private Fixture() {
@@ -336,17 +250,8 @@ public class IcebergRewriteSnapshotTest {
             addCommitFile(REPLACEMENT, recordCount);
         }
 
-        private String addPhysicalReplacement() throws Exception {
-            String path = "s3://bucket/events/replacement-" + UUID.randomUUID() + ".parquet";
-            transaction.registerRewriteSourceFiles(Collections.singleton(ORIGINAL));
-            addCommitFile(path, 5L);
-            try (OutputStream output = currentTable().io().newOutputFile(path).create()) {
-                output.write(0);
-            }
-            return path;
-        }
-
         private void addCommitFile(String path, long recordCount) throws Exception {
+            // Only commit metadata is simulated; no physical data file is read or written by this fixture.
             TIcebergCommitData replacement = new TIcebergCommitData();
             replacement.setFilePath(path);
             replacement.setRowCount(recordCount);
@@ -372,12 +277,7 @@ public class IcebergRewriteSnapshotTest {
 
         @Override
         public String getUser() {
-            return "u";
-        }
-
-        @Override
-        public ConnectorStatementScope getStatementScope() {
-            return scope;
+            return "test";
         }
 
         @Override

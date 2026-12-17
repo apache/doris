@@ -60,7 +60,6 @@ final class IcebergStatementScope {
      * ("iceberg") so it stays distinct across a heterogeneous gateway; see {@link ConnectorStatementScopes}.
      */
     static final String TABLE_NAMESPACE = "iceberg.table";
-    static final String REWRITE_TABLE_NAMESPACE = "iceberg.rewrite-table";
 
     /** Separate namespace for mutable tables used by write planning and transaction creation. */
     static final String WRITABLE_TABLE_NAMESPACE = "iceberg.writable-table";
@@ -82,8 +81,7 @@ final class IcebergStatementScope {
 
     /** A frozen read or its live lease proves existence even if REFRESH retires the catalog cache. */
     static boolean hasReadTable(ConnectorSession session, String dbName, String tableName) {
-        return getRewriteTable(session, dbName, tableName) != null
-                || ConnectorStatementScopes.getIfPresent(session, TABLE_NAMESPACE, dbName, tableName) != null;
+        return ConnectorStatementScopes.getIfPresent(session, TABLE_NAMESPACE, dbName, tableName) != null;
     }
 
     /**
@@ -163,41 +161,10 @@ final class IcebergStatementScope {
         }
     }
 
-    static Table prepareRewriteTable(ConnectorSession session, ConnectorSession sourceSession,
-            String dbName, String tableName, IcebergCatalogResourceTracker resourceTracker,
-            Supplier<Table> loader, Function<Table, Runnable> cleanupFactory) {
-        TrackedTableLease lease = ConnectorStatementScopes.resolveInStatement(session, REWRITE_TABLE_NAMESPACE,
-                dbName, tableName, () -> {
-                    if (session != sourceSession) {
-                        TrackedTableLease source = ConnectorStatementScopes.getIfPresent(
-                                sourceSession, REWRITE_TABLE_NAMESPACE, dbName, tableName);
-                        if (source == null) {
-                            throw new IllegalStateException("Rewrite read table is no longer available: "
-                                    + dbName + "." + tableName);
-                        }
-                        return source.owner.retainLease();
-                    }
-                    return new TrackedTableLease(loadFrozenTable(
-                            dbName, tableName, resourceTracker, loader, cleanupFactory));
-                });
-        return lease.owner.table();
-    }
-
-    static Table getRewriteTable(ConnectorSession session, String dbName, String tableName) {
-        TrackedTableLease lease = ConnectorStatementScopes.getIfPresent(session, REWRITE_TABLE_NAMESPACE,
-                dbName, tableName);
-        return lease == null ? null : lease.owner.table();
-    }
-
     /** Capture the existing statement owner; each actual callable retains it until its body exits. */
     static Supplier<AutoCloseable> readTableLeaseFactory(ConnectorSession session, String dbName, String tableName) {
         if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
             return () -> () -> { };
-        }
-        TrackedTableLease rewrite = ConnectorStatementScopes.getIfPresent(session, REWRITE_TABLE_NAMESPACE,
-                dbName, tableName);
-        if (rewrite != null) {
-            return () -> rewrite.owner.retainLease();
         }
         Object owner = ConnectorStatementScopes.resolveInStatement(session, TABLE_NAMESPACE, dbName, tableName,
                 () -> {
@@ -244,25 +211,21 @@ final class IcebergStatementScope {
         }
         TrackedTable tracked = ConnectorStatementScopes.resolveInStatement(
                 session, TABLE_NAMESPACE, dbName, tableName,
-                () -> loadFrozenTable(dbName, tableName, resourceTracker, loader, cleanupFactory));
+                () -> {
+                    TrackedTable loaded = trackedTable(resourceTracker, loader, cleanupFactory, true);
+                    try {
+                        loaded.table = snapshotReadTable(loaded.table(), dbName, tableName);
+                        return loaded;
+                    } catch (RuntimeException | Error failure) {
+                        try {
+                            loaded.close();
+                        } catch (RuntimeException | Error cleanupFailure) {
+                            failure.addSuppressed(cleanupFailure);
+                        }
+                        throw failure;
+                    }
+                });
         return tracked.table();
-    }
-
-    private static TrackedTable loadFrozenTable(String dbName, String tableName,
-            IcebergCatalogResourceTracker resourceTracker, Supplier<Table> loader,
-            Function<Table, Runnable> cleanupFactory) {
-        TrackedTable loaded = trackedTable(resourceTracker, loader, cleanupFactory, true);
-        try {
-            loaded.table = snapshotReadTable(loaded.table(), dbName, tableName);
-            return loaded;
-        } catch (RuntimeException | Error failure) {
-            try {
-                loaded.close();
-            } catch (RuntimeException | Error cleanupFailure) {
-                failure.addSuppressed(cleanupFailure);
-            }
-            throw failure;
-        }
     }
 
     /** Runs a metadata-only direct load under a bounded generation owner outside a statement. */

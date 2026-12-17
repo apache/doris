@@ -30,7 +30,6 @@ import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergCommitData;
 
 import com.google.common.base.Preconditions;
-import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
@@ -63,8 +62,6 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
-import org.apache.iceberg.exceptions.CleanableFailure;
-import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -94,7 +91,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Iceberg connector transaction (ports the legacy
@@ -868,27 +864,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         if (transaction == null) {
             throw new DorisConnectorException("no active iceberg transaction to commit");
         }
-        AtomicBoolean publicationStarted = new AtomicBoolean();
         try {
             // Build the SDK operation (manifest scan hits the remote metastore) and flush it, both under the
             // FE-injected auth context (Kerberos UGI), mirroring legacy finish*/commitTransaction.
             context.executeAuthenticated(() -> {
                 buildPendingOperation();
-                publicationStarted.set(true);
                 transaction.commitTransaction();
                 return null;
             });
         } catch (Exception e) {
-            // A catalog retry can report a cleanable failure after publishing an earlier request.
-            // Only failures during staging can prove the replacement files were never published.
-            if (writeOperation == WriteOperation.REWRITE && !publicationStarted.get()) {
-                // An unknown commit outcome can include a validation failure as its cause.
-                List<Throwable> causes = ExceptionUtils.getThrowableList(e);
-                if (causes.stream().noneMatch(CommitStateUnknownException.class::isInstance)
-                        && causes.stream().anyMatch(CleanableFailure.class::isInstance)) {
-                    rollback();
-                }
-            }
             throw new DorisConnectorException(
                     "Failed to commit iceberg transaction: " + e.getMessage(), e);
         }

@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands.execute;
 
 import org.apache.doris.analysis.StatementBase;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Status;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
@@ -35,9 +36,9 @@ import org.apache.doris.nereids.trees.plans.commands.insert.ConnectorRewriteExec
 import org.apache.doris.nereids.trees.plans.commands.insert.RewriteTableCommand;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
-import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.scheduler.exception.JobException;
 import org.apache.doris.scheduler.executor.TransientTaskExecutor;
 import org.apache.doris.thrift.TStatusCode;
@@ -75,7 +76,6 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
     private final ExternalTable dorisTable;
     private final ConnectContext connectContext;
     private final Optional<MvccSnapshot> operationSnapshot;
-    private final Runnable prepareGroupRead;
     private final RewriteResultCallback resultCallback;
     private final Long taskId;
     private final AtomicBoolean isCanceled;
@@ -99,7 +99,6 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             ExternalTable dorisTable,
             ConnectContext connectContext,
             Optional<MvccSnapshot> operationSnapshot,
-            Runnable prepareGroupRead,
             RewriteResultCallback resultCallback) {
         this.group = group;
         this.transactionId = transactionId;
@@ -107,7 +106,6 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
         this.dorisTable = dorisTable;
         this.connectContext = connectContext;
         this.operationSnapshot = operationSnapshot;
-        this.prepareGroupRead = prepareGroupRead;
         this.resultCallback = resultCallback;
         this.taskId = UUID.randomUUID().getMostSignificantBits();
         this.isCanceled = new AtomicBoolean(false);
@@ -125,7 +123,6 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             return;
         }
         started.set(true);
-        ConnectContext previousContext = ConnectContext.get();
 
         try {
             // A queued task may have been canceled before the scheduler ran it. Report that through the
@@ -138,23 +135,16 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             // shared connector transaction (read back during planning by pinRewriteFileScope / finalizeSink).
             ConnectContext taskConnectContext = buildConnectContext();
             StatementContext stmtCtx = taskConnectContext.getStatementContext();
-            try {
-                prepareGroupRead.run();
-                stmtCtx.setRewriteSourceFilePaths(new ArrayList<>(group.getDataFilePaths()));
-                stmtCtx.setRewriteSharedTransaction(sharedTransaction);
+            stmtCtx.setRewriteSourceFilePaths(new ArrayList<>(group.getDataFilePaths()));
+            stmtCtx.setRewriteSharedTransaction(sharedTransaction);
 
-                RewriteTableCommand taskLogicalPlan = buildRewriteLogicalPlan();
-                LogicalPlanAdapter taskParsedStmt = new LogicalPlanAdapter(taskLogicalPlan, stmtCtx);
-                taskParsedStmt.setOrigStmt(new OriginStatement(taskLogicalPlan.toString(), 0));
-                executeGroup(taskConnectContext, taskLogicalPlan, taskParsedStmt);
-            } finally {
-                // initPlan can register scan cleanup before the insert executor takes ownership.
-                try {
-                    QeProcessorImpl.INSTANCE.finishQueryCallbacks(taskConnectContext.queryId());
-                } finally {
-                    stmtCtx.closeConnectorStatementScope();
-                }
-            }
+            // Step 2: Build the INSERT-SELECT plan (rewrite-tagged connector sink) for this group.
+            RewriteTableCommand taskLogicalPlan = buildRewriteLogicalPlan();
+            LogicalPlanAdapter taskParsedStmt = new LogicalPlanAdapter(taskLogicalPlan, stmtCtx);
+            taskParsedStmt.setOrigStmt(new OriginStatement(taskLogicalPlan.toString(), 0));
+
+            // Step 3: Execute the rewrite write for this group.
+            executeGroup(taskConnectContext, taskLogicalPlan, taskParsedStmt);
 
             if (resultCallback != null) {
                 resultCallback.onTaskCompleted(taskId);
@@ -166,11 +156,6 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             }
             throw new JobException("Rewrite group execution failed: " + e.getMessage(), e);
         } finally {
-            if (previousContext == null) {
-                ConnectContext.remove();
-            } else {
-                previousContext.setThreadLocalInfo();
-            }
             isFinished.set(true);
             terminalLatch.countDown();
         }
@@ -272,7 +257,12 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
     }
 
     private ConnectContext buildConnectContext() {
-        ConnectContext taskContext = connectContext.createInternalQueryContext();
+        ConnectContext taskContext = new ConnectContext();
+        taskContext.setSessionVariable(VariableMgr.cloneSessionVariable(connectContext.getSessionVariable()));
+        taskContext.setEnv(Env.getCurrentEnv());
+        taskContext.setDatabase(connectContext.getDatabase());
+        taskContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
+        taskContext.setRemoteIP(connectContext.getRemoteIP());
 
         UUID uuid = UUID.randomUUID();
         TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());

@@ -20,7 +20,6 @@ package org.apache.doris.nereids.trees.plans.commands.execute;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -35,16 +34,13 @@ import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
-import org.apache.doris.nereids.trees.plans.commands.insert.RewriteTableCommand;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.scheduler.exception.JobException;
 
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
 import java.util.Collections;
@@ -85,7 +81,7 @@ public class ConnectorRewriteGroupTaskTest {
             for (int i = 0; i < 2; i++) {
                 ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
                         Mockito.mock(ConnectorTransaction.class), table, new ConnectContext(),
-                        Optional.of(snapshot), () -> { }, null);
+                        Optional.of(snapshot), null);
                 ConnectContext context = Deencapsulation.invoke(task, "buildConnectContext");
                 // This is what source/sink analysis does before consuming the context pin.
                 context.getStatementContext().loadSnapshots(table, Optional.empty(), Optional.empty());
@@ -98,49 +94,6 @@ public class ConnectorRewriteGroupTaskTest {
             }
             Mockito.verify((MvccTable) table, Mockito.never()).loadSnapshot(Mockito.any(), Mockito.any());
             Mockito.verify(metadata, Mockito.times(2)).applySnapshot(session, input, identity);
-        } finally {
-            if (previous == null) {
-                ConnectContext.remove();
-            } else {
-                previous.setThreadLocalInfo();
-            }
-        }
-    }
-
-    @Test
-    public void releasesGroupScopeAndCallbacksWhenInsertPlanningFails() throws Exception {
-        ExternalTable table = Mockito.mock(ExternalTable.class);
-        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(table.getCatalog()).thenReturn(catalog);
-        Mockito.when(table.getDbName()).thenReturn("db");
-        Mockito.when(table.getName()).thenReturn("events");
-        Mockito.when(catalog.getName()).thenReturn("catalog");
-
-        AtomicBoolean readPrepared = new AtomicBoolean();
-        AtomicBoolean callbackRan = new AtomicBoolean();
-        AtomicBoolean scopeClosed = new AtomicBoolean();
-        ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
-        ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
-                Mockito.mock(ConnectorTransaction.class), table, new ConnectContext(),
-                Optional.empty(), () -> readPrepared.set(true), null);
-        ConnectContext previous = ConnectContext.get();
-        try (MockedConstruction<RewriteTableCommand> commands = Mockito.mockConstruction(RewriteTableCommand.class,
-                (command, construction) -> Mockito.when(command.initPlan(Mockito.any(), Mockito.any()))
-                        .thenAnswer(invocation -> {
-                            Assertions.assertTrue(readPrepared.get());
-                            ConnectContext context = invocation.getArgument(0);
-                            context.getStatementContext().getOrCreateConnectorStatementScope().computeIfAbsent(
-                                    "fixture", () -> (AutoCloseable) () -> scopeClosed.set(true));
-                            QeProcessorImpl.INSTANCE.registerQueryFinishCallback(
-                                    DebugUtil.printId(context.queryId()), () -> callbackRan.set(true));
-                            throw new IllegalStateException("sink schema rejected");
-                        }))) {
-            JobException error = Assertions.assertThrows(JobException.class, task::execute);
-            Assertions.assertTrue(error.getMessage().contains("sink schema rejected"), error.toString());
-            Assertions.assertEquals(1, commands.constructed().size());
-            Assertions.assertTrue(callbackRan.get());
-            Assertions.assertTrue(scopeClosed.get());
-            Assertions.assertSame(previous, ConnectContext.get());
         } finally {
             if (previous == null) {
                 ConnectContext.remove();
@@ -163,7 +116,6 @@ public class ConnectorRewriteGroupTaskTest {
                 Mockito.mock(ExternalTable.class),
                 Mockito.mock(ConnectContext.class),
                 Optional.empty(),
-                () -> { },
                 new ConnectorRewriteGroupTask.RewriteResultCallback() {
                     @Override
                     public void onTaskCompleted(Long taskId) {

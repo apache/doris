@@ -98,8 +98,6 @@ public class ConnectorRewriteDriverTest {
         ConnectorProcedureOps procedureOps = Mockito.mock(ConnectorProcedureOps.class);
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
         ConnectorSession session = Mockito.mock(ConnectorSession.class);
-        ConnectorSession firstGroupSession = Mockito.mock(ConnectorSession.class);
-        ConnectorSession secondGroupSession = Mockito.mock(ConnectorSession.class);
         ConnectorTableHandle input = Mockito.mock(ConnectorTableHandle.class);
         ConnectorTableHandle pinned = Mockito.mock(ConnectorTableHandle.class);
         ConnectorTransaction transaction = Mockito.mock(ConnectorTransaction.class,
@@ -116,7 +114,6 @@ public class ConnectorRewriteDriverTest {
         Mockito.when(metadata.applySnapshot(session, input, identity)).thenReturn(pinned);
         Mockito.when(metadata.beginTransaction(session, pinned)).thenReturn(transaction);
         Mockito.when(catalog.getTransactionManager()).thenReturn(manager);
-        Mockito.when(catalog.buildConnectorSession()).thenReturn(firstGroupSession, secondGroupSession);
         Mockito.when(manager.begin(transaction)).thenReturn(7L);
         ConnectorRewriteGroup first = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
         ConnectorRewriteGroup second = new ConnectorRewriteGroup(ImmutableSet.of("b.parquet"), 1, 100L, 0);
@@ -129,7 +126,6 @@ public class ConnectorRewriteDriverTest {
         Mockito.when(env.getTransientTaskManager()).thenReturn(tasks);
         Mockito.when(env.getRefreshManager()).thenReturn(Mockito.mock(RefreshManager.class));
         AtomicInteger ids = new AtomicInteger();
-        Map<ConnectorRewriteGroupTask, Runnable> prepareReads = new ConcurrentHashMap<>();
         Map<ConnectorRewriteGroupTask, ConnectorRewriteGroupTask.RewriteResultCallback> callbacks =
                 new ConcurrentHashMap<>();
         ConnectorRewriteDriver driver = new ConnectorRewriteDriver(context, table, catalog, metadata, procedureOps,
@@ -139,15 +135,13 @@ public class ConnectorRewriteDriverTest {
                 MockedConstruction<ConnectorRewriteGroupTask> construction = Mockito.mockConstruction(
                         ConnectorRewriteGroupTask.class, (task, arguments) -> {
                             Assertions.assertEquals(Optional.of(snapshot), arguments.arguments().get(5));
-                            prepareReads.put(task, (Runnable) arguments.arguments().get(6));
                             Mockito.when(task.getId()).thenReturn((long) ids.incrementAndGet());
                             callbacks.put(task, (ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    arguments.arguments().get(7));
+                                    arguments.arguments().get(6));
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
             Mockito.when(tasks.addMemoryTask(Mockito.any())).thenAnswer(invocation -> {
                 ConnectorRewriteGroupTask task = invocation.getArgument(0);
-                prepareReads.get(task).run();
                 callbacks.get(task).onTaskCompleted(task.getId());
                 return task.getId();
             });
@@ -165,8 +159,6 @@ public class ConnectorRewriteDriverTest {
         order.verify(procedureOps).planRewrite(session, pinned, "rewrite_data_files", Collections.emptyMap(),
                 null, Collections.emptyList());
         order.verify(metadata).beginTransaction(session, pinned);
-        order.verify(procedureOps).prepareRewriteSnapshot(firstGroupSession, input, session);
-        order.verify(procedureOps).prepareRewriteSnapshot(secondGroupSession, input, session);
         Mockito.verify(mvccTable, Mockito.times(1)).loadSnapshot(Optional.empty(), Optional.empty());
     }
 
@@ -324,7 +316,7 @@ public class ConnectorRewriteDriverTest {
                 MockedConstruction<ConnectorRewriteGroupTask> taskConstruction = Mockito.mockConstruction(
                         ConnectorRewriteGroupTask.class, (task, constructionContext) -> {
                             callback.set((ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    constructionContext.arguments().get(7));
+                                    constructionContext.arguments().get(6));
                             Mockito.when(task.getId()).thenReturn(11L);
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
@@ -390,7 +382,7 @@ public class ConnectorRewriteDriverTest {
                         ConnectorRewriteGroupTask.class, (task, constructionContext) -> {
                             Mockito.when(task.getId()).thenReturn((long) ids.incrementAndGet());
                             callbacks.put(task, (ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    constructionContext.arguments().get(7));
+                                    constructionContext.arguments().get(6));
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
             Mockito.when(transientTaskManager.addMemoryTask(Mockito.any())).thenAnswer(invocation -> {
@@ -583,7 +575,7 @@ public class ConnectorRewriteDriverTest {
                         ConnectorRewriteGroupTask.class, (task, constructionContext) -> {
                             Mockito.when(task.getId()).thenReturn((long) ids.incrementAndGet());
                             callbacks.put(task, (ConnectorRewriteGroupTask.RewriteResultCallback)
-                                    constructionContext.arguments().get(7));
+                                    constructionContext.arguments().get(6));
                         })) {
             envStatic.when(Env::getCurrentEnv).thenReturn(harness.env);
             Mockito.when(harness.transientTaskManager.addMemoryTask(Mockito.any())).thenAnswer(invocation -> {

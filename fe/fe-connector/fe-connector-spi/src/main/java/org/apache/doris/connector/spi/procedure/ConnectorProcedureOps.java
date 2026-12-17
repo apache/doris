@@ -19,12 +19,10 @@ package org.apache.doris.connector.spi.procedure;
 
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /**
  * Executes a connector's table procedures for {@code ALTER TABLE t EXECUTE <proc>(args)}.
@@ -71,17 +69,6 @@ public interface ConnectorProcedureOps {
      */
     default ProcedureExecutionMode getExecutionMode(String procedureName) {
         return ProcedureExecutionMode.SINGLE_CALL;
-    }
-
-    /**
-     * Prepares the read generation before a distributed rewrite selects its files. The outer
-     * statement passes its own session as the source; a group passes its session and the original
-     * source session to retain the prepared generation for its own lifetime. Connectors without
-     * operation-specific snapshot semantics can keep the ordinary query snapshot path.
-     */
-    default Optional<ConnectorMvccSnapshot> prepareRewriteSnapshot(ConnectorSession session,
-            ConnectorTableHandle table, ConnectorSession sourceSession) {
-        return Optional.empty();
     }
 
     /**

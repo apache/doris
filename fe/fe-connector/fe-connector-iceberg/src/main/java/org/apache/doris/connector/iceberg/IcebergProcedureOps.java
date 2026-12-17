@@ -24,11 +24,8 @@ import org.apache.doris.connector.iceberg.rewrite.RewriteDataFilePlanner;
 import org.apache.doris.connector.iceberg.rewrite.RewriteDataGroup;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
@@ -39,7 +36,6 @@ import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
@@ -54,7 +50,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -88,7 +83,6 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
     private final Function<ConnectorSession, IcebergCatalogOps> catalogOpsResolver;
     private final ConnectorContext context;
     private final IcebergCatalogResourceTracker resourceTracker;
-    private final Function<Table, Runnable> tableCleanup;
 
     public IcebergProcedureOps(Map<String, String> properties, IcebergCatalogOps catalogOps,
             ConnectorContext context) {
@@ -105,17 +99,16 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
      */
     public IcebergProcedureOps(Map<String, String> properties,
             Function<ConnectorSession, IcebergCatalogOps> catalogOpsResolver, ConnectorContext context) {
-        this(properties, catalogOpsResolver, context, null, null);
+        this(properties, catalogOpsResolver, context, null);
     }
 
     IcebergProcedureOps(Map<String, String> properties,
             Function<ConnectorSession, IcebergCatalogOps> catalogOpsResolver, ConnectorContext context,
-            IcebergCatalogResourceTracker resourceTracker, Function<Table, Runnable> tableCleanup) {
+            IcebergCatalogResourceTracker resourceTracker) {
         this.properties = properties;
         this.catalogOpsResolver = catalogOpsResolver;
         this.context = context;
         this.resourceTracker = resourceTracker;
-        this.tableCleanup = tableCleanup;
     }
 
     @Override
@@ -148,56 +141,6 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
                 procedureName, properties, partitionNames, whereCondition);
         action.validate();
         return runInAuthScope(handle, action, session);
-    }
-
-    @Override
-    public Optional<ConnectorMvccSnapshot> prepareRewriteSnapshot(ConnectorSession session,
-            ConnectorTableHandle table, ConnectorSession sourceSession) {
-        IcebergTableHandle handle = (IcebergTableHandle) table;
-        boolean delegated = sourceSession.getDelegatedCredential().isPresent();
-        if (session.getCatalogId() != sourceSession.getCatalogId()
-                || !Objects.equals(session.getUser(), sourceSession.getUser())
-                || delegated != session.getDelegatedCredential().isPresent()
-                || (delegated && !Objects.equals(session.getSessionId(), sourceSession.getSessionId()))) {
-            throw new DorisConnectorException("Iceberg rewrite group must use the source session identity");
-        }
-        String dbName = handle.getDbName();
-        String tableName = handle.getTableName();
-        if (session != sourceSession && delegated) {
-            // Revalidate the group's credential even when it borrows the prepared table.
-            catalogOpsResolver.apply(session);
-        }
-        Supplier<ConnectorMvccSnapshot> pin = () -> {
-            if (session.getStatementScope() == ConnectorStatementScope.NONE || resourceTracker == null) {
-                if (session != sourceSession) {
-                    throw new DorisConnectorException("Iceberg rewrite group requires a live statement scope");
-                }
-                return withCatalogLease(() -> catalogOpsResolver.apply(session)
-                        .withTable(dbName, tableName, IcebergProcedureOps::rewriteSnapshot));
-            }
-            Table readTable = IcebergStatementScope.prepareRewriteTable(session, sourceSession, dbName, tableName,
-                    resourceTracker, () -> catalogOpsResolver.apply(session).loadTable(dbName, tableName),
-                    tableCleanup);
-            return rewriteSnapshot(readTable);
-        };
-        try {
-            return Optional.of(context == null ? pin.get() : context.executeAuthenticated(pin::get));
-        } catch (DorisConnectorException e) {
-            throw e;
-        } catch (Exception e) {
-            throw IcebergExceptionUtils.wrapTableLoadFailure(
-                    handle, e, "Failed to pin rewrite snapshot, error message is:");
-        }
-    }
-
-    private static ConnectorMvccSnapshot rewriteSnapshot(Table table) {
-        IcebergEncryptionRead.checkWrite(table);
-        Snapshot current = table.currentSnapshot();
-        ConnectorMvccPartitionView.Style emptyStyle = current == null
-                && IcebergPartitionUtils.isValidRelatedTable(table)
-                ? ConnectorMvccPartitionView.Style.RANGE : ConnectorMvccPartitionView.Style.UNPARTITIONED;
-        return IcebergConnectorMetadata.retainedSnapshot(
-                current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyStyle);
     }
 
     /**
@@ -317,17 +260,15 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             return planRewriteGroups(IcebergScanPlanning.requiresServerSideScanPlanning(table)
                     ? table : wrapTableForProcedure(table), handle, planner);
         };
-        Table prepared = IcebergStatementScope.getRewriteTable(session, handle.getDbName(), handle.getTableName());
-        Supplier<List<RewriteDataGroup>> plan = () -> prepared == null
-                ? ops.withTable(handle.getDbName(), handle.getTableName(), planTasks) : planTasks.apply(prepared);
         List<RewriteDataGroup> groups;
         if (context == null) {
-            groups = plan.get();
+            groups = ops.withTable(handle.getDbName(), handle.getTableName(), planTasks);
         } else {
             try {
                 // A server-planned table (RESTTable) keeps its own newScan(), which asks the REST server for the
                 // file scan tasks; rebuilding it as a plain BaseTable would plan from local manifests instead.
-                groups = context.executeAuthenticated(plan::get);
+                groups = context.executeAuthenticated(() -> ops.withTable(handle.getDbName(), handle.getTableName(),
+                        planTasks));
             } catch (DorisConnectorException e) {
                 throw e;
             } catch (Exception e) {
