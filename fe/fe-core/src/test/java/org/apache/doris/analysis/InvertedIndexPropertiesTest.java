@@ -822,6 +822,11 @@ public class InvertedIndexPropertiesTest {
             Assertions.assertEquals("IK", InvertedIndexUtil.resolveAnalyzerName(" IK "));
             Assertions.assertEquals("ik", InvertedIndexUtil.resolveAnalyzerName("ik"));
             Assertions.assertEquals("standard", InvertedIndexUtil.resolveAnalyzerName(" StAnDaRd "));
+            VarcharLiteral text = new VarcharLiteral("abc");
+            Assertions.assertNotEquals(new MatchAny(text, text, "IK").withResolvedAnalyzer(),
+                    new MatchAny(text, text, "ik").withResolvedAnalyzer());
+            Assertions.assertEquals(new MatchAny(text, text, "StAnDaRd").withResolvedAnalyzer(),
+                    new MatchAny(text, text, "standard").withResolvedAnalyzer());
             Assertions.assertTrue(InvertedIndexUtil.isAnalyzerMatched(Map.of("analyzer", "IK"), "IK"));
             Assertions.assertFalse(InvertedIndexUtil.isAnalyzerMatched(Map.of("analyzer", "IK"), "ik"));
             Assertions.assertTrue(InvertedIndexUtil.isAnalyzerMatched(Map.of("analyzer", "ik"), "ik"));

@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions;
 
 import org.apache.doris.analysis.InvertedIndexProperties;
+import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.analysis.MatchPredicate.Operator;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
@@ -25,6 +26,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
@@ -59,6 +61,12 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
                 .filter(s -> !s.isEmpty());
     }
 
+    /** Text operands accepted directly by MATCH. VARIANT requires separate index and path resolution. */
+    public static boolean isTextOperand(DataType type) {
+        return type.isStringLikeType()
+                || (type instanceof ArrayType array && array.getItemType().isStringLikeType());
+    }
+
     /**
      * Template method for creating a new instance with the given children and analyzer.
      * Each subclass must implement this to return a new instance of itself.
@@ -69,6 +77,12 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
     public final Match withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2);
         return createInstance(children, analyzer.orElse(null));
+    }
+
+    /** Resolve explicit names like the translator does, including exact-case legacy policies. */
+    public Match withResolvedAnalyzer() {
+        return analyzer.map(name -> createInstance(children(), InvertedIndexUtil.resolveAnalyzerName(name)))
+                .orElse(this);
     }
 
     /**

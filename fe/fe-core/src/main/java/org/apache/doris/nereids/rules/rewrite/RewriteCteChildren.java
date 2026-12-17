@@ -26,9 +26,11 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Score;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -37,6 +39,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
@@ -68,14 +71,33 @@ public class RewriteCteChildren extends DefaultPlanRewriter<CascadesContext> imp
 
     private final List<RewriteJob> jobs;
     private final boolean runCboRules;
+    private final boolean projectMatchesOnEntry;
 
     public RewriteCteChildren(List<RewriteJob> jobs, boolean runCboRules) {
+        this(jobs, runCboRules, false);
+    }
+
+    private RewriteCteChildren(List<RewriteJob> jobs, boolean runCboRules, boolean projectMatchesOnEntry) {
         this.jobs = jobs;
         this.runCboRules = runCboRules;
+        this.projectMatchesOnEntry = projectMatchesOnEntry;
+    }
+
+    /**
+     * Keep MATCH intact for predicate pushdown, null inference and conflict simplification in the first pass.
+     * The final pass rebuilds CTE mappings after ClearContextStatus and pushes projections into scans.
+     */
+    public static RewriteCteChildren forFinalRewrite(List<RewriteJob> jobs, boolean runCboRules) {
+        return new RewriteCteChildren(jobs, runCboRules, true);
     }
 
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
+        // A MATCH projection does not produce the BM25 scores of a MATCH filter.
+        if (projectMatchesOnEntry && plan.containsType(LogicalCTEAnchor.class)
+                && plan.anyMatch(p -> isMatchOnConsumer((Plan) p)) && !plan.anyMatch(p -> hasScore((Plan) p))) {
+            plan = plan.accept(new SharedMatchProjection(plan), null);
+        }
         return plan.accept(this, jobContext.getCascadesContext());
     }
 
@@ -314,5 +336,17 @@ public class RewriteCteChildren extends DefaultPlanRewriter<CascadesContext> imp
             return pushPlanUnderAnchor(filter);
         }
         return child;
+    }
+
+    private static boolean isMatchOnConsumer(Plan plan) {
+        return plan instanceof LogicalFilter<?> filter && filter.child() instanceof LogicalCTEConsumer
+                && filter.getConjuncts().stream().anyMatch(Match.class::isInstance);
+    }
+
+    private static boolean hasScore(Plan plan) {
+        if (plan instanceof LogicalOlapScan) {
+            return BindScoreToOlapScan.findScoreSlot((LogicalOlapScan) plan).isPresent();
+        }
+        return plan.getExpressions().stream().anyMatch(e -> e.containsType(Score.class));
     }
 }
