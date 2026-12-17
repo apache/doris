@@ -2532,10 +2532,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitPlanningReturnsFormatLocalDescriptors)
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), 3);
     for (size_t index = 0; index < splits.size(); ++index) {
         EXPECT_EQ(splits[index].format_split_id, cast_set<int64_t>(index));
@@ -2553,10 +2552,9 @@ TEST_F(NewParquetReaderTest, RowGroupSplitsShareOnlyParentFooterContext) {
                                 TEST_MTIME);
     ASSERT_TRUE(parent->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(parent->build_physical_splits(&children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(parent->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 3);
     ASSERT_NE(children[0].file_context, nullptr);
     for (size_t index = 0; index < children.size(); ++index) {
@@ -2570,9 +2568,9 @@ TEST_F(NewParquetReaderTest, RowGroupSplitsShareOnlyParentFooterContext) {
     auto sibling = create_reader(0, -1, &sibling_profile, false, nullptr, std::nullopt, false, {},
                                  TEST_MTIME);
     ASSERT_TRUE(sibling->init(&state).ok());
-    std::vector<format::PhysicalFileSplit> sibling_children;
-    ASSERT_TRUE(sibling->build_physical_splits(&sibling_children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto sibling_plan = TEST_TRY(sibling->build_physical_splits());
+    ASSERT_TRUE(sibling_plan.has_value());
+    const auto& sibling_children = *sibling_plan;
     ASSERT_EQ(sibling_children.size(), children.size());
     EXPECT_NE(sibling_children[0].file_context, children[0].file_context);
     EXPECT_EQ(sibling_profile.get_counter("FileFooterReadCalls")->value(), 1);
@@ -2630,10 +2628,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsApplyOpenedRequestFooterPruning) {
     request->conjuncts.push_back(create_int32_greater_than_conjunct(0, 3));
     ASSERT_TRUE(reader->open(request).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].format_split_id, 3);
     EXPECT_EQ(children[1].format_split_id, 4);
@@ -2644,11 +2641,10 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsApplyOpenedRequestFooterPruning) {
     auto all_pruned_request = std::make_shared<format::FileScanRequest>(*request);
     all_pruned_request->conjuncts = {create_int32_greater_than_conjunct(0, 10)};
     ASSERT_TRUE(all_pruned->open(all_pruned_request).ok());
-    children.clear();
-    was_split = false;
-    ASSERT_TRUE(all_pruned->build_physical_splits(&children, &was_split).ok());
-    EXPECT_TRUE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto pruned_plan = TEST_TRY(all_pruned->build_physical_splits());
+    ASSERT_TRUE(pruned_plan.has_value());
+    const auto& pruned_children = *pruned_plan;
+    EXPECT_TRUE(pruned_children.empty());
 }
 
 TEST_F(NewParquetReaderTest, PhysicalSplitsDeclineWhenUnusedChunkHasInvalidEnvelope) {
@@ -2669,11 +2665,8 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsDeclineWhenUnusedChunkHasInvalidEnvel
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    EXPECT_FALSE(plan.has_value());
 
     auto request = std::make_shared<format::FileScanRequest>();
     request->non_predicate_columns.push_back(field_projection(0));
@@ -2700,10 +2693,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsSkipEmptyRowGroupsBeforeAndBetweenDat
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].format_split_id, 1);
     EXPECT_EQ(children[1].format_split_id, 3);
@@ -2717,10 +2709,9 @@ TEST_F(NewParquetReaderTest, PhysicalSplitsCompleteAnAllEmptyFileWithoutChildren
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     EXPECT_TRUE(children.empty());
 }
 
@@ -2733,11 +2724,8 @@ TEST_F(NewParquetReaderTest, PositiveRowRootOnlyFileKeepsInitializedReaderForCou
             create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    EXPECT_FALSE(plan.has_value());
 
     auto request = std::make_shared<format::FileScanRequest>();
     ASSERT_TRUE(reader->open(request).ok());
@@ -5227,11 +5215,8 @@ TEST_F(NewParquetReaderTest, MutableUnknownVersionDeclinesPhysicalSplitRefinemen
     auto reader = create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, 0);
     ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::PhysicalFileSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    EXPECT_FALSE(plan.has_value());
 }
 
 TEST_F(NewParquetReaderTest, NativeFooterSizeIsBoundedBeforeMetadataAllocation) {

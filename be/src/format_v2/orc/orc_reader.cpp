@@ -372,6 +372,27 @@ bool local_column_ids_are_unique(const std::vector<format::LocalColumnIndex>& pr
     return true;
 }
 
+void prepare_read_columns(format::FileScanRequest& request,
+                          std::vector<format::LocalColumnId>& read_columns) {
+    const bool assign_positions = request.local_positions.empty();
+    read_columns.clear();
+    read_columns.reserve(request.predicate_columns.size() + request.non_predicate_columns.size());
+    // Preserve request order for block positions before sorting the physical column ids.
+    for (const auto* columns : {&request.predicate_columns, &request.non_predicate_columns}) {
+        DCHECK(local_column_ids_are_unique(*columns));
+        for (const auto& projection : *columns) {
+            const auto id = projection.column_id();
+            if (assign_positions) {
+                request.local_positions.try_emplace(
+                        id, format::LocalIndex(request.local_positions.size()));
+            }
+            read_columns.push_back(id);
+        }
+    }
+    std::ranges::sort(read_columns, {}, &format::LocalColumnId::value);
+    read_columns.erase(std::ranges::unique(read_columns).begin(), read_columns.end());
+}
+
 const format::LocalColumnIndex* find_request_projection(const format::FileScanRequest& request,
                                                         format::LocalColumnId file_column_id) {
     if (const auto* projection = find_projection(request.predicate_columns, file_column_id);
@@ -1692,6 +1713,10 @@ Status OrcReader::_fill_schema_field(const ::orc::Type& type, int32_t local_id,
     }
     try {
         field->type = _convert_to_doris_type(type);
+        if (type.getKind() == ::orc::TypeKind::BINARY &&
+            remove_nullable(field->type)->get_primitive_type() == TYPE_VARBINARY) {
+            field->alternate_representation = format::FileValueRepresentation::UUID;
+        }
     } catch (const doris::Exception& e) {
         return e.to_status();
     }
@@ -1786,53 +1811,25 @@ Status OrcReader::get_schema(std::vector<format::ColumnDefinition>* const file_s
     return Status::OK();
 }
 
-bool OrcReader::_apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column) {
-    DORIS_CHECK(column->children.size() == type.getSubtypeCount());
-    if (column->children.empty()) {
-        if (remove_nullable(column->type)->get_primitive_type() != TYPE_UUID) {
-            return false;
+Status OrcReader::_apply_output_bindings(
+        const ::orc::Type& root, const std::vector<format::FileColumnReadBinding>& bindings) {
+    // The ORC type tree can be shared. Keep the selected decoders local to this reader.
+    _uuid_column_ids.clear();
+    for (const auto& binding : bindings) {
+        const auto* field = &root;
+        for (const auto id : binding.path) {
+            if (id.value() < 0 || static_cast<uint64_t>(id.value()) >= field->getSubtypeCount()) {
+                return Status::InvalidArgument("Invalid ORC output binding column {}", id.value());
+            }
+            field = field->getSubtype(id.value());
         }
-        if (type.getKind() == ::orc::TypeKind::BINARY) {
-            // Hudi's unannotated binary UUID marker must remain local to this reader.
-            _uuid_column_ids.insert(type.getColumnId());
-        } else {
-            // STRING UUIDs retain the legacy text cast rather than a binary decoder.
-            column->type = _convert_to_doris_type(type);
+        if (binding.path.empty() ||
+            binding.representation != format::FileValueRepresentation::UUID ||
+            field->getKind() != ::orc::TypeKind::BINARY) {
+            return Status::InvalidArgument("Unsupported ORC output binding");
         }
-        return true;
+        _uuid_column_ids.insert(field->getColumnId());
     }
-    bool changed = false;
-    for (size_t i = 0; i < column->children.size(); ++i) {
-        changed |= _apply_uuid_types(*type.getSubtype(i), &column->children[i]);
-    }
-    if (!changed) {
-        return false;
-    }
-    // Reuse converted children once; recursively converting every ancestor is quadratic on deep
-    // schemas and needlessly rebuilds unrelated branches.
-    DataTypePtr result;
-    if (type.getKind() == ::orc::TypeKind::LIST) {
-        result = std::make_shared<DataTypeArray>(column->children[0].type);
-    } else if (type.getKind() == ::orc::TypeKind::MAP) {
-        result = std::make_shared<DataTypeMap>(column->children[0].type, column->children[1].type);
-    } else {
-        DORIS_CHECK(type.getKind() == ::orc::TypeKind::STRUCT);
-        DataTypes elements;
-        Strings names;
-        elements.reserve(column->children.size());
-        names.reserve(column->children.size());
-        for (size_t i = 0; i < column->children.size(); ++i) {
-            elements.push_back(column->children[i].type);
-            names.push_back(type.getFieldName(i));
-        }
-        result = std::make_shared<DataTypeStruct>(elements, names);
-    }
-    column->type = make_nullable(result);
-    return true;
-}
-
-Status OrcReader::apply_uuid_types(format::ColumnDefinition* file_column) {
-    _apply_uuid_types(*_state->root_type->getSubtype(file_column->local_id), file_column);
     return Status::OK();
 }
 
@@ -1847,42 +1844,10 @@ Status OrcReader::open(std::shared_ptr<format::FileScanRequest> request) {
         return Status::Uninitialized("OrcReader is not open");
     }
     RETURN_IF_ERROR(format::FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(_apply_output_bindings(*_state->root_type, _request->output_bindings));
     _state->next_row_id = 0;
 
-    if (_request->local_positions.empty()) {
-        size_t next_position = 0;
-        for (const auto& projection : _request->predicate_columns) {
-            if (_request->local_positions
-                        .emplace(projection.column_id(), format::LocalIndex(next_position))
-                        .second) {
-                ++next_position;
-            }
-        }
-        for (const auto& projection : _request->non_predicate_columns) {
-            if (_request->local_positions
-                        .emplace(projection.column_id(), format::LocalIndex(next_position))
-                        .second) {
-                ++next_position;
-            }
-        }
-    }
-
-    _state->read_columns.clear();
-    _state->read_columns.reserve(_request->predicate_columns.size() +
-                                 _request->non_predicate_columns.size());
-    for (const auto& projection : _request->predicate_columns) {
-        _state->read_columns.push_back(projection.column_id());
-    }
-    for (const auto& projection : _request->non_predicate_columns) {
-        _state->read_columns.push_back(projection.column_id());
-    }
-    DCHECK(local_column_ids_are_unique(_request->predicate_columns));
-    DCHECK(local_column_ids_are_unique(_request->non_predicate_columns));
-    std::sort(_state->read_columns.begin(), _state->read_columns.end());
-    _state->read_columns.erase(
-            std::unique(_state->read_columns.begin(), _state->read_columns.end()),
-            _state->read_columns.end());
-
+    prepare_read_columns(*_request, _state->read_columns);
     _state->orc_lazy_predicate_block.clear();
     _string_dict_filter = std::make_unique<StringDictFilterImpl>(this);
     _state->orc_lazy_read_enabled = _can_apply_orc_lazy_callback();
@@ -2203,27 +2168,23 @@ Status OrcReader::_collect_selected_stripes(std::vector<uint64_t>* stripe_indice
     return Status::OK();
 }
 
-Status OrcReader::build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                        bool* was_split) const {
-    DORIS_CHECK(splits != nullptr);
-    DORIS_CHECK(was_split != nullptr);
-    splits->clear();
-    *was_split = false;
+Result<PhysicalSplitPlan> OrcReader::build_physical_splits() const {
     if (_state == nullptr || _state->reader == nullptr || _state->file_context == nullptr) {
-        return Status::Uninitialized("OrcReader is not open");
+        return ResultError(Status::Uninitialized("OrcReader is not open"));
     }
     if (!_state->file_context->has_stable_identity) {
         // Generated readers outlive the planning reader. Without a versioned identity, sharing a
         // serialized tail could pair stale stripe metadata with bytes from an overwritten object.
-        return Status::OK();
+        return std::nullopt;
     }
 
     std::vector<uint64_t> selected_stripes;
-    RETURN_IF_ERROR(_collect_selected_stripes(&selected_stripes));
-    splits->reserve(selected_stripes.size());
+    RETURN_IF_ERROR_RESULT(_collect_selected_stripes(&selected_stripes));
+    std::vector<PhysicalFileSplit> splits;
+    splits.reserve(selected_stripes.size());
     for (const auto stripe_id : selected_stripes) {
         if (stripe_id >= _state->file_context->stripes.size()) {
-            return Status::InternalError("Invalid ORC physical stripe {}", stripe_id);
+            return ResultError(Status::InternalError("Invalid ORC physical stripe {}", stripe_id));
         }
         const auto& stripe = _state->file_context->stripes[stripe_id];
         if (stripe_id > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -2235,18 +2196,16 @@ Status OrcReader::build_physical_splits(std::vector<PhysicalFileSplit>* splits,
                     static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
             // A malformed envelope must stay on the initialized reader, whose ORC validation is
             // authoritative and cannot accidentally publish an overlapping child range.
-            splits->clear();
-            return Status::OK();
+            return std::nullopt;
         }
         PhysicalFileSplit split;
         split.start_offset = static_cast<int64_t>(stripe.offset);
         split.size = static_cast<int64_t>(stripe.length);
         split.file_context = _state->file_context;
         split.format_split_id = static_cast<int64_t>(stripe_id);
-        splits->push_back(std::move(split));
+        splits.push_back(std::move(split));
     }
-    *was_split = true;
-    return Status::OK();
+    return splits;
 }
 
 void OrcReader::_apply_split_range() {

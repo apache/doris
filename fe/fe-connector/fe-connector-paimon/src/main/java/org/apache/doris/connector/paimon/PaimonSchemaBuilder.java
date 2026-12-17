@@ -135,6 +135,10 @@ public final class PaimonSchemaBuilder {
         if (spec == null) {
             return Collections.emptyList();
         }
+        // The connector receives only partition fields, so accepting values would silently discard them.
+        if (spec.hasExplicitPartitionValues()) {
+            throw new DorisConnectorException("Paimon does not support explicit partition definitions");
+        }
         List<String> keys = new ArrayList<>(spec.getFields().size());
         for (ConnectorPartitionField field : spec.getFields()) {
             String transform = field.getTransform();

@@ -1440,17 +1440,19 @@ public:
         return format::NativeTableReader::close();
     }
 
-    Status build_physical_splits(const FileScanSplit&, std::vector<FileScanSplit>*,
-                                 bool* was_split) override {
-        *was_split = false;
-        return split_status;
+    Result<format::ScanSplitPlan> build_physical_splits(const FileScanSplit&) override {
+        ++plan_calls;
+        RETURN_IF_ERROR_RESULT(split_status);
+        return split_plan;
     }
 
     Status prepare_status;
     Status refresh_status;
     Status split_status;
+    format::ScanSplitPlan split_plan;
     Status read_status;
     int prepare_calls = 0;
+    int plan_calls = 0;
     int read_calls = 0;
     int* close_calls = nullptr;
     bool read_eof = false;
@@ -1495,6 +1497,7 @@ struct ExpectedScanObservation {
     int warnings = 0;
     int skipped = 0;
     int empty = 0;
+    int pruned = 0;
     bool eof = false;
     bool same_path = false;
 };
@@ -1517,6 +1520,7 @@ void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::
     EXPECT_EQ(eof, expected.eof);
     EXPECT_EQ(scanner._not_found_file_counter->value(), expected.skipped);
     EXPECT_EQ(scanner._empty_file_counter->value(), expected.empty);
+    EXPECT_EQ(state.num_finished_range(), expected.skipped + expected.empty + expected.pruned);
     EXPECT_EQ(bvar::Variable::describe_exposed(metric),
               std::to_string(std::stoull(before) + expected.warnings));
     std::vector<std::string> expected_messages;
@@ -1530,19 +1534,12 @@ void expect_scan_output(FileScannerV2& scanner, RuntimeState& state, const std::
     EXPECT_EQ(warnings.messages(), expected_messages);
 }
 
-void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
-                            const TFileRangeDesc& range_template, const std::string& prefix,
-                            bool ignore, const Status& expected_status, int range_count,
-                            ExpectedScanObservation expected) {
-    SCOPED_TRACE(testing::Message()
-                 << "format=" << range_template.format_type << " table="
-                 << range_template.table_format_params.table_format_type << " ignore=" << ignore
-                 << " status=" << expected_status << " ranges=" << range_count);
-    test::set_config(config::ignore_not_found_file_in_external_table, ignore);
-
+void with_test_scanner(std::unique_ptr<format::ITableReader> reader,
+                       const TFileRangeDesc& range_template, const std::string& prefix,
+                       int range_count, bool same_path, auto check) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     state._query_id.__set_lo(0x1234);
-    RuntimeProfile profile("missing_file_observation");
+    RuntimeProfile profile("file_scan");
     ObjectPool pool;
     TDescriptorTable thrift_descriptors;
     TTupleDescriptor tuple;
@@ -1575,7 +1572,7 @@ void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
         auto range = range_template;
         range.__set_file_size(1024);
         range.__set_size(1024);
-        range.__set_path(prefix + std::to_string(expected.same_path ? 0 : i));
+        range.__set_path(prefix + std::to_string(same_path ? 0 : i));
         split.scan_range.ext_scan_range.file_scan_range.ranges.push_back(std::move(range));
     }
     FileScannerV2 scanner(&state, &profile, std::move(reader));
@@ -1596,7 +1593,44 @@ void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
             ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
     scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
 
-    expect_scan_output(scanner, state, prefix, expected_status, expected);
+    check(scanner, state);
+}
+
+void check_scan_observation(std::unique_ptr<format::ITableReader> reader,
+                            const TFileRangeDesc& range_template, const std::string& prefix,
+                            bool ignore, const Status& expected_status, int range_count,
+                            ExpectedScanObservation expected) {
+    SCOPED_TRACE(testing::Message()
+                 << "format=" << range_template.format_type << " table="
+                 << range_template.table_format_params.table_format_type << " ignore=" << ignore
+                 << " status=" << expected_status << " ranges=" << range_count);
+    test::set_config(config::ignore_not_found_file_in_external_table, ignore);
+
+    with_test_scanner(std::move(reader), range_template, prefix, range_count, expected.same_path,
+                      [&](FileScannerV2& scanner, RuntimeState& state) {
+                          expect_scan_output(scanner, state, prefix, expected_status, expected);
+                      });
+}
+
+void check_split_planning(const TFileRangeDesc& range, int scanners, bool expect_planning) {
+    SCOPED_TRACE(testing::Message()
+                 << "scanners=" << scanners << " target=" << range.target_split_size);
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    auto* observed = reader.get();
+    with_test_scanner(std::move(reader), range, "plan-input-", 1, false,
+                      [&](FileScannerV2& scanner, RuntimeState&) {
+                          // Start with a claimed split so the planning test needs no encrypted I/O.
+                          bool has_next = false;
+                          ASSERT_TRUE(scanner._split_source
+                                              ->get_next_split(&has_next, &scanner._current_split)
+                                              .ok());
+                          ASSERT_TRUE(has_next);
+                          scanner._current_range = scanner._current_split.materialize_range();
+                          scanner._constructed_scanners = scanners;
+                          const auto status = scanner._prepare_current_split();
+                          ASSERT_TRUE(status.ok()) << status;
+                          EXPECT_EQ(observed->plan_calls, expect_planning ? 1 : 0);
+                      });
 }
 
 class FileScannerMissingFileTest : public testing::TestWithParam<ReaderFailurePoint> {
@@ -1610,6 +1644,32 @@ protected:
                                expected);
     }
 };
+
+TEST(FileScannerV2Test, PrunedSplitsCompleteWithoutPlanningOrReading) {
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    auto* observed = reader.get();
+    reader->prepare_status = Status::SplitPruned();
+    const auto range = range_with_format("hive", TFileFormatType::FORMAT_PARQUET);
+    const std::string prefix = "pruned-input-";
+    with_test_scanner(std::move(reader), range, prefix, 2, false,
+                      [&](FileScannerV2& scanner, RuntimeState& state) {
+                          expect_scan_output(scanner, state, prefix, Status::OK(),
+                                             {.pruned = 2, .eof = true});
+                          EXPECT_EQ(observed->prepare_calls, 2);
+                          EXPECT_EQ(observed->plan_calls, 0);
+                          EXPECT_EQ(observed->read_calls, 0);
+                          EXPECT_EQ(scanner._file_counter->value(), 0);
+                      });
+}
+
+TEST(FileScannerV2Test, EmptySplitPlanCompletesSourceWithoutReadingIt) {
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    reader->split_plan.emplace();
+    reader->read_status = Status::InternalError<false>("A fully pruned split must not be read");
+    check_scan_observation(std::move(reader),
+                           range_with_format("hive", TFileFormatType::FORMAT_PARQUET),
+                           "pruned-input-", false, Status::OK(), 1, {.pruned = 1, .eof = true});
+}
 
 TEST(FileScannerV2Test, ReportsMissingFilesFromLocalParquetAndCsvReaders) {
     const test::ScopedTempDirectory dir("doris_file_scanner_missing_files");
@@ -1814,6 +1874,8 @@ TEST_P(FileScannerMissingFileTest, ReportsOnlyNotFoundStatus) {
     check_scan(format, "hive", true, Status::IOError<false>("NOT_FOUND is only text"), 1, {});
     check_scan(format, "hive", true, Status::EndOfFile("empty input"), 1,
                {.empty = 1, .eof = true});
+    check_scan(format, "hive", false, Status::EndOfFile("empty input"), 2,
+               {.empty = 2, .eof = true});
     check_scan(format, "hive", true, Status::NotFound<false>("unused status"), 0, {.eof = true});
     check_scan(format, "hive", true, Status::OK(), 1, {});
 }
@@ -1824,6 +1886,33 @@ INSTANTIATE_TEST_SUITE_P(
                         ReaderFailurePoint {"PlanSplits", &ErrorContextTableReader::split_status},
                         ReaderFailurePoint {"Read", &ErrorContextTableReader::read_status}),
         [](const auto& info) { return info.param.name; });
+
+TEST(FileScannerV2Test, InterruptedReadDoesNotCompleteAnEmptySplit) {
+    for (bool stop_scanner : {false, true}) {
+        SCOPED_TRACE(stop_scanner);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("interrupted_read");
+        auto reader = std::make_unique<ErrorContextTableReader>();
+        reader->read_status = Status::EndOfFile("stop read.");
+        FileScannerV2 scanner(&state, &profile, std::move(reader));
+        scanner._has_prepared_split = true;
+        scanner._current_split.source_progress = std::make_shared<SourceSplitProgress>();
+        scanner._split_source =
+                std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {}, 1);
+        scanner._empty_file_counter = ADD_COUNTER(&profile, "EmptyFileNum", TUnit::UNIT);
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        scanner._should_stop = stop_scanner;
+        scanner._io_ctx->should_stop = !stop_scanner;
+
+        Block block;
+        bool eof = false;
+        const auto status = scanner._get_block_impl(&state, &block, &eof);
+        EXPECT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
+        EXPECT_EQ(scanner._empty_file_counter->value(), 0);
+        EXPECT_EQ(state.num_finished_range(), 0);
+        EXPECT_TRUE(scanner._has_prepared_split);
+    }
+}
 
 TEST(FileScannerV2Test, ReaderErrorsRetainCurrentPathAndOrcContext) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -2583,25 +2672,6 @@ TEST(FileScannerV2Test, FileCacheStatisticsArePublishedToScannerProfile) {
     EXPECT_TRUE(children.at("IO").contains("FileCache"));
 }
 
-TEST(FileScannerV2Test, NotFoundIsSkippedOnlyWhenConfigured) {
-    const auto not_found = Status::NotFound("missing external file");
-    EXPECT_TRUE(FileScannerV2::TEST_should_skip_not_found(not_found, true));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_not_found(not_found, false));
-    EXPECT_FALSE(
-            FileScannerV2::TEST_should_skip_not_found(Status::InternalError("read failed"), true));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_not_found(Status::OK(), true));
-}
-
-TEST(FileScannerV2Test, EndOfFileIsSkippedAsEmptySplit) {
-    EXPECT_TRUE(FileScannerV2::TEST_should_skip_empty(Status::EndOfFile("empty file"), false));
-    // Deletion-vector and Parquet readers also use EOF to unwind an interrupted read. Once either
-    // scanner stop flag is visible, the same status is no longer evidence of an empty file.
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_empty(Status::EndOfFile("stop read."), true));
-    EXPECT_FALSE(
-            FileScannerV2::TEST_should_skip_empty(Status::InternalError("read failed"), false));
-    EXPECT_FALSE(FileScannerV2::TEST_should_skip_empty(Status::OK(), false));
-}
-
 TEST(FileScannerV2Test, OrcScannerResidualFilterRetainsNextBatchContext) {
     auto status = FileScannerV2::TEST_contextualize_output_filter_status(
             Status::InvalidArgument("synthetic row filter failure"), TFileFormatType::FORMAT_ORC);
@@ -3199,15 +3269,15 @@ TEST(FileScannerV2Test, EncryptedParquetCoarseRangeKeepsRefinementParallelism) {
     ASSERT_TRUE(can_refine);
     const int scanners = FileScanLocalState::TEST_adjust_scanner_count(16, 1, can_refine);
     EXPECT_EQ(scanners, 16);
-    EXPECT_TRUE(FileScannerV2::TEST_should_refine_source_split(range, scanners));
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, 1));
+    check_split_planning(range, scanners, true);
+    check_split_planning(range, 1, false);
     EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(true, params, range));
 
     TIcebergDeleteFileDesc delete_file;
     delete_file.__set_path("delete.parquet");
     range.table_format_params.iceberg_params.__set_delete_files({delete_file});
     EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, scanners));
+    check_split_planning(range, scanners, false);
 }
 
 TEST(FileScannerV2Test, NativePaimonOrcCanGeneratePhysicalSplits) {
@@ -3257,35 +3327,23 @@ TEST(FileScannerV2Test, FileReaderProfilePublishesOnlyNewScannerDeltas) {
     EXPECT_EQ(deltas.read_time_ns, 400);
 }
 
-TEST(FileScannerV2Test, SplitPlanningUsesTheSameIgnoredErrorPolicyAsOpen) {
-    EXPECT_EQ(FileScannerV2::TEST_classify_ignored_split_status(Status::NotFound("missing"), true,
-                                                                false),
-              FileScannerV2::IgnoredSplitStatus::NOT_FOUND);
-    EXPECT_EQ(FileScannerV2::TEST_classify_ignored_split_status(Status::EndOfFile("empty"), false,
-                                                                false),
-              FileScannerV2::IgnoredSplitStatus::EMPTY);
-    EXPECT_EQ(FileScannerV2::TEST_classify_ignored_split_status(Status::EndOfFile("stopped"), false,
-                                                                true),
-              FileScannerV2::IgnoredSplitStatus::NONE);
-}
-
 TEST(FileScannerV2Test, IcebergDeleteFilesDisablePhysicalSplitRefinement) {
     TFileRangeDesc range;
-    EXPECT_TRUE(FileScannerV2::TEST_can_refine_source_split(range));
+    EXPECT_TRUE(FileScannerV2::can_refine_source_split(range));
 
     TTableFormatFileDesc table_format;
     TIcebergFileDesc iceberg;
     iceberg.__set_delete_files({});
     table_format.__set_iceberg_params(iceberg);
     range.__set_table_format_params(table_format);
-    EXPECT_TRUE(FileScannerV2::TEST_can_refine_source_split(range));
+    EXPECT_TRUE(FileScannerV2::can_refine_source_split(range));
 
     TIcebergDeleteFileDesc delete_file;
     delete_file.__set_path("delete.parquet");
     iceberg.__set_delete_files({delete_file});
     table_format.__set_iceberg_params(iceberg);
     range.__set_table_format_params(table_format);
-    EXPECT_FALSE(FileScannerV2::TEST_can_refine_source_split(range));
+    EXPECT_FALSE(FileScannerV2::can_refine_source_split(range));
 }
 
 TEST(FileScannerV2Test, LoadRangesKeepTheirFeBoundaries) {
@@ -3298,22 +3356,20 @@ TEST(FileScannerV2Test, LoadRangesKeepTheirFeBoundaries) {
 }
 
 TEST(FileScannerV2Test, PhysicalSplitRefinementRequiresMultipleConstructedScanners) {
-    TFileRangeDesc range;
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, 1));
-    EXPECT_TRUE(FileScannerV2::TEST_should_refine_source_split(range, 2));
+    auto range = range_with_format("iceberg", TFileFormatType::FORMAT_PARQUET);
+    check_split_planning(range, 1, false);
+    check_split_planning(range, 2, true);
     for (int64_t target : {0, -1, 64 << 20}) {
         range.__set_target_split_size(target);
-        EXPECT_TRUE(FileScannerV2::TEST_should_refine_source_split(range, 2));
+        check_split_planning(range, 2, true);
     }
 
     TIcebergDeleteFileDesc delete_file;
     delete_file.__set_path("delete.parquet");
     TIcebergFileDesc iceberg;
     iceberg.__set_delete_files({delete_file});
-    TTableFormatFileDesc table_format;
-    table_format.__set_iceberg_params(iceberg);
-    range.__set_table_format_params(table_format);
-    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, 2));
+    range.table_format_params.__set_iceberg_params(iceberg);
+    check_split_planning(range, 2, false);
 }
 
 } // namespace doris

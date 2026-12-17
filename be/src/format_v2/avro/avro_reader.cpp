@@ -1271,10 +1271,10 @@ Status AvroReader::init(RuntimeState* state) {
     }
 }
 
-Status AvroReader::validate_read_schema(const std::string& schema,
-                                        const std::string& projected_schema) const {
+Status AvroReader::validate_reader_schema(const std::string& reader_schema,
+                                          const std::string& projected_schema) const {
     try {
-        _impl->reader->validate_read_schema(schema, projected_schema);
+        _impl->reader->validate_read_schema(reader_schema, projected_schema);
         return Status::OK();
     } catch (const doris::Exception& e) {
         return e.to_status();
@@ -1298,7 +1298,9 @@ Status AvroReader::get_schema(std::vector<ColumnDefinition>* file_schema) const 
 std::unique_ptr<TableColumnMapper> AvroReader::create_column_mapper(
         TableColumnMapperOptions options) const {
     // Avro reads eagerly, but its decoder can skip unselected nested values independently.
-    return std::make_unique<MaterializedColumnMapper>(options, false);
+    // A missing defaulted field needs only its parent STRUCT's null map.
+    return std::make_unique<MaterializedColumnMapper>(options,
+                                                      NestedProjection::CHILDREN_OR_NULL_MAP);
 }
 
 // Range ownership and initialization update the same absolute row-position state.
