@@ -332,4 +332,16 @@ suite("test_date_or_datetime_computation_negative") {
         check {result, exception, startTime, endTime ->
                 assertTrue (exception != null)}
     }
+
+    // These BIGINT offsets used to wrap to one second in the BE.
+    test {
+        sql """SELECT milliseconds_add(datetime, CAST(row_id + 2305843009213694951 AS BIGINT))
+               FROM test_date_or_datetime_computation_negative WHERE row_id = 1"""
+        exception "out of range"
+    }
+    test {
+        sql """SELECT milliseconds_sub(datetime, CAST(row_id + 2305843009213694949 AS BIGINT))
+               FROM test_date_or_datetime_computation_negative WHERE row_id = 3"""
+        exception "out of range"
+    }
 }
