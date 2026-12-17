@@ -32,24 +32,64 @@ import org.apache.logging.log4j.core.appender.rolling.SizeBasedTriggeringPolicy;
 
 import java.io.InputStream;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.time.Duration;
+import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import io.debezium.config.Configuration;
+import io.debezium.connector.mysql.MySqlConnection.MySqlConnectionConfiguration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.SpringApplication;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CdcClientPackagedITCase {
     @TempDir Path tempDir;
+
+    @Test
+    void testExecutableJarHealth() throws Exception {
+        Path jar = copyJar();
+        Path log = tempDir.resolve("cdc-client.log");
+        Path output = tempDir.resolve("startup.out");
+        Process process = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin/java").toString(),
+                "-Dlog.path=" + tempDir, "-jar", jar.toString(),
+                "--server.address=127.0.0.1", "--server.port=0")
+                .directory(tempDir.toFile()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        try {
+            HttpClient client = HttpClient.newHttpClient();
+            Pattern port = Pattern.compile("Jetty started on port (\\d+)");
+            await().atMost(60, TimeUnit.SECONDS).failFast(() -> !process.isAlive()).untilAsserted(() -> {
+                assertTrue(Files.exists(log));
+                var match = port.matcher(Files.readString(log));
+                assertTrue(match.find());
+                URI health = URI.create("http://127.0.0.1:" + match.group(1) + "/actuator/health");
+                var request = HttpRequest.newBuilder(health).timeout(Duration.ofSeconds(5)).build();
+                var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, response.statusCode());
+                assertEquals("UP", new ObjectMapper().readTree(response.body()).path("status").asText());
+            });
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS), "CDC client did not exit");
+        }
+    }
 
     @Test
     void testUploadedCaDownloadAndCacheBesidePackagedJar() throws Exception {
@@ -108,6 +148,8 @@ class CdcClientPackagedITCase {
     public static class Probe {
         public static void main(String[] args) throws Exception {
             if ("mysql".equals(args[0])) {
+                // Only the Flink CDC copy provides the constructor used when opening a reader.
+                MySqlConnectionConfiguration.class.getConstructor(Configuration.class, Properties.class);
                 var config = new MySqlSourceConfigFactory()
                         .hostname("127.0.0.1").username("test").password("test")
                         .databaseList("test").tableList("test.orders").createConfig(0);

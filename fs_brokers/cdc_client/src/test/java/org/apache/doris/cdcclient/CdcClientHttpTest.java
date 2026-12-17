@@ -25,24 +25,30 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.apache.doris.cdcclient.model.rest.RestResponse;
+import org.apache.doris.cdcclient.service.PipelineCoordinator;
+import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.cdc.request.JobBaseConfig;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.Primary;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 class CdcClientHttpTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -54,7 +60,7 @@ class CdcClientHttpTest {
     @BeforeAll
     static void startServer() {
         context =
-                new SpringApplication(CdcClientApplication.class, ProbeController.class)
+                new SpringApplication(CdcClientApplication.class, ProbeController.class, StreamCoordinator.class)
                         .run("--server.address=127.0.0.1", "--server.port=0");
         baseUrl = "http://127.0.0.1:" + context.getEnvironment().getProperty("local.server.port");
     }
@@ -100,10 +106,52 @@ class CdcClientHttpTest {
     }
 
     @Test
-    void streamsNewlineDelimitedJson() throws Exception {
-        HttpResponse<String> response = get("/test/stream");
-        assertThat(response.statusCode()).isEqualTo(200);
-        assertThat(response.body()).isEqualTo("{\"id\":1}\n{\"id\":2}\n");
+    void streamsNewlineDelimitedJsonBeforeCleanup() throws Exception {
+        StreamCoordinator coordinator = context.getBean(StreamCoordinator.class);
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/fetchRecordStream"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                .build();
+        try {
+            var response = CLIENT.send(request, HttpResponse.BodyHandlers.ofLines());
+            assertThat(response.statusCode()).isEqualTo(200);
+            try (var lines = response.body()) {
+                var rows = lines.iterator();
+                assertThat(rows.next()).isEqualTo("{\"id\":1}");
+                coordinator.resume.countDown();
+                assertThat(rows.next()).isEqualTo("{\"id\":2}");
+                assertThat(rows.hasNext()).isFalse();
+            }
+        } finally {
+            coordinator.resume.countDown();
+        }
+    }
+
+    @Primary
+    static class StreamCoordinator extends PipelineCoordinator {
+        final CountDownLatch resume = new CountDownLatch(1);
+
+        StreamCoordinator() {
+            super(1);
+        }
+
+        @Override
+        public StreamingResponseBody fetchRecordStream(FetchRecordRequest request) {
+            return output -> {
+                output.write("{\"id\":1}\n".getBytes(StandardCharsets.UTF_8));
+                output.flush();
+                try {
+                    if (!resume.await(20, TimeUnit.SECONDS)) {
+                        throw new IOException("First row was not received before cleanup");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+                output.write("{\"id\":2}\n".getBytes(StandardCharsets.UTF_8));
+            };
+        }
     }
 
     private HttpResponse<String> get(String path) throws Exception {
@@ -135,12 +183,6 @@ class CdcClientHttpTest {
         @GetMapping("/test/json")
         LegacyJson json() {
             return new LegacyJson();
-        }
-
-        @GetMapping("/test/stream")
-        StreamingResponseBody stream() {
-            return output ->
-                    output.write("{\"id\":1}\n{\"id\":2}\n".getBytes(StandardCharsets.UTF_8));
         }
     }
 
