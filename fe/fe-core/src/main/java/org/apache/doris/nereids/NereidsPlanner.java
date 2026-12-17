@@ -560,6 +560,15 @@ public class NereidsPlanner extends Planner {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
                     .setNereidsRewriteTime(TimeUtils.getStartTimeMs());
         }
+        // MATCH binds during analysis. SEARCH needs constant folding and slot binding first.
+        if (statementContext.getMvRefreshPredicates().isPresent()) {
+            // A refresh reparses the stored SQL and can resolve different SEARCH options.
+            MaterializedViewUtils.checkAnalyzerOptions(statementContext);
+        }
+        if (MaterializedViewUtils.containMaterializedViewHook(statementContext)
+                && MaterializedViewUtils.containsAnalyzerOptions(statementContext)) {
+            MaterializedViewUtils.removeMaterializedViewHooks(statementContext);
+        }
         statementContext.setNeedPreMvRewrite(PreMaterializedViewRewriter.needPreRewrite(cascadesContext));
         // init materialization context for mv rewrite
         cascadesContext.getStatementContext().getPlannerHooks().forEach(hook -> hook.afterRewrite(cascadesContext));

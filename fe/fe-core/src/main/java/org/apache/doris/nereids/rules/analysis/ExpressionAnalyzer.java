@@ -92,6 +92,7 @@ import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Search;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
@@ -102,6 +103,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.typecoercion.ImplicitCastInputTypes;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.ArrayType;
@@ -684,7 +686,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 // SQL function syntax binds here directly and therefore does not visit visitElementAt above.
                 boundFunction = canonicalizeStructSelector((ElementAt) boundFunction);
             }
-            Expression castFunction = TypeCoercionUtils.processBoundFunction(boundFunction);
+            Expression castFunction = processBoundFunction(boundFunction, context);
             if (castFunction instanceof RewriteWhenAnalyze) {
                 castFunction = ((RewriteWhenAnalyze) castFunction).rewriteWhenAnalyze();
             }
@@ -696,7 +698,21 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
         boundFunction = (BoundFunction) super.visitBoundFunction(boundFunction, context);
         disableSqlCacheForUnsupportedFunction(boundFunction);
-        return TypeCoercionUtils.processBoundFunction(boundFunction);
+        return processBoundFunction(boundFunction, context);
+    }
+
+    private Expression processBoundFunction(BoundFunction function, ExpressionRewriteContext context) {
+        Expression bound = TypeCoercionUtils.processBoundFunction(function);
+        // Keep the original option argument before filters are simplified or moved into a subquery comparison.
+        if (context != null && bound instanceof Search && bound.arity() == 2) {
+            Expression options = bound.child(1);
+            if (currentPlan instanceof LogicalFilter && !options.getInputSlots().isEmpty()) {
+                // Resolve projected constants before an empty input can remove the entire filter.
+                options = ExpressionUtils.shuttleExpressionWithLineage(options, currentPlan.child(0));
+            }
+            context.cascadesContext.getStatementContext().getSearchOptionExpressions().add(options);
+        }
+        return bound;
     }
 
     private void disableSqlCacheForUnsupportedFunction(BoundFunction function) {
@@ -1149,6 +1165,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             }
         }
 
+        if (context != null && match.getOptions() != null) {
+            context.cascadesContext.getStatementContext().recordSearchAnalyzerOptions();
+        }
         return match.withChildren(left, right);
     }
 

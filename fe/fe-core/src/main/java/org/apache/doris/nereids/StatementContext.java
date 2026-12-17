@@ -390,6 +390,9 @@ public class StatementContext implements Closeable {
     // typically
     // for high speed/concurrency point queries
     private boolean isShortCircuitQuery;
+    // Track explicit MATCH/SEARCH options before MV rewrite, even if a projection is pushed into a scan.
+    private boolean hasSearchAnalyzerOptions;
+    private final List<Expression> searchOptionExpressions = new ArrayList<>();
     private boolean requiresSearchAnalyzer;
     private final Map<String, TSearchAnalyzer> searchAnalyzers = new HashMap<>();
 
@@ -1377,6 +1380,18 @@ public class StatementContext implements Closeable {
             supplier = cacheSupplier;
         }
         return supplier.get();
+    }
+
+    public List<Expression> getSearchOptionExpressions() {
+        return searchOptionExpressions;
+    }
+
+    public void recordSearchAnalyzerOptions() {
+        hasSearchAnalyzerOptions = true;
+    }
+
+    public boolean hasSearchAnalyzerOptions() {
+        return hasSearchAnalyzerOptions;
     }
 
     /** All fragments of one statement must agree on the query analyzer's identity. */

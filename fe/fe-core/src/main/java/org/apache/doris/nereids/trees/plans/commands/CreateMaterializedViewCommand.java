@@ -46,6 +46,9 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
 import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
@@ -74,6 +77,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmapWithCheck;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -201,6 +205,13 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
      * @throws Exception auth denied
      */
     public void validate(ConnectContext ctx) throws Exception {
+        CascadesContext context = analyzeDefinition(ctx);
+        MaterializedViewUtils.checkAnalyzerOptions(ctx.getStatementContext(),
+                options -> foldSearchOptions(options, context));
+    }
+
+    /** Reconstruct the stored columns and filter during replay without applying new creation restrictions. */
+    public CascadesContext analyzeDefinition(ConnectContext ctx) throws Exception {
         Pair<LogicalPlan, CascadesContext> result = analyzeLogicalPlan(logicalPlan, ctx);
         CheckPrivileges checkPrivileges = new CheckPrivileges();
         checkPrivileges.rewriteRoot(result.first, result.second.getCurrentJobContext());
@@ -216,6 +227,27 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                         PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ALTER");
         }
+        return result.second;
+    }
+
+    // Sync views preserve the original predicate and skip slot binding. Only fold the options for validation.
+    private static Expression foldSearchOptions(Expression options, CascadesContext context) {
+        Expression value = ExpressionUtils.foldConstantArgument(options);
+        if (value instanceof Literal) {
+            return value;
+        }
+        SessionVariable session = context.getConnectContext().getSessionVariable();
+        boolean skipFold = session.isDebugSkipFoldConstant();
+        try {
+            session.setDebugSkipFoldConstant(false);
+            value = FoldConstantRule.evaluate(options, new ExpressionRewriteContext(context));
+        } finally {
+            session.setDebugSkipFoldConstant(skipFold);
+        }
+        if (!(value instanceof Literal)) {
+            throw new AnalysisException("SEARCH options must be a constant JSON string");
+        }
+        return value;
     }
 
     private Pair<LogicalPlan, CascadesContext> analyzeLogicalPlan(LogicalPlan unboundPlan,

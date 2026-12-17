@@ -90,6 +90,11 @@ public class SearchDslParser {
         return parseDsl(dsl, (String) null);
     }
 
+    /** Inspect the options before the search DSL is folded and bound to scan slots. */
+    public static boolean hasAnalyzerOptions(@Nullable String optionsJson) {
+        return optionsJson != null && parseOptions(optionsJson).hasAnalyzerOptions();
+    }
+
     /**
      * Parse DSL string with JSON options support.
      * This is the primary method for the new 2-parameter search function signature.
@@ -1780,6 +1785,10 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
         private Map<String, String> indexAnalyzers;
         private String searchAnalyzer;
 
+        private boolean hasAnalyzerOptions() {
+            return searchAnalyzer != null || indexAnalyzers != null;
+        }
+
         @JsonSetter("search_analyzer")
         public void setSearchAnalyzer(JsonNode name) {
             searchAnalyzer = MatchOptions.analyzerName("search_analyzer", name);
@@ -1996,7 +2005,7 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
             }
             // Only opt-in queries require unambiguous JSON. Legacy options have always used
             // Jackson's default handling of duplicate keys and trailing input.
-            if (options.searchAnalyzer != null || options.indexAnalyzers != null) {
+            if (options.hasAnalyzerOptions()) {
                 JSON_MAPPER.reader().with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                         .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(optionsJson);
             }
