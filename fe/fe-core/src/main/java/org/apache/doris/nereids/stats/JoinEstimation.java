@@ -340,7 +340,7 @@ public class JoinEstimation {
     }
 
     private static Statistics estimateSemiOrAnti(Statistics leftStats, Statistics rightStats,
-            Statistics innerJoinStats, Join join) {
+            Join join, double expansion) {
         boolean keepLeft = join.getJoinType().isLeftSemiOrAntiJoin();
         Statistics retainedStats = keepLeft ? leftStats : rightStats;
         Statistics matchingStats = keepLeft ? rightStats : leftStats;
@@ -360,16 +360,19 @@ public class JoinEstimation {
             }
             if (Double.isInfinite(rowCount)) {
                 // Fall back to the inner join estimate when no slot equality is available.
+                Statistics innerJoinStats = estimateInnerJoin(leftStats, rightStats, join, expansion);
                 rowCount = Math.min(innerJoinStats.getRowCount(), retainedStats.getRowCount());
+                innerJoinStats.columnStatistics().keySet().removeAll(matchingStats.columnStatistics().keySet());
                 return innerJoinStats.withRowCountAndEnforceValid(rowCount);
             }
         }
-        // The equality updater needs both inputs until it has bounded the retained keys.
-        Statistics outputStats = new StatisticsBuilder(retainedStats)
-                .putColumnStatistics(matchingStats.columnStatistics())
-                .setRowCount(rowCount)
-                .build();
+        Statistics outputStats = new StatisticsBuilder(retainedStats).setRowCount(rowCount).build();
+        // Validate the retained columns before tightening key NDVs so null counts use the same bounds.
         outputStats.enforceValid();
+        // Anti joins retain non-matches and mark joins keep every row.
+        if (join.getJoinType().isSemiJoin() && !join.isMarkJoin()) {
+            updateJoinConditionColumnStatistics(outputStats, matchingStats, join);
+        }
         return outputStats;
     }
 
@@ -489,14 +492,11 @@ public class JoinEstimation {
     public static Statistics estimate(Statistics leftStats, Statistics rightStats, Join join,
             double expansion) {
         JoinType joinType = join.getJoinType();
-        Statistics innerJoinStats = estimateInnerJoin(leftStats, rightStats, join, expansion);
         if (joinType.isSemiOrAntiJoin()) {
-            Statistics outputStats = estimateSemiOrAnti(leftStats, rightStats, innerJoinStats, join);
-            updateJoinConditionColumnStatistics(outputStats, join);
-            Statistics matchingStats = joinType.isLeftSemiOrAntiJoin() ? rightStats : leftStats;
-            outputStats.columnStatistics().keySet().removeAll(matchingStats.columnStatistics().keySet());
-            return outputStats;
-        } else if (joinType == JoinType.INNER_JOIN) {
+            return estimateSemiOrAnti(leftStats, rightStats, join, expansion);
+        }
+        Statistics innerJoinStats = estimateInnerJoin(leftStats, rightStats, join, expansion);
+        if (joinType == JoinType.INNER_JOIN) {
             updateJoinConditionColumnStatistics(innerJoinStats, join);
             return innerJoinStats;
         } else if (joinType.isAsofInnerJoin()) {
@@ -547,32 +547,33 @@ public class JoinEstimation {
      * update join condition columns' ColumnStatistics, based on different join type.
      */
     private static void updateJoinConditionColumnStatistics(Statistics inputStats, Join join) {
+        updateJoinConditionColumnStatistics(inputStats, inputStats, join);
+    }
+
+    private static void updateJoinConditionColumnStatistics(Statistics inputStats, Statistics rightStats, Join join) {
         JoinType joinType = join.getJoinType();
-        // Anti joins retain non-matches and mark joins keep every row.
-        if (joinType.isSemiOrAntiJoin() && (!joinType.isSemiJoin() || join.isMarkJoin())) {
-            return;
-        }
         Map<Expression, ColumnStatistic> updatedCols = new HashMap<>();
         for (EqualPredicate equalTo : join.getEqualPredicates()) {
+            if (joinType.isSemiJoin()) {
+                // A lossy cast can match multiple retained values with one value on the other side.
+                if (!(equalTo.left() instanceof SlotReference) || !(equalTo.right() instanceof SlotReference)) {
+                    continue;
+                }
+                // Put the retained key on the left, including for right semi joins.
+                equalTo = normalizeEqualPredJoinCondition(equalTo, rightStats);
+            }
             Expression eqLeft = equalTo.left();
             Expression eqRight = equalTo.right();
-            // A lossy cast can match multiple retained values with one value on the other side.
-            if (joinType.isSemiJoin() && (!(eqLeft instanceof SlotReference) || !(eqRight instanceof SlotReference))) {
-                continue;
-            }
             ColumnStatistic leftColStats = ExpressionEstimation.estimate(eqLeft, inputStats);
-            ColumnStatistic rightColStats = ExpressionEstimation.estimate(eqRight, inputStats);
+            ColumnStatistic rightColStats = ExpressionEstimation.estimate(eqRight, rightStats);
             if (joinType.isSemiJoin()) {
                 if (leftColStats.isUnKnown || rightColStats.isUnKnown) {
                     continue;
                 }
-                // Either operand can be the retained key. Keep the tightest bound across equalities.
+                // Keep the tightest bound across equalities.
                 if (rightColStats.ndv < updatedCols.getOrDefault(eqLeft, leftColStats).ndv) {
                     updatedCols.put(eqLeft, new ColumnStatisticBuilder(leftColStats)
                             .setNdv(rightColStats.ndv).build());
-                } else if (leftColStats.ndv < updatedCols.getOrDefault(eqRight, rightColStats).ndv) {
-                    updatedCols.put(eqRight, new ColumnStatisticBuilder(rightColStats)
-                            .setNdv(leftColStats.ndv).build());
                 }
                 continue;
             }

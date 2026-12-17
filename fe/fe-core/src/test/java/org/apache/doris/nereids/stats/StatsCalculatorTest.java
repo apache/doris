@@ -747,6 +747,52 @@ public class StatsCalculatorTest {
     }
 
     @Test
+    public void testSemiOrAntiJoinValidatesOnlyRetainedColumns() {
+        SlotReference retainedKey = new SlotReference("retainedKey", IntegerType.INSTANCE);
+        SlotReference matchingKey = new SlotReference("matchingKey", IntegerType.INSTANCE);
+        SlotReference payload = new SlotReference("payload", IntegerType.INSTANCE);
+        ColumnStatistic retained = new ColumnStatisticBuilder(100).setNdv(40).setNumNulls(40).build();
+        ColumnStatistic original = new ColumnStatisticBuilder(1_000).setNdv(20).build();
+        ColumnStatistic matching = new ColumnStatisticBuilder(original).setNdv(10).build();
+        ColumnStatistic discarded = Mockito.spy(new ColumnStatisticBuilder(1_000).setNdv(500).build());
+        Statistics retainedStats = new Statistics(100, ImmutableMap.of(retainedKey, retained));
+        Statistics matchingStats = new Statistics(500, ImmutableMap.of(matchingKey, matching, payload, discarded));
+        for (JoinType type : ImmutableList.of(JoinType.LEFT_SEMI_JOIN, JoinType.RIGHT_SEMI_JOIN,
+                JoinType.LEFT_ANTI_JOIN, JoinType.RIGHT_ANTI_JOIN, JoinType.NULL_AWARE_LEFT_ANTI_JOIN)) {
+            boolean keepLeft = type.isLeftSemiOrAntiJoin();
+            LogicalJoin<Plan, Plan> join = new LogicalJoin<>(type,
+                    ImmutableList.of(new EqualTo(matchingKey, retainedKey)),
+                    new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
+            Statistics output = JoinEstimation.estimate(keepLeft ? retainedStats : matchingStats,
+                    keepLeft ? matchingStats : retainedStats, join);
+
+            Assertions.assertEquals(50, output.getRowCount());
+            Assertions.assertEquals(ImmutableSet.of(retainedKey), output.columnStatistics().keySet());
+            ColumnStatistic key = output.findColumnStatistics(retainedKey);
+            Assertions.assertEquals(type.isSemiJoin() ? 10 : 40, key.ndv);
+            // Validation caps nulls at 50 - 40 before applying the semi join bound of 10.
+            Assertions.assertEquals(10, key.numNulls);
+        }
+        Mockito.verifyNoInteractions(discarded);
+    }
+
+    @Test
+    public void testSemiJoinFallbackPrunesBeforeValidation() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        ColumnStatistic discarded = Mockito.spy(new ColumnStatisticBuilder(1_000).setNdv(500).build());
+        Statistics left = new Statistics(10, ImmutableMap.of(a, new ColumnStatisticBuilder(10).setNdv(5).build()));
+        Statistics right = new Statistics(1_000, ImmutableMap.of(b, discarded));
+        LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN, ImmutableList.of(),
+                new DummyPlan(), new DummyPlan(), JoinReorderContext.EMPTY);
+
+        Statistics output = JoinEstimation.estimate(left, right, join);
+        Assertions.assertEquals(10, output.getRowCount());
+        Assertions.assertEquals(ImmutableSet.of(a), output.columnStatistics().keySet());
+        Mockito.verifyNoInteractions(discarded);
+    }
+
+    @Test
     public void testSemiOrAntiJoinReliabilityUsesBothInputs() {
         ColumnStatistic known = new ColumnStatisticBuilder(10_000).setNdv(100).build();
         for (JoinType type : ImmutableList.of(JoinType.LEFT_SEMI_JOIN, JoinType.RIGHT_SEMI_JOIN,
