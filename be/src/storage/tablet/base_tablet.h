@@ -309,6 +309,15 @@ public:
             const std::map<RowsetSharedPtr, std::list<std::pair<RowLocation, RowLocation>>>&
                     location_map);
 
+    // Compute against pinned rowsets without reading the tablet's version map.
+    // The caller serializes updates to the base bitmap with the rowset update lock.
+    static Status calc_delete_bitmap_for_rowset(const BaseTabletSPtr& self,
+                                                const RowsetSharedPtr& rowset,
+                                                std::vector<RowsetSharedPtr>& base_rowsets,
+                                                const RowsetIdUnorderedSet& base_ids,
+                                                const DeleteBitmapPtr& delete_bitmap);
+    void merge_delete_bitmap_for_rowset(const DeleteBitmap& delete_bitmap, int64_t version);
+
     static Status update_delete_bitmap_without_lock(
             const BaseTabletSPtr& self, const RowsetSharedPtr& rowset,
             const std::vector<RowsetSharedPtr>* specified_base_rowsets = nullptr);
