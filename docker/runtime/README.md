@@ -39,14 +39,17 @@ bash docker/runtime/docker-build-ubi9.sh -v 4.1.5
 
 The script downloads the archive and its SHA512 checksum over HTTPS, verifies
 the archive before extracting it, builds the base, and passes that same base
-image to each component build. A checksum failure stops the build. The host
+image to each component build. A checksum failure stops the build. A download
+that stays below 1 KiB/s for 60 seconds is retried and continues the partial
+`.part` file, also in a later run. The host
 needs Docker with BuildKit, Bash, curl, tar, and either sha512sum or shasum.
 
 The default working directories are `output/runtime-images/ubuntu26.04/` and
 `output/runtime-images/ubi9/`. Extracted build
 contexts are temporary and are removed on exit; source resource directories
 are not modified. The downloaded archive and component image inspection JSON
-are retained there. Output tags remain `doris.fe:<version>`,
+are retained there; each inspection record is named after its image, for
+example `doris.be-4.1.5-arm64.image.json`. Output tags remain `doris.fe:<version>`,
 `doris.be:<version>` and `doris.ms:<version>`. Releases without MS build only
 FE and BE. UBI tags append `-ubi9`, for example `doris.be:4.1.5-ubi9`, so
 building both distributions does not overwrite either image family.

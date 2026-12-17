@@ -57,6 +57,8 @@ public:
 
     Container& get_data() { return _data; }
 
+    void reserve(size_t n) override { _data.reserve(n * _item_size); }
+
     void resize(size_t n) override {
         DCHECK_GT(_item_size, 0) << "_item_size should be greater than 0";
         _data.resize(n * _item_size);

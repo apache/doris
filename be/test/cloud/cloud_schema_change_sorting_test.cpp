@@ -110,9 +110,6 @@ std::set<std::string> rowset_ids_of_files(const std::string& dir) {
 class CloudSchemaChangeSortingTest : public testing::Test {
 protected:
     void SetUp() override {
-        // The TTL manager of file cache sleeps for these intervals, shorten them so that the
-        // file cache can be destroyed quickly in TearDown.
-
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->delete_directory(std::string(kTestDir)).ok());
         ASSERT_TRUE(fs->create_directory(std::string(kTestDir)).ok());
@@ -274,8 +271,6 @@ protected:
 
 DORIS_TEST_SUITE_CONFIG(CloudSchemaChangeSortingTest) {
     config::enable_debug_points = true;
-    config::file_cache_background_ttl_gc_interval_ms = 100;
-    config::file_cache_background_ttl_info_update_interval_ms = 100;
 }
 
 TEST_F(CloudSchemaChangeSortingTest, SortingGeneratesIntermediateRowsets) {

@@ -225,6 +225,75 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void coarseSplitsKeepSmallParquetFilesWithStoredOffsetsWhole() throws Exception {
+        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+        long mb = 1024L * 1024L;
+        long fileSize = 32 * mb;
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/data.parquet", fileSize,
+                List.of(4L, 16 * mb), null)).commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", Long.toString(16 * mb)));
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t1");
+
+        ConnectorScanRequest coarse = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                .coarseSplitSize(64 * mb).build();
+        for (List<ConnectorScanRange> ranges : List.of(
+                provider.planScan(session, coarse), drain(provider.streamSplits(session, coarse)))) {
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(0, ranges.get(0).getStart());
+            Assertions.assertEquals(fileSize, ranges.get(0).getLength());
+            Assertions.assertTrue(ranges.get(0).supportsBeSplitRefinement());
+        }
+
+        for (long coarseSize : new long[] {0, 16 * mb}) {
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .coarseSplitSize(coarseSize).build();
+            assertStoredParquetSplitRanges(provider.planScan(session, request), 16 * mb, fileSize);
+            assertStoredParquetSplitRanges(drain(provider.streamSplits(session, request)), 16 * mb, fileSize);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void coarseSplitsKeepEncryptedParquetStoredOffsets(boolean streaming) throws Exception {
+        Table table = createTable("encrypted_offsets", SCHEMA, PartitionSpec.unpartitioned());
+        long mb = 1024L * 1024L;
+        long fileSize = 96 * mb;
+        table.newAppend().appendFile(DataFiles.builder(table.spec())
+                .withPath("s3://bucket/encrypted.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(fileSize).withRecordCount(4)
+                .withSplitOffsets(List.of(4L, 48 * mb))
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(testKeyMetadata())).build()).commit();
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", Long.toString(16 * mb)));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "encrypted_offsets"), List.of()).coarseSplitSize(512 * mb).build();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            List<ConnectorScanRange> ranges = streaming
+                    ? drain(provider.streamSplits(session, request)) : provider.planScan(session, request);
+            assertStoredParquetSplitRanges(ranges, 48 * mb, fileSize);
+            for (ConnectorScanRange range : ranges) {
+                TTableFormatFileDesc desc = new TTableFormatFileDesc();
+                range.populateRangeParams(desc, new TFileRangeDesc());
+                Assertions.assertTrue(desc.getIcebergParams().isSetEncryptionInfo());
+            }
+        }
+    }
+
+    private static void assertStoredParquetSplitRanges(List<ConnectorScanRange> ranges,
+            long secondOffset, long fileSize) {
+        // The first row group starts after the four-byte Parquet magic prefix.
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals(4L, ranges.get(0).getStart());
+        Assertions.assertEquals(secondOffset - 4, ranges.get(0).getLength());
+        Assertions.assertEquals(secondOffset, ranges.get(1).getStart());
+        Assertions.assertEquals(fileSize - secondOffset, ranges.get(1).getLength());
+    }
+
+    @Test
     public void avroSplitCountIsBoundedWithAndWithoutSdkOffsets() throws Exception {
         long mb = 1024L * 1024L;
         for (List<Long> offsets : Arrays.asList(Collections.<Long>emptyList(), List.of(64L, 256 * mb, 768 * mb))) {
@@ -346,14 +415,7 @@ public class IcebergScanPlanProviderTest {
     @Test
     public void encryptedFileMetadataReachesEverySplitWithoutAffectingPlainFiles() {
         Table table = createTable("file_keys", SCHEMA, PartitionSpec.unpartitioned());
-        // StandardKeyMetadata v1: a 16-byte key, a one-byte AAD, and no file length.
-        byte[] metadata = new byte[22];
-        metadata[0] = 1;
-        metadata[1] = 32;
-        Arrays.fill(metadata, 2, 18, (byte) 7);
-        metadata[18] = 2;
-        metadata[19] = 2;
-        metadata[20] = 9;
+        byte[] metadata = testKeyMetadata();
         DataFile encrypted = DataFiles.builder(table.spec()).withPath("s3://bucket/encrypted.parquet")
                 .withFileSizeInBytes(96L << 20).withRecordCount(4).withFormat("parquet")
                 .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build();
@@ -390,6 +452,18 @@ public class IcebergScanPlanProviderTest {
             }
         }
         Assertions.assertTrue(encryptedSplits > 2);
+    }
+
+    private static byte[] testKeyMetadata() {
+        // StandardKeyMetadata v1: a synthetic 16-byte key, a one-byte AAD, and no file length.
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 7);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        return metadata;
     }
 
     @Test
@@ -3114,6 +3188,12 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals(2, carrier.size(), "the dropped equality key must stay resolvable: " + carrier);
         Assertions.assertEquals(keyId, carrier.get(1).fieldId());
         Assertions.assertEquals("k", carrier.get(1).name());
+
+        List<ConnectorScanRange> ranges = providerOver(table).planScan(null,
+                ConnectorScanRequest.builder(
+                        new IcebergTableHandle("db1", "reused_schema_id_expired_parent"),
+                        List.of(new IcebergColumnHandle("id", 1))).build());
+        Assertions.assertEquals(1, ranges.stream().mapToInt(IcebergScanPlanProviderTest::deleteCount).sum());
     }
 
     @Test
@@ -3200,6 +3280,136 @@ public class IcebergScanPlanProviderTest {
                             throw new UnsupportedOperationException(method.getName());
                     }
                 });
+    }
+
+    @Test
+    public void loadsHistoricalEqualityKeySnapshotsOnlyWhenNeeded() {
+        NestedField recentKey = Types.NestedField.optional(2, "recent_key", Types.IntegerType.get());
+        NestedField olderKey = Types.NestedField.optional(3, "older_key", Types.IntegerType.get());
+        NestedField secondOlderKey = Types.NestedField.optional(4, "second_older_key", Types.IntegerType.get());
+        Schema older = new Schema(1, List.of(olderKey, secondOlderKey));
+        Schema recent = new Schema(2, List.of(recentKey));
+        Snapshot scanSnapshot = snapshotOf(200L, 100L, recent);
+        Table delegate = tableWithHistory(List.of(older, recent), scanSnapshot, snapshotOf(100L, null, older));
+        AtomicInteger snapshotLoads = new AtomicInteger();
+        Table table = (Table) Proxy.newProxyInstance(Table.class.getClassLoader(), new Class<?>[] {Table.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("snapshot")) {
+                        snapshotLoads.incrementAndGet();
+                    }
+                    return invoke(method, delegate, args);
+                });
+        IcebergScanPlanProvider.PerFileScratch scratch = new IcebergScanPlanProvider.PerFileScratch();
+
+        Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
+        Assertions.assertEquals(0, snapshotLoads.get());
+        Assertions.assertEquals(olderKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 3));
+        Assertions.assertEquals(1, snapshotLoads.get());
+        Assertions.assertEquals(secondOlderKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 4));
+        Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
+        Assertions.assertEquals(1, snapshotLoads.get());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,false", "true,true,true", "true,false,true", "false,true,false"})
+    public void checksNanosecondEqualityKeyTypesOnApplicableTasks(boolean nanos, boolean withZone, boolean dropped)
+            throws IOException {
+        Type keyType = nanos
+                ? (withZone ? Types.TimestampNanoType.withZone() : Types.TimestampNanoType.withoutZone())
+                : Types.TimestampType.withZone();
+        NestedField timestampKey = Types.NestedField.optional(3, "ts", keyType);
+        NestedField timestampColumn = dropped ? Types.NestedField.required(5, "payload", Types.StructType.of(
+                timestampKey, Types.NestedField.optional(6, "retained", Types.IntegerType.get()))) : timestampKey;
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "p", Types.IntegerType.get()),
+                timestampColumn,
+                Types.NestedField.optional(4, "old_id", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = createTable("nanosecond_equality_key", schema, spec,
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "3"));
+        int timestampFieldId = table.schema().findField(dropped ? "payload.ts" : "ts").fieldId();
+        int oldIdFieldId = table.schema().findField("old_id").fieldId();
+        String root = "s3://b/db/nanosecond_equality_key";
+        String affectedDataPath = root + "/p=2/data.parquet";
+        String deletePath = root + "/p=2/delete.parquet";
+        table.newAppend()
+                .appendFile(dataFile(spec, root + "/p=1/data.parquet", 1024, null, "p=1"))
+                .appendFile(dataFile(spec, affectedDataPath, 1024, null, "p=2"))
+                .commit();
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec)
+                .ofEqualityDeletes(oldIdFieldId, timestampFieldId)
+                .withPartitionPath("p=2")
+                .withPath(deletePath)
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(128L)
+                .withRecordCount(1L)
+                .build()).commit();
+        if (dropped) {
+            table.updateSchema().deleteColumn("old_id").deleteColumn("payload.ts").commit();
+        }
+
+        IcebergScanPlanProvider provider = providerOver(table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "nanosecond_equality_key");
+        List<ConnectorColumnHandle> columns = List.of(new IcebergColumnHandle("id", 1));
+        List<ConnectorScanRange> pruned = provider.planScan(null, ConnectorScanRequest.builder(handle, columns)
+                .filter(Optional.of(eqInt("p", 1))).build());
+        Assertions.assertEquals(1, pruned.size());
+        Assertions.assertEquals(0, deleteCount(pruned.get(0)));
+
+        ConnectorScanRequest affected = ConnectorScanRequest.builder(handle, columns)
+                .filter(Optional.of(eqInt("p", 2))).build();
+        if (nanos && withZone) {
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(null, affected));
+            Assertions.assertTrue(failure.getMessage().contains("equality deletes on timestamptz_ns"));
+            Assertions.assertTrue(failure.getMessage().contains("field ID " + timestampFieldId));
+            Assertions.assertTrue(failure.getMessage().contains(affectedDataPath));
+            Assertions.assertTrue(failure.getMessage().contains(deletePath));
+
+            ConnectorScanRequest count = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .countPushdown(true).build();
+            DorisConnectorException countFailure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(null, count));
+            Assertions.assertTrue(countFailure.getMessage().contains("equality deletes on timestamptz_ns"));
+
+            try (ConnectorSplitSource source = provider.streamSplits(null, affected)) {
+                DorisConnectorException streamFailure = Assertions.assertThrows(DorisConnectorException.class,
+                        source::hasNext);
+                Assertions.assertTrue(streamFailure.getMessage().contains("equality deletes on timestamptz_ns"));
+            }
+        } else {
+            List<ConnectorScanRange> ranges = provider.planScan(null, affected);
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(1, deleteCount(ranges.get(0)));
+        }
+    }
+
+    @Test
+    public void allowsHistoricalIntegerKeyBesideAnAbandonedZonedNanosecondType() {
+        Schema unknown = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "old_key", Types.UnknownType.get()));
+        Table table = createTable("abandoned_zoned_nanos_key", unknown, PartitionSpec.unpartitioned(),
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "3"));
+        publishSchema(table, new Schema(unknown.findField("id"),
+                Types.NestedField.optional(2, "old_key", Types.TimestampNanoType.withZone())), 2);
+        publishSchema(table, unknown, 2);
+        publishSchema(table, new Schema(unknown.findField("id"),
+                Types.NestedField.optional(2, "old_key", Types.IntegerType.get())), 2);
+
+        table.newAppend().appendFile(dataFile(table.spec(),
+                "s3://b/db/abandoned_zoned_nanos_key/data.parquet", 1024, null, null)).commit();
+        int keyId = table.schema().findField("old_key").fieldId();
+        table.newRowDelta().addDeletes(equalityDeleteFile(
+                "s3://b/db/abandoned_zoned_nanos_key/delete.parquet", FileFormat.PARQUET, keyId)).commit();
+        table.updateSchema().deleteColumn("old_key").commit();
+
+        List<ConnectorScanRange> ranges = providerOver(table).planScan(null, ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "abandoned_zoned_nanos_key"),
+                List.of(new IcebergColumnHandle("id", 1))).build());
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(1, deleteCount(ranges.get(0)));
     }
 
     @Test

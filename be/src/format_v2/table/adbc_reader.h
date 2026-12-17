@@ -92,7 +92,7 @@ private:
                                      size_t* rows) const;
     // Takes the already-normalized array rather than the batch column: third-party drivers emit
     // Arrow variants the serdes reject, so normalization has to happen before this point.
-    Status _materialize_arrow_column(const std::string& column_name,
+    Status _materialize_arrow_column(const arrow::Field& field,
                                      const std::shared_ptr<arrow::Array>& array, int64_t num_rows,
                                      LocalColumnId file_column_id, const LocalIndex& block_position,
                                      Block* file_block) const;

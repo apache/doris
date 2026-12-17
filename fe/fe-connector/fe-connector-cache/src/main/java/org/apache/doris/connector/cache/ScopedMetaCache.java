@@ -24,6 +24,7 @@ import org.apache.doris.connector.cache.ScopedMetaCacheRegistry.ScopeSnapshot;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.RemovalListener;
 import com.github.benmanes.caffeine.cache.Ticker;
@@ -48,6 +49,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -59,6 +61,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 /**
  * One physical Caffeine cache participating in a {@link ScopedMetaCacheRegistry}.
@@ -134,7 +137,7 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
             MetaCacheBudgetManager.EntryBudget entryBudget) {
         this(registry, name, cacheSpec, ticker, beforeRemoval, discardListener, refreshAfterWrite,
                 refreshExecutor, afterLoadElection, afterBulkStage, afterRefreshRegistration,
-                sizeEstimator, entryBudget, value -> true);
+                sizeEstimator, entryBudget, value -> true, null);
     }
 
     ScopedMetaCache(
@@ -150,7 +153,8 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
             Runnable afterBulkStage,
             Runnable afterRefreshRegistration,
             MetaCacheSizeEstimator<K, V> sizeEstimator,
-            MetaCacheBudgetManager.EntryBudget entryBudget, Predicate<V> retentionPredicate) {
+            MetaCacheBudgetManager.EntryBudget entryBudget, Predicate<V> retentionPredicate,
+            ToLongFunction<V> accessTtlSeconds) {
         this.registry = Objects.requireNonNull(registry, "registry can not be null");
         this.name = Objects.requireNonNull(name, "name can not be null");
         Objects.requireNonNull(cacheSpec, "cacheSpec can not be null");
@@ -184,7 +188,25 @@ public final class ScopedMetaCache<K, V> implements AutoCloseable {
         OptionalLong expiry = effectiveEnabled
                 ? CacheSpec.toExpireAfterAccess(cacheSpec.getTtlSecond())
                 : OptionalLong.empty();
-        if (expiry.isPresent()) {
+        if (accessTtlSeconds != null) {
+            builder.expireAfter(new Expiry<K, VersionedValue<K, V>>() {
+                @Override
+                public long expireAfterCreate(K key, VersionedValue<K, V> entry, long now) {
+                    long seconds = accessTtlSeconds.applyAsLong(entry.value);
+                    return seconds < 0 ? Long.MAX_VALUE : TimeUnit.SECONDS.toNanos(seconds);
+                }
+
+                @Override
+                public long expireAfterRead(K key, VersionedValue<K, V> entry, long now, long duration) {
+                    return expireAfterCreate(key, entry, now);
+                }
+
+                @Override
+                public long expireAfterUpdate(K key, VersionedValue<K, V> entry, long now, long duration) {
+                    return expireAfterCreate(key, entry, now);
+                }
+            });
+        } else if (expiry.isPresent()) {
             builder.expireAfterAccess(Duration.ofSeconds(expiry.getAsLong()));
         }
         if (ticker != null) {

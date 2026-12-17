@@ -177,6 +177,9 @@ TEST_F(WalReaderWriterTest, TestReadIncompleteLastRecord) {
         auto st = wal_reader.read_block(block);
         if (i < 2) {
             EXPECT_TRUE(st.is<ErrorCode::END_OF_FILE>());
+            // Subsequent reads after an ignored incomplete tail must remain at EOF instead of
+            // interpreting leftover truncated payload bytes as another block length.
+            EXPECT_TRUE(wal_reader.read_block(block).is<ErrorCode::END_OF_FILE>());
         } else {
             EXPECT_TRUE(st.ok());
             Block deserialized_block;

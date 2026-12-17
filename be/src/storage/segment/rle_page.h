@@ -149,9 +149,7 @@ public:
 
         _parsed = true;
 
-        _rle_decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
-                                           cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
-                                           RLE_PAGE_BIT_WIDTH<Type>);
+        _rle_decoder = _new_decoder();
 
         RETURN_IF_ERROR(seek_to_position_in_page(0));
         return Status::OK();
@@ -177,15 +175,8 @@ public:
         }
         // A skip can consume complete runs before encountering a truncated one.
         auto decoder = _rle_decoder;
-        size_t start = _cur_index;
-        if (pos < start) {
-            decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
-                                          cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
-                                          RLE_PAGE_BIT_WIDTH<Type>);
-            start = 0;
-        }
         RETURN_IF_CATCH_EXCEPTION({
-            if (!decoder.SkipValues(pos - start)) [[unlikely]] {
+            if (!_seek(decoder, _cur_index, pos)) [[unlikely]] {
                 return Status::Corruption("Truncated RLE page while seeking to position {}", pos);
             }
         });
@@ -223,7 +214,8 @@ public:
     Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
                           MutableColumnPtr& dst) override {
         DCHECK(_parsed);
-        if (*n == 0 || _cur_index >= _num_elements) [[unlikely]] {
+        // A repeated page-tail row ID must still be readable after reaching the end.
+        if (*n == 0 || _num_elements == 0) [[unlikely]] {
             *n = 0;
             return Status::OK();
         }
@@ -239,7 +231,7 @@ public:
                 if (UNLIKELY(ord >= _num_elements)) {
                     break;
                 }
-                if (!decoder.SkipValues(ord - index) || !decoder.Get(data.end() + read_count))
+                if (!_seek(decoder, index, ord) || !decoder.Get(data.end() + read_count))
                         [[unlikely]] {
                     return Status::Corruption("Truncated RLE page at position {}", ord);
                 }
@@ -260,6 +252,21 @@ public:
 private:
     typedef typename TypeTraits<Type>::CppType CppType;
     using Column = ColumnVector<storage_field_type_to_primitive_type(Type)>;
+
+    RleDecoder<CppType> _new_decoder() const {
+        return RleDecoder<CppType>(
+                reinterpret_cast<const uint8_t*>(_data.data) + RLE_PAGE_HEADER_SIZE,
+                cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE), RLE_PAGE_BIT_WIDTH<Type>);
+    }
+
+    // Repeated and backward row IDs rewind the working cursor, never the published one.
+    bool _seek(RleDecoder<CppType>& decoder, size_t index, size_t pos) const {
+        if (pos < index) [[unlikely]] {
+            decoder = _new_decoder();
+            index = 0;
+        }
+        return decoder.SkipValues(pos - index);
+    }
 
     Slice _data;
     PageDecoderOptions _options;

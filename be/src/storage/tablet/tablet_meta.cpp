@@ -40,6 +40,7 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "io/cache/tablet_cache_policy_registry.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "storage/compaction/cumulative_compaction_changelog_policy.h"
@@ -756,22 +757,9 @@ Status TabletMeta::save_meta(DataDir* data_dir) {
 }
 
 int64_t TabletMeta::file_cache_ttl_expiration_time() const {
-    int64_t ttl = ttl_seconds();
-    int64_t ctime = creation_time();
-    if (ttl <= 0 || ctime <= 0) {
-        return 0;
-    }
-    // FE caps file_cache_ttl_seconds at Long.MAX_VALUE / 2, so this cannot wrap, but a tablet
-    // meta that reached us from anywhere else still must not turn a huge ttl into a past
-    // deadline that silently downgrades the tablet to normal cache.
-    if (ctime > std::numeric_limits<int64_t>::max() - ttl) {
-        return std::numeric_limits<int64_t>::max();
-    }
-    int64_t expiration_time = ctime + ttl;
-    // Already past the deadline: report no TTL at all, so callers stamp the blocks they
-    // create as NORMAL right away instead of putting them in the TTL queue for
-    // BlockFileCacheTtlMgr to take straight back out again.
-    return expiration_time > UnixSeconds() ? expiration_time : 0;
+    const io::TabletCachePolicy policy {.ttl_seconds = ttl_seconds(), .ctime = creation_time()};
+    const int64_t deadline = policy.deadline();
+    return deadline != 0 && deadline > UnixSeconds() ? deadline : 0;
 }
 
 Status TabletMeta::_save_meta(DataDir* data_dir) {

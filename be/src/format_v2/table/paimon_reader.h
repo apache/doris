@@ -67,7 +67,7 @@ protected:
     format::TableColumnMappingMode mapping_mode() const;
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
     Status customize_file_scan_request(format::FileScanRequest* file_request) override;
-    Status materialize_virtual_columns(Block* table_block) override;
+    Status fill_virtual_columns(Block* table_block) override;
 
     Status _parse_deletion_vector_file(const TTableFormatFileDesc& t_desc, DeleteFileDesc* desc,
                                        bool* has_delete_file) override;
@@ -94,16 +94,14 @@ public:
 
     Status init(format::TableReadOptions&& options) override;
     Status prepare_split(const format::SplitReadOptions& options) override;
-    Status build_physical_splits(const FileScanSplit& source_split,
-                                 std::vector<FileScanSplit>* splits, bool* was_split) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
     Status refresh_conjuncts(
             VExprContextSPtrs conjuncts,
             std::optional<uint64_t> condition_cache_digest = std::nullopt,
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
     Status get_block(Block* block, bool* eos) override;
-    bool current_split_pruned() const override;
-    bool current_split_uses_metadata_count() const override;
+    bool current_split_uses_aggregate_pushdown() const override;
     Status abort_split() override;
     Status close() override;
     void set_batch_size(size_t batch_size) override;

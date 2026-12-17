@@ -44,13 +44,15 @@
 
 namespace doris {
 
-const char* UDAF_EXECUTOR_CLOSE_SIGNATURE = "()V";
-const char* UDAF_EXECUTOR_DESTROY_SIGNATURE = "()V";
-const char* UDAF_EXECUTOR_ADD_SIGNATURE = "(ZIIJILjava/util/Map;)V";
-const char* UDAF_EXECUTOR_SERIALIZE_SIGNATURE = "(J)[B";
-const char* UDAF_EXECUTOR_MERGE_SIGNATURE = "(J[B)V";
-const char* UDAF_EXECUTOR_GET_SIGNATURE = "(JLjava/util/Map;)J";
-const char* UDAF_EXECUTOR_RESET_SIGNATURE = "(J)V";
+// The evaluator and BE unit tests include this header in separate translation units.
+// Inline constants let them share the same JNI descriptors without duplicate definitions.
+inline constexpr char UDAF_EXECUTOR_CLOSE_SIGNATURE[] = "()V";
+inline constexpr char UDAF_EXECUTOR_DESTROY_SIGNATURE[] = "()V";
+inline constexpr char UDAF_EXECUTOR_ADD_SIGNATURE[] = "(ZIIJILjava/util/Map;)V";
+inline constexpr char UDAF_EXECUTOR_SERIALIZE_SIGNATURE[] = "(J)[B";
+inline constexpr char UDAF_EXECUTOR_MERGE_SIGNATURE[] = "(J[B)V";
+inline constexpr char UDAF_EXECUTOR_GET_SIGNATURE[] = "(JLjava/util/Map;)J";
+inline constexpr char UDAF_EXECUTOR_RESET_SIGNATURE[] = "(J)V";
 // Calling Java method about those signature means: "(argument-types)return-type"
 // https://www.iitk.ac.in/esc101/05Aug/tutorial/native1.1/implementing/method.html
 

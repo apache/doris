@@ -131,6 +131,8 @@ struct ColumnMapping {
     // Full file type/children before nested projection pruning. Used to rebuild projected types
     // and to localize nested filters that reference children not present in the output projection.
     DataTypePtr original_file_type;
+    // Decoded nullability survives runtime Nullable wrappers and nested projection pruning.
+    std::optional<bool> decoded_nullable = std::nullopt;
     std::vector<ColumnDefinition> original_file_children;
     // File children after applying the scan projection. The order follows the file-local semantic
     // schema, not table child order. NativeTableReader uses this to map table-output children back to the
@@ -184,7 +186,6 @@ struct TableColumnMapperOptions {
     // Paimon schema evolution truncates timestamp precision. This must not reuse the SQL CAST
     // behavior, which rounds when reducing DATETIMEV2 scale.
     bool truncate_datetimev2_precision_for_paimon = false;
-    bool enable_nullability_only_projection = false;
 
     std::string debug_string() const;
 };
@@ -210,19 +211,26 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
                                 const std::vector<ColumnDefinition>& file_children,
                                 LocalColumnIndex* projection);
 
+// The smallest nested projection a reader can materialize. A null map alone preserves
+// a NULL parent when all projected STRUCT children come from table defaults.
+enum class NestedProjection { FULL, CHILDREN, CHILDREN_OR_NULL_MAP };
+
 // Generic mapping layer from table schema to file schema.
 // Iceberg uses BY_FIELD_ID. Plain by-name formats can reuse this component as well, so keep this
 // abstraction table-format neutral instead of making it Iceberg-only.
 class TableColumnMapper {
 public:
-    explicit TableColumnMapper(TableColumnMapperOptions options = {})
-            : _options(std::move(options)) {}
+    explicit TableColumnMapper(TableColumnMapperOptions options = {},
+                               NestedProjection projection = NestedProjection::CHILDREN)
+            : _options(options), _nested_projection(projection) {}
+    NestedProjection nested_projection() const { return _nested_projection; }
     virtual ~TableColumnMapper() = default;
 
     // Resolve table requirements through the mapper's authoritative name/ID/position matcher.
-    static Status bind_binary_outputs(const std::vector<ColumnDefinition>& table_columns,
-                                      std::vector<ColumnDefinition>* file_columns,
-                                      const TableColumnMapperOptions& options);
+    static Status bind_output_types(FileValueRepresentation representation,
+                                    const std::vector<ColumnDefinition>& table_columns,
+                                    std::vector<ColumnDefinition>* file_columns,
+                                    const TableColumnMapperOptions& options);
     static void collect_output_bindings(const std::vector<ColumnDefinition>& file_columns,
                                         FileScanRequest* request);
     // Build column mappings from table schema to file schema.
@@ -276,7 +284,9 @@ protected:
     // Row-oriented readers such as CSV/Text cannot physically read only a nested child from one
     // delimited text field. They must scan the whole complex top-level field and let NativeTableReader
     // rematerialize the requested table child after row-level filters have run.
-    virtual bool force_full_complex_scan_projection() const { return false; }
+    bool force_full_complex_scan_projection() const {
+        return _nested_projection == NestedProjection::FULL;
+    }
     // Only Parquet currently has a Variant physical shredding schema and a reader that can
     // validate residual-value completeness before honoring a typed-leaf projection.
     virtual bool enable_variant_leaf_projection() const { return false; }
@@ -309,6 +319,7 @@ protected:
     ColumnMapping* _find_filter_mapping(GlobalIndex global_index);
 
     TableColumnMapperOptions _options;
+    const NestedProjection _nested_projection;
     // Column mapping for each projected column, in the same order as projected_columns. Each entry
     // describes how to get one table/global column from file-local sources, and carries metadata
     // for filter localization and result finalize.
@@ -344,18 +355,11 @@ protected:
 class MaterializedColumnMapper final : public TableColumnMapper {
 public:
     explicit MaterializedColumnMapper(TableColumnMapperOptions options = {},
-                                      bool force_full_complex_projection = true)
-            : TableColumnMapper(options),
-              _force_full_complex_projection(force_full_complex_projection) {}
+                                      NestedProjection projection = NestedProjection::FULL)
+            : TableColumnMapper(options, projection) {}
 
 protected:
     bool enable_lazy_materialization() const override { return false; }
-    bool force_full_complex_scan_projection() const override {
-        return _force_full_complex_projection;
-    }
-
-private:
-    bool _force_full_complex_projection;
 };
 
 } // namespace doris::format

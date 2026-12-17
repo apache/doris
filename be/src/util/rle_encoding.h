@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits> // IWYU pragma: keep
-#include <optional>
 
 #include "common/cast_set.h"
 #include "util/bit_stream_utils.inline.h"
@@ -100,17 +99,21 @@ public:
 
     RleDecoder() {}
 
-    // A partial count would give the null bitmap reader the wrong physical offset.
+    // Keep the count of non-zero values actually skipped, even at EOF.
     size_t Skip(size_t to_skip) {
-        auto count = skip<true>(to_skip);
-        if (!count) [[unlikely]] {
-            throw Exception(ErrorCode::CORRUPTION, "Truncated RLE input while counting values");
-        }
-        return *count;
+        size_t set_count = 0;
+        (void)SkipAndCount(to_skip, &set_count);
+        return set_count;
+    }
+
+    // Null bitmaps need to distinguish a complete skip from a partial count at EOF.
+    [[nodiscard]] bool SkipAndCount(size_t to_skip, size_t* set_count) {
+        *set_count = 0;
+        return skip<true>(to_skip, set_count);
     }
 
     // Position-only skips can advance across packed literals without decoding them.
-    [[nodiscard]] bool SkipValues(size_t to_skip) { return skip<false>(to_skip).has_value(); }
+    [[nodiscard]] bool SkipValues(size_t to_skip) { return skip<false>(to_skip, nullptr); }
 
     // Gets the next value.  Returns false if there are no more.
     bool Get(T* val);
@@ -138,7 +141,7 @@ private:
     bool ReadHeader();
 
     template <bool count_nonzero>
-    std::optional<size_t> skip(size_t to_skip);
+    bool skip(size_t to_skip, size_t* set_count);
 
     enum RewindState { REWIND_LITERAL, REWIND_RUN, CANT_REWIND };
 
@@ -422,13 +425,12 @@ T RleDecoder<T>::get_repeated_value(size_t count) {
 
 template <typename T>
 template <bool count_nonzero>
-std::optional<size_t> RleDecoder<T>::skip(size_t to_skip) {
+bool RleDecoder<T>::skip(size_t to_skip, size_t* set_count) {
     DCHECK(bit_reader_.is_initialized());
 
-    size_t set_count = 0;
     while (to_skip > 0) {
         if (!ReadHeader()) [[unlikely]] {
-            return std::nullopt;
+            return false;
         }
 
         if (repeat_count_ > 0) [[likely]] {
@@ -437,7 +439,7 @@ std::optional<size_t> RleDecoder<T>::skip(size_t to_skip) {
             to_skip -= nskip;
             if constexpr (count_nonzero) {
                 if (current_value_ != 0) {
-                    set_count += nskip;
+                    *set_count += nskip;
                 }
             }
         } else {
@@ -447,21 +449,26 @@ std::optional<size_t> RleDecoder<T>::skip(size_t to_skip) {
                 for (size_t i = 0; i < nskip; ++i) {
                     T value = 0;
                     if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
-                        return std::nullopt;
+                        // Drain incomplete values so a subsequent Skip sees EOF.
+                        literal_count_ = 0;
+                        (void)bit_reader_.Advance(static_cast<int64_t>(bit_reader_.max_bytes()) *
+                                                          8 -
+                                                  bit_reader_.position());
+                        return false;
                     }
                     if (value != 0) {
-                        set_count++;
+                        ++*set_count;
                     }
                 }
             } else if (!bit_reader_.Advance(static_cast<int64_t>(nskip) * bit_width_))
                     [[unlikely]] {
-                return std::nullopt;
+                return false;
             }
             literal_count_ -= nskip;
             to_skip -= nskip;
         }
     }
-    return set_count;
+    return true;
 }
 
 // This function buffers input values 8 at a time.  After seeing all 8 values,

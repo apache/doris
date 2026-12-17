@@ -128,7 +128,7 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
             self.assertNotIn("--pull", call["args"])
             self.assertIn("--no-cache", call["args"])
             self.assertIn(f"resource/arm64/apache-doris-4.1.5-bin-arm64/{role}/payload", call["files"])
-            record = self.work / "build" / f"{role}-4.1.5-arm64.image.json"
+            record = self.work / "build" / f"runtime-test.{role}-4.1.5-arm64.image.json"
             self.assertEqual(json.loads(record.read_text())[0]["Id"], "sha256:fixture")
         self.assertFalse(list((self.work / "build").glob("staging.*")))
 
@@ -163,7 +163,7 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
                     self.assertIn("DORIS_GID=20002", args)
                     self.assertIn(f"BASE_IMAGE={base}", args)
                     self.assertIn(f"runtime-test.{role}:4.1.5{suffix}", args)
-                    record = checkout / "output/runtime-images" / variant / f"{role}-4.1.5-arm64.image.json"
+                    record = checkout / "output/runtime-images" / variant / f"runtime-test.{role}-4.1.5{suffix}-arm64.image.json"
                     self.assertEqual(json.loads(record.read_text())[0]["Id"], "sha256:fixture")
                     record.unlink()
 
@@ -181,6 +181,47 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
         for key, value in inputs.items():
             self.assertIn(f"{key}={value}", builds[0])
         self.assertIn("runtime-test.be:2.1.9-custom", builds[2])
+
+    def test_tag_suffixes_keep_separate_metadata(self):
+        archive, digest = self.archive()
+        for suffix in ["", "-uid20001"]:
+            result = self.build(archive, digest, DORIS_IMAGE_TAG_SUFFIX=suffix)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for suffix in ["", "-uid20001"]:
+            for role in ["fe", "be", "ms"]:
+                record = self.work / "build" / f"runtime-test.{role}-4.1.5{suffix}-arm64.image.json"
+                self.assertTrue(record.is_file(), record)
+
+    def test_stalled_download_resumes_and_is_verified(self):
+        archive, digest = self.archive()
+        resuming_curl = self.bin / "curl"
+        resuming_curl.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "with open(os.environ['CURL_CALLS'], 'a') as log:\n"
+            "    log.write(json.dumps(args) + '\\n')\n"
+            "data = Path(os.environ['ARCHIVE_SOURCE']).read_bytes()\n"
+            "out = Path(args[args.index('-o') + 1])\n"
+            "if not out.exists():\n"
+            "    out.write_bytes(data[:len(data) // 2])\n"
+            "    raise SystemExit(28)\n"
+            "assert args[args.index('--continue-at') + 1] == '-'\n"
+            "out.write_bytes(out.read_bytes() + data[out.stat().st_size:])\n")
+        resuming_curl.chmod(0o755)
+        calls = self.work / "curl-calls.jsonl"
+        result = self.build(archive, digest, DORIS_ARCHIVE="", ARCHIVE_SOURCE=str(archive), CURL_CALLS=str(calls),
+                            DORIS_DOWNLOAD_BASE_URL="https://downloads.example")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("continuing (attempt 2 of 5)", result.stderr)
+        downloads = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertEqual(len(downloads), 2)
+        for args in downloads:
+            self.assertEqual(args[args.index("--speed-limit") + 1], "1024")
+            self.assertEqual(args[args.index("--speed-time") + 1], "60")
+            self.assertEqual(args[args.index("--continue-at") + 1], "-")
+        self.assertTrue((self.work / "build" / "apache-doris-4.1.5-bin-arm64.tar.gz").is_file())
 
     def test_checksum_mismatch_stops_before_extracting_or_building(self):
         archive, _ = self.archive()

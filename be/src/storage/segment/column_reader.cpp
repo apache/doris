@@ -2997,7 +2997,12 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
         }
 
         size_t skip_nulls = 0;
-        RETURN_IF_CATCH_EXCEPTION(skip_nulls = null_decoder.Skip(skips));
+        RETURN_IF_CATCH_EXCEPTION({
+            if (!null_decoder.SkipAndCount(skips, &skip_nulls)) [[unlikely]] {
+                return Status::Corruption("Truncated null bitmap while seeking to position {}",
+                                          offset_in_page);
+            }
+        });
         RETURN_IF_ERROR(
                 page->data_decoder->seek_to_position_in_page(offset_in_data + skips - skip_nulls));
         page->null_decoder = null_decoder;
@@ -3244,6 +3249,12 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
         return Status::OK();
     }
 
+    // Alternating NULLs can split one BOOLEAN request into single-value RLE reads.
+    // Reserve the complete output before splitting it into runs.
+    if (_reader->is_nullable() && _reader->get_meta_type() == FieldType::OLAP_FIELD_TYPE_BOOL) {
+        RETURN_IF_CATCH_EXCEPTION(dst->reserve(dst->size() + count));
+    }
+
     size_t remaining = count;
     size_t total_read_count = 0;
     size_t nrows_to_read = 0;
@@ -3316,6 +3327,7 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                 return _page.data_decoder->read_by_rowids(
                         &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
             }));
+            _page.offset_in_page = cast_set<ordinal_t>(_page.data_decoder->current_index());
             total_read_count += nrows_to_read;
             remaining -= nrows_to_read;
         }

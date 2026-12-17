@@ -21,8 +21,11 @@
 #include <arrow-adbc/adbc_driver_manager.h>
 #include <arrow/array/array_base.h>
 #include <arrow/c/bridge.h>
+#include <arrow/extension/uuid.h>
 #include <arrow/record_batch.h>
+#include <arrow/util/key_value_metadata.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -41,6 +44,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/data_type_variant_v2_serde.h"
@@ -134,15 +138,34 @@ int timestamp_scale(arrow::TimeUnit::type unit) {
 }
 
 Status validate_arrow_type(const arrow::DataType& arrow_type, const DataTypePtr& doris_type,
-                           const std::string& path) {
+                           const std::string& path,
+                           const arrow::KeyValueMetadata* metadata = nullptr) {
     DORIS_CHECK(doris_type != nullptr);
     const auto nested_doris_type = remove_nullable(doris_type);
     const auto primitive_type = nested_doris_type->get_primitive_type();
     const auto mismatch = [&]() { return arrow_type_mismatch(path, arrow_type, doris_type); };
 
+    const auto extension_name =
+            metadata != nullptr ? metadata->Get("ARROW:extension:name").ValueOr("") : std::string();
+    const bool marked_uuid = extension_name == "arrow.uuid";
+    // The current UUID annotation also invalidates a cached STRING target with identical storage.
+    if (marked_uuid && primitive_type != TYPE_UUID) {
+        return mismatch();
+    }
+
     // The FE maps the Variant extension to the V2 carrier, not to its binary storage fields.
     if (primitive_type == TYPE_VARIANT) {
         return DataTypeVariantV2SerDe::is_native_arrow_type(arrow_type) ? Status::OK() : mismatch();
+    }
+
+    // A stale cached UUID target cannot turn same-width ordinary binary into a logical UUID.
+    // Match the FE contract for registered types and metadata-only extension fields alike.
+    if (primitive_type == TYPE_UUID) {
+        const bool canonical = arrow_type.Equals(arrow::extension::uuid());
+        return (canonical && (extension_name.empty() || marked_uuid)) ||
+                               (marked_uuid && arrow_type.Equals(arrow::fixed_size_binary(16)))
+                       ? Status::OK()
+                       : mismatch();
     }
 
     switch (arrow_type.id()) {
@@ -205,7 +228,8 @@ Status validate_arrow_type(const arrow::DataType& arrow_type, const DataTypePtr&
         }
         const auto& list = static_cast<const arrow::BaseListType&>(arrow_type);
         const auto& array = assert_cast<const DataTypeArray&>(*nested_doris_type);
-        return validate_arrow_type(*list.value_type(), array.get_nested_type(), path + ".element");
+        return validate_arrow_type(*list.value_type(), array.get_nested_type(), path + ".element",
+                                   list.value_field()->metadata().get());
     }
     case arrow::Type::STRUCT: {
         if (primitive_type != TYPE_STRUCT) {
@@ -225,9 +249,9 @@ Status validate_arrow_type(const arrow::DataType& arrow_type, const DataTypePtr&
                         "cached field '{}' at ordinal {}",
                         path, arrow_field->name(), doris_name, field_idx);
             }
-            RETURN_IF_ERROR(validate_arrow_type(*arrow_field->type(),
-                                                doris_struct.get_element(field_idx),
-                                                path + "." + doris_name));
+            RETURN_IF_ERROR(
+                    validate_arrow_type(*arrow_field->type(), doris_struct.get_element(field_idx),
+                                        path + "." + doris_name, arrow_field->metadata().get()));
         }
         return Status::OK();
     }
@@ -238,13 +262,25 @@ Status validate_arrow_type(const arrow::DataType& arrow_type, const DataTypePtr&
         const auto& arrow_map = static_cast<const arrow::MapType&>(arrow_type);
         const auto& doris_map = assert_cast<const DataTypeMap&>(*nested_doris_type);
         RETURN_IF_ERROR(validate_arrow_type(*arrow_map.key_type(), doris_map.get_key_type(),
-                                            path + ".key"));
+                                            path + ".key",
+                                            arrow_map.key_field()->metadata().get()));
         return validate_arrow_type(*arrow_map.item_type(), doris_map.get_value_type(),
-                                   path + ".value");
+                                   path + ".value", arrow_map.item_field()->metadata().get());
     }
     default:
         return mismatch();
     }
+}
+
+bool contains_arrow_uuid(const arrow::DataType& type, const arrow::KeyValueMetadata* metadata) {
+    if (type.Equals(arrow::extension::uuid()) ||
+        (metadata != nullptr &&
+         metadata->Get("ARROW:extension:name").ValueOr("") == "arrow.uuid")) {
+        return true;
+    }
+    return std::ranges::any_of(type.fields(), [](const auto& field) {
+        return contains_arrow_uuid(*field->type(), field->metadata().get());
+    });
 }
 
 // Drivers allocate the strings inside AdbcError, so every populated error has to be released.
@@ -766,9 +802,9 @@ Status AdbcFileReader::_materialize_record_batch(const arrow::RecordBatch& batch
             SCOPED_TIMER(_normalize_time);
             RETURN_IF_ERROR(normalize_arrow_array(batch.column(arrow_idx), arrow_pool, &array));
         }
-        RETURN_IF_ERROR(_materialize_arrow_column(column_name, array, batch.num_rows(),
-                                                  file_id_it->second, block_position_it->second,
-                                                  file_block));
+        RETURN_IF_ERROR(_materialize_arrow_column(*batch.schema()->field(arrow_idx), array,
+                                                  batch.num_rows(), file_id_it->second,
+                                                  block_position_it->second, file_block));
         materialized_columns[block_position_it->second.value()] = true;
     }
 
@@ -788,7 +824,7 @@ Status AdbcFileReader::_materialize_record_batch(const arrow::RecordBatch& batch
     return Status::OK();
 }
 
-Status AdbcFileReader::_materialize_arrow_column(const std::string& column_name,
+Status AdbcFileReader::_materialize_arrow_column(const arrow::Field& field,
                                                  const std::shared_ptr<arrow::Array>& array,
                                                  int64_t num_rows, LocalColumnId file_column_id,
                                                  const LocalIndex& block_position,
@@ -800,6 +836,7 @@ Status AdbcFileReader::_materialize_arrow_column(const std::string& column_name,
                                      block_position.value(), file_block->columns());
     }
     const auto& target_type = file_block->get_by_position(block_position.value()).type;
+    const auto& column_name = field.name();
 
     // The cached FE target remains authoritative when a source schema changes mid-cache-window;
     // otherwise SerDes without a null map can silently turn source nulls into default values.
@@ -826,7 +863,11 @@ Status AdbcFileReader::_materialize_arrow_column(const std::string& column_name,
     //
     // Only for a nullable target: substituting defaults into a NOT NULL column would turn a source
     // that wrongly sent nulls into silently wrong data, so that keeps failing in the serde.
-    if (array->null_count() == array->length() && target_type->is_nullable()) {
+    // UUID identity is declared by the current schema, even for an all-null batch. Preserve the
+    // generic inference fallback for other types; UUID identity on either schema must still match.
+    if (array->null_count() == array->length() && target_type->is_nullable() &&
+        !contains_uuid_type(target_type) &&
+        !contains_arrow_uuid(*array->type(), field.metadata().get())) {
         auto columns_guard = file_block->mutate_columns_scoped();
         auto& columns = columns_guard.mutable_columns();
         columns[block_position.value()]->insert_many_defaults(cast_set<size_t>(num_rows));
@@ -835,7 +876,8 @@ Status AdbcFileReader::_materialize_arrow_column(const std::string& column_name,
 
     // Validate the whole logical shape before acquiring mutable block columns. Struct SerDes map
     // children by ordinal, so a stale cache entry can otherwise produce plausible but wrong values.
-    RETURN_IF_ERROR(validate_arrow_type(*array->type(), target_type, column_name));
+    RETURN_IF_ERROR(
+            validate_arrow_type(*array->type(), target_type, column_name, field.metadata().get()));
 
     auto columns_guard = file_block->mutate_columns_scoped();
     auto& columns = columns_guard.mutable_columns();

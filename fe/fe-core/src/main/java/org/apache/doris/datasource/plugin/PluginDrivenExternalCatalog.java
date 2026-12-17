@@ -99,12 +99,14 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 
 /**
  * An {@link ExternalCatalog} backed by a Connector SPI plugin.
@@ -643,6 +645,20 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         return name;
     }
 
+    /** Resolve display names from the sibling providers without opening a remote catalog. */
+    public Map<String, String> getDelegatedCreateTableEngines() {
+        Map<String, String> props = getProperties();
+        Set<String> types = ConnectorFactory.findProvider(getType(), props)
+                .map(ConnectorProvider::delegatedCreateTableEngineNames)
+                .orElse(Collections.emptySet());
+        Map<String, String> names = new HashMap<>();
+        for (String type : types) {
+            ConnectorFactory.findProvider(type, props)
+                    .ifPresent(provider -> names.put(type, provider.displayEngineName()));
+        }
+        return names;
+    }
+
     /** Returns the underlying SPI connector. Ensures the catalog is initialized first. */
     public Connector getConnector() {
         makeSureInitialized();
@@ -682,7 +698,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     public void validateCreateTableEngine(String engineName) throws AnalysisException {
         boolean accepted = ConnectorFactory.findProvider(getType(), getProperties())
-                .map(provider -> provider.acceptedCreateTableEngineNames().contains(engineName))
+                .map(provider -> provider.acceptedCreateTableEngineNames().contains(engineName)
+                        || provider.delegatedCreateTableEngineNames().contains(engineName))
                 .orElse(false);
         if (!accepted) {
             throw new AnalysisException(CatalogIf.engineMismatchError(engineName, getName()));

@@ -88,6 +88,7 @@ Status WalFileReader::read_block(PBlock& block) {
         LOG(WARNING) << "ignore incomplete wal tail, path=" << _file_name
                      << ", file_size=" << file_size << ", read_offset=" << _offset
                      << ", expected_length_bytes=" << WalWriter::LENGTH_SIZE;
+        _offset = file_size;
         return Status::EndOfFile("end of wal file");
     }
     size_t bytes_read = 0;
@@ -104,6 +105,7 @@ Status WalFileReader::read_block(PBlock& block) {
         LOG(WARNING) << "ignore incomplete wal tail, path=" << _file_name
                      << ", file_size=" << file_size << ", read_offset=" << _offset
                      << ", block_bytes=" << block_len << ", available_bytes=" << remaining_bytes;
+        _offset = file_size;
         return Status::EndOfFile("end of wal file");
     }
     // read block
@@ -114,6 +116,7 @@ Status WalFileReader::read_block(PBlock& block) {
         LOG(WARNING) << "ignore incomplete wal tail, path=" << _file_name
                      << ", file_size=" << file_size << ", read_offset=" << _offset
                      << ", block_bytes=" << block_len << ", read_block_bytes=" << bytes_read;
+        _offset = file_size;
         return Status::EndOfFile("end of wal file");
     }
     RETURN_IF_ERROR(_deserialize(block, block_buf, block_len, bytes_read));

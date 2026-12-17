@@ -108,8 +108,6 @@ public:
 
     ~QueryContext();
 
-    void init_query_task_controller();
-
     ExecEnv* exec_env() const { return _exec_env; }
 
     bool is_timeout(timespec now) const {
