@@ -535,31 +535,32 @@ TEST_F(RowIdFetchSchedulingTest, LocalFetchProgressesWhileRemoteWorkerIsBusy) {
     CountDownLatch started(1);
     CountDownLatch release(1);
     CountDownLatch fetched(1);
-    auto ctl = std::make_shared<CgroupV2CpuCtl>(1);
-    ThreadPoolSimplifiedScanScheduler local("rowid_local", ctl);
-    ThreadPoolSimplifiedScanScheduler remote("rowid_remote", ctl);
-    ASSERT_TRUE(local.start(1, 1, 4, 1).ok());
-    Defer stop_local([&] { local.stop(); });
-    ASSERT_TRUE(remote.start(1, 1, 4, 1).ok());
+    std::shared_ptr<CgroupCpuCtl> ctl = std::make_shared<CgroupV2CpuCtl>(1);
+    auto local = std::make_unique<ThreadPoolSimplifiedScanScheduler>("rowid_local", ctl);
+    auto remote = std::make_unique<ThreadPoolSimplifiedScanScheduler>("rowid_remote", ctl);
+    ASSERT_TRUE(local->start(1, 1, 4, 1).ok());
+    Defer stop_local([&] { local->stop(); });
+    ASSERT_TRUE(remote->start(1, 1, 4, 1).ok());
     Defer stop_remote([&] {
         release.count_down();
-        remote.stop();
+        remote->stop();
     });
     auto hold_worker = [&] {
         started.count_down();
         EXPECT_TRUE(release.wait_for(std::chrono::seconds(30)));
         return true;
     };
-    ASSERT_TRUE(remote.submit_scan_task({hold_worker, nullptr, nullptr}, "file-scan").ok());
+    ASSERT_TRUE(remote->submit_scan_task({hold_worker, nullptr, nullptr}, "file-scan").ok());
     ASSERT_TRUE(started.wait_for(std::chrono::seconds(10)));
 
-    auto* scheduler = RowIdStorageReader::select_scan_scheduler(_request, &local, &remote);
+    auto* scheduler =
+            RowIdStorageReader::select_scan_scheduler(_request, local.get(), remote.get());
     auto fetch = [&] {
         fetched.count_down();
         return true;
     };
     ASSERT_TRUE(scheduler->submit_scan_task({fetch, nullptr, nullptr}, "fetch").ok());
-    EXPECT_EQ(0, remote.get_queue_size());
+    EXPECT_EQ(0, remote->get_queue_size());
     EXPECT_TRUE(fetched.wait_for(std::chrono::seconds(5)));
 }
 
