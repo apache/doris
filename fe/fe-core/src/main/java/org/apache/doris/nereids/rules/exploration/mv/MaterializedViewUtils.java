@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -707,12 +708,27 @@ public class MaterializedViewUtils {
 
     /** A materialized row cannot track changes to a query-only analyzer. */
     public static void checkAnalyzerOptions(StatementContext statementContext) {
-        checkAnalyzerOptions(statementContext, ExpressionUtils::foldConstantArgument);
+        rejectAnalyzerOptions(containsAnalyzerOptions(statementContext));
     }
 
-    /** Sync views stop before normal SEARCH binding, so they supply a stricter constant check. */
-    public static void checkAnalyzerOptions(StatementContext statementContext, Function<Expression, Expression> fold) {
-        if (containsAnalyzerOptions(statementContext, fold)) {
+    /** Sync views stop before SEARCH binding. Validate the whole argument, not each branch. */
+    public static void checkSyncAnalyzerOptions(StatementContext statementContext,
+            Function<Expression, Expression> fold) {
+        rejectAnalyzerOptions(statementContext.hasSearchAnalyzerOptions());
+        for (Expression options : statementContext.getSearchOptionExpressions()) {
+            Expression value = fold.apply(options);
+            if (!(value instanceof Literal)) {
+                throw new AnalysisException("SEARCH options must be a constant JSON string");
+            }
+            // A dead branch need not be constant, but it still cannot opt into a query analyzer.
+            rejectAnalyzerOptions(hasAnalyzerOptions(value) || ExpressionUtils.getCaseWhenLikeBranchResults(options)
+                    .map(branches -> branches.stream().anyMatch(branch -> hasAnalyzerOptions(branch, fold)))
+                    .orElse(false));
+        }
+    }
+
+    private static void rejectAnalyzerOptions(boolean hasOptions) {
+        if (hasOptions) {
             throw new AnalysisException("MATCH and SEARCH analyzer options are not supported "
                     + "in materialized view definitions");
         }
@@ -720,29 +736,18 @@ public class MaterializedViewUtils {
 
     /** Check bound predicates and original SEARCH arguments, including filters pruned before slot binding. */
     public static boolean containsAnalyzerOptions(StatementContext statementContext) {
-        return containsAnalyzerOptions(statementContext, ExpressionUtils::foldConstantArgument);
-    }
-
-    private static boolean containsAnalyzerOptions(StatementContext statementContext,
-            Function<Expression, Expression> fold) {
-        if (statementContext.hasSearchAnalyzerOptions()) {
-            return true;
-        }
-        for (Expression options : statementContext.getSearchOptionExpressions()) {
-            if (hasAnalyzerOptions(options, fold)) {
-                return true;
-            }
-        }
-        return false;
+        return statementContext.hasSearchAnalyzerOptions() || statementContext.getSearchOptionExpressions().stream()
+                .anyMatch(options -> hasAnalyzerOptions(options, ExpressionUtils::foldConstantArgument));
     }
 
     private static boolean hasAnalyzerOptions(Expression options, Function<Expression, Expression> fold) {
         // An IF or CASE may choose a different branch when the materialized view is refreshed.
-        Optional<List<Expression>> branches = ExpressionUtils.getCaseWhenLikeBranchResults(options);
-        if (branches.isPresent()) {
-            return branches.get().stream().anyMatch(branch -> hasAnalyzerOptions(branch, fold));
-        }
-        Expression value = fold.apply(options);
+        return ExpressionUtils.getCaseWhenLikeBranchResults(options)
+                .map(branches -> branches.stream().anyMatch(branch -> hasAnalyzerOptions(branch, fold)))
+                .orElseGet(() -> hasAnalyzerOptions(fold.apply(options)));
+    }
+
+    private static boolean hasAnalyzerOptions(Expression value) {
         if (!(value instanceof StringLikeLiteral)) {
             return false;
         }

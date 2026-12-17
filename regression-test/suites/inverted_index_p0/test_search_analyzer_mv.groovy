@@ -79,5 +79,34 @@ suite("test_search_analyzer_mv", "p0") {
     }
     order_qt_mixed_match mixedMatch
     order_qt_mixed_search mixedSearch
+    def dropAlias = "DROP FUNCTION IF EXISTS mv_analyzer_search(STRING)"
+    sql dropAlias
+    try {
+        sql """CREATE ALIAS FUNCTION mv_analyzer_search(STRING)
+               WITH PARAMETER(opts) AS SEARCH('body:app', opts)"""
+        test {
+            sql """CREATE MATERIALIZED VIEW mv_analyzer_sync AS
+                   SELECT id AS doc_id FROM mv_analyzer_docs WHERE mv_analyzer_search(${options})"""
+            exception error
+        }
+        test {
+            sql """CREATE MATERIALIZED VIEW mv_analyzer_sync AS
+                   SELECT id AS doc_id FROM mv_analyzer_docs
+                   WHERE SEARCH('body:app', IF(id = 1, '{}', '{"mode":"standard"}'))"""
+            exception "SEARCH options must be a constant JSON string"
+        }
+        // With data, slot binding sees the options after the equal branches fold away.
+        def viaAlias = "SELECT id FROM mv_analyzer_docs WHERE mv_analyzer_search"
+        def foldedOptions = "CONCAT(IF(id = 1, ${options}, ${options}), '')"
+        mv_rewrite_success("${legacy} UNION ALL ${viaAlias}('{}')", "mv_analyzer_legacy")
+        explain {
+            sql("memo plan ${legacy} UNION ALL ${viaAlias}(${foldedOptions})")
+            notContains(".mv_analyzer_legacy")
+        }
+        assertEquals([[1], [3]], sql("${viaAlias}(${foldedOptions}) ORDER BY id"))
+    } finally {
+        sql dropAlias
+    }
+
     mv_rewrite_success(legacy, "mv_analyzer_legacy")
 }
