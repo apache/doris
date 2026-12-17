@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.stats;
 
 import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -30,6 +31,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
@@ -326,6 +328,36 @@ public class StatsCalculatorTest {
             Assertions.assertEquals(4, new StatsCalculator(null).computeFilter(filter, selected).getRowCount());
             Assertions.assertEquals(1, selected.findColumnStatistics(fixture.slot).ndv);
             Assertions.assertEquals(0, selected.findColumnStatistics(fixture.slot).numNulls);
+        }
+    }
+
+    @Test
+    public void testProvenPartitionFilterUsesCopiedSlotOnMvIndex() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, ColumnStatistic.UNKNOWN, null)) {
+            ConnectContext context = ConnectContext.get();
+            context.setStatementContext(new StatementContext(null, null));
+            IntegerLiteral value = new IntegerLiteral(2);
+            fixture.prove(new EqualTo(fixture.slot, value));
+
+            // Only the MV column's defining SlotRef links its new name and ExprId to the partition key.
+            OlapTable table = fixture.scan.getTable();
+            long mvIndexId = 20L;
+            Column mvColumn = new Column("mv_val", PrimitiveType.INT);
+            mvColumn.setDefineExpr(new SlotRef(null, fixture.slot.getName()));
+            SlotReference mvSlot = SlotReference.fromColumn(
+                    new ExprId(2), table, mvColumn, fixture.slot.getQualifier());
+            fixture.scan = fixture.scan.withMaterializedIndexSelected(mvIndexId)
+                    .withCachedOutput(ImmutableList.of(mvSlot));
+            Mockito.when(table.getRowCountForIndex(mvIndexId, true)).thenReturn(9L);
+            Mockito.when(table.getRowCountForPartitionIndex(1L, mvIndexId, true)).thenReturn(3L);
+            StatisticsCache.OlapTableStatistics mvStats = Env.getCurrentEnv().getStatisticsCache()
+                    .getOlapTableStats(fixture.scan);
+            Mockito.when(mvStats.getColumnStatistics(mvSlot.getName(), context)).thenReturn(ColumnStatistic.UNKNOWN);
+
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(new EqualTo(mvSlot, value)), fixture.scan);
+            Statistics selected = fixture.computeOlapScan();
+            Assertions.assertEquals(3, selected.getRowCount());
+            Assertions.assertEquals(3, new StatsCalculator(null).computeFilter(filter, selected).getRowCount());
         }
     }
 
