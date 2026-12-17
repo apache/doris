@@ -50,7 +50,9 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.RangeInferable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MonthsAdd;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Year;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsSub;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -59,6 +61,7 @@ import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateV2Type;
@@ -609,6 +612,48 @@ public class PartitionPrunerTest extends TestWithFeService {
             // A NOT NULL column has no NULL rows to keep.
             Assertions.assertTrue(isPrunedOut(new IsNull(notNullSlot), notNullSlot, item), upper);
         }
+    }
+
+    /**
+     * A function over the nullable slot of the MIN_VALUE partition is NULL on the NULL rows, so a one-value
+     * inferred range, e.g. YEAR(d) in [0, 0] for [MIN_VALUE, '0000-01-02'), must not replace it with a literal.
+     */
+    @Test
+    public void testNullableFunctionWithSingletonRangeKeepsMinValueDatePartition()
+            throws AnalysisException, InvocationTargetException, IllegalAccessException {
+        Column column = new Column("d", Type.DATEV2, false, null, true, null, "");
+        SlotReference nullableSlot = new SlotReference("d", DateV2Type.INSTANCE, true);
+        SlotReference notNullSlot = new SlotReference("d", DateV2Type.INSTANCE, false);
+        SmallIntLiteral minusOne = new SmallIntLiteral((short) -1);
+        // a one-day, a one-week and a one-month range: YEAR(d) is 0 on every non-NULL value of each
+        for (String upper : new String[] {"0000-01-02", "0000-01-08", "0000-02-01"}) {
+            PartitionKey lowerKey = PartitionKey.createPartitionKey(
+                    ImmutableList.of(new PartitionValue("0000-01-01")), ImmutableList.of(column));
+            PartitionKey upperKey = PartitionKey.createPartitionKey(
+                    ImmutableList.of(new PartitionValue(upper)), ImmutableList.of(column));
+            Assertions.assertTrue(lowerKey.isMinValue());
+            RangePartitionItem item = new RangePartitionItem(Range.closedOpen(lowerKey, upperKey));
+
+            Year year = new Year(nullableSlot);
+            Assertions.assertFalse(isPrunedOut(
+                    new EqualTo(new Coalesce(year, minusOne), minusOne), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(new IsNull(year), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(new Not(new IsNull(year)), nullableSlot, item), upper);
+            // the inferred range still prunes a predicate that no row of the partition can satisfy
+            Assertions.assertFalse(isPrunedOut(
+                    new EqualTo(year, new SmallIntLiteral((short) 0)), nullableSlot, item), upper);
+            Assertions.assertTrue(isPrunedOut(
+                    new EqualTo(year, new SmallIntLiteral((short) 2024)), nullableSlot, item), upper);
+        }
+
+        // A NOT NULL column has no NULL rows: its one-day range expands to '0000-01-01' and YEAR folds to 0.
+        PartitionKey lowerKey = PartitionKey.createPartitionKey(
+                ImmutableList.of(new PartitionValue("0000-01-01")), ImmutableList.of(column));
+        PartitionKey upperKey = PartitionKey.createPartitionKey(
+                ImmutableList.of(new PartitionValue("0000-01-02")), ImmutableList.of(column));
+        RangePartitionItem item = new RangePartitionItem(Range.closedOpen(lowerKey, upperKey));
+        Assertions.assertTrue(isPrunedOut(
+                new EqualTo(new Coalesce(new Year(notNullSlot), minusOne), minusOne), notNullSlot, item));
     }
 
     private boolean isPrunedOut(Expression predicate, Slot slot, RangePartitionItem item)

@@ -1068,7 +1068,10 @@ public class OneRangePartitionEvaluator<K>
         ColumnRange newRange = inferredRange.get();
         context.rangeMap.put((Expression) func, newRange);
         Map<Expression, ColumnRange> newRanges = ImmutableMap.of((Expression) func, newRange);
-        if (newRange.isSingleton()) {
+        // The inferred range covers the non-NULL inputs only. A nullable function is also NULL on the NULL rows
+        // of its partition, e.g. YEAR(d) is in [0, 0] for [MIN_VALUE, '0000-01-02') and NULL for d = NULL, so
+        // only a function that cannot be NULL here is the one value of its range.
+        if (newRange.isSingleton() && !withNullable.nullable()) {
             return new EvaluateRangeResult(newRange.getLowerBound().getValue(), newRanges, result.childrenResult);
         }
         return new EvaluateRangeResult((Expression) func, newRanges, result.childrenResult);
