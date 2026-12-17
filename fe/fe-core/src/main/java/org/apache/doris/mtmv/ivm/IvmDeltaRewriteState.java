@@ -345,6 +345,28 @@ class IvmDeltaRewriteState {
         return false;
     }
 
+    /**
+     * Returns true when a SNAPSHOT stream scan actually has pending delta partitions that require
+     * historical version reconstruction; an unchanged snapshot scan lowers to a plain OlapScan.
+     */
+    boolean requiresSnapshotRebuild(LogicalOlapTableStreamScan scan) {
+        if (!scan.isSnapshot()) {
+            return false;
+        }
+        if (includeExhaustedStreams) {
+            return true;
+        }
+        OlapTable baseTable = scan.getTable().getBaseTable();
+        OlapTableStream stream = baseTable == null ? null : streams.get(baseTable);
+        if (stream == null) {
+            return false;
+        }
+        List<Long> partitionIds = scan.getSelectedPartitionIds();
+        if (partitionIds.isEmpty()) {
+            partitionIds = new ArrayList<>(baseTable.getPartitionIds());
+        }
+        return hasPendingData(stream, partitionIds);
+    }
     boolean preferPostSnapshotOnRight(Plan left, Plan right) {
         long leftRows = estimatePreSnapshotRebuildRows(left);
         // If left has no pending rebuildable rows (e.g. right-only delta/append), there is no

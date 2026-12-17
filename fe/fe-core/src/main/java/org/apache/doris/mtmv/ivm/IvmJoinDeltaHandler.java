@@ -583,7 +583,7 @@ class IvmJoinDeltaHandler {
         }
         if (hasUniqueNullSideKeys(deltaContext, equiJoinKeys)) {
             events.add(buildUniqueKeyRepairEvent(deltaContext, equiJoinKeys));
-        } else if (shouldShareViaCte(deltaContext.deltaSideResult().plan)) {
+        } else if (shouldShareViaCte(deltaContext.deltaSideResult().plan, deltaContext.rewriteState)) {
             // Compute the delta-key aggregate once and share it between the pre- and post-snapshot
             // repair branches via an explicit CTE when the delta subtree is non-trivial.
             NullSideDeltaKeyPlan sharedDeltaKeys = buildNullSideDeltaKeyPlan(deltaContext, equiJoinKeys);
@@ -975,6 +975,22 @@ class IvmJoinDeltaHandler {
     }
 
     /**
+     * Only materialize a shared outer-join subtree as an explicit CTE when it contains non-trivial
+     * computation (joins, aggregates, unions, repeats, or historical snapshot rebuilds with pending
+     * delta partitions). Plain single-table scans — including unchanged SNAPSHOT stream scans that
+     * lower to a single base OlapScan — stay inline so branch-specific runtime filters and
+     * broadcast probes can still push directly into the scan for sparse deltas.
+     */
+    private static boolean shouldShareViaCte(Plan plan, IvmDeltaRewriteState rewriteState) {
+        return plan.anyMatch(node -> node instanceof LogicalJoin
+                || node instanceof LogicalAggregate
+                || node instanceof LogicalUnion
+                || node instanceof LogicalRepeat
+                || (node instanceof LogicalOlapTableStreamScan
+                        && rewriteState.requiresSnapshotRebuild((LogicalOlapTableStreamScan) node)));
+    }
+
+    /**
      * Context for null-side delta rewrites.
      *
      * <p>For FULL OUTER JOIN both physical sides can be filled as NULL globally, so this class avoids retained/null
@@ -982,21 +998,6 @@ class IvmJoinDeltaHandler {
      *
      * <p>All methods in this class translate between physical left/right plan children and these rewrite-local roles.
      */
-    /**
-     * Only materialize a shared outer-join subtree as an explicit CTE when it contains non-trivial
-     * computation (joins, aggregates, unions, repeats, or historical snapshot rebuilds). Plain
-     * single-table scans stay inline so branch-specific runtime filters and broadcast probes can
-     * still push directly into the scan for sparse deltas.
-     */
-    private static boolean shouldShareViaCte(Plan plan) {
-        return plan.anyMatch(node -> node instanceof LogicalJoin
-                || node instanceof LogicalAggregate
-                || node instanceof LogicalUnion
-                || node instanceof LogicalRepeat
-                || (node instanceof LogicalOlapTableStreamScan
-                        && ((LogicalOlapTableStreamScan) node).isSnapshot()));
-    }
-
     private static class NullSideDeltaContext {
         private final LogicalJoin<? extends Plan, ? extends Plan> join;
         private final boolean isDeltaOnLeft;
@@ -1041,13 +1042,14 @@ class IvmJoinDeltaHandler {
         }
 
         /**
-         * For FULL OUTER JOIN with delta on the left, the detail branch is a LEFT_OUTER_JOIN whose
-         * probe side (delta) stalls until the right snapshot finishes building its hash table. Keep
-         * the detail delta inline so an unblocked repair-key aggregate consumer on a shared CTE
-         * cannot back up wide delta blocks in MultiCastDataStreamer behind the right build.
+         * For FULL OUTER JOIN, the detail branch is a LEFT_OUTER_JOIN (delta on left) or a
+         * RIGHT_OUTER_JOIN (delta on right, which ConvertRightJoinToLeftJoin can commute to a
+         * LEFT_OUTER_JOIN probe). In either orientation the detail delta can stall behind the
+         * opposite snapshot's hash build, so keep the detail delta inline to prevent an unblocked
+         * repair-key aggregate consumer from backing up wide delta blocks in MultiCastDataStreamer.
          */
         private boolean shouldKeepDetailDeltaInline() {
-            return join.getJoinType().isFullOuterJoin() && isDeltaOnLeft;
+            return join.getJoinType().isFullOuterJoin();
         }
 
         private Pair<Plan, Map<Slot, Slot>> freshDeltaPlan(String alias) {
@@ -1063,7 +1065,7 @@ class IvmJoinDeltaHandler {
         }
 
         private Pair<Plan, Map<Slot, Slot>> consumeDeltaPlan(String cteName) {
-            if (!shouldShareViaCte(deltaSideResult.plan)) {
+            if (!shouldShareViaCte(deltaSideResult.plan, rewriteState)) {
                 return freshDeltaPlan(cteName);
             }
             if (sharedDeltaProducer == null) {
@@ -1086,7 +1088,7 @@ class IvmJoinDeltaHandler {
 
         private Pair<Plan, Map<Slot, Slot>> consumeRetainedSnapshot(String cteName) {
             SideInput retained = nonDeltaSideInput();
-            if (!shouldShareViaCte(retained.plan)) {
+            if (!shouldShareViaCte(retained.plan, rewriteState)) {
                 return freshRetainedSnapshot();
             }
             if (sharedRetainedProducer == null) {
