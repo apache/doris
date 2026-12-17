@@ -171,24 +171,40 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
 
     // The hash method is chosen only after EOS. Avoid budgeting one group per
     // row for a compact fixed-width key (e.g. 100M rows in a few thousand regions).
+    size_t eligible_rows = rows;
     size_t max_groups = rows;
     bool dense = false;
     if (key) {
         PrimaryKeyBoundsVariant local_bounds;
         auto& bounds = cached_bounds ? *cached_bounds : local_bounds;
-        if (const auto range =
+        if (const auto stats =
                     update_primary_key_bounds_for_type(key_type, *key, first_row, bounds)) {
-            if (*range < rows) {
-                // Include the NULL group and allow one new key per pending row.
-                max_groups = std::min(rows, rows - block.rows() + *range + 1);
+            const bool keep_null_key =
+                    _is_null_safe_eq_join.size() == 1 && _is_null_safe_eq_join.front();
+            // Recovered partitions have no remaining unread build file; EOS build blocks may
+            // still receive one final batch of up to (rows - block.rows()) rows.
+            const size_t pending_rows =
+                    key_ids.empty() || rows <= block.rows() ? 0 : rows - block.rows();
+            const size_t observed_rows = block.rows() - first_row;
+            if (!keep_null_key && stats->non_null_rows < observed_rows) {
+                // Ordinary equality skips NULL build keys before inserting group entries or
+                // search arrays (e.g. 4M NULL keys in a recovered partition need only bucket
+                // scratch). Keep bucket_rows = rows while sizing entries/search for eligible rows.
+                eligible_rows = std::min(rows, stats->non_null_rows + pending_rows);
+                max_groups = eligible_rows;
+            }
+            if (stats->range < rows) {
+                const size_t null_group = keep_null_key ? 1 : 0;
+                max_groups = std::min(eligible_rows, pending_rows + stats->range + null_group);
                 // An all-NULL prefix (range == 0) does not qualify for direct mapping.
-                dense = *range > 0 && use_dense_asof_grouping(block.rows(), *range + 1);
+                dense = stats->range > 0 && use_dense_asof_grouping(block.rows(), stats->range + 1);
             }
         }
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
-    return type == TYPE_DATEV2 ? estimate_asof_index_bytes<uint32_t>(rows, max_groups, dense)
-                               : estimate_asof_index_bytes<uint64_t>(rows, max_groups, dense);
+    return type == TYPE_DATEV2
+                   ? estimate_asof_index_bytes<uint32_t>(eligible_rows, max_groups, dense, rows)
+                   : estimate_asof_index_bytes<uint64_t>(eligible_rows, max_groups, dense, rows);
 }
 
 size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) {
