@@ -19,8 +19,11 @@
 
 #include <crc32c/crc32c.h>
 #include <faiss/IndexIVF.h>
+#include <faiss/invlists/PreadInvertedLists.h>
 #include <gen_cpp/snii.pb.h>
 
+#include <cstring>
+#include <roaring/roaring.hh>
 #include <string>
 
 #include "common/cast_set.h"
@@ -39,33 +42,63 @@ size_t ivf_map_width(size_t nlist) {
 
 } // namespace
 
-Status IvfRowIdMap::write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t rows) {
-    const size_t width = ivf_map_width(ivf.nlist);
-    std::vector<uint8_t> data(rows * width);
+Status IvfRowIdMap::build(const faiss::IndexIVF& ivf, size_t rows, roaring::Roaring* indexed_rows) {
+    _width = ivf_map_width(ivf.nlist);
+    _data.assign(rows * _width, 0);
+    const auto* lists = ivf.invlists;
+    const auto* pread = dynamic_cast<const faiss::PreadInvertedLists*>(lists);
     for (size_t list = 0; list < ivf.nlist; ++list) {
-        const size_t size = ivf.invlists->list_size(list);
-        faiss::InvertedLists::ScopedIds ids(ivf.invlists, list);
-        for (size_t i = 0; i < size; ++i) {
-            const size_t row = cast_set<size_t>(ids[i]);
-            if (row >= rows) {
-                return Status::Corruption("IVF label {} exceeds segment size {}", row, rows);
+        const size_t size = lists->list_size(list);
+        if (size == 0) {
+            continue;
+        }
+        auto encode = [&](faiss::idx_t id) -> Status {
+            if (id < 0 || cast_set<size_t>(id) >= rows) {
+                return Status::Corruption("IVF label {} exceeds segment size {}", id, rows);
             }
-            uint8_t* dst = data.data() + row * width;
-            if (width == 1) {
+            if (indexed_rows) {
+                indexed_rows->add(cast_set<uint32_t>(id));
+            }
+            uint8_t* dst = _data.data() + cast_set<size_t>(id) * _width;
+            if (_width == 1) {
                 *dst = cast_set<uint8_t>(list + 1);
-            } else if (width == 2) {
+            } else if (_width == 2) {
                 encode_fixed16_le(dst, cast_set<uint16_t>(list + 1));
             } else {
                 encode_fixed32_le(dst, cast_set<uint32_t>(list + 1));
             }
+            return Status::OK();
+        };
+        if (pread) {
+            // Legacy disk segments: borrow only the IDs. The bytes may be unaligned.
+            const auto& meta = pread->lists[list];
+            auto ref = pread->reader().borrow(meta.offset + meta.capacity * lists->code_size,
+                                              size * sizeof(faiss::idx_t));
+            for (size_t i = 0; i < size; ++i) {
+                faiss::idx_t id;
+                std::memcpy(&id, ref->data() + i * sizeof(id), sizeof(id));
+                RETURN_IF_ERROR(encode(id));
+            }
+        } else {
+            faiss::InvertedLists::ScopedIds ids(lists, list);
+            for (size_t i = 0; i < size; ++i) {
+                RETURN_IF_ERROR(encode(ids[i]));
+            }
         }
     }
+    return Status::OK();
+}
+
+Status IvfRowIdMap::write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t rows) {
+    IvfRowIdMap map;
+    RETURN_IF_ERROR(map.build(ivf, rows));
+    const auto& data = map._data;
     snii::IvfRowIdMapHeaderPB header;
     header.set_magic(kIvfMapMagic);
     header.set_version(kIvfMapVersion);
     header.set_num_rows(cast_set<uint32_t>(rows));
     header.set_nlist(cast_set<uint32_t>(ivf.nlist));
-    header.set_bytes_per_entry(cast_set<uint32_t>(width));
+    header.set_bytes_per_entry(cast_set<uint32_t>(map._width));
     header.set_payload_crc32c(::crc32c::Crc32c(data.data(), data.size()));
     std::string serialized_header;
     put_fixed32_le(&serialized_header, cast_set<uint32_t>(header.ByteSizeLong()));
@@ -79,7 +112,7 @@ Status IvfRowIdMap::write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t
 }
 
 Status IvfRowIdMap::load(AnnIndexInput& input, size_t rows, size_t nlist,
-                         const io::IOContext* io_ctx) {
+                         const io::IOContext* io_ctx, roaring::Roaring* indexed_rows) {
     uint8_t length[sizeof(uint32_t)];
     RETURN_IF_ERROR(input.read_at(0, length, sizeof(length), io_ctx));
     const size_t header_size = decode_fixed32_le(length);
@@ -110,6 +143,14 @@ Status IvfRowIdMap::load(AnnIndexInput& input, size_t rows, size_t nlist,
     if (!header.has_payload_crc32c() ||
         ::crc32c::Crc32c(_data.data(), _data.size()) != header.payload_crc32c()) {
         return Status::Corruption("Invalid ann.ivfmap checksum");
+    }
+    if (indexed_rows) {
+        for (size_t row = 0; row < rows; ++row) {
+            const auto id = cast_set<uint32_t>(row);
+            if (entry(id) != 0) {
+                indexed_rows->add(id);
+            }
+        }
     }
     return Status::OK();
 }

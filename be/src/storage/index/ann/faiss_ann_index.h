@@ -323,14 +323,14 @@ public:
     }
 
 private:
-    void _reset_indexed_rows();
-    Status _init_indexed_rows(size_t rows_of_segment, const io::IOContext* io_ctx);
+    void _reset_row_metadata();
+    // Cache the full segment, independent of the query filter.
+    Status _init_row_metadata(size_t rows_of_segment, const io::IOContext* io_ctx);
     Status _search_by_list(const float* query, int k, const IndexSearchParameters& params,
                            float* distances, faiss::idx_t* labels);
 
-    // First use publishes either a validated IVF map or a bitmap of indexed row IDs.
-    // Keep the input until the map loads successfully so a failed read can be retried.
-    mutable std::mutex _indexed_rows_mutex;
+    // Publish the optional IVF map and the sparse segment's indexed rows together.
+    std::mutex _row_metadata_mutex;
     std::unique_ptr<AnnIndexInput> _ivf_map_input;
     std::unique_ptr<const IvfRowIdMap> _ivf_map;
     std::unique_ptr<roaring::Roaring> _indexed_rows;

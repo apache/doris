@@ -1226,8 +1226,8 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         _opts.stats->ann_topn_fallback_small_candidate_rows += pre_size;
         return Status::OK();
     };
-    // The mapping is optional on old segments. Check the metadata first so other
-    // index kinds retain the cheap fallback without loading an ANN index.
+    // Only in-memory IVF can preassign lists. Other index kinds can fall back
+    // without loading the ANN index.
     if (small && (pre_size == rows_of_segment || !ann_index_reader->may_search_by_list())) {
         return fallback_small();
     }

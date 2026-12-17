@@ -27,6 +27,10 @@ namespace faiss {
 struct IndexIVF;
 }
 
+namespace roaring {
+class Roaring;
+}
+
 namespace doris::segment_v2 {
 
 // An optional logical file inside the segment index. Unlike faiss::DirectMap, it needs no
@@ -35,7 +39,11 @@ class IvfRowIdMap {
 public:
     static Status write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t rows);
 
-    Status load(AnnIndexInput& input, size_t rows, size_t nlist, const io::IOContext* io_ctx);
+    // The writer and legacy readers use the same encoding of physical row IDs.
+    // For sparse segments, both paths also collect the indexed physical row IDs.
+    Status build(const faiss::IndexIVF& ivf, size_t rows, roaring::Roaring* indexed_rows = nullptr);
+    Status load(AnnIndexInput& input, size_t rows, size_t nlist, const io::IOContext* io_ctx,
+                roaring::Roaring* indexed_rows = nullptr);
 
     // One-based, with zero for an unindexed row. [[], v, []] with v in list 0 is [0, 1, 0].
     uint32_t entry(uint32_t row) const;
