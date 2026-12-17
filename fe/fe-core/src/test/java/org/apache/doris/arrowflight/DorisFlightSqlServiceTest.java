@@ -20,22 +20,33 @@ package org.apache.doris.arrowflight;
 import org.apache.doris.common.Config;
 
 import com.google.common.io.CountingInputStream;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.ByteString;
+import io.grpc.BinaryLog;
 import io.grpc.KnownLength;
 import io.grpc.MethodDescriptor;
+import io.grpc.ServerBuilder;
 import io.grpc.ServerMethodDefinition;
+import org.apache.arrow.flight.FlightGrpcUtils;
 import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStatusCode;
+import org.apache.arrow.flight.NoOpFlightProducer;
+import org.apache.arrow.flight.auth.ServerAuthHandler;
 import org.apache.arrow.flight.impl.Flight.FlightData;
+import org.apache.arrow.flight.impl.FlightServiceGrpc;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.ipc.message.IpcOption;
+import org.apache.arrow.vector.ipc.message.MessageSerializer;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.zip.GZIPInputStream;
@@ -51,12 +62,16 @@ public class DorisFlightSqlServiceTest {
         }
     }
 
-    // FlightBindingService is package-private. Use its actual request decoder, including its allocator.
-    private static MethodDescriptor<?, ?> doPut(BufferAllocator allocator) throws ReflectiveOperationException {
-        Method method = Class.forName("org.apache.arrow.flight.FlightBindingService")
-                .getDeclaredMethod("getDoPutDescriptor", BufferAllocator.class);
-        method.setAccessible(true);
-        return (MethodDescriptor<?, ?>) method.invoke(null, allocator);
+    // Apply the production gRPC registration to Arrow's real request decoder.
+    private static MethodDescriptor<?, ?> uploadMethod(BufferAllocator allocator, String name) {
+        ServerBuilder<?> builder = Mockito.mock(ServerBuilder.class);
+        DorisFlightSqlService.configureGrpc(builder);
+        ArgumentCaptor<BinaryLog> hook = ArgumentCaptor.forClass(BinaryLog.class);
+        Mockito.verify(builder).setBinaryLog(hook.capture());
+        ServerMethodDefinition<?, ?> method = FlightGrpcUtils.createFlightService(allocator,
+                new NoOpFlightProducer(), ServerAuthHandler.NO_OP, MoreExecutors.newDirectExecutorService())
+                .bindService().getMethod(MethodDescriptor.generateFullMethodName(FlightServiceGrpc.SERVICE_NAME, name));
+        return hook.getValue().wrapMethodDefinition(method).getMethodDescriptor();
     }
 
     private static byte[] upload(int bodyBytes) {
@@ -74,7 +89,7 @@ public class DorisFlightSqlServiceTest {
     public void rejectedUploadReleasesPreviouslyDecodedMetadata() throws Exception {
         byte[] frame = upload(BUFFER_LIMIT + 1);
         try (BufferAllocator allocator = DorisFlightSqlService.inboundAllocator()) {
-            MethodDescriptor<?, ?> descriptor = doPut(allocator);
+            MethodDescriptor<?, ?> descriptor = uploadMethod(allocator, "DoPut");
             long baseline = allocator.getAllocatedMemory();
             for (int i = 0; i < 2; ++i) {
                 assertRejected(descriptor, new UncompressedMessage(frame));
@@ -92,22 +107,34 @@ public class DorisFlightSqlServiceTest {
     }
 
     @Test
+    public void compressedSchemaIsNotAnArrowDataBuffer() throws Exception {
+        Schema schema = new Schema(Collections.emptyList(), Collections.singletonMap("note", "x".repeat(BUFFER_LIMIT)));
+        byte[] frame = FlightData.newBuilder()
+                .setDataHeader(ByteString.copyFrom(MessageSerializer.serializeMetadata(schema, IpcOption.DEFAULT)))
+                .build().toByteArray();
+        try (BufferAllocator allocator = DorisFlightSqlService.inboundAllocator()) {
+            MethodDescriptor<?, ?> descriptor = uploadMethod(allocator, "DoPut");
+            try (CountingInputStream input = gzipInput(frame);
+                    AutoCloseable message = (AutoCloseable) descriptor.parseRequest(input)) {
+                Assertions.assertEquals(frame.length, input.getCount());
+            }
+        }
+    }
+
+    @Test
     public void compressedUploadChecksEachBufferBeforeReadingIt() throws Exception {
         try (BufferAllocator allocator = DorisFlightSqlService.inboundAllocator()) {
-            ServerMethodDefinition<?, ?> method = ServerMethodDefinition.create(doPut(allocator),
-                    (call, headers) -> {
-                        throw new AssertionError("Unexpected dispatch");
-                    });
-            MethodDescriptor<?, ?> descriptor = new DorisFlightSqlService.UploadBufferLimit()
-                    .wrapMethodDefinition(method).getMethodDescriptor();
             int bodySize = BUFFER_LIMIT + 1;
             byte[] frame = upload(bodySize);
-            try (CountingInputStream input = gzipInput(frame)) {
-                assertRejected(descriptor, input);
-                Assertions.assertEquals(frame.length - bodySize, input.getCount());
-                Assertions.assertEquals(0, allocator.getAllocatedMemory());
+            for (String method : Arrays.asList("DoPut", "DoExchange")) {
+                try (CountingInputStream input = gzipInput(frame)) {
+                    assertRejected(uploadMethod(allocator, method), input);
+                    Assertions.assertEquals(frame.length - bodySize, input.getCount());
+                    Assertions.assertEquals(0, allocator.getAllocatedMemory());
+                }
             }
             // The whole message exceeds the limit, but each individual buffer fits.
+            MethodDescriptor<?, ?> descriptor = uploadMethod(allocator, "DoPut");
             try (CountingInputStream input = gzipInput(upload(BUFFER_LIMIT));
                     AutoCloseable message = (AutoCloseable) descriptor.parseRequest(input)) {
                 Assertions.assertTrue(allocator.getAllocatedMemory() >= BUFFER_LIMIT);

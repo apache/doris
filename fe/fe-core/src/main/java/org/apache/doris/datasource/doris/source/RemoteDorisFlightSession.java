@@ -21,12 +21,15 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.grpc.ManagedChannel;
 import org.apache.arrow.flight.CallOptions;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.FlightClient;
+import org.apache.arrow.flight.FlightGrpcUtils;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.grpc.CredentialCallOption;
+import org.apache.arrow.flight.grpc.NettyClientBuilder;
 import org.apache.arrow.flight.sql.FlightSqlClient;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -90,7 +93,11 @@ class RemoteDorisFlightSession implements Closeable {
         FlightClient flightClient = null;
         try {
             URI uri = new URI("grpc", null, hostAndPort.first, hostAndPort.second, null, null, null);
-            flightClient = FlightClient.builder(allocator, new Location(uri)).build();
+            // Arrow 20 resolves host and port through gRPC, which consults the JVM HTTPS proxy.
+            // Preserve the direct FE-to-FE connection used by Arrow 19 for this channel only.
+            ManagedChannel channel = new NettyClientBuilder(allocator, new Location(uri)).build()
+                    .proxyDetector(address -> null).build();
+            flightClient = FlightGrpcUtils.createFlightClient(allocator, channel);
             Optional<CredentialCallOption> credential = flightClient.authenticateBasicToken(user, password);
             if (!credential.isPresent()) {
                 throw new UserException("Authenticates with a username and password failure");
