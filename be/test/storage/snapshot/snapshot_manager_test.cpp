@@ -481,7 +481,6 @@ TEST_F(SnapshotManagerTest, ConvertRowsetIdsPreservesMultipleInvertedIndexesOnSa
     check_two_indexes(converted_meta_pb.stale_rs_metas(0).tablet_schema());
 }
 
-
 namespace {
 
 KeyBoundsPB make_key_bound(const std::string& min_k, const std::string& max_k) {

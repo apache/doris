@@ -1201,10 +1201,10 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     // (e.g. cross-config clone from an aggregated source BE to a non-aggregated target BE).
     // Keep the output aggregated so segments_key_bounds_aggregated stays consistent with the
     // single-entry bounds layout.
-    bool aggregate_key_bounds = _segments_key_bounds_aggregated ||
-                                (config::enable_aggregate_non_mow_key_bounds &&
-                                 !_context.enable_unique_key_merge_on_write &&
-                                 !_rowset_meta->is_changelog());
+    bool aggregate_key_bounds =
+            _segments_key_bounds_aggregated ||
+            (config::enable_aggregate_non_mow_key_bounds &&
+             !_context.enable_unique_key_merge_on_write && !_rowset_meta->is_changelog());
     rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
     // TODO write zonemap to meta
     rowset_meta->set_empty((num_rows_written + _num_rows_written) == 0);
