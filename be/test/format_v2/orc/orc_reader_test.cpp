@@ -76,6 +76,7 @@
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "format/orc/orc_memory_stream_test.h"
+#include "format_v2/column_mapper.h"
 #include "format_v2/expr/cast.h"
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
@@ -4960,16 +4961,12 @@ TEST_F(NewOrcReaderTest, TableUuidOverrideIsBinaryOnlyAndReaderLocal) {
     auto reader = create_reader();
     auto fresh_reader = create_reader();
     auto type = ::orc::Type::buildTypeFromString("struct<raw:binary,text:string,plain:binary>");
-    format::ColumnDefinition column;
-    for (int i = 0; i < 3; ++i) {
-        format::ColumnDefinition child;
-        child.local_id = i;
-        child.type = make_nullable(i == 2 ? DataTypePtr(std::make_shared<DataTypeVarbinary>())
-                                          : DataTypePtr(std::make_shared<DataTypeUUID>()));
-        column.children.push_back(std::move(child));
-    }
-    reader->_apply_uuid_types(*type, &column);
-    const auto& converted = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
+    const format::FileColumnReadBinding binding {
+            .path = {format::LocalColumnId(0)},
+            .representation = format::FileValueRepresentation::UUID};
+    ASSERT_TRUE(reader->_apply_output_bindings(*type, {binding}).ok());
+    const auto result = reader->_convert_to_doris_type(*type);
+    const auto& converted = assert_cast<const DataTypeStruct&>(*remove_nullable(result));
     EXPECT_EQ(remove_nullable(converted.get_element(0))->get_primitive_type(), TYPE_UUID);
     EXPECT_EQ(remove_nullable(converted.get_element(1))->get_primitive_type(), TYPE_STRING);
     EXPECT_EQ(remove_nullable(converted.get_element(2))->get_primitive_type(), TYPE_VARBINARY);
@@ -4980,22 +4977,45 @@ TEST_F(NewOrcReaderTest, TableUuidOverrideIsBinaryOnlyAndReaderLocal) {
     EXPECT_FALSE(type->getSubtype(0)->hasAttributeKey("doris.logical_type"));
 }
 
+TEST_F(NewOrcReaderTest, UuidBindingRejectsInvalidPathsAndText) {
+    auto reader = create_reader();
+    auto type = ::orc::Type::buildTypeFromString("struct<raw:binary,text:string>");
+    format::FileColumnReadBinding binding;
+    binding.representation = format::FileValueRepresentation::UUID;
+    EXPECT_FALSE(reader->_apply_output_bindings(*type, {binding}).ok());
+    for (int id : {-1, 1, 2}) {
+        binding.path = {format::LocalColumnId(id)};
+        EXPECT_FALSE(reader->_apply_output_bindings(*type, {binding}).ok());
+    }
+}
+
 TEST_F(NewOrcReaderTest, UuidOverrideRetainsUnchangedNestedSiblingTypes) {
     auto reader = create_reader();
-    auto type = ::orc::Type::buildTypeFromString(
-            "struct<uuid:binary,ordinary:struct<a:array<struct<b:array<bigint>>>>>");
-    format::ColumnDefinition column;
-    ASSERT_TRUE(reader->_fill_schema_field(*type, 0, "root", &column).ok());
+    auto root = ::orc::Type::buildTypeFromString(
+            "struct<root:struct<uuid:binary,ordinary:struct<a:array<struct<b:array<bigint>>>>>>");
+    std::vector<format::ColumnDefinition> files(1);
+    auto& column = files.front();
+    ASSERT_TRUE(reader->_fill_schema_field(*root->getSubtype(0), 0, "root", &column).ok());
     const auto ordinary_type = column.children[1].type;
     const auto nested_type = column.children[1].children[0].type;
-    column.children[0].type = make_nullable(std::make_shared<DataTypeUUID>());
-    reader->_apply_uuid_types(*type, &column);
+    auto target = column;
+    target.children[0].type = make_nullable(std::make_shared<DataTypeUUID>());
+    target.type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {target.children[0].type, ordinary_type}, Strings {"uuid", "ordinary"}));
+    ASSERT_TRUE(format::TableColumnMapper::bind_output_types(
+                        format::FileValueRepresentation::UUID, {target}, &files,
+                        {.mode = format::TableColumnMappingMode::BY_NAME})
+                        .ok());
     EXPECT_EQ(ordinary_type.get(), column.children[1].type.get());
     EXPECT_EQ(nested_type.get(), column.children[1].children[0].type.get());
     const auto& structure = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
     EXPECT_EQ(TYPE_UUID, remove_nullable(structure.get_element(0))->get_primitive_type());
     EXPECT_EQ(ordinary_type.get(), structure.get_element(1).get());
-    EXPECT_EQ(1, reader->_uuid_column_ids.size());
+    format::FileScanRequest request;
+    format::TableColumnMapper::collect_output_bindings(files, &request);
+    ASSERT_TRUE(reader->_apply_output_bindings(*root, request.output_bindings).ok());
+    EXPECT_TRUE(
+            reader->_uuid_column_ids.contains(root->getSubtype(0)->getSubtype(0)->getColumnId()));
 }
 
 TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {

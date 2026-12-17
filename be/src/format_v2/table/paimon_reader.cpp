@@ -208,9 +208,6 @@ Status PaimonReader::prepare_split(const format::SplitReadOptions& options) {
     RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // Paimon commits data-file changes by adding and logically deleting files in snapshots.
     // Compaction also writes replacement files and commits them in a new snapshot instead of
     // modifying an existing Parquet/ORC file in place. Native Paimon data files are therefore
@@ -427,11 +424,6 @@ Status PaimonHybridReader::refresh_conjuncts(
 Status PaimonHybridReader::get_block(Block* block, bool* eos) {
     DORIS_CHECK(_current_split_reader != nullptr);
     return _current_split_reader->get_block(block, eos);
-}
-
-bool PaimonHybridReader::current_split_pruned() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
 }
 
 bool PaimonHybridReader::current_split_uses_aggregate_pushdown() const {

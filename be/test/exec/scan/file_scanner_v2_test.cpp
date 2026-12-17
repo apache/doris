@@ -1645,6 +1645,23 @@ protected:
     }
 };
 
+TEST(FileScannerV2Test, PrunedSplitsCompleteWithoutPlanningOrReading) {
+    auto reader = std::make_unique<ErrorContextTableReader>();
+    auto* observed = reader.get();
+    reader->prepare_status = Status::SplitPruned();
+    const auto range = range_with_format("hive", TFileFormatType::FORMAT_PARQUET);
+    const std::string prefix = "pruned-input-";
+    with_test_scanner(std::move(reader), range, prefix, 2, false,
+                      [&](FileScannerV2& scanner, RuntimeState& state) {
+                          expect_scan_output(scanner, state, prefix, Status::OK(),
+                                             {.pruned = 2, .eof = true});
+                          EXPECT_EQ(observed->prepare_calls, 2);
+                          EXPECT_EQ(observed->plan_calls, 0);
+                          EXPECT_EQ(observed->read_calls, 0);
+                          EXPECT_EQ(scanner._file_counter->value(), 0);
+                      });
+}
+
 TEST(FileScannerV2Test, EmptySplitPlanCompletesSourceWithoutReadingIt) {
     auto reader = std::make_unique<ErrorContextTableReader>();
     reader->split_plan.emplace();
