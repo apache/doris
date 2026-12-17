@@ -26,6 +26,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.security.JdbcCatalogUrlSecurity;
 import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
@@ -68,6 +69,7 @@ import java.util.concurrent.Future;
 
 public class JdbcExternalCatalog extends ExternalCatalog {
     private static final Logger LOG = LogManager.getLogger(JdbcExternalCatalog.class);
+    private static final String JDBC_URL_ALIAS = JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
 
     private static final List<String> REQUIRED_PROPERTIES = ImmutableList.of(
             JdbcResource.JDBC_URL,
@@ -84,8 +86,13 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     public JdbcExternalCatalog(long catalogId, String name, String resource, Map<String, String> props,
             String comment)
             throws DdlException {
+        this(catalogId, name, resource, props, comment, true);
+    }
+
+    public JdbcExternalCatalog(long catalogId, String name, String resource, Map<String, String> props,
+            String comment, boolean isReplay) throws DdlException {
         super(catalogId, name, InitCatalogLog.Type.JDBC, comment);
-        this.catalogProperty = new CatalogProperty(resource, processCompatibleProperties(props));
+        this.catalogProperty = new CatalogProperty(resource, processCompatibleProperties(props, isReplay));
         this.identifierMapping = new JdbcIdentifierMapping(
                 (Env.isTableNamesCaseInsensitive() || Env.isStoredTableNamesLowerCase()),
                 Boolean.parseBoolean(getLowerCaseMetaNames()),
@@ -186,18 +193,57 @@ public class JdbcExternalCatalog extends ExternalCatalog {
         }
     }
 
-    protected Map<String, String> processCompatibleProperties(Map<String, String> props)
+    private Map<String, String> processCompatibleProperties(Map<String, String> props, boolean isReplay)
             throws DdlException {
         Map<String, String> properties = Maps.newHashMap();
         for (Map.Entry<String, String> kv : props.entrySet()) {
             properties.put(StringUtils.removeStart(kv.getKey(), JdbcResource.JDBC_PROPERTIES_PREFIX), kv.getValue());
         }
+        if (props.containsKey(JdbcResource.JDBC_URL)) {
+            // Give the canonical key precedence when both it and the legacy alias are present.
+            properties.put(JdbcResource.JDBC_URL, props.get(JdbcResource.JDBC_URL));
+        }
         String jdbcUrl = properties.getOrDefault(JdbcResource.JDBC_URL, "");
         if (!Strings.isNullOrEmpty(jdbcUrl)) {
+            if (!isReplay) {
+                jdbcUrl = prepareMySqlJdbcUrl(jdbcUrl);
+            }
             jdbcUrl = JdbcResource.handleJdbcUrl(jdbcUrl);
             properties.put(JdbcResource.JDBC_URL, jdbcUrl);
         }
         return properties;
+    }
+
+    public static Map<String, String> prepareAlterUrlProperties(Map<String, String> currentProperties,
+            Map<String, String> updates) throws DdlException {
+        String key = JdbcResource.JDBC_URL;
+        if (!updates.containsKey(key)) {
+            // A stored canonical URL continues to shadow the alias.
+            if (currentProperties.containsKey(key) || !updates.containsKey(JDBC_URL_ALIAS)) {
+                return updates;
+            }
+            key = JDBC_URL_ALIAS;
+        }
+        String url = updates.get(key);
+        if (url == null) {
+            return updates;
+        }
+        String preparedUrl = prepareMySqlJdbcUrl(url);
+        if (JdbcResource.JDBC_URL.equals(key) && url.equals(preparedUrl)) {
+            return updates;
+        }
+        Map<String, String> prepared = Maps.newHashMap(updates);
+        prepared.remove(key);
+        prepared.put(JdbcResource.JDBC_URL, preparedUrl);
+        return prepared;
+    }
+
+    private static String prepareMySqlJdbcUrl(String jdbcUrl) throws DdlException {
+        try {
+            return JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(jdbcUrl);
+        } catch (IllegalArgumentException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
     }
 
     public String getDatabaseTypeName() {

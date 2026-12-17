@@ -22,6 +22,8 @@ import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
@@ -33,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
+import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
@@ -43,6 +46,7 @@ import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum0;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
@@ -100,11 +104,13 @@ import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.VariantField;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.types.coercion.IntegralType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -442,6 +448,57 @@ public class TypeCoercionUtilsTest {
                     new InPredicate(timestampTz, ImmutableList.of(exactTimestampNs)));
             timestampTzIn.children().forEach(child -> Assertions.assertEquals(
                     TimeStampNsType.INSTANCE, child.getDataType()));
+        } finally {
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testDecimalArithmeticWithWiderOperandInDecimal128Mode() {
+        ConnectContext previousContext = ConnectContext.get();
+        ConnectContext connectContext = new ConnectContext();
+        connectContext.getSessionVariable().enableDecimal256 = false;
+        connectContext.setThreadLocalInfo();
+        try {
+            // a decimal256 column, or a view output analyzed with enable_decimal256 on
+            SlotReference wide = new SlotReference("d256", DecimalV3Type.createDecimalV3TypeNoCheck(76, 10));
+            DecimalV3Literal narrow = new DecimalV3Literal(DecimalV3Type.createDecimalV3Type(38, 10),
+                    new BigDecimal("1.0000000000"));
+            DecimalV3Type expected = DecimalV3Type.createDecimalV3Type(38, 10);
+
+            List<BinaryArithmetic> arithmetics = ImmutableList.of(new Add(wide, narrow), new Subtract(wide, narrow),
+                    new Mod(wide, narrow), new Add(narrow, wide), new Add(wide, new IntegerLiteral(1)));
+            for (BinaryArithmetic arithmetic : arithmetics) {
+                Expression coerced = TypeCoercionUtils.processBinaryArithmetic(arithmetic);
+                Assertions.assertEquals(expected, coerced.getDataType(), arithmetic.toSql());
+                Assertions.assertEquals(expected, coerced.child(0).getDataType(), arithmetic.toSql());
+                Assertions.assertEquals(expected, coerced.child(1).getDataType(), arithmetic.toSql());
+            }
+            Expression add = TypeCoercionUtils.processBinaryArithmetic(new Add(wide, narrow));
+            Assertions.assertInstanceOf(Cast.class, add.child(0));
+            Assertions.assertEquals(wide, add.child(0).child(0));
+
+            // an operand whose integral part fits in decimal128 keeps it, only the scale is reduced
+            SlotReference wideScale = new SlotReference("multi", DecimalV3Type.createDecimalV3TypeNoCheck(41, 11));
+            Expression addWideScale = TypeCoercionUtils.processBinaryArithmetic(
+                    new Add(wideScale, new IntegerLiteral(1)));
+            Assertions.assertEquals(DecimalV3Type.createDecimalV3Type(38, 8), addWideScale.getDataType());
+            Assertions.assertEquals(new Cast(wideScale, DecimalV3Type.createDecimalV3Type(38, 8)),
+                    addWideScale.child(0));
+
+            // multiply does not cast its children to the return type, so the wide operand is kept
+            Expression multiply = TypeCoercionUtils.processBinaryArithmetic(new Multiply(wide, narrow));
+            Assertions.assertEquals(wide, multiply.child(0));
+            Assertions.assertEquals(DecimalV3Type.createDecimalV3Type(38, 6), multiply.getDataType());
+
+            // decimal256 mode keeps the wide result type
+            connectContext.getSessionVariable().enableDecimal256 = true;
+            Expression add256 = TypeCoercionUtils.processBinaryArithmetic(new Add(wide, narrow));
+            Assertions.assertEquals(DecimalV3Type.createDecimalV3Type(76, 10), add256.getDataType());
+            Assertions.assertEquals(wide, add256.child(0));
         } finally {
             ConnectContext.remove();
             if (previousContext != null) {
@@ -850,6 +907,31 @@ public class TypeCoercionUtilsTest {
 
             Assertions.assertEquals(v1,
                     TypeCoercionUtils.findWiderTypeForTwo(v1, new VariantType(100), false, true).get());
+            VariantType v1DifferentStats = new VariantType(ImmutableList.of(), 100, false, 222, 2,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findWiderTypeForTwo(v1, v1DifferentStats, false, true).isPresent());
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findCommonPrimitiveTypeForCaseWhen(v1, v1DifferentStats).isPresent());
+            VariantType v1Zero = new VariantType(ImmutableList.of(), 0, false, 10000, 0,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            VariantType v2Zero = v1Zero.withSerializeType(TVariantSerializeType.V2);
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findWiderTypeForTwo(v1Zero, v2Zero, false, true).isPresent());
+            // the legacy execution compares the fields it compared before the serialize type
+            VariantType v1TypedSparse = new VariantType(ImmutableList.of(), 100, true, 10000, 0,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            VariantType v1MinRows = new VariantType(ImmutableList.of(), 100, false, 10000, 0,
+                    false, 10L, 0, false, TVariantSerializeType.V1);
+            VariantType v1Template = new VariantType(ImmutableList.of(new VariantField("a", IntegerType.INSTANCE, "")),
+                    100, false, 10000, 0, false, 0L, 0, false, TVariantSerializeType.V1);
+            for (VariantType other : ImmutableList.of(v1TypedSparse, v1MinRows, v1Template)) {
+                Assertions.assertFalse(
+                        TypeCoercionUtils.findWiderTypeForTwo(v1, other, false, true).isPresent(), other.toSql());
+                Assertions.assertFalse(
+                        TypeCoercionUtils.findCommonPrimitiveTypeForCaseWhen(v1, other).isPresent(), other.toSql());
+                Assertions.assertFalse(TypeCoercionUtils.isNoOpCastCompatible(v1, other), other.toSql());
+            }
 
             Config.enable_variant_v2 = true;
             Assertions.assertEquals(anotherV1,
@@ -965,6 +1047,49 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
+    public void testStringArithmeticDefersValueConversionToCast() {
+        ConnectContext previousContext = ConnectContext.get();
+        ConnectContext connectContext = new ConnectContext();
+        connectContext.setThreadLocalInfo();
+        try {
+            // Analysis must keep a CAST in both modes. CAST evaluation returns NULL or an error.
+            // The same rule applies to STRING, VARCHAR, and CHAR literals on either side.
+            for (boolean strict : new boolean[] {false, true}) {
+                connectContext.getSessionVariable().enableStrictCast = strict;
+                for (Expression string : ImmutableList.of(new StringLiteral("abc"),
+                        new VarcharLiteral("abc"), new CharLiteral("abc", 3))) {
+                    IntegerLiteral one = new IntegerLiteral(1);
+                    Expression left = TypeCoercionUtils.processBinaryArithmetic(new Add(string, one));
+                    Expression right = TypeCoercionUtils.processBinaryArithmetic(new Add(one, string));
+                    Assertions.assertEquals(new Cast(string, DoubleType.INSTANCE), left.child(0));
+                    Assertions.assertEquals(new Cast(string, DoubleType.INSTANCE), right.child(1));
+                    Assertions.assertEquals(DoubleType.INSTANCE, left.getDataType());
+                    Assertions.assertEquals(DoubleType.INSTANCE, right.getDataType());
+                }
+            }
+        } finally {
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testStringArithmeticKeepsNumericTypeSelection() {
+        // An integer string must still use integer arithmetic. It must not become DOUBLE.
+        Expression integer = TypeCoercionUtils.processBinaryArithmetic(
+                new Add(new StringLiteral("1"), new IntegerLiteral(1)));
+        Assertions.assertEquals(BigIntType.INSTANCE, integer.getDataType());
+
+        // DOUBLE accepts spaces around a number. BigDecimal rejects this input before CAST runs.
+        StringLiteral spaced = new StringLiteral(" 1 ");
+        Expression floating = TypeCoercionUtils.processBinaryArithmetic(new Add(spaced, new IntegerLiteral(1)));
+        Assertions.assertEquals(new Cast(spaced, DoubleType.INSTANCE), floating.child(0));
+        Assertions.assertEquals(DoubleType.INSTANCE, floating.getDataType());
+    }
+
+    @Test
     public void testDecimalArithmetic() {
         Multiply multiply = new Multiply(new DecimalLiteral(new BigDecimal("987654.321")),
                 new DecimalV3Literal(new BigDecimal("123.45")));
@@ -1051,7 +1176,7 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
-    public void testVariantComparisonRequiresExplicitCast() {
+    public void testVariantComparisonCoercion() {
         boolean originalEnableVariantV2 = Config.enable_variant_v2;
         Config.enable_variant_v2 = true;
         try {
@@ -1082,24 +1207,21 @@ public class TypeCoercionUtilsTest {
                     () -> TypeCoercionUtils.processComparisonPredicate(
                             new GreaterThan(variant, NullLiteral.INSTANCE)));
 
-            AnalysisException mixedType = Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(new GreaterThan(variant, integer)));
-            Assertions.assertTrue(mixedType.getMessage().contains("could not used in ComparisonPredicate"));
-            Assertions.assertTrue(mixedType.getMessage().contains("CAST to a concrete type first"));
+            AnalysisException ordering = Assertions.assertThrows(AnalysisException.class,
+                    () -> TypeCoercionUtils.processComparisonPredicate(new GreaterThan(variant, anotherVariant)));
+            Assertions.assertTrue(ordering.getMessage().contains("CAST to a concrete type first"));
 
-            Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(
-                            new GreaterThan(variant, anotherVariant)));
-            Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(new EqualTo(variant, integer)));
-
-            Expression subpathComparison = TypeCoercionUtils.processComparisonPredicate(
-                    new EqualTo(variantSubpath, integer));
-            Assertions.assertTrue(subpathComparison instanceof EqualTo);
-            Assertions.assertTrue(subpathComparison.child(0) instanceof Cast);
-            Assertions.assertFalse(subpathComparison.child(0).getDataType().isVariantType());
-            Assertions.assertEquals(subpathComparison.child(0).getDataType(),
-                    subpathComparison.child(1).getDataType());
+            for (Expression operand : ImmutableList.of(
+                    variant, variantSubpath, new Alias(variantSubpath, "x").toSlot())) {
+                for (ComparisonPredicate comparison : ImmutableList.of(
+                        new EqualTo(operand, integer), new GreaterThan(operand, integer))) {
+                    Expression coerced = TypeCoercionUtils.processComparisonPredicate(comparison);
+                    Assertions.assertEquals(comparison.getClass(), coerced.getClass());
+                    Assertions.assertTrue(coerced.child(0) instanceof Cast);
+                    Assertions.assertFalse(coerced.child(0).getDataType().isVariantType());
+                    Assertions.assertEquals(coerced.child(0).getDataType(), coerced.child(1).getDataType());
+                }
+            }
 
             EqualTo subpathEquality = new EqualTo(variantSubpath, anotherVariantSubpath);
             Assertions.assertSame(subpathEquality, TypeCoercionUtils.processComparisonPredicate(subpathEquality));
@@ -1218,6 +1340,17 @@ public class TypeCoercionUtilsTest {
                 coercedArg.getDataType().equals(DoubleType.INSTANCE) || coercedArg.getDataType().isNumericType(),
                 "The argument of AVG should be of a numeric type after type coercion."
         );
+    }
+
+    @Test
+    public void testProcessSum0JsonArgument() {
+        SlotReference jsonCol = new SlotReference("c_json", JsonType.INSTANCE);
+        Expression coerced = TypeCoercionUtils.processBoundFunction(new Sum0(jsonCol));
+        Assertions.assertEquals(DoubleType.INSTANCE, coerced.child(0).getDataType());
+
+        SlotReference bitmapCol = new SlotReference("c_bitmap", BitmapType.INSTANCE);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> TypeCoercionUtils.processBoundFunction(new Sum0(bitmapCol)));
     }
 
     @Test

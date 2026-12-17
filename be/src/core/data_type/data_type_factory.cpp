@@ -46,6 +46,7 @@
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_date_time.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_fixed_length_object.h"
 #include "core/data_type/data_type_hll.h"
 #include "core/data_type/data_type_ipv4.h"
@@ -66,6 +67,7 @@
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/typeid_cast.h"
 #include "core/types.h"
 #include "core/uint128.h"
 #include "storage/olap_common.h"
@@ -215,7 +217,8 @@ DataTypePtr DataTypeFactory::_create_primitive_data_type(const FieldType& type, 
     return result;
 }
 
-DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
+DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn,
+                                              const DataTypePtr& preferred_type) {
     DataTypePtr nested = nullptr;
     switch (pcolumn.type()) {
     case PGenericType::UINT8:
@@ -254,15 +257,27 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
     case PGenericType::STRING:
         nested = std::make_shared<DataTypeString>();
         break;
-    case PGenericType::VARIANT:
-        if (pcolumn.variant_is_v2()) {
+    case PGenericType::VARIANT: {
+        using WireFormat = DataTypeVariantV2::WireFormat;
+        const bool read_v2 =
+                preferred_type && typeid_cast<const DataTypeVariantV2*>(
+                                          remove_nullable(preferred_type).get()) != nullptr;
+        if (pcolumn.variant_is_v2() || read_v2) {
+            auto wire_format = WireFormat::V2;
+            if (!pcolumn.variant_is_v2()) {
+                wire_format = pcolumn.has_variant_enable_doc_mode() ? WireFormat::V1_WITH_DOC_VALUE
+                                                                    : WireFormat::V1;
+            }
             nested = std::make_shared<DataTypeVariantV2>(pcolumn.variant_max_subcolumns_count(),
-                                                         pcolumn.variant_enable_doc_mode());
+                                                         pcolumn.variant_enable_doc_mode(),
+                                                         wire_format);
         } else {
             nested = std::make_shared<DataTypeVariant>(pcolumn.variant_max_subcolumns_count(),
-                                                       pcolumn.variant_enable_doc_mode());
+                                                       pcolumn.variant_enable_doc_mode(),
+                                                       pcolumn.has_variant_enable_doc_mode());
         }
         break;
+    }
     case PGenericType::JSONB:
         nested = std::make_shared<DataTypeJsonb>();
         break;
@@ -327,6 +342,16 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
         nested = std::make_shared<DataTypeMap>(create_data_type(pcolumn.children(0)),
                                                create_data_type(pcolumn.children(1)));
         break;
+    case PGenericType::FILE: {
+        DataTypes children;
+        Strings names;
+        for (const auto& child : pcolumn.children()) {
+            children.push_back(create_data_type(child));
+            names.push_back(child.name());
+        }
+        nested = std::make_shared<DataTypeFile>(children, names);
+        break;
+    }
     case PGenericType::STRUCT: {
         int col_size = pcolumn.children_size();
         DCHECK(col_size >= 1);
@@ -512,6 +537,9 @@ DataTypePtr DataTypeFactory::create_data_type(const PrimitiveType primitive_type
         const_cast<DataTypeUInt8&>(reinterpret_cast<const DataTypeUInt8&>(*nested))
                 .set_null_literal(true);
         break;
+    case TYPE_FILE:
+        nested = std::make_shared<DataTypeFile>();
+        break;
     case TYPE_VARBINARY:
         nested = std::make_shared<DataTypeVarbinary>(len, TYPE_VARBINARY);
         break;
@@ -577,7 +605,22 @@ DataTypePtr DataTypeFactory::create_data_type(const std::vector<TTypeNode>& type
                 create_data_type(types, idx, node.contains_nulls[0]));
         break;
     }
+    case TTypeNodeType::FILE:
     case TTypeNodeType::STRUCT: {
+        if (node.type == TTypeNodeType::FILE &&
+            (node.struct_fields.size() != DataTypeFile::FIELD_COUNT ||
+             types.size() - static_cast<size_t>(*idx) <= DataTypeFile::FIELD_COUNT)) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT, "Invalid FILE type descriptor");
+        }
+        if (node.type == TTypeNodeType::FILE) {
+            for (size_t i = 0; i < DataTypeFile::FIELD_COUNT; ++i) {
+                const auto& child = types[*idx + i + 1];
+                if (child.type != TTypeNodeType::SCALAR || !child.__isset.scalar_type) {
+                    throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                    "FILE requires its canonical scalar children");
+                }
+            }
+        }
         DCHECK(!node.__isset.scalar_type);
         DCHECK_LT(*idx, types.size() - 1);
         DCHECK(!node.__isset.contains_nulls);
@@ -592,7 +635,11 @@ DataTypePtr DataTypeFactory::create_data_type(const std::vector<TTypeNode>& type
             data_types.push_back(create_data_type(types, idx, node.struct_fields[i].contains_null));
             names.push_back(node.struct_fields[i].name);
         }
-        nested = std::make_shared<DataTypeStruct>(data_types, names);
+        if (node.type == TTypeNodeType::FILE) {
+            nested = std::make_shared<DataTypeFile>(data_types, names);
+        } else {
+            nested = std::make_shared<DataTypeStruct>(data_types, names);
+        }
         break;
     }
     case TTypeNodeType::MAP: {
@@ -698,7 +745,22 @@ DataTypePtr DataTypeFactory::create_data_type(
         nested = std::make_shared<DataTypeMap>(data_types[0], data_types[1]);
         break;
     }
+    case TTypeNodeType::FILE:
     case TTypeNodeType::STRUCT: {
+        if (node.type() == TTypeNodeType::FILE &&
+            (node.struct_fields_size() != DataTypeFile::FIELD_COUNT ||
+             types.size() - *idx <= DataTypeFile::FIELD_COUNT)) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT, "Invalid FILE protobuf type descriptor");
+        }
+        if (node.type() == TTypeNodeType::FILE) {
+            for (int i = 0; i < DataTypeFile::FIELD_COUNT; ++i) {
+                const auto& child = types.Get(*idx + i + 1);
+                if (child.type() != TTypeNodeType::SCALAR || !child.has_scalar_type()) {
+                    throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                    "FILE requires its canonical scalar children");
+                }
+            }
+        }
         DataTypes data_types;
         Strings names;
         data_types.reserve(node.struct_fields_size());
@@ -706,10 +768,22 @@ DataTypePtr DataTypeFactory::create_data_type(
         for (size_t i = 0; i < node.struct_fields_size(); i++) {
             const auto& field = node.struct_fields(cast_set<int>(i));
             ++(*idx);
-            data_types.push_back(create_data_type(types, idx, field.contains_null()));
+            if (node.type() == TTypeNodeType::FILE) {
+                const auto& scalar_type = types.Get(*idx).scalar_type();
+                data_types.push_back(create_data_type(
+                        thrift_to_type(static_cast<TPrimitiveType::type>(scalar_type.type())),
+                        field.contains_null(), 0, 0,
+                        scalar_type.has_len() ? scalar_type.len() : -1));
+            } else {
+                data_types.push_back(create_data_type(types, idx, field.contains_null()));
+            }
             names.push_back(field.name());
         }
-        nested = std::make_shared<DataTypeStruct>(data_types, names);
+        if (node.type() == TTypeNodeType::FILE) {
+            nested = std::make_shared<DataTypeFile>(data_types, names);
+        } else {
+            nested = std::make_shared<DataTypeStruct>(data_types, names);
+        }
         break;
     }
     case TTypeNodeType::VARIANT: {

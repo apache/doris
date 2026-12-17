@@ -46,6 +46,8 @@ std::string inverted_index_parser_type_to_string(InvertedIndexParserType parser_
         return INVERTED_INDEX_PARSER_BASIC;
     case InvertedIndexParserType::PARSER_IK:
         return INVERTED_INDEX_PARSER_IK;
+    case InvertedIndexParserType::PARSER_KUROMOJI:
+        return INVERTED_INDEX_PARSER_KUROMOJI;
     default:
         return INVERTED_INDEX_PARSER_UNKNOWN;
     }
@@ -69,6 +71,8 @@ InvertedIndexParserType get_inverted_index_parser_type_from_string(const std::st
         return InvertedIndexParserType::PARSER_BASIC;
     } else if (parser_str_lower == INVERTED_INDEX_PARSER_IK) {
         return InvertedIndexParserType::PARSER_IK;
+    } else if (parser_str_lower == INVERTED_INDEX_PARSER_KUROMOJI) {
+        return InvertedIndexParserType::PARSER_KUROMOJI;
     }
 
     return InvertedIndexParserType::PARSER_UNKNOWN;
@@ -96,8 +100,17 @@ std::string get_parser_mode_string_from_properties(
     if (parser_it == properties.end()) {
         parser_it = properties.find(INVERTED_INDEX_PARSER_KEY_ALIAS);
     }
-    if (parser_it != properties.end() && parser_it->second == INVERTED_INDEX_PARSER_IK) {
-        return INVERTED_INDEX_PARSER_SMART;
+    if (parser_it != properties.end()) {
+        if (parser_it->second == INVERTED_INDEX_PARSER_IK) {
+            return INVERTED_INDEX_PARSER_SMART;
+        }
+        if (parser_it->second == INVERTED_INDEX_PARSER_KUROMOJI) {
+            return INVERTED_INDEX_PARSER_KUROMOJI_SEARCH;
+        }
+    }
+    if (auto analyzer_it = properties.find(INVERTED_INDEX_ANALYZER_NAME_KEY);
+        analyzer_it != properties.end() && analyzer_it->second == INVERTED_INDEX_PARSER_KUROMOJI) {
+        return INVERTED_INDEX_PARSER_KUROMOJI_SEARCH;
     }
     return INVERTED_INDEX_PARSER_COARSE_GRANULARITY;
 }
@@ -111,18 +124,22 @@ std::string get_parser_phrase_support_string_from_properties(
     return INVERTED_INDEX_PARSER_PHRASE_SUPPORT_NO;
 }
 
-bool get_index_norms_from_properties(const std::map<std::string, std::string>& properties) {
+bool should_write_index_norms(const TabletIndex& index_meta) {
+    // An explicit index policy takes precedence: a cluster can skip norms by default while
+    // retaining BM25 on variant paths that set "norms" = "true".
+    const auto& properties = index_meta.properties();
     if (auto it = properties.find(INVERTED_INDEX_NORMS_KEY); it != properties.end()) {
         return it->second == INVERTED_INDEX_PARSER_TRUE;
     }
-    return true;
-}
-
-bool should_write_index_norms(const TabletIndex& index_meta) {
+    // A field_pattern index, or a subcolumn copy carrying its path as the index suffix, is one
+    // of possibly thousands in a segment. Without an explicit policy, let the config save the
+    // rows * paths bytes that norms would otherwise occupy.
     const bool variant_path_index =
             !index_meta.get_index_suffix().empty() || !index_meta.field_pattern().empty();
-    return !(variant_path_index && config::inverted_index_skip_norms_for_variant) &&
-           get_index_norms_from_properties(index_meta.properties());
+    if (variant_path_index && config::inverted_index_skip_norms_for_variant) {
+        return false;
+    }
+    return true;
 }
 
 CharFilterMap get_parser_char_filter_map_from_properties(

@@ -28,8 +28,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.Closeable;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -48,9 +50,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class SplitAssignment {
     private static final Logger LOG = LogManager.getLogger(SplitAssignment.class);
     private final Set<Long> sources = new HashSet<>();
+    private final Set<Long> stoppedBackends = ConcurrentHashMap.newKeySet();
     private final FederationBackendPolicy backendPolicy;
     private final SplitGenerator splitGenerator;
-    private final ConcurrentHashMap<Backend, BlockingQueue<Collection<TScanRangeLocations>>> assignment
+    private final ConcurrentHashMap<Long, BlockingQueue<TScanRangeLocations>> assignment
             = new ConcurrentHashMap<>();
     private final SplitToScanRange splitToScanRange;
     private final Map<String, String> locationProperties;
@@ -65,15 +68,15 @@ public class SplitAssignment {
 
     private volatile UserException exception = null;
     private final List<Closeable> closeableResources = new ArrayList<>();
-    private final Map<Backend, Set<Runnable>> queueSpaceListeners = new HashMap<>();
+    private final Map<Long, Set<Runnable>> queueSpaceListeners = new HashMap<>();
 
-    // Legacy non-Hive generators still submit eager batches. Preserve their batch/queue defaults;
-    // Hive explicitly supplies the bounded streaming controls through the overload below.
+    // Preserve branch-4.2 defaults for generators without explicit session controls.
+    // Hive and Hudi supply their configured batch and queue limits through the overload below.
     public SplitAssignment(FederationBackendPolicy backendPolicy, SplitGenerator splitGenerator,
             SplitToScanRange splitToScanRange, Map<String, String> locationProperties,
             List<String> pathPartitionKeys, boolean fileCacheAdmission) {
         this(backendPolicy, splitGenerator, splitToScanRange, locationProperties, pathPartitionKeys,
-                fileCacheAdmission, Integer.MAX_VALUE, 10000);
+                fileCacheAdmission, 8, 1024);
     }
 
     public SplitAssignment(
@@ -128,16 +131,19 @@ public class SplitAssignment {
     private void appendBatch(Multimap<Backend, Split> batch) throws UserException {
         for (Backend backend : batch.keySet()) {
             Collection<TScanRangeLocations> locations = createScanRanges(backend, batch.get(backend));
-            while (needMoreSplit()) {
-                BlockingQueue<Collection<TScanRangeLocations>> queue =
-                        getOrCreateAssignmentQueue(backend);
-                try {
-                    if (queue.offer(locations, 100, TimeUnit.MILLISECONDS)) {
-                        break;
+            for (TScanRangeLocations location : locations) {
+                while (needMoreSplit() && !stoppedBackends.contains(backend.getId())) {
+                    try {
+                        if (getOrCreateAssignmentQueue(backend).offer(location, 100, TimeUnit.MILLISECONDS)) {
+                            if (stoppedBackends.contains(backend.getId())) {
+                                getOrCreateAssignmentQueue(backend).clear();
+                            }
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        setException(new UserException("Interrupted while publishing scan splits", e));
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    addUserException(new UserException("Failed to offer batch split by interrupted", e));
                 }
             }
         }
@@ -150,9 +156,9 @@ public class SplitAssignment {
         }
     }
 
-    Collection<TScanRangeLocations> createScanRanges(Backend backend, Collection<Split> splits)
+    Deque<TScanRangeLocations> createScanRanges(Backend backend, Collection<Split> splits)
             throws UserException {
-        List<TScanRangeLocations> locations = new ArrayList<>(splits.size());
+        Deque<TScanRangeLocations> locations = new ArrayDeque<>(splits.size());
         for (Split split : splits) {
             locations.add(splitToScanRange.getScanRange(backend, locationProperties, split, pathPartitionKeys,
                     fileCacheAdmission));
@@ -167,7 +173,7 @@ public class SplitAssignment {
         return locations;
     }
 
-    boolean offerBatch(Backend backend, Collection<TScanRangeLocations> locations, Runnable resume) {
+    boolean offerBatch(Backend backend, Deque<TScanRangeLocations> pending, Runnable resume) {
         // Coordinate the failed offer and listener registration with consumer notifications so
         // capacity released just before suspension cannot be missed.
         synchronized (queueSpaceListeners) {
@@ -175,22 +181,49 @@ public class SplitAssignment {
             if (!needMoreSplit()) {
                 return false;
             }
-            if (getOrCreateAssignmentQueue(backend).offer(locations)) {
+            if (stoppedBackends.contains(backend.getId())) {
+                pending.clear();
                 removeQueueSpaceListener(backend, resume);
                 return true;
             }
-            queueSpaceListeners.computeIfAbsent(backend, key -> new HashSet<>()).add(resume);
-            return false;
+            BlockingQueue<TScanRangeLocations> queue = getOrCreateAssignmentQueue(backend);
+            while (!pending.isEmpty()) {
+                if (!queue.offer(pending.peekFirst())) {
+                    queueSpaceListeners.computeIfAbsent(backend.getId(), key -> new HashSet<>()).add(resume);
+                    return false;
+                }
+                pending.removeFirst();
+            }
+            removeQueueSpaceListener(backend, resume);
+            return true;
+        }
+    }
+
+    public void stopBackend(long backendId) {
+        Set<Runnable> listeners;
+        synchronized (queueSpaceListeners) {
+            stoppedBackends.add(backendId);
+            BlockingQueue<TScanRangeLocations> queue = assignment.get(backendId);
+            if (queue != null) {
+                queue.clear();
+            }
+            listeners = queueSpaceListeners.remove(backendId);
+        }
+        if (listeners != null) {
+            listeners.forEach(Runnable::run);
+        }
+        if (stoppedBackends.size() == backendPolicy.numBackends()) {
+            stop();
         }
     }
 
     void removeQueueSpaceListener(Backend backend, Runnable listener) {
         synchronized (queueSpaceListeners) {
-            Set<Runnable> listeners = queueSpaceListeners.get(backend);
+            Set<Runnable> listeners = queueSpaceListeners.get(backend == null ? null : backend.getId());
             if (listeners != null) {
                 listeners.remove(listener);
                 if (listeners.isEmpty()) {
-                    queueSpaceListeners.remove(backend);
+                    queueSpaceListeners.remove(backend == null ? null : backend.getId());
                 }
             }
         }
@@ -199,7 +232,7 @@ public class SplitAssignment {
     void notifyQueueSpace(Backend backend) {
         Set<Runnable> listeners;
         synchronized (queueSpaceListeners) {
-            listeners = queueSpaceListeners.remove(backend);
+            listeners = queueSpaceListeners.remove(backend == null ? null : backend.getId());
         }
         if (listeners != null) {
             listeners.forEach(Runnable::run);
@@ -233,20 +266,26 @@ public class SplitAssignment {
 
     private void notifyAssignment() {
         synchronized (assignLock) {
-            assignLock.notify();
+            assignLock.notifyAll();
+        }
+        for (BlockingQueue<TScanRangeLocations> queue : assignment.values()) {
+            synchronized (queue) {
+                queue.notifyAll();
+            }
         }
     }
 
-    private BlockingQueue<Collection<TScanRangeLocations>> getOrCreateAssignmentQueue(Backend backend) {
-        return assignment.computeIfAbsent(backend, be -> new LinkedBlockingQueue<>(queueCapacity));
+    private BlockingQueue<TScanRangeLocations> getOrCreateAssignmentQueue(Backend backend) {
+        return assignment.computeIfAbsent(backend.getId(), be -> new LinkedBlockingQueue<>(queueCapacity));
     }
 
-    public BlockingQueue<Collection<TScanRangeLocations>> getAssignedSplits(Backend backend) throws UserException {
+    public BlockingQueue<TScanRangeLocations> getAssignedSplits(Backend backend) throws UserException {
         if (exception != null) {
             throw exception;
         }
-        BlockingQueue<Collection<TScanRangeLocations>> splits = getOrCreateAssignmentQueue(backend);
-        if (scheduleFinished.get() && splits.isEmpty() || isStopped.get()) {
+        BlockingQueue<TScanRangeLocations> splits = getOrCreateAssignmentQueue(backend);
+        if (scheduleFinished.get() && splits.isEmpty() || isStopped.get()
+                || stoppedBackends.contains(backend.getId())) {
             return null;
         }
         return splits;

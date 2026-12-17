@@ -27,6 +27,7 @@ import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.iceberg.helper.IcebergWriterHelper;
 import org.apache.doris.nereids.trees.plans.commands.insert.IcebergInsertCommandContext;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertCommandContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergCommitData;
 import org.apache.doris.thrift.TUpdateMode;
@@ -42,6 +43,7 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.IsolationLevel;
 import org.apache.iceberg.OverwriteFiles;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -55,10 +57,14 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
+import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
@@ -84,8 +90,7 @@ import java.util.function.BooleanSupplier;
 public class IcebergTransaction implements Transaction {
 
     private static final Logger LOG = LogManager.getLogger(IcebergTransaction.class);
-    private static final String DELETE_ISOLATION_LEVEL = "delete_isolation_level";
-    private static final String DELETE_ISOLATION_LEVEL_DEFAULT = "serializable";
+    private static final String LEGACY_DELETE_ISOLATION_LEVEL = "delete_isolation_level";
 
     private final IcebergMetadataOps ops;
     private Table table;
@@ -96,10 +101,13 @@ public class IcebergTransaction implements Transaction {
     private Optional<Expression> conflictDetectionFilter = Optional.empty();
 
     private IcebergInsertCommandContext insertCtx;
+    private boolean wholeTableOverwrite;
     private Optional<IcebergWriteSchemaContext> writeSchemaContext = Optional.empty();
     private String branchName;
     private Long baseSnapshotId;
+    private IsolationLevel rowLevelIsolationLevel;
     private boolean hasStagedUpdates;
+    private boolean commitMayHaveSucceeded;
     private Map<String, List<DeleteFile>> rewrittenDeleteFilesByReferencedDataFile = Collections.emptyMap();
 
     // Rewrite operation support
@@ -147,7 +155,15 @@ public class IcebergTransaction implements Transaction {
     /** Begin an insert against the metadata generation retained during sink binding. */
     public void beginInsert(ExternalTable dorisTable, Table targetTable,
             Optional<InsertCommandContext> ctx) throws UserException {
+        beginInsert(dorisTable, targetTable, ctx, SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE_STATIC);
+    }
+
+    /** Capture the session's overwrite scope before executing the write. */
+    public void beginInsert(ExternalTable dorisTable, Table targetTable,
+            Optional<InsertCommandContext> ctx, String partitionOverwriteMode) throws UserException {
         this.insertCtx = ctx.map(c -> (IcebergInsertCommandContext) c).orElse(null);
+        this.wholeTableOverwrite = SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE_STATIC
+                .equalsIgnoreCase(partitionOverwriteMode);
         this.writeSchemaContext = insertCtx == null
                 ? Optional.empty() : insertCtx.getWriteSchemaContext();
         try {
@@ -158,7 +174,7 @@ public class IcebergTransaction implements Transaction {
                 this.table = createTransactionTable(dorisTable, targetTable);
                 this.branchName = null;
                 this.isRewriteMode = false;
-                this.baseSnapshotId = null;
+                this.baseSnapshotId = getSnapshotIdIfPresent(table);
                 this.hasStagedUpdates = false;
                 // check branch
                 if (insertCtx != null && insertCtx.getBranchName().isPresent()) {
@@ -171,6 +187,7 @@ public class IcebergTransaction implements Transaction {
                                 branchName
                                         + " is a tag, not a branch. Tags cannot be targets for producing snapshots");
                     }
+                    this.baseSnapshotId = branchRef.snapshotId();
                 }
                 if (writeSchemaContext.isPresent()) {
                     writeSchemaContext.get().validateCurrentSchema(
@@ -227,7 +244,7 @@ public class IcebergTransaction implements Transaction {
 
                 // For rewrite operations, we work directly on the main table
                 // No branch information needed
-                this.transaction = createTransactionTable(dorisTable, table).newTransaction();
+                this.transaction = newWriteTransaction(createTransactionTable(dorisTable, table));
                 LOG.info("Started rewrite transaction for table: {} (main table)",
                         dorisTable.getName());
                 return null;
@@ -336,7 +353,10 @@ public class IcebergTransaction implements Transaction {
                                 + " must have format version 2 or higher for position deletes");
                     }
                 }
-                this.transaction = newWriteTransaction();
+                org.apache.iceberg.Transaction opened = newWriteTransaction();
+                this.rowLevelIsolationLevel = resolveIsolationLevel(opened.table(),
+                        TableProperties.DELETE_ISOLATION_LEVEL, TableProperties.DELETE_ISOLATION_LEVEL_DEFAULT);
+                this.transaction = opened;
                 this.rewrittenDeleteFilesByReferencedDataFile = Collections.emptyMap();
                 LOG.info("Started delete transaction for table: {}", dorisTable.getName());
             });
@@ -432,7 +452,13 @@ public class IcebergTransaction implements Transaction {
                                 + " must have format version 2 or higher for position deletes");
                     }
                 }
-                this.transaction = newWriteTransaction();
+                org.apache.iceberg.Transaction opened = newWriteTransaction();
+                boolean mergeInto = insertCtx != null && insertCtx.isMergeInto();
+                this.rowLevelIsolationLevel = resolveIsolationLevel(opened.table(),
+                        mergeInto ? TableProperties.MERGE_ISOLATION_LEVEL : TableProperties.UPDATE_ISOLATION_LEVEL,
+                        mergeInto ? TableProperties.MERGE_ISOLATION_LEVEL_DEFAULT
+                                : TableProperties.UPDATE_ISOLATION_LEVEL_DEFAULT);
+                this.transaction = opened;
                 this.rewrittenDeleteFilesByReferencedDataFile = Collections.emptyMap();
                 LOG.info("Started merge transaction for table: {}", dorisTable.getName());
                 return null;
@@ -664,6 +690,8 @@ public class IcebergTransaction implements Transaction {
             // Check if this is a static partition overwrite
             if (insertCtx != null && insertCtx.isStaticPartitionOverwrite()) {
                 commitStaticPartitionOverwrite(pendingResults);
+            } else if (wholeTableOverwrite) {
+                commitWholeTableOverwrite(pendingResults);
             } else {
                 commitReplaceTxn(pendingResults);
             }
@@ -688,15 +716,38 @@ public class IcebergTransaction implements Transaction {
                 if (!hasStagedUpdates) {
                     validatePinnedWriterMetadata();
                 }
+                // A REST catalog may publish metadata before its response is lost or malformed.
+                // From this point, only an SDK CleanableFailure proves that deletion is safe.
+                commitMayHaveSucceeded = true;
                 transaction.commitTransaction();
             });
         } catch (RuntimeException e) {
+            if (e instanceof CleanableFailure) {
+                commitMayHaveSucceeded = false;
+            }
+            cleanupReportedFiles();
             throw e;
         } catch (Exception e) {
+            cleanupReportedFiles();
             throw new UserException("Failed to commit Iceberg transaction: " + e.getMessage(), e);
         } finally {
             releaseWritableTableLease();
         }
+    }
+
+    private TableScan newWriteScan() {
+        FileIO writeIO = transaction.table().io();
+        if (!(writeIO instanceof IcebergAuthenticatedFileIO) || !(table instanceof HasTableOperations)) {
+            return table.newScan();
+        }
+        // TransactionTable cannot scan. Keep the original table's metadata and references, but use
+        // authenticated IO because the SDK can read multiple manifests on its shared planning pool.
+        TableOperations scanOperations = new IcebergAuthenticatedTableOperations(
+                ((HasTableOperations) table).operations(), writeIO);
+        Table scanTable = table instanceof BaseTable
+                ? new BaseTable(scanOperations, table.name(), ((BaseTable) table).reporter())
+                : new BaseTable(scanOperations, table.name());
+        return scanTable.newScan();
     }
 
     /**
@@ -710,20 +761,33 @@ public class IcebergTransaction implements Transaction {
      */
     @VisibleForTesting
     org.apache.iceberg.Transaction newWriteTransaction() {
-        if (!writeSchemaContext.isPresent()) {
-            return table.newTransaction();
+        return newWriteTransaction(table);
+    }
+
+    private org.apache.iceberg.Transaction newWriteTransaction(Table writeTable) {
+        if (!(writeTable instanceof HasTableOperations)) {
+            Preconditions.checkState(!writeSchemaContext.isPresent(),
+                    "Iceberg write table %s does not expose table operations", writeTable.name());
+            return writeTable.newTransaction();
         }
-        Preconditions.checkState(table instanceof HasTableOperations,
-                "Iceberg write table %s does not expose table operations", table.name());
-        TableOperations operations = ((HasTableOperations) table).operations();
-        BooleanSupplier requireCurrentPartitionSpec =
-                () -> insertCtx != null && insertCtx.isOverwrite();
-        Table validatingTable = new BaseTable(
-                new ValidatingTableOperations(
-                        operations, writeSchemaContext.get(), requireCurrentPartitionSpec,
-                        table.name()),
-                table.name());
-        return validatingTable.newTransaction();
+        TableOperations operations = ((HasTableOperations) writeTable).operations();
+        FileIO fileIO = operations.io();
+        if (fileIO.getClass() == HadoopFileIO.class && writableAuthenticator() != ExecutionAuthenticator.NO_OP) {
+            // SDK workers escape the caller's doAs. Only adapt stock Hadoop IO: wrapping subclasses
+            // bypasses plugin overrides, while no-op authentication needlessly duplicates manifest caches.
+            FileIO authenticatedIO = IcebergAuthenticatedFileIO.withAuthentication(
+                    (HadoopFileIO) fileIO, writableAuthenticator());
+            operations = new IcebergAuthenticatedTableOperations(operations, authenticatedIO);
+        } else if (!writeSchemaContext.isPresent()) {
+            return writeTable.newTransaction();
+        }
+        if (writeSchemaContext.isPresent()) {
+            operations = new ValidatingTableOperations(operations, writeSchemaContext.get(),
+                    () -> insertCtx != null && insertCtx.isOverwrite(), writeTable.name());
+        }
+        return writeTable instanceof BaseTable
+                ? Transactions.newTransaction(writeTable.name(), operations, ((BaseTable) writeTable).reporter())
+                : Transactions.newTransaction(writeTable.name(), operations);
     }
 
     /**
@@ -829,6 +893,7 @@ public class IcebergTransaction implements Transaction {
     @Override
     public void rollback() {
         try {
+            cleanupReportedFiles();
             if (isRewriteMode) {
                 // Clear the collected files for rewrite mode
                 synchronized (filesToDelete) {
@@ -839,9 +904,52 @@ public class IcebergTransaction implements Transaction {
                 }
                 LOG.info("Rewrite transaction rolled back");
             }
-            // For insert mode, do nothing as original implementation
         } finally {
             releaseWritableTableLease();
+        }
+    }
+
+    private void cleanupReportedFiles() {
+        List<TIcebergCommitData> pending;
+        synchronized (this) {
+            pending = new ArrayList<>(commitDataList);
+            commitDataList.clear();
+        }
+        Table rollbackTable = table;
+        if (commitMayHaveSucceeded) {
+            LOG.warn("Preserving {} reported Iceberg files because the commit may have succeeded", pending.size());
+            return;
+        }
+        if (rollbackTable == null || pending.isEmpty()) {
+            return;
+        }
+        Set<String> paths = new HashSet<>();
+        for (TIcebergCommitData data : pending) {
+            if (data != null && data.isSetFilePath() && data.getFilePath() != null
+                    && !data.getFilePath().isEmpty()) {
+                paths.add(data.getFilePath());
+            }
+        }
+        if (paths.isEmpty()) {
+            return;
+        }
+        try {
+            // Cleanup must finish before releasing the lease and its generation's FileIO.
+            // If begin failed before acquiring a lease, use the retained metadata ops' credentials.
+            ExecutionAuthenticator authenticator = writableTableLease == null
+                    ? ops.getExecutionAuthenticator() : writableAuthenticator();
+            authenticator.execute(() -> {
+                for (String path : paths) {
+                    try {
+                        rollbackTable.io().deleteFile(path);
+                    } catch (Exception e) {
+                        // Keep the original query failure; log cleanup failures for orphan maintenance.
+                        LOG.warn("Failed to delete uncommitted Iceberg file {}: {}", path, e.getMessage());
+                    }
+                }
+            });
+        } catch (Exception e) {
+            LOG.warn("Failed to clean reported Iceberg files: {}", e.getMessage());
         }
     }
 
@@ -934,7 +1042,7 @@ public class IcebergTransaction implements Transaction {
             List<TIcebergCommitData> commitDataList, List<String> referencedDataFiles) {
         applyBaseSnapshotValidation(rowDelta);
         applyConflictDetectionFilter(rowDelta, icebergTable, commitDataList);
-        if (isSerializableIsolationLevel(icebergTable)) {
+        if (rowLevelIsolationLevel == IsolationLevel.SERIALIZABLE) {
             rowDelta.validateNoConflictingDataFiles();
         }
         rowDelta.validateDeletedFiles();
@@ -1059,13 +1167,12 @@ public class IcebergTransaction implements Transaction {
         return Collections.emptyList();
     }
 
-    private boolean isSerializableIsolationLevel(Table icebergTable) {
-        if (icebergTable == null) {
-            return true;
-        }
-        String level = icebergTable.properties()
-                .getOrDefault(DELETE_ISOLATION_LEVEL, DELETE_ISOLATION_LEVEL_DEFAULT);
-        return "serializable".equalsIgnoreCase(level);
+    private IsolationLevel resolveIsolationLevel(Table icebergTable, String property, String defaultLevel) {
+        // Resolve before BE file writes and retain the selection for this statement's commit.
+        // Standard operation settings override the legacy key; parse only the selected value.
+        Map<String, String> properties = icebergTable.properties();
+        return IsolationLevel.fromName(properties.getOrDefault(property,
+                properties.getOrDefault(LEGACY_DELETE_ISOLATION_LEVEL, defaultLevel)));
     }
 
     private boolean shouldRewritePreviousDeleteFiles() {
@@ -1135,6 +1242,28 @@ public class IcebergTransaction implements Transaction {
         return referencedDataFiles;
     }
 
+    /** A row filter clears every partition spec, even when the write produces no files. */
+    private void commitWholeTableOverwrite(List<WriteResult> pendingResults) {
+        OverwriteFiles overwriteFiles = transaction.newOverwrite();
+        if (branchName != null) {
+            overwriteFiles = overwriteFiles.toBranch(branchName);
+        }
+        overwriteFiles = overwriteFiles.scanManifestsWith(ops.getThreadPoolWithPreAuth())
+                .overwriteByRowFilter(Expressions.alwaysTrue())
+                .conflictDetectionFilter(Expressions.alwaysTrue());
+        if (baseSnapshotId != null) {
+            overwriteFiles = overwriteFiles.validateFromSnapshot(baseSnapshotId);
+        }
+        overwriteFiles = overwriteFiles.validateNoConflictingData().validateNoConflictingDeletes();
+        for (WriteResult result : pendingResults) {
+            Preconditions.checkState(result.referencedDataFiles().length == 0,
+                    "Should have no referenced data files for a whole-table overwrite.");
+            Arrays.stream(result.dataFiles()).forEach(overwriteFiles::addFile);
+        }
+        overwriteFiles.commit();
+        hasStagedUpdates = true;
+    }
+
     private void commitReplaceTxn(List<WriteResult> pendingResults) {
         if (pendingResults.isEmpty()) {
             // such as : insert overwrite table `dst_tb` select * from `empty_tb`
@@ -1149,7 +1278,7 @@ public class IcebergTransaction implements Transaction {
                     overwriteFiles = overwriteFiles.toBranch(branchName);
                 }
                 overwriteFiles = overwriteFiles.scanManifestsWith(ops.getThreadPoolWithPreAuth());
-                TableScan overwriteScan = table.newScan();
+                TableScan overwriteScan = newWriteScan();
                 if (branchName != null) {
                     overwriteScan = overwriteScan.useRef(branchName);
                 }

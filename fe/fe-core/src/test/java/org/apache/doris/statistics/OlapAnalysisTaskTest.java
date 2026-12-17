@@ -40,6 +40,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.SessionVariable;
@@ -153,6 +154,8 @@ public class OlapAnalysisTaskTest {
                 result = "catalogName";
                 databaseIf.getId();
                 result = 20001;
+                databaseIf.getFullName();
+                result = "dbName";
             }
         };
 
@@ -181,20 +184,15 @@ public class OlapAnalysisTaskTest {
 
                 @Mock
             public void runQuery(String sql) {
-                Assertions.assertEquals("WITH cte1 AS (SELECT `null` FROM `catalogName`.`${dbName}`.`null`  "
+                Assertions.assertEquals("WITH cte1 AS (SELECT `null` FROM `catalogName`.`dbName`.`null`  "
                         + "${sampleHints} ${limit} ), cte2 AS (SELECT CONCAT(30001, '-', -1, '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, ${ndvFunction} as `ndv`, "
                         + "ROUND(SUM(CASE WHEN `null` IS NULL THEN 1 ELSE 0 END) * ${scaleFactor}) AS `null_count`, "
                         + "SUBSTRING(CAST('1' AS STRING), 1, 1024) AS `min`, "
                         + "SUBSTRING(CAST('2' AS STRING), 1, 1024) AS `max`, "
-                        + "COUNT(1) * 4 * ${scaleFactor} AS `data_size`, NOW() FROM cte1), "
-                        + "cte3 AS (SELECT IFNULL(GROUP_CONCAT(CONCAT(REPLACE(REPLACE(t.`column_key`, "
-                        + "\":\", \"\\\\:\"), \";\", \"\\\\;\"), \" :\", ROUND(t.`count` / ${rowCount2}, 2)), "
-                        + "\" ;\"), '') as `hot_value` FROM (SELECT ${subStringColName} as `hash_value`, "
-                        + "MAX(`null`) as `column_key`, COUNT(1) AS `count` FROM cte1 "
-                        + "WHERE `null` IS NOT NULL GROUP BY `hash_value` ORDER BY `count` DESC LIMIT 10) t) "
-                        + "SELECT * FROM cte2 CROSS JOIN cte3", sql);
+                        + "COUNT(1) * 4 * ${scaleFactor} AS `data_size`, NOW() AS `update_time`, "
+                        + "null as `hot_value` FROM cte1) SELECT * FROM cte2", sql);
             }
         };
 
@@ -215,7 +213,7 @@ public class OlapAnalysisTaskTest {
             public void runQuery(String sql) {
                 Assertions.assertEquals("WITH cte1 AS (SELECT MAX(t0.`col_value`) as `col_value`, COUNT(1) as `count`,"
                         + " SUM(`len`) as `column_length` FROM (SELECT ${subStringColName} AS `hash_value`, "
-                        + "`null` AS `col_value`, LENGTH(`null`) as `len` FROM `catalogName`.`${dbName}`.`null`  "
+                        + "`null` AS `col_value`, LENGTH(`null`) as `len` FROM `catalogName`.`dbName`.`null`  "
                         + "${sampleHints} ${limit}) as `t0`  GROUP BY `t0`.`hash_value`), "
                         + "cte2 AS ( SELECT CONCAT('30001', '-', '-1', '-', 'null') AS `id`, 10001 AS `catalog_id`, "
                         + "20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, 'null' AS `col_id`, NULL AS `part_id`, "
@@ -413,9 +411,10 @@ public class OlapAnalysisTaskTest {
                 new OlapAnalysisTask.SampleCollectInfo(AnalyzeSampleAlgorithm.FULL, null));
         Assertions.assertEquals("1", params.get("scaleFactor"));
         Assertions.assertEquals("", params.get("sampleHints"));
-        Assertions.assertEquals("(SELECT COUNT(1) FROM cte1 WHERE `${colName}` IS NOT NULL)",
-                params.get("rowCount2"));
-        Assertions.assertEquals("ROUND(NDV(`${colName}`) * ${scaleFactor})", params.get("ndvFunction"));
+        // The linear estimator does not collect hot values, so it fills no hot value param.
+        Assertions.assertNull(params.get("rowCount2"));
+        Assertions.assertNull(params.get("subStringColName"));
+        Assertions.assertEquals("ROUND(NDV(${colName}) * ${scaleFactor})", params.get("ndvFunction"));
         Assertions.assertNull(params.get("preAggHint"));
         Assertions.assertEquals("COUNT(1)", params.get("rowCount"));
         params.clear();
@@ -425,9 +424,9 @@ public class OlapAnalysisTaskTest {
                 new OlapAnalysisTask.SampleCollectInfo(AnalyzeSampleAlgorithm.LINEAR,
                         Pair.of(Lists.newArrayList(1L, 2L), 100L)));
         Assertions.assertEquals("TABLET(1, 2)", params.get("sampleHints"));
-        Assertions.assertEquals("(SELECT COUNT(1) FROM cte1 WHERE `${colName}` IS NOT NULL)",
-                params.get("rowCount2"));
-        Assertions.assertEquals("ROUND(NDV(`${colName}`) * ${scaleFactor})", params.get("ndvFunction"));
+        Assertions.assertNull(params.get("rowCount2"));
+        Assertions.assertNull(params.get("subStringColName"));
+        Assertions.assertEquals("ROUND(NDV(${colName}) * ${scaleFactor})", params.get("ndvFunction"));
         params.clear();
 
         // DUJ1 algorithm with sample tablets: rowCount2 and ndvFunction must reference the cte1
@@ -439,6 +438,7 @@ public class OlapAnalysisTaskTest {
         Assertions.assertEquals("TABLET(1, 2)", params.get("sampleHints"));
         Assertions.assertEquals("(SELECT SUM(`count`) FROM cte1 WHERE `col_value` IS NOT NULL)",
                 params.get("rowCount2"));
+        Assertions.assertEquals("${colName}", params.get("subStringColName"));
         Assertions.assertTrue(params.get("ndvFunction").contains("`t1`.`col_value`"),
                 "DUJ1 ndvFunction must reference cte1 output, got: " + params.get("ndvFunction"));
         params.clear();
@@ -459,7 +459,7 @@ public class OlapAnalysisTaskTest {
         Assertions.assertEquals("TABLET(1, 2)", params.get("sampleHints"));
         Assertions.assertEquals("SUM(`t1`.`count`) * COUNT(`t1`.`col_value`) / (SUM(`t1`.`count`) - SUM(IF(`t1`.`count` = 1 and `t1`.`col_value` is not null, 1, 0)) + SUM(IF(`t1`.`count` = 1 and `t1`.`col_value` is not null, 1, 0)) * SUM(`t1`.`count`) / 1000)", params.get("ndvFunction"));
         Assertions.assertEquals("SUM(t1.count) * 4", params.get("dataSizeFunction"));
-        Assertions.assertEquals("`${colName}`", params.get("subStringColName"));
+        Assertions.assertEquals("${colName}", params.get("subStringColName"));
         Assertions.assertEquals("/*+PREAGGOPEN*/", params.get("preAggHint"));
         params.clear();
 
@@ -518,7 +518,7 @@ public class OlapAnalysisTaskTest {
                         Pair.of(Lists.newArrayList(1L, 2L), 100L)));
         Assertions.assertEquals("10.0", params.get("scaleFactor"));
         Assertions.assertEquals("TABLET(1, 2)", params.get("sampleHints"));
-        Assertions.assertEquals("ROUND(NDV(`${colName}`) * ${scaleFactor})", params.get("ndvFunction"));
+        Assertions.assertEquals("ROUND(NDV(${colName}) * ${scaleFactor})", params.get("ndvFunction"));
         params.clear();
 
         new MockUp<OlapAnalysisTask>() {
@@ -948,6 +948,43 @@ public class OlapAnalysisTaskTest {
     }
 
     @Test
+    public void testBuildSqlParamsQuotesIdentifiers() {
+        CatalogIf catalog = Mockito.mock(CatalogIf.class);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(catalog.getId()).thenReturn(1L);
+        Mockito.when(catalog.getName()).thenReturn("cat`alog");
+        Mockito.when(database.getId()).thenReturn(2L);
+        Mockito.when(database.getFullName()).thenReturn("db`name");
+        Mockito.when(table.getId()).thenReturn(3L);
+        Mockito.when(table.getName()).thenReturn("table`name");
+        Mockito.when(table.getIndexNameById(4L)).thenReturn("index`name");
+
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.catalog = catalog;
+        task.db = database;
+        task.tbl = table;
+        task.col = new Column("col`'name", PrimitiveType.INT);
+        task.info = new AnalysisInfoBuilder()
+                .setIndexId(4L)
+                .setColName("col`'name")
+                .build();
+
+        Map<String, String> params = task.buildSqlParams();
+        Assertions.assertEquals("`cat``alog`", params.get("catalogName"));
+        Assertions.assertEquals("`db``name`", params.get("dbName"));
+        Assertions.assertEquals("`table``name`", params.get("tblName"));
+        Assertions.assertEquals("`col``'name`", params.get("colName"));
+        Assertions.assertEquals("col`''name", params.get("colId"));
+        Assertions.assertEquals("index `index``name`", params.get("index"));
+        Assertions.assertEquals("partition `part``name`", task.getPartitionInfo("part`name"));
+
+        String sql = new StringSubstitutor(params).replace(BaseAnalysisTask.FULL_ANALYZE_WITHOUT_HOT_VALUE_TEMPLATE);
+        Assertions.assertTrue(sql.contains("FROM (SELECT `col``'name` FROM "
+                + "`cat``alog`.`db``name`.`table``name` index `index``name`) __lc_t"), sql);
+    }
+
+    @Test
     public void testFullAnalyzeTemplateRendersLengthAssert() {
         // Confirm the rendered FULL_ANALYZE_TEMPLATE wraps the base table in a subquery
         // and carries the assert_true clause for a string column.
@@ -960,10 +997,10 @@ public class OlapAnalysisTaskTest {
         params.put("idxId", "3");
         params.put("colId", "s");
         params.put("dataSizeFunction", "100");
-        params.put("catalogName", "internal");
-        params.put("dbName", "db1");
-        params.put("colName", "s");
-        params.put("tblName", "tbl1");
+        params.put("catalogName", SqlUtils.getIdentSql("internal"));
+        params.put("dbName", SqlUtils.getIdentSql("db1"));
+        params.put("colName", SqlUtils.getIdentSql("s"));
+        params.put("tblName", SqlUtils.getIdentSql("tbl1"));
         params.put("index", "");
         params.put("lengthAssert",
                 ", assert_true(`s` IS NULL OR LENGTH(`s`) <= 1024, '"
@@ -987,10 +1024,10 @@ public class OlapAnalysisTaskTest {
         params.put("idxId", "3");
         params.put("colId", "id");
         params.put("dataSizeFunction", "100");
-        params.put("catalogName", "internal");
-        params.put("dbName", "db1");
-        params.put("colName", "id");
-        params.put("tblName", "tbl1");
+        params.put("catalogName", SqlUtils.getIdentSql("internal"));
+        params.put("dbName", SqlUtils.getIdentSql("db1"));
+        params.put("colName", SqlUtils.getIdentSql("id"));
+        params.put("tblName", SqlUtils.getIdentSql("tbl1"));
         params.put("index", "");
         params.put("lengthAssert", "");
         StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
@@ -1009,11 +1046,11 @@ public class OlapAnalysisTaskTest {
         params.put("tblId", "2");
         params.put("idxId", "3");
         params.put("colId", "col1");
-        params.put("colName", "col1");
+        params.put("colName", SqlUtils.getIdentSql("col1"));
         params.put("dataSizeFunction", "SUM(LENGTH(`col1`))");
-        params.put("catalogName", "internal");
-        params.put("dbName", "db1");
-        params.put("tblName", "tbl1");
+        params.put("catalogName", SqlUtils.getIdentSql("internal"));
+        params.put("dbName", SqlUtils.getIdentSql("db1"));
+        params.put("tblName", SqlUtils.getIdentSql("tbl1"));
         params.put("index", "");
         params.put("hotValueCollectCount", "10");
         params.put("subStringColName", "`col1`");
@@ -1117,7 +1154,7 @@ public class OlapAnalysisTaskTest {
     }
 
     @Test
-    public void testDoSampleAlwaysCollectsHotValue() throws Exception {
+    public void testDoSampleHotValueByAlgorithm() throws Exception {
         CatalogIf catalogIf = Mockito.mock(CatalogIf.class);
         DatabaseIf databaseIf = Mockito.mock(DatabaseIf.class);
         OlapTable tableIf = Mockito.mock(OlapTable.class);
@@ -1133,16 +1170,6 @@ public class OlapAnalysisTaskTest {
         Mockito.doReturn(new ResultRow(Lists.newArrayList("1", "2"))).when(task).collectMinMax();
         Mockito.doNothing().when(task).getSampleParams(ArgumentMatchers.any(), ArgumentMatchers.anyLong(),
                 ArgumentMatchers.any());
-        Mockito.doAnswer(invocation -> {
-            String sql = invocation.getArgument(0);
-            Assertions.assertTrue(sql.contains("as `hot_value`"), sql);
-            Assertions.assertTrue(sql.contains("cte3"), sql);
-            Assertions.assertTrue(sql.contains("CROSS JOIN cte3"), sql);
-            Assertions.assertTrue(sql.contains("LIMIT 10"), sql);
-            Assertions.assertFalse(sql.contains("null as `hot_value`"), sql);
-            return null;
-        }).when(task).runQuery(Mockito.anyString());
-
         task.col = new Column("testCol", Type.fromPrimitiveType(PrimitiveType.INT),
                 true, null, null, null);
         task.tbl = tableIf;
@@ -1155,11 +1182,39 @@ public class OlapAnalysisTaskTest {
         task.db = databaseIf;
         task.tableSample = new TableSample(false, 100L);
 
-        Mockito.doReturn(new OlapAnalysisTask.SampleCollectInfo(AnalyzeSampleAlgorithm.LINEAR, null))
-                .when(task).getSampleCollectInfo(ArgumentMatchers.anyLong());
+        // The linear estimator does not collect hot values: the extra GROUP BY over the sampled
+        // column is the dominant cost of LINEAR_ANALYZE_TEMPLATE.
+        Mockito.doAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            Assertions.assertTrue(sql.contains("null as `hot_value`"), sql);
+            Assertions.assertFalse(sql.contains("cte3"), sql);
+            Assertions.assertFalse(sql.contains("CROSS JOIN cte3"), sql);
+            Assertions.assertFalse(sql.contains("GROUP BY `hash_value`"), sql);
+            // The linear template carries no hot value placeholder at all. Which params each
+            // algorithm fills is pinned by testGetSampleParams.
+            Assertions.assertFalse(sql.contains("${hotValueCollectCount}"), sql);
+            Assertions.assertFalse(sql.contains("${subStringColName}"), sql);
+            Assertions.assertFalse(sql.contains("${rowCount2}"), sql);
+            return null;
+        }).when(task).runQuery(Mockito.anyString());
+        Mockito.doReturn(new OlapAnalysisTask.SampleCollectInfo(AnalyzeSampleAlgorithm.LINEAR,
+                Pair.of(Lists.newArrayList(1L, 2L), 100L)))
+                .when(task).getSampleCollectInfo(Mockito.anyLong());
         task.doSample();
-        Mockito.doReturn(new OlapAnalysisTask.SampleCollectInfo(AnalyzeSampleAlgorithm.DUJ1, null))
-                .when(task).getSampleCollectInfo(ArgumentMatchers.anyLong());
+
+        // DUJ1 still collects hot values: it derives them from the grouped sample it already
+        // builds for the NDV estimate.
+        Mockito.doAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            Assertions.assertTrue(sql.contains("as `hot_value`"), sql);
+            Assertions.assertTrue(sql.contains("CROSS JOIN cte3"), sql);
+            Assertions.assertTrue(sql.contains("LIMIT 10"), sql);
+            Assertions.assertFalse(sql.contains("null as `hot_value`"), sql);
+            return null;
+        }).when(task).runQuery(Mockito.anyString());
+        Mockito.doReturn(new OlapAnalysisTask.SampleCollectInfo(AnalyzeSampleAlgorithm.DUJ1,
+                Pair.of(Lists.newArrayList(1L, 2L), 100L)))
+                .when(task).getSampleCollectInfo(Mockito.anyLong());
         task.doSample();
     }
 

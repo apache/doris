@@ -37,6 +37,7 @@ import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.FileQueryScanNode;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SplitAssignment;
+import org.apache.doris.datasource.SplitProducer;
 import org.apache.doris.datasource.TableFormatType;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HivePartition;
@@ -54,6 +55,7 @@ import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.spi.Split;
 import org.apache.doris.statistics.StatisticalType;
 import org.apache.doris.thrift.TExplainLevel;
@@ -89,6 +91,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -132,6 +135,8 @@ public class HudiScanNode extends HiveScanNode {
     private boolean partitionInit = false;
     private HoodieTimeline timeline;
     private String queryInstant;
+    // Without schema evolution, all native ranges in this scan share the same table schema.
+    private InternalSchema tableInternalSchema;
 
     private final AtomicReference<UserException> batchException = new AtomicReference<>(null);
     private List<HivePartition> prunedPartitions;
@@ -343,6 +348,18 @@ public class HudiScanNode extends HiveScanNode {
         }
     }
 
+    private synchronized InternalSchema getTableInternalSchema() {
+        if (tableInternalSchema == null) {
+            try {
+                TableSchemaResolver schemaUtil = new TableSchemaResolver(hudiClient);
+                tableInternalSchema = AvroInternalSchemaConverter.convert(schemaUtil.getTableAvroSchema(true));
+            } catch (Exception e) {
+                throw new RuntimeException("Cannot get hudi table schema.", e);
+            }
+        }
+        return tableInternalSchema;
+    }
+
     private void setHudiParams(TFileRangeDesc rangeDesc, HudiSplit hudiSplit) {
         TTableFormatFileDesc tableFormatFileDesc = new TTableFormatFileDesc();
         tableFormatFileDesc.setTableFormatType(hudiSplit.getTableFormatType().value());
@@ -368,12 +385,7 @@ public class HudiScanNode extends HiveScanNode {
                 internalSchema = hudiSchemaCacheValue
                         .getCommitInstantInternalSchema(hudiClient, commitInstantTime);
             } else {
-                try {
-                    TableSchemaResolver schemaUtil = new TableSchemaResolver(hudiClient);
-                    internalSchema = AvroInternalSchemaConverter.convert(schemaUtil.getTableAvroSchema(true));
-                } catch (Exception e) {
-                    throw new RuntimeException("Cannot get hudi table schema.", e);
-                }
+                internalSchema = getTableInternalSchema();
             }
         }
         Map<String, String> partitionValues = hudiSplit.getHudiPartitionValues();
@@ -697,14 +709,6 @@ public class HudiScanNode extends HiveScanNode {
     }
 
     @Override
-    protected SplitAssignment createSplitAssignment(Map<String, String> properties,
-            List<String> partitionKeys, boolean admission) {
-        // Hudi still submits eager partition batches and must not block on Hive's small queues.
-        return new SplitAssignment(backendPolicy, this, this::splitToScanRange,
-                properties, partitionKeys, admission);
-    }
-
-    @Override
     public void startSplit(int numBackends) {
         ensureHmsRuntimeGeneration();
         if (prunedPartitions.isEmpty()) {
@@ -712,25 +716,33 @@ public class HudiScanNode extends HiveScanNode {
             releaseFsViewOnce();
             return;
         }
+        Executor splitExecutor = getSplitTaskExecutor();
         acquireFsViewLease();
         ExecutorService scheduleExecutor = Env.getCurrentEnv().getExtMetaCacheMgr().getScheduleExecutor();
         Executor producerExecutor = Env.getCurrentEnv().getExtMetaCacheMgr().getFileListingExecutor();
         long startTime = System.currentTimeMillis();
-        BatchFsViewOwner createdOwner = new BatchFsViewOwner(
+        BatchFsViewOwner batchOwner = new BatchFsViewOwner(
                 splitAssignment, fsViewLease, scheduleExecutor, producerExecutor);
-        BatchFsViewOwner batchOwner = createdOwner;
         ConnectContext connectContext = ConnectContext.get();
         StatementContext statementContext = connectContext == null ? null : connectContext.getStatementContext();
         if (statementContext != null) {
+            StmtExecutor executor = connectContext.getExecutor();
+            Closeable statementCleanup = () -> {
+                // GetFlightInfo ends the statement before the BE fetches deferred DoGet splits.
+                // Capture this executor: processor cleanup can clear it from the connection context.
+                if (executor == null || !executor.isDeferredForArrowFlight()) {
+                    batchOwner.close();
+                }
+            };
             try {
-                batchOwner = statementContext.getOrRegisterStatementResource(
-                        batchFsViewResourceKey, () -> createdOwner);
-                if (batchOwner != createdOwner) {
-                    createdOwner.finish();
+                Closeable registered = statementContext.getOrRegisterStatementResource(
+                        batchFsViewResourceKey, () -> statementCleanup);
+                if (registered != statementCleanup) {
+                    batchOwner.finish();
                     throw new IllegalStateException("Hudi batch split owner was registered twice");
                 }
             } catch (RuntimeException e) {
-                createdOwner.finish();
+                batchOwner.finish();
                 throw e;
             }
         }
@@ -739,8 +751,8 @@ public class HudiScanNode extends HiveScanNode {
         splitAssignment.addCloseable(finalBatchOwner);
         // Publish the owner before the blocking timeline sync: cancellation can now signal the
         // sync thread, and the owner keeps the lease until the sync actually terminates.
-        finalBatchOwner.beginSync(Thread.currentThread());
         try {
+            finalBatchOwner.beginSync(Thread.currentThread());
             syncFsView();
         } catch (RuntimeException e) {
             finalBatchOwner.finish();
@@ -777,6 +789,7 @@ public class HudiScanNode extends HiveScanNode {
                         break;
                     }
                     pendingTasks.incrementAndGet();
+                    AtomicBoolean deliverySubmitted = new AtomicBoolean();
                     TerminalTask partitionTask = terminalTask(() -> {
                         try {
                             ensureHmsRuntimeGeneration();
@@ -787,13 +800,28 @@ public class HudiScanNode extends HiveScanNode {
                             }
                             if (splitAssignment.needMoreSplit()) {
                                 ensureHmsRuntimeGeneration();
-                                splitAssignment.addToQueue(allFiles);
+                                pendingTasks.incrementAndGet();
+                                deliverySubmitted.set(true);
+                                new SplitProducer(splitAssignment, splitExecutor, createSplitBatchSource(allFiles),
+                                        failure -> {
+                                            try {
+                                                if (failure != null) {
+                                                    recordBatchException(failure);
+                                                }
+                                            } finally {
+                                                splittersOnFlight.release();
+                                                taskFinished.run();
+                                            }
+                                        }).start();
                             }
                         } catch (Throwable t) {
                             recordBatchException(t);
                         }
                     }, () -> {
-                        splittersOnFlight.release();
+                        // A parked delivery still owns this partition's buffered splits and admission slot.
+                        if (!deliverySubmitted.get()) {
+                            splittersOnFlight.release();
+                        }
                         taskFinished.run();
                     });
                     try {
@@ -816,6 +844,19 @@ public class HudiScanNode extends HiveScanNode {
             recordBatchException(e);
             finalBatchOwner.cancelProducer(producerTask);
         }
+    }
+
+    @VisibleForTesting
+    public SplitProducer.BatchSource createSplitBatchSource(List<Split> splits) {
+        Iterator<Split> iterator = splits.iterator();
+        return () -> {
+            List<Split> batch = SplitProducer.newBatch(splitAssignment.getSplitBatchSize());
+            while (batch.size() < splitAssignment.getSplitBatchSize()
+                    && splitAssignment.needMoreSplit() && iterator.hasNext()) {
+                batch.add(iterator.next());
+            }
+            return batch;
+        };
     }
 
     private TerminalTask terminalTask(Runnable task, Runnable taskFinished) {
@@ -929,7 +970,11 @@ public class HudiScanNode extends HiveScanNode {
         }
 
         void beginSync(Thread thread) {
+            // Publish before checking cancellation so close either sees this thread or is observed here.
             syncThread = thread;
+            if (stopping.get()) {
+                throw new CancellationException("Hudi filesystem-view sync was cancelled");
+            }
         }
 
         void endSync() {
@@ -1065,7 +1110,11 @@ public class HudiScanNode extends HiveScanNode {
         }
 
         void beginSync(Thread thread) {
+            // Publish before checking cancellation so close either sees this thread or is observed here.
             syncThread = thread;
+            if (stopping.get()) {
+                throw new CancellationException("Hudi filesystem-view sync was cancelled");
+            }
         }
 
         void endSync() {
@@ -1120,6 +1169,9 @@ public class HudiScanNode extends HiveScanNode {
 
     @Override
     public boolean isBatchMode() {
+        if (!isBatchModeEnabled()) {
+            return false;
+        }
         if (incrementalRead && !incrementalRelation.fallbackFullTableScan()) {
             return false;
         }

@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_predefine_ddl", "p0") { 
+suite("test_predefine_ddl", "p0,nonConcurrent") {
+    setFeConfigTemporary([enable_variant_v2: false]) {
+    assertFalse(getFeConfig("enable_variant_v2").toBoolean())
 
     def timeout = 60000
     def delta_time = 1000
@@ -36,11 +38,12 @@ suite("test_predefine_ddl", "p0") {
         assertTrue(useTime <= OpTimeout, "wait_for_latest_op_on_table_finish timeout")
     }
 
-    sql """ set default_variant_enable_doc_mode = false """
-    sql """ set default_variant_enable_typed_paths_to_sparse = false """
-    sql """ set default_variant_max_subcolumns_count = 10 """
-    sql """ set default_variant_max_sparse_column_statistics_size = 10 """
-    sql """ set default_variant_sparse_hash_shard_count = 10 """
+    sql """ set debug_variant_enable_doc_mode = false """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
+    sql """ set debug_variant_enable_typed_paths_to_sparse = false """
+    sql """ set debug_variant_max_subcolumns_count = 10 """
+    sql """ set debug_variant_max_sparse_column_statistics_size = 10 """
+    sql """ set debug_variant_doc_hash_shard_count = 10 """
 
     def tableName = "test_ddl_table"
 
@@ -164,7 +167,7 @@ suite("test_predefine_ddl", "p0") {
             `var` variant<
                 MATCH_NAME 'ab' : int,
                 MATCH_NAME 'ab' : string,
-                properties("variant_max_subcolumns_count" = "10", "variant_enable_typed_paths_to_sparse" = "true")
+                properties("variant_max_subcolumns_count" = "10")
             > NULL,
             INDEX idx_ab (var) USING INVERTED PROPERTIES("field_pattern"="ab", "parser"="unicode", "support_phrase" = "true") COMMENT ''
         ) ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`)
@@ -336,8 +339,8 @@ suite("test_predefine_ddl", "p0") {
     BUCKETS 1 PROPERTIES ( "replication_allocation" = "tag.location.default: 1")"""
 
     sql "DROP TABLE IF EXISTS ${tableName}"
-    sql "set default_variant_max_subcolumns_count = 10"
-    sql "set default_variant_enable_typed_paths_to_sparse = false"
+    sql "set debug_variant_max_subcolumns_count = 10"
+    sql "set debug_variant_enable_typed_paths_to_sparse = false"
     sql """CREATE TABLE ${tableName} (
         `id` bigint NULL,
         `var` variant NULL
@@ -370,4 +373,5 @@ suite("test_predefine_ddl", "p0") {
 
     sql "create index idx_ab4 on ${tableName} (var2) using inverted properties(\"parser\"=\"unicode\")"
     wait_for_latest_op_on_table_finish("${tableName}", timeout)
+    }
 }

@@ -17,6 +17,7 @@
 
 #include "storage/index/ann/ann_index_writer.h"
 
+#include <CLucene.h> // IWYU pragma: keep
 #include <CLucene/store/RAMDirectory.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gmock/gmock.h>
@@ -27,6 +28,10 @@
 #include <vector>
 
 #include "common/config.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
+#include "core/pod_array.h"
+#include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/ann/vector_search_utils.h"
 #include "storage/index/index_file_writer.h"
@@ -43,6 +48,9 @@ public:
     MockVectorIndex() { _dimension = 4; } // Set dimension for test
     MOCK_METHOD(doris::Status, train, (Int64 n, const float* vec), (override));
     MOCK_METHOD(doris::Status, add, (Int64 n, const float* vec), (override));
+    MOCK_METHOD(doris::Status, add_with_ids, (Int64 n, const float* vec, const Int64* rowids),
+                (override));
+    MOCK_METHOD(Int64, get_num_rows_in_index, (), (const, override));
     MOCK_METHOD(doris::Status, ann_topn_search,
                 (const float* query_vec, int k, const segment_v2::IndexSearchParameters& params,
                  segment_v2::IndexSearchResult& result),
@@ -52,8 +60,9 @@ public:
                  const segment_v2::IndexSearchParameters& params,
                  segment_v2::IndexSearchResult& result),
                 (override));
-    MOCK_METHOD(doris::Status, save, (lucene::store::Directory * dir), (override));
-    MOCK_METHOD(doris::Status, load, (lucene::store::Directory * dir), (override));
+    MOCK_METHOD(doris::Status, save, (AnnIndexSink * sink), (override));
+    MOCK_METHOD(doris::Status, load, (AnnIndexSource * source, const io::IOContext* io_ctx),
+                (override));
     MOCK_METHOD(Int64, get_min_train_rows, (), (const, override));
 };
 
@@ -221,6 +230,221 @@ TEST_F(AnnIndexWriterTest, TestAddArrayValuesEmptyRows) {
     // Test with zero rows
     Status status = writer->add_array_values(sizeof(float), nullptr, nullptr, nullptr, 0);
     EXPECT_TRUE(status.ok());
+}
+
+// The caller advances the item/null pointers, while offsets may start at a nonzero base.
+TEST_F(AnnIndexWriterTest, TestAddArrayValuesFromFirstItem) {
+    TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
+    writer.set_vector_index(std::make_shared<MockVectorIndex>());
+    const float values[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const uint8_t nulls[] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint64_t offsets[] = {100, 104, 108};
+    ASSERT_TRUE(writer.add_array_values(sizeof(float), values + 4, nulls + 4,
+                                        reinterpret_cast<const uint8_t*>(offsets), 2)
+                        .ok());
+    EXPECT_EQ(std::vector<float>(writer._buffered_vectors.begin(), writer._buffered_vectors.end()),
+              (std::vector<float> {5, 6, 7, 8, 9, 10, 11, 12}));
+}
+
+TEST_F(AnnIndexWriterTest, RejectNullElementsWithoutWriteTypeHint) {
+    TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
+    writer.set_vector_index(std::make_shared<MockVectorIndex>());
+    const float values[] = {1, 0, 3, 4};
+    const uint8_t nulls[] = {0, 1, 0, 0};
+    const uint64_t offsets[] = {0, 4};
+    // Compaction and index rebuilds must reject NULL coordinates just like new loads.
+    auto status = writer.add_array_values(sizeof(float), reinterpret_cast<const uint8_t*>(values),
+                                          nulls, reinterpret_cast<const uint8_t*>(offsets), 1);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("NULL elements"), std::string::npos);
+    EXPECT_EQ(writer._num_rows_in_data_file, 0);
+    EXPECT_EQ(writer._num_rows_in_index_file, 0);
+    EXPECT_TRUE(writer._buffered_vectors.empty());
+}
+
+TEST_F(AnnIndexWriterTest, RejectNullElementsBeforeChangingBuffers) {
+    const bool previous = config::enable_ann_index_empty_array;
+    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
+    for (bool allow_empty : {false, true}) {
+        config::enable_ann_index_empty_array = allow_empty;
+        TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
+        writer.set_vector_index(std::make_shared<MockVectorIndex>());
+        const float values[] = {1, 2, 3, 4, 5, 6, 7, 8};
+        const auto* value_ptr = reinterpret_cast<const uint8_t*>(values);
+        // Index input offsets may already be rebased to a preceding batch's item count.
+        const uint64_t offsets[] = {100, 104, 108};
+        ASSERT_TRUE(writer.add_array_values(sizeof(float), value_ptr, nullptr,
+                                            reinterpret_cast<const uint8_t*>(offsets), 1)
+                            .ok());
+        for (size_t position = 0; position < 8; ++position) {
+            std::vector<uint8_t> nulls(8, 0);
+            nulls[position] = 1;
+            auto status = writer.add_array_values(sizeof(float), value_ptr, nulls.data(),
+                                                  reinterpret_cast<const uint8_t*>(offsets), 2);
+            ASSERT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("NULL elements"), std::string::npos);
+            EXPECT_NE(status.to_string().find("row: " + std::to_string(position / 4)),
+                      std::string::npos);
+            EXPECT_EQ(writer._num_rows_in_data_file, 1);
+            EXPECT_EQ(writer._num_rows_in_index_file, 1);
+            EXPECT_EQ(writer._buffered_vectors.size(), 4);
+            EXPECT_TRUE(writer._data_row_ids_in_index.empty());
+            EXPECT_FALSE(writer._has_empty_arrays);
+        }
+    }
+}
+
+TEST_F(AnnIndexWriterTest, DistinguishEmptyArraysFromNullElements) {
+    const bool previous = config::enable_ann_index_empty_array;
+    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
+    config::enable_ann_index_empty_array = true;
+    TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
+    writer.set_vector_index(std::make_shared<MockVectorIndex>());
+    const float values[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const auto* value_ptr = reinterpret_cast<const uint8_t*>(values);
+    const uint64_t offsets[] = {100, 100, 104, 104, 108, 108};
+    uint8_t nulls[] = {0, 0, 0, 0, 0, 1, 0, 0};
+    auto status = writer.add_array_values(sizeof(float), value_ptr, nulls,
+                                          reinterpret_cast<const uint8_t*>(offsets), 5);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("NULL elements"), std::string::npos);
+    EXPECT_NE(status.to_string().find("row: 3"), std::string::npos);
+    EXPECT_EQ(writer._num_rows_in_data_file, 0);
+    EXPECT_EQ(writer._num_rows_in_index_file, 0);
+    EXPECT_TRUE(writer._buffered_vectors.empty());
+    EXPECT_TRUE(writer._data_row_ids_in_index.empty());
+    EXPECT_FALSE(writer._has_empty_arrays);
+
+    nulls[5] = 0;
+    ASSERT_TRUE(writer.add_array_values(sizeof(float), value_ptr, nulls,
+                                        reinterpret_cast<const uint8_t*>(offsets), 5)
+                        .ok());
+    EXPECT_EQ(writer._num_rows_in_data_file, 5);
+    EXPECT_EQ(writer._num_rows_in_index_file, 2);
+    EXPECT_EQ(std::vector<Int64>(writer._data_row_ids_in_index.begin(),
+                                 writer._data_row_ids_in_index.end()),
+              (std::vector<Int64> {1, 3}));
+    const uint64_t empty_offsets[] = {108, 108};
+    EXPECT_TRUE(writer.add_array_values(sizeof(float), nullptr, nullptr,
+                                        reinterpret_cast<const uint8_t*>(empty_offsets), 1)
+                        .ok());
+    EXPECT_EQ(writer._num_rows_in_data_file, 6);
+    EXPECT_EQ(writer._num_rows_in_index_file, 2);
+}
+
+TEST_F(AnnIndexWriterTest, EmptyArraysRequireOptInBeforeChangingBuffers) {
+    const bool previous = config::enable_ann_index_empty_array;
+    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
+    config::enable_ann_index_empty_array = false;
+    TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
+    writer.set_vector_index(std::make_shared<MockVectorIndex>());
+    const float values[] = {1, 2, 3, 4};
+    const uint64_t offsets[] = {0, 4, 4};
+    auto status = writer.add_array_values(sizeof(float), reinterpret_cast<const uint8_t*>(values),
+                                          nullptr, reinterpret_cast<const uint8_t*>(offsets), 2);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("enable_ann_index_empty_array=true"), std::string::npos);
+    EXPECT_EQ(writer._num_rows_in_data_file, 0);
+    EXPECT_EQ(writer._num_rows_in_index_file, 0);
+    EXPECT_TRUE(writer._buffered_vectors.empty());
+    EXPECT_FALSE(writer._has_empty_arrays);
+    EXPECT_TRUE(writer.add_array_values(sizeof(float), reinterpret_cast<const uint8_t*>(values),
+                                        nullptr, reinterpret_cast<const uint8_t*>(offsets), 1)
+                        .ok());
+    const uint64_t empty[] = {0, 0};
+    EXPECT_FALSE(writer.add_array_values(sizeof(float), nullptr, nullptr,
+                                         reinterpret_cast<const uint8_t*>(empty), 1)
+                         .ok());
+    EXPECT_EQ(writer._num_rows_in_data_file, 1);
+    EXPECT_EQ(writer._num_rows_in_index_file, 1);
+
+    config::enable_ann_index_empty_array = true;
+    ASSERT_TRUE(writer.add_array_values(sizeof(float), reinterpret_cast<const uint8_t*>(values),
+                                        nullptr, reinterpret_cast<const uint8_t*>(offsets), 2)
+                        .ok());
+    EXPECT_EQ(writer._num_rows_in_data_file, 3);
+    EXPECT_EQ(writer._num_rows_in_index_file, 2);
+    EXPECT_EQ(std::vector<Int64>(writer._data_row_ids_in_index.begin(),
+                                 writer._data_row_ids_in_index.end()),
+              (std::vector<Int64> {0, 1}));
+
+    config::enable_ann_index_empty_array = false;
+    EXPECT_FALSE(writer.add_array_values(sizeof(float), nullptr, nullptr,
+                                         reinterpret_cast<const uint8_t*>(empty), 1)
+                         .ok());
+    EXPECT_EQ(writer._num_rows_in_data_file, 3);
+    EXPECT_EQ(writer._num_rows_in_index_file, 2);
+    EXPECT_EQ(writer._buffered_vectors.size(), 8);
+}
+
+TEST_F(AnnIndexWriterTest, EmptyArraysPreserveRowidsAcrossBatches) {
+    const bool previous_empty_array = config::enable_ann_index_empty_array;
+    config::enable_ann_index_empty_array = true;
+    Defer restore_empty_array([&] { config::enable_ann_index_empty_array = previous_empty_array; });
+    TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
+    writer.set_vector_index(std::make_shared<MockVectorIndex>());
+    const std::vector<float> values {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint64_t dense[] = {100, 104};
+    ASSERT_TRUE(writer.add_array_values(sizeof(float),
+                                        reinterpret_cast<const uint8_t*>(values.data()), nullptr,
+                                        reinterpret_cast<const uint8_t*>(dense), 1)
+                        .ok());
+    EXPECT_TRUE(writer._data_row_ids_in_index.empty());
+
+    // Data-file rows 1 and 3 are empty; the two vectors keep row IDs 2 and 4.
+    const uint64_t sparse[] = {200, 200, 204, 204, 208};
+    ASSERT_TRUE(writer.add_array_values(sizeof(float),
+                                        reinterpret_cast<const uint8_t*>(values.data()), nullptr,
+                                        reinterpret_cast<const uint8_t*>(sparse), 4)
+                        .ok());
+    const uint64_t empty[] = {300, 300, 300};
+    ASSERT_TRUE(writer.add_array_values(sizeof(float), nullptr, nullptr,
+                                        reinterpret_cast<const uint8_t*>(empty), 2)
+                        .ok());
+    ASSERT_TRUE(writer.add_array_values(sizeof(float),
+                                        reinterpret_cast<const uint8_t*>(values.data()), nullptr,
+                                        reinterpret_cast<const uint8_t*>(dense), 1)
+                        .ok());
+    EXPECT_EQ(writer._num_rows_in_data_file, 8);
+    EXPECT_EQ(writer._num_rows_in_index_file, 4);
+    EXPECT_EQ(std::vector<Int64>(writer._data_row_ids_in_index.begin(),
+                                 writer._data_row_ids_in_index.end()),
+              (std::vector<Int64> {0, 2, 4, 7}));
+    EXPECT_TRUE(writer._has_empty_arrays);
+    EXPECT_EQ(std::vector<float>(writer._buffered_vectors.begin(), writer._buffered_vectors.end()),
+              (std::vector<float> {1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4}));
+}
+
+TEST_F(AnnIndexWriterTest, FinishUsesSparseLabelsIncludingAllEmptySegments) {
+    const bool previous_empty_array = config::enable_ann_index_empty_array;
+    config::enable_ann_index_empty_array = true;
+    Defer restore_empty_array([&] { config::enable_ann_index_empty_array = previous_empty_array; });
+    const auto previous_min = config::ann_index_build_min_segment_rows;
+    config::ann_index_build_min_segment_rows = 0;
+    Defer restore([&] { config::ann_index_build_min_segment_rows = previous_min; });
+    for (bool all_empty : {false, true}) {
+        TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
+        auto index = std::make_shared<MockVectorIndex>();
+        writer.set_vector_index(index);
+        const float values[] = {1, 2, 3, 4};
+        const uint64_t offsets[] = {50, 50, all_empty ? 50UL : 54UL};
+        ASSERT_TRUE(writer.add_array_values(sizeof(float), reinterpret_cast<const uint8_t*>(values),
+                                            nullptr, reinterpret_cast<const uint8_t*>(offsets), 2)
+                            .ok());
+        EXPECT_CALL(*index, get_min_train_rows()).WillOnce(testing::Return(all_empty ? 128 : 0));
+        EXPECT_CALL(*index, train(testing::_, testing::_)).Times(0);
+        EXPECT_CALL(*index, add(testing::_, testing::_)).Times(0);
+        EXPECT_CALL(*index, add_with_ids(all_empty ? 0 : 1, testing::_, testing::_))
+                .WillOnce(testing::Invoke([&](Int64 n, const float* vec, const Int64* rowids) {
+                    if (n != 0) {
+                        EXPECT_EQ(rowids[0], 1);
+                        EXPECT_EQ(vec[3], 4);
+                    }
+                    return Status::OK();
+                }));
+        EXPECT_CALL(*index, save(testing::_)).WillOnce(testing::Return(Status::OK()));
+        ASSERT_TRUE(writer.finish().ok());
+    }
 }
 
 TEST_F(AnnIndexWriterTest, TestAddArrayValuesWrongDimension) {
@@ -919,6 +1143,228 @@ TEST_F(AnnIndexWriterTest, TestIVFOnDiskMinTrainRows) {
 
     index.build(params);
     EXPECT_EQ(index.get_min_train_rows(), 7);
+}
+
+// ---- ivf_cluster_rows: per-segment nlist ----
+
+TEST(AnnIndexAdaptiveNlistTest, RoundsRowsPerClusterAndClamps) {
+    // nlist = round(rows / ivf_cluster_rows), at least 1, at most the BE cap.
+    const int64_t max = config::ann_index_ivf_max_nlist;
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(384 * 3, 384, max), 3);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, max), 260); // 260.4 -> 260
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(50000, 384, max), 130);  // 130.2 -> 130
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(576, 384, max), 2);      // 1.5 rounds up
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100, 384, max), 1); // fewer rows than a list
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(1, 384, max), 1);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t {1} << 40, 1, max), max);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, 100), 100); // configured cap
+}
+
+namespace {
+std::unique_ptr<TabletIndex> make_ivf_index(const std::map<std::string, std::string>& extra) {
+    std::map<std::string, std::string> props = {{"index_type", "ivf"},
+                                                {"metric_type", "l2_distance"},
+                                                {"dim", "4"},
+                                                {"quantizer", "flat"}};
+    for (const auto& [k, v] : extra) {
+        props[k] = v;
+    }
+    auto tablet_index = std::make_unique<TabletIndex>();
+    tablet_index->_index_type = IndexType::ANN;
+    tablet_index->_properties = props;
+    tablet_index->_index_id = 1;
+    tablet_index->_index_name = "test_ann_index";
+    return tablet_index;
+}
+
+std::vector<float> make_vectors(size_t rows) {
+    std::vector<float> v(rows * 4);
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i] = static_cast<float>((i * 7919) % 101) / 10.0f;
+    }
+    return v;
+}
+
+std::vector<uint64_t> make_offsets(size_t rows) {
+    std::vector<uint64_t> offsets(rows + 1);
+    for (size_t i = 0; i <= rows; ++i) {
+        offsets[i] = i * 4;
+    }
+    return offsets;
+}
+} // namespace
+
+TEST_F(AnnIndexWriterTest, IvfWithoutNlistUsesDefaultClusterRows) {
+    auto tablet_index = make_ivf_index({});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    EXPECT_EQ(writer->_ivf_cluster_rows, AnnIndexColumnWriter::DEFAULT_IVF_CLUSTER_ROWS);
+}
+
+TEST_F(AnnIndexWriterTest, IvfWithNlistKeepsFixedNlist) {
+    auto tablet_index = make_ivf_index({{"nlist", "3"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    EXPECT_EQ(writer->_ivf_cluster_rows, 0);
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
+    ASSERT_NE(faiss_index, nullptr);
+    EXPECT_EQ(faiss_index->ivf_nlist(), 3);
+}
+
+TEST_F(AnnIndexWriterTest, HnswIgnoresClusterRows) {
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), _tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    EXPECT_EQ(writer->_ivf_cluster_rows, 0);
+}
+
+TEST_F(AnnIndexWriterTest, IvfClusterRowsSizesNlistFromSegmentRowsAndBuilds) {
+    // 10 rows, 4 vectors per list -> nlist = round(2.5) = 3, then train/add/save must succeed.
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "4"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    ASSERT_EQ(writer->_ivf_cluster_rows, 4);
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+
+    ASSERT_TRUE(writer->_apply_adaptive_nlist().ok());
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
+    ASSERT_NE(faiss_index, nullptr);
+    EXPECT_EQ(faiss_index->ivf_nlist(), 3);
+    EXPECT_EQ(faiss_index->get_min_train_rows(), 3);
+}
+
+TEST_F(AnnIndexWriterTest, IvfMaxNlistCapsDerivedNlist) {
+    // 10 rows, 1 vector per list would give nlist 10; the BE config caps it at 4.
+    const int32_t old_max_nlist = config::ann_index_ivf_max_nlist;
+    config::ann_index_ivf_max_nlist = 4;
+    Defer restore_config([&] { config::ann_index_ivf_max_nlist = old_max_nlist; });
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+    ASSERT_TRUE(writer->_apply_adaptive_nlist().ok());
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
+    ASSERT_NE(faiss_index, nullptr);
+    EXPECT_EQ(faiss_index->ivf_nlist(), 4);
+}
+
+TEST_F(AnnIndexWriterTest, IvfClusterRowsFullWorkflow) {
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "4"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+    ASSERT_TRUE(writer->finish().ok());
+}
+
+TEST_F(AnnIndexWriterTest, IvfClusterRowsSkipsSmallSegment) {
+    const int64_t old_min_rows = config::ann_index_build_min_segment_rows;
+    config::ann_index_build_min_segment_rows = 20;
+    Defer restore_config([&] { config::ann_index_build_min_segment_rows = old_min_rows; });
+
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+    ASSERT_TRUE(writer->finish().ok());
+    EXPECT_EQ(writer->_vector_index, nullptr);
+}
+
+// ---- ivf_nprobe_ratio: per-segment nprobe ----
+
+namespace {
+std::unique_ptr<FaissVectorIndex> make_untrained_ivf(int nlist) {
+    FaissBuildParameter params;
+    params.index_type = FaissBuildParameter::IndexType::IVF;
+    params.metric_type = FaissBuildParameter::MetricType::L2;
+    params.quantizer = FaissBuildParameter::Quantizer::FLAT;
+    params.dim = 4;
+    params.ivf_nlist = nlist;
+    auto index = std::make_unique<FaissVectorIndex>();
+    index->build(params);
+    return index;
+}
+
+int nprobe_for(const FaissVectorIndex& index, int nprobe, double ratio) {
+    IVFSearchParameters p;
+    p.nprobe = nprobe;
+    p.nprobe_ratio = ratio;
+    return index.effective_ivf_nprobe(p);
+}
+} // namespace
+
+TEST(AnnIndexNprobeRatioTest, SentinelUsesRealNlistOfTheSegment) {
+    auto index = make_untrained_ivf(10);
+    ASSERT_EQ(index->ivf_nlist(), 10);
+    EXPECT_EQ(nprobe_for(*index, -1, 0.25), 3); // ceil(2.5)
+    EXPECT_EQ(nprobe_for(*index, -1, 0.1), 1);
+    EXPECT_EQ(nprobe_for(*index, -1, 0.11), 2); // ceil(1.1)
+    EXPECT_EQ(nprobe_for(*index, -1, 1.0), 10);
+    EXPECT_EQ(nprobe_for(*index, -1, 1e-6), 1); // at least one list
+
+    auto bigger = make_untrained_ivf(1000);
+    EXPECT_EQ(nprobe_for(*bigger, -1, 0.25), 250); // same ratio, different nlist
+}
+
+TEST(AnnIndexNprobeRatioTest, PositiveNprobeOverridesRatio) {
+    auto index = make_untrained_ivf(10);
+    EXPECT_EQ(nprobe_for(*index, 3, 0.5), 3);
+    EXPECT_EQ(nprobe_for(*index, 50, 0.5), 10); // clamped to nlist
+    EXPECT_EQ(nprobe_for(*index, -1, 0.0), 1);  // FAISS requires nprobe >= 1
 }
 
 } // namespace doris::segment_v2

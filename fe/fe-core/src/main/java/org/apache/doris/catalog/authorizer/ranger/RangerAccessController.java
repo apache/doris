@@ -39,6 +39,7 @@ import org.apache.ranger.plugin.service.RangerBasePlugin;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 public abstract class RangerAccessController implements CatalogAccessController {
     private static final Logger LOG = LogManager.getLogger(RangerAccessController.class);
@@ -95,9 +96,8 @@ public abstract class RangerAccessController implements CatalogAccessController 
         RangerAccessRequestImpl request = createRequest(currentUser);
         // If the access type is not set here, it defaults to ANY1 ACCESS.
         // The internal logic of the ranger is to traverse all permission items.
-        // Since the ranger UI will set the access type to 'SELECT',
-        // we will keep it consistent with the UI here to avoid performance issues
-        request.setAccessType(DorisAccessType.SELECT.name());
+        // Keep the access type consistent with the service definition to avoid traversing all policy items.
+        request.setAccessType(getSelectAccessType());
         request.setResource(resource);
 
         if (LOG.isDebugEnabled()) {
@@ -125,7 +125,7 @@ public abstract class RangerAccessController implements CatalogAccessController 
             String col) {
         RangerAccessResourceImpl resource = createResource(ctl, db, tbl, col);
         RangerAccessRequestImpl request = createRequest(currentUser);
-        request.setAccessType(DorisAccessType.SELECT.name());
+        request.setAccessType(getSelectAccessType());
         request.setResource(resource);
 
         if (LOG.isDebugEnabled()) {
@@ -166,6 +166,19 @@ public abstract class RangerAccessController implements CatalogAccessController 
     }
 
     protected abstract RangerAccessRequestImpl createRequest(UserIdentity currentUser);
+
+    /**
+     * The groups to put on a request about {@code user}: the ones Ranger's own user store puts the user
+     * in, see {@link RangerUserStoreGroups}. Empty when the plugin has no user store, for a user the store does
+     * not know, and when the deployment has switched this off.
+     */
+    protected Set<String> groupsOf(String user) {
+        return RangerUserStoreGroups.groupsOf(getPlugin(), user);
+    }
+
+    protected String getSelectAccessType() {
+        return DorisAccessType.SELECT.name();
+    }
 
     protected abstract RangerAccessResourceImpl createResource(String ctl, String db, String tbl);
 

@@ -146,9 +146,31 @@ struct MultiplyDecimalImpl {
         requires(is_decimal(Result))
     static inline bool apply(ArgNativeTypeA a, ArgNativeTypeB b,
                              typename PrimitiveTypeTraits<Result>::CppType::NativeType& c) {
-        return common::mul_overflow(
-                static_cast<typename PrimitiveTypeTraits<Result>::CppType::NativeType>(a),
-                static_cast<typename PrimitiveTypeTraits<Result>::CppType::NativeType>(b), c);
+        using NativeResult = typename PrimitiveTypeTraits<Result>::CppType::NativeType;
+        if constexpr (Result == TYPE_DECIMAL128I) {
+            if constexpr (sizeof(ArgNativeTypeA) <= sizeof(int64_t) &&
+                          sizeof(ArgNativeTypeB) <= sizeof(int64_t)) {
+                // A signed 64-by-64 product fits in 128 bits. The caller still checks
+                // the decimal precision after applying the result scale.
+                c = static_cast<int128_t>(a) * b;
+                return false;
+            } else if constexpr (TypeA == TYPE_DECIMAL128I &&
+                                 sizeof(ArgNativeTypeB) <= sizeof(int64_t)) {
+                const auto narrow = static_cast<int64_t>(a);
+                if (static_cast<int128_t>(narrow) == a) {
+                    c = static_cast<int128_t>(narrow) * b;
+                    return false;
+                }
+            } else if constexpr (TypeB == TYPE_DECIMAL128I &&
+                                 sizeof(ArgNativeTypeA) <= sizeof(int64_t)) {
+                const auto narrow = static_cast<int64_t>(b);
+                if (static_cast<int128_t>(narrow) == b) {
+                    c = a * static_cast<int128_t>(narrow);
+                    return false;
+                }
+            }
+        }
+        return common::mul_overflow(static_cast<NativeResult>(a), static_cast<NativeResult>(b), c);
     }
 
     template <PrimitiveType ResultType>

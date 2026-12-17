@@ -478,6 +478,23 @@ TEST(CastVariantV2FromTest, JsonbPreservesObjectAndInnerVariantNull) {
     EXPECT_EQ(jsonb_text(nullable.get_nested_column(), 2), "{}");
 }
 
+TEST(CastVariantV2FromTest, YearZeroGregorianLeapDayCastsToNull) {
+    VariantBatchBuilder builder;
+    // Raw Gregorian epoch days from external Variant data, independent of the Doris encoder.
+    for (int32_t days : {-719470, -719469, -719468}) {
+        auto row = builder.begin_row();
+        row.add_date(days);
+        row.finish();
+    }
+    auto type = std::make_shared<DataTypeDateV2>();
+    auto cast = execute_from_variant(finish(&builder), type);
+    ASSERT_TRUE(cast.status.ok()) << cast.status;
+    const auto& nullable = nullable_result(cast.column);
+    ASSERT_EQ(nullable.get_null_map_data(), (PaddedPODArray<uint8_t> {0, 1, 0}));
+    EXPECT_EQ(type->to_string(nullable.get_nested_column(), 0), "0000-02-28");
+    EXPECT_EQ(type->to_string(nullable.get_nested_column(), 2), "0000-03-01");
+}
+
 TEST(CastVariantV2FromTest, NanosFloorToMicrosAndUtcUsesSessionTimezone) {
     constexpr std::array<int64_t, 6> NANOS {-1, -999, -1000, 0, 999, 1000};
     VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = NANOS.size() + 1});

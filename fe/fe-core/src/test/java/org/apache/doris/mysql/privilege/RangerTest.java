@@ -30,11 +30,14 @@ import org.apache.ranger.plugin.policyengine.RangerAccessRequest;
 import org.apache.ranger.plugin.policyengine.RangerAccessResource;
 import org.apache.ranger.plugin.policyengine.RangerAccessResult;
 import org.apache.ranger.plugin.policyengine.RangerAccessResultProcessor;
+import org.apache.ranger.plugin.service.RangerAuthContext;
 import org.apache.ranger.plugin.service.RangerBasePlugin;
+import org.apache.ranger.plugin.util.RangerUserStore;
 import org.junit.Test;
 import org.junit.jupiter.api.Assertions;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -42,9 +45,12 @@ import java.util.Set;
 public class RangerTest {
 
     public static class DorisTestPlugin extends RangerBasePlugin {
+        // The last request the controller put to this plugin, for the tests that look at what it carried.
+        private RangerAccessRequest lastRequest;
+
         public DorisTestPlugin(String serviceName) {
             super(serviceName, null, null);
-            // super.init();
+            // Never init(): it answers out of the overrides below, not out of a Ranger service.
         }
 
         @Override
@@ -61,6 +67,7 @@ public class RangerTest {
 
         @Override
         public RangerAccessResult isAccessAllowed(RangerAccessRequest request) {
+            lastRequest = request;
             RangerAccessResource resource = request.getResource();
             String ctl = (String) resource.getValue(RangerDorisResource.KEY_CATALOG);
             String db = (String) resource.getValue(RangerDorisResource.KEY_DATABASE);
@@ -116,7 +123,9 @@ public class RangerTest {
             } else if (!Strings.isNullOrEmpty(db)) {
                 result.setIsAllowed("ctl3".equals(ctl) && "db3".equals(db));
             } else if (!Strings.isNullOrEmpty(ctl)) {
-                result.setIsAllowed("ctl4".equals(ctl));
+                // ctl5 stands for a policy item written against a group rather than a user.
+                result.setIsAllowed("ctl4".equals(ctl)
+                        || ("ctl5".equals(ctl) && request.getUserGroups().contains("readers")));
             } else if (!Strings.isNullOrEmpty(cg)) {
                 result.setIsAllowed("cg1".equals(cg));
             } else if (!Strings.isNullOrEmpty(sv)) {
@@ -255,5 +264,89 @@ public class RangerTest {
         Assertions.assertTrue(cg1);
         boolean cg2 = ac.checkStorageVaultPriv(ui, "sv2", PrivPredicate.USAGE);
         Assertions.assertFalse(cg2);
+    }
+
+    /**
+     * Hands {@code plugin} the user store its policy engine would have published, mapping user1 onto
+     * {@code groups}: what the enricher does once Ranger Admin has answered the user store download.
+     */
+    private static void userStoreArrived(RangerBasePlugin plugin, String... groups) {
+        RangerUserStore userStore = new RangerUserStore(1L, null, null,
+                Collections.singletonMap("user1", Sets.newHashSet(groups)));
+        plugin.getPluginContext().setAuthContext(new RangerAuthContext(null, null, null, userStore));
+    }
+
+    /** The request the controller puts to {@code plugin} for a catalog-level check by {@code user}. */
+    private static RangerAccessRequest requestFor(DorisTestPlugin plugin, String user) {
+        new RangerDorisAccessController(plugin).checkCtlPriv(
+                UserIdentity.createAnalyzedUserIdentWithIp(user, "%"), "ctl4", PrivPredicate.SELECT);
+        return plugin.lastRequest;
+    }
+
+    /**
+     * A request carries the groups Ranger's user store puts the user in, and nothing else does: Doris has
+     * no groups of its own, so without this a policy item written against a group never matches.
+     */
+    @Test
+    public void testRequestCarriesTheGroupsOfRangersUserStore() {
+        DorisTestPlugin plugin = new DorisTestPlugin("test");
+        userStoreArrived(plugin, "readers", "analysts");
+
+        RangerAccessRequest request = requestFor(plugin, "user1");
+
+        Assertions.assertEquals("user1", request.getUser());
+        Assertions.assertEquals(Sets.newHashSet("readers", "analysts"), request.getUserGroups());
+        Assertions.assertTrue(request.getUserRoles().isEmpty(),
+                "roles were attached, which this source has never done; Ranger resolves its own");
+    }
+
+    /** Until the plugin has a user store - not loaded yet, Ranger Admin unreachable - there are no groups. */
+    @Test
+    public void testNoGroupsBeforeTheUserStoreArrives() {
+        RangerAccessRequest request = requestFor(new DorisTestPlugin("test"), "user1");
+
+        Assertions.assertTrue(request.getUserGroups().isEmpty());
+    }
+
+    /** A user the store does not know - one that exists in Doris only - is in no group. */
+    @Test
+    public void testAUserUnknownToTheUserStoreIsInNoGroup() {
+        DorisTestPlugin plugin = new DorisTestPlugin("test");
+        userStoreArrived(plugin, "readers");
+
+        RangerAccessRequest request = requestFor(plugin, "somebody_else");
+
+        Assertions.assertTrue(request.getUserGroups().isEmpty());
+    }
+
+    /**
+     * The property Ranger itself reads for this switches it off, so that a deployment that has decided the
+     * question in Ranger's terms has decided it here too - and gets the requests this source built before.
+     */
+    @Test
+    public void testTheRangerPropertySwitchesGroupsOff() {
+        DorisTestPlugin plugin = new DorisTestPlugin("test");
+        userStoreArrived(plugin, "readers");
+        plugin.getConfig().set("ranger.plugin.test.use.rangerGroups", "false");
+
+        RangerAccessRequest request = requestFor(plugin, "user1");
+
+        Assertions.assertTrue(request.getUserGroups().isEmpty());
+    }
+
+    /** The whole point: a policy item written against a group decides, once the user is in that group. */
+    @Test
+    public void testAPolicyItemWrittenAgainstAGroupDecides() {
+        DorisTestPlugin plugin = new DorisTestPlugin("test");
+        RangerDorisAccessController controller = new RangerDorisAccessController(plugin);
+        UserIdentity user = UserIdentity.createAnalyzedUserIdentWithIp("user1", "%");
+
+        Assertions.assertFalse(controller.checkCtlPriv(user, "ctl5", PrivPredicate.SELECT));
+
+        userStoreArrived(plugin, "readers");
+        Assertions.assertTrue(controller.checkCtlPriv(user, "ctl5", PrivPredicate.SELECT));
+
+        userStoreArrived(plugin, "writers");
+        Assertions.assertFalse(controller.checkCtlPriv(user, "ctl5", PrivPredicate.SELECT));
     }
 }

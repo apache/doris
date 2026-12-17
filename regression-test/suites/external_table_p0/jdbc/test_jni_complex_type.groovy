@@ -18,7 +18,7 @@
 suite("test_jni_complex_type", "p0,external,doris,external_docker,external_docker_doris") {
     qt_sql """select current_catalog()"""
 
-    String jdbcUrl = context.config.jdbcUrl + "&sessionVariables=return_object_data_as_binary=true"
+    String jdbcUrl = context.config.catalogJdbcUrl + "&sessionVariables=return_object_data_as_binary=true"
     String jdbcUser = context.config.jdbcUser
     String jdbcPassword = context.config.jdbcPassword
     String s3_endpoint = getS3Endpoint()

@@ -18,6 +18,7 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
@@ -78,6 +79,7 @@ import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.Closeable;
 import java.net.URI;
 import java.util.Arrays;
 import java.util.Collection;
@@ -88,6 +90,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
@@ -118,9 +121,11 @@ public abstract class FileQueryScanNode extends FileScanNode {
     protected TableScanParams scanParams;
     private Optional<MvccSnapshot> relationSnapshot = Optional.empty();
     private boolean relationSnapshotInitialized = false;
+    private Boolean batchModeEnabled;
 
     protected FileSplitter fileSplitter;
     protected SummaryProfile summaryProfile;
+    private ScanTaskGroups.Lease scanTaskLease;
 
     // The data cache function only works for queries on Hive, Iceberg, Hudi(via HMS), and Paimon tables.
     // See: https://doris.incubator.apache.org/docs/dev/lakehouse/data-cache
@@ -147,6 +152,26 @@ public abstract class FileQueryScanNode extends FileScanNode {
         StatementContext statementContext = context == null ? null : context.getStatementContext();
         this.externalScanTaskCache = statementContext == null
                 ? null : statementContext.getExternalScanTaskCache();
+    }
+
+    /** Freeze the planning mode before asynchronous split conversion loses the query thread context. */
+    protected boolean isBatchModeEnabled() {
+        if (batchModeEnabled == null) {
+            // TABLESAMPLE selects files once across the table: independent partition batches
+            // would reset the ROWS budget, percentage rounding and random selection.
+            batchModeEnabled = sessionVariable.getEnableExternalTableBatchMode() && tableSample == null;
+            ConnectContext context = ConnectContext.get();
+            if (batchModeEnabled && context != null) {
+                StatementContext statementContext = context.getStatementContext();
+                StatementBase statement = statementContext == null ? null : statementContext.getParsedStatement();
+                // EXPLAIN VERBOSE needs the full file/delete details. Scan-count rules run before execution
+                // and must not compare their limits with the batch path's sample/approximate counts.
+                batchModeEnabled = (statement == null || !statement.isVerbose())
+                        && !Env.getCurrentEnv().getSqlBlockRuleMgr()
+                                .hasScanCountLimitations(context.getQualifiedUser());
+            }
+        }
+        return batchModeEnabled;
     }
 
     /** Whether statement-scoped scan-task reuse is active for this node. */
@@ -476,9 +501,12 @@ public abstract class FileQueryScanNode extends FileScanNode {
             admissionResult = fileCacheAdmissionCheck();
         }
 
-        if (isBatchMode()) {
+        if (sessionVariable.getEnableExternalTableBatchMode() && isBatchMode()) {
+            long maxWaitTime = sessionVariable.getFetchSplitsMaxWaitTime();
+            Preconditions.checkArgument(maxWaitTime > 0, "fetch_splits_max_wait_time_ms must be positive");
             // File splits are generated lazily, and fetched by backends while scanning.
             // Only provide the unique ID of split source to backend.
+            getScanTaskLease();
             splitAssignment = createSplitAssignment(locationProperties, pathPartitionKeys, admissionResult);
             splitAssignment.init();
             if (executor != null) {
@@ -494,20 +522,21 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 throw new UserException("Approximate split number should not be negative");
             }
             totalFileSize = fileSplit.getLength() * selectedSplitNum;
-            long maxWaitTime = sessionVariable.getFetchSplitsMaxWaitTime();
             // Not accurate, only used to estimate concurrency.
             // Here, we must take the max of 1, because
             // in the case of multiple BEs, `numApproximateSplits() / backendPolicy.numBackends()` may be 0,
             // and finally numSplitsPerBE is 0, resulting in no data being queried.
             int numSplitsPerBE = Math.max(selectedSplitNum / backendPolicy.numBackends(), 1);
             for (Backend backend : backendPolicy.getBackends()) {
-                SplitSource splitSource = new SplitSource(backend, splitAssignment, maxWaitTime);
+                SplitSource splitSource = new SplitSource(backend, splitAssignment, maxWaitTime,
+                        sessionVariable.splitInitialBatchSize);
                 splitSources.add(splitSource);
                 Env.getCurrentEnv().getSplitSourceManager().registerSplitSource(splitSource);
                 TScanRangeLocations curLocations = newLocations();
                 TSplitSource tSource = new TSplitSource();
                 tSource.setSplitSourceId(splitSource.getUniqueId());
                 tSource.setNumSplits(numSplitsPerBE);
+                tSource.setSupportsClose(true);
                 curLocations.getScanRange().getExtScanRange().getFileScanRange().setSplitSource(tSource);
                 TScanRangeLocation location = new TScanRangeLocation();
                 location.setBackendId(backend.getId());
@@ -877,18 +906,62 @@ public abstract class FileQueryScanNode extends FileScanNode {
     // the new structure of storage parameters expected from MS.
     protected abstract Map<String, String> getLocationProperties() throws UserException;
 
+    protected Executor getSplitTaskExecutor() {
+        return scanTaskLease == null
+                ? Env.getCurrentEnv().getExtMetaCacheMgr().getScheduleExecutor()
+                : scanTaskLease.group(false);
+    }
+
+    protected Executor getMetadataTaskExecutor() {
+        return scanTaskLease == null
+                ? Env.getCurrentEnv().getExtMetaCacheMgr().getScheduleExecutor()
+                : scanTaskLease.group(true);
+    }
+
+    protected boolean isScanTaskLeaseClosed() {
+        return scanTaskLease != null && scanTaskLease.isClosed();
+    }
+
+    protected ScanTaskGroups.Lease getScanTaskLease() {
+        if (scanTaskLease == null) {
+            ConnectContext context = ConnectContext.get();
+            if (context == null || context.getStatementContext() == null) {
+                return null;
+            }
+            ScanTaskGroups groups = context.getStatementContext()
+                    .getOrRegisterStatementResource(ScanTaskGroups.class, ScanTaskGroups::new);
+            scanTaskLease = groups.acquire();
+            context.getStatementContext().getOrRegisterStatementResource(this, () -> (Closeable) () -> {
+                if (context.getExecutor() == null || !context.getExecutor().isDeferredForArrowFlight()) {
+                    stop();
+                }
+            });
+        }
+        return scanTaskLease;
+    }
+
     protected SplitAssignment createSplitAssignment(Map<String, String> properties,
             List<String> partitionKeys, boolean admission) {
         return new SplitAssignment(backendPolicy, this, this::splitToScanRange,
-                properties, partitionKeys, admission);
+                properties, partitionKeys, admission, sessionVariable.getSplitBatchSize(),
+                sessionVariable.getSplitQueueCapacity());
     }
 
     @Override
     public void stop() {
+        if (splitAssignment == null) {
+            if (scanTaskLease != null) {
+                scanTaskLease.close();
+            }
+            return;
+        }
         if (splitAssignment != null) {
             try {
                 splitAssignment.stop();
             } finally {
+                if (scanTaskLease != null) {
+                    scanTaskLease.close();
+                }
                 SplitSourceManager manager = Env.getCurrentEnv().getSplitSourceManager();
                 for (Long sourceId : splitAssignment.getSources()) {
                     manager.removeSplitSource(sourceId);

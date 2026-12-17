@@ -24,9 +24,7 @@ import org.apache.doris.thrift.TScanRangeLocations;
 import com.google.common.base.Preconditions;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -52,15 +50,29 @@ public class SplitSource {
     private final SplitAssignment splitAssignment;
     private final AtomicBoolean isLastBatch;
     private final long maxWaitTime;
-    private Iterator<TScanRangeLocations> pendingSplits = Collections.emptyIterator();
+    private final int initialBatchSize;
+    private boolean firstBatch = true;
 
     public SplitSource(Backend backend, SplitAssignment splitAssignment, long maxWaitTime) {
+        this(backend, splitAssignment, maxWaitTime, Integer.MAX_VALUE);
+    }
+
+    public SplitSource(Backend backend, SplitAssignment splitAssignment, long maxWaitTime, int initialBatchSize) {
+        Preconditions.checkArgument(initialBatchSize > 0, "Initial batch size must be positive");
+        this.initialBatchSize = initialBatchSize;
+        Preconditions.checkArgument(maxWaitTime > 0, "fetch_splits_max_wait_time_ms must be positive");
         this.uniqueId = UNIQUE_ID_GENERATOR.getAndIncrement();
         this.backend = backend;
         this.splitAssignment = splitAssignment;
         this.maxWaitTime = maxWaitTime;
         this.isLastBatch = new AtomicBoolean(false);
         splitAssignment.registerSource(uniqueId);
+    }
+
+    /** Close this backend's shared consumer without stopping other backends of the scan. */
+    public void close() {
+        isLastBatch.set(true);
+        splitAssignment.stopBackend(backend.getId());
     }
 
     public long getUniqueId() {
@@ -70,59 +82,54 @@ public class SplitSource {
     /**
      * Get the next batch of file splits. If there's no more split, return empty list.
      */
+    public boolean isLastBatch() {
+        return isLastBatch.get();
+    }
+
     public synchronized List<TScanRangeLocations> getNextBatch(int maxBatchSize) throws UserException {
-        Preconditions.checkArgument(maxBatchSize > 0, "Requested split batch size must be positive");
+        Preconditions.checkArgument(maxBatchSize > 0);
         if (isLastBatch.get()) {
             return Collections.emptyList();
         }
-        List<TScanRangeLocations> scanRanges = new ArrayList<>(
-                Math.min(maxBatchSize, splitAssignment.getSplitBatchSize()));
-        long startTime = System.nanoTime();
+        if (firstBatch) {
+            maxBatchSize = Math.min(maxBatchSize, initialBatchSize);
+        }
+        List<TScanRangeLocations> scanRanges = new ArrayList<>(Math.min(maxBatchSize, 128));
+        long started = System.nanoTime();
         long waitNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitTime);
         while (scanRanges.size() < maxBatchSize) {
-            // Check producer errors even while draining a previously fetched batch.
-            BlockingQueue<Collection<TScanRangeLocations>> splits = splitAssignment.getAssignedSplits(backend);
-            if (splitAssignment.isStop()) {
-                pendingSplits = Collections.emptyIterator();
-                isLastBatch.set(true);
-                break;
-            }
-            while (pendingSplits.hasNext() && scanRanges.size() < maxBatchSize) {
-                scanRanges.add(pendingSplits.next());
-            }
-            if (scanRanges.size() == maxBatchSize) {
-                return scanRanges;
-            }
-            pendingSplits = Collections.emptyIterator();
-            // A finished, empty queue is EOF only after the pending batch has been drained.
+            BlockingQueue<TScanRangeLocations> splits = splitAssignment.getAssignedSplits(backend);
             if (splits == null) {
                 isLastBatch.set(true);
                 break;
             }
-            Collection<TScanRangeLocations> batch = splits.poll();
-            if (batch != null) {
+            TScanRangeLocations split = splits.poll();
+            if (split != null) {
                 splitAssignment.notifyQueueSpace(backend);
-                pendingSplits = batch.iterator();
+                scanRanges.add(split);
                 continue;
             }
             if (!scanRanges.isEmpty()) {
                 break;
             }
-            long remainingNanos = waitNanos - (System.nanoTime() - startTime);
-            if (remainingNanos <= 0) {
-                throw new UserException("Timeout. Max wait time(ms): " + maxWaitTime);
+            long wait = waitNanos - (System.nanoTime() - started);
+            if (wait <= 0) {
+                break;
             }
             try {
-                batch = splits.poll(Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(WAIT_TIME_OUT)),
+                split = splits.poll(Math.min(wait, TimeUnit.MILLISECONDS.toNanos(WAIT_TIME_OUT)),
                         TimeUnit.NANOSECONDS);
-                if (batch != null) {
+                if (split != null) {
                     splitAssignment.notifyQueueSpace(backend);
-                    pendingSplits = batch.iterator();
+                    scanRanges.add(split);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new UserException(e.getMessage(), e);
+                throw new UserException("Interrupted while waiting for scan splits", e);
             }
+        }
+        if (!scanRanges.isEmpty()) {
+            firstBatch = false;
         }
         return scanRanges;
     }

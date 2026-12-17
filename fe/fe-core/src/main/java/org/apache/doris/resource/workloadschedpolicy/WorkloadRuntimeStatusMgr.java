@@ -24,17 +24,21 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.QeProcessorImpl;
+import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.thrift.TQueryStatistics;
 import org.apache.doris.thrift.TQueryStatisticsResult;
 import org.apache.doris.thrift.TReportWorkloadRuntimeStatusParams;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +61,9 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
     private volatile Map<String, TQueryStatistics> queryStatisticsSnapshot = ImmutableMap.of();
     private final ReentrantLock queryAuditEventLock = new ReentrantLock();
     private List<AuditEvent> queryAuditEventList = Lists.newLinkedList();
+    private final Map<AuditEvent, Set<Long>> auditBackendIds = new IdentityHashMap<>();
+    // Queue-owned report retention; guarded by queryAuditEventLock, including eviction checks.
+    private final Map<String, Integer> pendingAuditQueries = Maps.newHashMap();
     private volatile long lastWarnTime;
 
     private class BeReportInfo {
@@ -76,14 +83,12 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
 
     @Override
     protected void runAfterCatalogReady() {
-        // 1 rebuild and publish query statistics snapshot
-        rebuildQueryStatisticsSnapshot();
-        // 2 read the latest immutable snapshot for downstream processing
-        Map<String, TQueryStatistics> queryStatisticsMap = getQueryStatisticsMap();
-
-        // 3 log query audit
         try {
             List<AuditEvent> auditEventList = getQueryNeedAudit();
+            // Once every participating BE is ready, rebuild after the readiness check so the audit
+            // event observes the same final BE reports that satisfied its completion barrier.
+            rebuildQueryStatisticsSnapshot();
+            Map<String, TQueryStatistics> queryStatisticsMap = getQueryStatisticsMap();
             int missedLogCount = 0;
             int succLogCount = 0;
             for (AuditEvent auditEvent : auditEventList) {
@@ -99,6 +104,8 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
                     auditEvent.shuffleSendRows = queryStats.shuffle_send_rows;
                     auditEvent.spillWriteBytesToLocalStorage = queryStats.spill_write_bytes_to_local_storage;
                     auditEvent.spillReadBytesFromLocalStorage = queryStats.spill_read_bytes_from_local_storage;
+                    auditEvent.spillWriteBytesToRemoteStorage = queryStats.spill_write_bytes_to_remote_storage;
+                    auditEvent.spillReadBytesFromRemoteStorage = queryStats.spill_read_bytes_from_remote_storage;
                 }
                 boolean ret = Env.getCurrentAuditEventProcessor().handleAuditEvent(auditEvent);
                 if (!ret) {
@@ -115,7 +122,7 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
             LOG.warn("exception happens when handleAuditEvent, ", t);
         }
 
-        // 4 clear beToQueryStatsMap when be report timeout
+        // clear beToQueryStatsMap when be report timeout
         clearReportTimeoutBeStatistics();
     }
 
@@ -127,6 +134,10 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
     // And the worker thread will get an event from the queue and get the statistic info for this
     // event from queryStatisticsMap.
     public void submitFinishQueryToAudit(AuditEvent event) {
+        submitFinishQueryToAudit(event, ImmutableSet.of());
+    }
+
+    public void submitFinishQueryToAudit(AuditEvent event, Set<Long> expectedBackendIds) {
         queryAuditEventLogWriteLock();
         try {
             if (queryAuditEventList.size() > Config.audit_event_log_queue_size) {
@@ -148,6 +159,10 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
                 // the worker thread will try best to wait for the statistic info before logging this event.
                 event.pushToAuditLogQueueTime = System.currentTimeMillis();
                 queryAuditEventList.add(event);
+                pendingAuditQueries.merge(event.queryId, 1, Integer::sum);
+                if (expectedBackendIds != null && !expectedBackendIds.isEmpty()) {
+                    auditBackendIds.put(event, ImmutableSet.copyOf(expectedBackendIds));
+                }
             }
         } finally {
             queryAuditEventLogWriteUnlock();
@@ -155,25 +170,72 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
     }
 
     private List<AuditEvent> getQueryNeedAudit() {
-        List<AuditEvent> ret = new ArrayList<>();
         long currentTime = System.currentTimeMillis();
+        int queryAuditLogTimeout = Config.query_audit_log_timeout_ms;
+        // Waiting for final BE counters is best effort and must not extend the always-on deadline.
+        long maximumWaitMs = QueryAuditPolicy.isAlwaysOn() ? queryAuditLogTimeout
+                : Math.max(queryAuditLogTimeout, Config.be_report_query_statistics_timeout_ms);
+        Map<AuditEvent, Set<Long>> dueEventsAwaitingBackends = new IdentityHashMap<>();
+        Set<AuditEvent> readyEvents = Collections.newSetFromMap(new IdentityHashMap<>());
+
         queryAuditEventLogWriteLock();
         try {
-            int queryAuditLogTimeout = Config.query_audit_log_timeout_ms;
+            for (AuditEvent ae : queryAuditEventList) {
+                long waitTimeMs = currentTime - ae.pushToAuditLogQueueTime;
+                if (waitTimeMs <= queryAuditLogTimeout) {
+                    continue;
+                }
+                Set<Long> expectedBackendIds = auditBackendIds.get(ae);
+                if (expectedBackendIds == null || waitTimeMs > maximumWaitMs) {
+                    readyEvents.add(ae);
+                } else {
+                    dueEventsAwaitingBackends.put(ae, expectedBackendIds);
+                }
+            }
+        } finally {
+            queryAuditEventLogWriteUnlock();
+        }
+
+        // BE lookups are O(events * participants), so keep them outside the queue lock that
+        // statement threads need in order to submit unrelated audit events.
+        for (Map.Entry<AuditEvent, Set<Long>> entry : dueEventsAwaitingBackends.entrySet()) {
+            if (haveAllBackendsReportedFinalStatistics(entry.getKey().queryId, entry.getValue())) {
+                readyEvents.add(entry.getKey());
+            }
+        }
+
+        List<AuditEvent> ret = new ArrayList<>();
+        queryAuditEventLogWriteLock();
+        try {
             Iterator<AuditEvent> iter = queryAuditEventList.iterator();
             while (iter.hasNext()) {
                 AuditEvent ae = iter.next();
-                if (currentTime - ae.pushToAuditLogQueueTime > queryAuditLogTimeout) {
+                if (readyEvents.contains(ae)) {
                     ret.add(ae);
                     iter.remove();
-                } else {
-                    break;
+                    auditBackendIds.remove(ae);
+                    pendingAuditQueries.compute(ae.queryId, (queryId, count) -> count == 1 ? null : count - 1);
                 }
             }
         } finally {
             queryAuditEventLogWriteUnlock();
         }
         return ret;
+    }
+
+    private boolean haveAllBackendsReportedFinalStatistics(String queryId, Set<Long> expectedBackendIds) {
+        for (Long backendId : expectedBackendIds) {
+            BeReportInfo reportInfo = beToQueryStatsMap.get(backendId);
+            if (reportInfo == null) {
+                return false;
+            }
+            Pair<Long, TQueryStatisticsResult> queryStatistics = reportInfo.queryStatsMap.get(queryId);
+            if (queryStatistics == null || queryStatistics.second == null
+                    || !queryStatistics.second.isQueryFinished()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public void updateBeQueryStats(TReportWorkloadRuntimeStatusParams params) {
@@ -208,26 +270,42 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
         Long currentTime = System.currentTimeMillis();
         for (Long beId : currentBeIdSet) {
             BeReportInfo beReportInfo = beToQueryStatsMap.get(beId);
-            if (currentTime - beReportInfo.beLastReportTime > Config.be_report_query_statistics_timeout_ms) {
-                beToQueryStatsMap.remove(beId);
+            if (beReportInfo == null) {
                 continue;
             }
+            boolean beTimeout = currentTime - beReportInfo.beLastReportTime
+                    > Config.be_report_query_statistics_timeout_ms;
             Set<String> queryIdSet = beReportInfo.queryStatsMap.keySet();
             for (String queryId : queryIdSet) {
                 Pair<Long, TQueryStatisticsResult> pair = beReportInfo.queryStatsMap.get(queryId);
+                if (pair == null) {
+                    continue;
+                }
                 long queryLastReportTime = pair.first;
                 boolean timeout = currentTime - queryLastReportTime
                         > Config.be_report_query_statistics_timeout_ms;
-                // Remove query statistics only when both conditions are satisfied:
-                // 1) this query statistics is timeout, and
-                // 2) FE no longer has this query in QeProcessorImpl.
+                // For a reporting BE, expire an old query only after FE unregisters it.
+                // A stale BE can expire all its queries, but neither path may evict
+                // reports retained by an audit event still waiting in the queue.
                 // Example timeline:
                 // - t0: query q1 is still running, but one periodic BE report is delayed for > timeout.
                 // - t1: clear thread runs. timeout condition is true, but q1 still exists in FE.
                 // - t2: we keep q1 statistics instead of removing it; later reports can update it again.
-                if (timeout && isQueryNotExistInFe(queryId)) {
-                    beReportInfo.queryStatsMap.remove(queryId);
+                if (beTimeout || (timeout && isQueryNotExistInFe(queryId))) {
+                    // Serialize the retention check with enqueue. A final report may predate the
+                    // audit event, so its normal expiration can precede the audit wait deadline.
+                    queryAuditEventLogWriteLock();
+                    try {
+                        if (!pendingAuditQueries.containsKey(queryId)) {
+                            beReportInfo.queryStatsMap.remove(queryId, pair);
+                        }
+                    } finally {
+                        queryAuditEventLogWriteUnlock();
+                    }
                 }
+            }
+            if (beTimeout && beReportInfo.queryStatsMap.isEmpty()) {
+                beToQueryStatsMap.remove(beId, beReportInfo);
             }
         }
     }
@@ -329,6 +407,10 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
                 + srcStats.spill_write_bytes_to_local_storage);
         dst.setSpillReadBytesFromLocalStorage(dst.spill_read_bytes_from_local_storage
                 + srcStats.spill_read_bytes_from_local_storage);
+        dst.setSpillWriteBytesToRemoteStorage(dst.spill_write_bytes_to_remote_storage
+                + srcStats.spill_write_bytes_to_remote_storage);
+        dst.setSpillReadBytesFromRemoteStorage(dst.spill_read_bytes_from_remote_storage
+                + srcStats.spill_read_bytes_from_remote_storage);
         dst.setBytesWriteIntoCache(dst.bytes_write_into_cache + srcStats.bytes_write_into_cache);
     }
 

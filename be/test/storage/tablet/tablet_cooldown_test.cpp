@@ -199,9 +199,17 @@ private:
 
 class TabletCooldownTest : public testing::Test {
 public:
+    void SetUp() override {
+        _saved_enable_file_cache = config::enable_file_cache;
+        // This fixture reads a local-backed remote FS without a block-cache factory.
+        config::enable_file_cache = false;
+    }
+
+    void TearDown() override { config::enable_file_cache = _saved_enable_file_cache; }
+
     static void SetUpTestSuite() {
-        s_fs.reset(
-                new RemoteFileSystemMock("", std::to_string(kResourceId), io::FileSystemType::S3));
+        s_fs.reset(new RemoteFileSystemMock("", std::to_string(kResourceId),
+                                            io::FileSystemType::OBJECT_STORAGE));
         StorageResource resource {s_fs};
         put_storage_resource(kResourceId, resource, 1);
         auto storage_policy = std::make_shared<StoragePolicy>();
@@ -241,7 +249,12 @@ public:
         engine_ref = nullptr;
         exec_env->set_storage_engine(nullptr);
         exec_env->set_memtable_memory_limiter(nullptr);
+        delete_storage_policy(kStoragePolicyId);
+        delete_storage_resource(kResourceId);
     }
+
+private:
+    bool _saved_enable_file_cache = false;
 };
 
 static void create_tablet_request_with_sequence_col(int64_t tablet_id, int32_t schema_hash,

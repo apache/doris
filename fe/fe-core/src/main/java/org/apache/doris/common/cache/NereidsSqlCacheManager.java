@@ -34,6 +34,8 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.hive.HMSExternalTable;
+import org.apache.doris.datasource.mvcc.MvccReadSelector;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.mysql.privilege.DataMaskPolicy;
 import org.apache.doris.mysql.privilege.RowFilterPolicy;
 import org.apache.doris.nereids.CascadesContext;
@@ -42,6 +44,7 @@ import org.apache.doris.nereids.SqlCacheContext.CacheKeyType;
 import org.apache.doris.nereids.SqlCacheContext.FullColumnName;
 import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.SqlCacheContext.ScanTable;
+import org.apache.doris.nereids.SqlCacheContext.TableReference;
 import org.apache.doris.nereids.SqlCacheContext.TableVersion;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
@@ -67,6 +70,8 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.cache.SqlCacheVersion;
+import org.apache.doris.qe.cache.SqlCacheVersionProvider;
 import org.apache.doris.rpc.RpcException;
 
 import com.github.benmanes.caffeine.cache.Cache;
@@ -88,6 +93,9 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 /**
  * NereidsSqlCacheManager
@@ -97,6 +105,7 @@ public class NereidsSqlCacheManager {
     // key: <ctl.db>:<user>:<sql>
     // value: SqlCacheContext
     private volatile Cache<String, SqlCacheContext> sqlCaches;
+    private final SqlCacheMetadataVersions metadataVersions = new SqlCacheMetadataVersions();
 
     public NereidsSqlCacheManager() {
         sqlCaches = buildSqlCaches(
@@ -105,13 +114,16 @@ public class NereidsSqlCacheManager {
         );
     }
 
+    public SqlCacheMetadataVersions.Snapshot newMetadataSnapshot() {
+        return metadataVersions.snapshot();
+    }
+
     @VisibleForTesting
     public Cache<String, SqlCacheContext> getSqlCaches() {
         return sqlCaches;
     }
 
     public void invalidateAboutTable(TableIf tableIf) {
-        Set<String> invalidateKeys = new LinkedHashSet<>();
         FullTableName invalidateTableName = null;
         DatabaseIf database = tableIf.getDatabase();
         if (database != null) {
@@ -123,30 +135,48 @@ public class NereidsSqlCacheManager {
             }
         }
 
-        for (Entry<String, SqlCacheContext> kv : sqlCaches.asMap().entrySet()) {
-            String key = kv.getKey();
-            SqlCacheContext context = kv.getValue();
-            for (Entry<FullTableName, TableVersion> nameToVersion : context.getUsedTables().entrySet()) {
-                FullTableName tableName = nameToVersion.getKey();
-                TableVersion tableVersion = nameToVersion.getValue();
-                if (tableVersion.id == tableIf.getId()) {
-                    invalidateKeys.add(key);
-                    break;
-                }
-                if (tableName.equals(invalidateTableName)) {
-                    invalidateKeys.add(key);
-                    break;
-                }
-            }
-        }
+        invalidateAboutTable(tableIf.getId(), invalidateTableName);
+    }
 
-        for (String invalidateKey : invalidateKeys) {
-            sqlCaches.invalidate(invalidateKey);
-        }
+    /** Also accepts the identity of a table that has already been dropped or renamed. */
+    public void invalidateAboutTable(long tableId, FullTableName invalidateTableName) {
+        metadataVersions.invalidateTable(tableId, invalidateTableName);
+        invalidateEntries(context -> context.getUsedTables().entrySet().stream()
+                .anyMatch(entry -> entry.getValue().id == tableId
+                        || entry.getKey().tableName.equals(invalidateTableName))
+                || context.getUsedViews().containsKey(invalidateTableName));
     }
 
     public void invalidateAll() {
+        metadataVersions.invalidateAll();
         sqlCaches.invalidateAll();
+    }
+
+    public void invalidateAboutDatabase(String catalog, String db) {
+        invalidateAboutNamespace(catalog, db);
+    }
+
+    public void invalidateAboutCatalog(String catalog) {
+        invalidateAboutNamespace(catalog, null);
+    }
+
+    private void invalidateAboutNamespace(String catalog, String db) {
+        metadataVersions.invalidateNamespace(catalog, db);
+        invalidateEntries(context -> Stream.concat(
+                context.getUsedTables().keySet().stream().map(reference -> reference.tableName),
+                context.getUsedViews().keySet().stream())
+                .anyMatch(name -> name.catalog.equals(catalog) && (db == null || name.db.equals(db))));
+    }
+
+    private void invalidateEntries(Predicate<SqlCacheContext> affected) {
+        Set<String> invalidateKeys = new LinkedHashSet<>();
+        for (Entry<String, SqlCacheContext> entry : sqlCaches.asMap().entrySet()) {
+            SqlCacheContext context = entry.getValue();
+            if (affected.test(context)) {
+                invalidateKeys.add(entry.getKey());
+            }
+        }
+        sqlCaches.invalidateAll(invalidateKeys);
     }
 
     public static synchronized void updateConfig() {
@@ -210,7 +240,7 @@ public class NereidsSqlCacheManager {
         if (sqlCaches.getIfPresent(key) == null && sqlCacheContext.getOrComputeCacheKeyMd5(sessionVariable) != null
                 && sqlCacheContext.getResultSetInFe().isPresent()) {
             sqlCacheContext.setAffectQueryResultVariables(sessionVariable);
-            sqlCaches.put(key, sqlCacheContext);
+            publishIfDependenciesValid(connectContext, key, sqlCacheContext);
         }
     }
 
@@ -260,7 +290,7 @@ public class NereidsSqlCacheManager {
                 return;
             }
 
-            sqlCaches.put(key, sqlCacheContext);
+            publishIfDependenciesValid(connectContext, key, sqlCacheContext);
         }
     }
 
@@ -341,24 +371,9 @@ public class NereidsSqlCacheManager {
             if (privilegeChanged(connectContext, env, sqlCacheContext)) {
                 return invalidateCache(key);
             }
-            IsChanged tableIsChanged = tablesOrDataChanged(env, sqlCacheContext);
-            if (tableIsChanged.changed) {
-                if (tableIsChanged.invalidCache) {
-                    return invalidateCache(key);
-                } else {
-                    return Optional.empty();
-                }
-            }
-            IsChanged viewIsChanged = viewsChanged(env, sqlCacheContext);
-            if (viewIsChanged.changed) {
-                if (viewIsChanged.invalidCache) {
-                    return invalidateCache(key);
-                } else {
-                    return Optional.empty();
-                }
-            }
-            if (externalCatalogChanged(env, sqlCacheContext)) {
-                return invalidateCache(key);
+            IsChanged dependencies = dependenciesChanged(env, sqlCacheContext, connectContext.getStatementContext());
+            if (dependencies.changed) {
+                return dependencies.invalidCache ? invalidateCache(key) : Optional.empty();
             }
 
             LogicalEmptyRelation whateverPlan = new LogicalEmptyRelation(new RelationId(0), ImmutableList.of());
@@ -427,21 +442,60 @@ public class NereidsSqlCacheManager {
         }
     }
 
-    private IsChanged tablesOrDataChanged(Env env, SqlCacheContext sqlCacheContext) {
-        if (sqlCacheContext.hasUnsupportedTables()) {
+    private void publishIfDependenciesValid(ConnectContext context, String key, SqlCacheContext candidate) {
+        // Validate against fresh MVCC snapshots instead of the executing statement's retained metadata.
+        StatementContext executing = context.getStatementContext();
+        try (StatementContext validation = new StatementContext(context, null)) {
+            context.setStatementContext(validation);
+            boolean changed = dependenciesChanged(context.getEnv(), candidate, validation).changed;
+            if (!changed) {
+                sqlCaches.put(key, candidate);
+            }
+        } catch (Throwable t) {
+            LOG.warn("Skip publishing SQL cache for query {} because dependency validation failed",
+                    candidate.getQueryId(), t);
+        } finally {
+            context.setStatementContext(executing);
+        }
+    }
+
+    // DML publishes table/partition versions; validate them here on admission and lookup instead of scanning
+    // cached queries while transaction publication or replay holds table write locks. Metadata journals also
+    // advance the independent revision fence because their mutations need not change data versions.
+    private IsChanged dependenciesChanged(Env env, SqlCacheContext context, StatementContext statement) {
+        if (!context.metadataVersionsMatch()) {
+            return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
+        }
+        IsChanged tables = tablesOrDataChanged(env, context, statement);
+        if (tables.changed) {
+            return tables;
+        }
+        IsChanged views = viewsChanged(env, context);
+        if (views.changed) {
+            return views;
+        }
+        if (externalCatalogChanged(env, context) || !context.metadataVersionsMatch()) {
+            return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
+        }
+        return IsChanged.NOT_CHANGED;
+    }
+
+    private IsChanged tablesOrDataChanged(Env env, SqlCacheContext sqlCacheContext, StatementContext statement) {
+        if (!sqlCacheContext.supportSqlCache()) {
             return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
         }
 
         // the query maybe scan empty partition of the table, we should check these table version too,
         // but the table not exists in sqlCacheContext.getScanTables(), so we need check here.
         // check table type and version
-        for (Entry<FullTableName, TableVersion> scanTable : sqlCacheContext.getUsedTables().entrySet()) {
+        for (Entry<TableReference, TableVersion> scanTable : sqlCacheContext.getUsedTables().entrySet()) {
             TableVersion tableVersion = scanTable.getValue();
             if (tableVersion.type != TableType.OLAP && tableVersion.type != TableType.MATERIALIZED_VIEW
-                    && tableVersion.type != TableType.HMS_EXTERNAL_TABLE) {
+                    && tableVersion.type != TableType.HMS_EXTERNAL_TABLE
+                    && tableVersion.type != TableType.ICEBERG_EXTERNAL_TABLE) {
                 return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
             }
-            TableIf tableIf = findTableIf(env, scanTable.getKey());
+            TableIf tableIf = findTableIf(env, scanTable.getKey().tableName);
             if (tableIf == null) {
                 return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
             } else if (tableIf.isTemporary()) {
@@ -451,7 +505,13 @@ public class NereidsSqlCacheManager {
             }
             if (tableIf instanceof OlapTable) {
                 OlapTable olapTable = (OlapTable) tableIf;
+                if (olapSchemaChanged(olapTable, tableVersion)) {
+                    return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
+                }
                 long currentTableVersion = 0L;
+                if (olapTable.isVariantValuesIndexExecutionDisabled()) {
+                    return IsChanged.CHANGED_BUT_NOT_INVALIDATE_CACHE;
+                }
                 try {
                     currentTableVersion = olapTable.getVisibleVersion();
                 } catch (RpcException e) {
@@ -471,9 +531,24 @@ public class NereidsSqlCacheManager {
                         return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
                     }
                 }
+            } else if (tableVersion.sqlCacheVersion != null) {
+                MvccReadSelector selector = scanTable.getKey().selector;
+                Optional<MvccSnapshot> pin = Optional.empty();
+                if (!selector.isLatest()) {
+                    // Reuse the analyzer's resolver: snapshot existence, timestamp semantics, ref kind,
+                    // branch/tag movement and schema selection all remain owned by the existing MVCC path.
+                    statement.loadSnapshots(tableIf, selector.getTableSnapshot(), selector.getScanParams());
+                    pin = statement.getSnapshot(tableIf, selector.getTableSnapshot(), selector.getScanParams());
+                }
+                Optional<SqlCacheVersion> current = ((SqlCacheVersionProvider) tableIf)
+                        .getSqlCacheVersion(pin);
+                if (!current.isPresent() || !tableVersion.sqlCacheVersion.getVersion()
+                        .equals(current.get().getVersion())) {
+                    return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
+                }
             } else if (tableIf instanceof HMSExternalTable) {
-                HMSExternalTable hiveTable = (HMSExternalTable) tableIf;
-                if (tableVersion.version != hiveTable.getUpdateTime()) {
+                // Preserve the existing Hive update-time validation when no version provider is available.
+                if (tableVersion.version != ((HMSExternalTable) tableIf).getUpdateTime()) {
                     return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
                 }
             } else {
@@ -494,11 +569,25 @@ public class NereidsSqlCacheManager {
                         return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
                     }
                 }
-            } else if (!(tableIf instanceof HMSExternalTable)) {
+            } else if (!(tableIf instanceof HMSExternalTable)
+                    && !(tableIf instanceof SqlCacheVersionProvider)) {
                 return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
             }
         }
         return IsChanged.NOT_CHANGED;
+    }
+
+    private boolean olapSchemaChanged(OlapTable table, TableVersion version) {
+        if (!table.tryReadLock(1, TimeUnit.MINUTES)) {
+            return true;
+        }
+        try {
+            return version.schemaVersion >= 0
+                    && (version.baseIndexId != table.getBaseIndexId()
+                        || version.schemaVersion != table.getBaseSchemaVersion());
+        } finally {
+            table.readUnlock();
+        }
     }
 
     private IsChanged viewsChanged(Env env, SqlCacheContext sqlCacheContext) {
@@ -559,7 +648,8 @@ public class NereidsSqlCacheManager {
      */
     private boolean tryLockTables(ConnectContext connectContext, Env env, SqlCacheContext sqlCacheContext) {
         StatementContext currentStatementContext = connectContext.getStatementContext();
-        for (FullTableName fullTableName : sqlCacheContext.getUsedTables().keySet()) {
+        for (TableReference reference : sqlCacheContext.getUsedTables().keySet()) {
+            FullTableName fullTableName = reference.tableName;
             TableIf tableIf = findTableIf(env, fullTableName);
             if (tableIf == null) {
                 return false;

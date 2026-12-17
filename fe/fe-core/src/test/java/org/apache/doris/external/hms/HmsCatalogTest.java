@@ -114,6 +114,7 @@ public class HmsCatalogTest extends AnalyzeCheckTestBase {
         Deencapsulation.setField(db, "initialized", true);
         for (HMSExternalTable table : java.util.Arrays.asList(tbl, view1, view2, view3, view4)) {
             Deencapsulation.setField(table, "db", db);
+            Deencapsulation.setField(table, "dlaTable", new HiveDlaTable(table));
         }
 
         Deencapsulation.setField(tbl, "objectCreated", true);
@@ -121,7 +122,6 @@ public class HmsCatalogTest extends AnalyzeCheckTestBase {
         Deencapsulation.setField(tbl, "catalog", hmsCatalog);
         Deencapsulation.setField(tbl, "dbName", "hms_db");
         Deencapsulation.setField(tbl, "name", "hms_tbl");
-        Deencapsulation.setField(tbl, "dlaTable", new HiveDlaTable(tbl));
         Deencapsulation.setField(tbl, "dlaType", DLAType.HIVE);
         long now = System.currentTimeMillis();
         new Expectations(tbl) {

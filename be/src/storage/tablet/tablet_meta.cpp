@@ -194,6 +194,7 @@ TabletMeta::TabletMeta(int64_t table_id, int64_t partition_id, int64_t tablet_id
     tablet_meta_pb.set_vertical_compaction_num_columns_per_group(
             vertical_compaction_num_columns_per_group);
     TabletSchemaPB* schema = tablet_meta_pb.mutable_schema();
+    schema->set_variant_escape_dots_in_keys(tablet_schema.variant_escape_dots_in_keys);
     schema->set_num_short_key_columns(tablet_schema.short_key_column_count);
     schema->set_num_rows_per_row_block(config::default_num_rows_per_column_file_block);
     schema->set_sequence_col_idx(tablet_schema.sequence_col_idx);
@@ -550,6 +551,16 @@ void TabletMeta::init_column_from_tcolumn(uint32_t unique_id, const TColumn& tco
     }
     if (tcolumn.column_type.__isset.variant_enable_doc_mode) {
         column->set_variant_enable_doc_mode(tcolumn.column_type.variant_enable_doc_mode);
+    }
+    if (tcolumn.__isset.variant_serialize_type) {
+        switch (tcolumn.variant_serialize_type) {
+        case TVariantSerializeType::V1:
+            column->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+            break;
+        case TVariantSerializeType::V2:
+            column->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+            break;
+        }
     }
     if (tcolumn.__isset.variant_doc_materialization_min_rows) {
         column->set_variant_doc_materialization_min_rows(

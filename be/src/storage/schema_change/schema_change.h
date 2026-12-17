@@ -82,6 +82,12 @@ public:
 
     bool has_where() const { return _where_expr != nullptr; }
 
+    // Returns DataQualityError if any non-null value in `column` is longer than the declared
+    // length in bytes of `new_column` when it is CHAR/VARCHAR.
+    static Status check_string_length_within_schema(const ColumnPtr& column,
+                                                    const TabletColumn& new_column,
+                                                    const std::string& column_name);
+
 private:
     static Status _check_cast_valid(ColumnPtr ref_column, ColumnPtr new_column);
 
@@ -284,6 +290,11 @@ public:
     Status process_alter_tablet(const TAlterTabletReqV2& request);
 
     bool tablet_in_converting(int64_t tablet_id);
+
+    // Keep the base column layout and read matching VARIANT roots in the target representation.
+    static TabletSchemaSPtr build_read_schema(const TabletSchema& base_schema,
+                                              const std::vector<TColumn>& request_columns,
+                                              const TabletSchema& target_schema);
 
     static Status parse_request(const SchemaChangeParams& sc_params,
                                 TabletSchema* base_tablet_schema, TabletSchema* new_tablet_schema,

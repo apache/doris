@@ -18,20 +18,21 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.FairTaskExecutor;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TScanRangeLocations;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 
@@ -40,10 +41,19 @@ import java.util.function.Consumer;
  * full. Each producer retains at most one assigned batch and resumes when a consumer frees space.
  */
 public class SplitProducer implements Runnable, Closeable {
-    private static final Logger LOG = LogManager.getLogger(SplitProducer.class);
+    private static final int INITIAL_BATCH_CAPACITY = 128;
+
+    /** Allocate for actual work without eagerly reserving an arbitrarily large configured maximum. */
+    public static List<Split> newBatch(int batchSize) {
+        return new ArrayList<>(Math.min(batchSize, INITIAL_BATCH_CAPACITY));
+    }
 
     public interface BatchSource extends Closeable {
         List<Split> getNextBatch() throws Exception;
+
+        default CompletableFuture<Void> isBlocked() {
+            return null;
+        }
 
         @Override
         default void close() throws IOException {
@@ -55,6 +65,8 @@ public class SplitProducer implements Runnable, Closeable {
     private final BatchSource source;
     private final Consumer<Exception> completion;
     private final Runnable resume = this::schedule;
+    private final Runnable taskSpaceAvailable = this::submit;
+    private Thread runner;
     private final Object scheduleLock = new Object();
     private boolean scheduled;
     private boolean wakeupRequested;
@@ -62,7 +74,8 @@ public class SplitProducer implements Runnable, Closeable {
     private volatile boolean cancelled;
     private Iterator<Map.Entry<Backend, Collection<Split>>> pending = Collections.emptyIterator();
     private Backend pendingBackend;
-    private Collection<TScanRangeLocations> pendingRanges;
+    private Deque<TScanRangeLocations> pendingRanges;
+    private CompletableFuture<Void> waitingForSource;
 
     public SplitProducer(SplitAssignment assignment, Executor executor, BatchSource source,
             Consumer<Exception> completion) {
@@ -93,7 +106,12 @@ public class SplitProducer implements Runnable, Closeable {
 
     private void submit() {
         try {
-            executor.execute(this);
+            if (executor instanceof FairTaskExecutor.Group) {
+                ((FairTaskExecutor.Group) executor).tryExecuteContinuation(this,
+                        failure -> complete(new RuntimeException(failure)), taskSpaceAvailable);
+            } else {
+                executor.execute(this);
+            }
         } catch (RuntimeException e) {
             complete(cancelled || !assignment.needMoreSplit() ? null : e);
         }
@@ -102,13 +120,21 @@ public class SplitProducer implements Runnable, Closeable {
     @Override
     public void run() {
         synchronized (scheduleLock) {
+            if (completed) {
+                return;
+            }
+            runner = Thread.currentThread();
             wakeupRequested = false;
         }
         boolean more = false;
         try {
             more = produceBatch();
         } catch (Exception e) {
-            complete(e);
+            complete(cancelled ? null : e);
+        } finally {
+            synchronized (scheduleLock) {
+                runner = null;
+            }
         }
         synchronized (scheduleLock) {
             if (completed || (!more && !wakeupRequested)) {
@@ -125,8 +151,15 @@ public class SplitProducer implements Runnable, Closeable {
             return false;
         }
         if (pendingRanges == null && !pending.hasNext()) {
+            if (awaitSource()) {
+                return false;
+            }
             List<Split> batch = source.getNextBatch();
             if (batch.isEmpty()) {
+                // A dependency, including one completed during the read, means retry rather than EOF.
+                if (source.isBlocked() != null) {
+                    return !awaitSource();
+                }
                 complete(null);
                 return false;
             }
@@ -153,6 +186,22 @@ public class SplitProducer implements Runnable, Closeable {
         return false;
     }
 
+    private boolean awaitSource() {
+        CompletableFuture<Void> dependency = source.isBlocked();
+        if (dependency == null) {
+            return false;
+        }
+        if (dependency.isDone()) {
+            dependency.join();
+            return false;
+        }
+        if (waitingForSource != dependency) {
+            waitingForSource = dependency;
+            dependency.whenComplete((unused, error) -> schedule());
+        }
+        return true;
+    }
+
     private void complete(Exception failure) {
         synchronized (scheduleLock) {
             if (completed) {
@@ -160,24 +209,52 @@ public class SplitProducer implements Runnable, Closeable {
             }
             completed = true;
         }
+        finishCompletion(failure);
+    }
+
+    private void finishCompletion(Exception failure) {
         assignment.removeQueueSpaceListener(pendingBackend, resume);
+        if (executor instanceof FairTaskExecutor.Group) {
+            ((FairTaskExecutor.Group) executor).removeSpaceListener(taskSpaceAvailable);
+        }
         assignment.removeCloseable(this);
+        pending = Collections.emptyIterator();
+        pendingRanges = null;
+        waitingForSource = null;
+        try {
+            source.close();
+        } catch (Exception e) {
+            if (failure == null) {
+                failure = e;
+            } else {
+                failure.addSuppressed(e);
+            }
+        }
         try {
             completion.accept(failure);
         } catch (Exception e) {
             assignment.setException(new UserException(e.getMessage(), e));
-        } finally {
-            try {
-                source.close();
-            } catch (Exception e) {
-                LOG.warn("Failed to close split producer source", e);
-            }
         }
     }
 
     @Override
     public void close() {
-        cancelled = true;
-        schedule();
+        Thread active;
+        synchronized (scheduleLock) {
+            cancelled = true;
+            if (completed) {
+                return;
+            }
+            active = runner;
+            if (active == null) {
+                // A queued run must observe completion before source cleanup begins.
+                completed = true;
+            }
+        }
+        if (active == null) {
+            finishCompletion(null);
+        } else {
+            active.interrupt();
+        }
     }
 }

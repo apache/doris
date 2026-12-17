@@ -41,6 +41,12 @@ import java.util.function.Function;
  * Currently, we support obtain hive metadata from thrift protocol and JDBC protocol.
  */
 public interface HMSCachedClient {
+    int DEFAULT_PARTITION_BATCH_SIZE = 5000;
+
+    default int getPartitionBatchSize() {
+        return DEFAULT_PARTITION_BATCH_SIZE;
+    }
+
     Database getDatabase(String dbName);
 
     List<String> getAllDatabases();
@@ -52,6 +58,14 @@ public interface HMSCachedClient {
     List<String> listPartitionNames(String dbName, String tblName);
 
     List<Partition> listPartitions(String dbName, String tblName);
+
+    /**
+     * Lists partitions matching the HMS filter grammar. Callers use this to avoid enumerating every
+     * partition before applying a selective equality or IN predicate.
+     */
+    default List<Partition> listPartitionsByFilter(String dbName, String tblName, String filter) {
+        throw new UnsupportedOperationException("listPartitionsByFilter is not supported");
+    }
 
     List<String> listPartitionNames(String dbName, String tblName, long maxListPartitionNum);
 

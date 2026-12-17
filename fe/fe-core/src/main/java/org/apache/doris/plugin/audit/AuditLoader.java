@@ -29,6 +29,7 @@ import org.apache.doris.plugin.PluginInfo;
 import org.apache.doris.plugin.PluginInfo.PluginType;
 import org.apache.doris.plugin.PluginMgr;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.QueryAuditPolicy;
 
 import com.google.common.collect.Queues;
 import org.apache.logging.log4j.LogManager;
@@ -120,7 +121,7 @@ public class AuditLoader extends Plugin implements AuditPlugin {
     }
 
     public void exec(AuditEvent event) {
-        if (!GlobalVariable.enableAuditLoader) {
+        if (!QueryAuditPolicy.isAuditLoaderEnabled(GlobalVariable.enableAuditLoader)) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("builtin audit loader is disabled, discard current audit event");
             }
@@ -218,9 +219,10 @@ public class AuditLoader extends Plugin implements AuditPlugin {
         if (LOG.isDebugEnabled()) {
             LOG.debug("receive audit event with stmt: {}", stmt);
         }
-        // stmt is the last (and only free-text) column; sanitize it too so a statement carrying
-        // raw 0x1F/0x1E cannot truncate its own row and forge a following one.
-        appendLastField(logBuffer, stmt);
+        // Sanitize the statement before appending the new numeric columns after the legacy schema.
+        appendField(logBuffer, stmt);
+        logBuffer.append(event.spillWriteBytesToRemoteStorage).append(AUDIT_TABLE_COL_SEPARATOR);
+        appendLastField(logBuffer, event.spillReadBytesFromRemoteStorage);
     }
 
     /**
@@ -235,13 +237,9 @@ public class AuditLoader extends Plugin implements AuditPlugin {
         logBuffer.append(sanitizeField(value)).append(AUDIT_TABLE_COL_SEPARATOR);
     }
 
-    /**
-     * Append the final string column of a row: sanitize the value (same reason as {@link
-     * #appendField}) and terminate the row with the line delimiter. Every string column is written
-     * through {@code appendField}/{@code appendLastField} so none can bypass the sanitizer.
-     */
-    private static void appendLastField(StringBuilder logBuffer, String value) {
-        logBuffer.append(sanitizeField(value)).append(AUDIT_TABLE_LINE_DELIMITER);
+    /** Append the final numeric column and terminate the row; all strings use {@link #appendField}. */
+    private static void appendLastField(StringBuilder logBuffer, long value) {
+        logBuffer.append(value).append(AUDIT_TABLE_LINE_DELIMITER);
     }
 
     /**
@@ -264,8 +262,11 @@ public class AuditLoader extends Plugin implements AuditPlugin {
     public synchronized void loadIfNecessary(boolean force) {
         long currentTime = System.currentTimeMillis();
 
-        if (auditLogBuffer.length() != 0 && (force || auditLogBuffer.length() >= GlobalVariable.auditPluginMaxBatchBytes
-                || currentTime - lastLoadTimeAuditLog >= GlobalVariable.auditPluginMaxBatchInternalSec * 1000)) {
+        if (auditLogBuffer.length() != 0 && (force
+                || auditLogBuffer.length() >= QueryAuditPolicy.maxBatchBytes(GlobalVariable.auditPluginMaxBatchBytes)
+                || currentTime - lastLoadTimeAuditLog
+                        >= QueryAuditPolicy.maxBatchIntervalSec(GlobalVariable.auditPluginMaxBatchInternalSec)
+                                * 1000)) {
             // begin to load
             try {
                 String token = "";

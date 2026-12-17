@@ -168,7 +168,7 @@ public:
                          cctz::time_zone* ctz, io::IOContext* io_ctx,
                          std::unique_ptr<ParquetColumnReader>& reader, size_t max_buf_size,
                          std::unordered_map<int, tparquet::OffsetIndex>& col_offsets,
-                         RuntimeState* state, bool in_collection = false,
+                         ParquetPageReadContext page_ctx, bool in_collection = false,
                          const std::set<uint64_t>& column_ids = {},
                          const std::set<uint64_t>& filter_column_ids = {},
                          bool preserve_binary_uuid = false);
@@ -215,7 +215,7 @@ public:
               _offset_index(offset_index) {}
     ~ScalarColumnReader() override { close(); }
     Status init(io::FileReaderSPtr file, FieldSchema* field, size_t max_buf_size,
-                RuntimeState* state);
+                ParquetPageReadContext page_ctx);
     Status read_column_data(ColumnPtr& doris_column, DataTypePtr& type,
                             const std::shared_ptr<TableSchemaChangeHelper::Node>& root_node,
                             FilterMap& filter_map, size_t batch_size, size_t* read_rows, bool* eof,

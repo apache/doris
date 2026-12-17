@@ -148,7 +148,7 @@ public:
                 int64_t next_page_offset = _offset_index->page_locations[_page_index].offset;
                 _offset = next_page_offset;
                 _next_header_offset = next_page_offset;
-                _state = INITIALIZED;
+                _reset_page();
                 return Status::OK();
             }
         }
@@ -162,7 +162,7 @@ public:
             _start_row += _cur_page_header.data_page_header.num_values;
         }
         _offset = _next_header_offset;
-        _state = INITIALIZED;
+        _reset_page();
 
         return Status::OK();
     }
@@ -172,7 +172,7 @@ public:
             // OffsetIndex enumerates data pages only, so an auxiliary physical page must not
             // consume a logical page-location entry while advancing to its payload end.
             skip_page_data();
-            _state = INITIALIZED;
+            _reset_page();
             return Status::OK();
         } else {
             return next_page();
@@ -181,7 +181,7 @@ public:
 
     Status dict_next_page() {
         if constexpr (OFFSET_INDEX) {
-            _state = INITIALIZED;
+            _reset_page();
             return Status::OK();
         } else {
             return next_page();
@@ -225,6 +225,12 @@ public:
     // Returns whether the current page's cache payload is decompressed
     bool is_cache_payload_decompressed() const { return _is_cache_payload_decompressed; }
 
+    size_t page_value_count() const {
+        return _cur_page_header.__isset.data_page_header_v2
+                       ? _cur_page_header.data_page_header_v2.num_values
+                       : _cur_page_header.data_page_header.num_values;
+    }
+
     size_t start_row() const { return _start_row; }
 
     size_t end_row() const { return _end_row; }
@@ -256,6 +262,14 @@ public:
     }
 
 private:
+    void _reset_page() {
+        // Page advancement ends all cache payload borrows. A skipped header lookup may not
+        // replace the handle before the next page is loaded.
+        _page_cache_handle = PageCacheHandle();
+        _is_cache_payload_decompressed = true;
+        _state = INITIALIZED;
+    }
+
     Status _validate_page_header(uint32_t header_size) const;
     void _reconcile_offset_index_location(uint64_t header_offset, uint32_t header_size);
     void _update_sequential_row_range();

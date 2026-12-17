@@ -68,6 +68,11 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, const RowsetMetaPB& in) 
         out->mutable_tablet_uid()->CopyFrom(in.tablet_uid());
     }
     out->set_num_segments(in.num_segments());
+    if (in.has_variant_desc_fingerprint()) {
+        out->mutable_variant_desc_fingerprint()->CopyFrom(in.variant_desc_fingerprint());
+    } else {
+        out->clear_variant_desc_fingerprint();
+    }
     out->set_rowset_id_v2(in.rowset_id_v2());
     out->set_resource_id(in.resource_id());
     out->set_newest_write_timestamp(in.newest_write_timestamp());
@@ -154,6 +159,11 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, RowsetMetaPB&& in) {
         out->mutable_tablet_uid()->CopyFrom(in.tablet_uid());
     }
     out->set_num_segments(in.num_segments());
+    if (in.has_variant_desc_fingerprint()) {
+        out->mutable_variant_desc_fingerprint()->Swap(in.mutable_variant_desc_fingerprint());
+    } else {
+        out->clear_variant_desc_fingerprint();
+    }
     out->set_rowset_id_v2(in.rowset_id_v2());
     out->set_resource_id(in.resource_id());
     out->set_newest_write_timestamp(in.newest_write_timestamp());
@@ -254,6 +264,11 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, const RowsetMetaCloudPB& in) 
         out->mutable_tablet_uid()->CopyFrom(in.tablet_uid());
     }
     out->set_num_segments(in.num_segments());
+    if (in.has_variant_desc_fingerprint()) {
+        out->mutable_variant_desc_fingerprint()->CopyFrom(in.variant_desc_fingerprint());
+    } else {
+        out->clear_variant_desc_fingerprint();
+    }
     out->set_rowset_id_v2(in.rowset_id_v2());
     out->set_resource_id(in.resource_id());
     out->set_newest_write_timestamp(in.newest_write_timestamp());
@@ -340,6 +355,11 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, RowsetMetaCloudPB&& in) {
         out->mutable_tablet_uid()->CopyFrom(in.tablet_uid());
     }
     out->set_num_segments(in.num_segments());
+    if (in.has_variant_desc_fingerprint()) {
+        out->mutable_variant_desc_fingerprint()->Swap(in.mutable_variant_desc_fingerprint());
+    } else {
+        out->clear_variant_desc_fingerprint();
+    }
     out->set_rowset_id_v2(in.rowset_id_v2());
     out->set_resource_id(in.resource_id());
     out->set_newest_write_timestamp(in.newest_write_timestamp());
@@ -413,6 +433,10 @@ TabletSchemaCloudPB doris_tablet_schema_to_cloud(TabletSchemaPB&& in) {
 void doris_tablet_schema_to_cloud(TabletSchemaCloudPB* out, const TabletSchemaPB& in) {
     // ATTN: please keep the set order aligned with the definition of proto.
     out->set_keys_type(in.keys_type());
+    // Older schemas omit this field; do not turn absence into an explicit false.
+    if (in.has_variant_escape_dots_in_keys()) {
+        out->set_variant_escape_dots_in_keys(in.variant_escape_dots_in_keys());
+    }
     out->mutable_column()->CopyFrom(in.column());
     out->set_num_short_key_columns(in.num_short_key_columns());
     out->set_num_rows_per_row_block(in.num_rows_per_row_block());
@@ -459,6 +483,10 @@ void doris_tablet_schema_to_cloud(TabletSchemaCloudPB* out, const TabletSchemaPB
 
 void doris_tablet_schema_to_cloud(TabletSchemaCloudPB* out, TabletSchemaPB&& in) {
     out->set_keys_type(in.keys_type());
+    // Older schemas omit this field; do not turn absence into an explicit false.
+    if (in.has_variant_escape_dots_in_keys()) {
+        out->set_variant_escape_dots_in_keys(in.variant_escape_dots_in_keys());
+    }
     out->mutable_column()->Swap(in.mutable_column());
     out->set_num_short_key_columns(in.num_short_key_columns());
     out->set_num_rows_per_row_block(in.num_rows_per_row_block());
@@ -518,6 +546,10 @@ TabletSchemaPB cloud_tablet_schema_to_doris(TabletSchemaCloudPB&& in) {
 void cloud_tablet_schema_to_doris(TabletSchemaPB* out, const TabletSchemaCloudPB& in) {
     // ATTN: please keep the set order aligned with the definition of proto.
     out->set_keys_type(in.keys_type());
+    // Older schemas omit this field; do not turn absence into an explicit false.
+    if (in.has_variant_escape_dots_in_keys()) {
+        out->set_variant_escape_dots_in_keys(in.variant_escape_dots_in_keys());
+    }
     out->mutable_column()->CopyFrom(in.column());
     out->set_num_short_key_columns(in.num_short_key_columns());
     out->set_num_rows_per_row_block(in.num_rows_per_row_block());
@@ -565,6 +597,10 @@ void cloud_tablet_schema_to_doris(TabletSchemaPB* out, const TabletSchemaCloudPB
 void cloud_tablet_schema_to_doris(TabletSchemaPB* out, TabletSchemaCloudPB&& in) {
     // ATTN: please keep the set order aligned with the definition of proto.
     out->set_keys_type(in.keys_type());
+    // Older schemas omit this field; do not turn absence into an explicit false.
+    if (in.has_variant_escape_dots_in_keys()) {
+        out->set_variant_escape_dots_in_keys(in.variant_escape_dots_in_keys());
+    }
     out->mutable_column()->Swap(in.mutable_column());
     out->set_num_short_key_columns(in.num_short_key_columns());
     out->set_num_rows_per_row_block(in.num_rows_per_row_block());

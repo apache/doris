@@ -27,6 +27,7 @@
 #include "runtime/memory/cache_manager.h"
 #include "storage/cache/page_cache.h"
 #include "util/block_compression.h"
+#include "util/defer_op.h"
 #include "util/faststring.h"
 #include "util/thrift_util.h"
 
@@ -35,8 +36,10 @@ using namespace doris;
 
 class FakeBufferedReader : public io::BufferedStreamReader {
 public:
-    FakeBufferedReader(std::string path, std::vector<uint8_t> data)
-            : _path(std::move(path)), _data(std::move(data)) {}
+    static constexpr int64_t DEFAULT_MTIME = 1;
+
+    FakeBufferedReader(std::string path, std::vector<uint8_t> data, int64_t mtime = DEFAULT_MTIME)
+            : _path(std::move(path)), _data(std::move(data)), _mtime(mtime) {}
     Status read_bytes(const uint8_t** buf, uint64_t offset, const size_t bytes_to_read,
                       const doris::io::IOContext* io_ctx) override {
         if (offset + bytes_to_read > _data.size()) return Status::IOError("Out of bounds");
@@ -50,12 +53,94 @@ public:
     }
     std::string path() override { return _path; }
 
-    int64_t mtime() const override { return 0; }
+    int64_t mtime() const override { return _mtime; }
 
 private:
     std::string _path;
     std::vector<uint8_t> _data;
+    int64_t _mtime;
 };
+
+namespace {
+
+std::vector<uint8_t> make_int_page(uint8_t value) {
+    tparquet::PageHeader header;
+    header.__set_type(tparquet::PageType::DATA_PAGE);
+    header.__set_compressed_page_size(4);
+    header.__set_uncompressed_page_size(4);
+    header.__isset.data_page_header = true;
+    header.data_page_header.__set_num_values(1);
+    header.data_page_header.__set_encoding(tparquet::Encoding::PLAIN);
+    std::vector<uint8_t> page;
+    ThriftSerializer serializer(true, 128);
+    EXPECT_TRUE(serializer.serialize(&header, &page).ok());
+    page.insert(page.end(), {value, 0, 0, 0});
+    return page;
+}
+
+tparquet::ColumnChunk make_int_chunk(size_t bytes, int rows) {
+    tparquet::ColumnChunk chunk;
+    chunk.meta_data.__set_type(tparquet::Type::INT32);
+    chunk.meta_data.__set_data_page_offset(0);
+    chunk.meta_data.__set_total_compressed_size(bytes);
+    chunk.meta_data.__set_num_values(rows);
+    chunk.meta_data.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
+    return chunk;
+}
+
+} // namespace
+
+TEST(ParquetPageCacheTest, UnversionedOverwriteBypassesPageCache) {
+    FieldSchema field;
+    field.repetition_level = 0;
+    field.definition_level = 0;
+    for (uint8_t value : {7, 9}) {
+        auto page = make_int_page(value);
+        auto chunk = make_int_chunk(page.size(), 1);
+        FakeBufferedReader file("unversioned.parquet", std::move(page), 0);
+        ColumnChunkReader<false, false> reader(&file, &chunk, &field, nullptr, 1, nullptr,
+                                               ParquetPageReadContext(true));
+        ASSERT_TRUE(reader.init().ok());
+        ASSERT_TRUE(reader.load_page_data().ok());
+        ASSERT_EQ(reader.get_page_data().size, 4);
+        EXPECT_EQ(reader.get_page_data().data[0], value);
+        EXPECT_EQ(reader.statistics().page_cache_hit_counter, 0);
+        EXPECT_EQ(reader.statistics().page_cache_missing_counter, 0);
+        EXPECT_EQ(reader.statistics().page_cache_write_counter, 0);
+    }
+}
+
+TEST(ParquetPageCacheTest, CacheToggleBetweenHeaderAndPayloadDoesNotReusePreviousPage) {
+    const bool disabled = config::disable_storage_page_cache;
+    Defer restore([&] { config::disable_storage_page_cache = disabled; });
+    config::disable_storage_page_cache = false;
+    auto bytes = make_int_page(7);
+    auto second = make_int_page(9);
+    bytes.insert(bytes.end(), second.begin(), second.end());
+    auto chunk = make_int_chunk(bytes.size(), 2);
+    FakeBufferedReader file("cache-toggle.parquet", std::move(bytes));
+    FieldSchema field;
+    field.repetition_level = 0;
+    field.definition_level = 0;
+    const ParquetPageReadContext ctx(true);
+    {
+        ColumnChunkReader<false, false> warm(&file, &chunk, &field, nullptr, 2, nullptr, ctx);
+        ASSERT_TRUE(warm.init().ok());
+        ASSERT_TRUE(warm.load_page_data().ok());
+    }
+    ColumnChunkReader<false, false> reader(&file, &chunk, &field, nullptr, 2, nullptr, ctx);
+    ASSERT_TRUE(reader.init().ok());
+    ASSERT_TRUE(reader.load_page_data().ok());
+    ASSERT_EQ(reader.statistics().page_cache_hit_counter, 1);
+    ASSERT_EQ(reader.get_page_data().data[0], 7);
+    ASSERT_TRUE(reader.next_page().ok());
+    config::disable_storage_page_cache = true;
+    ASSERT_TRUE(reader.parse_page_header().ok());
+    config::disable_storage_page_cache = false;
+    ASSERT_TRUE(reader.load_page_data().ok());
+    ASSERT_EQ(reader.get_page_data().size, 4);
+    EXPECT_EQ(reader.get_page_data().data[0], 9);
+}
 
 TEST(ParquetPageCacheTest, CacheHitReturnsDecompressedPayload) {
     ParquetPageReadContext ctx;
@@ -84,7 +169,7 @@ TEST(ParquetPageCacheTest, CacheHitReturnsDecompressedPayload) {
     int64_t file_end_offset = header_offset + static_cast<int64_t>(cached_data.size());
 
     // insert into cache
-    int64_t mtime = 0;
+    const int64_t mtime = FakeBufferedReader::DEFAULT_MTIME;
     StoragePageCache::CacheKey key(fmt::format("{}::{}", path, mtime),
                                    static_cast<size_t>(file_end_offset), header_offset);
     size_t total = cached_data.size();
@@ -468,7 +553,7 @@ TEST(ParquetPageCacheTest, MultiPagesMixedV1V2CacheHit) {
     page1->reset_size(total1);
     PageCacheHandle h1;
     size_t header1_start = 128;
-    int64_t mtime = 0;
+    const int64_t mtime = FakeBufferedReader::DEFAULT_MTIME;
     StoragePageCache::CacheKey key1(fmt::format("{}::{}", path, mtime),
                                     static_cast<size_t>(header1_start + total1), header1_start);
     StoragePageCache::instance()->insert(key1, page1, &h1, segment_v2::DATA_PAGE);
@@ -638,7 +723,7 @@ TEST(ParquetPageCacheTest, DecompressThresholdCachesCompressed) {
     // Inspect cache entry: payload stored should be compressed size
     PageCacheHandle handle_small;
     size_t file_end = header_bytes.size() + compressed_fast.size();
-    int64_t mtime = 0;
+    const int64_t mtime = FakeBufferedReader::DEFAULT_MTIME;
     StoragePageCache::CacheKey key_small(fmt::format("{}::{}", path, mtime),
                                          /*file_end_offset*/ file_end, /*header_start*/ 0);
     bool found_small =
@@ -712,7 +797,7 @@ TEST(ParquetPageCacheTest, DecompressThresholdCachesDecompressed) {
     // Inspect cache entry for large threshold: payload stored should be uncompressed size
     PageCacheHandle handle_large;
     size_t file_end = header_bytes.size() + compressed_fast.size();
-    int64_t mtime = 0;
+    const int64_t mtime = FakeBufferedReader::DEFAULT_MTIME;
     StoragePageCache::CacheKey key_large(fmt::format("{}::{}", path, mtime),
                                          /*file_end_offset*/ file_end, /*header_start*/ 0);
     bool found_large =
@@ -768,7 +853,7 @@ TEST(ParquetPageCacheTest, MultipleReadersShareCachedEntry) {
     page->reset_size(total);
     PageCacheHandle handle;
     size_t header_start = 512;
-    int64_t mtime = 0;
+    const int64_t mtime = FakeBufferedReader::DEFAULT_MTIME;
     StoragePageCache::CacheKey key(fmt::format("{}::{}", path, mtime),
                                    static_cast<size_t>(header_start + total), header_start);
     StoragePageCache::instance()->insert(key, page, &handle, segment_v2::DATA_PAGE);

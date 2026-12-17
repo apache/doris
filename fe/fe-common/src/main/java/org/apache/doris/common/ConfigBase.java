@@ -17,6 +17,8 @@
 
 package org.apache.doris.common;
 
+import org.apache.doris.qe.QueryAuditPolicy;
+
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -28,7 +30,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Field;
@@ -85,6 +86,14 @@ public class ConfigBase {
         }
     }
 
+    public static class RegexConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String confVal) throws Exception {
+            Pattern.compile(confVal.trim());
+            setConfigField(field, confVal);
+        }
+    }
+
     // The value must be one of the annotation's options; stored as the option's own spelling.
     public static class OptionsConfHandler implements ConfHandler {
         @Override
@@ -101,6 +110,21 @@ public class ConfigBase {
             }
             throw new ConfigException("Config '" + field.getName() + "' must be one of "
                     + String.join(", ", field.getAnnotation(ConfField.class).options()));
+        }
+    }
+
+    public static class PositiveIntConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String confVal) throws Exception {
+            setConfigField(field, checkedValue(field, confVal));
+        }
+
+        private static String checkedValue(Field field, String confVal) throws ConfigException {
+            int value = Integer.parseInt(confVal.trim());
+            if (value <= 0) {
+                throw new ConfigException("Config '" + field.getName() + "' must be greater than 0");
+            }
+            return Integer.toString(value);
         }
     }
 
@@ -135,6 +159,7 @@ public class ConfigBase {
 
     private static String confFile;
     private static String customConfFile;
+    private static String lastReadableCustomAuditPolicy;
     public static Class<? extends ConfigBase> confClass;
     public static Map<String, Field> confFields;
 
@@ -183,21 +208,24 @@ public class ConfigBase {
 
     public void initCustom(String customConfFile) throws Exception {
         this.customConfFile = customConfFile;
+        lastReadableCustomAuditPolicy = null;
         File file = new File(customConfFile);
         if (file.exists() && file.isFile()) {
             // customConfFile is introduced in version 0.14, for compatibility, check if it exist
             // config in customConfFile will overwrite the config in confFile
-            initConf(customConfFile);
+            lastReadableCustomAuditPolicy = initConf(customConfFile);
         }
     }
 
-    private void initConf(String confFile) throws Exception {
+    private String initConf(String confFile) throws Exception {
         Properties props = new Properties();
         try (FileReader fr = new FileReader(confFile)) {
             props.load(fr);
         }
+        String auditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
         replacedByEnv(props);
         setFields(props, isLdapConfig);
+        return auditPolicy;
     }
 
     // Placeholder returned instead of a sensitive config's real value in any dump API.
@@ -296,12 +324,20 @@ public class ConfigBase {
             }
 
             try {
-                // Runtime callbacks can have side effects; only options validation is safe here.
+                // Validate masking rules before publication, including startup and custom configuration.
+                if (anno.callback() == RegexConfHandler.class) {
+                    new RegexConfHandler().handle(f, confVal);
+                    continue;
+                }
+                // Runtime callbacks can have side effects; only pure value validators run here.
                 if (anno.callback() == OptionsConfHandler.class) {
                     confVal = OptionsConfHandler.checkedOption(f, confVal);
                 }
                 if (confVal.isEmpty()) {
                     continue;
+                }
+                if (anno.callback() == PositiveIntConfHandler.class) {
+                    confVal = PositiveIntConfHandler.checkedValue(f, confVal);
                 }
                 setConfigField(f, confVal);
             } catch (Exception e) {
@@ -500,16 +536,26 @@ public class ConfigBase {
         if (!file.exists()) {
             file.getParentFile().mkdirs();
             file.createNewFile();
-        } else if (resetPersist) {
-            // clear the customConfFile content
-            try (PrintWriter writer = new PrintWriter(file)) {
-                writer.print("");
+        }
+        Properties props = new Properties();
+        String auditPolicy;
+        try (FileReader fr = new FileReader(file)) {
+            props.load(fr);
+            auditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+        } catch (IllegalArgumentException e) {
+            if (!resetPersist) {
+                throw e;
             }
+            // Reset must still repair an invalid overlay. Keep the opt-in from the last readable version.
+            LOG.warn("Resetting malformed custom configuration", e);
+            auditPolicy = lastReadableCustomAuditPolicy;
         }
 
-        Properties props = new Properties();
-        try (FileReader fr = new FileReader(customConfFile)) {
-            props.load(fr);
+        if (resetPersist) {
+            props.clear();
+            if (auditPolicy != null) {
+                props.setProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON, auditPolicy);
+            }
         }
 
         for (Map.Entry<String, String> entry : customConf.entrySet()) {
@@ -521,6 +567,7 @@ public class ConfigBase {
                     + "You can modify this file manually, and the configurations in this file\n"
                     + "will overwrite the configurations in fe.conf");
         }
+        lastReadableCustomAuditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
     }
 
     public static int getConfigNumByVariableAnnotation(VariableAnnotation type) {

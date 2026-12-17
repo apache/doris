@@ -21,7 +21,7 @@ import org.awaitility.Awaitility
 
 suite("test_upgrade_lower_case_catalog_prepare", "p0,external,doris,external_docker,external_docker_doris,restart_fe") {
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_upgrade_lower_case_catalog_user"
     String jdbcPassword = "C123_567p"
     String s3_endpoint = getS3Endpoint()

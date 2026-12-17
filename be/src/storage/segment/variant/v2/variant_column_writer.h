@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -35,6 +34,7 @@ struct VariantColumnData;
 namespace segment_v2 {
 
 class VariantBinaryWriter;
+class VariantValuesIndexWriter;
 class VariantShredder;
 struct VariantShreddedColumns;
 
@@ -64,6 +64,7 @@ public:
     uint64_t get_total_data_pages_bytes(ColumnWriter::DataBytesGetter getter) const;
 
 private:
+    Status _write_values_indexes(const VariantShreddedColumns& shredded);
     Status _write_root(const IColumn* root_jsonb, int& column_id);
     // Streams one batch of the root-only JSONB column into the root column writer.
     Status _append_root_batch(const ColumnString& batch, std::span<const uint8_t> outer_nulls);
@@ -71,7 +72,6 @@ private:
                                OlapBlockDataConvertor* converter, int& column_id);
     Status _write_binary(const VariantShreddedColumns& shredded, OlapBlockDataConvertor* converter,
                          int& column_id);
-    Status _for_each_column_writer(const std::function<Status(ColumnWriter*)>& function);
 
     ColumnWriterOptions _opts;
     const TabletColumn* _tablet_column = nullptr;
@@ -82,10 +82,12 @@ private:
     bool _is_finalized = false;
 
     std::unique_ptr<ColumnWriter> _root_writer;
-    std::vector<std::unique_ptr<ColumnWriter>> _subcolumn_writers;
-    std::vector<ColumnWriterOptions> _subcolumn_opts;
-    std::vector<TabletIndexes> _subcolumn_indexes;
+    // Keep the data-page statistics after the materialized writers are released.
+    uint64_t _materialized_raw_data_bytes = 0;
+    uint64_t _materialized_uncompressed_data_bytes = 0;
+    uint64_t _materialized_compressed_data_bytes = 0;
     std::unique_ptr<VariantBinaryWriter> _binary_writer;
+    std::vector<std::unique_ptr<VariantValuesIndexWriter>> _values_index_writers;
 };
 
 } // namespace segment_v2

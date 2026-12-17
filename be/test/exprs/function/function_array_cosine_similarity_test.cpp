@@ -39,7 +39,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         TestArray vec2 = {Float32(1.0), Float32(2.0), Float32(3.0)};
         DataSet data_set = {{{vec1, vec2}, Float32(1.0)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - orthogonal vectors
@@ -51,7 +51,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         TestArray vec2 = {Float32(0.0), Float32(1.0)};
         DataSet data_set = {{{vec1, vec2}, Float32(0.0)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - opposite vectors
@@ -63,7 +63,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         TestArray vec2 = {Float32(-1.0), Float32(-2.0), Float32(-3.0)};
         DataSet data_set = {{{vec1, vec2}, Float32(-1.0)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - zero vector handling
@@ -78,7 +78,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
                             {{vec2, vec1}, Float32(0.0)},
                             {{vec3, vec3}, Float32(0.0)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - empty arrays
@@ -86,9 +86,9 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         InputTypeSet input_types = {PrimitiveType::TYPE_ARRAY, PrimitiveType::TYPE_FLOAT,
                                     PrimitiveType::TYPE_ARRAY, PrimitiveType::TYPE_FLOAT};
 
-        DataSet data_set = {{{empty_arr, empty_arr}, Float32(0.0)}};
+        DataSet data_set = {{{empty_arr, empty_arr}, Null()}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - known value test
@@ -103,7 +103,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         float expected = 34.0f / std::sqrt(14.0f * 83.0f);
         DataSet data_set = {{{vec1, vec2}, Float32(expected)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - 2D vectors
@@ -116,7 +116,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         TestArray vec2 = {Float32(4.0), Float32(3.0)};
         DataSet data_set = {{{vec1, vec2}, Float32(0.96)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - single element
@@ -128,7 +128,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         TestArray vec2 = {Float32(10.0)};
         DataSet data_set = {{{vec1, vec2}, Float32(1.0)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - negative values
@@ -140,7 +140,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         TestArray vec2 = {Float32(1.0), Float32(2.0)};
         DataSet data_set = {{{vec1, vec2}, Float32(-1.0)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 
     // cosine_similarity(Array<Float>, Array<Float>) - mixed values
@@ -152,7 +152,7 @@ TEST(function_cosine_similarity_test, cosine_similarity) {
         TestArray vec2 = {Float32(-1.0), Float32(1.0), Float32(-1.0)};
         DataSet data_set = {{{vec1, vec2}, Float32(-1.0)}};
 
-        static_cast<void>(check_function<DataTypeFloat32, false>(func_name, input_types, data_set));
+        static_cast<void>(check_function<DataTypeFloat32, true>(func_name, input_types, data_set));
     }
 }
 

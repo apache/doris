@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
-    setFeConfigTemporary([enable_variant_v2: false]) {
+    setFeConfigTemporary([enable_variant_v2: false, enable_variant_escape_dots_in_keys: false]) {
     assertFalse(getFeConfig("enable_variant_v2").toBoolean())
     def variantV2Function = ""
     def checkTypedArrays = { String table ->
@@ -40,7 +40,7 @@ suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
             cast(var['ipv6_1'] as ipv6), cast(var['largeint_1'] as largeint),
             cast(var['char_1'] as text)"""
     sql """ set enable_segment_limit_pushdown = true """
-    sql """ set default_variant_enable_doc_mode = false """
+    sql """ set debug_variant_enable_doc_mode = false """
     def count = new Random().nextInt(10) + 1
 
      def load_json_data = {table_name, file_name ->
@@ -74,6 +74,8 @@ suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
 
     def tableName = "test_predefine_typed_to_sparse"
     sql "DROP TABLE IF EXISTS ${tableName}"
+    // typed paths to sparse is internal: only the session variable sets it
+    sql "set debug_variant_enable_typed_paths_to_sparse = true"
     sql """
         CREATE TABLE ${tableName} (
         `id` bigint NOT NULL,
@@ -92,7 +94,6 @@ suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
                 'largeint_*':largeint,
                 'char_*': text,
                 properties (
-                    "variant_enable_typed_paths_to_sparse" = "true",
                     "variant_max_subcolumns_count" = "${count}"
                 )
             > NOT NULL,
@@ -112,6 +113,7 @@ suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
     ) ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 1 PROPERTIES ( "replication_allocation" = "tag.location.default: 1", "disable_auto_compaction" = "true")
 
     """
+    sql "set debug_variant_enable_typed_paths_to_sparse = false"
 
     sql """
          INSERT INTO ${tableName} (`id`, `var`) VALUES
@@ -158,6 +160,8 @@ suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
     checkTypedArrays(tableName)
 
     sql "DROP TABLE IF EXISTS ${tableName}"
+    // typed paths to sparse is internal: only the session variable sets it
+    sql "set debug_variant_enable_typed_paths_to_sparse = true"
     sql """
         CREATE TABLE ${tableName} (
         `id` bigint NOT NULL,
@@ -176,7 +180,6 @@ suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
                 'largeint_*':largeint,
                 'char_*': text,
                 properties (
-                    "variant_enable_typed_paths_to_sparse" = "true",
                     "variant_max_subcolumns_count" = "5"
                 )
             > NOT NULL,
@@ -194,7 +197,8 @@ suite("predefined_typed_to_sparse", "p0,nonConcurrent") {
         INDEX idx_a_m (var) USING INVERTED PROPERTIES("field_pattern"="largeint_*") COMMENT '',
         INDEX idx_a_n (var) USING INVERTED PROPERTIES("field_pattern"="char_*") COMMENT ''
     ) ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 1 PROPERTIES ( "replication_allocation" = "tag.location.default: 1", "disable_auto_compaction" = "true")
-    """    
+    """
+    sql "set debug_variant_enable_typed_paths_to_sparse = false"
 
     for (int i = 1; i < 10; i++) {
       sql """

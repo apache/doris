@@ -210,6 +210,38 @@ protected:
     const google::protobuf::Message* legacy_status_prototype_ = nullptr;
 };
 
+TEST(MetaServiceHelperTest, RowsetFingerprintFitsAtStorageLimit) {
+    RowsetMetaCloudPB rowset;
+    rowset.set_rowset_id(0);
+    auto* bounds = rowset.add_segments_key_bounds();
+    bounds->set_min_key(std::string(fdb::FDB_VALUE_BYTES_LIMIT, 'a'));
+    bounds->set_max_key("z");
+    auto* fingerprint = rowset.mutable_variant_desc_fingerprint();
+    fingerprint->set_layout_digest(std::string(32, 'b'));
+    fingerprint->set_segment_set_digest(std::string(32, 'c'));
+
+    bounds->mutable_min_key()->resize(bounds->min_key().size() -
+                                      (rowset.ByteSizeLong() - fdb::FDB_VALUE_BYTES_LIMIT));
+    ASSERT_EQ(fdb::FDB_VALUE_BYTES_LIMIT, rowset.ByteSizeLong());
+    std::string value;
+    ASSERT_TRUE(serialize_rowset_meta_for_storage(rowset, &value));
+    EXPECT_EQ(rowset.SerializeAsString(), value);
+    EXPECT_TRUE(rowset.has_variant_desc_fingerprint());
+
+    bounds->mutable_min_key()->push_back('a');
+    RowsetMetaCloudPB legacy_rowset = rowset;
+    legacy_rowset.clear_variant_desc_fingerprint();
+    ASSERT_TRUE(serialize_rowset_meta_for_storage(rowset, &value));
+    EXPECT_FALSE(rowset.has_variant_desc_fingerprint());
+    EXPECT_EQ(legacy_rowset.SerializeAsString(), value);
+
+    legacy_rowset.mutable_segments_key_bounds(0)->mutable_min_key()->resize(
+            fdb::FDB_VALUE_BYTES_LIMIT, 'a');
+    ASSERT_TRUE(serialize_rowset_meta_for_storage(legacy_rowset, &value));
+    EXPECT_GT(value.size(), fdb::FDB_VALUE_BYTES_LIMIT);
+    EXPECT_EQ(legacy_rowset.SerializeAsString(), value);
+}
+
 TEST(MetaServiceHelperTest, FdbClusterPressureNeedsLatencyAndNonWorkload) {
     MsStressMetrics metrics;
     metrics.fdb_commit_latency_ns = 51L * 1000 * 1000;

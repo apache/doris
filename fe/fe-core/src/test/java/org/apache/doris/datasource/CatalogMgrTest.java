@@ -22,35 +22,62 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.RefreshManager;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.hive.HMSCachedClient;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalDatabase;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.metacache.MetaCache;
 import org.apache.doris.datasource.operations.ExternalMetadataOps;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonHmsReadOps;
+import org.apache.doris.datasource.paimon.PaimonUtils;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.statistics.query.QueryStats;
 
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.google.common.collect.ImmutableMap;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -75,7 +102,7 @@ public class CatalogMgrTest {
         ExternalDatabase<? extends ExternalTable> db = Mockito.mock(ExternalDatabase.class);
 
         catalog.handleDatabaseMetaCacheRemoval(Optional.of(db), RemovalCause.SIZE);
-        Mockito.verify(db).resetMetaToUninitialized(true, false);
+        Mockito.verify(db).resetMetaToUninitializedOnEviction(true);
 
         catalog.handleDatabaseMetaCacheRemoval(Optional.of(db), RemovalCause.EXPLICIT);
         Mockito.verify(db).resetMetaToUninitialized(true, true);
@@ -308,6 +335,91 @@ public class CatalogMgrTest {
     }
 
     @Test
+    void testMysqlAlterPreparesEffectiveUrlAndReplaysJournal() throws Exception {
+        String[] original = Config.jdbc_mysql_restricted_url_parameters;
+        String urlKey = JdbcResource.JDBC_URL;
+        String alias = "jdbc." + urlKey;
+        String legacy = "jdbc:mysql://db.invalid/app?connectTimeout=1000";
+        String submitted = "jdbc:mysql://db.invalid/app?socketTimeout=2000";
+        String prepared = submitted + "&allowLoadLocalInfile=false";
+        CatalogLog create = new CatalogLog();
+        create.setCatalogId(98L);
+        create.setCatalogName("jdbc_ctl");
+        create.setProps(ImmutableMap.of("type", "jdbc", urlKey, legacy,
+                JdbcResource.DRIVER_URL, "driver.jar", JdbcResource.DRIVER_CLASS, "com.mysql.cj.jdbc.Driver"));
+        CatalogMgr catalogMgr = new CatalogMgr();
+        Env env = Mockito.mock(Env.class);
+        ExternalMetaCacheMgr cacheMgr = Mockito.mock(ExternalMetaCacheMgr.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cacheMgr);
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(cacheMgr.withCatalogLifecycleLock(Mockito.eq(98L), Mockito.any()))
+                .thenAnswer(invocation -> invocation.<java.util.function.Supplier<?>>getArgument(1).get());
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            Config.jdbc_mysql_restricted_url_parameters = new String[] {"allowLoadLocalInfile", "connectTimeout"};
+            catalogMgr.replayCreateCatalog(create);
+            JdbcExternalCatalog catalog = (JdbcExternalCatalog) catalogMgr.getCatalog("jdbc_ctl");
+            String replayedUrl = catalog.getJdbcUrl();
+            Assertions.assertTrue(replayedUrl.startsWith(legacy + "&"));
+            Assertions.assertFalse(replayedUrl.contains("allowLoadLocalInfile"));
+
+            Map<String, String> shadowedAlias = ImmutableMap.of(
+                    alias, legacy, JdbcResource.CONNECTION_POOL_MAX_SIZE, "12");
+            catalogMgr.alterCatalogProps("jdbc_ctl", shadowedAlias);
+            Assertions.assertEquals(replayedUrl, catalog.getJdbcUrl());
+
+            DdlException error = Assertions.assertThrows(DdlException.class,
+                    () -> catalogMgr.alterCatalogProps("jdbc_ctl", ImmutableMap.of(urlKey, legacy)));
+            Assertions.assertEquals("MySQL jdbc_url disallows connectTimeout", error.getDetailMessage());
+            Assertions.assertEquals(replayedUrl, catalog.getJdbcUrl());
+
+            Map<String, String> updates = ImmutableMap.of(urlKey, submitted, alias, legacy);
+            catalogMgr.alterCatalogProps("jdbc_ctl", updates);
+            Assertions.assertEquals(prepared, catalog.getJdbcUrl());
+            Assertions.assertEquals(submitted, updates.get(urlKey));
+            ArgumentCaptor<CatalogLog> journal = ArgumentCaptor.forClass(CatalogLog.class);
+            Mockito.verify(editLog, Mockito.times(2))
+                    .logCatalogLog(Mockito.eq(OperationType.OP_ALTER_CATALOG_PROPS), journal.capture());
+            Assertions.assertEquals(shadowedAlias, journal.getAllValues().get(0).getNewProps());
+            Assertions.assertEquals(ImmutableMap.of(urlKey, prepared, alias, legacy), journal.getValue().getNewProps());
+
+            Config.jdbc_mysql_restricted_url_parameters = new String[] {"socketTimeout"};
+            catalogMgr.replayAlterCatalogProps(journal.getValue(), null, true);
+            Assertions.assertEquals(prepared, catalog.getJdbcUrl());
+            JdbcExternalCatalog rebuilt =
+                    (JdbcExternalCatalog) CatalogFactory.createFromLog(catalog.constructEditLog());
+            Assertions.assertTrue(rebuilt.getJdbcUrl().startsWith(prepared + "&"));
+
+            Config.jdbc_mysql_restricted_url_parameters = new String[] {"allowLoadLocalInfile"};
+            JdbcExternalCatalog retryCatalog = Mockito.spy(catalog);
+            retryCatalog.getCatalogProperty().deleteProperty(urlKey);
+            addNamedCatalog(catalogMgr, retryCatalog);
+            String retryUrl = "jdbc:mysql://db.invalid/next";
+            Map<String, String> aliasUpdate = ImmutableMap.of(alias, retryUrl);
+            Mockito.doAnswer(invocation -> {
+                Assertions.assertEquals(ImmutableMap.of(urlKey, retryUrl + "?allowLoadLocalInfile=false"),
+                        invocation.getArgument(1));
+                retryCatalog.getCatalogProperty().addProperty(urlKey, prepared);
+                return null;
+            }).doAnswer(invocation -> {
+                Assertions.assertEquals(aliasUpdate, invocation.getArgument(1));
+                return null;
+            }).when(retryCatalog).validatePropertiesBeforeUpdateUnlocked(Mockito.anyMap(), Mockito.anyMap());
+            catalogMgr.alterCatalogProps("jdbc_ctl", aliasUpdate);
+            Mockito.verify(retryCatalog, Mockito.times(2))
+                    .validatePropertiesBeforeUpdateUnlocked(Mockito.anyMap(), Mockito.anyMap());
+            Assertions.assertEquals(prepared, retryCatalog.getJdbcUrl());
+            Assertions.assertEquals(retryUrl, retryCatalog.getProperties().get(alias));
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = original;
+        }
+    }
+
+    @Test
     void testDetachedValidationNeverPublishesCandidateToConcurrentInitialization() throws Exception {
         CatalogMgr catalogMgr = new CatalogMgr();
         Map<String, String> oldProperties = ImmutableMap.of("read.batch-size", "1024");
@@ -451,6 +563,105 @@ public class CatalogMgrTest {
         order.verify(cacheMgr).invalidateRowCountCache(catalogId);
         order.verify(catalog).modifyCatalogProps(newProperties);
         order.verify(cacheMgr).onCatalogOperationalContextChanged(catalogId);
+    }
+
+    @Test
+    void testHmsPartitionEventsRefreshWarmPaimonReads(@TempDir java.nio.file.Path warehouse) throws Exception {
+        CatalogMgr catalogMgr = new CatalogMgr();
+        HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+        HMSExternalDatabase db = Mockito.mock(HMSExternalDatabase.class);
+        HMSCachedClient client = Mockito.mock(HMSCachedClient.class);
+        long catalogId = 180L;
+        Mockito.when(catalog.getId()).thenReturn(catalogId);
+        Mockito.when(catalog.getName()).thenReturn("hms");
+        Mockito.when(catalog.getProperties()).thenReturn(Collections.singletonMap(
+                "meta.cache.paimon.snapshot.ttl-second", "600"));
+        Mockito.when(catalog.getExecutionAuthenticator()).thenReturn(new ExecutionAuthenticator() { });
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.when(db.getRemoteName()).thenReturn("db");
+        Mockito.when(db.getId()).thenReturn(181L);
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.doReturn(db).when(catalog).getDbNullable("db");
+        Mockito.doReturn(db).when(catalog).getDbOrAnalysisException("db");
+        Mockito.doReturn(Optional.of(db)).when(catalog).getDb("db");
+        Mockito.when(catalog.getClient()).thenReturn(client);
+        org.apache.hadoop.hive.metastore.api.Table remote = new org.apache.hadoop.hive.metastore.api.Table();
+        StorageDescriptor formats = new StorageDescriptor();
+        formats.setInputFormat("org.apache.paimon.hive.mapred.PaimonInputFormat");
+        formats.setOutputFormat("org.apache.paimon.hive.mapred.PaimonOutputFormat");
+        remote.setSd(formats);
+        Mockito.when(client.getTable("db", "events")).thenReturn(remote);
+        HMSExternalTable hmsTable = new HMSExternalTable(182L, "events", "events", catalog, db);
+        Mockito.when(db.getTableNullable("events")).thenReturn(hmsTable);
+        Mockito.when(db.getTable("events")).thenReturn(Optional.of(hmsTable));
+        addNamedCatalog(catalogMgr, catalog);
+
+        Env env = Mockito.mock(Env.class);
+        ExternalMetaCacheMgr cacheMgr = new ExternalMetaCacheMgr(true);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cacheMgr);
+        Identifier table = Identifier.create("db", "events");
+
+        try (FileSystemCatalog storage = new FileSystemCatalog(LocalFileIO.create(), new Path(warehouse.toUri()));
+                MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            try {
+                storage.createDatabase("db", false);
+                storage.createTable(table, Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("part", DataTypes.INT())
+                        .partitionKeys("part")
+                        .option("metastore.partitioned-table", "true")
+                        .build(), false);
+                PaimonHmsReadOps readerOps = Mockito.mock(PaimonHmsReadOps.class);
+                Mockito.when(catalog.getPaimonReadOps()).thenReturn(readerOps);
+                Mockito.when(readerOps.loadTable(Mockito.any(), Mockito.isNull()))
+                        .thenAnswer(call -> storage.getTable(table));
+                appendPaimonRow((FileStoreTable) storage.getTable(table), 1, 1);
+                ExternalTable reader = hmsTable.getReadTable();
+                Assertions.assertEquals(Collections.singletonList(1), readLatestPaimonIds(reader));
+
+                appendPaimonRow((FileStoreTable) storage.getTable(table), 2, 2);
+                Assertions.assertEquals(Collections.singletonList(1), readLatestPaimonIds(reader));
+                catalogMgr.addExternalPartitions("hms", "db", "events", Collections.singletonList("part=2"), 1, false);
+                Assertions.assertEquals(Arrays.asList(1, 2), readLatestPaimonIds(reader));
+
+                appendPaimonRow((FileStoreTable) storage.getTable(table), 3, 2);
+                new RefreshManager().refreshPartitions(
+                        "hms", "db", "events", Collections.singletonList("part=2"), 2, false);
+                Assertions.assertEquals(Arrays.asList(1, 2, 3), readLatestPaimonIds(reader));
+
+                try (BatchTableCommit commit = ((FileStoreTable) storage.getTable(table))
+                        .newBatchWriteBuilder().newCommit()) {
+                    commit.truncatePartitions(Collections.singletonList(Collections.singletonMap("part", "2")));
+                }
+                catalogMgr.dropExternalPartitions(
+                        "hms", "db", "events", Collections.singletonList("part=2"), 3, false);
+                Assertions.assertEquals(Collections.singletonList(1), readLatestPaimonIds(reader));
+            } finally {
+                cacheMgr.removeCatalog(catalogId);
+            }
+        }
+    }
+
+    private static void appendPaimonRow(FileStoreTable table, int id, int part) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(id, part));
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private static List<Integer> readLatestPaimonIds(ExternalTable reader) throws Exception {
+        Table snapshot = PaimonUtils.getLatestSnapshotCacheValue(reader).getSnapshot().getTable();
+        List<Integer> ids = new ArrayList<>();
+        for (Split split : snapshot.newReadBuilder().newScan().plan().splits()) {
+            try (RecordReader<InternalRow> rows = snapshot.newReadBuilder().newRead().createReader(split)) {
+                rows.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+        }
+        Collections.sort(ids);
+        return ids;
     }
 
     @Test

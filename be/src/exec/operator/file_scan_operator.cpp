@@ -69,6 +69,22 @@ FileScanLocalState::FileScanLocalState(RuntimeState* state, OperatorXBase* paren
 
 FileScanLocalState::~FileScanLocalState() = default;
 
+Status FileScanLocalState::close(RuntimeState* state) {
+    if (_closed) {
+        return Status::OK();
+    }
+    Status status = Base::close(state);
+    // Base::close stops every scanner and releases ScannerContext's transfer lock before RPC.
+    // A pruned/failed initialization can close before constructing a split source.
+    if (_split_source != nullptr) {
+        Status source_status = _split_source->close();
+        if (status.ok()) {
+            status = source_status;
+        }
+    }
+    return status;
+}
+
 PushDownType FileScanLocalState::_should_push_down_binary_predicate(
         VectorizedFnCall* fn_call, VExprContext* expr_ctx, Field& constant_val,
         const std::set<std::string> fn_name) const {
@@ -79,11 +95,9 @@ PushDownType FileScanLocalState::_should_push_down_binary_predicate(
     DCHECK(children.size() == 2);
     DCHECK_EQ(children[0]->node_type(), TExprNodeType::SLOT_REF);
     if (children[1]->is_constant()) {
-        std::shared_ptr<ColumnPtrWrapper> const_col_wrapper;
+        std::shared_ptr<ConstantExprResult> const_col_wrapper;
         THROW_IF_ERROR(children[1]->get_const_col(expr_ctx, &const_col_wrapper));
-        const auto* const_column =
-                assert_cast<const ColumnConst*>(const_col_wrapper->column_ptr.get());
-        constant_val = const_column->operator[](0);
+        constant_val = const_col_wrapper->column()[0];
         return PushDownType::PARTIAL_ACCEPTABLE;
     } else {
         // only handle constant value
@@ -336,7 +350,8 @@ void FileScanLocalState::set_scan_ranges(RuntimeState* state,
             _max_scanners = calc_max_scanners(p.parallelism(state));
             _split_source = std::make_shared<RemoteSplitSourceConnector>(
                     state, get_split_timer, split_source.split_source_id, split_source.num_splits,
-                    _max_scanners);
+                    _max_scanners,
+                    split_source.__isset.supports_close && split_source.supports_close);
         }
     }
 

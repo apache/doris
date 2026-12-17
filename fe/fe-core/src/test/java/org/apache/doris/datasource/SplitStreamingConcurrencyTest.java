@@ -30,7 +30,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -55,7 +54,7 @@ class SplitStreamingConcurrencyTest {
 
     private void verifyConcurrentStreaming(boolean consumerFirst) throws Exception {
         int producerBatchSize = 7;
-        int queueCapacity = 2;
+        int queueCapacity = 7;
         int splitCount = 10003;
         int[] requestedSizes = {1, 10, 16};
         List<Backend> backends = new ArrayList<>();
@@ -75,8 +74,8 @@ class SplitStreamingConcurrencyTest {
         CountDownLatch queuesFilled = new CountDownLatch(1);
         SplitAssignment assignment = new SplitAssignment(policy, Mockito.mock(SplitGenerator.class),
                 (backend, properties, split, keys, admission) -> {
-                    // Reaching batch three proves all queues received the first two batches.
-                    if (split.getStart() >= producerBatchSize * queueCapacity) {
+                    // The next range follows one full queue of individual ranges per backend.
+                    if (split.getStart() >= queueCapacity * backends.size()) {
                         queuesFilled.countDown();
                     }
                     // Preserve a unique split identity through assignment and residual batches.
@@ -88,7 +87,7 @@ class SplitStreamingConcurrencyTest {
         for (int i = 0; i < splitCount; i++) {
             splits.add(new FileSplit(path, i, 1, splitCount, 0, null, Collections.emptyList()));
         }
-        List<BlockingQueue<Collection<TScanRangeLocations>>> queues = new ArrayList<>();
+        List<BlockingQueue<TScanRangeLocations>> queues = new ArrayList<>();
         if (consumerFirst) {
             for (Backend backend : backends) {
                 queues.add(assignment.getAssignedSplits(backend));
@@ -107,7 +106,7 @@ class SplitStreamingConcurrencyTest {
                     queues.add(assignment.getAssignedSplits(backend));
                 }
             }
-            for (BlockingQueue<Collection<TScanRangeLocations>> queue : queues) {
+            for (BlockingQueue<TScanRangeLocations> queue : queues) {
                 Assertions.assertEquals(queueCapacity, queue.size());
                 Assertions.assertEquals(0, queue.remainingCapacity());
                 verifyQueue(queue, producerBatchSize, queueCapacity);
@@ -153,11 +152,8 @@ class SplitStreamingConcurrencyTest {
         }
     }
 
-    private void verifyQueue(BlockingQueue<Collection<TScanRangeLocations>> queue,
+    private void verifyQueue(BlockingQueue<TScanRangeLocations> queue,
             int producerBatchSize, int queueCapacity) {
         Assertions.assertTrue(queue.size() <= queueCapacity);
-        for (Collection<TScanRangeLocations> batch : queue) {
-            Assertions.assertTrue(batch.size() <= producerBatchSize);
-        }
     }
 }

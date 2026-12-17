@@ -34,7 +34,6 @@
 #include "format/parquet/vparquet_column_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/io_common.h"
-#include "runtime/runtime_state.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -146,11 +145,8 @@ TEST(ParquetScalarColumnReaderTest, NestedReadRestoresColumnWhenStopped) {
     ScalarColumnReader<true, false> reader(row_ranges, 1, fixture.chunk, nullptr, nullptr, &io_ctx);
     reader.set_column_in_nested();
 
-    TQueryOptions query_options;
-    query_options.__set_enable_parquet_file_page_cache(false);
-    RuntimeState runtime_state(query_options, TQueryGlobals());
     ASSERT_TRUE(reader.init(file_reader, &fixture.field_schema,
-                            /*max_buf_size=*/1024 * 1024, &runtime_state)
+                            /*max_buf_size=*/1024 * 1024, ParquetPageReadContext(false))
                         .ok());
 
     ColumnPtr column = ColumnString::create();

@@ -19,8 +19,12 @@ package org.apache.doris.datasource.hive.source;
 
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.blockrule.SqlBlockRuleMgr;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.FairTaskExecutor;
 import org.apache.doris.common.util.LocationPath;
+import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.FederationBackendPolicy;
 import org.apache.doris.datasource.FileSplit;
@@ -30,6 +34,7 @@ import org.apache.doris.datasource.SplitProducer;
 import org.apache.doris.datasource.SplitSource;
 import org.apache.doris.datasource.SplitSourceManager;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalDatabase;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.hive.HivePartition;
@@ -44,11 +49,13 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
 
 import com.google.common.collect.LinkedListMultimap;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -56,6 +63,7 @@ import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -83,6 +91,148 @@ public class HiveStreamingSplitTest {
             Set<Long> expected = expectedRanges(8);
             Assertions.assertEquals(expected.size(), actual.size());
             Assertions.assertEquals(expected, new HashSet<>(actual));
+        }
+    }
+
+    @Test
+    void partitionEstimateAccumulatesAcrossSmallProducerBatches() throws Exception {
+        try (Fixture f = new Fixture(1, 1, 1)) {
+            Assertions.assertTrue(f.node.isBatchMode());
+            f.node.startSplit(1);
+            f.release.countDown();
+            Assertions.assertEquals(17, f.drain().size());
+            Assertions.assertEquals(17, f.node.numApproximateSplits());
+        }
+    }
+
+    @Test
+    void partitionEstimateDoesNotCountSeveralPartitionsAsOne() throws Exception {
+        try (Fixture f = new Fixture(3, 1, 64)) {
+            f.fileLengths[0] = 17;
+            f.fileLengths[1] = 4;
+            f.fileLengths[2] = 8;
+            Assertions.assertTrue(f.node.isBatchMode());
+            f.release.countDown();
+            SplitProducer.BatchSource source = f.node.createSplitBatchSource(f.cache, new AtomicInteger(), "", 1);
+            try {
+                Assertions.assertEquals(29, source.getNextBatch().size());
+                Assertions.assertTrue(source.getNextBatch().isEmpty());
+                Assertions.assertEquals(51, f.node.numApproximateSplits());
+            } finally {
+                source.close();
+            }
+        }
+    }
+
+    @Test
+    void countPushdownUsesOneScanWideDecisionWithoutRelisting() throws Exception {
+        long fileCacheLimit = Config.max_external_file_cache_num;
+        try {
+            Config.max_external_file_cache_num = 0;
+            for (TFileFormatType format : new TFileFormatType[] {
+                    TFileFormatType.FORMAT_PARQUET, TFileFormatType.FORMAT_ORC}) {
+                for (boolean scannerV2 : new boolean[] {false, true}) {
+                    assertCountUsesOneScanWideDecision(format, scannerV2);
+                }
+            }
+        } finally {
+            Config.max_external_file_cache_num = fileCacheLimit;
+        }
+    }
+
+    private void assertCountUsesOneScanWideDecision(TFileFormatType format, boolean scannerV2) throws Exception {
+        try (Fixture f = new Fixture(100, 1)) {
+            Arrays.fill(f.fileLengths, 32);
+            f.variables.setFileSplitSize(4);
+            f.variables.parallelPipelineTaskNum = 32;
+            f.variables.enableFileScannerV2 = scannerV2;
+            Mockito.when(f.table.getFileFormatType(Mockito.any())).thenReturn(format);
+            f.node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+            Assertions.assertTrue(f.node.isBatchMode());
+            f.release.countDown();
+            f.node.startSplit(1);
+            Assertions.assertEquals(100, f.drain().size(), "one metadata range per selected file");
+            int prefetched = f.listedAtFirstAssignment.get();
+            Assertions.assertTrue(prefetched >= 32 && prefetched <= 33,
+                    "stop at the parallelism threshold, allowing one other in-flight partition: " + prefetched);
+            Assertions.assertEquals(100, f.listedPartitions.get(),
+                    "reuse looked-ahead metadata even with the global file cache disabled");
+        }
+    }
+
+    @Test
+    void countPushdownStillSplitsWhenTheWholeScanHasTooFewFiles() throws Exception {
+        try (Fixture f = new Fixture(2, 1)) {
+            Arrays.fill(f.fileLengths, 32);
+            f.variables.setFileSplitSize(4);
+            f.variables.parallelPipelineTaskNum = 32;
+            f.node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+            Assertions.assertTrue(f.node.isBatchMode());
+            f.release.countDown();
+            f.node.startSplit(1);
+            Assertions.assertEquals(16, f.drain().size());
+            Assertions.assertEquals(2, f.listedPartitions.get());
+        }
+    }
+
+    @Test
+    void maximumBatchSettingAllocatesOnlyForActualSplits() throws Exception {
+        try (Fixture f = new Fixture(1, 1, Integer.MAX_VALUE)) {
+            f.fileLengths[0] = 257;
+            Assertions.assertTrue(f.node.isBatchMode());
+            f.release.countDown();
+            try (SplitProducer.BatchSource source = f.node.createSplitBatchSource(
+                    f.cache, new AtomicInteger(), "", 1)) {
+                Assertions.assertEquals(257, source.getNextBatch().size(),
+                        "the initial capacity must not cap the configured batch maximum");
+                Assertions.assertTrue(source.getNextBatch().isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void countLookaheadFailurePreservesItsCauseAndFinishesPlanning() throws Exception {
+        try (Fixture f = new Fixture(100, 1)) {
+            f.variables.parallelPipelineTaskNum = 32;
+            f.node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+            UserException missing = new UserException("Partition location does not exist: hdfs://test/missing");
+            CacheException failure = new CacheException("failed to list count files", missing);
+            Mockito.doThrow(failure).when(f.cache).getFilesByPartitions(Mockito.anyList(),
+                    Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(f.table));
+            UserException error = Assertions.assertThrows(UserException.class, f.node::createScanRangeLocations);
+            Assertions.assertTrue(error.getMessage().contains("hdfs://test/missing"));
+            Assertions.assertSame(failure, error.getCause());
+        }
+    }
+
+    @Test
+    void cancellingCountLookaheadInterruptsListingAndStartsNoRangeProducers() throws Exception {
+        try (Fixture f = new Fixture(100, 1)) {
+            f.variables.parallelPipelineTaskNum = 32;
+            f.node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+            Assertions.assertTrue(f.node.isBatchMode());
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch interrupted = new CountDownLatch(1);
+            Mockito.doAnswer(call -> {
+                entered.countDown();
+                try {
+                    new CountDownLatch(1).await();
+                    throw new AssertionError("listing must be interrupted");
+                } catch (InterruptedException e) {
+                    interrupted.countDown();
+                    throw e;
+                }
+            }).when(f.cache).getFilesByPartitions(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean(),
+                    Mockito.isNull(), Mockito.eq(f.table));
+            f.node.startSplit(1);
+            Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+            f.node.stop();
+            Assertions.assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+            f.executor.shutdown();
+            Assertions.assertTrue(f.executor.awaitTermination(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(-1, f.listedAtFirstAssignment.get());
+            Mockito.verify(f.cache, Mockito.atMost(2)).getFilesByPartitions(Mockito.anyList(),
+                    Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(f.table));
         }
     }
 
@@ -233,6 +383,41 @@ public class HiveStreamingSplitTest {
         }
     }
 
+    @Test
+    void coldStreamingScanPreservesMissingPartitionCauseDuringInitialization() throws Exception {
+        try (Fixture f = new Fixture(1, 1024)) {
+            Mockito.when(f.table.getName()).thenReturn("missing_partition_table");
+            Mockito.when(f.cache.getCachedFileCount(Mockito.anyList())).thenReturn(-1L);
+            UserException missing = new UserException("Partition location does not exist: hdfs://test/missing");
+            CacheException listingFailure = new CacheException("failed to get input splits", missing);
+            Mockito.doThrow(listingFailure).when(f.cache).getFilesByPartitions(Mockito.anyList(),
+                    Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(f.table));
+
+            UserException error = Assertions.assertThrows(UserException.class, f.node::createScanRangeLocations);
+            Assertions.assertTrue(error.getMessage().contains("Partition location does not exist: hdfs://test/missing"),
+                    error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("missing_partition_table"), error.getMessage());
+            Assertions.assertSame(listingFailure, error.getCause());
+        }
+    }
+
+    @Test
+    void synchronousScanPreservesTheSameMissingPartitionCause() throws Exception {
+        try (Fixture f = new Fixture(1, 1024)) {
+            Mockito.when(f.table.getName()).thenReturn("missing_partition_table");
+            UserException missing = new UserException("Partition location does not exist: hdfs://test/missing");
+            CacheException listingFailure = new CacheException("failed to get input splits", missing);
+            Mockito.doThrow(listingFailure).when(f.cache).getFilesByPartitions(Mockito.anyList(),
+                    Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(f.table));
+
+            UserException error = Assertions.assertThrows(UserException.class, () -> f.node.getSplits(1));
+            Assertions.assertTrue(error.getMessage().contains("Partition location does not exist: hdfs://test/missing"),
+                    error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("missing_partition_table"), error.getMessage());
+            Assertions.assertSame(listingFailure, error.getCause());
+        }
+    }
+
     private static Set<Long> expectedRanges(int partitions) {
         Set<Long> expected = new HashSet<>();
         for (int p = 0; p < partitions; p++) {
@@ -304,9 +489,14 @@ public class HiveStreamingSplitTest {
         final SplitSourceManager manager = new SplitSourceManager();
         final Backend backend = new Backend(1, "localhost", 0);
         final ExecutorService executor = Executors.newFixedThreadPool(2);
+        final FairTaskExecutor scheduler =
+                new FairTaskExecutor(2,
+                        new ThreadFactoryBuilder().setDaemon(true).build());
         final CountDownLatch entered = new CountDownLatch(2);
         final CountDownLatch release = new CountDownLatch(1);
         final AtomicInteger listings = new AtomicInteger();
+        final AtomicInteger listedPartitions = new AtomicInteger();
+        final AtomicInteger listedAtFirstAssignment = new AtomicInteger(-1);
         final AtomicInteger active = new AtomicInteger();
         final AtomicInteger peak = new AtomicInteger();
         final int previousParallelism = Config.max_external_cache_loader_thread_pool_size;
@@ -315,11 +505,19 @@ public class HiveStreamingSplitTest {
         final StatementContext statement = new StatementContext(context, null);
         final MockedStatic<org.apache.doris.catalog.Env> mockedEnv;
         final TestNode node;
+        final long[] fileLengths;
 
         Fixture(int partitionCount, int partitionThreshold) throws Exception {
+            this(partitionCount, partitionThreshold, 7);
+        }
+
+        Fixture(int partitionCount, int partitionThreshold, int producerBatchSize) throws Exception {
+            fileLengths = new long[partitionCount];
+            Arrays.fill(fileLengths, 17);
             Config.max_external_cache_loader_thread_pool_size = 2;
             variables.numPartitionsInBatchMode = partitionThreshold;
-            variables.splitBatchSize = 7;
+            variables.numFilesInBatchMode = 1024;
+            variables.splitBatchSize = producerBatchSize;
             variables.splitQueueCapacity = 1;
             variables.enableFileScannerV2 = false;
             variables.setFileSplitSize(1);
@@ -327,15 +525,25 @@ public class HiveStreamingSplitTest {
             context.setStatementContext(statement);
             context.setThreadLocalInfo();
             HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+            HMSExternalDatabase database = Mockito.mock(HMSExternalDatabase.class);
             Mockito.when(table.getCatalog()).thenReturn(catalog);
+            // Mode selection resolves the statement snapshot before loading partition metadata.
+            // Keep the mocked table's identity complete, as it is on a real analyzed scan.
+            Mockito.doReturn(database).when(table).getDatabase();
+            Mockito.doReturn(catalog).when(database).getCatalog();
+            Mockito.when(catalog.getName()).thenReturn("hms");
+            Mockito.when(database.getFullName()).thenReturn("db");
+            Mockito.when(table.getName()).thenReturn("streaming_table");
             Mockito.when(catalog.bindBrokerName()).thenReturn("");
             Mockito.when(table.getFileFormatType(Mockito.any())).thenReturn(TFileFormatType.FORMAT_PARQUET);
             org.apache.doris.catalog.Env env = Mockito.mock(org.apache.doris.catalog.Env.class);
             ExternalMetaCacheMgr mgr = Mockito.mock(ExternalMetaCacheMgr.class);
             Mockito.when(env.getExtMetaCacheMgr()).thenReturn(mgr);
+            Mockito.when(env.getSqlBlockRuleMgr()).thenReturn(Mockito.mock(SqlBlockRuleMgr.class));
             Mockito.when(env.getSplitSourceManager()).thenReturn(manager);
             Mockito.when(mgr.hive(Mockito.anyLong())).thenReturn(cache);
             Mockito.when(mgr.getScheduleExecutor()).thenReturn(executor);
+            Mockito.when(mgr.getScanTaskExecutor(Mockito.anyBoolean())).thenReturn(scheduler);
             mockedEnv = Mockito.mockStatic(org.apache.doris.catalog.Env.class);
             mockedEnv.when(org.apache.doris.catalog.Env::getCurrentEnv).thenReturn(env);
             List<HivePartition> partitions = new ArrayList<>();
@@ -348,6 +556,7 @@ public class HiveStreamingSplitTest {
             Mockito.when(policy.numBackends()).thenReturn(1);
             Mockito.when(policy.getBackends()).thenReturn(Collections.singletonList(backend));
             Mockito.when(policy.computeScanRangeAssignment(Mockito.anyList())).thenAnswer(call -> {
+                listedAtFirstAssignment.compareAndSet(-1, listedPartitions.get());
                 Multimap<Backend, Split> assigned = LinkedListMultimap.create();
                 for (Split split : call.<List<Split>>getArgument(0)) {
                     assigned.put(backend, split);
@@ -364,13 +573,18 @@ public class HiveStreamingSplitTest {
                         entered.countDown();
                         try {
                             Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
-                            HivePartition p = call.<List<HivePartition>>getArgument(0).get(0);
-                            int number = Integer.parseInt(p.getPath().substring(p.getPath().lastIndexOf('/') + 1));
-                            HiveExternalMetaCache.FileCacheValue value = new HiveExternalMetaCache.FileCacheValue();
-                            value.setSplittable(true);
-                            value.setPartitionValues(p.getPartitionValues());
-                            value.getFiles().add(file(number));
-                            return Collections.singletonList(value);
+                            List<HivePartition> selected = call.getArgument(0);
+                            listedPartitions.addAndGet(selected.size());
+                            List<HiveExternalMetaCache.FileCacheValue> loaded = new ArrayList<>();
+                            for (HivePartition p : selected) {
+                                int number = Integer.parseInt(p.getPath().substring(p.getPath().lastIndexOf('/') + 1));
+                                HiveExternalMetaCache.FileCacheValue value = new HiveExternalMetaCache.FileCacheValue();
+                                value.setSplittable(true);
+                                value.setPartitionValues(p.getPartitionValues());
+                                value.getFiles().add(file(number));
+                                loaded.add(value);
+                            }
+                            return loaded;
                         } finally {
                             active.decrementAndGet();
                         }
@@ -380,7 +594,7 @@ public class HiveStreamingSplitTest {
         HiveExternalMetaCache.HiveFileStatus file(int partition) {
             HiveExternalMetaCache.HiveFileStatus status = new HiveExternalMetaCache.HiveFileStatus();
             status.setPath(LocationPath.of("hdfs://test/" + partition));
-            status.setLength(17);
+            status.setLength(fileLengths[partition]);
             return status;
         }
 

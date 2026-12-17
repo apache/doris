@@ -18,3 +18,9 @@
 -- !stmt_read1_2 --
 1301	56052706
 
+-- !stmt_read_alias_first --
+1301	56052706	1302	1301
+
+-- !stmt_read_alias_second --
+1302	55702967	1303	1302
+

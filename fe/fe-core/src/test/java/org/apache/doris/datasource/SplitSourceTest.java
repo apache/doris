@@ -32,7 +32,6 @@ import org.mockito.Mockito;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -74,7 +73,7 @@ public class SplitSourceTest {
         }
         assignment = new SplitAssignment(policy, Mockito.mock(SplitGenerator.class),
                 (be, properties, split, keys, admission) -> locations.get(split),
-                Collections.emptyMap(), Collections.emptyList(), true, 3, 3);
+                Collections.emptyMap(), Collections.emptyList(), true, 3, 8);
     }
 
     @Test
@@ -96,12 +95,11 @@ public class SplitSourceTest {
 
     @Test
     void producerBatchesAndConsumerCreatedQueueRespectConfiguredLimits() throws Exception {
-        BlockingQueue<Collection<TScanRangeLocations>> queue = assignment.getAssignedSplits(backend);
-        Assertions.assertEquals(3, queue.remainingCapacity());
+        BlockingQueue<TScanRangeLocations> queue = assignment.getAssignedSplits(backend);
+        Assertions.assertEquals(8, queue.remainingCapacity());
         assignment.addToQueue(splits);
-        Assertions.assertEquals(3, queue.size());
-        Assertions.assertEquals(Arrays.asList(3, 3, 2),
-                queue.stream().map(Collection::size).collect(java.util.stream.Collectors.toList()));
+        Assertions.assertEquals(8, queue.size());
+        Assertions.assertEquals(ranges, new ArrayList<>(queue));
     }
 
     @Test
@@ -120,7 +118,7 @@ public class SplitSourceTest {
             SplitSource source = new SplitSource(backend, assignment, 1000);
             Assertions.assertEquals(ranges.subList(0, 1), source.getNextBatch(1));
             producer.get(5, TimeUnit.SECONDS);
-            Assertions.assertEquals(3, assignment.getAssignedSplits(backend).size());
+            Assertions.assertEquals(8, assignment.getAssignedSplits(backend).size());
         } finally {
             executor.shutdownNow();
             Assertions.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
@@ -136,10 +134,10 @@ public class SplitSourceTest {
     }
 
     @Test
-    void timeoutIsAnErrorRatherThanEof() {
+    void liveEmptyPollIsIncompleteRatherThanEof() {
         SplitSource source = new SplitSource(backend, assignment, 20);
-        UserException failure = Assertions.assertThrows(UserException.class, () -> source.getNextBatch(1));
-        Assertions.assertTrue(failure.getMessage().contains("Timeout"));
+        Assertions.assertDoesNotThrow(() -> Assertions.assertTrue(source.getNextBatch(1).isEmpty()));
+        Assertions.assertFalse(source.isLastBatch());
     }
 
     @Test

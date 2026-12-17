@@ -64,11 +64,10 @@ class HudiSplitAssignmentTest {
                 return null;
             });
             initialized.get(5, TimeUnit.SECONDS);
-            worker.submit(() -> { }).get(5, TimeUnit.SECONDS);
+
             for (SplitAssignment assignment : new SplitAssignment[] {first, second}) {
-                Assertions.assertEquals(Integer.MAX_VALUE, assignment.getSplitBatchSize());
-                Assertions.assertEquals(1, assignment.getAssignedSplits(backend).size());
-                Assertions.assertEquals(9999, assignment.getAssignedSplits(backend).remainingCapacity());
+                Assertions.assertEquals(7, assignment.getSplitBatchSize());
+                Assertions.assertTrue(assignment.getAssignedSplits(backend).size() <= 1);
                 SplitSource source = new SplitSource(backend, assignment, 1000);
                 Set<Long> actual = new HashSet<>();
                 while (true) {
@@ -99,6 +98,8 @@ class HudiSplitAssignmentTest {
     private SplitAssignment eagerAssignment(Backend backend, Executor worker, List<Split> splits) throws Exception {
         FileQueryScanNode node = Mockito.mock(HudiScanNode.class, Mockito.CALLS_REAL_METHODS);
         node.sessionVariable = new SessionVariable();
+        node.sessionVariable.splitBatchSize = 7;
+        node.sessionVariable.splitQueueCapacity = 1;
         FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
         Mockito.when(policy.numBackends()).thenReturn(1);
         Mockito.when(policy.computeScanRangeAssignment(Mockito.anyList())).thenAnswer(call -> {
@@ -116,19 +117,19 @@ class HudiSplitAssignmentTest {
                 .when(node).splitToScanRange(Mockito.any(), Mockito.anyMap(), Mockito.any(),
                         Mockito.anyList(), Mockito.anyBoolean());
         // Exercise virtual dispatch through the actual Hudi factory; replace only remote listing
-        // with the eager submission contract used by HudiScanNode's partition task.
+        // with a fixed partition listing delivered through Hudi's production batch source.
         SplitAssignment assignment = node.createSplitAssignment(
                 Collections.emptyMap(), Collections.emptyList(), true);
+        Field assignmentField = org.apache.doris.planner.ScanNode.class.getDeclaredField("splitAssignment");
+        assignmentField.setAccessible(true);
+        assignmentField.set(node, assignment);
         Mockito.doAnswer(call -> {
-            worker.execute(() -> {
-                try {
-                    assignment.addToQueue(splits);
-                } catch (UserException e) {
-                    assignment.setException(e);
-                } finally {
-                    assignment.finishSchedule();
+            new SplitProducer(assignment, worker, ((HudiScanNode) node).createSplitBatchSource(splits), failure -> {
+                if (failure != null) {
+                    assignment.setException(new UserException(failure.getMessage(), failure));
                 }
-            });
+                assignment.finishSchedule();
+            }).start();
             return null;
         }).when(node).startSplit(Mockito.anyInt());
         return assignment;

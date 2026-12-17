@@ -83,6 +83,10 @@ public:
     Status streaming_agg_serialize_to_column(Block* block, MutableColumnPtr& dst,
                                              const size_t num_rows, Arena& arena);
 
+    // Each start marks a nonempty run of adjacent rows with the same group.
+    Status streaming_agg_serialize_runs(Block* block, const IColumn::Selector& starts,
+                                        IColumn& dst);
+
     void insert_result_info(AggregateDataPtr place, IColumn* column);
 
     void insert_result_info_vec(const std::vector<AggregateDataPtr>& place, size_t offset,
@@ -104,6 +108,10 @@ public:
     void set_version(const int version) { _function->set_version(version); }
 
     AggFnEvaluator* clone(RuntimeState* state, ObjectPool* pool);
+
+    bool supports_streaming_agg_run_serialization() const {
+        return _function->supports_streaming_agg_run_serialization();
+    }
 
     bool is_blockable() const;
 

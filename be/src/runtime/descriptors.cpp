@@ -642,6 +642,19 @@ int RowDescriptor::get_column_id(int slot_id) const {
     return -1;
 }
 
+static bool slot_type_contains_unsupported(const TTypeDesc& type) {
+    // Array, map and struct children share the flattened type-node list.
+    for (const auto& node : type.types) {
+        if (node.type == TTypeNodeType::SCALAR &&
+            node.scalar_type.type == TPrimitiveType::UNSUPPORTED) {
+            return true;
+        }
+    }
+    // Aggregate-state inputs are stored as separate type descriptors.
+    return std::any_of(type.sub_types.begin(), type.sub_types.end(),
+                       slot_type_contains_unsupported);
+}
+
 Status DescriptorTbl::create(ObjectPool* pool, const TDescriptorTable& thrift_tbl,
                              DescriptorTbl** tbl) {
     *tbl = pool->add(new DescriptorTbl());
@@ -710,6 +723,11 @@ Status DescriptorTbl::create(ObjectPool* pool, const TDescriptorTable& thrift_tb
     }
 
     for (const auto& tdesc : thrift_tbl.slotDescriptors) {
+        // Older FEs can retain an unsupported fallback column for COUNT(*).
+        if (slot_type_contains_unsupported(tdesc.slotType)) {
+            return Status::NotSupported("Unsupported type UNSUPPORTED for slot {} (column '{}')",
+                                        tdesc.id, tdesc.colName);
+        }
         SlotDescriptor* slot_d = pool->add(new SlotDescriptor(tdesc));
         (*tbl)->_slot_desc_map[tdesc.id] = slot_d;
 

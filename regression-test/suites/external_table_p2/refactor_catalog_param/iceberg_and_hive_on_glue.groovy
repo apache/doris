@@ -353,7 +353,7 @@ suite("iceberg_and_hive_on_glue", "p2,external,hive,new_catalog_property") {
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = "http://s3.ap-east-1.amazonaws.com/"
     String s3_region = "ap-east-1"
-    String s3_warehouse = "s3://selectdb-qa-datalake-test-hk/iceberg-glue/"
+    String s3_warehouse = "s3://${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/iceberg-glue/"
 
 
     String s3_storage_properties = """

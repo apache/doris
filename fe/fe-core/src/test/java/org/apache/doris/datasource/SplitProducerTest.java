@@ -26,6 +26,7 @@ import org.apache.doris.thrift.TScanRangeLocations;
 
 import com.google.common.collect.LinkedListMultimap;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -39,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -49,6 +51,153 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 class SplitProducerTest {
+    @Test
+    void producingThenWaitingDoesNotKeepResubmitting() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        CompletableFuture<Void> dependency = new CompletableFuture<>();
+        RecordingSource source = new RecordingSource(1, 0, 2) {
+            private boolean first = true;
+            private boolean paused;
+
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return paused ? dependency : null;
+            }
+
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                paused = first;
+                first = false;
+                return super.getNextBatch();
+            }
+        };
+        fixture.start(executor, source);
+        executor.runUntilIdle();
+        Assertions.assertEquals(1, fixture.assignment.getAssignedSplits(fixture.backend).size());
+        Assertions.assertEquals(0, fixture.completions.get());
+        dependency.complete(null);
+        executor.runUntilIdle();
+        Assertions.assertEquals(Arrays.asList(0L, 2L), identities(fixture.source().getNextBatch(2)));
+        Assertions.assertEquals(1, fixture.completions.get());
+    }
+
+    @Test
+    void asynchronousMetadataWaitReleasesWorkerAndResumesOnCompletion() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        CompletableFuture<Void> dependency = new CompletableFuture<>();
+        RecordingSource source = new RecordingSource(1, 0) {
+            private boolean awaiting = true;
+
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return awaiting ? dependency : null;
+            }
+
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                awaiting = false;
+                return super.getNextBatch();
+            }
+        };
+        fixture.start(executor, source);
+        executor.runUntilIdle();
+        Assertions.assertEquals(0, fixture.completions.get());
+        Assertions.assertTrue(fixture.assignment.getAssignedSplits(fixture.backend).isEmpty());
+        dependency.complete(null);
+        executor.runUntilIdle();
+        Assertions.assertEquals(Collections.singletonList(0L), identities(fixture.source().getNextBatch(1)));
+        Assertions.assertEquals(1, fixture.completions.get());
+    }
+
+    @Test
+    void metadataCompletionRacingEmptyReadDoesNotBecomeEndOfInput() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0) {
+            private final CompletableFuture<Void> dependency = new CompletableFuture<>();
+            private CompletableFuture<Void> blocked;
+            private boolean first = true;
+
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return blocked;
+            }
+
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                if (first) {
+                    first = false;
+                    blocked = dependency;
+                    dependency.complete(null);
+                    return Collections.emptyList();
+                }
+                blocked = null;
+                return super.getNextBatch();
+            }
+        };
+        fixture.start(executor, source);
+        executor.runUntilIdle();
+        Assertions.assertEquals(Collections.singletonList(0L), identities(fixture.source().getNextBatch(1)));
+        Assertions.assertEquals(1, fixture.completions.get());
+    }
+
+    @Test
+    void metadataFailureWakesProducerAndReachesConsumer() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        CompletableFuture<Void> dependency = new CompletableFuture<>();
+        RecordingSource source = new RecordingSource(1, 0) {
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return dependency;
+            }
+        };
+        fixture.start(executor, source);
+        executor.runUntilIdle();
+        dependency.completeExceptionally(new IllegalStateException("metadata failed"));
+        executor.runUntilIdle();
+        Assertions.assertTrue(Assertions.assertThrows(UserException.class,
+                () -> fixture.source().getNextBatch(1)).getMessage().contains("metadata failed"));
+        Assertions.assertEquals(1, source.closeCalls.get());
+        Assertions.assertEquals(1, fixture.completions.get());
+    }
+
+    @Test
+    void closingOneBackendResumesTheOtherBoundedQueue() throws Exception {
+        Backend closed = new Backend(1, "closed", 0);
+        Backend live = new Backend(2, "live", 0);
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(policy.numBackends()).thenReturn(2);
+        Mockito.when(policy.computeScanRangeAssignment(Mockito.anyList())).thenAnswer(call -> {
+            Multimap<Backend, Split> assigned = LinkedListMultimap.create();
+            for (Split split : call.<List<Split>>getArgument(0)) {
+                assigned.put(split.getStart() < 2 ? closed : live, split);
+            }
+            return assigned;
+        });
+        SplitAssignment assignment = new SplitAssignment(policy, Mockito.mock(SplitGenerator.class),
+                (backend, properties, split, keys, admission) -> new TScanRangeLocations().setLocations(
+                        Collections.singletonList(new TScanRangeLocation().setBackendId(split.getStart()))),
+                Collections.emptyMap(), Collections.emptyList(), true, 4, 1);
+        RecordingSource source = new RecordingSource(4, 0, 1, 2, 3);
+        new SplitProducer(assignment, Runnable::run, source, failure -> {
+            Assertions.assertNull(failure);
+            assignment.finishSchedule();
+        }).start();
+        new SplitSource(closed, assignment, 1000).close();
+        SplitSource consumer = new SplitSource(live, assignment, 1000);
+        List<TScanRangeLocations> ranges = consumer.getNextBatch(2);
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals(2, ranges.get(0).getLocations().get(0).getBackendId());
+        Assertions.assertEquals(3, ranges.get(1).getLocations().get(0).getBackendId());
+        Assertions.assertTrue(consumer.getNextBatch(1).isEmpty());
+        Assertions.assertTrue(consumer.isLastBatch());
+        Assertions.assertEquals(1, source.closeCalls.get());
+        assignment.stop();
+    }
+
     @Test
     void twoScansInitializeOnOneWorkerBeforeAnyConsumerStarts() throws Exception {
         Fixture first = new Fixture(1, 1);
@@ -164,17 +313,21 @@ class SplitProducerTest {
         Fixture fixture = new Fixture(1, 1);
         CountDownLatch reading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch finishClose = new CountDownLatch(1);
         RecordingSource source = new RecordingSource(1, 0) {
             @Override
             public List<Split> getNextBatch() throws IOException {
                 reading.countDown();
-                try {
-                    Assertions.assertTrue(release.await(5, TimeUnit.SECONDS));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException(e);
-                }
+                // Keep the read active until the test explicitly releases it, even after cancellation.
+                Assertions.assertTrue(Uninterruptibles.awaitUninterruptibly(release, 5, TimeUnit.SECONDS));
                 return super.getNextBatch();
+            }
+
+            @Override
+            public void close() {
+                super.close();
+                // source.closed signals close entry, before the producer invokes its completion callback.
+                Assertions.assertTrue(Uninterruptibles.awaitUninterruptibly(finishClose, 5, TimeUnit.SECONDS));
             }
         };
         ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -185,10 +338,14 @@ class SplitProducerTest {
             Assertions.assertEquals(0, source.closeCalls.get());
             release.countDown();
             Assertions.assertTrue(source.closed.await(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(0, fixture.completions.get());
+            finishClose.countDown();
+            Assertions.assertTrue(fixture.completed.await(5, TimeUnit.SECONDS));
             Assertions.assertEquals(1, source.closeCalls.get());
             Assertions.assertEquals(1, fixture.completions.get());
         } finally {
             release.countDown();
+            finishClose.countDown();
             executor.shutdownNow();
             Assertions.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
         }
@@ -232,7 +389,11 @@ class SplitProducerTest {
         fixture.start(executor, source);
         executor.runNext();
         executor.reject = true;
-        UserException failure = Assertions.assertThrows(UserException.class, () -> fixture.source().getNextBatch(1));
+        UserException failure = Assertions.assertThrows(UserException.class, () -> {
+            SplitSource consumer = fixture.source();
+            consumer.getNextBatch(1);
+            consumer.getNextBatch(1);
+        });
         Assertions.assertInstanceOf(RejectedExecutionException.class, failure.getCause());
         Assertions.assertEquals(1, source.closeCalls.get());
         Assertions.assertEquals(1, fixture.completions.get());
@@ -375,6 +536,7 @@ class SplitProducerTest {
         final SplitGenerator generator = Mockito.mock(SplitGenerator.class);
         final FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
         final AtomicInteger completions = new AtomicInteger();
+        final CountDownLatch completed = new CountDownLatch(1);
         final Map<Long, Integer> conversions = new HashMap<>();
         SplitAssignment assignment;
 
@@ -400,6 +562,7 @@ class SplitProducerTest {
                 }
                 completions.incrementAndGet();
                 assignment.finishSchedule();
+                completed.countDown();
             }).start();
         }
 

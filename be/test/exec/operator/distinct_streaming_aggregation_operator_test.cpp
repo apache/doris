@@ -132,6 +132,55 @@ TEST_F(DistinctStreamingAggOperatorTest, test2) {
     }
 }
 
+struct DistinctStreamingAggHavingLimitTest : public DistinctStreamingAggOperatorTest,
+                                             public ::testing::WithParamInterface<int> {
+    void SetUp() override {
+        DistinctStreamingAggOperatorTest::SetUp();
+        state->_batch_size = GetParam();
+        op->_is_streaming_preagg = false;
+        op->_limit = 1;
+        auto type = std::make_shared<DataTypeUInt8>();
+        create_op({type}, {type});
+        // Use the Boolean group key as HAVING: reject 0 and keep 1.
+        // These two groups are sufficient to test LIMIT after filtering.
+        local_state->_conjuncts = MockSlotRef::create_mock_contexts(0, type);
+    }
+};
+
+TEST_P(DistinctStreamingAggHavingLimitTest, filter_before_limit_in_one_block) {
+    // Both groups arrive in one block. LIMIT must not discard 1 before HAVING rejects 0.
+    mock_op->_outout_blocks.push_back(ColumnHelper::create_block<DataTypeUInt8>({0, 1}));
+    Block block;
+    bool eos = false;
+    ASSERT_TRUE(op->get_block(state.get(), &block, &eos).ok());
+    EXPECT_TRUE(ColumnHelper::block_equal(block, ColumnHelper::create_block<DataTypeUInt8>({1})));
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(local_state->_reach_limit);
+    EXPECT_EQ(local_state->_num_rows_returned, 1);
+}
+
+TEST_P(DistinctStreamingAggHavingLimitTest, read_next_block_after_rejected_group) {
+    // A rejected group must not stop the child before the next block arrives.
+    mock_op->_outout_blocks.push_back(ColumnHelper::create_block<DataTypeUInt8>({0}));
+    mock_op->_outout_blocks.push_back(ColumnHelper::create_block<DataTypeUInt8>({1}));
+    Block block;
+    bool eos = false;
+    ASSERT_TRUE(op->get_block(state.get(), &block, &eos).ok());
+    EXPECT_EQ(block.rows(), 0);
+    EXPECT_FALSE(eos);
+    EXPECT_FALSE(local_state->_reach_limit);
+    EXPECT_EQ(local_state->_num_rows_returned, 0);
+
+    ASSERT_TRUE(op->get_block(state.get(), &block, &eos).ok());
+    EXPECT_TRUE(ColumnHelper::block_equal(block, ColumnHelper::create_block<DataTypeUInt8>({1})));
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(local_state->_reach_limit);
+    EXPECT_EQ(local_state->_num_rows_returned, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(BatchSizes, DistinctStreamingAggHavingLimitTest,
+                         ::testing::Values(1, 1024));
+
 TEST_F(DistinctStreamingAggOperatorTest, test3) {
     // batch size  = 10
     op->_is_streaming_preagg = true;
@@ -208,5 +257,73 @@ TEST_F(DistinctStreamingAggOperatorTest, test3) {
     }
     { EXPECT_TRUE(op->close(state.get())); }
 }
+
+struct DistinctStreamingAggRepeatedKeyTest : public DistinctStreamingAggOperatorTest,
+                                             public ::testing::WithParamInterface<bool> {
+    void SetUp() override {
+        DistinctStreamingAggOperatorTest::SetUp();
+        op->_is_streaming_preagg = true;
+        auto input_type = std::make_shared<DataTypeInt64>();
+        auto output_type = GetParam() ? make_nullable(input_type) : input_type;
+        create_op({input_type, input_type, input_type, input_type},
+                  {output_type, output_type, output_type, output_type});
+        local_state->_probe_expr_ctxs = {MockSlotRef::create_mock_context(0, input_type),
+                                         MockSlotRef::create_mock_context(1, input_type),
+                                         MockSlotRef::create_mock_context(0, input_type),
+                                         MockSlotRef::create_mock_context(0, input_type)};
+    }
+
+    Block expected_block(const std::vector<Int64>& first, const std::vector<Int64>& second) {
+        auto block = ColumnHelper::create_block<DataTypeInt64>(first, second);
+        block.insert(block.get_by_position(0));
+        block.insert(block.get_by_position(0));
+        if (GetParam()) {
+            for (size_t i = 0; i < block.columns(); ++i) {
+                auto& column = block.get_by_position(i);
+                column.column = make_nullable(column.column);
+                column.type = make_nullable(column.type);
+            }
+        }
+        return block;
+    }
+};
+
+TEST_P(DistinctStreamingAggRepeatedKeyTest, pass_through) {
+    local_state->_stop_emplace_flag = true;
+    auto input = ColumnHelper::create_block<DataTypeInt64>({1, 1, 2}, {10, 10, 20});
+    ASSERT_TRUE(op->push(state.get(), &input, false));
+
+    auto output = expected_block({}, {});
+    bool eos = false;
+    ASSERT_TRUE(op->pull(state.get(), &output, &eos));
+    EXPECT_TRUE(ColumnHelper::block_equal(output, expected_block({1, 1, 2}, {10, 10, 20})));
+
+    // The output schema is now reused. Keep the previous output alive to check its ownership.
+    input = ColumnHelper::create_block<DataTypeInt64>({3, 4, 4}, {30, 40, 40});
+    ASSERT_TRUE(op->push(state.get(), &input, false));
+    auto next_output = expected_block({}, {});
+    ASSERT_TRUE(op->pull(state.get(), &next_output, &eos));
+    EXPECT_TRUE(ColumnHelper::block_equal(next_output, expected_block({3, 4, 4}, {30, 40, 40})));
+    EXPECT_TRUE(ColumnHelper::block_equal(output, expected_block({1, 1, 2}, {10, 10, 20})));
+}
+
+TEST_P(DistinctStreamingAggRepeatedKeyTest, pass_through_after_deduplication) {
+    auto input = ColumnHelper::create_block<DataTypeInt64>({1, 1, 2}, {10, 10, 20});
+    ASSERT_TRUE(op->push(state.get(), &input, false));
+    EXPECT_EQ(local_state->_aggregated_block->rows(), 2);
+    auto deduplicated_output = expected_block({}, {});
+    bool eos = false;
+    ASSERT_TRUE(op->pull(state.get(), &deduplicated_output, &eos));
+    EXPECT_TRUE(ColumnHelper::block_equal(deduplicated_output, expected_block({1, 2}, {10, 20})));
+
+    local_state->_stop_emplace_flag = true;
+    input = ColumnHelper::create_block<DataTypeInt64>({3, 3, 4}, {30, 30, 40});
+    ASSERT_TRUE(op->push(state.get(), &input, false));
+    auto output = expected_block({}, {});
+    ASSERT_TRUE(op->pull(state.get(), &output, &eos));
+    EXPECT_TRUE(ColumnHelper::block_equal(output, expected_block({3, 3, 4}, {30, 30, 40})));
+}
+
+INSTANTIATE_TEST_SUITE_P(NullableOutput, DistinctStreamingAggRepeatedKeyTest, ::testing::Bool());
 
 } // namespace doris
