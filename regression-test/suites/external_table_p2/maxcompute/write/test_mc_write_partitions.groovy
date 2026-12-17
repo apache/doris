@@ -66,6 +66,8 @@ suite("test_mc_write_partitions", "p2,external,maxcompute,external_remote,extern
                 sql """CREATE TABLE `${rejectedTable}` (id INT, ts DATETIME, ds STRING) ${entry[0]}"""
                 exception entry[1]
             }
+            // A failed CREATE skips normal cache invalidation. Check a fresh remote table list.
+            sql "REFRESH DATABASE ${mc_catalog_name}.${db}"
             assertEquals([], sql("""SHOW TABLES LIKE '${rejectedTable}'"""))
         }
 
