@@ -125,11 +125,34 @@ public class IvmAggTarget {
 
     /** Rebinds this target to the state slots materialized for it by normalize. */
     public IvmAggTarget withStateSlots(Slot newValueStateSlot, Map<IvmAggStateKey, Slot> newHiddenStateSlots) {
-        if (Objects.equals(valueStateSlot, newValueStateSlot) && hiddenStateSlots.equals(newHiddenStateSlots)) {
+        if (sameSlotAndName(valueStateSlot, newValueStateSlot)
+                && sameSlotMapWithNames(hiddenStateSlots, newHiddenStateSlots)) {
             return this;
         }
         return new IvmAggTarget(ordinal, functionKind, visibleSlot, newHiddenStateSlots, newValueStateSlot,
                 visibleColumnNameGenerated, exprArgs, minMaxTopK);
+    }
+
+    private static boolean sameSlotAndName(Slot left, Slot right) {
+        if (left == right) {
+            return true;
+        }
+        if (left == null || right == null) {
+            return false;
+        }
+        return left.equals(right) && Objects.equals(left.getName(), right.getName());
+    }
+
+    private static boolean sameSlotMapWithNames(Map<IvmAggStateKey, Slot> left, Map<IvmAggStateKey, Slot> right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (Map.Entry<IvmAggStateKey, Slot> entry : left.entrySet()) {
+            if (!sameSlotAndName(entry.getValue(), right.get(entry.getKey()))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

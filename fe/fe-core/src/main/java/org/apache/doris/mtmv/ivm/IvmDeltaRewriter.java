@@ -22,6 +22,7 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
@@ -30,7 +31,9 @@ import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -49,6 +52,17 @@ public class IvmDeltaRewriter {
      */
     public Plan generateIncrRefreshPlan(Plan sinkChild, IvmRewriteResult rewriteResult,
             IvmRewriteContext rewriteContext, ConnectContext connectContext) {
+        return generateIncrRefreshPlan(sinkChild, rewriteResult, rewriteContext, connectContext,
+                Collections.emptyMap());
+    }
+
+    /**
+     * Generates the rewritten sink child for the analyzer rule path with an optional mapping from
+     * MV physical column names to expressions over the normalized root's output slots.
+     */
+    public Plan generateIncrRefreshPlan(Plan sinkChild, IvmRewriteResult rewriteResult,
+            IvmRewriteContext rewriteContext, ConnectContext connectContext,
+            Map<String, Expression> externalColumnMapping) {
         IvmIncrRefreshContext refreshContext = new IvmIncrRefreshContext(
                 rewriteContext.getMtmv(), connectContext, rewriteResult,
                 rewriteContext.isIncludeExhaustedStreams());
@@ -98,7 +112,7 @@ public class IvmDeltaRewriter {
         if (!refreshContext.getRewriteResult().isDeterministic(rootRowId)) {
             mergedResult = helper.wrapDmlFactorWithRootNonDetGuard(mergedResult);
         }
-        return helper.finalizeQuery(prefixChain, mergedResult, refreshContext);
+        return helper.finalizeQuery(prefixChain, mergedResult, refreshContext, externalColumnMapping);
     }
 
     /**

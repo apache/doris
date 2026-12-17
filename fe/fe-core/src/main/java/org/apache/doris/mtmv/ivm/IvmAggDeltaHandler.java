@@ -351,6 +351,9 @@ class IvmAggDeltaHandler {
         Set<String> visibleColumnNames = new HashSet<>();
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             visibleColumnNames.add(target.getVisibleSlot().getName());
+            if (!IvmUtil.isIvmHiddenColumn(target.getValueStateColumnName())) {
+                visibleColumnNames.add(target.getValueStateColumnName());
+            }
         }
         IvmAggApplyContext applyContext = new IvmAggApplyContext(
                 finalByColumnName, rawMvScan, delta.applyDeltaSlots, newGroupCount, aggExpressionBuilder,
@@ -397,7 +400,7 @@ class IvmAggDeltaHandler {
         for (IvmAggTarget aggTarget : aggMeta.getAggTargets()) {
             for (Slot hiddenSlot : aggTarget.getHiddenStateSlots().values()) {
                 String name = hiddenSlot.getName();
-                if (emittedColumnNames.contains(name)) {
+                if (emittedColumnNames.contains(name) || !IvmUtil.isIvmHiddenColumn(name)) {
                     continue;
                 }
                 Expression expr = finalByColumnName.get(name);

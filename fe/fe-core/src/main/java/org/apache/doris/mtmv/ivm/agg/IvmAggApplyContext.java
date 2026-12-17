@@ -19,6 +19,7 @@ package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -72,7 +73,9 @@ public class IvmAggApplyContext {
      * visible owner (pure hidden state) accept the last writer.
      */
     void putFinalExpression(IvmAggTarget target, String columnName, Expression expression) {
-        boolean isVisibleOwner = columnName.equals(target.getVisibleSlot().getName());
+        boolean isVisibleOwner = columnName.equals(target.getVisibleSlot().getName())
+                || (!IvmUtil.isIvmHiddenColumn(target.getValueStateColumnName())
+                        && columnName.equals(target.getValueStateColumnName()));
         boolean columnHasVisibleOwner = visibleColumnNames.contains(columnName);
         if (columnHasVisibleOwner && !isVisibleOwner) {
             return;
