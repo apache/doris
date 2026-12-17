@@ -94,6 +94,39 @@ void test_single_slice(segment_v2::CompressionTypePB type) {
     }
 }
 
+TEST_F(BlockCompressionTest, parquet_lz4_reports_decoded_size) {
+    BlockCompressionCodec* codec = nullptr;
+    ASSERT_TRUE(get_block_compression_codec(tparquet::CompressionCodec::LZ4, &codec).ok());
+    const std::string original(8192, 'l');
+    faststring compressed;
+    ASSERT_TRUE(codec->compress(Slice(original), &compressed).ok());
+    for (size_t extra : {0, 32}) {
+        std::string buffer(original.size() + extra, '?');
+        Slice output(buffer);
+        ASSERT_TRUE(codec->decompress(Slice(compressed), &output).ok());
+        EXPECT_EQ(original.size(), output.size);
+        EXPECT_EQ(original, buffer.substr(0, output.size));
+    }
+}
+
+TEST_F(BlockCompressionTest, parquet_lzo_reports_total_decoded_size) {
+    BlockCompressionCodec* codec = nullptr;
+    ASSERT_TRUE(get_block_compression_codec(tparquet::CompressionCodec::LZO, &codec).ok());
+    // One Hadoop LZO block with a literal run of three bytes and the LZO end marker.
+    const std::string block(
+            "\x00\x00\x00\x03\x00\x00\x00\x07\x14"
+            "abc\x11\x00\x00",
+            15);
+    for (const auto& input : {std::string(), block, block + block}) {
+        std::string buffer(16, '?');
+        Slice output(buffer);
+        ASSERT_TRUE(codec->decompress(Slice(input), &output).ok());
+        const auto expected = std::string("abcabc").substr(0, 3 * (input.size() / block.size()));
+        EXPECT_EQ(expected.size(), output.size);
+        EXPECT_EQ(expected, buffer.substr(0, output.size));
+    }
+}
+
 TEST_F(BlockCompressionTest, single) {
     test_single_slice(segment_v2::CompressionTypePB::SNAPPY);
     test_single_slice(segment_v2::CompressionTypePB::ZLIB);

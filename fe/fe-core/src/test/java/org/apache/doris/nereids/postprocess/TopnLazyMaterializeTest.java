@@ -25,8 +25,10 @@ import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.MaterializationNode;
 import org.apache.doris.planner.OlapScanNode;
@@ -193,6 +195,43 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
     }
 
     @Test
+    public void testNestedTopNMaterializesAtOutermostEligibleLimit() throws Exception {
+        this.createTable("create table tm_nested_limit(id int, s int, rank_value int, v varchar(32)) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String sql = "select id, v from (select * from tm_nested_limit order by s, id limit 17 offset 1) q "
+                + "order by rank_value, id limit 48";
+        int originalThreshold = connectContext.getSessionVariable().topNLazyMaterializationThreshold;
+        int originalSortPhaseNum = connectContext.getSessionVariable().sortPhaseNum;
+        try {
+            for (int phases : new int[] {1, 2}) {
+                connectContext.getSessionVariable().sortPhaseNum = phases;
+                connectContext.getSessionVariable().topNLazyMaterializationThreshold = 16;
+                Assertions.assertTrue(lazyColumnIndexes(postProcess(sql)).isEmpty());
+
+                // The inner TopN can defer the outer sort key, even when the local limit is 17 + 1.
+                connectContext.getSessionVariable().topNLazyMaterializationThreshold = 17;
+                PhysicalPlan plan = postProcess(sql);
+                Assertions.assertEquals(ImmutableList.of(2, 3), lazyColumnIndexes(plan), plan.treeString());
+
+                // A fetch below the left outer sort must leave the right branch free to fetch its payload.
+                plan = postProcess("(" + sql + ") union all "
+                        + "(select id, v from tm_nested_limit order by rank_value, id limit 10)");
+                PhysicalUnion union = plan.<PhysicalUnion>collectFirst(PhysicalUnion.class::isInstance).get();
+                Assertions.assertEquals(ImmutableList.of(2, 3), lazyColumnIndexes(union.child(0)), plan.treeString());
+                Assertions.assertEquals(ImmutableList.of(3), lazyColumnIndexes(union.child(1)), plan.treeString());
+
+                // When both qualify, the outer TopN wins and needs rank_value for its own sort.
+                connectContext.getSessionVariable().topNLazyMaterializationThreshold = 48;
+                plan = postProcess(sql);
+                Assertions.assertEquals(ImmutableList.of(3), lazyColumnIndexes(plan), plan.treeString());
+            }
+        } finally {
+            connectContext.getSessionVariable().topNLazyMaterializationThreshold = originalThreshold;
+            connectContext.getSessionVariable().sortPhaseNum = originalSortPhaseNum;
+        }
+    }
+
+    @Test
     public void testNestedTopNKeepsAliasSourceMaterialized() throws Exception {
         this.createTable("create table lazy_materialize_nested_topn_tbl("
                 + "sort_col int, lazy_col int, other_col int) "
@@ -201,13 +240,10 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
         boolean feDebug = connectContext.getSessionVariable().feDebug;
         connectContext.getSessionVariable().feDebug = false;
         try {
-            // Only the outer TopN is rewritten. Probing its output `y` resolves to lazy_col, which the
-            // inner TopN still reads through `lazy_col AS x`, so lazy_col must stay materialized.
+            // Both x and y need lazy_col at the inner sort. Only the outer sort key z can be deferred.
             PhysicalPlan plan = postProcess("select y from (select lazy_col as x, lazy_col as y, other_col as z "
                     + "from lazy_materialize_nested_topn_tbl order by x limit 2) s order by z limit 1");
-            Assertions.assertTrue(
-                    plan.collectToList(node -> node instanceof PhysicalLazyMaterialize).isEmpty(),
-                    plan.treeString());
+            Assertions.assertEquals(ImmutableList.of(2), lazyColumnIndexes(plan), plan.treeString());
 
             // A column that nothing below the TopN reads may still be fetched lazily through the TopNs.
             plan = postProcess("select w from (select lazy_col as x, other_col as w, lazy_col as y, sort_col "
@@ -336,13 +372,14 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
         boolean feDebug = connectContext.getSessionVariable().feDebug;
         connectContext.getSessionVariable().feDebug = false;
         try {
-            // MATCH reads body, and the join below the outer TopN reads it too. The outer TopN returns only the
-            // alias y of body, so body must stay materialized for the join.
+            // MATCH can use the index. Fetch body after the inner TopN, before the join needs it.
             String inner = "(select k, body, other from lazy_materialize_search_join_tbl "
                     + "where body match_any 'error' order by k limit 10) a";
             PhysicalPlan plan = postProcess("select b.y from (select body, body as y, k from " + inner + ") b "
                     + "join lazy_materialize_search_join_dim_tbl d on b.body = d.s order by b.k limit 1");
-            Assertions.assertEquals(ImmutableList.of(), lazyColumnIndexes(plan), plan.treeString());
+            Assertions.assertEquals(ImmutableList.of(1), lazyColumnIndexes(plan), plan.treeString());
+            Assertions.assertTrue(plan.anyMatch(node -> node instanceof PhysicalHashJoin
+                    && node.anyMatch(child -> child instanceof PhysicalLazyMaterialize)), plan.treeString());
 
             // other is still fetched lazily.
             plan = postProcess("select b.y, b.other from (select body, body as y, k, other from " + inner + ") b "
@@ -359,7 +396,7 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
     }
 
     // The base column indexes the plan fetches lazily, sorted.
-    private static List<Integer> lazyColumnIndexes(PhysicalPlan plan) {
+    private static List<Integer> lazyColumnIndexes(Plan plan) {
         List<PhysicalLazyMaterialize<? extends Plan>> materializeNodes = plan.collectToList(
                 node -> node instanceof PhysicalLazyMaterialize);
         Assertions.assertTrue(materializeNodes.size() <= 1, plan.treeString());

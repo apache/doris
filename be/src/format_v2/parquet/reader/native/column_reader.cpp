@@ -41,6 +41,7 @@
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
+#include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
 #include "format_v2/parquet/reader/native/level_decoder.h"
 #include "io/fs/tracing_file_reader.h"
@@ -60,6 +61,16 @@ ParquetTimeUnit parquet_time_unit(const tparquet::TimeUnit& unit) {
         return ParquetTimeUnit::NANOS;
     }
     return ParquetTimeUnit::UNKNOWN;
+}
+
+bool is_identity_numeric(const ParquetDecodeContext& context, PrimitiveType target) {
+    if (context.logical_type != ParquetLogicalType::NONE || context.dictionary_index_only) {
+        return false;
+    }
+    return (target == TYPE_INT && context.physical_type == ParquetPhysicalType::INT32) ||
+           (target == TYPE_BIGINT && context.physical_type == ParquetPhysicalType::INT64) ||
+           (target == TYPE_FLOAT && context.physical_type == ParquetPhysicalType::FLOAT) ||
+           (target == TYPE_DOUBLE && context.physical_type == ParquetPhysicalType::DOUBLE);
 }
 
 template <typename T>
@@ -82,6 +93,11 @@ bool release_filter_if_oversized(IColumn::Filter* values, size_t max_retained_by
 }
 
 size_t retained_set_bytes(const std::unordered_set<size_t>& values) {
+    // libstdc++ reports one inline bucket for a never-allocated set. Counting it can make an
+    // otherwise in-budget live decompression buffer look oversized.
+    if (values.empty() && values.bucket_count() <= 1) {
+        return 0;
+    }
     return values.bucket_count() * sizeof(void*) + values.size() * sizeof(size_t);
 }
 
@@ -770,6 +786,12 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
         // turn off prefetch data when using MergeRangeFileReader
         prefetch_buffer_size = 0;
     }
+    if (auto* budget = options.local_read_ahead) {
+        // Multiple readers can visit one leaf, so charge every actual stream against the budget.
+        prefetch_buffer_size =
+                std::min({prefetch_buffer_size, budget->max_per_column, budget->remaining});
+        budget->remaining -= prefetch_buffer_size;
+    }
     _stream_reader = std::make_unique<io::BufferedFileStreamReader>(file, chunk_start, chunk_len,
                                                                     prefetch_buffer_size);
     ParquetPageReadContext ctx(options.enable_page_cache, options.page_cache_file_key,
@@ -876,7 +898,12 @@ void ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::release_batch_scratch(
         _serde->release_parquet_raw_predicate_scratch(0);
     }
     if (aggregate_over_budget() && _chunk_reader != nullptr) {
-        _chunk_reader->release_decoder_scratch(0);
+        // Smaller scratch buffers can put this reader back under budget. Recheck before
+        // scheduling the live decompression allocation for release at the next page boundary.
+        _chunk_reader->release_decoder_scratch(0, false);
+        if (aggregate_over_budget()) {
+            _chunk_reader->release_decompression_scratch(0);
+        }
     }
     if (release_selection) {
         _select_vector = ColumnSelectVector();
@@ -995,12 +1022,29 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
     NullMap* map_data_column = nullptr;
     doris_column = IColumn::mutate(std::move(doris_column));
     if (is_column_nullable(*doris_column)) {
-        SCOPED_RAW_TIMER(&_decode_null_map_time);
         auto mutable_column = doris_column->assert_mutable();
         auto* nullable_column = assert_cast<ColumnNullable*>(mutable_column.get());
 
         data_column = nullable_column->get_nested_column_ptr();
         map_data_column = &(nullable_column->get_null_map_data());
+        if (!IN_COLLECTION && !filter_map.has_filter() && !data_column->is_column_dictionary() &&
+            num_values >= 128 && _chunk_reader->max_rep_level() == 0 &&
+            _chunk_reader->max_def_level() == 1 && _field_schema->definition_level == 1 &&
+            is_identity_numeric(_decode_context, type->get_primitive_type())) {
+            const size_t offset = map_data_column->size();
+            map_data_column->resize(offset + num_values);
+            auto* nulls = map_data_column->data() + offset;
+            {
+                SCOPED_RAW_TIMER(&_decode_null_map_time);
+                RETURN_IF_ERROR(_chunk_reader->def_level_decoder().read_flat_nulls(
+                        nulls, num_values, &num_nulls));
+            }
+            _filter_map_index += num_values;
+            return _chunk_reader->materialize_flat_numeric(*data_column, *_serde, _decode_context,
+                                                           _materialization_state, nulls,
+                                                           num_values, num_nulls);
+        }
+        SCOPED_RAW_TIMER(&_decode_null_map_time);
         if (_chunk_reader->max_def_level() > 0) {
             LevelDecoder& def_decoder = _chunk_reader->def_level_decoder();
             size_t has_read = 0;

@@ -37,6 +37,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.properties.StorageProperties;
+import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.kerberos.HadoopAuthenticator;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -47,6 +48,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.FluentIterable;
+import com.google.common.collect.Lists;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseTable;
@@ -140,6 +142,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * {@link ConnectorScanPlanProvider} for Iceberg tables, mirroring the paimon connector's
@@ -422,7 +425,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
     @Override
     public boolean supportsFileCache() {
-        // iceberg data files are read by BE's native parquet/orc readers, so the BE file cache applies.
+        // iceberg data files are read by BE's native parquet/orc/avro readers, so the BE file cache applies.
         return true;
     }
 
@@ -440,13 +443,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             // validate every call before a cached range list can be returned.
             validateMetadataColumnReader(session, request.getColumns());
             if (icebergHandle.isSystemTable()) {
-                return planSystemTableScan(icebergHandle, request.getColumns(), request.getFilter(), session,
-                        request.getScanContext());
+                return validateAvroReaders(request, planSystemTableScan(icebergHandle, request.getColumns(),
+                        request.getFilter(), session, request.getScanContext()));
             }
             if (session == null || !session.isExternalScanTaskReuseEnabled()) {
-                return rejectRowIdScanWithoutPartitionData(request.getColumns(), planScanInternal(session,
-                        icebergHandle, request.getColumns(), request.getFilter(), request.isCountPushdown(),
-                        request.getCoarseSplitSize(), request.getScanContext()));
+                return validateAvroReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(),
+                        planScanInternal(session, icebergHandle, request.getColumns(), request.getFilter(),
+                                request.isCountPushdown(), request.getCoarseSplitSize(), request.getScanContext())));
             }
             // Statement-scoped reuse: within one statement the identical scan (same table, same
             // snapshot/ref/schema pin, same filter, same COUNT pushdown) plans once and every
@@ -468,10 +471,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             Map<IcebergScanReuseKey, List<ConnectorScanRange>> scanReuse = session.getStatementScope()
                     .computeIfAbsentForPlanning(memoKey, () -> new ConcurrentHashMap<>());
             IcebergScanReuseKey reuseKey = new IcebergScanReuseKey(icebergHandle, request);
-            return rejectRowIdScanWithoutPartitionData(request.getColumns(), scanReuse.computeIfAbsent(reuseKey,
-                    k -> Collections.unmodifiableList(planScanInternal(session,
-                            icebergHandle, request.getColumns(), request.getFilter(),
-                            request.isCountPushdown(), request.getCoarseSplitSize(), request.getScanContext()))));
+            return validateAvroReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(),
+                    scanReuse.computeIfAbsent(reuseKey, k -> Collections.unmodifiableList(planScanInternal(session,
+                            icebergHandle, request.getColumns(), request.getFilter(), request.isCountPushdown(),
+                            request.getCoarseSplitSize(), request.getScanContext())))));
         } catch (RuntimeException e) {
             // Normal data scans and native position_deletes run on File Scanner V2. Keep the serialized JNI
             // system-table route untouched because its deferred reads belong to the V1 scanner contract.
@@ -479,6 +482,24 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 throw IcebergExceptionUtils.wrapMetadataReadFailure(icebergHandle, e);
             }
             throw e;
+        }
+    }
+
+    private static List<ConnectorScanRange> validateAvroReaders(ConnectorScanRequest request,
+            List<ConnectorScanRange> ranges) {
+        // Recheck cached plans as well: backend eligibility belongs to this request, not the memo key.
+        boolean supported = request.allBackendsSupport("native-avro-reader");
+        for (ConnectorScanRange range : ranges) {
+            validateAvroReader(supported, (IcebergScanRange) range);
+        }
+        return ranges;
+    }
+
+    private static void validateAvroReader(boolean supported, IcebergScanRange range) {
+        // FORMAT_AVRO alone is insufficient: older BEs reserve its ID but reject native reads.
+        if (!supported && range.requiresAvroReader()) {
+            throw new DorisConnectorException("Iceberg Avro reads require native-avro-reader support "
+                    + "on every eligible backend; upgrade the selected backends before reading Avro data or deletes");
         }
     }
 
@@ -628,10 +649,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             CloseableIterable<FileScanTask> tasks = streamingFileScanTasks(
                     scan, session, table, filter, sliceSize, request.getCoarseSplitSize(),
                     readControl, iceHandle, request.getScanContext());
-            return new IcebergStreamingSplitSource(tasks, table, scanSchema, formatVersion, partitioned,
-                    orderedPartitionKeys, zone, uriNormalizer, sliceSize, request.getCoarseSplitSize(),
+            return new IcebergStreamingSplitSource(tasks, table, scan.snapshot(), scanSchema, formatVersion,
+                    partitioned, orderedPartitionKeys, zone, uriNormalizer, sliceSize, request.getCoarseSplitSize(),
                     iceHandle.getRewriteFileScope(), iceHandle, readControl, requiresRowId(columns),
-                    request.getScanContext());
+                    request.getScanContext(), request.allBackendsSupport("native-avro-reader"));
         } catch (RuntimeException e) {
             throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
         }
@@ -820,6 +841,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     private final class IcebergStreamingSplitSource implements ConnectorSplitSource {
         private final CloseableIterable<FileScanTask> tasks;
         private final Table table;
+        private final Snapshot scanSnapshot;
         private final Schema scanSchema;
         private final int formatVersion;
         private final boolean partitioned;
@@ -831,6 +853,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private final Set<String> rewriteScope;
         private final IcebergTableHandle handle;
         private final boolean requiresRowId;
+        private final boolean supportsAvro;
         // Lazily opened on first hasNext() so the ctor never throws — iceberg's ParallelIterable submits
         // manifest readers in tasks.iterator(), which can fail; opening it eagerly here would throw out of
         // streamSplits() BEFORE the source is returned, leaking the planFiles() iterable (the engine pump's
@@ -842,20 +865,20 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private final ConnectorScanContext scanContext;
         // Look-ahead buffer so hasNext() can skip data files filtered out by the rewrite scope.
         private IcebergScanRange buffered;
-        // Per-file invariant cache (PERF-11): per split-source = per scan; the pump is single-threaded, so the
-        // 1-entry cache stays O(1) memory (never accumulates), preserving the streaming path's OOM safety.
+        // The single-threaded pump caches file invariants and equality-key checks across this scan.
         private final PerFileScratch scratch = new PerFileScratch();
 
-        IcebergStreamingSplitSource(CloseableIterable<FileScanTask> tasks, Table table, Schema scanSchema,
-                int formatVersion,
+        IcebergStreamingSplitSource(CloseableIterable<FileScanTask> tasks, Table table, Snapshot scanSnapshot,
+                Schema scanSchema, int formatVersion,
                 boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
                 UnaryOperator<String> uriNormalizer, long sliceSize, long coarseSplitSize, Set<String> rewriteScope,
                 IcebergTableHandle handle, ManifestReadControl readControl, boolean requiresRowId,
-                ConnectorScanContext scanContext) {
+                ConnectorScanContext scanContext, boolean supportsAvro) {
             this.tasks = tasks;
             this.readControl = readControl;
             this.scanContext = scanContext;
             this.table = table;
+            this.scanSnapshot = scanSnapshot;
             this.scanSchema = scanSchema;
             this.formatVersion = formatVersion;
             this.partitioned = partitioned;
@@ -867,6 +890,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             this.rewriteScope = rewriteScope;
             this.handle = handle;
             this.requiresRowId = requiresRowId;
+            this.supportsAvro = supportsAvro;
         }
 
         @Override
@@ -894,10 +918,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     }
                     scanContext.checkCancelled();
                     IcebergScanRange range = buildRangeForTask(
-                            iterator.next(), table, scanSchema, formatVersion, partitioned,
+                            iterator.next(), table, scanSnapshot, scanSchema, formatVersion, partitioned,
                             orderedPartitionKeys, zone, uriNormalizer, sliceSize, coarseSplitSize,
                             rewriteScope, null, scratch, scanContext::checkCancelled);
                     if (range != null) {
+                        validateAvroReader(supportsAvro, range);
                         if (requiresRowId) {
                             rejectRowIdRangeWithoutPartitionData(range);
                         }
@@ -1042,9 +1067,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 // Shared per-task mapping (rewrite-scope skip + M-2 weight denominator + v3 stash side-effect),
                 // identical to the streaming path's IcebergStreamingSplitSource so both produce the same ranges.
                 IcebergScanRange range = buildRangeForTask(
-                        task, table, scanSchema, formatVersion, partitioned, orderedPartitionKeys, zone,
-                        uriNormalizer, plan.targetSplitSize, plan.coarseSplitSize, rewriteScope, rewritableDeleteSupply,
-                        scratch, scanContext::checkCancelled);
+                        task, table, scan.snapshot(), scanSchema, formatVersion, partitioned,
+                        orderedPartitionKeys, zone, uriNormalizer, plan.targetSplitSize, plan.coarseSplitSize,
+                        rewriteScope, rewritableDeleteSupply, scratch, scanContext::checkCancelled);
                 if (range != null) {
                     ranges.add(range);
                 }
@@ -1100,7 +1125,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * side-effect. The streaming path passes {@code rewritableDeleteSupply=null} (v3 is gated onto the eager
      * path — see {@link #streamingSplitEstimate}), so the accumulation is inert there.
      */
-    private IcebergScanRange buildRangeForTask(FileScanTask task, Table table, Schema scanSchema,
+    private IcebergScanRange buildRangeForTask(FileScanTask task, Table table, Snapshot scanSnapshot, Schema scanSchema,
             int formatVersion, boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
             UnaryOperator<String> uriNormalizer, long targetSplitSize, long coarseSplitSize, Set<String> rewriteScope,
             Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply, PerFileScratch scratch,
@@ -1115,6 +1140,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // for every slice of a file, so record it exactly ONCE per file — on the file's first slice, keyed to
         // the new file, so the LAST file in the stream is never dropped.
         boolean firstSliceOfFile = scratch.file != dataFile;
+        if (firstSliceOfFile) {
+            validateEqualityDeleteKeyTypes(task, table, scanSnapshot, scanSchema, scratch);
+        }
         // Use the same per-file target for splitting and proportional scheduling. A file with
         // deletes retains its fallback size even when its neighbors use coarse FE ranges.
         IcebergScanRange range = buildRange(
@@ -1130,6 +1158,50 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
         return range;
+    }
+
+    private static void validateEqualityDeleteKeyTypes(FileScanTask task, Table table, Snapshot scanSnapshot,
+            Schema scanSchema, PerFileScratch scratch) {
+        if (task.deletes() == null) {
+            return;
+        }
+        for (DeleteFile delete : task.deletes()) {
+            if (delete.content() != FileContent.EQUALITY_DELETES) {
+                continue;
+            }
+            for (int fieldId : delete.equalityFieldIds()) {
+                boolean zonedNanosecond = scratch.zonedNanosecondEqualityKeys.computeIfAbsent(fieldId,
+                        id -> isZonedNanosecondEqualityKey(id, table, scanSnapshot, scanSchema, scratch));
+                if (zonedNanosecond) {
+                    throw new DorisConnectorException(String.format(Locale.ROOT,
+                            "Iceberg equality deletes on timestamptz_ns are not supported "
+                                    + "(field ID %d, data file %s, delete file %s)",
+                            fieldId, task.file().path(), delete.path()));
+                }
+            }
+        }
+    }
+
+    private static boolean isZonedNanosecondEqualityKey(int fieldId, Table table, Snapshot scanSnapshot,
+            Schema scanSchema, PerFileScratch scratch) {
+        Type scanType = scanSchema.findType(fieldId);
+        if (scanType != null) {
+            return isZonedNanosecond(scanType);
+        }
+
+        NestedField field = scratch.findHistoricalEqualityKey(table, scanSnapshot, fieldId);
+        if (!field.type().isPrimitiveType()) {
+            throw new IllegalStateException("Iceberg equality-delete field " + fieldId + " must be primitive");
+        }
+        Type.PrimitiveType type = field.type().asPrimitiveType();
+        return isZonedNanosecond(type)
+                || (isWideningPromotion(type, Types.TimestampNanoType.withZone())
+                && isZonedNanosecond(withRetainedRelaxations(
+                        List.of(field), scratch.retainedEqualitySchemas).get(0).type()));
+    }
+
+    private static boolean isZonedNanosecond(Type type) {
+        return type instanceof Types.TimestampNanoType nanos && nanos.shouldAdjustToUTC();
     }
 
     /**
@@ -1284,7 +1356,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * {@code IcebergScanNode.doGetPositionDeletesSystemTableSplits} (upstream #65135).
      *
      * <p>This is the ONE system table that does not ride the JNI serialized-split path: BE reads it with a
-     * native parquet/orc/puffin reader, so FE must emit real file ranges (see
+     * native parquet/orc/avro/puffin reader, so FE must emit real file ranges (see
      * {@link IcebergScanRange#populateRangeParams} for the wire shape).
      *
      * <p>Deviations from the JNI sys path above, each forced:
@@ -1383,6 +1455,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     @SuppressWarnings("unchecked")
     private static Iterable<PositionDeletesScanTask> splitPositionDeleteScanTask(PositionDeletesScanTask task,
             long targetSplitSize) {
+        // Metadata delete scans use the same prefix-walking Avro reader as ordinary data scans.
+        if (task.file().format() == FileFormat.AVRO) {
+            if (hasExcessAvroOffsets(task.file())) {
+                return Collections.singletonList(task);
+            }
+            targetSplitSize = AvroFileSplitSize.bounded(task.length(), targetSplitSize);
+        }
         return ((SplittableScanTask<PositionDeletesScanTask>) task).split(targetSplitSize);
     }
 
@@ -1441,12 +1520,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     /**
-     * PARQUET and PUFFIN both read through BE's parquet path; ORC through the orc one. AVRO position-delete
-     * files have no native reader — fail loud rather than mis-route. Message text mirrors legacy exactly.
+     * PUFFIN deletion vectors travel through the Parquet path; ordinary delete files retain their format.
      */
     private static TFileFormatType getNativePositionDeleteFileFormat(FileFormat fileFormat) {
         if (fileFormat == FileFormat.PARQUET || fileFormat == FileFormat.PUFFIN) {
             return TFileFormatType.FORMAT_PARQUET;
+        } else if (fileFormat == FileFormat.AVRO) {
+            return TFileFormatType.FORMAT_AVRO;
         } else if (fileFormat == FileFormat.ORC) {
             return TFileFormatType.FORMAT_ORC;
         }
@@ -1986,9 +2066,15 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * file change and reused across the file's slices, collapsing the per-slice partition-JSON / identity-map /
      * delete-carrier recompute to per-file (PERF-11 / C12); the k ranges then share the same immutable
      * {@code partitionValues} / {@code deleteCarriers} instances (C15a). The eager loop and the streaming
-     * source each own ONE instance, never shared across scans. {@code file == null} = fresh / unused.
+     * source each own one instance. Equality-key type checks and history are reused across files in that scan.
+     * {@code file == null} = fresh / unused.
      */
-    private static final class PerFileScratch {
+    @VisibleForTesting
+    static final class PerFileScratch {
+        private final Map<Integer, Boolean> zonedNanosecondEqualityKeys = new HashMap<>();
+        private List<Schema> retainedEqualitySchemas;
+        private Iterator<Schema> remainingEqualitySchemas;
+        private Map<Integer, Schema> visitedEqualitySchemas;
         private DataFile file;
         private Integer partitionSpecId;
         private String partitionDataJson;
@@ -2004,12 +2090,58 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private Long lastUpdatedSequenceNumber;
         private String rawDataPath;
         private String normalizedPath;
+
+        NestedField findHistoricalEqualityKey(Table table, Snapshot scanSnapshot, int fieldId) {
+            if (remainingEqualitySchemas == null) {
+                retainedEqualitySchemas = metadataSchemaHistory(table);
+                remainingEqualitySchemas = historicalSchemas(table, scanSnapshot, retainedEqualitySchemas);
+                visitedEqualitySchemas = new LinkedHashMap<>();
+            }
+            for (Schema schema : visitedEqualitySchemas.values()) {
+                NestedField field = schema.findField(fieldId);
+                if (field != null) {
+                    return field;
+                }
+            }
+            while (remainingEqualitySchemas.hasNext()) {
+                Schema schema = remainingEqualitySchemas.next();
+                if (visitedEqualitySchemas.putIfAbsent(schema.schemaId(), schema) != null) {
+                    continue;
+                }
+                NestedField field = schema.findField(fieldId);
+                if (field != null) {
+                    return field;
+                }
+            }
+            throw new IllegalStateException(
+                    "Iceberg equality-delete field " + fieldId + " is absent from schema history");
+        }
+
+        private static Iterator<Schema> historicalSchemas(
+                Table table, Snapshot scanSnapshot, List<Schema> retainedSchemas) {
+            Map<Integer, Schema> schemasById = table.schemas();
+            // Resolve parents on demand. An unloaded ancestor can trigger a full REST snapshot fetch.
+            Stream<Schema> lineage = Stream.iterate(
+                            scanSnapshot, Objects::nonNull,
+                            snapshot -> snapshot.parentId() == null ? null : table.snapshot(snapshot.parentId()))
+                    .map(Snapshot::schemaId)
+                    .filter(Objects::nonNull)
+                    .map(schemaId -> {
+                        Schema schema = schemasById.get(schemaId);
+                        if (schema == null) {
+                            throw new IllegalStateException(
+                                    "Iceberg snapshot schema " + schemaId + " is absent from table metadata");
+                        }
+                        return schema;
+                    });
+            return Stream.concat(lineage, Lists.reverse(retainedSchemas).stream()).iterator();
+        }
     }
 
     /**
      * Build the BE-ready {@link IcebergScanRange} for one {@link FileScanTask}, mirroring legacy
      * {@code IcebergScanNode.createIcebergSplit} + {@code setIcebergParams}: the file path/offset/size, the
-     * per-file format (native parquet/orc), the table format version, the v3 row-lineage fields, and — for a
+     * per-file format (native parquet/orc/avro), the table format version, the v3 row-lineage fields, and — for a
      * partitioned table — the partition spec-id, the all-fields {@code partition_data_json}, and the ordered
      * identity {@code partitionValues} that become columns-from-path.
      *
@@ -2078,7 +2210,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * Compute {@link #buildRange}'s per-file invariants and, when {@code scratch} is non-null, store them into
      * it so the file's remaining byte-slices reuse them. Uses {@code task.deletes()} (identical across a
      * file's slices) for the delete carriers. Mirrors the former inline per-slice computation exactly — same
-     * partition-JSON / identity-map ordering, same fail-loud on a non-parquet/orc file, same v3 row-lineage —
+     * partition-JSON / identity-map ordering, same fail-loud on a non-parquet/orc/avro file, same v3 row-lineage —
      * so the memoized range is byte-identical to the per-slice recompute. The scratch fields are assigned only
      * after the fail-loud check, so a rejected file never leaves a half-populated scratch.
      */
@@ -2140,9 +2272,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Validate the physical format before publishing a native range. An unsupported data file must
         // fail here, rather than inherit the scan-level Parquet default and reach the wrong reader.
         // Metadata tables legitimately use JNI and take a separate path; normal data ranges always
-        // carry their own explicit Parquet/ORC format, including mixed-format snapshots.
+        // carry their own explicit Parquet/ORC/Avro format, including mixed-format snapshots.
         String fileFormat = dataFile.format().name().toLowerCase(Locale.ROOT);
-        if (!"parquet".equals(fileFormat) && !"orc".equals(fileFormat)) {
+        if (!"parquet".equals(fileFormat) && !"orc".equals(fileFormat) && !"avro".equals(fileFormat)) {
             throw new IllegalStateException(
                     String.format("Unsupported format name: %s for iceberg table.", fileFormat));
         }
@@ -2166,7 +2298,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         IcebergFileEncryption encryption = fileEncryption(dataFile, table, checkCancelled);
         encryptionBudget.addEncryption(encryption);
         // Only a data-file key constrains this format: plaintext ORC may have independently encrypted deletes.
-        if (encryption != null && !"parquet".equals(fileFormat)) {
+        if (encryption != null && !"parquet".equals(fileFormat) && !"avro".equals(fileFormat)) {
             throw new IllegalArgumentException("Iceberg encryption [UNSUPPORTED_FILE_FORMAT]");
         }
         PerFileScratch file = scratch != null ? scratch : new PerFileScratch();
@@ -2233,6 +2365,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
     private static IcebergFileEncryption deleteFileEncryption(DeleteFile delete) {
         if (delete.keyMetadata() != null && delete.format() != FileFormat.PARQUET
+                && delete.format() != FileFormat.AVRO
                 && !(delete.format() == FileFormat.PUFFIN && delete.content() == FileContent.POSITION_DELETES)) {
             throw new IllegalArgumentException("Iceberg encryption [UNSUPPORTED_FILE_FORMAT]");
         }
@@ -2306,12 +2439,14 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
     /**
      * Map an iceberg delete-file format to BE's file-format type, mirroring legacy {@code setDeleteFileFormat}:
-     * only parquet/orc are emitted; any other format (notably {@code PUFFIN} deletion vectors) leaves the
+     * parquet/orc/avro are emitted; any other format (notably {@code PUFFIN} deletion vectors) leaves the
      * thrift {@code file_format} unset ({@code null} here).
      */
     private static TFileFormatType deleteFileFormat(FileFormat format) {
         if (format == FileFormat.PARQUET) {
             return TFileFormatType.FORMAT_PARQUET;
+        } else if (format == FileFormat.AVRO) {
+            return TFileFormatType.FORMAT_AVRO;
         } else if (format == FileFormat.ORC) {
             return TFileFormatType.FORMAT_ORC;
         }
@@ -2438,7 +2573,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * Scan-node-level (not per-range) properties consumed by the generic {@code PluginDrivenScanNode}:
      * <ul>
      *   <li>{@code file_format_type=jni} — makes the parent default the per-range format to {@code FORMAT_JNI},
-     *       which each native range overrides to parquet/orc in {@code populateRangeParams} (mirrors paimon).</li>
+     *       which each native range overrides to parquet/orc/avro in {@code populateRangeParams} (mirrors paimon).</li>
      *   <li>{@code path_partition_keys} — the case-preserved, comma-joined identity partition columns, so FE marks
      *       those slots as partition columns and excludes them from the file-decode set; without it BE
      *       double-fills the partition columns (decode-from-file AND append-from-path) and DCHECKs (CI #968880).
@@ -2486,7 +2621,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
         // This is only the scan-level native-reader default, not the format of the table's files.
-        // Every normal Iceberg range carries its own validated Parquet/ORC format, which BE prefers
+        // Every normal Iceberg range carries its own validated Parquet/ORC/Avro format, which BE prefers
         // over this default (including mixed-format snapshots and row-id fetches). Do not enumerate
         // data manifests here just to infer a format: scanning starts in planScan/streamSplits.
         // Keep JNI for metadata tables, whose serialized splits use the Java system-table reader.
@@ -3350,11 +3485,17 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * (legacy {@code IcebergScanNode.targetSplitSize}, the same value used to slice — legacy reuses it for both).
      */
     static long selectFeSplitSize(FileScanTask task, long fallbackSize, long coarseSize) {
-        if (coarseSize <= 0 || !task.deletes().isEmpty()) {
-            return fallbackSize;
+        // Avro walks prefix blocks at every range start, including scans with row deletes.
+        if (task.file().format() == FileFormat.AVRO) {
+            return AvroFileSplitSize.bounded(task.length(), fallbackSize);
         }
+        return canUseCoarseSplit(task, coarseSize) ? coarseSize : fallbackSize;
+    }
+
+    private static boolean canUseCoarseSplit(FileScanTask task, long coarseSize) {
         FileFormat format = task.file().format();
-        return format == FileFormat.PARQUET || format == FileFormat.ORC ? coarseSize : fallbackSize;
+        return coarseSize > 0 && (format == FileFormat.PARQUET || format == FileFormat.ORC)
+                && task.deletes().isEmpty();
     }
 
     private static CloseableIterable<FileScanTask> splitFileTasks(
@@ -3362,8 +3503,30 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Preconditions.checkArgument(fallbackSize > 0, "Split size must be positive: %s", fallbackSize);
         // Preserve the SDK iterable's lazy enumeration and close ownership while selecting per file.
         Iterable<FileScanTask> splits = FluentIterable.from(tasks)
-                .transformAndConcat(task -> task.split(selectFeSplitSize(task, fallbackSize, coarseSize)));
+                .transformAndConcat(task -> {
+                    DataFile file = task.file();
+                    // Iceberg's offset-aware splitter ignores targetSize and emits every stored
+                    // offset. Keep such Avro files whole rather than rewalking their prefix per block.
+                    if (hasExcessAvroOffsets(file)) {
+                        return Collections.singletonList(task);
+                    }
+                    // The BE keeps a single reader for encrypted Parquet, so preserve its SDK splits.
+                    if (canUseCoarseSplit(task, coarseSize) && task.start() == 0
+                            && task.length() == file.fileSizeInBytes() && task.length() <= coarseSize
+                            && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
+                        // The SDK ignores the target size when offsets are stored in the file metadata.
+                        // Keep the whole file so the BE can coalesce adjacent physical granules.
+                        return Collections.singletonList(task);
+                    }
+                    return task.split(selectFeSplitSize(task, fallbackSize, coarseSize));
+                });
         return CloseableIterable.combine(splits, tasks);
+    }
+
+    private static boolean hasExcessAvroOffsets(ContentFile<?> file) {
+        // Both SDK splitters ignore target size when stored offsets are present.
+        return file.format() == FileFormat.AVRO && file.splitOffsets() != null
+                && file.splitOffsets().size() > AvroFileSplitSize.MAX_SPLITS;
     }
 
     private SplitPlan splitFiles(TableScan scan, ConnectorSession session, long coarseSplitSize) {
@@ -4005,7 +4168,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
         if (sessionBool(session, FORCE_JNI_SCANNER, false)) {
             throw new DorisConnectorException(
-                    "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC reader; "
+                    "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader; "
                             + "actual reader is JNI");
         }
     }

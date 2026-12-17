@@ -657,6 +657,40 @@ static Status validate_minmax_aggregate_statistics(const ParquetColumnSchema& co
     }
 }
 
+// REQUIRED only constrains definition levels. Fallible logical conversions such as DATE can
+// still materialize NULL in non-strict mode, before a table-level NOT NULL check.
+static bool parquet_decoding_can_yield_null(const ParquetColumnSchema& column) {
+    if (column.type->is_nullable()) {
+        return true;
+    }
+    if (column.kind != ParquetColumnSchemaKind::PRIMITIVE) {
+        return column.kind == ParquetColumnSchemaKind::VARIANT;
+    }
+    const auto type = column.type->get_primitive_type();
+    const auto& descriptor = column.type_descriptor;
+    switch (descriptor.physical_type) {
+    case tparquet::Type::BOOLEAN:
+        return type != TYPE_BOOLEAN;
+    case tparquet::Type::INT32:
+        return type != TYPE_INT || descriptor.is_unsigned_integer;
+    case tparquet::Type::INT64:
+        return type != TYPE_BIGINT || descriptor.is_unsigned_integer;
+    case tparquet::Type::FLOAT:
+        return type != TYPE_FLOAT;
+    case tparquet::Type::DOUBLE:
+        return type != TYPE_DOUBLE;
+    case tparquet::Type::FIXED_LEN_BYTE_ARRAY:
+        if (type == TYPE_UUID && descriptor.fixed_length == 16) {
+            return false;
+        }
+        [[fallthrough]];
+    case tparquet::Type::BYTE_ARRAY:
+        return !is_string_type(type) && type != TYPE_VARBINARY;
+    default:
+        return true;
+    }
+}
+
 void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_schema,
                                             format::ColumnDefinition* field) const {
     if (column_schema.parquet_field_id >= 0) {
@@ -665,7 +699,14 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
         field->identifier = Field::create_field<TYPE_STRING>(column_schema.name);
     }
     field->local_id = column_schema.local_id;
+    if (column_schema.can_decode_uuid()) {
+        field->alternate_representation = format::FileValueRepresentation::UUID;
+    }
     field->name = column_schema.name;
+    field->decoded_nullable =
+            column_schema.type != nullptr
+                    ? std::optional<bool>(parquet_decoding_can_yield_null(column_schema))
+                    : std::nullopt;
     field->type = column_schema.type != nullptr && !column_schema.type->is_nullable()
                           ? make_nullable(column_schema.type)
                           : column_schema.type;
@@ -809,23 +850,18 @@ Status ParquetReader::init(RuntimeState* state) {
     return Status::OK();
 }
 
-Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                            bool* was_split) const {
-    DORIS_CHECK(splits != nullptr);
-    DORIS_CHECK(was_split != nullptr);
-    splits->clear();
-    *was_split = false;
+Result<PhysicalSplitPlan> ParquetReader::build_physical_splits() const {
     if (_state == nullptr || _state->file_context.native_metadata == nullptr ||
         _state->file_context.shared_file_context == nullptr) {
-        return Status::Uninitialized("ParquetReader is not open");
+        return ResultError(Status::Uninitialized("ParquetReader is not open"));
     }
     if (!_state->file_context.shared_file_context->has_stable_identity) {
         // A path and size do not identify a mutable remote object. Keep the initialized parent
         // reader instead of publishing children whose shared footer could become stale.
-        return Status::OK();
+        return std::nullopt;
     }
     if (!_state->file_context.can_refine_physical_splits()) {
-        return Status::OK();
+        return std::nullopt;
     }
 
     ParquetScanRange scan_range {
@@ -840,7 +876,7 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
             selected_row_groups.push_back(row_group_plan.row_group_id);
         }
     } else {
-        RETURN_IF_ERROR(detail::select_native_row_groups_by_scan_range(
+        RETURN_IF_ERROR_RESULT(detail::select_native_row_groups_by_scan_range(
                 _state->file_context.native_metadata->to_thrift(), scan_range,
                 _state->file_context.native_metadata->row_group_first_rows(),
                 &selected_row_groups));
@@ -849,7 +885,8 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
     const auto compat = native::parquet_reader_compat(
             metadata.__isset.created_by ? metadata.created_by : std::string {});
     const size_t file_size = _state->file_context.native_file->size();
-    splits->reserve(selected_row_groups.size());
+    std::vector<PhysicalFileSplit> splits;
+    splits.reserve(selected_row_groups.size());
     for (const int row_group_id : selected_row_groups) {
         const auto& row_group = metadata.row_groups[row_group_id];
         if (row_group.num_rows == 0) {
@@ -861,8 +898,7 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
             // A root-only schema can still carry rows for metadata COUNT(*), but it has no byte
             // envelope that can identify a child. Keep the initialized source reader so those
             // rows are not turned into a corruption error or discarded after tentative children.
-            splits->clear();
-            return Status::OK();
+            return std::nullopt;
         }
         size_t group_start = std::numeric_limits<size_t>::max();
         size_t group_end = 0;
@@ -872,32 +908,28 @@ Status ParquetReader::build_physical_splits(std::vector<PhysicalFileSplit>* spli
                 // Scheduling envelopes span every chunk, including columns the current request
                 // does not read. If an unused chunk cannot prove a safe envelope, retain the
                 // initialized source reader so projected-column validation remains authoritative.
-                splits->clear();
-                return Status::OK();
+                return std::nullopt;
             }
             native::ColumnChunkRange chunk_range;
             const auto range_status = native::compute_column_chunk_range(
                     chunk.meta_data, file_size, compat.parquet_816_padding, &chunk_range);
             if (!range_status.ok()) {
-                splits->clear();
-                return Status::OK();
+                return std::nullopt;
             }
             group_start = std::min(group_start, chunk_range.offset);
             group_end = std::max(group_end, chunk_range.offset + chunk_range.length);
         }
         if (group_end <= group_start) {
-            splits->clear();
-            return Status::OK();
+            return std::nullopt;
         }
         PhysicalFileSplit child;
         child.start_offset = cast_set<int64_t>(group_start);
         child.size = cast_set<int64_t>(group_end - group_start);
         child.file_context = _state->file_context.shared_file_context;
         child.format_split_id = row_group_id;
-        splits->push_back(std::move(child));
+        splits.push_back(std::move(child));
     }
-    *was_split = true;
-    return Status::OK();
+    return splits;
 }
 
 void ParquetReader::set_batch_size(size_t batch_size) {
@@ -927,12 +959,6 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
     if (_global_rowid_context.has_value()) {
         file_schema->push_back(format::global_rowid_column_definition());
     }
-    return Status::OK();
-}
-
-Status ParquetReader::apply_spatial_binary_types(format::ColumnDefinition* file_column) {
-    auto* schema = _state->file_schema.at(file_column->local_id).get();
-    parquet::apply_spatial_binary_types(file_column, schema);
     return Status::OK();
 }
 
@@ -992,27 +1018,21 @@ Status ParquetReader::open(std::shared_ptr<format::FileScanRequest> request) {
         }
     }
 
+    RETURN_IF_ERROR(apply_output_bindings(request_snapshot->output_bindings, &_state->file_schema));
     apply_request_timestamp_semantics(&_state->file_schema, *request_snapshot);
 
     const auto num_fields = static_cast<int32_t>(_state->file_schema.size());
-    for (const auto& col : request_snapshot->predicate_columns) {
-        DORIS_CHECK(request_snapshot->local_positions.count(col.column_id()) > 0);
+    const auto check_position = [&](const format::LocalColumnIndex& col) {
+        DORIS_CHECK(request_snapshot->local_positions.contains(col.column_id()));
         const auto local_id = col.local_id();
         if (local_id == format::ROW_POSITION_COLUMN_ID ||
             local_id == format::GLOBAL_ROWID_COLUMN_ID) {
-            continue;
+            return;
         }
         DORIS_CHECK(local_id >= 0 && local_id < num_fields);
-    }
-    for (const auto& col : request_snapshot->non_predicate_columns) {
-        DORIS_CHECK(request_snapshot->local_positions.count(col.column_id()) > 0);
-        const auto local_id = col.local_id();
-        if (local_id == format::ROW_POSITION_COLUMN_ID ||
-            local_id == format::GLOBAL_ROWID_COLUMN_ID) {
-            continue;
-        }
-        DORIS_CHECK(local_id >= 0 && local_id < num_fields);
-    }
+    };
+    std::ranges::for_each(request_snapshot->predicate_columns, check_position);
+    std::ranges::for_each(request_snapshot->non_predicate_columns, check_position);
 
     // Reject requested unsupported logical leaves before row-group statistics, dictionaries,
     // bloom filters or page indexes inspect their physical fallback type. For example, a predicate
@@ -1046,25 +1066,27 @@ Status ParquetReader::open(std::shared_ptr<format::FileScanRequest> request) {
     _state->scheduler.set_global_rowid_context(_global_rowid_context);
     _state->scheduler.set_scan_profile(_parquet_profile.scan_profile());
     DORIS_CHECK(_state->file_context.shared_file_context != nullptr);
-    _state->scheduler.set_adaptive_context(
-            _state->file_context.shared_file_context->adaptive_scan_context);
     _state->scheduler.set_plan(std::move(row_group_plan));
-    _state->scheduler.set_scan_request(request_snapshot);
+    _state->scheduler.set_scan_request(
+            request_snapshot, _state->file_context.shared_file_context->adaptive_scan_context);
     _eof = _state->scheduler.empty();
     return Status::OK();
 }
 
-Status ParquetReader::queue_scan_request(std::shared_ptr<format::FileScanRequest> request) {
-    SCOPED_TIMER(_parquet_profile.total_time);
-    SCOPED_TIMER(_parquet_profile.refresh_scan_request_time);
-    if (_state == nullptr || _state->file_context.native_metadata == nullptr) {
-        return Status::Uninitialized("ParquetReader is not open");
-    }
-    DORIS_CHECK(request != nullptr);
-    RETURN_IF_ERROR(validate_requested_columns_supported(_state->file_schema, *request));
-    _state->scheduler.queue_scan_request(request);
-    _request = std::move(request);
-    return Status::OK();
+FileReader::RuntimeFilterUpdater ParquetReader::runtime_filter_updater() {
+    return [this](std::shared_ptr<format::FileScanRequest> request) {
+        SCOPED_TIMER(_parquet_profile.total_time);
+        SCOPED_TIMER(_parquet_profile.refresh_scan_request_time);
+        if (_state == nullptr || _state->file_context.native_metadata == nullptr) {
+            return Status::Uninitialized("ParquetReader is not open");
+        }
+        DORIS_CHECK(request != nullptr);
+        RETURN_IF_ERROR(validate_requested_columns_supported(_state->file_schema, *request));
+        // Existing column readers keep the active request until their row group drains.
+        _state->scheduler.set_pending_scan_request(request);
+        _request = std::move(request);
+        return Status::OK();
+    };
 }
 
 Status ParquetReader::get_block(Block* file_block, size_t* rows, bool* eof) {

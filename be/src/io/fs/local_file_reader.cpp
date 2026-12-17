@@ -41,6 +41,7 @@
 #include "runtime/workload_management/io_throttle.h"
 #include "runtime/workload_management/resource_context.h"
 #include "storage/data_dir.h"
+#include "storage/data_dir_info.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "util/async_io.h"

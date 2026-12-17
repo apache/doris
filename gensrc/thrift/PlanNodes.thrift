@@ -124,7 +124,7 @@ enum TFileFormatType {
     FORMAT_JSON = 9,
     FORMAT_PROTO = 10,
     FORMAT_JNI = 11,
-    FORMAT_AVRO = 12, // Deprecated: reading this format is no longer supported.
+    FORMAT_AVRO = 12,
     FORMAT_CSV_LZ4BLOCK = 13,
     FORMAT_CSV_SNAPPYBLOCK = 14,
     FORMAT_WAL = 15,
@@ -136,8 +136,10 @@ enum TFileFormatType {
     FORMAT_MONGODB = 21,
     // Older readers must reject this format instead of ignoring optional file or delete keys.
     FORMAT_PARQUET_PME = 22,
-    // Plaintext ORC data with independently encrypted Parquet deletes or AGS1 deletion vectors.
-    FORMAT_ORC_ENCRYPTED_DELETES = 23
+    // Plaintext ORC data with independently encrypted delete resources.
+    FORMAT_ORC_ENCRYPTED_DELETES = 23,
+    // AGS1 Avro data, or plaintext Avro data with independently encrypted delete resources.
+    FORMAT_AVRO_ENCRYPTED = 24
 }
 
 // In previous versions, the data compression format and file format were stored together, as TFileFormatType,
@@ -1109,10 +1111,21 @@ struct TPartitionsMetadataParams {
   3: optional string table
 }
 
+// Portable data and schema versions for a partition_values() metadata fetch.
+// The fingerprint distinguishes tables which reuse both IDs after replacement.
+struct TPartitionValuesSnapshot {
+  1: optional i64 snapshot_id
+  2: optional i64 schema_id
+  3: optional string fingerprint
+}
+
 struct TPartitionValuesMetadataParams {
   1: optional string catalog
   2: optional string database
   3: optional string table
+  // In BE scan slot order, aligned with columns_name in the metadata request.
+  4: optional list<Types.TTypeDesc> projected_types
+  5: optional TPartitionValuesSnapshot snapshot
 }
 
 struct TJobsMetadataParams {
@@ -1953,6 +1966,14 @@ struct TTableFunctionNode {
     1: optional list<Exprs.TExpr> fnCallExprList
     2: optional list<Types.TSlotId> outputSlotIds
     3: optional list<Exprs.TExpr> expand_conjuncts
+    // TPlanNode.row_tuples describes the expanded row before projection. All
+    // generator results follow the child columns, even when outputSlotIds is empty.
+    //   Unset   Keep the full child layout. Use outputSlotIds to decide which
+    //           child values to copy and fill unused columns with defaults.
+    //   []      Output only generator results.
+    //   [a, b]  Copy child slot IDs a and b to output positions 0 and 1.
+    //           The destination slots have their own IDs in row_tuples.
+    4: optional list<Types.TSlotId> child_slot_ids
 }
 
 // This contains all of the information computed by the plan as part of the resource

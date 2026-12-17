@@ -24,6 +24,7 @@ import org.apache.doris.filesystem.spi.ObjectStorageUri;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.StsCredentials;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -178,10 +179,7 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
         // endpointOverride is only set for non-AWS endpoints (MinIO, COS, OSS, etc.).
         // Standard AWS S3 access uses region-only routing without an explicit endpoint.
         if (StringUtils.isNotBlank(endpointStr)) {
-            if (!endpointStr.contains("://")) {
-                endpointStr = "https://" + endpointStr;
-            }
-            builder.endpointOverride(URI.create(endpointStr));
+            builder.endpointOverride(URI.create(ObjectStorageEndpoint.resolveForPlugin(endpointStr, "https")));
         }
 
         // Switch TCCL to the plugin classloader so that AWS SDK's
