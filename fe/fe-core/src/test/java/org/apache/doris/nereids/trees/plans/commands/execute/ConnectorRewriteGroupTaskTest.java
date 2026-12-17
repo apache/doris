@@ -40,6 +40,7 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
@@ -128,15 +129,22 @@ public class ConnectorRewriteGroupTaskTest {
         ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
         PluginDrivenMvccSnapshot snapshot = PluginDrivenMvccSnapshot.deferred(identity);
         ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
+        ConnectContext parent = new ConnectContext();
+        parent.getSessionVariable().setEnableSqlCache(false);
         ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
-                Mockito.mock(ConnectorTransaction.class), table, new ConnectContext(), Optional.of(snapshot), null);
+                Mockito.mock(ConnectorTransaction.class), table, parent, Optional.of(snapshot), null);
 
         AtomicBoolean released = new AtomicBoolean(false);
+        AtomicReference<StatementContext> workerStatement = new AtomicReference<>();
+        PluginDrivenMvccSnapshot groupSnapshot = new PluginDrivenMvccSnapshot(
+                identity, Collections.emptyMap(), Collections.emptyMap());
         Mockito.when(table.loadRewriteGroupSnapshot(snapshot)).thenAnswer(invocation -> {
-            ConnectContext.get().getStatementContext().getOrCreateConnectorStatementScope().computeIfAbsent(
+            StatementContext statementContext = ConnectContext.get().getStatementContext();
+            workerStatement.set(statementContext);
+            statementContext.getOrCreateConnectorStatementScope().computeIfAbsent(
                     "rewrite-test:borrowed-table", () -> (AutoCloseable) () -> released.set(true));
             task.cancel();
-            return snapshot;
+            return groupSnapshot;
         });
         Env env = Mockito.mock(Env.class);
         InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
@@ -163,6 +171,8 @@ public class ConnectorRewriteGroupTaskTest {
             JobException failure = Assertions.assertThrows(JobException.class, task::execute);
             Assertions.assertTrue(failure.getMessage().contains("Rewrite is cancelled"), failure::getMessage);
             Assertions.assertTrue(released.get(), "early cancellation must release the acquired table");
+            Assertions.assertSame(groupSnapshot, workerStatement.get()
+                    .getSnapshot(table, Optional.empty(), Optional.empty()).orElseThrow());
         } finally {
             if (previous == null) {
                 ConnectContext.remove();
