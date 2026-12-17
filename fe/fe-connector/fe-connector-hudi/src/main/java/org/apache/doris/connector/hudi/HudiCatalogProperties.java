@@ -30,7 +30,6 @@ import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Properties;
 
 /**
  * The catalog properties this connector interprets, bound and checked.
@@ -100,13 +99,9 @@ public final class HudiCatalogProperties {
         this.raw = Collections.unmodifiableMap(new LinkedHashMap<>(properties));
         String key = FileSystemViewStorageConfig.INCREMENTAL_TIMELINE_SYNC_ENABLE.key();
         String value = properties.get(key);
-        Properties options = new Properties();
-        if (value != null) {
-            CacheSpec.checkBooleanProperty(value, key);
-            options.setProperty(key, value);
-        }
-        // Only pass the sync option. Storage type and view lifetime belong to the connector.
-        viewConfig = FileSystemViewStorageConfig.newBuilder().fromProperties(options)
+        CacheSpec.checkBooleanProperty(value, key);
+        viewConfig = FileSystemViewStorageConfig.newBuilder()
+                .withIncrementalTimelineSync(Boolean.parseBoolean(value))
                 .withStorageType(FileSystemViewStorageType.MEMORY).build();
     }
 
