@@ -22,6 +22,7 @@
 
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_number.h"
@@ -38,6 +39,19 @@ static bool operator==(const IDataType& left, const IDataType& right) {
 } // namespace doris
 
 using namespace doris;
+
+TEST(VariantDecimalTypeTest, MergeDifferentWidthsWithoutLosingScale) {
+    const auto small = create_decimal(9, 4, false);
+    const auto medium = create_decimal(18, 2, false);
+    const auto wide = create_decimal(38, 2, false);
+    DataTypePtr result;
+    for (const auto& types : {DataTypes {small, medium}, DataTypes {medium, small}}) {
+        get_least_supertype_jsonb(types, &result);
+        EXPECT_TRUE(result->equals(*create_decimal(20, 4, false)));
+    }
+    get_least_supertype_jsonb(DataTypes {wide, small}, &result);
+    EXPECT_EQ(result->get_primitive_type(), TYPE_JSONB);
+}
 
 static DataTypePtr typeFromString(const std::string& str) {
     if (str == "Nothing") {

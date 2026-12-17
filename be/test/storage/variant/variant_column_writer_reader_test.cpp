@@ -1049,6 +1049,40 @@ TEST(VariantPathBuilderTest, SelectsMaterializedAndSparsePathsInStableOrder) {
     }
 }
 
+TEST(VariantShredderTest, InfersPrecisionAfterRescalingMaterializedDecimals) {
+    const auto check = [](__int128 value, UInt32 precision, PrimitiveType primitive) {
+        VariantBatchBuilder batch;
+        for (int i = 0; i < 2; ++i) {
+            auto row = batch.begin_row();
+            auto object = row.start_object();
+            object.add_key(StringRef("price"));
+            row.add_decimal(i == 0 ? value : 1, i == 0 ? 2 : 4, 16);
+            object.finish();
+            row.finish();
+        }
+        auto values = ColumnVariantV2::create();
+        values->insert_encoded_batch(batch.finish_batch());
+        segment_v2::VariantShredderOptions options;
+        options.max_subcolumns_count = 8;
+        options.sparse_bucket_count = 1;
+        segment_v2::VariantShredder shredder(std::move(options));
+        ASSERT_TRUE(shredder.append(values->read_view(), 0, values->size()).ok());
+        segment_v2::VariantShreddedColumns result;
+        ASSERT_TRUE(shredder.finish(&result).ok());
+        ASSERT_EQ(result.materialized.size(), 1);
+        const auto& path = result.materialized.front();
+        const auto type = remove_nullable(path.type);
+        EXPECT_EQ(type->get_primitive_type(), primitive);
+        EXPECT_EQ(type->get_precision(), precision);
+        EXPECT_EQ(type->get_scale(), 4);
+        EXPECT_EQ(path.type->to_string(*path.column, 1), "0.0001");
+    };
+    check(0, 4, TYPE_DECIMAL32);
+    check(-9999999, 9, TYPE_DECIMAL32);
+    check(10000000, 10, TYPE_DECIMAL64);
+    check(-10000000000000000LL, 19, TYPE_DECIMAL128I);
+}
+
 TEST(VariantPathBuilderTest, ShredderReusesCanonicalPathsAcrossAppends) {
     DataTypeVariantV2SerDe serde;
     DataTypeSerDe::FormatOptions format_options;
@@ -10032,6 +10066,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         std::vector<std::string> ref_rows;
         ASSERT_TRUE(read_extracted_variant_rows(ref_footer, ref_path, &ref_rows).ok());
         ASSERT_EQ(ref_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(ref_footer.columns(0).children_columns(0).precision(), 5);
 
         struct ChunkGuard {
             ChunkGuard() { VariantSubcolumnWriter::set_chunk_values_for_test(1); }
@@ -10047,6 +10082,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         ASSERT_TRUE(read_extracted_variant_rows(chunked_footer, chunked_path, &chunked_rows).ok());
         EXPECT_EQ(chunked_rows, ref_rows);
         EXPECT_EQ(chunked_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(chunked_footer.columns(0).children_columns(0).precision(), 5);
     }
 }
 
