@@ -2558,6 +2558,24 @@ TEST(VTimestampFunctionsTest, utc_impl_function_name_test) {
     EXPECT_STREQ("utc_time", UtcImpl<PrimitiveType::TYPE_TIMEV2>::name);
 }
 
+TEST(VTimestampFunctionsTest, compound_interval_overflow) {
+    DateV2Value<DateTimeV2ValueType> dt;
+    dt.unchecked_set_time(2020, 2, 2, 0, 0, 0, 0);
+    // Scaling the leading field wraps to one day, one hour or five minutes.
+    EXPECT_THROW(AddDayHourImpl<TYPE_DATETIMEV2>::execute(dt, "144115188075855873 0"), Exception);
+    EXPECT_THROW(SubtractHourMinuteImpl<TYPE_DATETIMEV2>::execute(dt, "1152921504606846977:00"),
+                 Exception);
+    EXPECT_THROW(AddMinuteSecondImpl<TYPE_DATETIMEV2>::execute(dt, "-4611686018427387909:00"),
+                 Exception);
+    // The product fits in uint64_t. Adding 16 seconds wraps the sum to zero.
+    EXPECT_THROW(SubtractMinuteSecondImpl<TYPE_DATETIMEV2>::execute(dt, "-307445734561825860:16"),
+                 Exception);
+
+    DateV2Value<DateTimeV2ValueType> expected;
+    expected.unchecked_set_time(2020, 2, 1, 23, 59, 59, 999999);
+    EXPECT_EQ(SubtractDayMicrosecondImpl<TYPE_DATETIMEV2>::execute(dt, "0 0:0:0.000001"), expected);
+}
+
 TEST(VTimestampFunctionsTest, add_union_interval_parse_test) {
     {
         auto interval =
