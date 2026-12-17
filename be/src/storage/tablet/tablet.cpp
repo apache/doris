@@ -725,6 +725,23 @@ Status Tablet::delete_rowsets(const std::vector<RowsetSharedPtr>& to_delete, boo
     return Status::OK();
 }
 
+void Tablet::clear_stale_rowsets_unlocked() {
+    if (_stale_rs_version_map.empty() && _tablet_meta->all_stale_rs_metas().empty()) {
+        return;
+    }
+    // 1. Recycle stale rowsets and clear in-memory stale map.
+    for (auto& [v, rs] : _stale_rs_version_map) {
+        rs->clear_cache();
+        if (rs->is_local()) {
+            _engine.add_unused_rowset(rs);
+        }
+    }
+    _stale_rs_version_map.clear();
+    // 2. Clear stale metadata and rebuild version graph from remaining active rowsets only.
+    _tablet_meta->clear_stale_rowset();
+    _timestamped_version_tracker.construct_versioned_tracker(_tablet_meta->all_rs_metas());
+}
+
 RowsetSharedPtr Tablet::_rowset_with_largest_size() {
     RowsetSharedPtr largest_rowset = nullptr;
     for (auto& it : _rs_version_map) {
