@@ -27,7 +27,6 @@
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
-#include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "exec/common/asof_grouping.h"
 #include "exec/common/hash_table/hash_map_util.h"
@@ -46,40 +45,6 @@ bool hash_table_built(const HashJoinSharedState* shared_state) {
     DORIS_CHECK(!shared_state->hash_table_variant_vector.empty());
     return !std::holds_alternative<std::monostate>(
             shared_state->hash_table_variant_vector.front()->method_variant);
-}
-
-// Match the unsigned key representation used by primary_to_direct_mapping.
-// Including NULL payloads can only widen the estimated range.
-size_t asof_key_range(const IColumn& column, size_t first_row) {
-    const auto* key = &column;
-    if (const auto* nullable = check_and_get_column<ColumnNullable>(key)) {
-        key = &nullable->get_nested_column();
-    }
-    auto range = [first_row](const auto& keys) {
-        using Key = std::make_unsigned_t<typename std::decay_t<decltype(keys)>::value_type>;
-        Key lo = std::numeric_limits<Key>::max();
-        Key hi = 0;
-        for (size_t i = first_row; i < keys.size(); ++i) {
-            const auto value = static_cast<Key>(keys[i]);
-            lo = std::min(lo, value);
-            hi = std::max(hi, value);
-        }
-        // Cap before adding one: a BIGINT column can span all of uint64_t.
-        return std::min<size_t>(hi - lo, std::numeric_limits<uint32_t>::max()) + 1;
-    };
-    if (const auto* col = check_and_get_column<ColumnInt32>(key)) {
-        return range(col->get_data());
-    }
-    if (const auto* col = check_and_get_column<ColumnInt64>(key)) {
-        return range(col->get_data());
-    }
-    if (check_and_get_column<ColumnInt16>(key)) {
-        return 1U << 16;
-    }
-    if (check_and_get_column<ColumnInt8>(key)) {
-        return 1U << 8;
-    }
-    return std::numeric_limits<size_t>::max();
 }
 } // namespace
 
@@ -182,34 +147,43 @@ Status HashJoinBuildSinkLocalState::terminate(RuntimeState* state) {
     return JoinBuildSinkLocalState::terminate(state);
 }
 
-size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
-                                                             std::span<const int> key_ids) const {
+size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
+        const MutableBlock& block, size_t rows, std::span<const int> key_ids,
+        PrimaryKeyBoundsVariant* cached_bounds) const {
     DCHECK(is_asof_join(_join_op));
     // Recovered blocks contain input slots only. A computed key is not available
     // until the inner sink evaluates it, so allow one group per row in that case.
     // Only the materialized build block starts with a mock row.
     const size_t first_row = key_ids.empty() ? 0 : 1;
     const IColumn* key = nullptr;
+    DataTypePtr key_type;
     if (block.rows() > first_row && _build_expr_ctxs.size() == 1) {
         const auto& expr = _build_expr_ctxs.front()->root();
         if (!key_ids.empty()) {
             key = block.get_column_by_position(key_ids.front()).get();
+            key_type = expr->data_type();
         } else if (expr->is_slot_ref()) {
             const auto* slot = assert_cast<const VSlotRef*>(expr.get());
             key = block.get_column_by_position(slot->column_id()).get();
+            key_type = expr->data_type();
         }
     }
 
     // The hash method is chosen only after EOS. Avoid budgeting one group per
-    // row for a compact integer key (e.g. 100M rows in a few thousand regions).
+    // row for a compact fixed-width key (e.g. 100M rows in a few thousand regions).
     size_t max_groups = rows;
     bool dense = false;
     if (key) {
-        const auto range = asof_key_range(*key, first_row);
-        if (range < rows) {
-            // Include the NULL group and allow one new key per pending row.
-            max_groups = std::min(rows, rows - block.rows() + range + 1);
-            dense = use_dense_asof_grouping(block.rows(), range + 1);
+        PrimaryKeyBoundsVariant local_bounds;
+        auto& bounds = cached_bounds ? *cached_bounds : local_bounds;
+        if (const auto range =
+                    update_primary_key_bounds_for_type(key_type, *key, first_row, bounds)) {
+            if (*range < rows) {
+                // Include the NULL group and allow one new key per pending row.
+                max_groups = std::min(rows, rows - block.rows() + *range + 1);
+                // An all-NULL prefix (range == 0) does not qualify for direct mapping.
+                dense = *range > 0 && use_dense_asof_grouping(block.rows(), *range + 1);
+            }
         }
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
@@ -247,8 +221,8 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
         size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
         auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
         if (is_asof_join(p._join_op)) {
-            size_to_reserve +=
-                    p.get_asof_reserve_mem_size(_build_side_mutable_block, rows, _build_col_ids);
+            size_to_reserve += p.get_asof_reserve_mem_size(_build_side_mutable_block, rows,
+                                                           _build_col_ids, &_build_key_bounds);
         } else {
             size_to_reserve += rows * sizeof(uint32_t); // JoinHashTable::next
         }
@@ -592,6 +566,11 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
         data.column = IColumn::mutate(std::move(data.column))->convert_column_if_overflow();
     }
 
+    // Record before _convert_block_to_null(), which wraps non-nullable columns for
+    // outer joins and marks only mock row 0 NULL. For a single key, rows >= 1 can
+    // contain NULLs only if the column was already nullable here.
+    const bool single_key_nullable = _build_col_ids.size() == 1 &&
+                                     block.get_by_position(_build_col_ids[0]).column->is_nullable();
     ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
     ColumnUInt8::MutablePtr null_map_val;
     if (p._join_op == TJoinOp::LEFT_OUTER_JOIN || p._join_op == TJoinOp::FULL_OUTER_JOIN ||
@@ -616,7 +595,9 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
     // Get the key column that needs to be built
     RETURN_IF_ERROR(_extract_join_column(block, null_map_val, raw_ptrs, _build_col_ids));
 
-    RETURN_IF_ERROR(_hash_table_init(state, raw_ptrs));
+    const uint8_t* key_null_map =
+            single_key_nullable && null_map_val ? null_map_val->get_data().data() : nullptr;
+    RETURN_IF_ERROR(_hash_table_init(state, raw_ptrs, key_null_map));
 
     Status st = std::visit(
             Overload {[&](std::monostate& arg, auto join_op) -> Status {
@@ -661,7 +642,8 @@ void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
 }
 
 Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
-                                                     const ColumnRawPtrs& raw_ptrs) {
+                                                     const ColumnRawPtrs& raw_ptrs,
+                                                     const uint8_t* key_null_map) {
     auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
     std::vector<DataTypePtr> data_types;
     for (size_t i = 0; i < _build_expr_ctxs.size(); ++i) {
@@ -712,8 +694,12 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
     for (auto& variant_ptr : variant_ptrs) {
         RETURN_IF_ERROR(init_hash_method<JoinDataVariants>(variant_ptr.get(), data_types, true));
     }
-    std::visit([&](auto&& arg) { try_convert_to_direct_mapping(&arg, raw_ptrs, variant_ptrs); },
-               variant_ptrs[0]->method_variant);
+    std::visit(
+            [&](auto&& arg) {
+                try_convert_to_direct_mapping(&arg, raw_ptrs, variant_ptrs, key_null_map,
+                                              &_build_key_bounds);
+            },
+            variant_ptrs[0]->method_variant);
     return Status::OK();
 }
 
