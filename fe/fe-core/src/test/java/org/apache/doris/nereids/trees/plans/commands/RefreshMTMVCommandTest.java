@@ -47,7 +47,9 @@ import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.Refres
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
+import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStatusCode;
@@ -963,12 +965,32 @@ public class RefreshMTMVCommandTest {
         Assertions.assertEquals(ImmutableMap.of("query_timeout", "300"), updated.getSessionVariables());
         Assertions.assertNotSame(first, updated);
 
-        StringBuilder sb = new StringBuilder();
-        mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, "SET_VAR(workload_group=\"normal\", query_timeout=600)");
-        Deencapsulation.invoke(Env.class, "addMTMVPropertyInfo", mtmv, sb);
-        Assertions.assertTrue(
-                sb.toString().contains("\"refresh_hints\" = \"SET_VAR(workload_group=\\\"normal\\\", query_timeout=600)\""),
-                sb.toString());
+        String rawWithQuotesAndSlash = "SET_VAR(workload_group=\"normal\", query_timeout=\"6\\1\")";
+        mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, rawWithQuotesAndSlash);
+
+        // Default SQL mode: doubles inner quotes and escapes backslashes; round-trips identically.
+        String defaultRendered = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> {
+            StringBuilder sb = new StringBuilder();
+            Deencapsulation.invoke(Env.class, "addMTMVPropertyInfo", mtmv, sb);
+            return sb.toString();
+        });
+        String expectedDefaultProp = ",\n\"refresh_hints\" = \"SET_VAR(workload_group=\"\"normal\"\", query_timeout=\"\"6\\\\1\"\")\"";
+        Assertions.assertEquals(expectedDefaultProp, defaultRendered);
+        String defaultLiteral = defaultRendered.substring(defaultRendered.indexOf(" = ") + 3);
+        Assertions.assertEquals(rawWithQuotesAndSlash, SqlModeHelper.withSqlMode(
+                SqlModeHelper.MODE_DEFAULT, () -> SqlLiteralUtils.parseStringLiteral(defaultLiteral)));
+
+        // NO_BACKSLASH_ESCAPES mode: doubles inner quotes and preserves literal backslashes; round-trips identically.
+        String noBackslashRendered = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> {
+            StringBuilder sb = new StringBuilder();
+            Deencapsulation.invoke(Env.class, "addMTMVPropertyInfo", mtmv, sb);
+            return sb.toString();
+        });
+        String expectedNoBackslashProp = ",\n\"refresh_hints\" = \"SET_VAR(workload_group=\"\"normal\"\", query_timeout=\"\"6\\1\"\")\"";
+        Assertions.assertEquals(expectedNoBackslashProp, noBackslashRendered);
+        String noBackslashLiteral = noBackslashRendered.substring(noBackslashRendered.indexOf(" = ") + 3);
+        Assertions.assertEquals(rawWithQuotesAndSlash, SqlModeHelper.withSqlMode(
+                SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> SqlLiteralUtils.parseStringLiteral(noBackslashLiteral)));
 
         mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, "");
         Assertions.assertSame(MTMVRefreshHints.EMPTY, mtmv.getRefreshHints());

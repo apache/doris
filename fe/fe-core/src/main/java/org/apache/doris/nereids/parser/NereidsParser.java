@@ -484,36 +484,41 @@ public class NereidsParser {
         if (Strings.isNullOrEmpty(rawHints)) {
             return ImmutableMap.of();
         }
-        boolean[] hasSyntaxError = new boolean[] {false};
-        BaseErrorListener errorRecorder = new BaseErrorListener() {
-            @Override
-            public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
-                    int charPositionInLine, String msg, RecognitionException e) {
-                hasSyntaxError[0] = true;
-            }
-        };
-        String hintSql = rawHints + "\n*/";
-        DorisLexer hintLexer = new DorisLexer(CaseInsensitiveStream.fromString(hintSql));
-        hintLexer.removeErrorListeners();
-        hintLexer.addErrorListener(errorRecorder);
-        CommonTokenStream hintTokenStream = new CommonTokenStream(hintLexer);
-        hintTokenStream.fill();
-        if (hasSyntaxError[0]) {
-            throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
-        }
-        for (Token token : hintTokenStream.getTokens()) {
-            if (token.getChannel() == 2 && token.getText().startsWith("/*+")) {
+        // Always lex and decode stored refresh_hints under the default SQL mode so CREATE, ALTER,
+        // and refresh interpret string literals identically regardless of session SQL mode.
+        return SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> {
+            boolean[] hasSyntaxError = new boolean[] {false};
+            BaseErrorListener errorRecorder = new BaseErrorListener() {
+                @Override
+                public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
+                        int charPositionInLine, String msg, RecognitionException e) {
+                    hasSyntaxError[0] = true;
+                }
+            };
+            String hintSql = rawHints + "\n*/";
+            DorisLexer hintLexer = new DorisLexer(CaseInsensitiveStream.fromString(hintSql));
+            hintLexer.isNoBackslashEscapes = false;
+            hintLexer.removeErrorListeners();
+            hintLexer.addErrorListener(errorRecorder);
+            CommonTokenStream hintTokenStream = new CommonTokenStream(hintLexer);
+            hintTokenStream.fill();
+            if (hasSyntaxError[0]) {
                 throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
             }
-        }
-        DorisParser hintParser = new DorisParser(hintTokenStream);
-        hintParser.removeErrorListeners();
-        hintParser.addErrorListener(errorRecorder);
-        SelectHintContext selectHintContext = hintParser.selectHint();
-        if (hasSyntaxError[0] || hintTokenStream.LA(1) != Token.EOF) {
-            throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
-        }
-        return new LogicalPlanBuilder(ImmutableMap.of()).extractStrictSetVarHints(selectHintContext);
+            for (Token token : hintTokenStream.getTokens()) {
+                if (token.getChannel() == 2 && token.getText().startsWith("/*+")) {
+                    throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+                }
+            }
+            DorisParser hintParser = new DorisParser(hintTokenStream);
+            hintParser.removeErrorListeners();
+            hintParser.addErrorListener(errorRecorder);
+            SelectHintContext selectHintContext = hintParser.selectHint();
+            if (hasSyntaxError[0] || hintTokenStream.LA(1) != Token.EOF) {
+                throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+            }
+            return new LogicalPlanBuilder(ImmutableMap.of()).extractStrictSetVarHints(selectHintContext);
+        });
     }
 
     public static ParserRuleContext toAst(

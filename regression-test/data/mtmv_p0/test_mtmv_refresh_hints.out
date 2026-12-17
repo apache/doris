@@ -24,3 +24,8 @@
 2	20
 3	35
 
+-- !ivm_after_manual_override --
+1	15
+2	25
+3	35
+

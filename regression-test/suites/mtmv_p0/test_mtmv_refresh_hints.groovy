@@ -159,6 +159,103 @@ suite("test_mtmv_refresh_hints") {
     waitingMTMVTaskFinishedByMvName("test_mtmv_refresh_hints_mv_ivm")
     order_qt_ivm_after_incr "SELECT k1, sum_v1 FROM test_mtmv_refresh_hints_mv_ivm"
 
+    // 7b. Verify actual MTMVTask execution applies refresh_hints and manual REFRESH overrides it
+    //     on both COMPLETE and INCREMENTAL paths (using allow_modify_materialized_view_data).
+    def getTaskIds = { String mvName ->
+        def rows = sql_return_maparray("""
+            SELECT TaskId FROM tasks('type'='mv')
+            WHERE MvDatabaseName = '${context.dbName}' AND MvName = '${mvName}'
+        """)
+        return rows.collect { it.TaskId.toString() } as Set
+    }
+
+    def waitNewTaskFinished = { String mvName, Set prevTaskIds ->
+        def status = "PENDING"
+        def errMsg = ""
+        def taskCtx = ""
+        for (int i = 0; i < 60; i++) {
+            def rows = sql_return_maparray("""
+                SELECT TaskId, Status, ErrorMsg, TaskContext FROM tasks('type'='mv')
+                WHERE MvDatabaseName = '${context.dbName}' AND MvName = '${mvName}'
+            """)
+            def newTask = rows.find { !prevTaskIds.contains(it.TaskId.toString()) }
+            if (newTask && (newTask.Status == "SUCCESS" || newTask.Status == "FAILED")) {
+                status = newTask.Status
+                errMsg = newTask.ErrorMsg ?: ""
+                taskCtx = newTask.TaskContext ?: ""
+                break
+            }
+            sleep(500)
+        }
+        return [status: status, errMsg: errMsg, taskCtx: taskCtx]
+    }
+
+    // COMPLETE task: refresh_hints blocks write -> FAILED; manual override -> SUCCESS.
+    sql """
+        ALTER MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete
+        SET ('refresh_hints' = 'SET_VAR(allow_modify_materialized_view_data=false)')
+    """
+    def prevCompleteTasks1 = getTaskIds("test_mtmv_refresh_hints_mv_complete")
+    sql "REFRESH MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete COMPLETE"
+    def completeBlocked = waitNewTaskFinished("test_mtmv_refresh_hints_mv_complete", prevCompleteTasks1)
+    assertEquals("FAILED", completeBlocked.status)
+    assertTrue(completeBlocked.errMsg.contains("Not allowed to perform current operation on async materialized view"),
+            "Expected COMPLETE task to fail due to refresh_hints, got: ${completeBlocked.errMsg}")
+
+    def prevCompleteTasks2 = getTaskIds("test_mtmv_refresh_hints_mv_complete")
+    sql """
+        REFRESH /*+ SET_VAR(allow_modify_materialized_view_data=true) */
+        MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete COMPLETE
+    """
+    def completeOverridden = waitNewTaskFinished("test_mtmv_refresh_hints_mv_complete", prevCompleteTasks2)
+    assertEquals("SUCCESS", completeOverridden.status)
+    assertTrue(completeOverridden.taskCtx.contains('"allow_modify_materialized_view_data":"1"'),
+            "Expected TaskContext to record manual override: ${completeOverridden.taskCtx}")
+
+    sql """
+        ALTER MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete
+        SET ('refresh_hints' = '')
+    """
+
+    // INCREMENTAL task: refresh_hints blocks write -> FAILED; manual override -> SUCCESS.
+    sql "INSERT INTO test_mtmv_refresh_hints_base VALUES (2, 25)"
+    sql """
+        ALTER MATERIALIZED VIEW test_mtmv_refresh_hints_mv_ivm
+        SET ('refresh_hints' = 'SET_VAR(allow_modify_materialized_view_data=false)')
+    """
+    def prevIvmTasks1 = getTaskIds("test_mtmv_refresh_hints_mv_ivm")
+    sql "REFRESH MATERIALIZED VIEW test_mtmv_refresh_hints_mv_ivm INCREMENTAL"
+    def ivmBlocked = waitNewTaskFinished("test_mtmv_refresh_hints_mv_ivm", prevIvmTasks1)
+    assertEquals("FAILED", ivmBlocked.status)
+    assertTrue(ivmBlocked.errMsg.contains("Not allowed to perform current operation on async materialized view"),
+            "Expected INCREMENTAL task to fail due to refresh_hints, got: ${ivmBlocked.errMsg}")
+
+    def prevIvmTasks2 = getTaskIds("test_mtmv_refresh_hints_mv_ivm")
+    sql """
+        REFRESH /*+ SET_VAR(allow_modify_materialized_view_data=true) */
+        MATERIALIZED VIEW test_mtmv_refresh_hints_mv_ivm INCREMENTAL
+    """
+    def ivmOverridden = waitNewTaskFinished("test_mtmv_refresh_hints_mv_ivm", prevIvmTasks2)
+    assertEquals("SUCCESS", ivmOverridden.status)
+    assertTrue(ivmOverridden.taskCtx.contains('"allow_modify_materialized_view_data":"1"'),
+            "Expected TaskContext to record manual override: ${ivmOverridden.taskCtx}")
+    order_qt_ivm_after_manual_override "SELECT k1, sum_v1 FROM test_mtmv_refresh_hints_mv_ivm"
+
+    // 7c. SHOW CREATE round-trip with double-quoted hint under NO_BACKSLASH_ESCAPES.
+    def origSqlMode = sql_return_maparray("SHOW VARIABLES LIKE 'sql_mode'")[0].Value
+    try {
+        sql "SET sql_mode = 'NO_BACKSLASH_ESCAPES'"
+        sql """
+            ALTER MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete
+            SET ('refresh_hints' = 'SET_VAR(query_timeout="600")')
+        """
+        def showCreateNoBackslash = sql("SHOW CREATE MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete")[0][1].toString()
+        assertTrue(showCreateNoBackslash.contains('"refresh_hints" = "SET_VAR(query_timeout=""600"")"'),
+                "Expected mode-aware quoted refresh_hints in SHOW CREATE:\n${showCreateNoBackslash}")
+    } finally {
+        sql "SET sql_mode = '${origSqlMode}'"
+    }
+
     // 8. Negative validation cases on CREATE and ALTER.
     test {
         sql """

@@ -42,6 +42,7 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.ImmutableMap;
@@ -263,6 +264,15 @@ class MTMVPropertyUtilTest {
         Assertions.assertEquals(ImmutableMap.of("QUERY_TIMEOUT", "600", "exec_mem_limit", "2147483648"), multi);
         MTMVPropertyUtil.analyzeProperty(key,
                 "SET_VAR(query_timeout=100), SET_VAR(QUERY_TIMEOUT=600, exec_mem_limit=2147483648)");
+
+        // Decoding stored refresh_hints is independent of ambient NO_BACKSLASH_ESCAPES SQL mode.
+        String escapedHint = "SET_VAR(query_timeout=\"6\\1\")";
+        Map<String, String> defaultModeParsed = SqlModeHelper.withSqlMode(
+                SqlModeHelper.MODE_DEFAULT, () -> NereidsParser.parseRefreshHints(escapedHint));
+        Map<String, String> noBackslashModeParsed = SqlModeHelper.withSqlMode(
+                SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> NereidsParser.parseRefreshHints(escapedHint));
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "61"), defaultModeParsed);
+        Assertions.assertEquals(defaultModeParsed, noBackslashModeParsed);
     }
 
     @Test
