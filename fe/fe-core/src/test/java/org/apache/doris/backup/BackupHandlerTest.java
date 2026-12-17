@@ -67,6 +67,7 @@ import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -76,6 +77,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class BackupHandlerTest {
 
@@ -248,16 +251,90 @@ public class BackupHandlerTest {
         Assertions.assertEquals(101L, handler.getJob(db.getId()).getRepoId());
     }
 
+    private FutureTask<DdlException> backupWaiter() {
+        BackupCommand command = backupCommand(CatalogMocker.TEST_DB_NAME, "repo");
+        return new FutureTask<>(() -> Assertions.assertThrows(DdlException.class, () -> handler.process(command)));
+    }
+
+    private void startAndWaitForContention(FutureTask<DdlException> waiter) {
+        Thread thread = new Thread(waiter, "waiting-backup");
+        thread.start();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                thread.getState() == Thread.State.TIMED_WAITING
+                        && Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+                                frame.getClassName().equals(BackupHandler.class.getName())
+                                        && frame.getMethodName().equals("acquireSubmission")));
+    }
+
+    @Test
+    public void testRepositoryDroppedWhileWaiting() throws Exception {
+        initSubmissionTest();
+        Repository repo = addRepository("repo", 101L);
+        Mockito.when(repo.listSnapshots(Mockito.anyList())).thenReturn(Status.OK);
+        FutureTask<DdlException> waiter = backupWaiter();
+        // DROP holds the reservation and is about to call removeRepo, but the old instance is still visible.
+        Mockito.when(repo.getName()).thenAnswer(invocation -> {
+            startAndWaitForContention(waiter);
+            return "repo";
+        });
+        try {
+            handler.dropRepository("repo");
+            DdlException failure = waiter.get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(failure.getMessage().contains("Repository repo does not exist"));
+            Mockito.verify(repo, Mockito.never()).listSnapshots(Mockito.anyList());
+        } finally {
+            waiter.cancel(true);
+        }
+    }
+
     @Test
     public void testRecreatedDatabaseCannotUseOldReservation() throws Exception {
         initSubmissionTest();
         Repository repo = addRepository("repo", 101L);
-        Database replacement = new Database(202L, CatalogMocker.TEST_DB_NAME);
-        Mockito.doReturn(db, replacement).when(catalog).getDbOrDdlException(CatalogMocker.TEST_DB_NAME);
-        BackupCommand command = backupCommand(CatalogMocker.TEST_DB_NAME, "repo");
-        DdlException failure = Assertions.assertThrows(DdlException.class, () -> handler.process(command));
-        Assertions.assertTrue(failure.getMessage().contains("changed while waiting"));
-        Mockito.verify(repo, Mockito.never()).listSnapshots(Mockito.anyList());
+        Mockito.when(repo.listSnapshots(Mockito.anyList())).thenReturn(Status.OK);
+        Repository owner = addRepository("owner", 102L);
+        AtomicReference<Database> current = new AtomicReference<>(db);
+        Mockito.when(catalog.getDbOrDdlException(CatalogMocker.TEST_DB_NAME)).thenAnswer(invocation -> current.get());
+        FutureTask<DdlException> waiter = backupWaiter();
+        Mockito.when(owner.listSnapshots(Mockito.anyList())).thenAnswer(invocation -> {
+            startAndWaitForContention(waiter);
+            current.set(new Database(202L, CatalogMocker.TEST_DB_NAME));
+            return new Status(Status.ErrCode.COMMON_ERROR, "owner failed");
+        });
+        try {
+            BackupCommand first = backupCommand(CatalogMocker.TEST_DB_NAME, "owner");
+            DdlException failure = Assertions.assertThrows(DdlException.class, () -> handler.process(first));
+            Assertions.assertTrue(failure.getMessage().contains("owner failed"));
+            Assertions.assertTrue(waiter.get(5, TimeUnit.SECONDS).getMessage().contains("changed while waiting"));
+            Mockito.verify(repo, Mockito.never()).listSnapshots(Mockito.anyList());
+        } finally {
+            waiter.cancel(true);
+        }
+    }
+
+    @Test
+    public void testSubmissionTimeoutWhileRepositoryReserved() throws Exception {
+        initSubmissionTest();
+        Repository repo = addRepository("repo", 101L);
+        addRepository("other", 102L);
+        FutureTask<DdlException> waiter = backupWaiter();
+        Mockito.when(repo.listSnapshots(Mockito.anyList())).thenAnswer(invocation -> {
+            long start = System.nanoTime();
+            startAndWaitForContention(waiter);
+            // Wake the waiter halfway through the 10s budget without freeing the conflicting key.
+            Assertions.assertThrows(TimeoutException.class, () -> waiter.get(5, TimeUnit.SECONDS));
+            handler.dropRepository("other");
+            DdlException failure = waiter.get(8, TimeUnit.SECONDS);
+            Assertions.assertTrue(failure.getMessage().contains("Another backup or restore job is being submitted"));
+            Assertions.assertTrue(System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(10));
+            return Status.OK;
+        });
+        try {
+            handler.process(backupCommand(CatalogMocker.TEST_DB_NAME, "repo"));
+            Assertions.assertEquals(101L, handler.getJob(db.getId()).getRepoId());
+        } finally {
+            waiter.cancel(true);
+        }
     }
 
     @Test
