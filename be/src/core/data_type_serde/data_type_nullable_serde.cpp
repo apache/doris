@@ -697,13 +697,6 @@ Status DataTypeNullableSerDe::read_column_from_orc(IColumn& column,
     auto& nested_column = nullable_column.get_nested_column();
     const auto old_nested_size = nested_column.size();
     append_orc_null_map(*view.batch, view.rows, view.selected_rows, &null_map);
-    if (view.selected_type->getKind() == ::orc::TypeKind::STRUCT &&
-        view.selected_type->getSubtypeCount() == 0) {
-        // A presence-only STRUCT has no child batch. Keep the carrier aligned with PRESENT,
-        // including rows selected by lazy filtering.
-        nested_column.insert_many_defaults(output_rows);
-        return Status::OK();
-    }
     auto st = nested_serde->read_column_from_orc(nested_column, view);
     if (!st.ok()) {
         null_map.resize(old_null_map_size);

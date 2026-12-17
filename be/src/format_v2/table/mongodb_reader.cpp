@@ -736,7 +736,7 @@ MongoFileReader::MongoFileReader(std::shared_ptr<io::FileSystemProperties>& prop
                                  std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                                  TFileRangeDesc range, std::vector<SlotDescriptor*> slots,
                                  MongoStreamFactory factory, int32_t scan_tuple_id)
-        : MaterializedFileReader(properties, description, std::move(io_ctx), profile),
+        : FileReader(properties, description, std::move(io_ctx), profile),
           _range(std::move(range)),
           _slots(std::move(slots)),
           _factory(std::move(factory)),
@@ -816,7 +816,8 @@ Status MongoFileReader::open(std::shared_ptr<FileScanRequest> request) {
     _positions.clear();
     _serdes.clear();
     _eof = false;
-    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     // Request iteration order need not match slot order. Keep binding/SerDe entries aligned with
     // their file-local block positions, including reordered or pruned projections.
     for (const auto& [id, position] : _request->local_positions) {
@@ -857,7 +858,7 @@ Status MongoFileReader::_open_stream() {
     return status;
 }
 
-Status MongoFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
+Status MongoFileReader::get_block(Block* block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     *rows = 0;
     *eof = _eof;
@@ -876,8 +877,9 @@ Status MongoFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
     return status;
 }
 Status MongoFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
+    FileBlockProjector projector(_projection_plan, block);
     {
-        auto guard = block->mutate_columns_scoped();
+        auto guard = projector.decode_block()->mutate_columns_scoped();
         auto& columns = guard.mutable_columns();
         std::vector<size_t> sizes(_positions.size());
         size_t bson_bytes = 0;
@@ -947,7 +949,8 @@ Status MongoFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
         COUNTER_UPDATE(_rows_read, *rows);
     }
     SCOPED_TIMER(_filter_time);
-    return _project_and_filter(block, rows);
+    projector.project();
+    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
 }
 Status MongoFileReader::close() {
     auto stream = std::move(_stream);

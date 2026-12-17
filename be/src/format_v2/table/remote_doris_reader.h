@@ -54,7 +54,7 @@ public:
 using RemoteDorisStreamFactory =
         std::function<Status(const TFileRangeDesc&, std::unique_ptr<RemoteDorisStream>*)>;
 
-class RemoteDorisFileReader final : public MaterializedFileReader {
+class RemoteDorisFileReader final : public FileReader {
 public:
     RemoteDorisFileReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
                           std::unique_ptr<io::FileDescription>& file_description,
@@ -67,10 +67,11 @@ public:
     Status init(RuntimeState* state) override;
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
+    Status get_block(Block* file_block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
-    Status _read_block(Block* file_block, size_t* rows, bool* eof) override;
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _open_stream();
     Status _materialize_record_batch(const arrow::RecordBatch& batch, Block* file_block,

@@ -46,7 +46,7 @@ class ArrowInputStream;
 // IPC decoding binds the load planner's typed source slots, including expression inputs.
 // These describe the pipe's input contract; destination casts, defaults, and row rejection
 // belong to LoadTableReader.
-class ArrowStreamReader final : public MaterializedFileReader {
+class ArrowStreamReader final : public FileReader {
 public:
     ArrowStreamReader(std::shared_ptr<io::FileSystemProperties>& properties,
                       std::unique_ptr<io::FileDescription>& file,
@@ -59,10 +59,11 @@ public:
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
+    Status get_block(Block* block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
-    Status _read_block(Block* block, size_t* rows, bool* eof) override;
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _next_batch();
     Status _open_next_stream();

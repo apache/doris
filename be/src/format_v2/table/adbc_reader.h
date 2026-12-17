@@ -68,7 +68,7 @@ public:
 using AdbcStreamFactory =
         std::function<Status(const TFileRangeDesc&, std::unique_ptr<AdbcStream>*)>;
 
-class AdbcFileReader final : public MaterializedFileReader {
+class AdbcFileReader final : public FileReader {
 public:
     AdbcFileReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
                    std::unique_ptr<io::FileDescription>& file_description,
@@ -82,10 +82,11 @@ public:
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
+    Status get_block(Block* file_block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
-    Status _read_block(Block* file_block, size_t* rows, bool* eof) override;
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _open_stream();
     Status _materialize_record_batch(const arrow::RecordBatch& batch, Block* file_block,

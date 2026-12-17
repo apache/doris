@@ -82,7 +82,7 @@ struct CaseInsensitiveStringEqual {
 // JSON files do not carry an embedded physical schema. The v2 table layer still needs a
 // file-local schema and FileScanRequest contract, so this reader exposes FE-provided file slots as
 // v2 file-local columns and performs JSON parsing/materialization directly in the v2 path.
-class JsonReader final : public MaterializedFileReader {
+class JsonReader final : public FileReader {
 public:
     // `file_slot_descs` is the FE-planned file schema. JSON has no physical schema, so the reader
     // exposes these slots as synthetic file-local columns and materializes only the columns
@@ -105,6 +105,9 @@ public:
     // Opens the underlying file or stream and binds requested local column ids to output block
     // positions. After this call, `get_block` can be called until it returns eof.
     Status open(std::shared_ptr<FileScanRequest> request) override;
+    // Appends rows into `file_block` according to the FileScanRequest order. The block must already
+    // contain columns matching the requested positions.
+    Status get_block(Block* file_block, size_t* rows, bool* eof) override;
     Status close() override;
 
 #ifdef BE_TEST
@@ -115,9 +118,7 @@ public:
 #endif
 
 private:
-    // Appends rows into `file_block` according to the FileScanRequest order. The block must already
-    // contain columns matching the requested positions.
-    Status _read_block(Block* file_block, size_t* rows, bool* eof) override;
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     // A requested column keeps both identities:
     // - `source_index`: index in FE file slots, used for jsonpaths and SerDe lookup.

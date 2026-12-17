@@ -2832,7 +2832,7 @@ Status OrcReader::_decode_column(const ::orc::Type& file_type, const ::orc::Type
     view.selected_rows = selected_rows;
     view.timestamp_context = &_state->timestamp_plan.decode_context();
     view.enable_mapping_timestamp_tz = _enable_mapping_timestamp_tz;
-    return column_type->get_serde()->read_column_from_orc(*column, view);
+    return orc_serde_utils::read_orc_column(column_type->get_serde(), column, view);
 }
 
 Status OrcReader::get_block(Block* file_block, size_t* rows, bool* eof) {
