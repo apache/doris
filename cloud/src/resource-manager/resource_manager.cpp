@@ -149,21 +149,8 @@ int ResourceManager::init() {
     }
 
     std::unique_lock l(mtx_);
-<<<<<<< recycler_share_resource_manager
     for (const auto& [inst_id, inst] : instances) {
         refresh_instance_no_lock(inst_id, inst);
-=======
-    for (auto& [inst_id, inst] : instances) {
-        // Match refresh_instance(): a rollback target replaces its predecessor.
-        if (!inst.has_successor_instance_id()) {
-            for (const auto& c : inst.clusters()) {
-                add_cluster_to_index_no_lock(inst_id, c);
-            }
-        }
-        if (inst.has_multi_version_status()) {
-            instance_multi_version_status_[inst_id] = inst.multi_version_status();
-        }
->>>>>>> master
     }
 
     return 0;
