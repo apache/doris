@@ -326,7 +326,9 @@ class IvmJoinDeltaHandler {
         JoinType joinType = join.getJoinType().isFullOuterJoin()
                 ? (deltaContext.isDeltaOnLeft ? JoinType.LEFT_OUTER_JOIN : JoinType.RIGHT_OUTER_JOIN)
                 : JoinType.INNER_JOIN;
-        Pair<Plan, Map<Slot, Slot>> deltaInput = deltaContext.consumeDeltaPlan(NULL_SIDE_DETAIL_DELTA_ALIAS);
+        Pair<Plan, Map<Slot, Slot>> deltaInput = deltaContext.shouldKeepDetailDeltaInline()
+                ? deltaContext.freshDeltaPlan(NULL_SIDE_DETAIL_DELTA_ALIAS)
+                : deltaContext.consumeDeltaPlan(NULL_SIDE_DETAIL_DELTA_ALIAS);
         Pair<Plan, Map<Slot, Slot>> retainedInput = deltaContext.consumeRetainedSnapshot(
                 NULL_SIDE_RETAINED_SNAPSHOT_ALIAS);
         Plan leftPlan = deltaContext.isDeltaOnLeft ? deltaInput.first : retainedInput.first;
@@ -363,7 +365,7 @@ class IvmJoinDeltaHandler {
      */
     private Plan buildMatchedTupleRepair(NullSideDeltaContext context, Set<Slot> retainedInputs) {
         Pair<Plan, Map<Slot, Slot>> retained = context.consumeRetainedSnapshot(NULL_SIDE_RETAINED_SNAPSHOT_ALIAS);
-        Pair<Plan, Map<Slot, Slot>> delta = context.consumeDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
+        Pair<Plan, Map<Slot, Slot>> delta = context.consumeRepairSingleDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
         Map<Slot, Slot> mapping = new HashMap<>(retained.second);
         // The delta contribution was rebound to the source output ExprIds before rewriting this join.
         mapping.putAll(delta.second);
@@ -643,7 +645,7 @@ class IvmJoinDeltaHandler {
      * -(post - pre), without querying either snapshot. Detail changes remain in their own UNION branch.
      */
     private Plan buildUniqueKeyRepairEvent(NullSideDeltaContext context, EquiJoinKeys keys) {
-        Pair<Plan, Map<Slot, Slot>> delta = context.consumeDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
+        Pair<Plan, Map<Slot, Slot>> delta = context.consumeRepairSingleDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
         ImmutableList.Builder<Expression> groupBy = ImmutableList.builder();
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builder();
         ImmutableSet.Builder<Expression> nonNullKeys = ImmutableSet.builder();
@@ -764,7 +766,8 @@ class IvmJoinDeltaHandler {
      */
     private NullSideDeltaKeyPlan buildNullSideDeltaKeyPlan(NullSideDeltaContext deltaContext,
             EquiJoinKeys equiJoinKeys) {
-        Pair<Plan, Map<Slot, Slot>> nullSideDelta = deltaContext.consumeDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
+        Pair<Plan, Map<Slot, Slot>> nullSideDelta = deltaContext.consumeRepairSingleDeltaPlan(
+                NULL_SIDE_KEY_DELTA_ALIAS);
         List<Expression> nullSideKeyExpressions = deltaContext.deltaSideKeyExpressions(equiJoinKeys);
         ImmutableList.Builder<Expression> groupBy = ImmutableList.builderWithExpectedSize(
                 nullSideKeyExpressions.size());
@@ -1037,10 +1040,31 @@ class IvmJoinDeltaHandler {
             return rewriteState.newCteConsumer(producer, sourceToProducer, cteName, statementContext);
         }
 
+        /**
+         * For FULL OUTER JOIN with delta on the left, the detail branch is a LEFT_OUTER_JOIN whose
+         * probe side (delta) stalls until the right snapshot finishes building its hash table. Keep
+         * the detail delta inline so an unblocked repair-key aggregate consumer on a shared CTE
+         * cannot back up wide delta blocks in MultiCastDataStreamer behind the right build.
+         */
+        private boolean shouldKeepDetailDeltaInline() {
+            return join.getJoinType().isFullOuterJoin() && isDeltaOnLeft;
+        }
+
+        private Pair<Plan, Map<Slot, Slot>> freshDeltaPlan(String alias) {
+            return IvmDeltaRewriteHelper.INSTANCE.remapOutputs(IvmDeltaRewriteHelper.INSTANCE.aliasPlan(
+                    IvmDeltaRewriteHelper.INSTANCE.freshPlan(deltaSideResult.plan), alias));
+        }
+
+        private Pair<Plan, Map<Slot, Slot>> consumeRepairSingleDeltaPlan(String cteName) {
+            if (shouldKeepDetailDeltaInline()) {
+                return freshDeltaPlan(cteName);
+            }
+            return consumeDeltaPlan(cteName);
+        }
+
         private Pair<Plan, Map<Slot, Slot>> consumeDeltaPlan(String cteName) {
             if (!shouldShareViaCte(deltaSideResult.plan)) {
-                return IvmDeltaRewriteHelper.INSTANCE.remapOutputs(IvmDeltaRewriteHelper.INSTANCE.aliasPlan(
-                        IvmDeltaRewriteHelper.INSTANCE.freshPlan(deltaSideResult.plan), cteName));
+                return freshDeltaPlan(cteName);
             }
             if (sharedDeltaProducer == null) {
                 Pair<Plan, Map<Slot, Slot>> freshDelta = IvmDeltaRewriteHelper.INSTANCE.freshPlan(deltaSideResult.plan);
