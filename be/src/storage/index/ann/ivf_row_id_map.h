@@ -17,13 +17,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <utility>
 #include <vector>
 
 #include "storage/index/ann/ann_index_storage.h"
-#include "util/once.h"
 
 namespace faiss {
 struct IndexIVF;
@@ -37,16 +35,12 @@ class IvfRowIdMap {
 public:
     static Status write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t rows);
 
-    explicit IvfRowIdMap(std::unique_ptr<AnnIndexInput> input) : _input(std::move(input)) {}
-
-    Status load(size_t rows, size_t nlist, const io::IOContext* io_ctx);
+    Status load(AnnIndexInput& input, size_t rows, size_t nlist, const io::IOContext* io_ctx);
 
     // One-based, with zero for an unindexed row. [[], v, []] with v in list 0 is [0, 1, 0].
     uint32_t entry(uint32_t row) const;
 
 private:
-    DorisCallOnce<Status> _load_once;
-    std::unique_ptr<AnnIndexInput> _input;
     std::vector<uint8_t> _data;
     size_t _width = 0;
 };

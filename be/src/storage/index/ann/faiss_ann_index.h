@@ -32,6 +32,7 @@
 #include "storage/index/ann/ann_index.h"
 
 namespace doris::segment_v2 {
+class AnnIndexInput;
 class IvfRowIdMap;
 struct IndexSearchParameters;
 struct IVFSearchParameters;
@@ -322,13 +323,16 @@ public:
     }
 
 private:
-    Status _init_indexed_rows();
+    void _reset_indexed_rows();
+    Status _init_indexed_rows(size_t rows_of_segment, const io::IOContext* io_ctx);
     Status _search_by_list(const float* query, int k, const IndexSearchParameters& params,
-                           float* distances, faiss::idx_t* labels) const;
-    std::unique_ptr<IvfRowIdMap> _ivf_map;
+                           float* distances, faiss::idx_t* labels);
 
-    // Built lazily for range-search complements. Never serialized: FAISS owns the labels.
-    std::mutex _indexed_rows_mutex;
+    // First use publishes either a validated IVF map or a bitmap of indexed row IDs.
+    // Keep the input until the map loads successfully so a failed read can be retried.
+    mutable std::mutex _indexed_rows_mutex;
+    std::unique_ptr<AnnIndexInput> _ivf_map_input;
+    std::unique_ptr<const IvfRowIdMap> _ivf_map;
     std::unique_ptr<roaring::Roaring> _indexed_rows;
     std::unique_ptr<faiss::Index> _index = nullptr; ///< Underlying FAISS index instance
     std::unique_ptr<faiss::Index> _quantizer = nullptr;

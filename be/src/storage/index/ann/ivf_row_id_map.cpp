@@ -78,43 +78,40 @@ Status IvfRowIdMap::write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t
     return output->close();
 }
 
-Status IvfRowIdMap::load(size_t rows, size_t nlist, const io::IOContext* io_ctx) {
-    return _load_once.call([&]() -> Status {
-        uint8_t length[sizeof(uint32_t)];
-        RETURN_IF_ERROR(_input->read_at(0, length, sizeof(length), io_ctx));
-        const size_t header_size = decode_fixed32_le(length);
-        const size_t payload_offset = sizeof(length) + header_size;
-        _width = ivf_map_width(nlist);
-        if (_input->length() != payload_offset + rows * _width) {
-            return Status::Corruption("Inconsistent ann.ivfmap length for {} rows, {} lists", rows,
-                                      nlist);
-        }
-        std::string serialized_header(header_size, '\0');
-        RETURN_IF_ERROR(
-                _input->read_at(sizeof(length), serialized_header.data(), header_size, io_ctx));
-        snii::IvfRowIdMapHeaderPB header;
-        if (!header.ParseFromString(serialized_header)) {
-            return Status::Corruption("Invalid ann.ivfmap protobuf header");
-        }
-        if (header.magic() != kIvfMapMagic) {
-            return Status::Corruption("Invalid ann.ivfmap magic");
-        }
-        if (header.version() != kIvfMapVersion) {
-            return Status::NotSupported("Unsupported ann.ivfmap version {}", header.version());
-        }
-        if (!header.has_num_rows() || header.num_rows() != rows || header.nlist() != nlist ||
-            header.bytes_per_entry() != _width) {
-            return Status::Corruption("Inconsistent ann.ivfmap for {} rows, {} lists", rows, nlist);
-        }
-        _data.resize(rows * _width);
-        RETURN_IF_ERROR(_input->read_at(payload_offset, _data.data(), _data.size(), io_ctx));
-        if (!header.has_payload_crc32c() ||
-            ::crc32c::Crc32c(_data.data(), _data.size()) != header.payload_crc32c()) {
-            return Status::Corruption("Invalid ann.ivfmap checksum");
-        }
-        _input.reset();
-        return Status::OK();
-    });
+Status IvfRowIdMap::load(AnnIndexInput& input, size_t rows, size_t nlist,
+                         const io::IOContext* io_ctx) {
+    uint8_t length[sizeof(uint32_t)];
+    RETURN_IF_ERROR(input.read_at(0, length, sizeof(length), io_ctx));
+    const size_t header_size = decode_fixed32_le(length);
+    const size_t payload_offset = sizeof(length) + header_size;
+    _width = ivf_map_width(nlist);
+    if (input.length() != payload_offset + rows * _width) {
+        return Status::Corruption("Inconsistent ann.ivfmap length for {} rows, {} lists", rows,
+                                  nlist);
+    }
+    std::string serialized_header(header_size, '\0');
+    RETURN_IF_ERROR(input.read_at(sizeof(length), serialized_header.data(), header_size, io_ctx));
+    snii::IvfRowIdMapHeaderPB header;
+    if (!header.ParseFromString(serialized_header)) {
+        return Status::Corruption("Invalid ann.ivfmap protobuf header");
+    }
+    if (header.magic() != kIvfMapMagic) {
+        return Status::Corruption("Invalid ann.ivfmap magic");
+    }
+    if (header.version() != kIvfMapVersion) {
+        return Status::NotSupported("Unsupported ann.ivfmap version {}", header.version());
+    }
+    if (!header.has_num_rows() || header.num_rows() != rows || header.nlist() != nlist ||
+        header.bytes_per_entry() != _width) {
+        return Status::Corruption("Inconsistent ann.ivfmap for {} rows, {} lists", rows, nlist);
+    }
+    _data.resize(rows * _width);
+    RETURN_IF_ERROR(input.read_at(payload_offset, _data.data(), _data.size(), io_ctx));
+    if (!header.has_payload_crc32c() ||
+        ::crc32c::Crc32c(_data.data(), _data.size()) != header.payload_crc32c()) {
+        return Status::Corruption("Invalid ann.ivfmap checksum");
+    }
+    return Status::OK();
 }
 
 uint32_t IvfRowIdMap::entry(uint32_t row) const {
