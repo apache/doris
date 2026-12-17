@@ -71,6 +71,8 @@ struct PageReadOptions {
     OlapReaderStatistics* stats = nullptr;
 
     const EncodingInfo* encoding_info = nullptr;
+    // True when the owning column uses ColumnMetaPB.encoding == ADAPTIVE_DENSE_NULLS.
+    bool is_adaptive_dense_column = false;
 
     const io::IOContext io_ctx;
 
@@ -91,6 +93,7 @@ struct PageReadOptions {
         kept_in_memory = old.kept_in_memory;
         type = old.type;
         encoding_info = old.encoding_info;
+        is_adaptive_dense_column = old.is_adaptive_dense_column;
         pre_decode = old.pre_decode;
     }
 };
