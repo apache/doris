@@ -321,12 +321,13 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         PrimaryKeyBoundsVariant bounds;
         const size_t reserved =
                 sink->get_asof_reserve_mem_size(block, rows, std::array {0}, &bounds);
-        EXPECT_GE(reserved, rows * 28);
+        EXPECT_GE(reserved, (rows - 2) * 28);
         EXPECT_LT(reserved, rows * sizeof(AsofIndexGroup<uint64_t>));
         ASSERT_TRUE(std::holds_alternative<PrimaryKeyBounds<UInt32>>(bounds));
         const auto& b = std::get<PrimaryKeyBounds<UInt32>>(bounds);
         EXPECT_EQ(b.min_key, 1000000000U);
         EXPECT_EQ(b.max_key, 1000000000U);
+        EXPECT_EQ(b.non_null_rows, rows - 2);
         EXPECT_EQ(b.capped_range(), 1U);
         EXPECT_TRUE(b.allow_direct_mapping());
 
@@ -348,7 +349,9 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         EXPECT_EQ(direct._max_key, 1000000000U);
     }
 
-    // All-NULL column: empty bounds, range 0, no direct mapping, non-dense estimate.
+    // All-NULL column: ordinary equality excludes observed NULL keys from entry/search
+    // budgets (charging only bucket scratch plus any pending EOS rows), while null-safe
+    // equality (<=>) still reserves full non-dense group/entry/search storage.
     {
         auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN,
                                                   {TPrimitiveType::INT}, {true}, {true});
@@ -356,22 +359,36 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         auto key_type = make_nullable(std::make_shared<DataTypeInt32>());
         sink->_build_expr_ctxs.push_back(
                 std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, key_type, "k")));
+        sink->_is_null_safe_eq_join = {false};
         sink->_asof_build_side_expr = std::make_shared<VExprContext>(
                 VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
 
         constexpr size_t rows = 1U << 18;
+        constexpr size_t pending = 4096;
         auto col = ColumnHelper::create_nullable_column<DataTypeInt32>(
                 std::vector<int32_t>(rows, 10), std::vector<uint8_t>(rows, 1));
         MutableBlock block(Block {{col, key_type, "k"}});
+
+        // Recovered partition (no pending rows): only per-row bucket scratch is reserved.
+        EXPECT_EQ(sink->get_asof_reserve_mem_size(block, rows), rows * sizeof(uint32_t));
+
+        // EOS build with pending final batch: bucket scratch for all rows, entries for pending.
         PrimaryKeyBoundsVariant bounds;
-        const size_t reserved =
-                sink->get_asof_reserve_mem_size(block, rows, std::array {0}, &bounds);
+        const size_t eos_reserved =
+                sink->get_asof_reserve_mem_size(block, rows + pending, std::array {0}, &bounds);
         ASSERT_TRUE(std::holds_alternative<PrimaryKeyBounds<UInt32>>(bounds));
         const auto& b = std::get<PrimaryKeyBounds<UInt32>>(bounds);
         EXPECT_EQ(b.capped_range(), 0U);
+        EXPECT_EQ(b.non_null_rows, 0U);
         EXPECT_TRUE(b.empty());
         EXPECT_FALSE(b.allow_direct_mapping());
-        EXPECT_EQ(reserved, estimate_asof_index_bytes<uint64_t>(rows, 1, false));
+        EXPECT_EQ(eos_reserved,
+                  estimate_asof_index_bytes<uint64_t>(pending, pending, false, rows + pending));
+
+        // Null-safe equal (<=>): observed NULL rows enter the NULL group and keep full budget.
+        sink->_is_null_safe_eq_join = {true};
+        EXPECT_EQ(sink->get_asof_reserve_mem_size(block, rows, std::array {0}, &bounds),
+                  estimate_asof_index_bytes<uint64_t>(rows, 1, false, rows));
     }
 
     // Full-width signed BIGINT ({-1, 0}) caps span without overflow; compact negative
@@ -380,36 +397,38 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         auto key_type = std::make_shared<DataTypeInt64>();
         auto wide_col = ColumnHelper::create_column<DataTypeInt64>({0, -1, 0});
         PrimaryKeyBoundsVariant wide_bounds;
-        const auto wide_range =
+        const auto wide_stats =
                 update_primary_key_bounds_for_type(key_type, *wide_col, 1, wide_bounds);
-        ASSERT_TRUE(wide_range.has_value());
-        EXPECT_EQ(*wide_range, static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1);
+        ASSERT_TRUE(wide_stats.has_value());
+        EXPECT_EQ(wide_stats->range, static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1);
+        EXPECT_EQ(wide_stats->non_null_rows, 2U);
         EXPECT_FALSE(std::get<PrimaryKeyBounds<UInt64>>(wide_bounds).allow_direct_mapping());
 
         auto neg_col = ColumnHelper::create_column<DataTypeInt64>({0, -5, -1});
         PrimaryKeyBoundsVariant neg_bounds;
-        const auto neg_range =
+        const auto neg_stats =
                 update_primary_key_bounds_for_type(key_type, *neg_col, 1, neg_bounds);
-        ASSERT_TRUE(neg_range.has_value());
-        EXPECT_EQ(*neg_range, 5U);
+        ASSERT_TRUE(neg_stats.has_value());
+        EXPECT_EQ(neg_stats->range, 5U);
+        EXPECT_EQ(neg_stats->non_null_rows, 2U);
         EXPECT_TRUE(std::get<PrimaryKeyBounds<UInt64>>(neg_bounds).allow_direct_mapping());
     }
 
     // Narrow (UInt8/UInt16) and 128-bit widths avoid truncation in capped_range/allow_direct_mapping.
     {
-        PrimaryKeyBounds<UInt8> b8 {0, 255, 3};
+        PrimaryKeyBounds<UInt8> b8 {0, 255, 3, 2};
         EXPECT_EQ(b8.capped_range(), 256U);
         EXPECT_TRUE(b8.allow_direct_mapping());
 
-        PrimaryKeyBounds<UInt16> b16 {0, 65535, 3};
+        PrimaryKeyBounds<UInt16> b16 {0, 65535, 3, 2};
         EXPECT_EQ(b16.capped_range(), 65536U);
         EXPECT_TRUE(b16.allow_direct_mapping());
 
-        PrimaryKeyBounds<UInt128> b128_compact {UInt128(100), UInt128(110), 3};
+        PrimaryKeyBounds<UInt128> b128_compact {UInt128(100), UInt128(110), 3, 2};
         EXPECT_EQ(b128_compact.capped_range(), 11U);
         EXPECT_TRUE(b128_compact.allow_direct_mapping());
 
-        PrimaryKeyBounds<UInt128> b128_wide {UInt128(0), std::numeric_limits<UInt128>::max(), 3};
+        PrimaryKeyBounds<UInt128> b128_wide {UInt128(0), std::numeric_limits<UInt128>::max(), 3, 2};
         EXPECT_EQ(b128_wide.capped_range(),
                   static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1);
         EXPECT_FALSE(b128_wide.allow_direct_mapping());
@@ -421,9 +440,10 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         auto non_null_const =
                 ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({42}), 100);
         PrimaryKeyBoundsVariant bounds;
-        const auto range = update_primary_key_bounds_for_type(key_type, *non_null_const, 0, bounds);
-        ASSERT_TRUE(range.has_value());
-        EXPECT_EQ(*range, 1U);
+        const auto stats = update_primary_key_bounds_for_type(key_type, *non_null_const, 0, bounds);
+        ASSERT_TRUE(stats.has_value());
+        EXPECT_EQ(stats->range, 1U);
+        EXPECT_EQ(stats->non_null_rows, 100U);
         EXPECT_EQ(std::get<PrimaryKeyBounds<UInt32>>(bounds).min_key, 42U);
         EXPECT_EQ(std::get<PrimaryKeyBounds<UInt32>>(bounds).max_key, 42U);
 
@@ -431,10 +451,11 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         auto null_const = ColumnConst::create(
                 ColumnHelper::create_nullable_column<DataTypeInt32>({7}, {1}), 100);
         PrimaryKeyBoundsVariant null_bounds;
-        const auto null_range =
+        const auto null_stats =
                 update_primary_key_bounds_for_type(nullable_type, *null_const, 0, null_bounds);
-        ASSERT_TRUE(null_range.has_value());
-        EXPECT_EQ(*null_range, 0U);
+        ASSERT_TRUE(null_stats.has_value());
+        EXPECT_EQ(null_stats->range, 0U);
+        EXPECT_EQ(null_stats->non_null_rows, 0U);
         EXPECT_TRUE(std::get<PrimaryKeyBounds<UInt32>>(null_bounds).empty());
     }
 }

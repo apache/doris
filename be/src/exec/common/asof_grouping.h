@@ -37,11 +37,19 @@ inline bool use_dense_asof_grouping(size_t rows, size_t bucket_size) {
 
 // Reserve before insertion, when neither the number of distinct keys nor their
 // distribution is known. The retained size after finalize misses both peaks.
+// `bucket_rows` sizes the per-row bucket scratch when known NULL equality rows
+// are skipped before entering groups (`rows` counts only eligible build rows).
 template <typename IntType>
-size_t estimate_asof_index_bytes(size_t rows, size_t max_groups, bool dense) {
+size_t estimate_asof_index_bytes(size_t rows, size_t max_groups, bool dense,
+                                 size_t bucket_rows = 0) {
     using Group = AsofIndexGroup<IntType>;
-    if (rows == 0) {
+    bucket_rows = std::max(bucket_rows, rows);
+    if (bucket_rows == 0) {
         return 0;
+    }
+    const size_t buckets = bucket_rows * sizeof(uint32_t);
+    if (rows == 0 || max_groups == 0) {
+        return buckets;
     }
     // A hashed group also has a representative row and a link to the next group.
     // Allow for vector doubling and the old group array during reallocation.
@@ -55,7 +63,7 @@ size_t estimate_asof_index_bytes(size_t rows, size_t max_groups, bool dense) {
     // while allocating the time and row ID arrays (28 bytes/row for one dense
     // DATETIMEV2 group). The bucket numbers are released before that phase.
     const size_t growth = std::max(dense ? 0 : entries, slots / 2 * sizeof(Group));
-    const size_t grouping = rows * sizeof(uint32_t) + growth;
+    const size_t grouping = buckets + growth;
     return groups + (dense ? entries : 2 * entries) + std::max(grouping, search);
 }
 

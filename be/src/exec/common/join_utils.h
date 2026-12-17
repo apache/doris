@@ -219,6 +219,8 @@ struct PrimaryKeyBounds {
     // build block with a mock row, 0 for a recovered spill block); later calls
     // extend only [scanned_rows, num_rows).
     size_t scanned_rows = 0;
+    // Number of non-NULL keys observed in [first_row, scanned_rows).
+    size_t non_null_rows = 0;
 
     bool empty() const { return max_key < min_key; }
 
@@ -286,6 +288,7 @@ void update_primary_key_bounds(const IColumn& column, size_t first_row, const ui
             std::memcpy(&value, elem.data, sizeof(FieldType));
             bounds.min_key = std::min(bounds.min_key, value);
             bounds.max_key = std::max(bounds.max_key, value);
+            bounds.non_null_rows += num_rows - start;
         }
         bounds.scanned_rows = num_rows;
         return;
@@ -307,11 +310,13 @@ void update_primary_key_bounds(const IColumn& column, size_t first_row, const ui
     const auto* input_keys = reinterpret_cast<const FieldType*>(raw.data);
     FieldType min_key = bounds.min_key;
     FieldType max_key = bounds.max_key;
+    size_t non_null = 0;
     if (null_map != nullptr) {
         for (size_t i = start; i < num_rows; ++i) {
             if (null_map[i]) {
                 continue;
             }
+            ++non_null;
             min_key = std::min(min_key, input_keys[i]);
             max_key = std::max(max_key, input_keys[i]);
         }
@@ -320,15 +325,22 @@ void update_primary_key_bounds(const IColumn& column, size_t first_row, const ui
             min_key = std::min(min_key, input_keys[i]);
             max_key = std::max(max_key, input_keys[i]);
         }
+        non_null = num_rows - start;
     }
     bounds.min_key = min_key;
     bounds.max_key = max_key;
+    bounds.non_null_rows += non_null;
     bounds.scanned_rows = num_rows;
 }
 
+struct PrimaryKeyRangeStats {
+    size_t range = 0;
+    size_t non_null_rows = 0;
+};
+
 // Dispatch a single build key type matching get_hash_key_type() for direct-mapping
 // candidates (1/2/4/8/16-byte fixed-width keys). Returns std::nullopt otherwise.
-inline std::optional<size_t> update_primary_key_bounds_for_type(
+inline std::optional<PrimaryKeyRangeStats> update_primary_key_bounds_for_type(
         const DataTypePtr& data_type, const IColumn& column, size_t first_row,
         PrimaryKeyBoundsVariant& cached_bounds) {
     auto t = remove_nullable(data_type);
@@ -336,13 +348,13 @@ inline std::optional<size_t> update_primary_key_bounds_for_type(
         !t->have_maximum_size_of_value()) {
         return std::nullopt;
     }
-    auto scan = [&]<typename FieldType>() -> size_t {
+    auto scan = [&]<typename FieldType>() -> PrimaryKeyRangeStats {
         auto* bounds = std::get_if<PrimaryKeyBounds<FieldType>>(&cached_bounds);
         if (bounds == nullptr) {
             bounds = &cached_bounds.emplace<PrimaryKeyBounds<FieldType>>();
         }
         update_primary_key_bounds(column, first_row, nullptr, *bounds);
-        return bounds->capped_range();
+        return {bounds->capped_range(), bounds->non_null_rows};
     };
     switch (t->get_size_of_value_in_memory()) {
     case sizeof(UInt8):
