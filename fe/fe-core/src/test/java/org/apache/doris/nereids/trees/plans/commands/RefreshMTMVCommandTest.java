@@ -995,6 +995,19 @@ public class RefreshMTMVCommandTest {
         mvProps.put(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS, "");
         Assertions.assertSame(MTMVRefreshHints.EMPTY, mtmv.getRefreshHints());
         Assertions.assertTrue(mtmv.getRefreshHints().isEmpty());
+        Assertions.assertNull(Deencapsulation.getField(mtmv, "cachedRefreshHints"));
+
+        // Explicit manual override shadows a stored value before VariableMgr.setVar runs.
+        MTMV mvWithInvalidStored = Mockito.mock(MTMV.class);
+        Mockito.when(mvWithInvalidStored.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mvWithInvalidStored.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mvWithInvalidStored.getRefreshHints()).thenReturn(
+                MTMVRefreshHints.parse("SET_VAR(query_timeout='not_a_number', parallel_pipeline_task_num=2)"));
+        ConnectContext shadowedCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                mvWithInvalidStored, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                ImmutableMap.of("QUERY_TIMEOUT", "123"));
+        Assertions.assertEquals(123, shadowedCtx.getSessionVariable().getQueryTimeoutS());
+        Assertions.assertEquals(2, shadowedCtx.getSessionVariable().parallelPipelineTaskNum);
     }
 
     private static class TestRefreshMTMVCommand extends RefreshMTMVCommand {

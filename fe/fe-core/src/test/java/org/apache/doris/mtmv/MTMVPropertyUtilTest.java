@@ -284,6 +284,7 @@ class MTMVPropertyUtilTest {
                 "/*+ SET_VAR(exec_mem_limit=100) */ SET_VAR(query_timeout=600)",
                 "SET_VAR(query_timeout=600) */",
                 "SET_VAR(query_timeout=600) */ extra",
+                "SET_VAR(query_timeout=600) */ /* unclosed",
                 "SET_VAR(query_timeout=600) @@@",
                 "LEADING(t1 t2)",
                 "USE_MV(mv1)",

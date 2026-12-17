@@ -741,6 +741,7 @@ public class MTMV extends OlapTable {
             readMvUnlock();
         }
         if (StringUtils.isEmpty(rawHints)) {
+            cachedRefreshHints = null;
             return MTMVRefreshHints.EMPTY;
         }
         MTMVRefreshHints cached = cachedRefreshHints;

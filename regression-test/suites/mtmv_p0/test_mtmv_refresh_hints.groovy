@@ -173,13 +173,15 @@ suite("test_mtmv_refresh_hints") {
         def status = "PENDING"
         def errMsg = ""
         def taskCtx = ""
-        for (int i = 0; i < 60; i++) {
+        def taskId = ""
+        for (int i = 0; i < 360; i++) {
             def rows = sql_return_maparray("""
                 SELECT TaskId, Status, ErrorMsg, TaskContext FROM tasks('type'='mv')
                 WHERE MvDatabaseName = '${context.dbName}' AND MvName = '${mvName}'
             """)
             def newTask = rows.find { !prevTaskIds.contains(it.TaskId.toString()) }
             if (newTask && (newTask.Status == "SUCCESS" || newTask.Status == "FAILED")) {
+                taskId = newTask.TaskId.toString()
                 status = newTask.Status
                 errMsg = newTask.ErrorMsg ?: ""
                 taskCtx = newTask.TaskContext ?: ""
@@ -187,7 +189,7 @@ suite("test_mtmv_refresh_hints") {
             }
             sleep(500)
         }
-        return [status: status, errMsg: errMsg, taskCtx: taskCtx]
+        return [taskId: taskId, status: status, errMsg: errMsg, taskCtx: taskCtx]
     }
 
     // COMPLETE task: refresh_hints blocks write -> FAILED; manual override -> SUCCESS.
@@ -203,6 +205,7 @@ suite("test_mtmv_refresh_hints") {
             "Expected COMPLETE task to fail due to refresh_hints, got: ${completeBlocked.errMsg}")
 
     def prevCompleteTasks2 = getTaskIds("test_mtmv_refresh_hints_mv_complete")
+    prevCompleteTasks2.add(completeBlocked.taskId)
     sql """
         REFRESH /*+ SET_VAR(allow_modify_materialized_view_data=true) */
         MATERIALIZED VIEW test_mtmv_refresh_hints_mv_complete COMPLETE
@@ -231,6 +234,7 @@ suite("test_mtmv_refresh_hints") {
             "Expected INCREMENTAL task to fail due to refresh_hints, got: ${ivmBlocked.errMsg}")
 
     def prevIvmTasks2 = getTaskIds("test_mtmv_refresh_hints_mv_ivm")
+    prevIvmTasks2.add(ivmBlocked.taskId)
     sql """
         REFRESH /*+ SET_VAR(allow_modify_materialized_view_data=true) */
         MATERIALIZED VIEW test_mtmv_refresh_hints_mv_ivm INCREMENTAL

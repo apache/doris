@@ -180,10 +180,10 @@ public class MTMVPlanUtil {
         ConnectContext ctx = createMTMVContext(mtmv, disableRules);
         try {
             MTMVRefreshHints mvRefreshHints = mtmv.getRefreshHints();
-            if (mvRefreshHints != null) {
-                applyRefreshSessionVariables(ctx, null, mvRefreshHints.getSessionVariables());
-            }
-            applyRefreshSessionVariables(ctx, null, refreshSessionVariables);
+            Map<String, String> effectiveSessionVariables = mergeRefreshSessionVariables(
+                    mvRefreshHints != null ? mvRefreshHints.getSessionVariables() : null,
+                    refreshSessionVariables);
+            applyRefreshSessionVariables(ctx, null, effectiveSessionVariables);
             ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
             ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
             ctx.addOverriddenSessionVars(ImmutableSet.of(
@@ -198,6 +198,42 @@ public class MTMVPlanUtil {
             }
             throw e;
         }
+    }
+
+    /**
+     * Merge MV-level {@code refresh_hints} and explicit {@code REFRESH} session variables by
+     * canonical name so an explicit override shadows the stored value before setters run, while
+     * preserving relative order for distinct or coupled settings.
+     */
+    @Nullable
+    private static Map<String, String> mergeRefreshSessionVariables(
+            @Nullable Map<String, String> mvRefreshHints,
+            @Nullable Map<String, String> explicitRefreshSessionVariables) {
+        if (mvRefreshHints == null || mvRefreshHints.isEmpty()) {
+            return explicitRefreshSessionVariables;
+        }
+        if (explicitRefreshSessionVariables == null || explicitRefreshSessionVariables.isEmpty()) {
+            return mvRefreshHints;
+        }
+        Map<String, String> merged = Maps.newLinkedHashMap();
+        Map<String, String> keyByCanonical = Maps.newHashMap();
+        for (Map.Entry<String, String> entry : mvRefreshHints.entrySet()) {
+            String canonical = VariableMgr.getCanonicalVarName(entry.getKey()).toLowerCase(Locale.ROOT);
+            String prevKey = keyByCanonical.put(canonical, entry.getKey());
+            if (prevKey != null) {
+                merged.remove(prevKey);
+            }
+            merged.put(entry.getKey(), entry.getValue());
+        }
+        for (Map.Entry<String, String> entry : explicitRefreshSessionVariables.entrySet()) {
+            String canonical = VariableMgr.getCanonicalVarName(entry.getKey()).toLowerCase(Locale.ROOT);
+            String prevKey = keyByCanonical.put(canonical, entry.getKey());
+            if (prevKey != null) {
+                merged.remove(prevKey);
+            }
+            merged.put(entry.getKey(), entry.getValue());
+        }
+        return merged;
     }
 
     /**
