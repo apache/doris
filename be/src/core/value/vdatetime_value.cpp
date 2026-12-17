@@ -86,11 +86,17 @@ bool VecDateTimeValue::check_date(uint32_t year, uint32_t month, uint32_t day) {
 }
 
 void VecDateTimeValue::set_type(TimeType type) {
-    _type = type;
-    if (type == TIME_DATE) {
-        _hour = 0;
-        _minute = 0;
-        _second = 0;
+    // Only TIME can carry a negative sign.
+    switch (type) {
+    case TIME_DATE:
+        cast_to_date();
+        break;
+    case TIME_DATETIME:
+        to_datetime();
+        break;
+    case TIME_TIME:
+        _type = TIME_TIME;
+        break;
     }
 }
 
@@ -234,15 +240,9 @@ bool VecDateTimeValue::get_date_from_daynr(uint64_t daynr) {
 }
 
 bool VecDateTimeValue::from_date_daynr(uint64_t daynr) {
-    _neg = false;
-    if (!get_date_from_daynr(daynr)) {
-        return false;
-    }
-    _hour = 0;
-    _minute = 0;
-    _second = 0;
-    _type = TIME_DATE;
-    return true;
+    // get_date_from_daynr preserves the time, but FROM_DAYS writes into a fresh column slot.
+    cast_to_date();
+    return get_date_from_daynr(daynr);
 }
 
 /// @return: tail

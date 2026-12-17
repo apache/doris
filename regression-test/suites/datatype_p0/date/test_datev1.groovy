@@ -17,6 +17,21 @@
 // under the License.
 
 suite("test_datev1") {
+    qt_datev1_time_fields """
+        SELECT number, CAST(s AS DATEV1), CAST(CAST(s AS DATETIMEV1) AS STRING),
+               CAST(CAST(s AS DATEV1) AS DATETIMEV1)
+        FROM (
+            SELECT number, CASE number
+                WHEN 0 THEN '2024-02-29 12:34:56'
+                WHEN 1 THEN '2024-02-29'
+                WHEN 2 THEN '2024-02-29 12'
+                ELSE '2024-02-29 23:59:59.9999999'
+            END AS s
+            FROM numbers("number" = "4")
+        ) t
+        ORDER BY number
+    """
+
     def tbName = "test_datev1_exprs"
     sql "DROP TABLE IF EXISTS ${tbName}"
     sql """

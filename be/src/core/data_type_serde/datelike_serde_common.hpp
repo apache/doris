@@ -74,6 +74,10 @@ inline DatelikeFastParseResult try_parse_fixed_canonical_datelike_prefix(const c
     const uint32_t year = parse_fixed_four_digit_ascii(ptr);
     const uint32_t month = parse_fixed_two_digit_ascii(ptr + 5);
     const uint32_t day = parse_fixed_two_digit_ascii(ptr + 8);
+    // A V1 result slot may still contain a sign or clock fields from a previous row.
+    if constexpr (std::is_same_v<T, VecDateTimeValue>) {
+        res.reset_time_part();
+    }
     if (!try_convert_set_zero_date(res, year, month, day)) {
         if (!res.template set_time_unit<TimeUnit::YEAR>(year) ||
             !res.template set_time_unit<TimeUnit::MONTH>(month) ||

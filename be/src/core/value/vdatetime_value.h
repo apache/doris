@@ -498,6 +498,7 @@ public:
     uint8_t microsecond() const { return 0; }
 
     void reset_time_part() {
+        _neg = 0;
         _hour = 0;
         _minute = 0;
         _second = 0;
@@ -510,13 +511,14 @@ public:
     }
 
     void cast_to_date() {
-        _hour = 0;
-        _minute = 0;
-        _second = 0;
+        reset_time_part();
         _type = TIME_DATE;
     }
 
-    void to_datetime() { _type = TIME_DATETIME; }
+    void to_datetime() {
+        _neg = 0;
+        _type = TIME_DATETIME;
+    }
 
     // Add interval
     template <TimeUnit unit, bool need_check = true>
