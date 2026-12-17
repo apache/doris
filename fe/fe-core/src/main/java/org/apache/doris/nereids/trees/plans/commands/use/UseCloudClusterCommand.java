@@ -32,7 +32,6 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.NoForward;
-import org.apache.doris.nereids.trees.plans.commands.SessionSetting;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
@@ -42,7 +41,7 @@ import com.google.common.base.Strings;
 /**
  * Representation of a use cluster statement.
  */
-public class UseCloudClusterCommand extends Command implements NoForward, SessionSetting {
+public class UseCloudClusterCommand extends Command implements NoForward {
     private String cluster;
     private String database;
     private String catalogName;

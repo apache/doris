@@ -24,7 +24,6 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TMasterOpRequest;
-import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import org.junit.jupiter.api.AfterEach;
@@ -67,18 +66,6 @@ public class FEOpExecutorFlightForwardTest {
             Assertions.assertFalse(request.isSetClientDeprecatedEOF());
             Assertions.assertEquals("select 1", request.getSql());
         }
-    }
-
-    @Test
-    public void testForwardedCountDistinguishesMissingFromZero() {
-        FEOpExecutor executor = new TestFEOpExecutor(ConnectContext.forFlight("test-peer-identity"));
-        executor.result = new TMasterOpResult();
-        Assertions.assertEquals(QueryState.UNKNOWN_AFFECTED_ROWS, executor.getAffectedRows());
-
-        executor.result.setAffectedRows(0);
-        Assertions.assertEquals(0L, executor.getAffectedRows());
-        executor.result.setAffectedRows(1L << 33);
-        Assertions.assertEquals(1L << 33, executor.getAffectedRows());
     }
 
     @Test

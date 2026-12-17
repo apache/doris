@@ -52,7 +52,6 @@ class TestAction implements SuiteAction {
     private long time
     private long rowNum = -1
     private String exception
-    private Closure<List<List<Object>>> sqlExecutor
     private Closure check
     SuiteContext context
 
@@ -180,11 +179,7 @@ class TestAction implements SuiteAction {
         long startTime = System.currentTimeMillis()
         try {
             log.info("Execute ${isOrder ? "order_" : ""}sql:\n${sql}".toString())
-            if (sqlExecutor != null) {
-                result = sqlExecutor.call(sql)
-            } else {
-                (result, meta) = JdbcUtils.executeToList(conn, sql)
-            }
+            (result, meta) = JdbcUtils.executeToList(conn, sql)
             if (isOrder) {
                 result = DataUtils.sortByToString(result)
             }
@@ -198,12 +193,6 @@ class TestAction implements SuiteAction {
 
     void sql(String sql, boolean setRandomParallel = true) {
         this.sql = sql
-    }
-
-    // Run a specific JDBC method on the suite's connection inside the usual exception checks.
-    void sql(String sql, Closure<List<List<Object>>> executor) {
-        this.sql = sql
-        this.sqlExecutor = executor
     }
 
     void sql(Closure<String> sqlSupplier) {

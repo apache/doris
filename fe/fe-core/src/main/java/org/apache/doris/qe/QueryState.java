@@ -25,8 +25,6 @@ import org.apache.doris.mysql.MysqlPacket;
 
 // query state used to record state of query, maybe query status is better
 public class QueryState {
-    public static final long UNKNOWN_AFFECTED_ROWS = -1;
-
     // Reused by arrow flight protocol
     public enum MysqlStateType {
         NOOP,   // send nothing to remote
@@ -144,11 +142,6 @@ public class QueryState {
     }
 
     public long getAffectedRows() {
-        // MySQL OK packets encode an unsigned count and historically report zero for predicate deletes.
-        return affectedRows == UNKNOWN_AFFECTED_ROWS ? 0 : affectedRows;
-    }
-
-    public long getAffectedRowsOrUnknown() {
         return affectedRows;
     }
 

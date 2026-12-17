@@ -142,8 +142,7 @@ public class DeleteHandler implements Writable {
             }
             deleteJob.await();
             String commitMsg = deleteJob.commit();
-            // The storage engine commits a delete predicate without counting matching rows.
-            execState.setOk(QueryState.UNKNOWN_AFFECTED_ROWS, 0, commitMsg);
+            execState.setOk(0, 0, commitMsg);
         } catch (Exception ex) {
             if (deleteJob != null) {
                 deleteJob.cancel(ex.getMessage());

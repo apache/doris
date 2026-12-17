@@ -82,7 +82,7 @@ under the License.
         <jackson.version>2.13.5</jackson.version>
         <!-- Aligned with fe (fe/pom.xml). Arrow 18+ requires jdk17; the regression
              framework now targets jdk17, so this matches fe-core. -->
-        <arrow.version>20.0.0</arrow.version>
+        <arrow.version>19.0.0</arrow.version>
     </properties>
     <profiles>
         <profile>

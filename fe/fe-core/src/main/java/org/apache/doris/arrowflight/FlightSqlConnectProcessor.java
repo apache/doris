@@ -28,31 +28,19 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
-import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.commands.AnalyzeCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
-import org.apache.doris.nereids.trees.plans.commands.CopyIntoCommand;
-import org.apache.doris.nereids.trees.plans.commands.ExecuteActionCommand;
-import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
-import org.apache.doris.nereids.trees.plans.commands.SessionSetting;
-import org.apache.doris.nereids.trees.plans.commands.ShowCommand;
-import org.apache.doris.nereids.trees.plans.commands.WarmUpClusterCommand;
-import org.apache.doris.nereids.trees.plans.commands.insert.WarmupSelectCommand;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectProcessor;
-import org.apache.doris.qe.ResultSetMetaData;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
-import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 
-import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -77,13 +65,8 @@ import java.util.concurrent.TimeoutException;
  */
 public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(FlightSqlConnectProcessor.class);
-
-    static final String UPDATE_RESULT_ERROR = "Statement updates cannot return a result set";
-
     private Schema arrowSchema;
     private FlightSqlQuerySchema.ExecutionBinding binding;
-    private boolean directUpdate;
-    private boolean rejectedUpdate;
 
     public FlightSqlConnectProcessor(ConnectContext context) {
         super(context);
@@ -130,81 +113,14 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         }
     }
 
-    void handleUpdate(String sql) throws ConnectionException {
-        SessionVariable session = ctx.getSessionVariable();
-        int queryTimeout = session.getQueryTimeoutS();
-        directUpdate = true;
-        try {
-            handleQuery(sql);
-            if (rejectedUpdate) {
-                throw CallStatus.INVALID_ARGUMENT.withDescription(ctx.getState().getErrorMessage())
-                        .toRuntimeException();
-            }
-        } finally {
-            directUpdate = false;
-            rejectedUpdate = false;
-            // Before execution the parser may already have restored max_execution_time and cleared
-            // the hint flag. That restoration also changes an independently set query_timeout.
-            if (executor == null) {
-                if (session.getIsSingleSetVar()) {
-                    VariableMgr.restoreTemporaryAuditHintValues(session);
-                }
-                session.setQueryTimeoutS(queryTimeout);
-            }
-        }
-    }
-
-    // A DoPut has one count. Validate the entire request before running a prefix or committing a write.
-    private static void validateUpdate(List<StatementBase> statements) {
-        for (int i = 0; i < statements.size(); i++) {
-            if (!(statements.get(i) instanceof LogicalPlanAdapter statement)
-                    || !statement.getStatementContext().getPlaceholders().isEmpty()) {
-                throw new IllegalArgumentException("Statement updates require SQL without parameters");
-            }
-            Plan plan = statement.getLogicalPlan();
-            if (i < statements.size() - 1) {
-                if (!isLocalSessionSetting(plan)) {
-                    throw new IllegalArgumentException("Only local session settings may precede a statement update");
-                }
-                continue;
-            }
-            if (mayReturnResultSet(plan)) {
-                throw new IllegalArgumentException(UPDATE_RESULT_ERROR);
-            }
-        }
-    }
-
-    static boolean isLocalSessionSetting(Plan plan) {
-        return plan instanceof SessionSetting setting && !setting.toRedirectStatus().isForwardToMaster();
-    }
-
-    static boolean mayReturnResultSet(Plan plan) {
-        if (!(plan instanceof Command command) || plan instanceof ShowCommand || plan instanceof ExplainCommand) {
-            return true;
-        }
-        // These commands can submit a job or mutate data before returning rows without declaring
-        // their schema. Reject them before the side effect.
-        if (command instanceof CopyIntoCommand || command instanceof ExecuteActionCommand
-                || command instanceof WarmUpClusterCommand || command instanceof WarmupSelectCommand
-                || (command instanceof AnalyzeCommand analyze && analyze.mayReturnJobId())) {
-            return true;
-        }
-        ResultSetMetaData metadata = command.getResultSetMetaData();
-        return metadata != null && metadata.getColumnCount() > 0;
-    }
-
     @Override
     protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
             SessionVariable sessionVariable) throws ConnectionException {
         List<StatementBase> statements = super.parseWithFallback(originStmt, convertedStmt, sessionVariable);
-        if (statements == null || (binding == null && !directUpdate)) {
+        if (binding == null || statements == null) {
             return statements;
         }
         try {
-            if (directUpdate) {
-                validateUpdate(statements);
-                return statements;
-            }
             if (statements.size() != 1 || !(statements.get(0) instanceof LogicalPlanAdapter)
                     || ((LogicalPlanAdapter) statements.get(0)).getLogicalPlan() instanceof Command) {
                 throw new IllegalArgumentException("Parameters require a single query statement");
@@ -213,7 +129,6 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
             binding.bind((LogicalPlanAdapter) statements.get(0));
             return statements;
         } catch (RuntimeException e) {
-            rejectedUpdate = directUpdate;
             for (StatementBase statement : statements) {
                 if (statement instanceof LogicalPlanAdapter) {
                     StatementContext statementContext = ((LogicalPlanAdapter) statement).getStatementContext();

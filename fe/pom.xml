@@ -366,6 +366,8 @@ under the License.
         <!-- 0.56.1 has bug that "SplitMode" in query response may not be set-->
         <maxcompute.version>0.53.2-public</maxcompute.version>
         <arrow.version>20.0.0</arrow.version>
+        <!-- Exercise the upgraded Flight server with the same client as the regression framework. -->
+        <flight-sql-jdbc.version>19.0.0</flight-sql-jdbc.version>
         <!-- ADBC Java 0.24.0 pairs with C/Go 1.12.0. Manage its transitive Arrow dependencies
              below so the connector uses the same Arrow Java version as the FE. -->
         <adbc.version>0.24.0</adbc.version>
@@ -2025,7 +2027,7 @@ under the License.
             <dependency>
                 <groupId>org.apache.arrow</groupId>
                 <artifactId>flight-sql-jdbc-driver</artifactId>
-                <version>${arrow.version}</version>
+                <version>${flight-sql-jdbc.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.arrow</groupId>

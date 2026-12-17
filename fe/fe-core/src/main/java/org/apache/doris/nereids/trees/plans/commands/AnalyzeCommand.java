@@ -102,11 +102,6 @@ public abstract class AnalyzeCommand extends Command implements ForwardWithSync 
         return analyzeProperties.isSync();
     }
 
-    /** Whether this mode can return a job ID result set. */
-    public boolean mayReturnJobId() {
-        return !isSync();
-    }
-
     public int getSamplePercent() {
         return analyzeProperties.getSamplePercent();
     }

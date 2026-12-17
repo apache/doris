@@ -29,10 +29,16 @@ import org.apache.doris.service.FrontendOptions;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
+import io.grpc.BinaryLog;
+import io.grpc.Channel;
+import io.grpc.KnownLength;
+import io.grpc.MethodDescriptor;
 import io.grpc.ServerBuilder;
+import io.grpc.ServerMethodDefinition;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.FlightServer;
 import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.impl.FlightServiceGrpc;
 import org.apache.arrow.memory.AllocationListener;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -41,7 +47,9 @@ import org.apache.arrow.vector.types.pojo.ExtensionTypeRegistry;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -60,18 +68,70 @@ public class DorisFlightSqlService {
 
     private static final int MAX_INBOUND_ARROW_BUFFER_BYTES = 16 * 1024 * 1024;
 
+    private static void checkBufferSize(long size) {
+        if (size > MAX_INBOUND_ARROW_BUFFER_BYTES) {
+            throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Flight input buffer exceeds 16 MiB")
+                    .toRuntimeException();
+        }
+    }
+
     static RootAllocator inboundAllocator() {
         // Flight uses this allocator for inbound IPC buffers. A gRPC message cap would also
         // reject existing GetSchema, GetFlightInfo and Prepare calls with large SQL descriptors.
         return new RootAllocator(new AllocationListener() {
             @Override
             public void onPreAllocation(long size) {
-                if (size > MAX_INBOUND_ARROW_BUFFER_BYTES) {
-                    throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Flight input buffer exceeds 16 MiB")
-                            .toRuntimeException();
-                }
+                checkBufferSize(size);
             }
         }, Long.MAX_VALUE);
+    }
+
+    // Flight registers its own gRPC methods. The BinaryLog hook can wrap their request marshallers
+    // before parsing, whereas a ServerInterceptor receives already decoded messages.
+    static final class UploadBufferLimit extends BinaryLog {
+        @Override
+        public <Req, Resp> ServerMethodDefinition<Req, Resp> wrapMethodDefinition(
+                ServerMethodDefinition<Req, Resp> method) {
+            MethodDescriptor<Req, Resp> descriptor = method.getMethodDescriptor();
+            String name = descriptor.getFullMethodName();
+            if (!name.equals(FlightServiceGrpc.getDoPutMethod().getFullMethodName())
+                    && !name.equals(FlightServiceGrpc.getDoExchangeMethod().getFullMethodName())) {
+                return method;
+            }
+            MethodDescriptor.Marshaller<Req> decoder = new MethodDescriptor.Marshaller<>() {
+                @Override
+                public Req parse(InputStream stream) {
+                    if (stream instanceof KnownLength) {
+                        return descriptor.parseRequest(stream);
+                    }
+                    // For compressed streams Arrow 20 reads each field onto the heap with readNBytes
+                    // before asking the allocator for a buffer. Check the field before that read.
+                    return descriptor.parseRequest(new FilterInputStream(stream) {
+                        @Override
+                        public byte[] readNBytes(int length) throws IOException {
+                            checkBufferSize(length);
+                            return in.readNBytes(length);
+                        }
+                    });
+                }
+
+                @Override
+                public InputStream stream(Req request) {
+                    return descriptor.streamRequest(request);
+                }
+            };
+            return ServerMethodDefinition.create(descriptor.toBuilder().setRequestMarshaller(decoder).build(),
+                    method.getServerCallHandler());
+        }
+
+        @Override
+        public Channel wrapChannel(Channel channel) {
+            return channel;
+        }
+
+        @Override
+        public void close() {
+        }
     }
 
     private final FlightServer flightServer;
@@ -131,7 +191,8 @@ public class DorisFlightSqlService {
                 Location.forGrpcInsecure(FrontendOptions.getLocalHostAddress(), port), flightSessionsManager);
         flightServer = FlightServer.builder(allocator, Location.forGrpcInsecure("0.0.0.0", port), producer)
                 .transportHint(GRPC_BUILDER_CONSUMER, (Consumer<ServerBuilder<?>>) builder ->
-                        builder.addStreamTracerFactory(new FlightRemoteIpServerStreamTracer.Factory()))
+                        builder.addStreamTracerFactory(new FlightRemoteIpServerStreamTracer.Factory())
+                                .setBinaryLog(new UploadBufferLimit()))
                 .headerAuthenticator(new FlightBearerTokenAuthenticator(flightSessionsManager,
                         Env.getCurrentEnv().getAuthenticatorManager())).build();
         LOG.info("Arrow Flight SQL service is created, port: {}, arrow_flight_max_connections: {} (effective: {},"

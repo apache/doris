@@ -267,11 +267,6 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         return returnResultFromLocal;
     }
 
-    /** Local rows and backend results both require a DoGet ticket. */
-    public boolean hasResultSet() {
-        return channel.resultNum() != 0 || !returnResultFromLocal;
-    }
-
     /**
      * The master's response is consumed here as a status and, for a SHOW, a result set (see
      * {@link #carryForwardedOutcome}); it is never replayed to the client as packets, so the
@@ -323,7 +318,8 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         // one on the backends for the client to pull (beforeQuery); one that failed produced none,
         // whatever it registered before failing, and the request stops with the statement's own
         // error.
-        boolean producedResult = ctx.getState().getStateType() != QueryState.MysqlStateType.ERR && hasResultSet();
+        boolean producedResult = ctx.getState().getStateType() != QueryState.MysqlStateType.ERR
+                && (channel.resultNum() == 1 || !returnResultFromLocal);
         if (producedResult && stmtIndex != stmtCount - 1) {
             String errMsg = "Only be one stmt that returns the result and it is at the end. "
                     + "stmts.size(): " + stmtCount;
@@ -364,9 +360,6 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         ShowResultSet resultSet = executor.getShowResultSet();
         if (resultSet != null) {
             executor.sendResultSet(resultSet);
-        } else {
-            // DoPut reports the master's 64-bit count, independent of the session's returned-row statistics.
-            ctx.getState().setOk(executor.getProxyAffectedRows(), 0, null);
         }
     }
 

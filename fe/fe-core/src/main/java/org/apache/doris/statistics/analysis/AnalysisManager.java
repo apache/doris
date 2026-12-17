@@ -197,14 +197,16 @@ public class AnalysisManager implements Writable {
     public void createAnalysisJobs(AnalyzeDatabaseCommand command, boolean proxy) throws AnalysisException {
         DatabaseIf<TableIf> db = command.getDb();
         List<AnalysisInfo> analysisInfos = buildAnalysisInfosForNereidsDB(db, command.getAnalyzeProperties());
-        if (command.mayReturnJobId()) {
+        if (!command.isSync()) {
             sendJobId(analysisInfos, proxy);
         }
     }
 
     // for nereids analyze database/table
     public void createAnalysisJob(AnalyzeTableCommand command, boolean proxy) throws DdlException {
-        if (command.usesAutoAnalyzer()) {
+        // Using auto analyzer if user specifies.
+        if ("true".equalsIgnoreCase(command.getAnalyzeProperties()
+                    .getProperties().get("use.auto.analyzer"))) {
             Env.getCurrentEnv().getStatisticsAutoCollector().processOneJob(command.getTable(),
                     command.getTable()
                             .getColumnIndexPairs(command.getColumnNames()), JobPriority.HIGH);

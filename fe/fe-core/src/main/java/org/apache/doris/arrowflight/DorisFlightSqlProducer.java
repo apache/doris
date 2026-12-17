@@ -98,6 +98,7 @@ import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementUpdate;
 import org.apache.arrow.flight.sql.impl.FlightSql.DoPutUpdateResult;
 import org.apache.arrow.flight.sql.impl.FlightSql.SqlSupportedCaseSensitivity;
 import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
+import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.AutoCloseables;
@@ -645,8 +646,6 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         Preconditions.checkState(!Objects.isNull(metaData));
         final ByteString bytes = Objects.isNull(parameterSchema) ? ByteString.EMPTY
                 : ByteString.copyFrom(serializeMetadata(parameterSchema));
-        // Leave is_update unset. JDBC 20 uses it even for PreparedStatement.executeQuery(), which
-        // must follow the query path to return the advertised StatusResult for a write.
         return ActionCreatePreparedStatementResult.newBuilder()
                 .setDatasetSchema(ByteString.copyFrom(serializeMetadata(metaData))).setParameterSchema(bytes)
                 .setPreparedStatementHandle(handle).build();
@@ -709,71 +708,35 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     @Override
     public Runnable acceptPutStatement(CommandStatementUpdate command, CallContext context, FlightStream flightStream,
             StreamListener<PutResult> ackStream) {
-        // JDBC 20 waits for the update count after sending the descriptor. Reading a batch here deadlocks.
-        return () -> {
-            if (command.hasTransactionId()) {
-                throw CallStatus.UNIMPLEMENTED.withDescription("Flight SQL transactions are not supported")
-                        .toRuntimeException();
-            }
-            if (command.getQuery().isEmpty()) {
-                throw CallStatus.INVALID_ARGUMENT.withDescription("Statement update SQL cannot be empty")
-                        .toRuntimeException();
-            }
-            ConnectContext ctx = flightSessionsManager.getConnectContext(context.peerIdentity());
-            FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
-            long count = adapter.callCommand(ctx, () -> {
-                adapter.beginRequest();
-                return executeUpdate(ctx, command.getQuery());
-            });
-            sendUpdateCount(ackStream, count);
-        };
+        throw CallStatus.UNIMPLEMENTED.withDescription("acceptPutStatement unimplemented").toRuntimeException();
     }
 
     @Override
     public Runnable acceptPutPreparedStatementUpdate(CommandPreparedStatementUpdate command, CallContext context,
             FlightStream flightStream, StreamListener<PutResult> ackStream) {
-        // Arrow JDBC 19 and 20 send the same zero-row upload for a single parameterless update and
-        // for executeBatch() with any number of entries. Even an empty batch would execute a write.
         return () -> {
-            throw CallStatus.UNIMPLEMENTED.withDescription(
-                    "Prepared updates and batches are not supported. Use Statement.executeUpdate(sql).")
-                    .toRuntimeException();
+            try {
+                while (flightStream.next()) {
+                    final VectorSchemaRoot root = flightStream.getRoot();
+                    final int rowCount = root.getRowCount();
+                    // TODO support update
+                    Preconditions.checkState(rowCount == 0);
+
+                    final int recordCount = -1;
+                    final DoPutUpdateResult build = DoPutUpdateResult.newBuilder().setRecordCount(recordCount).build();
+                    try (final ArrowBuf buffer = rootAllocator.buffer(build.getSerializedSize())) {
+                        buffer.writeBytes(build.toByteArray());
+                        ackStream.onNext(PutResult.metadata(buffer));
+                    }
+                }
+                ackStream.onCompleted();
+            } catch (Throwable e) {
+                String errMsg = "acceptPutPreparedStatementUpdate failed, " + e.getMessage() + ", "
+                        + Util.getRootCauseMessage(e);
+                LOG.error(errMsg, e);
+                throw CallStatus.INTERNAL.withDescription(errMsg).withCause(e).toRuntimeException();
+            }
         };
-    }
-
-    private static long executeUpdate(ConnectContext ctx, String sql) {
-        // A DoPut has no subsequent DoGet. Do not cache a synthetic OK row or create a ticket.
-        try (FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(ctx)) {
-            processor.handleUpdate(sql);
-            if (ctx.getState().getStateType() == MysqlStateType.ERR) {
-                throw queryFailure(ctx.getState(), ctx.getState().getErrorMessage(), null);
-            }
-            // Some commands only reveal their result at execution time. DoPut cannot issue a DoGet
-            // ticket, so release both local rows and any backend results before returning an error.
-            FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
-            if (adapter.hasResultSet()) {
-                String message = FlightSqlConnectProcessor.UPDATE_RESULT_ERROR;
-                Status reason = new Status(TStatusCode.CANCELLED, message);
-                FlightSqlQueryCancellation.INSTANCE.cancelFailedRequest(ctx,
-                        ctx.cancelFlightSqlDeferredExecutors(reason), reason);
-                adapter.beginRequest();
-                throw CallStatus.INVALID_ARGUMENT.withDescription(message).toRuntimeException();
-            }
-            return ctx.getState().getAffectedRowsOrUnknown();
-        } catch (FlightRuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw queryFailure(ctx.getState(), "Flight SQL update failed: " + e.getMessage(), e);
-        }
-    }
-
-    private void sendUpdateCount(StreamListener<PutResult> ackStream, long count) {
-        byte[] metadata = DoPutUpdateResult.newBuilder().setRecordCount(count).build().toByteArray();
-        try (PutResult result = PutResult.metadata(rootAllocator.buffer(metadata.length))) {
-            result.getApplicationMetadata().writeBytes(metadata);
-            ackStream.onNext(result);
-        }
-        ackStream.onCompleted();
     }
 
     @Override

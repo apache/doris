@@ -211,15 +211,6 @@ public class AnalyzeTableCommand extends AnalyzeCommand {
         }
     }
 
-    public boolean usesAutoAnalyzer() {
-        return Boolean.parseBoolean(getProperties().get(AnalyzeProperties.PROPERTY_USE_AUTO_ANALYZER));
-    }
-
-    @Override
-    public boolean mayReturnJobId() {
-        return !usesAutoAnalyzer() && super.mayReturnJobId();
-    }
-
     @Override
     public void doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         validate(ctx);
