@@ -115,6 +115,8 @@ public class ESCatalogAction extends RestBaseController {
 
     private String encodeIndexName(String indexName) {
         String error = "table must name a single Elasticsearch index or alias";
+        // Keep selector/REST prefixes unsupported, including aliases created before ES 5.1.
+        // Use a replacement alias without an '_', '+', or '-' prefix on both routes.
         if (Strings.isNullOrEmpty(indexName) || ".".equals(indexName) || "..".equals(indexName)
                 || "_+-".indexOf(indexName.charAt(0)) >= 0) {
             throw new BadRequestException(error);
