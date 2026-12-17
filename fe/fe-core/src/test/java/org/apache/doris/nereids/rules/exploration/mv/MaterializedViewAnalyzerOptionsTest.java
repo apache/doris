@@ -107,6 +107,61 @@ class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
     }
 
     @Test
+    void syncSearchFoldsTheWholeOptionsArgument() throws Exception {
+        validateSync("SEARCH('body:app', IF(TRUE, '{}', body))");
+        validateSync("SEARCH('body:app', CASE WHEN TRUE THEN '{}' ELSE body END)");
+        validateSync("SEARCH('body:app', IF(id = 1, '{}', '{}'))");
+    }
+
+    @Test
+    void syncSearchRejectsRowDependentOptions() {
+        String legacy = "'{\"mode\":\"standard\"}'";
+        for (String options : new String[] {"IF(id = 1, '{}', " + legacy + ")",
+                "CASE WHEN id = 1 THEN '{}' ELSE " + legacy + " END"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> validateSync("SEARCH('body:app', " + options + ")"), options);
+            Assertions.assertTrue(error.getMessage().contains("constant JSON string"), error.getMessage());
+        }
+    }
+
+    @Test
+    void syncSearchChecksEvenUnselectedAnalyzerOptions() {
+        String optIn = "'{\"search_analyzer\":\"standard\"}'";
+        assertSyncAnalyzerRejected("SEARCH('body:app', IF(TRUE, '{}', " + optIn + "))");
+        assertSyncAnalyzerRejected("SEARCH('body:app', CASE WHEN TRUE THEN '{}' ELSE " + optIn + " END)");
+    }
+
+    @Test
+    void syncSearchChecksExpandedAliasBody() throws Exception {
+        createFunction("CREATE ALIAS FUNCTION mv_search_body(STRING) WITH PARAMETER(q) "
+                + "AS SEARCH(q, '{\"search_analyzer\":\"standard\"}')");
+        assertSyncAnalyzerRejected("mv_search_body('body:app')");
+    }
+
+    @Test
+    void syncSearchChecksAliasArgumentsAfterSubstitution() throws Exception {
+        createFunction("CREATE ALIAS FUNCTION mv_search_opts(STRING) WITH PARAMETER(opts) "
+                + "AS SEARCH('body:app', opts)");
+        validateSync("mv_search_opts('{}')");
+        validateSync("mv_search_opts(IF(TRUE, '{}', body))");
+        validateSync("(SELECT id, '{}' AS opts FROM docs) t", "mv_search_opts(opts)");
+        String optIn = "'{\"index_analyzers\":{\"body\":\"standard\"}}'";
+        assertSyncAnalyzerRejected("mv_search_opts(" + optIn + ")");
+        assertSyncAnalyzerRejected("mv_search_opts(IF(TRUE, '{}', " + optIn + "))");
+        assertSyncAnalyzerRejected("(SELECT id, " + optIn + " AS opts FROM docs) t", "mv_search_opts(opts)");
+    }
+
+    private void assertSyncAnalyzerRejected(String predicate) {
+        assertSyncAnalyzerRejected("docs", predicate);
+    }
+
+    private void assertSyncAnalyzerRejected(String source, String predicate) {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> validateSync(source, predicate), predicate);
+        Assertions.assertTrue(error.getMessage().contains(ERROR), error.getMessage());
+    }
+
+    @Test
     void replayPreservesLegacyFilterWithoutBackendConstantFolding() throws Exception {
         String sql = "CREATE MATERIALIZED VIEW sync_mv AS SELECT id AS doc_id FROM docs "
                 + "WHERE SEARCH('body:app', regexp_replace('{XXX}', 'XXX', ''))";

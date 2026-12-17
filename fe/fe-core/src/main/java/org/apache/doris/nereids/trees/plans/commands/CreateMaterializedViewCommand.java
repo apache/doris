@@ -206,7 +206,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
      */
     public void validate(ConnectContext ctx) throws Exception {
         CascadesContext context = analyzeDefinition(ctx);
-        MaterializedViewUtils.checkAnalyzerOptions(ctx.getStatementContext(),
+        MaterializedViewUtils.checkSyncAnalyzerOptions(ctx.getStatementContext(),
                 options -> foldSearchOptions(options, context));
     }
 
@@ -240,14 +240,10 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
         boolean skipFold = session.isDebugSkipFoldConstant();
         try {
             session.setDebugSkipFoldConstant(false);
-            value = FoldConstantRule.evaluate(options, new ExpressionRewriteContext(context));
+            return FoldConstantRule.evaluate(options, new ExpressionRewriteContext(context));
         } finally {
             session.setDebugSkipFoldConstant(skipFold);
         }
-        if (!(value instanceof Literal)) {
-            throw new AnalysisException("SEARCH options must be a constant JSON string");
-        }
-        return value;
     }
 
     private Pair<LogicalPlan, CascadesContext> analyzeLogicalPlan(LogicalPlan unboundPlan,

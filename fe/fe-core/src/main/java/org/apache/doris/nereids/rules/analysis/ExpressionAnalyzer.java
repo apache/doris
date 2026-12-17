@@ -678,7 +678,14 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             if (sqlCacheContext.isPresent()) {
                 sqlCacheContext.get().setCannotProcessExpression(true);
             }
-            // we do type coercion in build function in alias function, so it's ok to return directly.
+            // The alias body was bound without the caller's statement context. Inspect it after substitution.
+            if (context != null && buildResult.first.containsType(Search.class)) {
+                buildResult.first.foreach(node -> {
+                    if (node instanceof Search) {
+                        recordSearchOptions((Search) node, context);
+                    }
+                });
+            }
             return buildResult.first;
         } else {
             BoundFunction boundFunction = (BoundFunction) buildResult.first;
@@ -703,16 +710,23 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private Expression processBoundFunction(BoundFunction function, ExpressionRewriteContext context) {
         Expression bound = TypeCoercionUtils.processBoundFunction(function);
-        // Keep the original option argument before filters are simplified or moved into a subquery comparison.
-        if (context != null && bound instanceof Search && bound.arity() == 2) {
-            Expression options = bound.child(1);
-            if (currentPlan instanceof LogicalFilter && !options.getInputSlots().isEmpty()) {
-                // Resolve projected constants before an empty input can remove the entire filter.
-                options = ExpressionUtils.shuttleExpressionWithLineage(options, currentPlan.child(0));
-            }
-            context.cascadesContext.getStatementContext().getSearchOptionExpressions().add(options);
+        if (context != null && bound instanceof Search) {
+            recordSearchOptions((Search) bound, context);
         }
         return bound;
+    }
+
+    // Keep the original option argument before filters are simplified or moved into a subquery comparison.
+    private void recordSearchOptions(Search search, ExpressionRewriteContext context) {
+        if (search.arity() != 2) {
+            return;
+        }
+        Expression options = search.child(1);
+        if (currentPlan instanceof LogicalFilter && !options.getInputSlots().isEmpty()) {
+            // Resolve projected constants before an empty input can remove the entire filter.
+            options = ExpressionUtils.shuttleExpressionWithLineage(options, currentPlan.child(0));
+        }
+        context.cascadesContext.getStatementContext().getSearchOptionExpressions().add(options);
     }
 
     private void disableSqlCacheForUnsupportedFunction(BoundFunction function) {
