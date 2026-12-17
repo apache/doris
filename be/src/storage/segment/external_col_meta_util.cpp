@@ -21,10 +21,12 @@
 #include <memory>
 #include <vector>
 
+#include "common/exception.h"
 #include "cpp/sync_point.h"
 #include "io/io_common.h"
 #include "storage/olap_common.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
+#include "util/faststring.h"
 
 namespace doris::segment_v2 {
 
@@ -134,7 +136,7 @@ Status ExternalColMetaUtil::read_col_meta(const io::FileReaderSPtr& file_reader,
         pos += static_cast<uint64_t>(footer.column_meta_entries(i).length());
     }
     const auto size = static_cast<uint64_t>(footer.column_meta_entries(col_id).length());
-    std::string buf;
+    faststring buf;
     RETURN_IF_ERROR(read_meta_range(file_reader, p, col_id, pos, size, &buf, stats, source_io_ctx));
     if (!out_meta->ParseFromArray(buf.data(), static_cast<int>(buf.size()))) {
         return Status::Corruption("failed to parse ColumnMetaPB, col_id={}", col_id);
@@ -144,7 +146,7 @@ Status ExternalColMetaUtil::read_col_meta(const io::FileReaderSPtr& file_reader,
 
 Status ExternalColMetaUtil::read_meta_range(const io::FileReaderSPtr& file_reader,
                                             const ExternalMetaPointers& p, uint32_t col_id,
-                                            uint64_t pos, uint64_t size, std::string* buf,
+                                            uint64_t pos, uint64_t size, faststring* buf,
                                             OlapReaderStatistics* stats,
                                             const io::IOContext* source_io_ctx) {
     if (!ExternalColMetaUtil::is_valid_meta_slice(pos, size, p)) {
@@ -156,7 +158,7 @@ Status ExternalColMetaUtil::read_meta_range(const io::FileReaderSPtr& file_reade
     if (size > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         return Status::Corruption("ColumnMetaPB size too large to allocate: {}", size);
     }
-    buf->resize(static_cast<size_t>(size));
+    RETURN_IF_CATCH_EXCEPTION(buf->resize(static_cast<size_t>(size)));
     size_t meta_read = 0;
     io::IOContext io_ctx = create_ext_meta_io_context(source_io_ctx, stats);
     auto read_status =

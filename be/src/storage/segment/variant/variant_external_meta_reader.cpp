@@ -29,6 +29,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "cpp/sync_point.h"
 #include "storage/index/indexed_column_reader.h"
+#include "util/faststring.h"
 #include "util/json/path_in_data.h"
 
 namespace doris::segment_v2 {
@@ -158,7 +159,7 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
 
     // Bound temporary memory without splitting a single oversized protobuf.
     constexpr uint64_t max_batch_bytes = 1 << 20;
-    std::string buf;
+    faststring buf;
     for (uint32_t col_id = first; col_id < end;) {
         uint32_t next = col_id;
         uint64_t bytes = 0;

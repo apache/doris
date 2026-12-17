@@ -89,7 +89,7 @@ public:
     // Read a contiguous range of complete metadata entries starting at col_id.
     static Status read_meta_range(const io::FileReaderSPtr& file_reader,
                                   const ExternalMetaPointers& p, uint32_t col_id, uint64_t pos,
-                                  uint64_t size, std::string* buf, OlapReaderStatistics* stats,
+                                  uint64_t size, faststring* buf, OlapReaderStatistics* stats,
                                   const io::IOContext* source_io_ctx);
 
     // Write external ColumnMetaPB contiguous region + footer pointers + column_meta_entries.
