@@ -62,6 +62,8 @@ suite("test_iceberg_rewrite_read_snapshot", "p0,external,iceberg,external_docker
         SELECT id, part_key, renamed_payload FROM rewrite_read_snapshot ORDER BY part_key, id
     """
 
+    // Exercise the worker path that requires the partition view after file selection.
+    sql "SET enable_iceberg_internal_partition_pruning = true"
     sql """
         ALTER TABLE rewrite_read_snapshot
         EXECUTE rewrite_data_files("rewrite-all" = "true")

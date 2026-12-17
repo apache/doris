@@ -40,7 +40,6 @@ import org.apache.doris.connector.spi.procedure.ProcedureExecutionMode;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.connector.converter.UnboundExpressionToConnectorPredicateConverter;
-import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
@@ -162,9 +161,9 @@ public class ConnectorExecuteAction implements ExecuteAction {
                     .orElseThrow(() -> new AnalysisException("Table not found: " + table.getRemoteDbName()
                             + "." + table.getRemoteName() + " in catalog " + catalog.getName()));
             ConnectContext ctx = ConnectContext.get();
-            if (whereCondition.isPresent() && table instanceof MvccTable) {
+            if (whereCondition.isPresent()) {
                 // WHERE column lookup uses the ambient schema. Seed the same read pin the driver will use.
-                ctx.getStatementContext().loadSnapshots(table, Optional.empty(), Optional.empty());
+                ConnectorRewriteDriver.pinOperationSnapshot(ctx, table);
             }
             ConnectorPredicate loweredWhere = whereCondition.isPresent()
                     ? UnboundExpressionToConnectorPredicateConverter.convert(whereCondition.get(), table)

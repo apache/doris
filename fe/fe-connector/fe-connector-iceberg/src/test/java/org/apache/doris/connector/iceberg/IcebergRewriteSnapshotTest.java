@@ -21,6 +21,8 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergCommitData;
 
@@ -34,6 +36,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
@@ -132,6 +135,38 @@ public class IcebergRewriteSnapshotTest {
     }
 
     @Test
+    public void rewriteUsesTheReadSchemaAfterAnAppendWithANewPartitionSpec() {
+        Fixture fixture = new Fixture(new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "p", Types.IntegerType.get())));
+        Table table = fixture.currentTable();
+        table.updateSchema().renameColumn("p", "payload").commit();
+        table.updateSpec().addField("p", Expressions.ref("id")).commit();
+        IcebergTableHandle groupHandle = new IcebergTableHandle("db", "events")
+                .withSnapshot(fixture.readSnapshot, null, table.schema().schemaId())
+                .withRewriteFileScope(Collections.singleton(ORIGINAL));
+
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(UNRELATED)
+                .withPartitionPath("p=1").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(128L).withRecordCount(1L).build()).commit();
+        fixture.begin(fixture.readSnapshot);
+
+        IcebergScanPlanProvider scans = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), fixture.ops);
+        Assertions.assertAll(
+                () -> {
+                    List<ConnectorScanRange> ranges = scans.planScan(fixture,
+                            ConnectorScanRequest.builder(groupHandle, Collections.emptyList()).build());
+                    Assertions.assertEquals(1, ranges.size());
+                    Assertions.assertEquals(Optional.of(ORIGINAL), ranges.get(0).getPath());
+                },
+                () -> {
+                    fixture.transaction.registerRewriteSourceFiles(Collections.singleton(ORIGINAL));
+                    Assertions.assertEquals(1, fixture.transaction.getFilesToDeleteCount());
+                });
+    }
+
+    @Test
     public void rejectsNewerReadFromAnotherGroup() {
         Fixture fixture = new Fixture();
         fixture.begin(fixture.readSnapshot);
@@ -206,10 +241,13 @@ public class IcebergRewriteSnapshotTest {
         private final long readSnapshot;
 
         private Fixture() {
+            this(new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
+        }
+
+        private Fixture(Schema schema) {
             catalog.initialize("test", Collections.emptyMap());
             catalog.createNamespace(Namespace.of("db"));
-            Table table = catalog.createTable(IDENTIFIER,
-                    new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
+            Table table = catalog.createTable(IDENTIFIER, schema,
                     PartitionSpec.unpartitioned(), Collections.singletonMap("format-version", "2"));
             table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(ORIGINAL)
                     .withFormat(FileFormat.PARQUET).withFileSizeInBytes(1024L).withRecordCount(5L).build()).commit();

@@ -33,6 +33,7 @@ import com.google.common.base.Preconditions;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataTableScan;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
@@ -49,6 +50,7 @@ import org.apache.iceberg.ReplacePartitions;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaAwareDataTableScan;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
@@ -803,6 +805,11 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             context.executeAuthenticated(() -> {
                 TableScan scan = table.newScan();
                 if (startingSnapshotId >= 0) {
+                    if (scan.getClass() == DataTableScan.class) {
+                        // The older read snapshot may predate a schema-only commit. Use the transaction's
+                        // schema, which matched the source when the rewrite sink was bound.
+                        scan = SchemaAwareDataTableScan.newScan(table).project(table.schema());
+                    }
                     scan = scan.useSnapshot(startingSnapshotId);
                 }
                 try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {

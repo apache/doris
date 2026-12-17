@@ -56,6 +56,7 @@ import org.apache.iceberg.BatchScan;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentScanTask;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataTableScan;
 import org.apache.iceberg.DataTask;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DeleteFileIndex;
@@ -1605,6 +1606,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // metadata-only snapshot fix; catalog-specific Table wrappers may provide their own scan behavior.
         TableScan scan = !handle.isSystemTable() && !selectedSchema.sameSchema(table.schema())
                 ? SchemaAwareDataTableScan.newScan(table) : table.newScan();
+        // A rewrite can pair the current schema with a read snapshot created before a schema-only commit.
+        if (handle.getRewriteFileScope() != null && scan.getClass() == DataTableScan.class) {
+            scan = SchemaAwareDataTableScan.newScan(table);
+        }
         // MVCC / time-travel pin: a tag/branch pins by REF (so a later commit to the ref is honored, legacy
         // parity), else by snapshot id (legacy createTableScan: useRef when info.getRef()!=null else useSnapshot).
         if (handle.hasSnapshotPin() && supportsSnapshotSelection(handle)) {

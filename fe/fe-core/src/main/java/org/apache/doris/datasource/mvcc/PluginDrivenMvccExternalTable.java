@@ -150,8 +150,17 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return materializeLatest(Optional.empty());
     }
 
-    private PluginDrivenMvccSnapshot materializeLatest(
-            Optional<ConnectorMvccSnapshot> existingFence) {
+    private PluginDrivenMvccSnapshot materializeLatest(Optional<ConnectorMvccSnapshot> existingFence) {
+        return materializeLatest(existingFence, false);
+    }
+
+    /** Pins the rewrite's snapshot and schema before file selection, without enumerating partitions. */
+    public PluginDrivenMvccSnapshot loadRewriteSnapshot() {
+        return materializeLatest(Optional.empty(), true);
+    }
+
+    private PluginDrivenMvccSnapshot materializeLatest(Optional<ConnectorMvccSnapshot> existingFence,
+            boolean deferForRewrite) {
         makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
@@ -226,6 +235,12 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         }
         List<Column> partitionColumns = pinnedSchema == null
                 ? getPartitionColumns() : pinnedSchema.getPartitionColumns();
+        if (deferForRewrite) {
+            PluginDrivenSchemaCacheValue schema = pinnedSchema;
+            return new PluginDrivenMvccSnapshot(connectorSnapshot, schema,
+                    () -> materializePartitionView(read, metadata, session, pinnedHandle, connectorSnapshot, schema,
+                            partitionColumns), PluginDrivenMvccSnapshot.PartitionViewState.DEFERRED_FOR_REWRITE);
+        }
         return materializePartitionView(read, metadata, session, pinnedHandle, connectorSnapshot,
                 pinnedSchema, partitionColumns);
     }

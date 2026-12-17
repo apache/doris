@@ -34,6 +34,9 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.nereids.StatementContext;
@@ -203,7 +206,7 @@ public class ConnectorRewriteDriver {
         Optional<MvccSnapshot> operationSnapshot;
         ConnectorTableHandle rewriteHandle;
         try {
-            operationSnapshot = pinOperationSnapshot();
+            operationSnapshot = pinOperationSnapshot(ctx, table);
             rewriteHandle = PluginDrivenScanNode.applyMvccSnapshotPin(
                     metadata, session, tableHandle, operationSnapshot);
             groups = procedureOps.planRewrite(session, rewriteHandle, procedureName, properties, whereCondition,
@@ -223,8 +226,13 @@ public class ConnectorRewriteDriver {
         PluginDrivenTransactionManager txnManager =
                 (PluginDrivenTransactionManager) catalog.getTransactionManager();
         ConnectorTransaction connectorTx;
+        Optional<MvccSnapshot> groupSnapshot;
         long txnId;
         try {
+            // In modes that need an eager partition view, load it once after finding files to rewrite and
+            // before any worker enters the planner. Native partition planning remains lazy.
+            groupSnapshot = operationSnapshot.map(pin -> pin instanceof PluginDrivenMvccSnapshot
+                    ? ((PluginDrivenMvccSnapshot) pin).forRewriteGroup() : pin);
             connectorTx = metadata.beginTransaction(session, rewriteHandle);
             txnId = txnManager.begin(connectorTx);
         } catch (DorisConnectorException e) {
@@ -244,7 +252,7 @@ public class ConnectorRewriteDriver {
         try {
             try {
                 // STEP 2: run one INSERT-SELECT per group concurrently, all sharing the transaction.
-                runGroups(groups, txnId, connectorTx, operationSnapshot);
+                runGroups(groups, txnId, connectorTx, groupSnapshot);
 
                 // STEP 3: register the UNION of every group's source data files in a SINGLE call. The connector
                 // re-derives them from the table at the pinned OCC snapshot with ONE planFiles() scan; the former
@@ -315,12 +323,21 @@ public class ConnectorRewriteDriver {
         return sourceFilePaths;
     }
 
-    private Optional<MvccSnapshot> pinOperationSnapshot() {
+    static Optional<MvccSnapshot> pinOperationSnapshot(ConnectContext ctx, ExternalTable table) {
         if (!(table instanceof MvccTable)) {
             return Optional.empty();
         }
         StatementContext statementContext = ctx.getStatementContext();
+        Optional<MvccSnapshot> existing = statementContext.getSnapshot(table, Optional.empty(), Optional.empty());
+        if (existing.isPresent()) {
+            return existing;
+        }
         // File selection and every group's source/sink binding share the operation's read generation.
+        if (table instanceof PluginDrivenMvccExternalTable) {
+            MvccSnapshot snapshot = ((PluginDrivenMvccExternalTable) table).loadRewriteSnapshot();
+            statementContext.setSnapshot(new MvccTableInfo(table), snapshot);
+            return Optional.of(snapshot);
+        }
         statementContext.loadSnapshots(table, Optional.empty(), Optional.empty());
         return statementContext.getSnapshot(table, Optional.empty(), Optional.empty());
     }
