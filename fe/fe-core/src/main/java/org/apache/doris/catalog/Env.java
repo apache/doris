@@ -2708,8 +2708,7 @@ public class Env {
 
     public long loadAuthenticationIntegrations(DataInputStream in, long checksum) throws IOException {
         authenticationIntegrationMgr = AuthenticationIntegrationMgr.read(in);
-        authenticationIntegrationRuntime.rebuildAuthenticationIntegrations(
-                authenticationIntegrationMgr.getAuthenticationIntegrations());
+        authenticationIntegrationRuntime.rebuildAuthenticationIntegrations();
         LOG.info("finished replay authentication integrations from image");
         return checksum;
     }

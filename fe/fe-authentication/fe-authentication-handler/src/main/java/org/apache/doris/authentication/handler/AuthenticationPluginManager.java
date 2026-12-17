@@ -94,7 +94,7 @@ public class AuthenticationPluginManager {
     private final List<String> apiVersionRejections = new CopyOnWriteArrayList<>();
 
     /** Plugin instances by integration name */
-    private final Map<String, AuthenticationPlugin> pluginByIntegration = new ConcurrentHashMap<>();
+    private final Map<String, CachedPlugin> pluginByIntegration = new ConcurrentHashMap<>();
 
     private final DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager;
     private final ClassLoadingPolicy classLoadingPolicy;
@@ -262,17 +262,21 @@ public class AuthenticationPluginManager {
      */
     public AuthenticationPlugin getPlugin(AuthenticationIntegration integration) throws AuthenticationException {
         Objects.requireNonNull(integration, "integration");
-        AuthenticationPlugin existing = pluginByIntegration.get(integration.getName());
-        if (existing != null) {
-            return existing;
+        CachedPlugin existing = pluginByIntegration.get(integration.getName());
+        if (existing != null && existing.matchesConfig(integration)) {
+            return existing.plugin;
         }
         synchronized (pluginByIntegration) {
-            AuthenticationPlugin cached = pluginByIntegration.get(integration.getName());
-            if (cached != null) {
-                return cached;
+            CachedPlugin cached = pluginByIntegration.get(integration.getName());
+            if (cached != null && cached.matchesConfig(integration)) {
+                return cached.plugin;
             }
             AuthenticationPlugin plugin = createAndInit(integration);
-            pluginByIntegration.put(integration.getName(), plugin);
+            CachedPlugin previous = pluginByIntegration.put(
+                    integration.getName(), new CachedPlugin(integration, plugin));
+            if (previous != null && previous.plugin != plugin) {
+                previous.plugin.close();
+            }
             return plugin;
         }
     }
@@ -299,9 +303,10 @@ public class AuthenticationPluginManager {
         Objects.requireNonNull(integration, "integration");
         Objects.requireNonNull(plugin, "plugin");
         synchronized (pluginByIntegration) {
-            AuthenticationPlugin oldPlugin = pluginByIntegration.put(integration.getName(), plugin);
-            if (oldPlugin != null && oldPlugin != plugin) {
-                oldPlugin.close();
+            CachedPlugin oldPlugin = pluginByIntegration.put(
+                    integration.getName(), new CachedPlugin(integration, plugin));
+            if (oldPlugin != null && oldPlugin.plugin != plugin) {
+                oldPlugin.plugin.close();
             }
         }
     }
@@ -325,8 +330,15 @@ public class AuthenticationPluginManager {
      * @throws AuthenticationException if plugin creation fails
      */
     public void reloadPlugin(AuthenticationIntegration integration) throws AuthenticationException {
-        removePlugin(integration.getName());
-        getPlugin(integration);
+        Objects.requireNonNull(integration, "integration");
+        synchronized (pluginByIntegration) {
+            CachedPlugin oldPlugin = pluginByIntegration.remove(integration.getName());
+            if (oldPlugin != null) {
+                oldPlugin.plugin.close();
+            }
+            AuthenticationPlugin plugin = createAndInit(integration);
+            pluginByIntegration.put(integration.getName(), new CachedPlugin(integration, plugin));
+        }
     }
 
     /**
@@ -335,9 +347,11 @@ public class AuthenticationPluginManager {
      * @param integrationName integration name
      */
     public void removePlugin(String integrationName) {
-        AuthenticationPlugin plugin = pluginByIntegration.remove(integrationName);
-        if (plugin != null) {
-            plugin.close();
+        synchronized (pluginByIntegration) {
+            CachedPlugin cached = pluginByIntegration.remove(integrationName);
+            if (cached != null) {
+                cached.plugin.close();
+            }
         }
     }
 
@@ -363,7 +377,27 @@ public class AuthenticationPluginManager {
      * Clear all cached plugins.
      */
     public void clearCache() {
-        pluginByIntegration.values().forEach(AuthenticationPlugin::close);
-        pluginByIntegration.clear();
+        synchronized (pluginByIntegration) {
+            List<CachedPlugin> cachedPlugins = new ArrayList<>(pluginByIntegration.values());
+            pluginByIntegration.clear();
+            cachedPlugins.forEach(cached -> cached.plugin.close());
+        }
+    }
+
+    private static final class CachedPlugin {
+        private final String type;
+        private final Map<String, String> properties;
+        private final AuthenticationPlugin plugin;
+
+        private CachedPlugin(AuthenticationIntegration integration, AuthenticationPlugin plugin) {
+            this.type = integration.getType();
+            this.properties = integration.getProperties();
+            this.plugin = plugin;
+        }
+
+        private boolean matchesConfig(AuthenticationIntegration integration) {
+            return Objects.equals(type, integration.getType())
+                    && Objects.equals(properties, integration.getProperties());
+        }
     }
 }

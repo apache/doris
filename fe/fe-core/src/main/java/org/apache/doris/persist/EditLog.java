@@ -1160,8 +1160,11 @@ public class EditLog {
                 }
                 case OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION: {
                     AuthenticationIntegrationMeta log = (AuthenticationIntegrationMeta) journal.getData();
-                    env.getAuthenticationIntegrationMgr().replayAlterAuthenticationIntegration(log);
-                    env.getAuthenticationIntegrationRuntime().replayUpsertAuthenticationIntegration(log);
+                    AuthenticationIntegrationMeta previous =
+                            env.getAuthenticationIntegrationMgr().replayAlterAuthenticationIntegration(log);
+                    if (previous == null || !previous.hasSameRuntimeConfig(log)) {
+                        env.getAuthenticationIntegrationRuntime().replayUpsertAuthenticationIntegration(log);
+                    }
                     break;
                 }
                 case OperationType.OP_DROP_AUTHENTICATION_INTEGRATION: {

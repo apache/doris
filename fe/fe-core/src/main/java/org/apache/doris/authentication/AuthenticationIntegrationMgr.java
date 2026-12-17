@@ -165,10 +165,10 @@ public class AuthenticationIntegrationMgr implements Writable {
         }
     }
 
-    public void replayAlterAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
+    public AuthenticationIntegrationMeta replayAlterAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
         writeLock();
         try {
-            nameToIntegration.put(meta.getName(), meta);
+            return nameToIntegration.put(meta.getName(), meta);
         } finally {
             writeUnlock();
         }

@@ -43,6 +43,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -256,6 +257,65 @@ public class AuthenticationPluginManagerTest {
         // Then - should be different instance
         Assertions.assertNotNull(newPlugin);
         // Note: may or may not be same instance depending on implementation
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-024: getPlugin recreates and closes cached plugin when config changes")
+    void testGetPluginRecreatesAndClosesWhenConfigChanges() throws AuthenticationException {
+        List<String> initialized = new ArrayList<>();
+        List<String> closed = new ArrayList<>();
+        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("corp_rec")
+                .type("recording-config")
+                .property("endpoint", "v1")
+                .comment("initial")
+                .build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("corp_rec")
+                .type("recording-config")
+                .property("endpoint", "v2")
+                .comment("initial")
+                .build();
+
+        AuthenticationPlugin first = pluginManager.getPlugin(v1);
+        Assertions.assertSame(first, pluginManager.getPlugin(v1));
+
+        AuthenticationPlugin second = pluginManager.getPlugin(v2);
+        Assertions.assertNotSame(first, second);
+        Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
+        Assertions.assertEquals(Arrays.asList("v1", "v2"), initialized);
+        Assertions.assertEquals(Collections.singletonList("v1"), closed);
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-025: getPlugin preserves cached plugin when only comment changes")
+    void testGetPluginPreservesCachedInstanceWhenOnlyCommentChanges() throws AuthenticationException {
+        List<String> initialized = new ArrayList<>();
+        List<String> closed = new ArrayList<>();
+        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
+
+        AuthenticationIntegration initial = AuthenticationIntegration.builder()
+                .name("corp_rec")
+                .type("recording-config")
+                .property("endpoint", "v1")
+                .comment("initial comment")
+                .build();
+        AuthenticationIntegration commentUpdated = AuthenticationIntegration.builder()
+                .name("corp_rec")
+                .type("recording-config")
+                .property("endpoint", "v1")
+                .comment("updated comment")
+                .build();
+
+        AuthenticationPlugin first = pluginManager.getPlugin(initial);
+        AuthenticationPlugin afterComment = pluginManager.getPlugin(commentUpdated);
+
+        Assertions.assertSame(first, afterComment);
+        Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
+        Assertions.assertEquals(Collections.singletonList("v1"), initialized);
+        Assertions.assertTrue(closed.isEmpty());
     }
 
     @Test
@@ -648,6 +708,69 @@ public class AuthenticationPluginManagerTest {
         @Override
         public List<PluginHandle<AuthenticationPluginFactory>> list() {
             return Collections.emptyList();
+        }
+    }
+
+    private static class ConfigurableRecordingPluginFactory implements AuthenticationPluginFactory {
+        private final List<String> initialized;
+        private final List<String> closed;
+
+        private ConfigurableRecordingPluginFactory(List<String> initialized, List<String> closed) {
+            this.initialized = initialized;
+            this.closed = closed;
+        }
+
+        @Override
+        public String name() {
+            return "recording-config";
+        }
+
+        @Override
+        public AuthenticationPlugin create() {
+            return new ConfigurableRecordingPlugin(initialized, closed);
+        }
+    }
+
+    private static class ConfigurableRecordingPlugin implements AuthenticationPlugin {
+        private final List<String> initialized;
+        private final List<String> closed;
+        private String endpoint;
+
+        private ConfigurableRecordingPlugin(List<String> initialized, List<String> closed) {
+            this.initialized = initialized;
+            this.closed = closed;
+        }
+
+        @Override
+        public void initialize(AuthenticationIntegration integration) {
+            endpoint = integration.getProperty("endpoint", "unset");
+            initialized.add(endpoint);
+        }
+
+        @Override
+        public void close() {
+            if (endpoint != null) {
+                closed.add(endpoint);
+            }
+        }
+
+        @Override
+        public String name() {
+            return "recording-config";
+        }
+
+        @Override
+        public boolean supports(AuthenticationRequest request) {
+            return true;
+        }
+
+        @Override
+        public AuthenticationResult authenticate(
+                AuthenticationRequest request, AuthenticationIntegration integration) {
+            return AuthenticationResult.success(BasicPrincipal.builder()
+                    .name(request.getUsername())
+                    .authenticator(endpoint)
+                    .build());
         }
     }
 

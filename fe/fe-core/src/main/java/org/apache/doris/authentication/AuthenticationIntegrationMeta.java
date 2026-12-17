@@ -144,6 +144,15 @@ public class AuthenticationIntegrationMeta extends UserAuditMetadata implements 
                 Objects.requireNonNull(alterUser, "alterUser can not be null"), System.currentTimeMillis());
     }
 
+    /**
+     * Check whether {@code other} has the same runtime type and properties, ignoring comment and audit fields.
+     */
+    public boolean hasSameRuntimeConfig(AuthenticationIntegrationMeta other) {
+        return other != null
+                && Objects.equals(type, other.type)
+                && Objects.equals(properties, other.properties);
+    }
+
     public String getName() {
         return name;
     }
