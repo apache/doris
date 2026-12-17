@@ -36,14 +36,18 @@ import org.apache.doris.datasource.metacache.MetaCacheEntryInvalidation;
 
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.hadoop.hive.common.FileUtils;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
+import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -167,12 +171,9 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
             // The lease pins the exact view after the cache-generation handoff, so reset may
             // retire the entry while remote timeline I/O runs outside every lifecycle monitor.
             authenticator.execute(() -> {
-                lease.syncIfNeeded();
+                lease.get().sync();
                 return null;
             });
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("Interrupted while synchronizing Hudi filesystem view", e);
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -259,11 +260,27 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
     protected HudiFsViewCacheValue createFsView(HudiFsViewCacheKey key) {
         HoodieTableMetaClient tableMetaClient = metaClientEntry.get(key.getNameMapping().getCtlId())
                 .get(HudiMetaClientCacheKey.of(key.getNameMapping()));
+        return new HudiFsViewCacheValue(createIncrementalView(tableMetaClient));
+    }
+
+    @VisibleForTesting
+    static HoodieTableFileSystemView createIncrementalView(HoodieTableMetaClient tableMetaClient) {
+        // Hudi 1.0.2's createInMemoryFileSystemView shortcut disables incremental sync and
+        // clears all loaded partitions on every sync. Let Hudi diff the timeline and fall back
+        // to a full rebuild when it cannot apply the changes incrementally.
+        FileSystemViewStorageConfig viewConfig = FileSystemViewStorageConfig.newBuilder()
+                .withStorageType(FileSystemViewStorageType.MEMORY)
+                .withIncrementalTimelineSync(true)
+                .build();
         HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().build();
         HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(tableMetaClient.getStorageConf());
-        return new HudiFsViewCacheValue(
-                FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig),
-                tableMetaClient);
+        // Preserve the original metadata reader policy. Only the view escapes this factory,
+        // and the existing cache lease owns its lifetime.
+        FileSystemViewManager manager = FileSystemViewManager.createViewManager(ctx, metadataConfig,
+                viewConfig, HoodieCommonConfig.newBuilder().build(),
+                client -> HoodieTableMetadata.create(ctx, client.getStorage(), metadataConfig,
+                        client.getBasePath().toString()));
+        return (HoodieTableFileSystemView) manager.getFileSystemView(tableMetaClient);
     }
 
     private HoodieTableMetaClient createHoodieTableMetaClient(HudiMetaClientCacheKey key) {
