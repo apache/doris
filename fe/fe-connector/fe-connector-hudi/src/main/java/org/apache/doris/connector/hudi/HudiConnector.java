@@ -194,7 +194,7 @@ public class HudiConnector implements Connector {
         this.context = context;
         this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "hudi", this.properties);
         try {
-            this.fsViewCache = new HudiFileSystemViewCache(metaCache, this.properties);
+            this.fsViewCache = new HudiFileSystemViewCache(metaCache, props);
         } catch (RuntimeException | Error e) {
             metaCache.close();
             throw e;
@@ -283,7 +283,7 @@ public class HudiConnector implements Connector {
     }
 
     /**
-     * The same owner invalidates HMS metadata and cached filesystem-view partitions.
+     * The same owner invalidates HMS metadata and cached filesystem views.
      */
     @Override
     public void invalidateTable(String dbName, String tableName) {
@@ -299,7 +299,7 @@ public class HudiConnector implements Connector {
     }
 
     /**
-     * REFRESH CATALOG hook: invalidate HMS metadata and filesystem-view partitions.
+     * REFRESH CATALOG hook: invalidate HMS metadata and filesystem views.
      */
     @Override
     public void invalidateAll() {
@@ -646,18 +646,20 @@ public class HudiConnector implements Connector {
      * (ALTER CATALOG) and when the catalog is dropped, and those are the only two moments at which
      * a scope can be given up - see the note on {@link #FS_SCOPES}.
      *
-     * <p>The scope goes first, the metadata cache second and the HMS client last, so that a throwing
-     * {@code HmsClient.close()} cannot strand a filesystem scope for the life of the FE. None of the
-     * steps depends on another.
+     * <p>Retire cached Hudi views before scheduling filesystem cleanup. Always release the scope
+     * even if a view fails to close.
      */
     @Override
     public void close() throws IOException {
-        releaseFileSystemScope();
-        metaCache.close();
-        HmsClient c = hmsClient;
-        if (c != null) {
-            c.close();
-            hmsClient = null;
+        try {
+            metaCache.close();
+        } finally {
+            releaseFileSystemScope();
+            HmsClient c = hmsClient;
+            if (c != null) {
+                c.close();
+                hmsClient = null;
+            }
         }
     }
 }

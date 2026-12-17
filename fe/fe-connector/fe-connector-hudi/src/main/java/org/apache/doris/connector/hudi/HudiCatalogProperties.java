@@ -17,25 +17,27 @@
 
 package org.apache.doris.connector.hudi;
 
+import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.hms.HmsClientConfig;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
 import org.apache.doris.foundation.property.ParamRules;
 
+import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
+import org.apache.hudi.common.table.view.FileSystemViewStorageType;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Properties;
 
 /**
  * The catalog properties this connector interprets, bound and checked.
  *
- * <p><b>None of these keys belong to hudi.</b> There is no {@code type=hudi} catalog (see
- * {@link HudiConnectorProvider}): this connector is always an embedded sibling of an HMS gateway and
- * receives that gateway catalog's whole property map verbatim, so what it reads are the <i>hive</i>
- * catalog's keys. Cross-plugin keys can only be referenced by copying the literal with a comment
- * pointing at the owner -- the hive plugin's classes are not visible from here -- which is what the
- * constants below do.
+ * <p>Hudi is embedded in the HMS gateway. It receives the gateway's properties verbatim, including
+ * Hudi's native incremental sync setting. Shared Hive keys use the same literals because the Hive
+ * plugin's classes are not visible here.
  *
  * <p>{@link #of(Map)} binds, derives and validates in one step, so an instance that exists has valid
  * properties and every reader downstream uses a getter instead of re-parsing the map. It performs no
@@ -92,9 +94,24 @@ public final class HudiCatalogProperties {
     private boolean useHiveSyncPartition;
 
     private final Map<String, String> raw;
+    private final FileSystemViewStorageConfig viewConfig;
 
     private HudiCatalogProperties(Map<String, String> properties) {
         this.raw = Collections.unmodifiableMap(new LinkedHashMap<>(properties));
+        String key = FileSystemViewStorageConfig.INCREMENTAL_TIMELINE_SYNC_ENABLE.key();
+        String value = properties.get(key);
+        Properties options = new Properties();
+        if (value != null) {
+            CacheSpec.checkBooleanProperty(value, key);
+            options.setProperty(key, value);
+        }
+        // Only pass the sync option. Storage type and view lifetime belong to the connector.
+        viewConfig = FileSystemViewStorageConfig.newBuilder().fromProperties(options)
+                .withStorageType(FileSystemViewStorageType.MEMORY).build();
+    }
+
+    FileSystemViewStorageConfig getViewConfig() {
+        return viewConfig;
     }
 
     public static HudiCatalogProperties of(Map<String, String> properties) {

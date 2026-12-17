@@ -89,8 +89,7 @@ public class HudiConnectorHmsCacheTest {
 
         FakeHmsClient delegate = new FakeHmsClient(ONE_PARTITION);
         HmsClient cache = connector.wrapWithCache(delegate);
-        Assertions.assertEquals(5, owner.entries().size());
-        Assertions.assertTrue(owner.entries().get("hudi-fs-view").isWeightBounded());
+        Assertions.assertEquals(4, owner.entries().size());
         MetaCache<?, ?> entry = owner.entries().get("hive-partition-names");
         Assertions.assertTrue(entry.isWeightBounded());
         Assertions.assertEquals(4096L, entry.metrics().getMaxWeight());
