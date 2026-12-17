@@ -393,7 +393,7 @@ ArrowStreamReader::ArrowStreamReader(std::shared_ptr<io::FileSystemProperties>& 
                                      std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                                      std::vector<SlotDescriptor*> file_slots,
                                      std::optional<TUniqueId> load_id)
-        : MaterializedFileReader(properties, file, std::move(io_ctx), profile),
+        : FileReader(properties, file, std::move(io_ctx), profile),
           _file_slots(std::move(file_slots)),
           _load_id(std::move(load_id)),
           _arrow_pool(std::make_unique<ArrowMemoryPool<>>()) {}
@@ -451,7 +451,8 @@ std::unique_ptr<TableColumnMapper> ArrowStreamReader::create_column_mapper(
 }
 
 Status ArrowStreamReader::open(std::shared_ptr<FileScanRequest> request) {
-    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     RETURN_IF_ERROR(FileFactory::create_pipe_reader(*_load_id, &_file_reader, _state, false));
     _tracing_file_reader = _io_ctx && _io_ctx->file_reader_stats
                                    ? std::make_shared<io::TracingFileReader>(
@@ -570,7 +571,7 @@ Status ArrowStreamReader::_next_batch() {
     return Status::OK();
 }
 
-Status ArrowStreamReader::_read_block(Block* block, size_t* rows, bool* eof) {
+Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     *rows = 0;
     *eof = false;
@@ -583,11 +584,12 @@ Status ArrowStreamReader::_read_block(Block* block, size_t* rows, bool* eof) {
         *eof = true;
         return Status::OK();
     }
+    FileBlockProjector projector(_projection_plan, block);
     const int64_t end = _batch_offset +
                         std::min<int64_t>(_state->batch_size(), _batch->num_rows() - _batch_offset);
     {
         SCOPED_TIMER(_materialize_time);
-        auto guard = block->mutate_columns_scoped();
+        auto guard = projector.decode_block()->mutate_columns_scoped();
         auto& columns = guard.mutable_columns();
         for (const auto& [id, position] : _request->local_positions) {
             // Preserve the original array and pass a row range: Arrow Slice creates nonzero
@@ -609,7 +611,8 @@ Status ArrowStreamReader::_read_block(Block* block, size_t* rows, bool* eof) {
     *rows = cast_set<size_t>(end - _batch_offset);
     _batch_offset = end;
     _record_scan_rows(cast_set<int64_t>(*rows));
-    return _project_and_filter(block, rows);
+    projector.project();
+    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
 }
 
 Status ArrowStreamReader::close() {

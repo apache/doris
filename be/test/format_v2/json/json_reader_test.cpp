@@ -854,6 +854,50 @@ TEST(JsonReaderTest, ReadsPresentRequiredColumn) {
     EXPECT_EQ(string_at(*result.block.get_by_position(1).column, 0), "mallory");
 }
 
+TEST(JsonReaderTest, StructPresencePreservesSiblingPositionAndEmptyEof) {
+    ObjectPool pool;
+    auto slots = build_complex_slots(&pool);
+    const auto file_path = write_json_file(
+            "profile_presence.jsonl", R"({"profile":{"name":"x","scores":[1]},"nickname":"first"})"
+                                      "\n"
+                                      R"({"profile":null,"nickname":"second"})"
+                                      "\n");
+    auto params = json_scan_params();
+    auto range = file_range(file_path);
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(file_path.string());
+    RuntimeProfile profile("json_struct_presence");
+    MockRuntimeState state;
+    JsonReader reader(properties, desc, nullptr, &profile, &params, range, slots);
+    ASSERT_TRUE(reader.init(&state).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnIndex::nullability_only(3)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnId(0)).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+
+    Block block;
+    block.insert({make_nullable(std::make_shared<DataTypeUInt8>()), "profile"});
+    block.insert({make_nullable(std::make_shared<DataTypeString>()), "nickname"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 2);
+    const auto& projected = block.get_by_position(0);
+    EXPECT_EQ(remove_nullable(projected.type)->get_primitive_type(), TYPE_BOOLEAN);
+    EXPECT_FALSE(projected.column->is_null_at(0));
+    EXPECT_TRUE(projected.column->is_null_at(1));
+    EXPECT_EQ(nullable_string_at(*block.get_by_position(1).column, 1), "second");
+
+    auto empty = block.clone_empty();
+    ASSERT_TRUE(reader.get_block(&empty, &rows, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(rows, 0);
+    EXPECT_EQ(empty.rows(), 0);
+    EXPECT_TRUE(empty.get_by_position(0).type->equals(*projected.type));
+}
+
 TEST(JsonReaderTest, SynthesizesComplexFileSchemaFromSlotTypes) {
     ObjectPool pool;
     auto slots = build_complex_slots(&pool);

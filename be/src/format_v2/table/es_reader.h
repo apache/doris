@@ -44,7 +44,7 @@ public:
 using EsScrollStreamFactory = std::function<std::unique_ptr<EsScrollStream>(
         const std::string&, const std::map<std::string, std::string>&, bool)>;
 
-class EsFileReader final : public MaterializedFileReader {
+class EsFileReader final : public FileReader {
 public:
     EsFileReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
                  std::unique_ptr<io::FileDescription>& file_description,
@@ -60,10 +60,11 @@ public:
             TableColumnMapperOptions options) const override;
     void set_batch_size(size_t batch_size) override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
+    Status get_block(Block* block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
-    Status _read_block(Block* block, size_t* rows, bool* eof) override;
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _open_stream();
     Status _next_page();

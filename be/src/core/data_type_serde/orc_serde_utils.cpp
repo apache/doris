@@ -19,7 +19,9 @@
 
 #include "common/cast_set.h"
 #include "common/check.h"
+#include "core/assert_cast.h"
 #include "core/column/column_array.h"
+#include "core/column/column_nullable.h"
 #include "core/data_type_serde/orc_timestamp_decode_context.h"
 
 namespace doris::orc_serde_utils {
@@ -192,10 +194,28 @@ OrcDecodedColumnView make_child_orc_view(const OrcDecodedColumnView& parent_view
     return child_view;
 }
 
-Status read_orc_child_column(const DataTypeSerDeSPtr& child_serde, MutableColumnPtr& child_column,
-                             const OrcDecodedColumnView& child_view) {
-    DORIS_CHECK(child_serde != nullptr);
-    RETURN_IF_ERROR(child_serde->read_column_from_orc(*child_column, child_view));
+Status read_orc_column(const DataTypeSerDeSPtr& serde, MutableColumnPtr& column,
+                       const OrcDecodedColumnView& view) {
+    DORIS_CHECK(serde != nullptr);
+    DORIS_CHECK(view.selected_type != nullptr);
+    if (view.selected_type->getKind() != ::orc::STRUCT ||
+        view.selected_type->getSubtypeCount() != 0) {
+        return serde->read_column_from_orc(*column, view);
+    }
+
+    // A NULL_ONLY projection has a nullable UInt8 destination but a StructVectorBatch.
+    // There is no boolean stream to decode. Append placeholders and copy only PRESENT
+    // in the caller's selection order, which may refer to elements rather than rows.
+    auto& nullable = assert_cast<ColumnNullable&>(*column);
+    const size_t offset = nullable.size();
+    const size_t count = orc_decode_row_count(view.rows, view.selected_rows);
+    nullable.insert_not_null_elements(count);
+    if (view.batch->hasNulls) {
+        auto& nulls = nullable.get_null_map_data();
+        for (size_t i = 0; i < count; ++i) {
+            nulls[offset + i] = !view.batch->notNull[orc_source_row_at(i, view.selected_rows)];
+        }
+    }
     return Status::OK();
 }
 

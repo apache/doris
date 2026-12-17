@@ -157,7 +157,7 @@ JsonReader::JsonReader(std::shared_ptr<io::FileSystemProperties>& system_propert
                        const std::vector<SlotDescriptor*>& file_slot_descs,
                        TFileCompressType::type range_compress_type,
                        std::optional<TUniqueId> stream_load_id)
-        : MaterializedFileReader(system_properties, file_description, std::move(io_ctx), profile),
+        : FileReader(system_properties, file_description, std::move(io_ctx), profile),
           _scan_params(scan_params),
           _range(range),
           _source_file_slot_descs(file_slot_descs),
@@ -336,7 +336,8 @@ std::unique_ptr<TableColumnMapper> JsonReader::create_column_mapper(
 Status JsonReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_total_time);
     SCOPED_TIMER(_open_time);
-    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     DORIS_CHECK(_request != nullptr);
     RETURN_IF_ERROR(_build_requested_columns(*_request, &_requested_columns));
     _slot_name_to_index.clear();
@@ -366,7 +367,7 @@ Status JsonReader::open(std::shared_ptr<FileScanRequest> request) {
     return Status::OK();
 }
 
-Status JsonReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
+Status JsonReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     DORIS_CHECK(file_block != nullptr);
     DORIS_CHECK(rows != nullptr);
@@ -375,6 +376,8 @@ Status JsonReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
         return Status::InternalError("JSON v2 reader is not open");
     }
 
+    FileBlockProjector projector(_projection_plan, file_block);
+    auto* decoded = projector.decode_block();
     const auto batch_size = cast_set<size_t>(_runtime_state->batch_size());
     const auto max_block_bytes = _runtime_state->preferred_block_size_bytes();
     *rows = 0;
@@ -382,7 +385,7 @@ Status JsonReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
     _logical_rows = 0;
     _missing_fields.clear();
 
-    while (_logical_rows < batch_size && !_reader_eof && file_block->bytes() < max_block_bytes) {
+    while (_logical_rows < batch_size && !_reader_eof && decoded->bytes() < max_block_bytes) {
         if (_read_json_by_line && _skip_first_line) {
             RETURN_IF_ERROR(_line_reader->skip_split_prefix(
                     _reader_range.start_offset, _line_delimiter, &_reader_eof, _io_ctx.get()));
@@ -407,14 +410,14 @@ Status JsonReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
             }
             if (st.ok() && !_reader_eof && !is_empty_row) {
                 SCOPED_TIMER(_materialize_time);
-                st = _append_rows_from_current_value(file_block, &is_empty_row, &_reader_eof);
+                st = _append_rows_from_current_value(decoded, &is_empty_row, &_reader_eof);
             }
         } catch (simdjson::simdjson_error& e) {
             st = Status::DataQualityError("Parse json data failed. code: {}, error info: {}",
                                           e.error(), e.what());
         }
         if (!st.ok()) {
-            RETURN_IF_ERROR(_handle_json_error(st, file_block, original_rows, &is_empty_row));
+            RETURN_IF_ERROR(_handle_json_error(st, decoded, original_rows, &is_empty_row));
         }
         // An ignored or empty JSON object can produce no row. Avoid spinning forever on a document
         // that was consumed but produced no materialized value.
@@ -424,14 +427,16 @@ Status JsonReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
     }
 
     *rows = _logical_rows;
-    DCHECK(file_block->columns() == 0 || file_block->rows() == *rows);
+    DCHECK(decoded->columns() == 0 || decoded->rows() == *rows);
     for (auto& [_, mask] : _missing_fields) {
         mask.resize(*rows, 0);
     }
     _record_scan_rows(cast_set<int64_t>(*rows));
     {
         SCOPED_TIMER(_filter_time);
-        RETURN_IF_ERROR(_project_and_filter(file_block, rows));
+        projector.project();
+        RETURN_IF_ERROR(
+                apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows));
     }
     *eof = _reader_eof && *rows == 0;
     _eof = *eof;

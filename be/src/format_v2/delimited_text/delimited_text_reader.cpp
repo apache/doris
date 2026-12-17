@@ -169,7 +169,7 @@ DelimitedTextReader::DelimitedTextReader(
         const std::vector<SlotDescriptor*>& file_slot_descs,
         TFileCompressType::type range_compress_type, std::optional<TUniqueId> stream_load_id,
         std::string reader_name)
-        : MaterializedFileReader(system_properties, file_description, std::move(io_ctx), profile),
+        : FileReader(system_properties, file_description, std::move(io_ctx), profile),
           _scan_params(scan_params),
           _source_file_slot_descs(file_slot_descs),
           _range_compress_type(range_compress_type),
@@ -354,7 +354,8 @@ std::unique_ptr<TableColumnMapper> DelimitedTextReader::create_column_mapper(
 
 Status DelimitedTextReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_text_profile.total_time);
-    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     DORIS_CHECK(_request != nullptr);
     RETURN_IF_ERROR(_build_requested_columns(*_request, &_requested_columns));
     {
@@ -376,7 +377,7 @@ void DelimitedTextReader::set_batch_size(size_t batch_size) {
     _batch_size = std::max(size_t {1}, batch_size);
 }
 
-Status DelimitedTextReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
+Status DelimitedTextReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_text_profile.total_time);
     Defer profile_flush {[this] { _flush_profile(); }};
     DORIS_CHECK(file_block != nullptr);
@@ -386,6 +387,7 @@ Status DelimitedTextReader::_read_block(Block* file_block, size_t* rows, bool* e
         return Status::InternalError("{} v2 reader is not open", _reader_name);
     }
 
+    FileBlockProjector projector(_projection_plan, file_block);
     const size_t batch_size =
             _batch_size != 0 ? _batch_size
                              : (_runtime_state != nullptr ? _runtime_state->batch_size() : 4096);
@@ -396,7 +398,7 @@ Status DelimitedTextReader::_read_block(Block* file_block, size_t* rows, bool* e
     *eof = false;
 
     {
-        auto columns_guard = file_block->mutate_columns_scoped();
+        auto columns_guard = projector.decode_block()->mutate_columns_scoped();
         auto& columns = columns_guard.mutable_columns();
         _prepare_columns(columns, batch_size);
         // Delimited text readers are column-pruned but not lazy materialized: all file-local
@@ -446,7 +448,9 @@ Status DelimitedTextReader::_read_block(Block* file_block, size_t* rows, bool* e
     filter_profile.rows_filtered_by_delete_conjunct =
             _text_profile.rows_filtered_by_delete_conjunct;
     filter_profile.rows_filtered_by_conjunct = _text_profile.rows_filtered_by_conjunct;
-    RETURN_IF_ERROR(_project_and_filter(file_block, rows, &filter_profile));
+    projector.project();
+    RETURN_IF_ERROR(apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block,
+                                                      rows, &filter_profile));
     update_counter(_text_profile.rows_returned, *rows);
     *eof = _line_reader_eof && *rows == 0;
     _eof = *eof;

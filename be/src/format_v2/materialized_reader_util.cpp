@@ -215,16 +215,16 @@ static ColumnPtr project_materialized_column(const ColumnPtr& column, const Colu
     }
 }
 
-Status MaterializedFileReader::open(std::shared_ptr<FileScanRequest> request) {
-    RETURN_IF_ERROR(FileReader::open(std::move(request)));
-    _projections.clear();
+Status FileBlockProjector::build_plan(const FileReader& reader, const FileScanRequest& request,
+                                      Plan* plan) {
+    plan->clear();
     std::vector<ColumnDefinition> schema;
-    auto add = [&](const LocalColumnIndex& projection, LocalIndex position) -> Status {
+    auto add = [&](const LocalColumnIndex& projection, bool predicate) -> Status {
         if (projection.is_full()) {
             return Status::OK();
         }
         if (schema.empty()) {
-            RETURN_IF_ERROR(get_schema(&schema));
+            RETURN_IF_ERROR(reader.get_schema(&schema));
         }
         auto field = std::ranges::find_if(schema, [&](const ColumnDefinition& candidate) {
             return candidate.file_local_id() == projection.local_id();
@@ -235,47 +235,45 @@ Status MaterializedFileReader::open(std::shared_ptr<FileScanRequest> request) {
         }
         ColumnDefinition projected;
         RETURN_IF_ERROR(project_column_definition(*field, projection, &projected));
-        _projections.push_back({position.value(), *field, projection, projected.type});
+        const auto id = projection.column_id();
+        const auto position =
+                predicate ? request.local_positions.at(id) : request.non_predicate_position(id);
+        plan->push_back({position.value(), *field, projection, projected.type});
         return Status::OK();
     };
-    for (const auto& projection : _request->predicate_columns) {
-        RETURN_IF_ERROR(add(projection, _request->local_positions.at(projection.column_id())));
+    for (const auto& projection : request.predicate_columns) {
+        RETURN_IF_ERROR(add(projection, true));
     }
-    for (const auto& projection : _request->non_predicate_columns) {
-        RETURN_IF_ERROR(add(projection, _request->non_predicate_position(projection.column_id())));
+    for (const auto& projection : request.non_predicate_columns) {
+        RETURN_IF_ERROR(add(projection, false));
     }
     return Status::OK();
 }
 
-Status MaterializedFileReader::get_block(Block* block, size_t* rows, bool* eof) {
-    if (_projections.empty()) {
-        return _read_block(block, rows, eof);
+FileBlockProjector::FileBlockProjector(const Plan& plan, Block* output)
+        : _plan(plan), _output(output) {
+    if (plan.empty()) {
+        return;
     }
-    // Keep the caller's layout intact on cancellation, EOF and decode errors.
-    Block decoded = block->clone_empty();
-    for (const auto& item : _projections) {
-        auto& slot = decoded.get_by_position(item.position);
+    // Parse a complete physical field even if a filter refers only to its second child.
+    // Filters use the projected ordinals, so the physical layout must stay private.
+    _decoded.emplace(output->clone_empty());
+    for (const auto& item : plan) {
+        auto& slot = _decoded->get_by_position(item.position);
         slot = ColumnWithTypeAndName(item.field.type, slot.name);
     }
-    RETURN_IF_ERROR(_read_block(&decoded, rows, eof));
-    if (*rows > 0) {
-        block->swap(decoded);
-    } else {
-        block->clear_column_data(block->columns());
-    }
-    return Status::OK();
 }
 
-Status MaterializedFileReader::_project_and_filter(
-        Block* block, size_t* rows, const MaterializedReaderFilterProfile* profile) const {
-    if (*rows > 0) {
-        for (const auto& item : _projections) {
-            auto& slot = block->get_by_position(item.position);
-            slot.column = project_materialized_column(slot.column, item.field, item.projection);
-            slot.type = item.output_type;
-        }
+void FileBlockProjector::project() {
+    if (!_decoded) {
+        return;
     }
-    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows, profile);
+    for (const auto& item : _plan) {
+        auto& slot = _decoded->get_by_position(item.position);
+        slot.column = project_materialized_column(slot.column, item.field, item.projection);
+        slot.type = item.output_type;
+    }
+    _output->swap(*_decoded);
 }
 
 } // namespace doris::format
