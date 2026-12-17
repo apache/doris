@@ -37,10 +37,7 @@ import org.apache.avro.Schema;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
-import org.apache.hudi.common.model.BaseFile;
 import org.apache.hudi.common.model.FileSlice;
-import org.apache.hudi.common.model.HoodieBaseFile;
-import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
@@ -54,7 +51,6 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.internal.schema.InternalSchema;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
-import org.apache.hudi.storage.StoragePath;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -124,6 +120,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
     private final ConnectorContext context;
     // Every metaClient this provider builds is built inside this; see planScan.
     private final HudiMetaClientExecutor executor;
+    private final HudiFileSystemViewCache fsViewCache;
 
     /**
      * A provider whose planning runs on the calling thread as it is: for tests of the pure helpers, and
@@ -144,6 +141,12 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
      */
     HudiScanPlanProvider(Map<String, String> properties, ConnectorContext context,
             HudiMetaClientExecutor executor) {
+        this(properties, context, executor, null);
+    }
+
+    HudiScanPlanProvider(Map<String, String> properties, ConnectorContext context,
+            HudiMetaClientExecutor executor, HudiFileSystemViewCache fsViewCache) {
+        this.fsViewCache = fsViewCache;
         this.properties = properties;
         this.context = context;
         this.executor = executor;
@@ -411,13 +414,8 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
             // latest-snapshot partition scan below (legacy HudiScanNode.getSplits:470), reading the latest instant.
         }
 
-        // Build file system view via FileSystemViewManager (Hudi 1.0.2 API)
-        HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
-                .enable(HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))
-                .build();
-        HoodieLocalEngineContext engineCtx = new HoodieLocalEngineContext(metaClient.getStorageConf());
-        try (HoodieTableFileSystemView fsView = FileSystemViewManager.createInMemoryFileSystemView(
-                engineCtx, metaClient, metadataConfig)) {
+        try (HudiFileSystemViewCache.Listing listing = new HudiFileSystemViewCache.Listing(
+                fsViewCache, metaClient, hudiHandle, queryInstant, useNativeCowPath)) {
             // Resolve partitions
             List<String> partitionPaths = resolvePartitions(hudiHandle, metaClient);
 
@@ -428,13 +426,10 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
                         partitionPath, hudiHandle.getPartitionKeyNames(), urlEncoded,
                         hudiHandle.getTimestampPartitionKeys());
 
-                if (useNativeCowPath) {
-                    collectCowSplits(fsView, partitionPath, queryInstant,
-                            basePath, partValues, ranges, schemaIdResolver);
-                } else {
-                    collectMorSplits(fsView, partitionPath, queryInstant,
-                            basePath, inputFormat, serdeLib,
-                            columnNames, columnTypes, partValues, forceJni, ranges, schemaIdResolver);
+                for (HudiFileSystemViewCache.Slice slice : listing.files(partitionPath)) {
+                    ranges.add(buildRange(slice, partValues, queryInstant, forceJni,
+                            basePath, inputFormat, serdeLib, columnNames, columnTypes, schemaIdResolver,
+                            this::normalizeNativeUri));
                 }
             }
 
@@ -635,60 +630,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     /**
-     * Collect splits for COW (Copy on Write) tables.
-     * COW tables only have base files — use native Parquet/ORC reader.
-     */
-    private void collectCowSplits(
-            HoodieTableFileSystemView fsView,
-            String partitionPath, String queryInstant,
-            String basePath,
-            Map<String, String> partValues,
-            List<ConnectorScanRange> ranges,
-            Function<String, Long> schemaIdResolver) {
-        fsView.getLatestBaseFilesBeforeOrOn(partitionPath, queryInstant)
-                .forEach(baseFile -> {
-                    String filePath = baseFile.getPath();
-                    long fileSize = baseFile.getFileSize();
-                    String format = detectFileFormat(filePath);
-
-                    HudiScanRange.Builder builder = new HudiScanRange.Builder()
-                            .path(normalizeNativeUri(filePath))
-                            .start(0)
-                            .length(fileSize)
-                            .fileSize(fileSize)
-                            .fileFormat(format)
-                            .partitionValues(partValues);
-                    // COW base files always read native -> stamp the per-file schema version for BE's field-id path.
-                    Long schemaId = schemaIdResolver == null ? null : schemaIdResolver.apply(filePath);
-                    if (schemaId != null) {
-                        builder.schemaId(schemaId);
-                    }
-                    ranges.add(builder.build());
-                });
-    }
-
-    /**
-     * Collect splits for MOR (Merge on Read) tables.
-     * MOR tables may have base files + delta log files. If a file slice
-     * has no delta logs, we can use the native reader; otherwise JNI.
-     */
-    private void collectMorSplits(
-            HoodieTableFileSystemView fsView,
-            String partitionPath, String queryInstant,
-            String basePath, String inputFormat, String serdeLib,
-            List<String> columnNames, List<String> columnTypes,
-            Map<String, String> partValues, boolean forceJni,
-            List<ConnectorScanRange> ranges,
-            Function<String, Long> schemaIdResolver) {
-        fsView.getLatestMergedFileSlicesBeforeOrOn(partitionPath, queryInstant)
-                .forEach(fileSlice -> ranges.add(buildMorRange(fileSlice, partValues, queryInstant,
-                        forceJni, basePath, inputFormat, serdeLib, columnNames, columnTypes, schemaIdResolver,
-                        this::normalizeNativeUri)));
-    }
-
-    /**
-     * Builds one MOR {@link HudiScanRange} from a merged {@link FileSlice}, shared by the snapshot MOR path
-     * ({@link #collectMorSplits}) and the {@code @incr} MOR path ({@link #incrementalRanges}). Byte-faithful port
+     * Converts an incremental MOR slice for the same range builder used by snapshots. Byte-faithful port
      * of legacy {@code HudiScanNode.generateHudiSplit}: a slice with no delta logs reads natively (parquet/orc)
      * UNLESS {@code force_jni} keeps it on JNI, a log-only slice uses its first log as the agency path, and a JNI
      * slice carries the full merge metadata. The {@code jniInstant} is the merge instant BE reads: the snapshot
@@ -704,14 +646,17 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
             boolean forceJni, String basePath, String inputFormat, String serdeLib,
             List<String> columnNames, List<String> columnTypes,
             Function<String, Long> schemaIdResolver, UnaryOperator<String> nativePathNormalizer) {
-        Optional<HoodieBaseFile> baseFileOpt = fileSlice.getBaseFile().toJavaOptional();
-        String filePath = baseFileOpt.map(BaseFile::getPath).orElse("");
-        long fileSize = baseFileOpt.map(BaseFile::getFileSize).orElse(0L);
+        return buildRange(HudiFileSystemViewCache.Slice.from(fileSlice), partValues, jniInstant, forceJni,
+                basePath, inputFormat, serdeLib, columnNames, columnTypes, schemaIdResolver, nativePathNormalizer);
+    }
 
-        List<String> logs = fileSlice.getLogFiles()
-                .map(HoodieLogFile::getPath)
-                .map(StoragePath::toString)
-                .collect(Collectors.toList());
+    private static HudiScanRange buildRange(HudiFileSystemViewCache.Slice slice, Map<String, String> partValues,
+            String jniInstant, boolean forceJni, String basePath, String inputFormat, String serdeLib,
+            List<String> columnNames, List<String> columnTypes,
+            Function<String, Long> schemaIdResolver, UnaryOperator<String> nativePathNormalizer) {
+        String filePath = slice.path();
+        long fileSize = slice.length();
+        List<String> logs = slice.logs();
 
         // Dynamic format decision: no logs → native reader, UNLESS force_jni keeps it on JNI
         // (legacy HudiScanNode.setScanParams' !isForceJniScanner() guard on the no-log downgrade).
@@ -1026,7 +971,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
      * every partition the table has today.
      *
      * <p>The membership test and the scan are not literally the same view call - this one asks
-     * {@code getLatestFileSlicesBeforeOrOn}, while {@link #collectCowSplits} and {@link #collectMorSplits}
+     * {@code getLatestFileSlicesBeforeOrOn}, while snapshot scans
      * ask their own per-type views, each with its own per-slice filtering. What they DO share is the file
      * group set and the {@code <= queryInstant} cut, and the only extra narrowing on this side
      * ({@code filterUncommittedFiles}, which accepts an instant that is in the timeline OR archived) covers
