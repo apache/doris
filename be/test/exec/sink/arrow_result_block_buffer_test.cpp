@@ -30,16 +30,29 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column.h"
+#include "core/column/column_complex.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
+#include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
+#include "runtime/memory/mem_tracker.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
@@ -350,6 +363,141 @@ TEST_F(ArrowResultBlockBufferTest, TestErrorClose) {
         EXPECT_FALSE(data);
         EXPECT_FALSE(close);
         EXPECT_FALSE(fail);
+    }
+}
+
+static std::shared_ptr<Block> quantile_result_block() {
+    auto values = ColumnQuantileState::create();
+    QuantileState source;
+    for (int i = 0; i < 4096; ++i) {
+        source.add_value(10);
+    }
+    values->insert_value(source);
+    values->insert_value(source);
+    auto block = Block::create_shared();
+    block->insert({std::move(values), std::make_shared<DataTypeQuantileState>(), "q"});
+    return block;
+}
+
+DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, QuantileResultOnlyRetainedForSend) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(ArrowResultBlockBufferTest, QuantileResultOnlyRetainedForSend) {
+    MockRuntimeState state;
+    auto input = quantile_result_block();
+    const auto type = input->get_by_position(0).type;
+    input->insert({make_nullable(input->get_by_position(0).column), make_nullable(type), "n"});
+    VExprContextSPtrs exprs {
+            VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, type, "q")),
+            VExprContext::create_shared(
+                    VSlotRef::create_shared(1, 1, -1, make_nullable(type), "n"))};
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    state._query_options.__set_dry_run_query(true);
+    ASSERT_TRUE(writer.init(&state).ok());
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+    EXPECT_EQ(2, writer.get_written_rows());
+    EXPECT_EQ(0, writer._bytes_sent);
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+    EXPECT_EQ(0, buffer->mem_tracker()->peak_consumption());
+
+    writer._is_dry_run = false;
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+    ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    EXPECT_GT(buffer->mem_tracker()->consumption(), 0);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(buffer->mem_tracker());
+    const auto& source = assert_cast<const ColumnQuantileState&>(*input->get_by_position(0).column);
+    const auto& result = *buffer->_result_batch_queue.front();
+    ASSERT_EQ(2, result.columns());
+    const auto& plain = assert_cast<const ColumnQuantileState&>(*result.get_by_position(0).column);
+    for (const auto& column : result) {
+        const auto& rows = assert_cast<const ColumnQuantileState&>(*remove_nullable(column.column));
+        const auto& first = rows.get_element(0);
+        const auto& second = rows.get_element(1);
+        EXPECT_NE(source.get_element(0)._tdigest_ptr, first._tdigest_ptr);
+        EXPECT_EQ(plain.get_element(0)._tdigest_ptr, first._tdigest_ptr);
+        EXPECT_EQ(first._tdigest_ptr, second._tdigest_ptr);
+        std::vector<uint8_t> bytes(first.get_serialized_size());
+        MemTracker tracker("serialize");
+        SCOPED_CONSUME_MEM_TRACKER(&tracker);
+        EXPECT_EQ(bytes.size(), first.serialize(bytes.data()));
+        EXPECT_EQ(bytes.size(), second.get_serialized_size());
+        EXPECT_EQ(bytes.size(), second.serialize(bytes.data()));
+        EXPECT_EQ(0, tracker.peak_consumption());
+        EXPECT_EQ(10, first.get_value_by_percentile(0.5));
+    }
+}
+
+DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, RetainsNestedQuantileUntilFetch) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(ArrowResultBlockBufferTest, RetainsNestedQuantileUntilFetch) {
+    MockRuntimeState state;
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto producer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "producer");
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(producer);
+        auto input = quantile_result_block();
+        const auto& q = input->get_by_position(0);
+        auto type = std::make_shared<DataTypeStruct>(DataTypes {q.type, q.type});
+        auto fields = ColumnStruct::create(Columns {q.column, q.column});
+        input->insert({std::move(fields), type, "s"});
+        VExprContextSPtrs exprs {
+                VExprContext::create_shared(VSlotRef::create_shared(1, 1, -1, type, "s"))};
+        RuntimeProfile profile("writer");
+        VArrowFlightResultWriter writer(buffer, exprs, &profile);
+        ASSERT_TRUE(writer.init(&state).ok());
+        ASSERT_TRUE(writer.write(&state, *input).ok());
+        ASSERT_EQ(1, buffer->_result_batch_queue.size());
+        EXPECT_GT(producer->consumption(), 0);
+    }
+    // Only the queued struct remains. Its digest must not hold the producer's quota.
+    EXPECT_EQ(0, producer->consumption());
+    EXPECT_GT(buffer->mem_tracker()->consumption(), 0);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(buffer->mem_tracker());
+        std::shared_ptr<Block> output;
+        bool eos = false;
+        ASSERT_TRUE(buffer->get_arrow_batch(&output, &eos).ok());
+        ASSERT_NE(nullptr, output);
+        ASSERT_EQ(1, output->columns());
+        const auto& fields = assert_cast<const ColumnStruct&>(*output->get_by_position(0).column);
+        const auto& a = assert_cast<const ColumnQuantileState&>(fields.get_column(0));
+        const auto& b = assert_cast<const ColumnQuantileState&>(fields.get_column(1));
+        EXPECT_EQ(a.get_element(0)._tdigest_ptr, b.get_element(1)._tdigest_ptr);
+        EXPECT_EQ(10, a.get_element(0).get_value_by_percentile(0.5));
+    }
+    EXPECT_EQ(0, buffer->mem_tracker()->consumption());
+    EXPECT_EQ(0, producer->consumption());
+}
+
+TEST_F(ArrowResultBlockBufferTest, QuantileSerializeFailureCompletesFetch) {
+    for (bool waiter_first : {false, true}) {
+        MockRuntimeState state;
+        ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
+        PFetchArrowDataResult result;
+        int calls = 0;
+        MockClosure done([&] { ++calls; });
+        auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
+        std::thread fetch([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(buffer.mem_tracker());
+            auto input = quantile_result_block();
+            // Only the first read of the pending samples needs a new digest buffer.
+            buffer.mem_tracker()->set_limit(1024);
+            ASSERT_TRUE(
+                    (waiter_first ? buffer.get_batch(ctx) : buffer.add_batch(&state, input)).ok());
+            auto status = waiter_first ? buffer.add_batch(&state, input) : buffer.get_batch(ctx);
+            EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
+        });
+        fetch.join();
+        EXPECT_FALSE(result.has_block());
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, result.status().status_code());
+        EXPECT_EQ(1, calls);
+        buffer.cancel(Status::Cancelled("end"));
+        EXPECT_EQ(1, calls);
     }
 }
 

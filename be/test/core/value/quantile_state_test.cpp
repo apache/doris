@@ -19,18 +19,42 @@
 
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <thread>
+#include <utility>
+#include <vector>
 
+#include "common/config.h"
+#include "common/exception.h"
+#include "common/status.h"
+#include "core/assert_cast.h"
+#include "core/block/block.h"
+#include "core/column/column_array.h"
+#include "core/column/column_complex.h"
+#include "core/column/column_map.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/data_type/primitive_type.h"
 #include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/test_config.h"
+#include "util/slice.h"
 #include "util/tdigest.h"
 
 namespace doris {
@@ -657,12 +681,14 @@ static void expect_serialized_maximum(const QuantileState& state, double expecte
 }
 
 TEST(QuantileStateTest, ConcurrentReadsSerializationAndIndependentWrites) {
+    const auto tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     auto source = constant_state(10);
     std::vector<QuantileState> writers(4, source);
     std::barrier start(8);
     std::vector<std::thread> threads;
     for (int i = 0; i < 2; ++i) {
         threads.emplace_back([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
             start.arrive_and_wait();
             for (int j = 0; j < 100; ++j) {
                 EXPECT_EQ(10, source.get_value_by_percentile(0.5));
@@ -670,6 +696,7 @@ TEST(QuantileStateTest, ConcurrentReadsSerializationAndIndependentWrites) {
         });
     }
     threads.emplace_back([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
         start.arrive_and_wait();
         for (int j = 0; j < 100; ++j) {
             expect_serialized_maximum(source, 10);
@@ -677,6 +704,7 @@ TEST(QuantileStateTest, ConcurrentReadsSerializationAndIndependentWrites) {
     });
     for (int i = 0; i < 4; ++i) {
         threads.emplace_back([&, i] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
             start.arrive_and_wait();
             for (int j = 0; j < 100; ++j) {
                 writers[i].add_value(110 + i);
@@ -693,6 +721,7 @@ TEST(QuantileStateTest, ConcurrentReadsSerializationAndIndependentWrites) {
 }
 
 TEST(QuantileStateTest, SharedSourceDetachesAndReadsCanOverlap) {
+    const auto tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     auto source = constant_state(10);
     // A processed query only needs a shared lock; compression still needs an exclusive lock.
     ASSERT_EQ(10, source.get_value_by_percentile(0.5));
@@ -714,16 +743,23 @@ TEST(QuantileStateTest, SharedSourceDetachesAndReadsCanOverlap) {
             },
             &guard);
     sync->enable_processing();
-    std::thread first_thread([&] { first.add_value(-10); });
+    std::thread first_thread([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        first.add_value(-10);
+    });
     auto first_ready = first_entered.get_future().wait_for(std::chrono::seconds(10));
     std::promise<void> second_finished;
     std::thread second_thread([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
         second.add_value(110);
         second_finished.set_value();
     });
     std::promise<double> read_finished;
     auto read_result = read_finished.get_future();
-    std::thread reader([&] { read_finished.set_value(source.get_value_by_percentile(0.5)); });
+    std::thread reader([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        read_finished.set_value(source.get_value_by_percentile(0.5));
+    });
     auto second_ready = second_finished.get_future().wait_for(std::chrono::seconds(10));
     auto read_ready = read_result.wait_for(std::chrono::seconds(10));
     release_first.set_value();
@@ -743,6 +779,7 @@ TEST(QuantileStateTest, SharedSourceDetachesAndReadsCanOverlap) {
 }
 
 TEST(QuantileStateTest, SharedSourceMergesCanOverlap) {
+    const auto tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     auto source = constant_state(10);
     auto first = constant_state(-10);
     auto second = constant_state(20);
@@ -765,9 +802,15 @@ TEST(QuantileStateTest, SharedSourceMergesCanOverlap) {
             },
             &guard);
     sync->enable_processing();
-    std::thread first_thread([&] { first.merge(source); });
+    std::thread first_thread([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        first.merge(source);
+    });
     auto first_ready = first_entered.get_future().wait_for(std::chrono::seconds(10));
-    std::thread second_thread([&] { second.merge(source); });
+    std::thread second_thread([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        second.merge(source);
+    });
     auto second_ready = second_entered.get_future().wait_for(std::chrono::seconds(10));
     release_first.set_value();
     first_thread.join();
@@ -780,24 +823,263 @@ TEST(QuantileStateTest, SharedSourceMergesCanOverlap) {
     EXPECT_EQ(10, source.get_value_by_percentile(0.5));
 }
 
+static QuantileState state_from_digest(const TDigest& digest) {
+    constexpr size_t header_size = sizeof(float) + sizeof(uint8_t);
+    std::vector<uint8_t> bytes(header_size + digest.serialized_size());
+    const float compression = digest.compression();
+    memcpy(bytes.data(), &compression, sizeof(compression));
+    bytes[sizeof(float)] = TDIGEST;
+    digest.serialize(bytes.data() + header_size);
+    return QuantileState(Slice(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+}
+
 TEST(QuantileStateTest, ReadsLegacyUnprocessedDigestAndKeepsWireLayout) {
     TDigest legacy(2048);
     for (int i = 0; i < 4096; ++i) {
         legacy.add(10);
     }
-    constexpr size_t header_size = sizeof(float) + sizeof(uint8_t);
-    std::vector<uint8_t> bytes(header_size + legacy.serialized_size());
-    const float compression = 2048;
-    memcpy(bytes.data(), &compression, sizeof(compression));
-    bytes[sizeof(float)] = TDIGEST;
-    legacy.serialize(bytes.data() + header_size);
-    QuantileState state(Slice(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+    auto state = state_from_digest(legacy);
     EXPECT_EQ(10, state.get_value_by_percentile(0.5));
-    bytes.resize(state.get_serialized_size());
+    std::vector<uint8_t> bytes(state.get_serialized_size());
     ASSERT_EQ(bytes.size(), state.serialize(bytes.data()));
-    legacy.unserialize(bytes.data() + header_size);
+    legacy.unserialize(bytes.data() + sizeof(float) + sizeof(uint8_t));
     EXPECT_EQ(4096, legacy.total_weight());
     EXPECT_EQ(10, legacy.quantile(0.5));
+}
+
+static void expect_quantile_compression_failure(
+        const QuantileState& cached, const TDigest& original,
+        const std::shared_ptr<MemTrackerLimiter>& owner,
+        const std::shared_ptr<MemTrackerLimiter>& reader_limiter) {
+    Status status;
+    const auto before = owner->consumption();
+    // A failed memory check disables GC waits on its thread. Isolate that reader.
+    std::thread reader([&, state = cached] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader_limiter);
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(state.get_serialized_size(), status);
+    });
+    reader.join();
+    EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code());
+    EXPECT_EQ(before, owner->consumption());
+    EXPECT_EQ(2, original.unprocessed().size());
+    EXPECT_TRUE(original.processed().empty());
+}
+
+static void expect_quantile_read_after_retry(const QuantileState& cached,
+                                             const std::vector<uint8_t>& expected) {
+    ASSERT_EQ(expected.size(), cached.get_serialized_size());
+    std::vector<uint8_t> actual(expected.size());
+    ASSERT_EQ(expected.size(), cached.serialize(actual.data()));
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(2, cached.get_value_by_percentile(0.5));
+}
+
+static void check_quantile_compression_retry(const TDigest& pending,
+                                             const std::vector<uint8_t>& expected,
+                                             int64_t headroom) {
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "quantile-read");
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "reader-read");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+    auto cached = state_from_digest(pending);
+    const auto& original = cached._mutable_tdigest();
+    owner->set_limit(owner->consumption() + headroom * static_cast<int64_t>(sizeof(Centroid)));
+    expect_quantile_compression_failure(cached, original, owner, owner);
+    expect_quantile_compression_failure(cached, original, owner, reader);
+    owner->set_limit(-1);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        expect_quantile_read_after_retry(cached, expected);
+        EXPECT_EQ(0, reader->consumption());
+        EXPECT_GT(owner->consumption(), 0);
+        auto retained = cached.copy_for_result();
+        EXPECT_GT(reader->consumption(), 0);
+        EXPECT_EQ(2, retained.get_value_by_percentile(0.5));
+    }
+    EXPECT_EQ(0, reader->consumption());
+    expect_quantile_read_after_retry(cached, expected);
+}
+
+DORIS_TEST_CONFIG(QuantileStateTest, FailedCompressionLeavesSharedDigestReadable) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(QuantileStateTest, FailedCompressionLeavesSharedDigestReadable) {
+    TDigest pending(2048);
+    pending.add(3);
+    pending.add(1);
+    auto reference = state_from_digest(pending);
+    std::vector<uint8_t> expected(reference.get_serialized_size());
+    ASSERT_EQ(expected.size(), reference.serialize(expected.data()));
+
+    // Three centroids leave too little room for growing the output from one to two.
+    // Five fit the working copy and output, but leave no space for the index.
+    check_quantile_compression_retry(pending, expected, 3);
+    check_quantile_compression_retry(pending, expected, 5);
+}
+
+DORIS_TEST_CONFIG(QuantileStateTest, SharedDigestReleasedAfterLoad) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(QuantileStateTest, SharedDigestReleasedAfterLoad) {
+    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "quantile-load");
+    auto worker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "worker");
+    std::weak_ptr<MemTrackerLimiter> owner = load;
+    QuantileState queued;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
+        auto input = constant_state(10);
+        const auto bytes = load->consumption();
+        EXPECT_GT(bytes, 0);
+        queued = input;
+        EXPECT_EQ(bytes, load->consumption());
+    }
+    // A queued block can outlive both its input and the producing task.
+    load.reset();
+    ASSERT_FALSE(owner.expired());
+    std::thread consumer([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(worker);
+        EXPECT_EQ(10, queued.get_value_by_percentile(0.5));
+        auto tracker = owner.lock();
+        ASSERT_NE(nullptr, tracker);
+        EXPECT_GT(tracker->consumption(), 0);
+        EXPECT_EQ(0, worker->consumption());
+        queued.clear();
+        EXPECT_EQ(0, tracker->consumption());
+    });
+    consumer.join();
+    EXPECT_TRUE(owner.expired());
+    EXPECT_EQ(0, worker->consumption());
+}
+
+TEST(QuantileStateTest, RetainsOnlyNewNestedRows) {
+    auto type = std::make_shared<DataTypeMap>(
+            std::make_shared<DataTypeInt32>(),
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeQuantileState>()));
+    Block empty;
+    empty.insert({type->create_column(), type, "m"});
+    auto batch = MutableBlock::build_mutable_block(std::move(empty));
+    auto& map = assert_cast<ColumnMap&>(*batch.get_column_by_position(0));
+    auto& keys = assert_cast<ColumnInt32&>(map.get_keys());
+    auto& arrays = assert_cast<ColumnArray&>(map.get_values());
+    auto& elements = assert_cast<ColumnNullable&>(arrays.get_data());
+    auto& states = assert_cast<ColumnQuantileState&>(elements.get_nested_column());
+    auto source = constant_state(10);
+    // Row 0 has two map entries and three elements. Row 1 starts at element 3.
+    keys.get_data().assign({1, 2, 3});
+    map.get_offsets().assign({2, 3});
+    arrays.get_offsets().assign({1, 3, 5});
+    elements.get_null_map_data().resize_fill(5, 0);
+    states.get_data().assign(5, source);
+
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "retained");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+    QuantileState::own_batch_digests(batch, 1);
+    EXPECT_EQ(source._tdigest_ptr, states.get_element(2)._tdigest_ptr);
+    EXPECT_NE(source._tdigest_ptr, states.get_element(3)._tdigest_ptr);
+    EXPECT_EQ(states.get_element(3)._tdigest_ptr, states.get_element(4)._tdigest_ptr);
+}
+
+TEST(QuantileStateTest, IndexProjectionSharesProcessedDigest) {
+    auto source = ColumnQuantileState::create();
+    source->insert_value(constant_state(10));
+    const auto& cached = source->get_element(0);
+    ASSERT_EQ(10, cached.get_value_by_percentile(0.5));
+
+    // A table function can project the same cached group into several rows.
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "projection");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+    auto rows = ColumnQuantileState::create();
+    const uint32_t indices[] = {0, 0};
+    reader->set_limit(1);
+    Status status;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(rows->insert_indices_from(*source, indices, indices + 2),
+                                     status);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(2, rows->size());
+    for (const auto& row : rows->get_data()) {
+        EXPECT_EQ(cached._tdigest_ptr, row._tdigest_ptr);
+        EXPECT_EQ(10, row.get_value_by_percentile(0.5));
+    }
+}
+
+TEST(QuantileStateTest, CacheRangesShareDigestUntilWrite) {
+    auto source = constant_state(10);
+    ASSERT_EQ(10, source.get_value_by_percentile(0.5));
+    auto values = ColumnQuantileState::create();
+    values->insert_value(source);
+    Block input;
+    input.insert({std::move(values), std::make_shared<DataTypeQuantileState>(), "q"});
+
+    // Both cache fill and cache hits merge a range into an empty block. Neither
+    // needs space for a second copy of the already processed digest.
+    for (auto type : {MemTrackerLimiter::Type::CACHE, MemTrackerLimiter::Type::QUERY}) {
+        auto limiter = MemTrackerLimiter::create_shared(type, "range");
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(limiter);
+        auto output = MutableBlock::build_mutable_block(input.clone_empty());
+        limiter->set_limit(1);
+        auto status = output.merge(input);
+        ASSERT_TRUE(status.ok()) << status;
+        auto& row =
+                assert_cast<ColumnQuantileState&>(*output.get_column_by_position(0)).get_element(0);
+        EXPECT_EQ(source._tdigest_ptr, row._tdigest_ptr);
+        EXPECT_EQ(10, row.get_value_by_percentile(0.5));
+        limiter->set_limit(-1);
+        row.add_value(20);
+        EXPECT_EQ(20, row.get_value_by_percentile(1));
+        EXPECT_EQ(10, source.get_value_by_percentile(1));
+    }
+}
+
+TEST(QuantileStateTest, CrossTaskReadPreservesReaderReservation) {
+    auto producer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "producer");
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "reader");
+    QuantileState state;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(producer);
+        state = constant_state(10);
+    }
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        auto& manager = *thread_context()->thread_mem_tracker_mgr;
+        constexpr int64_t reservation = 1024 * 1024;
+        ASSERT_TRUE(manager.try_reserve(reservation).ok());
+        EXPECT_EQ(10, state.get_value_by_percentile(0.5));
+        EXPECT_EQ(reservation, manager.reserved_mem());
+        auto copy = state;
+        copy.add_value(20);
+        EXPECT_LT(manager.reserved_mem(), reservation);
+        EXPECT_EQ(reservation, reader->consumption());
+        state.clear();
+        EXPECT_EQ(0, producer->consumption());
+        manager.shrink_reserved();
+        EXPECT_GT(reader->consumption(), 0);
+        EXPECT_EQ(20, copy.get_value_by_percentile(1));
+    }
+    EXPECT_EQ(0, reader->consumption());
+}
+
+TEST(QuantileStateTest, ReadAndWriteUnderAnotherLimiter) {
+    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "quantile-owner");
+    QuantileState state;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
+        state = constant_state(10);
+    }
+    auto writer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "writer");
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(writer);
+        EXPECT_EQ(10, state.get_value_by_percentile(0.5));
+        EXPECT_EQ(0, writer->consumption());
+        // A sole remaining reference also detaches on a write under a different limiter.
+        state.add_value(20);
+        EXPECT_EQ(0, load->consumption());
+        EXPECT_GT(writer->consumption(), 0);
+        EXPECT_EQ(20, state.get_value_by_percentile(1));
+    }
+    state.clear();
+    EXPECT_EQ(0, load->consumption());
+    EXPECT_EQ(0, writer->consumption());
 }
 
 TEST(QuantileStateTest, merge) {

@@ -24,7 +24,9 @@
 #include <utility>
 
 #include "common/cast_set.h"
+#include "common/exception.h"
 #include "core/block/block.h"
+#include "core/value/quantile_state.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/query_context.h"
 #include "runtime/result_block_buffer.h"
@@ -227,6 +229,8 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
         std::unique_ptr<MutableBlock> mutable_block =
                 MutableBlock::create_unique(block.clone_empty());
         RETURN_IF_ERROR(mutable_block->merge_ignore_overflow(std::move(block)));
+        // Only the retained result, not every range copy, needs its own digest buffers.
+        RETURN_IF_CATCH_EXCEPTION(QuantileState::own_batch_digests(*mutable_block, 0));
         std::shared_ptr<Block> output_block = Block::create_shared();
         output_block->swap(mutable_block->to_block());
 

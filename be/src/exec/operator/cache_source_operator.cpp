@@ -274,8 +274,8 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
                     auto st = local_state._global_cache->insert(
                             local_state._cache_key, local_state._version,
                             local_state._local_cache_blocks, local_state._slot_orders,
-                            local_state._current_query_cache_bytes,
-                            local_state._insert_delta_count);
+                            local_state._current_query_cache_bytes, local_state._insert_delta_count,
+                            _cache_param.entry_max_bytes);
                     local_state._local_cache_blocks.clear();
                     // Latch off so the commit is exactly-once by construction:
                     // a spurious re-poll after eos (no in-tree driver does

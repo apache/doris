@@ -21,8 +21,10 @@
 #include <utility>
 
 #include "cloud/config.h"
+#include "common/exception.h"
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset.h"
@@ -70,15 +72,12 @@ int64_t QueryCacheHandle::get_cache_total_rows() {
 
 Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
                           const std::vector<int>& slot_orders, int64_t cache_size,
-                          int64_t delta_count) {
+                          int64_t delta_count, int64_t entry_max_bytes) {
     DorisMetrics::instance()->query_cache_write_back_total->increment(1);
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
-    // An entry larger than its target shard can never be admitted, and a disabled cache
-    // admits nothing. Skip it before copying the blocks.
-    if (std::cmp_greater(cache_size, max_entry_charge(key))) {
+    if (cache_size > entry_max_bytes || std::cmp_greater(cache_size, max_entry_charge(key))) {
         return Status::OK();
     }
-
     CacheResult cache_result;
     for (auto& block_data : res) {
         cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());
@@ -86,10 +85,22 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
         auto& mutable_block = scoped_mutable_block.mutable_block();
         RETURN_IF_ERROR(mutable_block.merge(*block_data));
     }
-    auto cache_value_ptr = std::make_unique<QueryCache::CacheValue>(
-            version, std::move(cache_result), slot_orders, delta_count, cache_size);
 
-    QueryCacheHandle handle(this, LRUCachePolicy::insert(key, cache_value_ptr.release(), cache_size,
+    // Charge each retained digest once to the entry, including aliases across blocks.
+    // Its buffers are already accounted by the cache allocator. Only the original
+    // estimate belongs in the LRU's manual value tracking.
+    const auto budget = static_cast<size_t>(entry_max_bytes - cache_size);
+    size_t digest_bytes;
+    RETURN_IF_CATCH_EXCEPTION(digest_bytes =
+                                      QuantileState::own_cache_digests(cache_result, budget));
+    if (digest_bytes > budget) {
+        return Status::OK();
+    }
+    const auto charge = cache_size + static_cast<int64_t>(digest_bytes);
+    auto cache_value_ptr = std::make_unique<QueryCache::CacheValue>(
+            version, std::move(cache_result), slot_orders, delta_count, charge);
+
+    QueryCacheHandle handle(this, LRUCachePolicy::insert(key, cache_value_ptr.release(), charge,
                                                          cache_size, CachePriority::NORMAL));
     return Status::OK();
 }

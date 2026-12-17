@@ -263,7 +263,8 @@ public:
     bool lookup_any_version(const CacheKey& key, QueryCacheHandle* handle);
 
     Status insert(const CacheKey& key, int64_t version, CacheResult& result,
-                  const std::vector<int>& slot_orders, int64_t cache_size, int64_t delta_count = 0);
+                  const std::vector<int>& slot_orders, int64_t cache_size, int64_t delta_count = 0,
+                  int64_t entry_max_bytes = INT64_MAX);
 };
 
 // The per-fragment-instance decision of how the query cache participates in the

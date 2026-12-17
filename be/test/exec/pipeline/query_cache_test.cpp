@@ -34,13 +34,16 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_file.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "json2pb/json_to_pb.h"
@@ -58,6 +61,7 @@
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/tdigest.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -318,6 +322,136 @@ TEST_F(QueryCacheTest, insert_and_lookup) {
         EXPECT_EQ(handle2.get_cache_slot_orders()->size(), 3);
         EXPECT_EQ(handle2.get_cache_version(), 42);
     }
+}
+
+DORIS_TEST_CONFIG(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
+    auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+    auto producer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "producer");
+    int64_t block_bytes = 0;
+    int64_t digest_bytes = 0;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(producer);
+        QuantileState value;
+        for (int i = 0; i < 4096; ++i) {
+            value.add_value(i);
+        }
+        CacheResult input;
+        for (int i = 0; i < 2; ++i) {
+            auto column = ColumnQuantileState::create();
+            column->get_data().assign(2, value);
+            auto block = Block::create_unique();
+            block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+            block_bytes += static_cast<int64_t>(block->allocated_bytes());
+            input.emplace_back(std::move(block));
+        }
+        // Only the unprocessed centroids have allocated storage in a compact copy.
+        digest_bytes = 4096 * sizeof(Centroid);
+        const auto charge = block_bytes + digest_bytes;
+        ASSERT_TRUE(cache->insert("quantiles", 1, input, {0}, block_bytes, 0, charge - 1).ok());
+        QueryCacheHandle handle;
+        EXPECT_FALSE(cache->lookup("quantiles", 1, &handle));
+        EXPECT_EQ(baseline, cache_tracker->consumption());
+        ASSERT_TRUE(cache->insert("quantiles", 1, input, {0}, block_bytes, 0, charge).ok());
+        ASSERT_TRUE(cache->lookup("quantiles", 1, &handle));
+        EXPECT_EQ(charge, handle.get_cache_total_bytes());
+        EXPECT_EQ(block_bytes, cache->value_mem_consumption());
+        auto& cached = *handle.get_cache_result();
+        const auto get_row = [&](size_t block, size_t row) -> const QuantileState& {
+            return assert_cast<const ColumnQuantileState&>(
+                           *cached[block]->get_by_position(0).column)
+                    .get_element(row);
+        };
+        EXPECT_NE(value._tdigest_ptr, get_row(0, 0)._tdigest_ptr);
+        EXPECT_EQ(get_row(0, 0)._tdigest_ptr, get_row(1, 1)._tdigest_ptr);
+        EXPECT_EQ(4, get_row(0, 0)._tdigest_ptr.use_count());
+    }
+    EXPECT_EQ(0, producer->consumption());
+    EXPECT_EQ(baseline + digest_bytes, cache_tracker->consumption());
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "reader");
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        QuantileState retained;
+        {
+            QueryCacheHandle handle;
+            ASSERT_TRUE(cache->lookup("quantiles", 1, &handle));
+            retained = assert_cast<const ColumnQuantileState&>(
+                               *handle.get_cache_result()->front()->get_by_position(0).column)
+                               .get_element(0);
+            auto copy = retained;
+            copy.add_value(5000);
+            EXPECT_GT(reader->consumption(), 0);
+            EXPECT_EQ(5000, copy.get_value_by_percentile(1));
+        }
+        cache->prune_all(true);
+        EXPECT_EQ(0, cache->value_mem_consumption());
+        EXPECT_EQ(0, reader->consumption());
+        EXPECT_EQ(4095, retained.get_value_by_percentile(1));
+        EXPECT_EQ(0, reader->consumption());
+        EXPECT_GT(cache_tracker->consumption(), baseline);
+    }
+    EXPECT_EQ(0, reader->consumption());
+    EXPECT_EQ(baseline, cache_tracker->consumption());
+}
+
+DORIS_TEST_CONFIG(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
+    auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
+    const auto tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = tracker->consumption();
+    CacheResult input;
+    auto column = ColumnQuantileState::create();
+    auto& rows = column->get_data();
+    rows.resize(2);
+    for (int i = 0; i < 4096; ++i) {
+        rows[0].add_value(i);
+        rows[1].add_value(i + 1);
+    }
+    auto block = Block::create_unique();
+    block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    const auto bytes = static_cast<int64_t>(block->allocated_bytes());
+    input.emplace_back(std::move(block));
+    ASSERT_TRUE(cache->insert("replace", 1, input, {0}, bytes).ok());
+    const auto stored = tracker->consumption();
+    ASSERT_GT(stored, baseline);
+    {
+        // Leave room for one compact copy and its map node, but not the second copy.
+        const auto previous_limit = tracker->limit();
+        Defer restore {[&] { tracker->set_limit(previous_limit); }};
+        tracker->set_limit(stored + 6144 * static_cast<int64_t>(sizeof(Centroid)));
+        Status status;
+        std::thread writer([&] { status = cache->insert("replace", 2, input, {0}, bytes); });
+        writer.join();
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code());
+        EXPECT_EQ(stored, tracker->consumption());
+    }
+    {
+        QueryCacheHandle old;
+        ASSERT_TRUE(cache->lookup("replace", 1, &old));
+        // Incremental write-back must not share buffers with the independently pinned entry.
+        ASSERT_TRUE(cache->insert("replace", 2, *old.get_cache_result(), {0}, bytes).ok());
+        QueryCacheHandle updated;
+        ASSERT_TRUE(cache->lookup("replace", 2, &updated));
+        auto first_holder = [](QueryCacheHandle& handle) {
+            return assert_cast<const ColumnQuantileState&>(
+                           *handle.get_cache_result()->front()->get_by_position(0).column)
+                    .get_element(0)
+                    ._tdigest_ptr;
+        };
+        EXPECT_NE(first_holder(old), first_holder(updated));
+        EXPECT_EQ(2 * (stored - baseline), tracker->consumption() - baseline);
+    }
+    EXPECT_EQ(stored, tracker->consumption());
+    cache->prune_all(true);
+    EXPECT_EQ(baseline, tracker->consumption());
 }
 
 DORIS_TEST_CONFIG(QueryCacheTest, PruneAllSwitchesToQueryCacheMemTracker) {

@@ -29,6 +29,8 @@
 
 namespace doris {
 
+class Block;
+class MutableBlock;
 class TDigest;
 
 const static int QUANTILE_STATE_EXPLICIT_MAX_NUM = 2048;
@@ -52,6 +54,15 @@ public:
     QuantileState(const QuantileState& other) = default;
     QuantileState& operator=(QuantileState&& other) noexcept = default;
     QuantileState(QuantileState&& other) noexcept = default;
+
+    // Charge the newly retained rows [first_row, end) to the current limiter.
+    // The destination block must own its columns, including nested columns.
+    static void own_batch_digests(MutableBlock& block, size_t first_row);
+
+    // Pin a private snapshot per distinct holder across all blocks of a cache entry.
+    // Stop once the retained capacity (absent from Block::allocated_bytes()) exceeds
+    // budget. The caller must discard the entry when the returned size exceeds budget.
+    static size_t own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget);
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;
@@ -79,6 +90,7 @@ private:
     // Copies share a digest until the first sample write. Concurrent const
     // operations are supported; mutating the same state requires exclusive access.
     struct TDigestHolder;
+    struct DigestCopies;
     TDigest& _mutable_tdigest();
     void _add_to_digest(TDigest& digest, double value) const;
     size_t _explicit_limit() const;
