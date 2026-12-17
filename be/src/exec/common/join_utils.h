@@ -280,10 +280,10 @@ void update_primary_key_bounds(const IColumn& column, size_t first_row, const ui
             if (const auto* nullable = check_and_get_column<ColumnNullable>(nested)) {
                 nested = &nullable->get_nested_column();
             }
-            const auto raw = nested->get_raw_data();
-            DORIS_CHECK(raw.size == sizeof(FieldType));
+            const auto elem = nested->get_data_at(0);
+            DORIS_CHECK(elem.size == sizeof(FieldType));
             FieldType value {};
-            std::memcpy(&value, raw.data, sizeof(FieldType));
+            std::memcpy(&value, elem.data, sizeof(FieldType));
             bounds.min_key = std::min(bounds.min_key, value);
             bounds.max_key = std::max(bounds.max_key, value);
         }
@@ -300,7 +300,10 @@ void update_primary_key_bounds(const IColumn& column, size_t first_row, const ui
     }
 
     const auto raw = nested->get_raw_data();
-    DORIS_CHECK(raw.size == num_rows * sizeof(FieldType));
+    // ColumnVector::get_raw_data() and ColumnDecimal::get_raw_data() store
+    // element count (not bytes) in StringRef::size; get_data_at(0) checks byte width.
+    DORIS_CHECK(raw.size == num_rows);
+    DORIS_CHECK(nested->get_data_at(0).size == sizeof(FieldType));
     const auto* input_keys = reinterpret_cast<const FieldType*>(raw.data);
     FieldType min_key = bounds.min_key;
     FieldType max_key = bounds.max_key;
