@@ -1807,6 +1807,22 @@ public class PaimonScanNodeTest {
     }
 
     @Test
+    public void testPartitionedBinlogReadsPartitionColumnsFromPaimon() throws Exception {
+        PaimonScanNode node = newTestNode(new PlanNodeId(0), new TupleId(0), sv);
+        PaimonSource source = Mockito.mock(PaimonSource.class);
+        Table table = Mockito.mock(Table.class);
+        PaimonSysExternalTable sysTable = Mockito.mock(PaimonSysExternalTable.class);
+        Mockito.lenient().when(source.getPaimonTable()).thenReturn(table);
+        Mockito.when(source.getExternalTable()).thenReturn(sysTable);
+        Mockito.lenient().when(table.partitionKeys()).thenReturn(Collections.singletonList("region"));
+        Mockito.when(sysTable.isDataTable()).thenReturn(true);
+        Mockito.when(sysTable.getSysTableType()).thenReturn("binlog");
+        node.setSource(source);
+
+        Assert.assertEquals(Collections.emptyList(), node.getPathPartitionKeys());
+    }
+
+    @Test
     public void testGetPathPartitionKeysReturnsEmptyForMetadataSystemTable() throws Exception {
         PaimonScanNode node = newTestNode(new PlanNodeId(0), new TupleId(0), sv);
         PaimonSource source = Mockito.mock(PaimonSource.class);

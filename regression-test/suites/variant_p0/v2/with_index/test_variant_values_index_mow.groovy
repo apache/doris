@@ -26,6 +26,7 @@ suite("test_variant_values_index_mow", "p0,nonConcurrent") {
     sql "SET enable_prune_nested_column=false"
     sql "SET enable_common_expr_pushdown=true"
     sql "SET debug_variant_enable_doc_mode=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
     sql "SET debug_variant_max_subcolumns_count=0"
     sql "SET debug_variant_enable_typed_paths_to_sparse=false"
     sql "SET debug_variant_enable_nested_group=false"
@@ -36,7 +37,7 @@ suite("test_variant_values_index_mow", "p0,nonConcurrent") {
         INDEX values_idx(v) USING INVERTED PROPERTIES("variant_index_scope"="values","parser"="english"))
         UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES("replication_num"="1","disable_auto_compaction"="true",
-                   "enable_unique_key_merge_on_write"="true","inverted_index_storage_format"="SNII")"""
+                   "enable_unique_key_merge_on_write"="true","inverted_index_storage_format"="SNII", "variant_escape_dots_in_keys"="false")"""
     def check = { String phase, List queries, boolean emit = true ->
         sql "SYNC"
         def results = []

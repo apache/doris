@@ -19,8 +19,12 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.AnalyzeProperties;
 import org.apache.doris.backup.CatalogMocker;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.PartitionNamesInfo;
 import org.apache.doris.info.TableNameInfo;
@@ -32,6 +36,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.statistics.AnalysisInfo;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
@@ -132,13 +137,66 @@ public class AnalyzeTableCommandTest {
     }
 
     @Test
-    void testSampleAnalyzeWithHotValueRejected() {
+    void testSampleAnalyzeWithHotValueAccepted(@Mocked CatalogMgr catalogMgr, @Mocked CatalogIf catalog,
+            @Mocked DatabaseIf database, @Mocked TableIf table) throws AnalysisException {
+        // WITH HOT VALUE is accepted on a sample analyze: the flag only selects the hot value
+        // template of a full analyze, while a sample analyze collects hot values depending on the
+        // estimator it picks per column at execution time.
+        new Expectations() {
+            {
+                ctx.getEnv();
+                result = env;
+                env.getCatalogMgr();
+                result = catalogMgr;
+                catalogMgr.getCatalogOrAnalysisException(internalCtl);
+                result = catalog;
+                catalog.getDbOrAnalysisException(CatalogMocker.TEST_DB_NAME);
+                result = database;
+                database.getTableOrAnalysisException(CatalogMocker.TEST_TBL_NAME);
+                result = table;
+                ConnectContext.get();
+                result = ctx;
+                Env.getCurrentEnv();
+                result = env;
+                env.getAccessManager();
+                result = accessManager;
+                accessManager.checkTblPriv(ctx, internalCtl, CatalogMocker.TEST_DB_NAME, CatalogMocker.TEST_TBL_NAME,
+                        PrivPredicate.SELECT);
+                result = true;
+                table.getSchemaAllIndexes(false);
+                result = ImmutableSet.of();
+            }
+        };
+
         NereidsParser parser = new NereidsParser();
         AnalyzeTableCommand command = (AnalyzeTableCommand) parser.parseSingle(
                 "ANALYZE TABLE test_db.test_tbl WITH SAMPLE ROWS 100 WITH HOT VALUE");
-        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
-                () -> command.validate(ctx));
-        Assertions.assertEquals("Sample analyze always collects hot value", exception.getDetailMessage());
+        Assertions.assertDoesNotThrow(() -> command.validate(ctx));
+        Assertions.assertTrue(command.getAnalyzeProperties().hasCollectHotValue());
+        Assertions.assertEquals(AnalysisInfo.AnalysisMethod.SAMPLE, command.getAnalysisMethod());
+    }
+
+    @Test
+    void testSampleAnalyzeDatabaseWithHotValueAccepted(@Mocked CatalogIf catalog, @Mocked DatabaseIf database)
+            throws AnalysisException {
+        // The rejection lived in the validate shared by both commands, so ANALYZE DATABASE accepts
+        // the flag as well.
+        new Expectations() {
+            {
+                Env.getCurrentEnv();
+                result = env;
+                env.getCurrentCatalog();
+                result = catalog;
+                catalog.getDbOrAnalysisException(CatalogMocker.TEST_DB_NAME);
+                result = database;
+            }
+        };
+
+        NereidsParser parser = new NereidsParser();
+        AnalyzeDatabaseCommand command = (AnalyzeDatabaseCommand) parser.parseSingle(
+                "ANALYZE DATABASE test_db WITH SAMPLE ROWS 100 WITH HOT VALUE");
+        Assertions.assertDoesNotThrow(() -> command.validate(ctx));
+        Assertions.assertEquals(AnalysisInfo.AnalysisMethod.SAMPLE, command.getAnalysisMethod());
     }
 
     private Map<String, String> defaultAnalyzeProperties() {

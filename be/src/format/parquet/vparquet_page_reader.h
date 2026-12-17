@@ -137,7 +137,6 @@ public:
             int64_t next_page_offset = _offset_index->page_locations[_page_index].offset;
             _offset = next_page_offset;
             _next_header_offset = next_page_offset;
-            _state = INITIALIZED;
         } else {
             if (UNLIKELY(_offset == _start_offset)) {
                 return Status::Corruption("should parse first page.");
@@ -150,15 +149,15 @@ public:
             }
 
             _offset = _next_header_offset;
-            _state = INITIALIZED;
         }
+        _reset_page();
 
         return Status::OK();
     }
 
     Status dict_next_page() {
         if constexpr (OFFSET_INDEX) {
-            _state = INITIALIZED;
+            _reset_page();
             return Status::OK();
         } else {
             return next_page();
@@ -205,6 +204,11 @@ public:
 
     size_t end_row() const { return _end_row; }
 
+    bool page_cache_enabled() const {
+        return _page_read_ctx.enable_parquet_file_page_cache &&
+               !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr;
+    }
+
     // Accessors for cache handle
     bool has_page_cache_handle() const { return _page_cache_handle.cache() != nullptr; }
     const doris::PageCacheHandle& page_cache_handle() const { return _page_cache_handle; }
@@ -213,6 +217,14 @@ public:
     }
 
 private:
+    void _reset_page() {
+        // Header lookup can be disabled for the next page and re-enabled before its payload read.
+        // Release the previous hit on every page transition, even when no lookup will run.
+        _page_cache_handle = PageCacheHandle();
+        _is_cache_payload_decompressed = true;
+        _state = INITIALIZED;
+    }
+
     enum PageReaderState { INITIALIZED, HEADER_PARSED, DATA_LOADED };
     PageReaderState _state = INITIALIZED;
     PageStatistics _page_statistics;

@@ -3487,6 +3487,105 @@ TEST_F(CollectionStatisticsTest, BuildFieldNameWithoutSuffix) {
     EXPECT_EQ(collector.build_field_name(42, ""), "42");
 }
 
+// SEARCH keys its statistics by the field itself, and '@' is legal in a VARIANT key, so the key of
+// a MATCH must not be a string that a field name can spell.
+TEST_F(CollectionStatisticsTest, MatchStatisticsFieldIsNeverAFieldName) {
+    TestablePredicateCollector collector;
+    const auto field = [&](const std::string& suffix) {
+        return segment_v2::inverted_index::StringHelper::to_wstring(
+                collector.build_field_name(9016, suffix));
+    };
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004), field("v.key@2004"));
+    EXPECT_NE(segment_v2::match_statistics_field(field(""), 2004), field("@2004"));
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
+              segment_v2::match_statistics_field(field("v.key"), 2005));
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
+              segment_v2::match_statistics_field(field("v.ke"), 2004));
+}
+
+// A MATCH on v['key'] and a SEARCH on the VARIANT key "key@2004" read different fields through one
+// parent index, so they keep separate statistics instead of colliding on one entry.
+TEST_F(CollectionStatisticsTest, MatchAndSearchOnLookalikeVariantKeysKeepSeparateStatistics) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    constexpr int32_t kVariantUid = 9016;
+
+    TabletColumn variant_col;
+    variant_col.set_unique_id(kVariantUid);
+    variant_col.set_name("v");
+    variant_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    tablet_schema->append_column(variant_col);
+
+    TabletColumn sub_col;
+    sub_col.set_unique_id(-1);
+    sub_col.set_name("v.key");
+    sub_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    sub_col.set_parent_unique_id(kVariantUid);
+    sub_col.set_path_info(PathInData("v.key"));
+    tablet_schema->append_column(sub_col);
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_id(2004);
+    index_pb.set_index_name("variant_parent_idx");
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.add_col_unique_id(kVariantUid);
+    (*index_pb.mutable_properties())["parser"] = "english";
+    (*index_pb.mutable_properties())["support_phrase"] = "true";
+    TabletIndex index;
+    index.init_from_pb(index_pb);
+    tablet_schema->append_index(std::move(index));
+
+    constexpr int kSlotId = 46;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kVariantUid, "v.key",
+                                                        {"key"});
+    auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    auto cast_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::CAST_EXPR);
+    cast_expr->_data_type = std::make_shared<DataTypeString>();
+    cast_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVSlotRef>("v.key", SlotId(kSlotId)));
+    match_expr->_children.push_back(cast_expr);
+    match_expr->_children.push_back(std::make_shared<collection_statistics::MockVLiteral>("apple"));
+
+    TSearchClause clause;
+    clause.clause_type = "TERM";
+    clause.field_name = "v.key@2004";
+    clause.value = "pear";
+    clause.__isset.field_name = true;
+    clause.__isset.value = true;
+    TSearchFieldBinding binding;
+    binding.field_name = "v.key@2004";
+    binding.slot_index = 0;
+    binding.is_variant_subcolumn = true;
+    binding.__isset.is_variant_subcolumn = true;
+    binding.parent_field_name = "v";
+    binding.__isset.parent_field_name = true;
+    binding.subcolumn_path = "key@2004";
+    binding.__isset.subcolumn_path = true;
+    binding.index_properties["parser"] = "english";
+    binding.index_properties["support_phrase"] = "true";
+    binding.__isset.index_properties = true;
+
+    VExprContextSPtrs contexts = create_search_contexts(std::move(clause), {std::move(binding)});
+    contexts.insert(contexts.begin(), std::make_shared<VExprContext>(match_expr));
+
+    CollectInfoMap collect_infos;
+    auto status = stats_->extract_collect_info(runtime_state_.get(), contexts, tablet_schema,
+                                               &collect_infos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(collect_infos.size(), 2U);
+    const std::wstring match_field = segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(kVariantUid) + ".v.key");
+    const std::wstring search_field = segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(kVariantUid) + ".v.key@2004");
+    auto match_it = collect_infos.find(segment_v2::match_statistics_field(match_field, 2004));
+    ASSERT_NE(match_it, collect_infos.end());
+    EXPECT_EQ(match_it->second.lucene_field, match_field);
+    EXPECT_EQ(match_it->second.unique_terms, std::vector<std::string>({"apple"}));
+    auto search_it = collect_infos.find(search_field);
+    ASSERT_NE(search_it, collect_infos.end());
+    EXPECT_EQ(search_it->second.lucene_field, search_field);
+    EXPECT_EQ(search_it->second.unique_terms, std::vector<std::string>({"pear"}));
+}
+
 TEST_F(CollectionStatisticsTest, MatchScoresLegacyMetadataUsingTheResolvedPolicy) {
     IndexPolicyMgr policy_mgr;
     auto* exec_env = ExecEnv::GetInstance();

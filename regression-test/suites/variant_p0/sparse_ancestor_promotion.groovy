@@ -18,22 +18,28 @@
 suite("sparse_ancestor_promotion", "p0") {
     // V2 execution keeps a JSON string as a string Variant value; V1 parsed it on insert.
     def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    // V1 shards the sparse column with variant_sparse_hash_shard_count, V2 with variant_doc_hash_shard_count
+    def shardCountProperty = variantV2Function ? "variant_doc_hash_shard_count" : "variant_sparse_hash_shard_count"
     sql "SET debug_variant_enable_doc_mode = false"
+    sql "SET debug_variant_doc_materialization_min_rows = 0"
     def backendIPs = [:]
     def backendHttpPorts = [:]
     getBackendIpHttpPort(backendIPs, backendHttpPorts)
     def checkFullStatus = { String tableName ->
         // Waiting for completion alone also accepts a failed compaction with intact old
         // rowsets. Record its status so unchanged query results cannot hide that failure.
-        for (def tablet : sql_return_maparray("SHOW TABLETS FROM ${tableName}")) {
+        def tablets = sql_return_maparray("SHOW TABLETS FROM ${tableName}")
+        assertFalse(tablets.isEmpty(), "No replicas found for ${tableName}")
+        for (def tablet : tablets) {
             def (code, out, err) = be_show_tablet_status(
                 backendIPs["${tablet.BackendId}"], backendHttpPorts["${tablet.BackendId}"], tablet.TabletId)
             if (code != 0) {
                 throw new Exception("Unable to read compaction status: ${err}")
             }
-            def status = parseJson(out)["last full status"].toString().replace("'", "''")
-            qt_full_status "SELECT '${status}'"
+            def status = parseJson(out)["last full status"].toString()
+            assertEquals("[OK]", status, "Tablet ${tablet.TabletId} on BE ${tablet.BackendId}")
         }
+        qt_full_status "SELECT '[OK]'"
     }
     for (def storageFormat : ["V2", "V3"]) {
         for (def shardCount : [1, 3]) {
@@ -47,7 +53,7 @@ suite("sparse_ancestor_promotion", "p0") {
                         v VARIANT<PROPERTIES(
                             "variant_max_subcolumns_count"="1",
                             "variant_enable_nested_group"="false",
-                            "variant_sparse_hash_shard_count"="${shardCount}"
+                            "${shardCountProperty}"="${shardCount}"
                         )>
                     ) ${keyModel} KEY(id)
                     DISTRIBUTED BY HASH(id) BUCKETS 1

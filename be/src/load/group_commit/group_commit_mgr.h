@@ -58,13 +58,14 @@ public:
                    int64_t schema_version, int64_t index_size,
                    std::shared_ptr<std::atomic_size_t> all_block_queues_bytes,
                    bool wait_internal_group_commit_finish, int64_t group_commit_interval_ms,
-                   int64_t group_commit_data_bytes)
+                   int64_t group_commit_data_bytes, DataTypes data_types)
             : load_instance_id(load_instance_id),
               label(label),
               txn_id(txn_id),
               schema_version(schema_version),
               index_size(index_size),
               wait_internal_group_commit_finish(wait_internal_group_commit_finish),
+              _data_types(std::move(data_types)),
               _group_commit_interval_ms(group_commit_interval_ms),
               _start_time(std::chrono::steady_clock::now()),
               _last_print_time(_start_time),
@@ -80,6 +81,7 @@ public:
     Status remove_load_id(const UniqueId& load_id);
     void cancel(const Status& st);
     bool need_commit() const { return _need_commit.load(); }
+    bool matches_data_types(const DataTypes& data_types) const;
 
     Status create_wal(int64_t db_id, int64_t tb_id, int64_t wal_id, const std::string& import_label,
                       WalManager* wal_manager, std::vector<TSlotDescriptor>& slot_desc,
@@ -133,6 +135,9 @@ private:
     std::vector<std::shared_ptr<Dependency>> _read_deps;
     std::list<BlockData> _block_queue;
 
+    // Execution types of the internal plan; a config switch must not change an open queue.
+    const DataTypes _data_types;
+
     // wal
     std::string _wal_base_path;
     std::shared_ptr<VWalWriter> _v_wal_writer;
@@ -168,7 +173,8 @@ public:
                                       std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                       int be_exe_version, TGroupCommitMode::type group_commit_mode,
                                       std::shared_ptr<Dependency> create_plan_dep,
-                                      std::shared_ptr<Dependency> put_block_dep);
+                                      std::shared_ptr<Dependency> put_block_dep,
+                                      const DataTypes& data_types);
     Status get_load_block_queue(const TUniqueId& instance_id,
                                 std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                 std::shared_ptr<Dependency> get_block_dep);
@@ -200,10 +206,13 @@ private:
     // fragment_instance_id to load_block_queue
     std::unordered_map<UniqueId, std::shared_ptr<LoadBlockQueue>> _load_block_queues;
     bool _is_creating_plan_fragment = false;
-    // user_load_id -> <create_plan_dep, put_block_dep, base_schema_version, index_size>
-    std::unordered_map<UniqueId, std::tuple<std::shared_ptr<Dependency>,
-                                            std::shared_ptr<Dependency>, int64_t, int64_t>>
+    // user_load_id -> <create_plan_dep, put_block_dep, base_schema_version, index_size, data_types, pending_at_submission>
+    std::unordered_map<UniqueId,
+                       std::tuple<std::shared_ptr<Dependency>, std::shared_ptr<Dependency>, int64_t,
+                                  int64_t, DataTypes, bool>>
             _create_plan_deps;
+    // Requests whose serialized types no longer match a newly created plan.
+    std::set<UniqueId> _incompatible_load_ids;
     std::string _create_plan_failed_reason;
     int _create_plan_be_exe_version = 0;
     int64_t _create_plan_start_time_ms = 0;
@@ -225,7 +234,8 @@ public:
                                       std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                       int be_exe_version, TGroupCommitMode::type group_commit_mode,
                                       std::shared_ptr<Dependency> create_plan_dep,
-                                      std::shared_ptr<Dependency> put_block_dep);
+                                      std::shared_ptr<Dependency> put_block_dep,
+                                      const DataTypes& data_types);
     void remove_load_id(int64_t table_id, const UniqueId& load_id);
     std::promise<Status> debug_promise;
     std::future<Status> debug_future = debug_promise.get_future();

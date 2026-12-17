@@ -22,6 +22,7 @@
 #include "common/cast_set.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "storage/index/ann/ann_index_writer.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_fs_directory.h"
@@ -1154,7 +1155,10 @@ Status IndexBuilder::_add_data(const std::string& column_name,
             auto element_cnt = size_t((unsigned long)(*data_ptr));
             auto offset_data = *(data_ptr + 1);
             const auto* offsets_ptr = (const uint8_t*)offset_data;
-            if (element_cnt > 0) {
+            // ANN must consume empty rows too: they either fail validation or occupy
+            // data-file row IDs that subsequent non-empty vectors must not reuse.
+            if (element_cnt > 0 ||
+                dynamic_cast<segment_v2::AnnIndexColumnWriter*>(index_column_writer) != nullptr) {
                 auto data = *(data_ptr + 2);
                 auto nested_null_map = *(data_ptr + 3);
                 RETURN_IF_ERROR(index_column_writer->add_array_values(

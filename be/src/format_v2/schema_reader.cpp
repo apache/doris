@@ -49,9 +49,8 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     file->range_start_offset = range.start_offset;
     file->range_size = range.__isset.size ? range.size : -1;
     file->fs_name = range.fs_name;
-    if (range.__isset.file_cache_admission) {
-        file->file_cache_admission = range.file_cache_admission;
-    }
+    // The TVF schema RPC precedes planning and carries no table format marker.
+    file->set_cache_policy(range, properties->system_type, /*tvf_schema_request=*/true);
     const bool timestamp_tz =
             params.__isset.enable_mapping_timestamp_tz && params.enable_mapping_timestamp_tz;
     const bool varbinary =

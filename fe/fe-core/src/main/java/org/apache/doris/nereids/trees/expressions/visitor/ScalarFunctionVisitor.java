@@ -233,6 +233,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Factorial;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Field;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FindInSet;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FirstSignificantSubdomain;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FlGetBinary;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Fmod;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Format;
@@ -250,6 +251,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Gcd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GetFormat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GetVariantType;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Greatest;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.H3CellToBoundary;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.H3CellToLatLng;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.H3LatLngToCell;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Hex;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HllCardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HllEmpty;
@@ -1511,6 +1515,10 @@ public interface ScalarFunctionVisitor<R, C> {
         return visitScalarFunction(firstSignificantSubdomain, context);
     }
 
+    default R visitFlGetBinary(FlGetBinary function, C context) {
+        return visitScalarFunction(function, context);
+    }
+
     default R visitFloor(Floor floor, C context) {
         return visitScalarFunction(floor, context);
     }
@@ -2461,6 +2469,18 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitStPoint(StPoint stPoint, C context) {
         return visitScalarFunction(stPoint, context);
+    }
+
+    default R visitH3CellToBoundary(H3CellToBoundary function, C context) {
+        return visitScalarFunction(function, context);
+    }
+
+    default R visitH3CellToLatLng(H3CellToLatLng function, C context) {
+        return visitScalarFunction(function, context);
+    }
+
+    default R visitH3LatLngToCell(H3LatLngToCell function, C context) {
+        return visitScalarFunction(function, context);
     }
 
     default R visitStPolyfromtext(StPolyfromtext stPolyfromtext, C context) {

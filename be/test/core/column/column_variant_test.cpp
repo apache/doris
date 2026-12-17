@@ -31,11 +31,13 @@
 
 #include "agent/be_exec_version_manager.h"
 #include "common/cast_set.h"
+#include "common/exception.h"
 #include "core/block/block.h"
 #include "core/column/column_variant.cpp"
 #include "core/column/common_column_test.h"
 #include "core/column/subcolumn_tree.h"
 #include "core/column/variant_column_utils.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/define_primitive_type.h"
@@ -3711,6 +3713,46 @@ TEST_F(ColumnVariantTest, deserialize_mixed_array_elements) {
     EXPECT_EQ(static_cast<int>(base_type->get_primitive_type()),
               static_cast<int>(PrimitiveType::TYPE_JSONB))
             << subcolumn.get_least_common_type()->get_name();
+}
+
+TEST_F(ColumnVariantTest, reject_mixed_variant_layouts) {
+    auto v1 = ColumnVariant::create(0, false);
+    v1->insert_many_defaults(1);
+    auto v2 = ColumnVariantV2::create();
+    v2->insert_many_defaults(1);
+    IColumn::Selector selector {0};
+
+    // Appending one implementation into the other must fail instead of corrupting the columns.
+    auto v1_dst = v1->clone_empty();
+    EXPECT_THROW(v2->append_data_by_selector(v1_dst, selector), Exception);
+    auto v2_dst = v2->clone_empty();
+    EXPECT_THROW(v1->append_data_by_selector(v2_dst, selector), Exception);
+
+    EXPECT_THROW(v1->insert_from(*v2, 0), Exception);
+    EXPECT_THROW(v2->insert_from(*v1, 0), Exception);
+    EXPECT_THROW(v2->append_data_by_selector(v1_dst, selector, 0, 1), Exception);
+    EXPECT_THROW(v1->append_data_by_selector(v2_dst, selector, 0, 1), Exception);
+    EXPECT_EQ(v1_dst->size(), 0);
+    EXPECT_EQ(v2_dst->size(), 0);
+
+    EXPECT_THROW(v1->insert_indices_from(*v2, selector.data(), selector.data() + 1), Exception);
+    EXPECT_THROW(v2->insert_indices_from(*v1, selector.data(), selector.data() + 1), Exception);
+    // Even an empty index range must reject the source before finalizing the destination.
+    EXPECT_THROW(v1->insert_indices_from(*v2, selector.data(), selector.data()), Exception);
+    EXPECT_THROW(v2->insert_indices_from(*v1, selector.data(), selector.data()), Exception);
+    EXPECT_THROW(v1->insert_range_from(*v2, 0, 1), Exception);
+    EXPECT_THROW(v2->insert_range_from(*v1, 0, 1), Exception);
+
+    EXPECT_EQ(v1->size(), 1);
+    EXPECT_EQ(v2->size(), 1);
+
+    // The same physical layout keeps working.
+    auto v1_ok = v1->clone_empty();
+    EXPECT_NO_THROW(v1->append_data_by_selector(v1_ok, selector));
+    EXPECT_EQ(v1_ok->size(), 1);
+    auto v2_ok = v2->clone_empty();
+    EXPECT_NO_THROW(v2->append_data_by_selector(v2_ok, selector));
+    EXPECT_EQ(v2_ok->size(), 1);
 }
 
 } // namespace doris

@@ -286,7 +286,22 @@ public:
 
     int64_t num_segments() const { return _rowset_meta_pb.num_segments(); }
 
-    void set_num_segments(int64_t num_segments) { _rowset_meta_pb.set_num_segments(num_segments); }
+    void set_num_segments(int64_t num_segments) {
+        if (num_segments != _rowset_meta_pb.num_segments()) {
+            clear_variant_desc_fingerprint();
+        }
+        _rowset_meta_pb.set_num_segments(num_segments);
+    }
+
+    const RowsetVariantDescFingerprintPB& variant_desc_fingerprint() const {
+        return _rowset_meta_pb.variant_desc_fingerprint();
+    }
+
+    RowsetVariantDescFingerprintPB* mutable_variant_desc_fingerprint() {
+        return _rowset_meta_pb.mutable_variant_desc_fingerprint();
+    }
+
+    void clear_variant_desc_fingerprint() { _rowset_meta_pb.clear_variant_desc_fingerprint(); }
 
     // Convert to RowsetMetaPB, skip_schema is only used by cloud to separate schema from rowset meta.
     void to_rowset_pb(RowsetMetaPB* rs_meta_pb, bool skip_schema = false) const;

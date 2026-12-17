@@ -38,6 +38,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -139,6 +140,9 @@ public class DeleteFromCommand extends Command implements ForwardWithSync, Expla
         } catch (Exception e) {
             // Table not found, will be handled by regular error flow
         }
+
+        // Reject even a constant-false predicate before the empty-plan shortcut reports success.
+        HMSExternalTable.checkWriteTarget(table, "DELETE");
 
         // Route to IcebergDeleteCommand for Iceberg tables
         if (table instanceof org.apache.doris.datasource.iceberg.IcebergExternalTable) {
@@ -514,6 +518,7 @@ public class DeleteFromCommand extends Command implements ForwardWithSync, Expla
     private OlapTable getTargetTable(ConnectContext ctx) {
         List<String> qualifiedTableName = RelationUtil.getQualifierName(ctx, nameParts);
         TableIf table = RelationUtil.getTable(qualifiedTableName, ctx.getEnv(), Optional.empty());
+        HMSExternalTable.checkWriteTarget(table, "DELETE");
         if (!(table instanceof OlapTable)) {
             throw new AnalysisException("delete command could be only used on olap table");
         }

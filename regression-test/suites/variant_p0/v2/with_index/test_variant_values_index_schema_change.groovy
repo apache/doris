@@ -24,6 +24,8 @@ suite("test_variant_values_index_schema_change", "p0,nonConcurrent") {
     sql "SET enable_common_expr_pushdown=true"
     sql "SET debug_variant_enable_doc_mode=false"
     sql "SET debug_variant_enable_nested_group=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_enable_typed_paths_to_sparse=false"
     sql "SET debug_variant_max_subcolumns_count=10"
     sql "SET enable_add_index_for_new_data=true"
     def waitColumn = { String table ->
@@ -122,7 +124,7 @@ suite("test_variant_values_index_schema_change", "p0,nonConcurrent") {
         INDEX path_idx(v) USING INVERTED PROPERTIES("parser"="english","lower_case"="false"),
         INDEX tag_idx(v) USING INVERTED PROPERTIES("field_pattern"="tag*","parser"="unicode"))
         DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES("replication_num"="1","disable_auto_compaction"="true","inverted_index_storage_format"="SNII")"""
+        PROPERTIES("replication_num"="1","disable_auto_compaction"="true","inverted_index_storage_format"="SNII", "variant_escape_dots_in_keys"="false")"""
     sql """INSERT INTO vvi_sc_shape VALUES(1,11,'old',parse_to_variant('{"s":"HELLO world","tagA":"alpha"}'))"""
     def original = metadata("vvi_sc_shape")
     def changes = [

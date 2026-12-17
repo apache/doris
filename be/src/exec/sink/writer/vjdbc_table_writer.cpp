@@ -22,10 +22,12 @@
 
 #include <sstream>
 
+#include "common/logging.h"
 #include "core/binary_cast.hpp"
 #include "core/block/block.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "runtime/runtime_state.h"
 
 namespace doris {
 
@@ -62,6 +64,12 @@ VJdbcTableWriter::VJdbcTableWriter(const TDataSink& t_sink,
         : AsyncResultWriter(output_expr_ctxs, dep, fin_dep),
           JdbcConnector(create_connect_param(t_sink)) {}
 
+Status VJdbcTableWriter::open(RuntimeState* state, RuntimeProfile* operator_profile) {
+    _state = state;
+    RETURN_IF_ERROR(JdbcConnector::open(state, false));
+    return init_to_write(operator_profile);
+}
+
 Status VJdbcTableWriter::write(RuntimeState* state, Block& block) {
     Block output_block;
     RETURN_IF_ERROR(_projection_block(block, &output_block));
@@ -77,6 +85,41 @@ Status VJdbcTableWriter::write(RuntimeState* state, Block& block) {
     }
 
     return Status::OK();
+}
+
+Status VJdbcTableWriter::finish(RuntimeState* /*state*/) {
+    // All queued writes completed. Do not commit until close checks the latest status.
+    _successful_eos = true;
+    return Status::OK();
+}
+
+Status VJdbcTableWriter::_transaction_status(Status status) {
+    // Preserve an earlier write or open error even if cancellation follows it.
+    if (!status.ok()) {
+        return status;
+    }
+    status = get_writer_status();
+    // RuntimeState can observe cancellation before force_close updates the writer.
+    if (status.ok() && _state->is_cancelled()) {
+        status = _state->cancel_reason();
+    }
+    return status;
+}
+
+Status VJdbcTableWriter::close(Status status) {
+    if (!_use_tranaction) {
+        return JdbcConnector::close(status);
+    }
+    status = _transaction_status(status);
+    // This is the commit decision point; later cancellation cannot reverse a remote commit.
+    auto close_status = _close(_successful_eos && status.ok());
+    if (!status.ok()) {
+        if (!close_status.ok()) {
+            LOG(WARNING) << "JDBC writer cleanup also failed: " << close_status;
+        }
+        return status;
+    }
+    return close_status;
 }
 
 } // namespace doris

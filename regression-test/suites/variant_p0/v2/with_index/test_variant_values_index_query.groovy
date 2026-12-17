@@ -26,7 +26,8 @@ suite("test_variant_values_index_query", "p0,nonConcurrent") {
     sql "SET enable_prune_nested_column=false"
     sql "SET enable_common_expr_pushdown=true"
     sql "SET debug_variant_enable_doc_mode=false"
-    sql "SET debug_variant_max_subcolumns_count=0"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_max_subcolumns_count=64"
     sql "SET debug_variant_enable_typed_paths_to_sparse=false"
     sql "SET debug_variant_enable_nested_group=false"
     for (String name : ["vvi_query", "vvi_query_unicode", "vvi_query_no_values", "vvi_query_case"]) {
@@ -50,7 +51,8 @@ suite("test_variant_values_index_query", "p0,nonConcurrent") {
         sql "SET enable_inverted_index_query=true"
     }
     for (boolean doc : [false, true]) {
-        for (int limit : [0, 1]) {
+        // 64 materializes all paths; 0 keeps all dynamic paths sparse/doc in V2; 3 materializes n/ok/s.
+        for (int limit : [64, 0, 3]) {
             sql "SET debug_variant_enable_doc_mode=${doc}"
             sql "SET debug_variant_max_subcolumns_count=${limit}"
             sql "DROP TABLE IF EXISTS vvi_query"
@@ -104,7 +106,7 @@ suite("test_variant_values_index_query", "p0,nonConcurrent") {
                 analyzer: "SELECT id FROM vvi_query WHERE v MATCH_ANY 'hello' USING ANALYZER english ORDER BY id",
                 typed: "SELECT id,v MATCH_ANY '123',v MATCH_ANY '456',v MATCH_ALL '0.1',CAST(v['typed_int'] AS INT),CAST(v['typed_string'] AS STRING),CAST(v['typed_time'] AS DATETIME) FROM vvi_query WHERE id=9"
             ]
-            boolean first = !doc && limit == 0
+            boolean first = !doc && limit == 64
             queries.each { tag, query -> compare(tag, query, baseline, first) }
             // WHERE exercises index filtering; hidden ancestors must also stay hidden under NOT.
             ["v MATCH_ANY 'hidden'": [], "v MATCH_ANY 'visible'": [[10]],
@@ -119,10 +121,15 @@ suite("test_variant_values_index_query", "p0,nonConcurrent") {
             // Only these two declared types differ in DOC mode; still compare both limits per mode.
             compare("typed_doc_${doc}",
                     "SELECT id,v MATCH_ALL '19.9',v MATCH_ANY '2026' FROM vvi_query WHERE id=9",
-                    typedBaselines[doc], limit == 0)
-            // SEARCH cannot run without inverted indexes; compare it across all four layouts.
+                    typedBaselines[doc], limit == 64)
+            // SEARCH requires a materialized subcolumn index on v.s; V2 limit=0 keeps v.s in sparse/doc.
             def search = "SELECT id FROM vvi_query WHERE SEARCH('v.s:hello') ORDER BY id"
-            if (first) {
+            if (limit == 0) {
+                test {
+                    sql search
+                    exception "SEARCH index unavailable for Variant field 'v.s'"
+                }
+            } else if (first) {
                 baseline.search = sql(search)
                 quickTest("search", search, true)
             } else {
@@ -153,7 +160,7 @@ suite("test_variant_values_index_query", "p0,nonConcurrent") {
         }
     }
     sql "SET debug_variant_enable_doc_mode=false"
-    sql "SET debug_variant_max_subcolumns_count=0"
+    sql "SET debug_variant_max_subcolumns_count=64"
     sql """CREATE TABLE vvi_query_unicode (id INT, v VARIANT,
         INDEX values_idx(v) USING INVERTED PROPERTIES("variant_index_scope"="values","parser"="unicode"))
         DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1

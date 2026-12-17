@@ -241,7 +241,8 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         // Frontend can not represent those types
         if (expr.getDataType().isAggStateType() || expr.getDataType().isObjectType()
                 || expr.getDataType().isVariantType() || expr.getDataType().isTimeType()
-                || expr.getDataType().isIPv6Type() || expr.getDataType().isJsonType()) {
+                || expr.getDataType().isIPv6Type() || expr.getDataType().isJsonType()
+                || expr.getDataType().typeContainsFile()) {
             return true;
         }
 
@@ -341,6 +342,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             queryGlobals.setTimestampMs(System.currentTimeMillis());
             queryGlobals.setTimeZone(
                     TimeUtils.getCanonicalTimeZone(context.getSessionVariable().getTimeZone()));
+            queryGlobals.setLcTimeNames(context.getSessionVariable().getLcTimeNames());
 
             TQueryOptions tQueryOptions = new TQueryOptions();
             tQueryOptions.setBeExecVersion(Config.be_exec_version);
@@ -348,6 +350,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             tQueryOptions.setNewVersionUnixTimestamp(true);
             tQueryOptions.setNewVersionPercentile(true);
             tQueryOptions.setEnableStrictCast(SessionVariable.enableStrictCast());
+            tQueryOptions.setEnableHyperscanFallback(context.getSessionVariable().enableHyperscanFallback);
 
             TFoldConstantParams tParams = new TFoldConstantParams(paramMap, queryGlobals);
             tParams.setVecExec(true);

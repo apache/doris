@@ -122,7 +122,6 @@ class TabletSchemaCache;
 class TabletColumnObjectPool;
 class UserFunctionCache;
 class StoragePageCache;
-class AnnIndexIVFListCache;
 class SegmentLoader;
 class LookupConnectionCache;
 class RowCache;
@@ -250,7 +249,9 @@ public:
     std::shared_ptr<MemTrackerLimiter> subcolumns_tree_tracker() {
         return _subcolumns_tree_tracker;
     }
-    std::shared_ptr<MemTrackerLimiter> s3_file_buffer_tracker() { return _s3_file_buffer_tracker; }
+    std::shared_ptr<MemTrackerLimiter> obj_storage_buffer_tracker() {
+        return _obj_storage_buffer_tracker;
+    }
     std::shared_ptr<MemTrackerLimiter> parquet_meta_tracker() { return _parquet_meta_tracker; }
 
     ThreadPool* send_batch_thread_pool() { return _send_batch_thread_pool.get(); }
@@ -258,10 +259,12 @@ public:
         return _buffered_reader_prefetch_thread_pool.get();
     }
     ThreadPool* send_table_stats_thread_pool() { return _send_table_stats_thread_pool.get(); }
-    ThreadPool* s3_file_upload_thread_pool() { return _s3_file_upload_thread_pool.get(); }
+    ThreadPool* obj_storage_upload_thread_pool() { return _obj_storage_upload_thread_pool.get(); }
     ThreadPool* lazy_release_obj_pool() { return _lazy_release_obj_pool.get(); }
     ThreadPool* non_block_close_thread_pool();
-    ThreadPool* s3_file_system_thread_pool() { return _s3_file_system_thread_pool.get(); }
+    ThreadPool* obj_storage_file_system_thread_pool() {
+        return _obj_storage_file_system_thread_pool.get();
+    }
     ThreadPool* udf_close_workers_pool() { return _udf_close_workers_thread_pool.get(); }
     ThreadPool* segment_prefetch_thread_pool() { return _segment_prefetch_thread_pool.get(); }
     ThreadPool* peer_race_s3_thread_pool() { return _peer_race_s3_thread_pool.get(); }
@@ -345,9 +348,6 @@ public:
         this->_tablet_column_object_pool = c;
     }
     void set_storage_page_cache(StoragePageCache* c) { this->_storage_page_cache = c; }
-    void set_ann_index_ivf_list_cache(AnnIndexIVFListCache* c) {
-        this->_ann_index_ivf_list_cache = c;
-    }
     void set_segment_loader(SegmentLoader* sl) { this->_segment_loader = sl; }
     void set_routine_load_task_executor(RoutineLoadTaskExecutor* r) {
         this->_routine_load_task_executor = r;
@@ -363,8 +363,8 @@ public:
     void set_non_block_close_thread_pool(std::unique_ptr<ThreadPool>&& pool) {
         _non_block_close_thread_pool = std::move(pool);
     }
-    void set_s3_file_upload_thread_pool(std::unique_ptr<ThreadPool>&& pool) {
-        _s3_file_upload_thread_pool = std::move(pool);
+    void set_obj_storage_upload_thread_pool(std::unique_ptr<ThreadPool>&& pool) {
+        _obj_storage_upload_thread_pool = std::move(pool);
     }
     void set_file_cache_factory(io::FileCacheFactory* factory) { _file_cache_factory = factory; }
     void set_file_cache_open_fd_cache(std::unique_ptr<io::FDCache>&& fd_cache) {
@@ -384,7 +384,6 @@ public:
     TabletSchemaCache* get_tablet_schema_cache() { return _tablet_schema_cache; }
     TabletColumnObjectPool* get_tablet_column_object_pool() { return _tablet_column_object_pool; }
     StoragePageCache* get_storage_page_cache() { return _storage_page_cache; }
-    AnnIndexIVFListCache* get_ann_index_ivf_list_cache() { return _ann_index_ivf_list_cache; }
     SegmentLoader* segment_loader() { return _segment_loader; }
     LookupConnectionCache* get_lookup_connection_cache() { return _lookup_connection_cache; }
     RowCache* get_row_cache() { return _row_cache; }
@@ -476,7 +475,7 @@ private:
     // TODO, looking forward to more accurate tracking.
     std::shared_ptr<MemTrackerLimiter> _rowid_storage_reader_tracker;
     std::shared_ptr<MemTrackerLimiter> _subcolumns_tree_tracker;
-    std::shared_ptr<MemTrackerLimiter> _s3_file_buffer_tracker;
+    std::shared_ptr<MemTrackerLimiter> _obj_storage_buffer_tracker;
 
     // Tracking memory consumption of parquet meta
     std::shared_ptr<MemTrackerLimiter> _parquet_meta_tracker;
@@ -487,12 +486,12 @@ private:
     // Threadpool used to send TableStats to FE
     std::unique_ptr<ThreadPool> _send_table_stats_thread_pool;
     // Threadpool used to upload local file to s3
-    std::unique_ptr<ThreadPool> _s3_file_upload_thread_pool;
+    std::unique_ptr<ThreadPool> _obj_storage_upload_thread_pool;
     // Pool used by join node to build hash table
     // Pool to use a new thread to release object
     std::unique_ptr<ThreadPool> _lazy_release_obj_pool;
     std::unique_ptr<ThreadPool> _non_block_close_thread_pool;
-    std::unique_ptr<ThreadPool> _s3_file_system_thread_pool;
+    std::unique_ptr<ThreadPool> _obj_storage_file_system_thread_pool;
     // for java-udf to close
     std::unique_ptr<ThreadPool> _udf_close_workers_thread_pool;
     // Threadpool used to prefetch segment file cache blocks
@@ -544,7 +543,6 @@ private:
     TabletColumnObjectPool* _tablet_column_object_pool = nullptr;
     std::unique_ptr<BaseStorageEngine> _storage_engine;
     StoragePageCache* _storage_page_cache = nullptr;
-    AnnIndexIVFListCache* _ann_index_ivf_list_cache = nullptr;
     SegmentLoader* _segment_loader = nullptr;
     LookupConnectionCache* _lookup_connection_cache = nullptr;
     RowCache* _row_cache = nullptr;

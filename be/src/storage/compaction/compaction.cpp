@@ -65,6 +65,8 @@
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_fs_directory.h"
+#include "storage/index/inverted/analysis/analyzer/analyzer.h"
+#include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/inverted/clucene/inverted_index_compaction.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/inverted/reader/collection_statistics.h"
@@ -275,18 +277,17 @@ void Compaction::prepare_rowid_conversion(const RowsetWriterContext& ctx) {
                                 _tablet->enable_unique_key_merge_on_write());
     if (!needs_mapping) return;
 
-    auto mode = should_compress_rowid_conversion(ctx) ? RowIdConversion::Mode::COMPRESSED
-                                                      : RowIdConversion::Mode::DENSE;
+    auto mode = should_compress_rowid_conversion() ? RowIdConversion::Mode::COMPRESSED
+                                                   : RowIdConversion::Mode::DENSE;
     _rowid_conversion->set_mode(mode);
     _stats.rowid_conversion = _rowid_conversion.get();
     _profile->add_info_string("RowIdConversion",
                               mode == RowIdConversion::Mode::COMPRESSED ? "COMPRESSED" : "DENSE");
 }
 
-bool Compaction::should_compress_rowid_conversion(const RowsetWriterContext& ctx) const {
-    // CLucene and the legacy debug dump consume a dense matrix.
-    if (!config::enable_compressed_rowid_conversion ||
-        !ctx.columns_to_do_index_compaction.empty() || config::debug_inverted_index_compaction) {
+bool Compaction::should_compress_rowid_conversion() const {
+    // The legacy debug dump still consumes a dense matrix.
+    if (!config::enable_compressed_rowid_conversion || config::debug_inverted_index_compaction) {
         return false;
     }
     // Cluster-key readers can revisit source rows, and the output bitmap pass
@@ -1275,8 +1276,7 @@ Status Compaction::do_inverted_index_compaction() {
                     dest_index_dirs[dest_segment_id] = res.value().get();
                 }
                 auto st = compact_column(index_meta->index_id(), src_idx_dirs, dest_index_dirs,
-                                         index_tmp_path.native(),
-                                         _stats.rowid_conversion->get_rowid_conversion_map(),
+                                         index_tmp_path.native(), *_stats.rowid_conversion,
                                          dest_segment_num_rows);
                 if (!st.ok()) {
                     error_handler(index_meta->index_id(), column_uniq_id);
@@ -1611,6 +1611,25 @@ void Compaction::construct_index_compaction_columns(RowsetWriterContext& ctx) {
         }
         // Avoid doing inverted index compaction on non-slice type columns
         if (!field_is_slice_type(_cur_tablet_schema->column_by_uid(col_unique_id).type())) {
+            continue;
+        }
+
+        // A norms-bearing index without term frequencies cannot reconstruct its exact
+        // token count after rows are removed or split across destination segments.
+        // Byte norms are lossy (for example, length 41 decodes as 40), so rebuild from
+        // the raw column. CLucene compaction is selected per column: a sibling index
+        // must not re-enable native merging for this column later in this loop.
+        const auto column_indexes = _cur_tablet_schema->inverted_indexs(col_unique_id);
+        const bool needs_norms_rebuild =
+                std::ranges::any_of(column_indexes, [](const TabletIndex* column_index) {
+                    return segment_v2::inverted_index::InvertedIndexAnalyzer::should_analyzer(
+                                   column_index->properties()) &&
+                           should_write_index_norms(*column_index) &&
+                           get_parser_phrase_support_string_from_properties(
+                                   column_index->properties()) !=
+                                   INVERTED_INDEX_PARSER_PHRASE_SUPPORT_YES;
+                });
+        if (needs_norms_rebuild) {
             continue;
         }
 

@@ -309,6 +309,8 @@ Status RuntimeFilterMgr::register_local_merge_producer_filter(
             auto new_context = std::make_shared<LocalMergeContext>();
             RETURN_IF_ERROR(RuntimeFilterMerger::create(query_ctx, &desc, &new_context->merger));
             new_context->stage = producer_stage;
+            // Initialize the RPC stage before other threads can look up this merger.
+            new_context->merger->set_stage(producer_stage);
             _local_merge_map.insert_or_assign(key, new_context);
             context = new_context;
         } else {
@@ -321,9 +323,6 @@ Status RuntimeFilterMgr::register_local_merge_producer_filter(
     }
 
     merger->increase_expected_producer_num(expected_producer_num);
-    // Sync the local merger's stage from the producer so that outgoing merge RPCs
-    // (via _push_to_remote) carry the correct recursive CTE round number.
-    merger->set_stage(producer_stage);
     return Status::OK();
 }
 
@@ -605,15 +604,22 @@ Status RuntimeFilterMergeControllerEntity::merge(std::shared_ptr<QueryContext> q
         RETURN_IF_ERROR(cnt_val.merger->merge_from(tmp_filter.get(), &is_ready));
 
         cnt_val.arrive_id.insert(UniqueId(request->fragment_instance_id()));
-    }
 
-    if (is_ready) {
-        return _send_rf_to_target(cnt_val,
-                                  query_ctx->ignore_runtime_filter_error()
-                                          ? std::weak_ptr<QueryContext> {}
-                                          : query_ctx,
-                                  merge_time, request->query_id(), query_ctx->execution_timeout(),
-                                  query_ctx->query_options());
+        if (is_ready) {
+            // Publish while `cnt_val.mtx` is still held. reset_global_rf() replaces and destroys
+            // `merger` under the same lock, while serialize() hands out a raw pointer into the
+            // merger's filter buffer and the publish state (`done`, `stage`,
+            // `publish_callbacks`) belongs to the current stage. Keeping the readiness check and
+            // the whole publish in one critical section makes them atomic with respect to a
+            // recursive CTE round reset; otherwise the merger can be destroyed between
+            // serialize() and the memcpy of its buffer.
+            return _send_rf_to_target(cnt_val,
+                                      query_ctx->ignore_runtime_filter_error()
+                                              ? std::weak_ptr<QueryContext> {}
+                                              : query_ctx,
+                                      merge_time, request->query_id(),
+                                      query_ctx->execution_timeout(), query_ctx->query_options());
+        }
     }
     return Status::OK();
 }

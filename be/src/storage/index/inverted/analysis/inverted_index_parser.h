@@ -153,10 +153,10 @@ std::string get_parser_mode_string_from_properties(
 std::string get_parser_phrase_support_string_from_properties(
         const std::map<std::string, std::string>& properties);
 
-// Whether this index writes BM25 norms, which it does unless "norms" = "false" says otherwise.
-// Norms cost one byte per row of the segment, including rows that have no value for the field.
-bool get_index_norms_from_properties(const std::map<std::string, std::string>& properties);
-
+// Whether an analyzed index writes BM25 norms: the one policy shared by every index storage format
+// and by index compaction. Norms cost one byte per row of the segment, including rows that have no
+// value for the field. An explicit "norms" property takes precedence. Without it, an index writes
+// norms unless it is on a variant path while inverted_index_skip_norms_for_variant is on.
 bool should_write_index_norms(const TabletIndex& index_meta);
 
 CharFilterMap get_parser_char_filter_map_from_properties(

@@ -284,7 +284,6 @@ import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.CompactionTask;
 import org.apache.doris.task.MasterTaskExecutor;
 import org.apache.doris.task.PriorityMasterTaskExecutor;
-import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TFrontendInfo;
 import org.apache.doris.thrift.TGetMetaDBMeta;
 import org.apache.doris.thrift.TGetMetaIndexMeta;
@@ -1779,6 +1778,8 @@ public class Env {
                             "true");
                 }
             }
+            // Like the upgrades above, rewrite the persisted global values that query_audit_always_on does not allow.
+            VariableMgr.applyQueryAuditPolicyToGlobalValues();
 
             getPolicyMgr().createDefaultStoragePolicy();
 
@@ -3716,7 +3717,8 @@ public class Env {
         }
         try {
             StringBuilder sb = new StringBuilder("CREATE MATERIALIZED VIEW ");
-            sb.append(mtmv.getName());
+            // quote the name so that the DDL re-executes for names such as `select` or `mv-1`
+            sb.append(SqlUtils.getIdentSql(mtmv.getName()));
             addColNameAndComment(mtmv, sb);
             sb.append("\n");
             sb.append(mtmv.getRefreshInfo());
@@ -3891,7 +3893,7 @@ public class Env {
         }
 
         // compression type
-        if (olapTable.getCompressionType() != TCompressionType.valueOf(Config.default_compression_type)) {
+        if (olapTable.getCompressionType() != PropertyAnalyzer.getDefaultCompressionType()) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_COMPRESSION).append("\" = \"");
             sb.append(olapTable.getCompressionType()).append("\"");
         }

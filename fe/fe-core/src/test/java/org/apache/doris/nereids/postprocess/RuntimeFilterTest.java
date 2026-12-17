@@ -736,8 +736,7 @@ public class RuntimeFilterTest extends SSBTestBase {
         //      does reach the build-side scan of join1, and
         //   2. the RF built by join1 is marked non-blocking, because the decoupled RF is preferred
         //      (unknown stats: filter on the decoupled source side, none on the standard one).
-        // With the feature disabled neither of the two happens.
-        connectContext.getSessionVariable().enableDecoupledRuntimeFilter = false;
+        // The default plan on branch-4.2 should have neither behavior.
         List<RuntimeFilter> baselineFilters = processSqlAndGetRuntimeFilters(sql);
         RuntimeFilter baselineRfBuiltByJoin2 = findRuntimeFilterBySrcColumn(baselineFilters, "c_custkey");
         Assertions.assertFalse(hasTargetColumn(baselineRfBuiltByJoin2, "s_suppkey"),

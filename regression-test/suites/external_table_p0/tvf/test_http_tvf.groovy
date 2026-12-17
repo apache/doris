@@ -16,6 +16,7 @@
 // under the License.
 
 // Licensed to the Apache Software Foundation (ASF) ...
+import org.apache.doris.regression.action.ProfileAction
 import com.sun.net.httpserver.HttpServer
 import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpExchange
@@ -153,7 +154,7 @@ suite("test_http_tvf", "p2") {
     String httpBaseUrl = "http://${httpServerHost}:${httpServer.address.port}"
     def httpUrl = { String relativePath -> "${httpBaseUrl}/${relativePath}" }
     def stableRemoteDataUrl =
-            "https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com/regression/external_table_p0/tvf/huggingface"
+            "http://${getS3BucketName()}.${getS3Endpoint()}/regression/external_table_p0/tvf/huggingface"
     logger.info("Start local HTTP server for http tvf test: ${httpBaseUrl}, root: ${dataRoot}")
 
     try {
@@ -246,6 +247,41 @@ suite("test_http_tvf", "p2") {
             "hive.parquet.time-zone" = "UTC"
         ) order by id limit 10;
     """
+
+    def settings = [enable_file_scanner_v2: true, enable_file_cache: true,
+                    enable_parquet_file_page_cache: true, enable_sql_cache: false,
+                    enable_query_cache: false, enable_profile: true, profile_level: 2]
+    def previous = settings.collectEntries { name, value -> [(name): sql("SELECT @@${name}")[0][0]] }
+    try {
+        settings.each { name, value -> sql "SET ${name} = ${value}" }
+        // Parquet timestamp semantics force V2. ORC can still select the legacy scanner.
+        for (boolean v2 : [false, true]) {
+            sql "SET enable_file_scanner_v2 = ${v2}"
+            String token = "http_tvf_cache_${UUID.randomUUID().toString().replace('-', '')}"
+            String path = v2 ? "external_table_p0/tvf/t.parquet" : "external_table_p0/tvf/test_data/condition_cache_seek.orc"
+            String format = v2 ? "parquet" : "orc"
+            def result = sql """SELECT '${token}', sum(id) FROM http(
+                        "uri" = "${httpUrl(path)}", "format" = "${format}")"""
+            assertNotNull(result[0][1])
+            def counters = ["UseScannerV2"]
+            if (v2) {
+                counters.addAll(["PageReadCount", "PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount"])
+            }
+            String profile = new ProfileAction(context).getProfileBySql(token, counters)
+            assertTrue((profile =~ /UseScannerV2:\s*${v2}\b/).find())
+            if (v2) {
+                assertTrue((profile =~ /PageReadCount:\s*[1-9]/).find())
+            } else {
+                assertEquals(20001L, result[0][1] as long)
+            }
+            for (String counter : ["PageCacheHitCount", "PageCacheMissingCount", "PageCacheWriteCount",
+                                   "FileFooterHitCache", "BytesScannedFromCache", "BytesWriteIntoCache"]) {
+                assertFalse((profile =~ /\b${counter}:\s*[1-9]/).find(), "Unexpected ${counter} for v2=${v2}")
+            }
+        }
+    } finally {
+        previous.each { name, value -> sql "SET ${name} = ${value}" }
+    }
 
     qt_sql09 """
         select arr_map, id from

@@ -45,6 +45,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
+import org.apache.hadoop.hive.metastore.api.Table;
 import org.apache.hadoop.hive.ql.io.AcidUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -149,8 +151,24 @@ public class HiveMetadataOps implements ExternalMetadataOps {
         }
         try {
             if (force) {
-                // try to drop all tables in the database
-                List<String> remoteTableNames = listTableNames(dorisDb.getRemoteName());
+                String remoteDbName = dorisDb.getRemoteName();
+                List<String> remoteTableNames = listTableNames(remoteDbName);
+                // Reject mixed databases before dropping any Hive tables, since a later refusal
+                // would skip the database-level invalidation and edit log.
+                for (String remoteTableName : remoteTableNames) {
+                    try {
+                        if (PaimonDlaTable.matches(client.getTable(remoteDbName, remoteTableName))) {
+                            String target = String.join(".", catalog.getName(), dorisDb.getFullName(),
+                                    catalog.fromRemoteTableName(remoteDbName, remoteTableName));
+                            throw new DdlException(HMSExternalTable.paimonReadOnlyMessage(
+                                    "DROP DATABASE FORCE", target));
+                        }
+                    } catch (HMSClientException e) {
+                        if (!(e.getCause() instanceof NoSuchObjectException)) {
+                            throw e;
+                        }
+                    }
+                }
                 for (String remoteTableName : remoteTableNames) {
                     ExternalTable tbl = null;
                     try {
@@ -318,7 +336,9 @@ public class HiveMetadataOps implements ExternalMetadataOps {
                         dorisTable.getRemoteName(), dorisTable.getRemoteDbName());
             }
         }
-        if (AcidUtils.isTransactionalTable(client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName()))) {
+        Table remoteTable = client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName());
+        checkPaimonReadOnly(remoteTable, dorisTable, "DROP TABLE");
+        if (AcidUtils.isTransactionalTable(remoteTable)) {
             throw new DdlException("Not support drop hive transactional table.");
         }
 
@@ -347,9 +367,21 @@ public class HiveMetadataOps implements ExternalMetadataOps {
     public void truncateTableImpl(ExternalTable dorisTable, List<String> partitions)
             throws DdlException {
         try {
+            Table remoteTable = client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName());
+            checkPaimonReadOnly(remoteTable, dorisTable,
+                    partitions == null ? "TRUNCATE TABLE" : "TRUNCATE TABLE PARTITION");
             client.truncateTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName(), partitions);
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
+        }
+    }
+
+    private static void checkPaimonReadOnly(Table remoteTable, ExternalTable target, String operation)
+            throws DdlException {
+        // Recheck the live HMS descriptor before destructive DDL, even when a cached table has a different format.
+        if (PaimonDlaTable.matches(remoteTable)) {
+            throw new DdlException(HMSExternalTable.paimonReadOnlyMessage(
+                    operation, target.getNameWithFullQualifiers()));
         }
     }
 

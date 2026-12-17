@@ -53,6 +53,8 @@ public:
 
 private:
     friend class NestedLoopJoinProbeOperatorX;
+    static void _materialize_scalar_cross_join(Block& output, const Block& probe,
+                                               const Block& build);
     void _update_additional_flags(Block* block);
     template <bool BuildSide, bool IsSemi>
     void _finalize_current_phase(Block& block, size_t batch_size);

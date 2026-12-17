@@ -43,6 +43,7 @@ import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalDatabase;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
+import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -459,10 +460,14 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             } finally {
                 readUnlock();
             }
+            Map<String, String> preparedProperties = newProperties;
+            if (catalog instanceof JdbcExternalCatalog) {
+                preparedProperties = JdbcExternalCatalog.prepareAlterUrlProperties(oldProperties, newProperties);
+            }
             if (catalog instanceof ExternalCatalog) {
                 // Checks that may block on the network (the SSRF endpoint probe) must not hold the global catalog
                 // write lock: run them on the snapshot, and apply below only if no other DDL changed it meanwhile.
-                ((ExternalCatalog) catalog).validatePropertiesBeforeUpdateUnlocked(oldProperties, newProperties);
+                ((ExternalCatalog) catalog).validatePropertiesBeforeUpdateUnlocked(oldProperties, preparedProperties);
             }
             writeLock();
             try {
@@ -471,7 +476,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                     // The catalog was replaced or altered after the snapshot: check the current one again.
                     continue;
                 }
-                alterCatalogPropsLocked(catalog, newProperties, oldProperties);
+                alterCatalogPropsLocked(catalog, preparedProperties, oldProperties);
                 return;
             } finally {
                 writeUnlock();
@@ -1167,15 +1172,18 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         }
 
         HMSExternalTable hmsTable = (HMSExternalTable) table;
-        List<Type> partitionColumnTypes;
-        try {
-            partitionColumnTypes = hmsTable.getPartitionColumnTypes(MvccUtil.getSnapshotFromContext(hmsTable));
-        } catch (NotSupportedException e) {
-            LOG.warn("Ignore not supported hms table, message: {} ", e.getMessage());
-            return;
+        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+        if (!cacheMgr.invalidatePaimonOnHmsPartitionEvent(hmsTable)) {
+            List<Type> partitionColumnTypes;
+            try {
+                partitionColumnTypes = hmsTable.getPartitionColumnTypes(MvccUtil.getSnapshotFromContext(hmsTable));
+            } catch (NotSupportedException e) {
+                LOG.warn("Ignore not supported hms table, message: {} ", e.getMessage());
+                return;
+            }
+            HiveExternalMetaCache cache = cacheMgr.hive(catalog.getId());
+            cache.addPartitionsCache(hmsTable.getOrBuildNameMapping(), partitionNames, partitionColumnTypes);
         }
-        HiveExternalMetaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().hive(catalog.getId());
-        cache.addPartitionsCache(hmsTable.getOrBuildNameMapping(), partitionNames, partitionColumnTypes);
         hmsTable.setUpdateTime(updateTime);
     }
 
@@ -1229,8 +1237,10 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         }
 
         HMSExternalTable hmsTable = (HMSExternalTable) table;
-        Env.getCurrentEnv().getExtMetaCacheMgr().hive(catalog.getId())
-                .dropPartitionsCache(hmsTable, partitionNames, true);
+        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+        if (!cacheMgr.invalidatePaimonOnHmsPartitionEvent(hmsTable)) {
+            cacheMgr.hive(catalog.getId()).dropPartitionsCache(hmsTable, partitionNames, true);
+        }
         hmsTable.setUpdateTime(updateTime);
     }
 

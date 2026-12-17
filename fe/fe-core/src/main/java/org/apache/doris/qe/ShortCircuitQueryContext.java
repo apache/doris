@@ -67,6 +67,8 @@ public class ShortCircuitQueryContext {
     private final long partitionTopologyVersion;
     public final String tableName;
     private final boolean enablePruneNestedColumns;
+    // The serialized output expressions may contain locale-dependent folded literals.
+    private final String lcTimeNames;
 
     public final OlapScanNode scanNode;
     public final Queriable analzyedQuery;
@@ -97,6 +99,7 @@ public class ShortCircuitQueryContext {
         this.planner = planner;
         TDescriptorTable descriptors = planner.getDescTable().toThrift();
         validateDescriptors(descriptors);
+        this.lcTimeNames = effectiveSession.getLcTimeNames();
         this.serializedDescTable = ByteString.copyFrom(
                 new TSerializer().serialize(descriptors));
         TQueryOptions options = planner.getQueryOptions() != null ? planner.getQueryOptions() : new TQueryOptions();
@@ -131,7 +134,8 @@ public class ShortCircuitQueryContext {
     }
 
     @VisibleForTesting
-    ShortCircuitQueryContext(OlapTable tbl, int schemaVersion, long fileCacheQueryLimitBytes) {
+    ShortCircuitQueryContext(OlapTable tbl, int schemaVersion, long fileCacheQueryLimitBytes,
+            String lcTimeNames) {
         this.planner = null;
         this.serializedDescTable = ByteString.EMPTY;
         this.serializedOutputExpr = ByteString.EMPTY;
@@ -143,6 +147,7 @@ public class ShortCircuitQueryContext {
         this.fileCacheQueryLimitBytes = fileCacheQueryLimitBytes;
         this.partitionTopologyVersion = tbl.getPartitionTopologyVersion();
         this.enablePruneNestedColumns = new SessionVariable().enablePruneNestedColumns;
+        this.lcTimeNames = lcTimeNames;
         this.scanNode = null;
         this.analzyedQuery = null;
     }
@@ -154,6 +159,7 @@ public class ShortCircuitQueryContext {
                 && !this.tbl.isVariantValuesIndexExecutionDisabled()
                 && this.tbl.getBaseSchemaVersion() == this.schemaVersion
                 && this.fileCacheQueryLimitBytes == ctx.getSessionVariable().fileCacheQueryLimitBytes
+                && Objects.equals(this.lcTimeNames, ctx.getSessionVariable().getLcTimeNames())
                 && this.tbl.getPartitionTopologyVersion() == this.partitionTopologyVersion;
     }
 

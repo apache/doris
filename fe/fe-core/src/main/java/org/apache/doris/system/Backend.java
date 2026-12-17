@@ -54,6 +54,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -119,6 +120,9 @@ public class Backend implements Writable {
     // the max tablet compaction score of this backend.
     // this field is set by tablet report, and just for metric monitor, no need to persist.
     private volatile long tabletMaxCompactionScore = 0;
+    // Bytes of query spill this BE currently holds in object storage, from its latest disk report
+    // (cloud mode, spill_storage_type=s3). Like the disk capacity, only the master FE keeps it.
+    private volatile long remoteSpillBytes = 0;
 
     // additional backendStatus information for BE, display in JSON format
     @SerializedName("backendStatus")
@@ -913,16 +917,21 @@ public class Backend implements Writable {
                 this.backendStatus.isShutdown = hbResponse.isShutDown();
             }
 
-            if (!this.getNodeRoleTag().value.equals(hbResponse.getNodeRole()) && Tag.validNodeRoleTag(
-                    hbResponse.getNodeRole())) {
+            String hbNodeRole = hbResponse.getNodeRole() == null
+                    ? null : hbResponse.getNodeRole().toLowerCase(Locale.ROOT);
+            if (!this.getNodeRoleTag().value.equals(hbNodeRole) && Tag.validNodeRoleTag(hbNodeRole)) {
                 isChanged = true;
-                this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, hbResponse.getNodeRole());
+                this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, hbNodeRole);
             }
             if (this.beMemory != hbResponse.getBeMemory()) {
                 isChanged = true;
                 this.beMemory = hbResponse.getBeMemory();
             }
 
+            if (hbResponse.getBeStartTime() > 0 && this.lastStartTime != hbResponse.getBeStartTime()) {
+                // A restarted BE no longer holds the spill of its previous run.
+                this.remoteSpillBytes = 0;
+            }
             this.lastUpdateMs = hbResponse.getHbTime();
             if (!isAlive.get()) {
                 isChanged = true;
@@ -990,6 +999,14 @@ public class Backend implements Writable {
         return tabletMaxCompactionScore;
     }
 
+    public void setRemoteSpillBytes(long remoteSpillBytes) {
+        this.remoteSpillBytes = remoteSpillBytes;
+    }
+
+    public long getRemoteSpillBytes() {
+        return remoteSpillBytes;
+    }
+
     private long getDiskNumByStorageMedium(TStorageMedium storageMedium) {
         return disksRef.values().stream().filter(v -> v.getStorageMedium() == storageMedium).count();
     }
@@ -1051,20 +1068,23 @@ public class Backend implements Writable {
     }
 
     public boolean isMixNode() {
-        return nodeRoleTag.value.equals(Tag.VALUE_MIX);
+        return nodeRoleTag.value.equalsIgnoreCase(Tag.VALUE_MIX);
     }
 
     public boolean isComputeNode() {
-        return nodeRoleTag.value.equals(Tag.VALUE_COMPUTATION);
+        return nodeRoleTag.value.equalsIgnoreCase(Tag.VALUE_COMPUTATION);
     }
 
     public void setTagMap(Map<String, String> tagMap) {
         Preconditions.checkState(tagMap.containsKey(Tag.TYPE_LOCATION));
-        this.tagMap = tagMap;
-        this.locationTag = Tag.createNotCheck(Tag.TYPE_LOCATION, tagMap.get(Tag.TYPE_LOCATION));
-        if (tagMap.containsKey(Tag.TYPE_ROLE) && Tag.validNodeRoleTag(tagMap.get(Tag.TYPE_ROLE))) {
-            this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, tagMap.get(Tag.TYPE_ROLE));
+        Map<String, String> normalizedMap = Maps.newHashMap(tagMap);
+        if (normalizedMap.containsKey(Tag.TYPE_ROLE) && Tag.validNodeRoleTag(normalizedMap.get(Tag.TYPE_ROLE))) {
+            String normalizedRole = normalizedMap.get(Tag.TYPE_ROLE).toLowerCase(Locale.ROOT);
+            normalizedMap.put(Tag.TYPE_ROLE, normalizedRole);
+            this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, normalizedRole);
         }
+        this.tagMap = normalizedMap;
+        this.locationTag = Tag.createNotCheck(Tag.TYPE_LOCATION, normalizedMap.get(Tag.TYPE_LOCATION));
     }
 
     public Map<String, String> getTagMap() {

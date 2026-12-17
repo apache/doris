@@ -140,6 +140,9 @@ struct TReportRequest {
     15: optional list<AgentService.TIndexPolicy> index_policy
     // Running query/loading tasks
     16: optional i64 running_tasks
+    // Bytes of query spill the BE currently holds in object storage (cloud mode,
+    // spill_storage_type=remote), sent with the disk report and kept by the master FE for SHOW DATA.
+    17: optional i64 remote_spill_bytes
     // Top-N tablets by query scan count on this BE since the previous report.
     // Entries set only tablet_id / scan_count_delta / last_query_time_ms / delta_window_ms.
     18: optional list<TActiveTabletStat> top_query_tablets

@@ -1424,41 +1424,52 @@ Status TableReader::_open_local_filter_exprs(const FileScanRequest& file_request
     return Status::OK();
 }
 
-bool TableReader::_should_enable_condition_cache(const FileScanRequest& file_request) const {
+std::optional<uint64_t> TableReader::_condition_cache_localized_digest(
+        const FileScanRequest& file_request) const {
     if (_condition_cache_digest == 0 || _push_down_agg_type == TPushAggOp::type::COUNT ||
         _current_file_description == std::nullopt || _data_reader.reader == nullptr) {
-        return false;
+        return std::nullopt;
+    }
+    // A cached false granule could hide matching rows from another TVF source. Decline
+    // the digest before lookup so neither serial readers nor split children publish a bitmap.
+    if (_current_file_description->bypass_shared_cache) {
+        return std::nullopt;
     }
     // Condition cache is populated by file readers after evaluating file-local row-level
     // conjuncts. Metadata pruning can skip row groups/pages, but it does not produce a per-row
     // survivor bitmap that can safely populate the cache.
     if (file_request.conjuncts.empty()) {
-        return false;
+        return std::nullopt;
     }
     // Localization may inject schema-evolution casts absent from the scanner's digest. Honor
     // their uncacheable contract: an unchanged field ID can acquire different timestamp semantics,
     // and reusing an old all-false granule would silently discard matching rows.
-    if (!build_predicate_snapshot_digest(file_request.conjuncts).has_value()) {
-        return false;
+    const auto localized_digest = build_predicate_snapshot_digest(file_request.conjuncts);
+    if (!localized_digest.has_value()) {
+        return std::nullopt;
     }
     // Delete files/deletion vectors are table-format state. They may change independently of the
     // data file path/mtime/size used by the external cache key, so caching their result can become
     // stale. Keep delete filtering enabled, but do not read or write condition cache.
     if (_delete_rows != nullptr || _deletion_vector != nullptr ||
         !file_request.delete_conjuncts.empty()) {
-        return false;
+        return std::nullopt;
     }
     // Only scanner-driven splits provide a digest rebuilt from the exact RF snapshot. Keep the
     // conservative behavior for standalone TableReader callers: their initial digest may describe
     // only static predicate P and must not store P AND RF under that key.
-    return _condition_cache_digest_covers_current_split ||
-           !contains_runtime_filter(file_request.conjuncts);
+    if (!_condition_cache_digest_covers_current_split &&
+        contains_runtime_filter(file_request.conjuncts)) {
+        return std::nullopt;
+    }
+    return localized_digest;
 }
 
 Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_request) {
     _condition_cache = nullptr;
     _condition_cache_ctx = nullptr;
-    if (!_should_enable_condition_cache(file_request)) {
+    const auto localized_digest = _condition_cache_localized_digest(file_request);
+    if (!localized_digest.has_value()) {
         _condition_cache_split_invalid = _condition_cache_split_participating;
         return Status::OK();
     }
@@ -1475,7 +1486,12 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     const auto cache_size = _condition_cache_source_range.has_value()
                                     ? _condition_cache_source_range->second
                                     : file.range_size;
-    auto cache_digest = _condition_cache_digest;
+    // Iceberg can keep the scanner predicate P AND Q while a recreated nested child moves P
+    // to residual evaluation. A bitmap for local P AND Q must not be reused for local Q alone.
+    // Retain the scanner seed as well: it carries session and runtime-filter identity.
+    auto cache_digest =
+            HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&*localized_digest),
+                                       sizeof(*localized_digest), _condition_cache_digest);
     if (_format == FileFormat::PARQUET) {
         const auto timezone = _get_int96_timezone_override(_scan_params);
         if (timezone.has_value()) {
@@ -1745,7 +1761,8 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
                                 file_format_to_string(_format));
 }
 
-std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range) {
+std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range,
+                                                             TFileType::type system_type) {
     auto file_description = std::make_unique<io::FileDescription>();
     file_description->path = range.path;
     file_description->file_size = range.__isset.file_size ? range.file_size : -1;
@@ -1755,9 +1772,7 @@ std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDes
     if (range.__isset.fs_name) {
         file_description->fs_name = range.fs_name;
     }
-    if (range.__isset.file_cache_admission) {
-        file_description->file_cache_admission = range.file_cache_admission;
-    }
+    file_description->set_cache_policy(range, system_type);
     return file_description;
 }
 
@@ -1815,7 +1830,15 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         return Status::OK();
     }
     _current_task = std::make_unique<ScanTask>();
-    _current_task->data_file = create_file_description(options.current_range);
+    // Schema-only readers can prepare a split without initializing a filesystem. Preserve
+    // the range's storage type in that case so remote TVFs still bypass shared caches.
+    auto system_type = TFileType::FILE_LOCAL;
+    if (_system_properties != nullptr) {
+        system_type = _system_properties->system_type;
+    } else if (options.current_range.__isset.file_type) {
+        system_type = options.current_range.file_type;
+    }
+    _current_task->data_file = create_file_description(options.current_range, system_type);
     _current_task->file_context = options.file_context;
     _current_task->format_split_id = options.format_split_id;
     _current_task->format_split_id_end = options.format_split_id_end;

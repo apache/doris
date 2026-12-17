@@ -62,13 +62,15 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
     }
 
     @Override
-    protected void abortReadConnection(Connection connection, ResultSet resultSet)
+    protected boolean abortReadConnection(Connection connection, ResultSet resultSet)
             throws SQLException {
         if (!resultSet.isAfterLast()) {
             // Abort connection before closing. Without this, the MySQL driver
             // attempts to drain the connection by reading all the results.
             connection.abort(MoreExecutors.directExecutor());
+            return true;
         }
+        return false;
     }
 
     @Override
@@ -84,8 +86,9 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
         if (config.getOp() == TJdbcOperation.READ) {
             conn.setAutoCommit(false);
             Preconditions.checkArgument(sql != null, "SQL statement cannot be null for READ operation.");
-            stmt = conn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-            stmt.setFetchSize(Integer.MIN_VALUE);  // MySQL: signal streaming results with Integer.MIN_VALUE
+            stmt = JdbcCleanup.setFetchSizeOrClose(
+                    conn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY),
+                    Integer.MIN_VALUE); // MySQL streaming results
             batchSizeNum = config.getBatchSize();
         } else {
             LOG.info("Insert SQL: " + sql);

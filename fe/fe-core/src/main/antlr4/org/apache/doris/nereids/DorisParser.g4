@@ -1170,7 +1170,8 @@ userIdentify
     ;
 
 grantUserIdentify
-    : userIdentify (IDENTIFIED BY PASSWORD? pwd=STRING_LITERAL)?
+    : userIdentify (IDENTIFIED (BY PASSWORD? pwd=STRING_LITERAL
+        | WITH AUTHENTICATION INTEGRATION integration=identifier (AS identity=STRING_LITERAL)?))?
     ;
 
 explain
@@ -1947,6 +1948,7 @@ primitiveColType
     | type=IPV6
     | type=UUID
     | type=VARBINARY
+    | type=FILE
     | type=VARIANT
     | type=ALL
     ;

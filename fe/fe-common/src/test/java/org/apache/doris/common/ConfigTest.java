@@ -23,8 +23,10 @@ import org.junit.Test;
 import org.junit.jupiter.api.Assertions;
 
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -96,6 +98,91 @@ public class ConfigTest {
             }
         }
         throw new IllegalStateException("config not found: " + key);
+    }
+
+    // ADMIN SET FRONTEND CONFIG and /api/_set_config both change a config through setMutableConfig, and persist it
+    // only when that succeeds. With query_audit_always_on, a value weaker than the default must fail there.
+    @Test
+    public void testQueryAuditAlwaysOnRejectsWeakerAuditConfigs() throws ConfigException {
+        boolean alwaysOn = Config.query_audit_always_on;
+        int queueSize = Config.audit_event_log_queue_size;
+        int timeout = Config.query_audit_log_timeout_ms;
+        int dispatcherInterval = Config.workload_runtime_status_thread_interval_ms;
+        try {
+            Config.query_audit_always_on = true;
+            ConfigException error = Assertions.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("audit_event_log_queue_size", "0"));
+            Assertions.assertTrue(error.getMessage().contains("can't be set to '0' because query_audit_always_on "
+                    + "is enabled, the value must be at least 250000"), error.getMessage());
+            Assertions.assertEquals(queueSize, Config.audit_event_log_queue_size);
+            ConfigBase.setMutableConfig("audit_event_log_queue_size", "300000");
+            Assertions.assertEquals(300000, Config.audit_event_log_queue_size);
+
+            Assertions.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("query_audit_log_timeout_ms", "100000"));
+            Assertions.assertEquals(timeout, Config.query_audit_log_timeout_ms);
+            ConfigBase.setMutableConfig("query_audit_log_timeout_ms", "1000");
+            Assertions.assertEquals(1000, Config.query_audit_log_timeout_ms);
+
+            Assertions.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("workload_runtime_status_thread_interval_ms", "0"));
+            Assertions.assertEquals(dispatcherInterval, Config.workload_runtime_status_thread_interval_ms);
+            ConfigBase.setMutableConfig("workload_runtime_status_thread_interval_ms", "1");
+            Assertions.assertEquals(1, Config.workload_runtime_status_thread_interval_ms);
+
+            // The switch itself changes only on disk.
+            ConfigException notMutable = Assertions.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("query_audit_always_on", "false"));
+            Assertions.assertTrue(notMutable.getMessage().contains("is not mutable"), notMutable.getMessage());
+            Assertions.assertTrue(Config.query_audit_always_on);
+
+            Config.query_audit_always_on = false;
+            ConfigBase.setMutableConfig("audit_event_log_queue_size", "0");
+            Assertions.assertEquals(0, Config.audit_event_log_queue_size);
+        } finally {
+            Config.query_audit_always_on = alwaysOn;
+            Config.audit_event_log_queue_size = queueSize;
+            Config.query_audit_log_timeout_ms = timeout;
+            Config.workload_runtime_status_thread_interval_ms = dispatcherInterval;
+        }
+    }
+
+    @Test
+    public void testResetPersistKeepsStartupAuditOptIn() throws Exception {
+        boolean previous = Config.query_audit_always_on;
+        long previousSlowLogMs = Config.qe_slow_log_ms;
+        Field customConfFile = ConfigBase.class.getDeclaredField("customConfFile");
+        customConfFile.setAccessible(true);
+        Object oldCustomFile = customConfFile.get(null);
+        Field lastPolicy = ConfigBase.class.getDeclaredField("lastReadableCustomAuditPolicy");
+        lastPolicy.setAccessible(true);
+        Object oldPolicy = lastPolicy.get(null);
+        try {
+            Config config = new Config();
+            Path custom = Files.createTempFile("doris-audit-policy", ".conf");
+            custom.toFile().deleteOnExit();
+            Files.write(custom, "query_audit_always_on=true\nqe_slow_log_ms=1000\n"
+                    .getBytes(StandardCharsets.UTF_8));
+            config.initCustom(custom.toString());
+            ConfigBase.persistConfig(Collections.singletonMap("qe_slow_log_ms", "2000"), true);
+            Config.query_audit_always_on = false;
+            config.initCustom(custom.toString());
+            Assertions.assertTrue(Config.query_audit_always_on);
+            Assertions.assertEquals(2000, Config.qe_slow_log_ms);
+
+            // An operator can request a reset to repair a damaged overlay after the FE starts.
+            Files.write(custom, ("invalid=\\" + "uZZZZ\n").getBytes(StandardCharsets.UTF_8));
+            ConfigBase.persistConfig(Collections.singletonMap("qe_slow_log_ms", "3000"), true);
+            Config.query_audit_always_on = false;
+            config.initCustom(custom.toString());
+            Assertions.assertTrue(Config.query_audit_always_on);
+            Assertions.assertEquals(3000, Config.qe_slow_log_ms);
+        } finally {
+            Config.query_audit_always_on = previous;
+            Config.qe_slow_log_ms = previousSlowLogMs;
+            customConfFile.set(null, oldCustomFile);
+            lastPolicy.set(null, oldPolicy);
+        }
     }
 
     @Test
@@ -265,14 +352,40 @@ public class ConfigTest {
         Assert.assertEquals("array length should be 0", 0, Config.mysql_compat_var_whitelist.length);
     }
 
-    // File-path and jdbc-driver security configs must only be settable in fe.conf (ops), never at runtime
-    // via ADMIN SET FRONTEND CONFIG. setMutableConfig is exactly that runtime entrypoint, so it must reject them.
+    @Test
+    public void testMysqlRestrictedUrlParametersUseCustomStartupOverride() throws Exception {
+        String[] original = Config.jdbc_mysql_restricted_url_parameters;
+        String originalDriverPath = Config.jdbc_driver_secure_path;
+        try {
+            Assertions.assertArrayEquals(new String[] {
+                    "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"}, original);
+            Config config = new Config();
+            config.init(configFile("jdbc_mysql_restricted_url_parameters= connectTimeout , socketTimeout \n")
+                    .toString());
+            Assertions.assertArrayEquals(new String[] {"connectTimeout", "socketTimeout"},
+                    Config.jdbc_mysql_restricted_url_parameters);
+
+            config.initCustom(configFile("jdbc_mysql_restricted_url_parameters= connectionTimeZone , useUnicode \n"
+                    + "jdbc_driver_secure_path=${java.io.tmpdir}/custom-drivers\n").toString());
+            Assertions.assertArrayEquals(new String[] {"connectionTimeZone", "useUnicode"},
+                    Config.jdbc_mysql_restricted_url_parameters);
+            Assertions.assertEquals(System.getProperty("java.io.tmpdir") + "/custom-drivers",
+                    Config.jdbc_driver_secure_path);
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = original;
+            Config.jdbc_driver_secure_path = originalDriverPath;
+        }
+    }
+
+    // File-path and JDBC security configs are set at startup. ADMIN SET FRONTEND CONFIG uses
+    // setMutableConfig, which must reject runtime changes to them.
     @Test
     public void testSecurityPathConfigsAreNotRuntimeMutable() {
         String[] opsOnlyConfigs = {
                 "jdbc_driver_url_white_list",
                 "jdbc_drivers_dir",
                 "jdbc_driver_secure_path",
+                "jdbc_mysql_restricted_url_parameters",
                 "tmp_dir",
                 "plugin_dir",
                 "s3_load_endpoint_white_list",
@@ -302,6 +415,32 @@ public class ConfigTest {
             Assert.assertEquals("V2", Config.inverted_index_storage_format);
         } finally {
             Config.inverted_index_storage_format = originFormat;
+        }
+    }
+
+    @Test
+    public void testStatisticsScannerConcurrencyConfig() throws Exception {
+        for (String key : List.of("statistics_sql_max_scanners_concurrency",
+                "statistics_sql_max_file_scanners_concurrency")) {
+            Field field = Config.getField(key);
+            int previous = field.getInt(null);
+            try {
+                ConfigBase.setMutableConfig(key, "256");
+                Assertions.assertEquals(256, field.getInt(null));
+                for (String invalid : List.of("-1", "257", "unknown")) {
+                    Assertions.assertThrows(ConfigException.class, () -> ConfigBase.setMutableConfig(key, invalid));
+                    Assertions.assertEquals(256, field.getInt(null));
+                }
+                ConfigBase.setMutableConfig(key, "0");
+                Assertions.assertEquals(0, field.getInt(null));
+
+                new Config().init(configFile(key + "=257").toString());
+                ConfigException exception = Assertions.assertThrows(ConfigException.class,
+                        Config::validateStatisticsScannerConcurrency);
+                Assertions.assertTrue(exception.getMessage().contains(key));
+            } finally {
+                field.setInt(null, previous);
+            }
         }
     }
 

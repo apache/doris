@@ -174,6 +174,82 @@ TEST_F(FunctionConstantArgumentTest, regexp_replace_options) {
     EXPECT_EQ(empty_block.get_by_position(4).column->size(), 0);
 }
 
+TEST_F(FunctionConstantArgumentTest, regexp_replace_invalid_rewrite) {
+    auto string_type = std::make_shared<DataTypeString>();
+    auto return_type = make_nullable(string_type);
+    for (const std::string name : {"regexp_replace", "regexp_replace_one"}) {
+        // Invalid escapes, a trailing backslash and a missing capture group must
+        // fail before RE2 can discard the replacement suffix or keep the source.
+        for (const std::string rewrite : {"X\\xY", "X\\", "X\\2Y"}) {
+            for (int shape = 0; shape < 8; ++shape) {
+                SCOPED_TRACE(name + ": " + rewrite + ", shape=" + std::to_string(shape));
+                const std::vector<std::string> values = {"abc", "(b)", rewrite};
+                Block block;
+                std::vector<std::shared_ptr<ConstantExprResult>> constants(3);
+                for (size_t arg = 0; arg < values.size(); ++arg) {
+                    ColumnPtr column = strings({values[arg]});
+                    if (shape & (1 << arg)) {
+                        column = ColumnConst::create(column, 1);
+                        constants[arg] = constant(column);
+                    }
+                    block.insert({column, string_type, std::to_string(arg)});
+                }
+                Status status = execute(name, block, return_type, constants);
+                EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+                EXPECT_NE(status.to_string().find("Invalid regexp replacement string"),
+                          std::string::npos)
+                        << status;
+            }
+        }
+    }
+}
+
+TEST_F(FunctionConstantArgumentTest, regexp_replace_invalid_rewrite_on_null_rows) {
+    auto string_type = std::make_shared<DataTypeString>();
+    auto nullable_string_type = make_nullable(string_type);
+    for (const std::string name : {"regexp_replace", "regexp_replace_one"}) {
+        for (const bool with_options : {false, true}) {
+            Block block;
+            const std::vector<std::vector<std::string>> values = {
+                    {"abc", "abc", "abc", "abc"},
+                    {"(b)", "(b)", "(b)", "(b)"},
+                    {"X\\1Y", "X\\xY", "X\\xY", "X\\xY"}};
+            for (size_t arg = 0; arg < values.size(); ++arg) {
+                auto null_map = ColumnUInt8::create(4, 0);
+                null_map->get_data()[arg + 1] = 1;
+                block.insert({ColumnNullable::create(strings(values[arg]), std::move(null_map)),
+                              nullable_string_type, std::to_string(arg)});
+            }
+            if (with_options) {
+                block.insert({ColumnConst::create(strings({"none"}), 4), string_type, "options"});
+            }
+            const auto result_index = block.columns();
+            Status status = execute(name, block, nullable_string_type,
+                                    std::vector<std::shared_ptr<ConstantExprResult>>(result_index));
+            ASSERT_TRUE(status.ok()) << status;
+            const auto& result = *block.get_by_position(result_index).column;
+            EXPECT_EQ(result.get_data_at(0).to_string(), "aXbYc");
+            for (size_t row = 1; row < 4; ++row) {
+                EXPECT_TRUE(result.is_null_at(row));
+            }
+        }
+
+        // Skipping the first NULL row must not mark a constant rewrite as already validated.
+        Block block;
+        auto null_map = ColumnUInt8::create(2, 0);
+        null_map->get_data()[0] = 1;
+        block.insert({ColumnNullable::create(strings({"abc", "abc"}), std::move(null_map)),
+                      nullable_string_type, "s"});
+        ColumnPtr pattern = ColumnConst::create(strings({"(b)"}), 2);
+        ColumnPtr replacement = ColumnConst::create(strings({"X\\xY"}), 2);
+        block.insert({pattern, string_type, "pattern"});
+        block.insert({replacement, string_type, "replacement"});
+        Status status = execute(name, block, nullable_string_type,
+                                {nullptr, constant(pattern), constant(replacement)});
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    }
+}
+
 TEST_F(FunctionConstantArgumentTest, regexp_replace_pattern_changes_across_blocks) {
     // A lazy join can pass a probe-side pattern as a physical ColumnConst for one block while the
     // pattern is not a query-level constant, so FE's constant_cols entry for it is nullptr here

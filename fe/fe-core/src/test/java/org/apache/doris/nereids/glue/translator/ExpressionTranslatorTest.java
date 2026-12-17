@@ -38,7 +38,10 @@ import org.apache.doris.indexpolicy.IndexPolicy;
 import org.apache.doris.indexpolicy.IndexPolicyMgr;
 import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.trees.expressions.BitNot;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
@@ -50,9 +53,11 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TPatternType;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -66,6 +71,25 @@ import java.util.List;
 import java.util.Map;
 
 public class ExpressionTranslatorTest {
+
+    @Test
+    public void testTimestampTzIntervalPreservesReturnTypeAndScale() {
+        NereidsParser parser = new NereidsParser();
+        for (int scale = 0; scale <= TimeStampTzType.MAX_SCALE; scale++) {
+            TimeStampTzType type = TimeStampTzType.of(scale);
+            for (String unit : new String[] {"YEAR", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND"}) {
+                for (String op : new String[] {"+", "-"}) {
+                    String sql = "CAST(NULL AS TIMESTAMPTZ(" + scale + ")) " + op + " INTERVAL 1 " + unit;
+                    Expression expression = ExpressionAnalyzer.analyzeFunction(null, null, parser.parseExpression(sql));
+                    Assertions.assertEquals(type, expression.getDataType(), sql);
+                    Expr translated = ExpressionTranslator.translate(expression, new PlanTranslatorContext());
+                    Assertions.assertEquals(type.toCatalogDataType(), translated.getType(), sql);
+                    Assertions.assertEquals(type.toCatalogDataType().toThrift(),
+                            translated.treeToThrift().getNodes().get(0).getType(), sql);
+                }
+            }
+        }
+    }
 
     @Test
     public void testUnaryArithmetic() throws Exception {
@@ -163,7 +187,7 @@ public class ExpressionTranslatorTest {
     public void testVariantIndexLookupUsesLogicalKeysForMatchAndSearch() {
         for (boolean escaped : new boolean[] {false, true}) {
             VariantType type = new VariantType(ImmutableList.of(), 0, false, 10000, 1,
-                    false, 0, 64, false);
+                    false, 0, 64, false, TVariantSerializeType.V1);
             Column column = new Column("v", type.toCatalogDataType());
             OlapTable table = Mockito.mock(OlapTable.class);
             Mockito.when(table.getVariantEscapeDotsInKeys()).thenReturn(escaped);

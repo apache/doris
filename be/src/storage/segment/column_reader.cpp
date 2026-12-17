@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -116,7 +117,9 @@ namespace {
 //    requests consumed by the current iterator from paths that still address a data descendant. A
 //    current DATA request requires all data children. Struct owns current-level NULL metadata;
 //    Map and Array own NULL and OFFSET metadata. A supported metadata-only request can stop before
-//    descendant routing and mark every data child SKIP.
+//    descendant routing and mark every data child SKIP. A legacy DATA path whose tail is OFFSET at
+//    a Struct level is not metadata but a field literally named "offset"; it keeps the pre-typed
+//    routing to that field, while a typed META OFFSET request on a Struct is rejected.
 // 2. This router interprets only the first remaining component and routes the path according to
 //    the container topology:
 //    - Struct components already name fields. Select the paths for each field without rewriting.
@@ -540,6 +543,10 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
         : _use_index_page_cache(!config::disable_storage_page_cache),
           _opts(opts),
           _num_rows(num_rows),
+          // The protobuf UID is unsigned and represents the invalid -1 UID as UINT32_MAX.
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1)
+                                  ? meta.raw_data_bytes()
+                                  : 0),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(UNKNOWN_DICT_ENCODING) {
     _meta_length = meta.length();
@@ -554,6 +561,23 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
 }
 
 ColumnReader::~ColumnReader() = default;
+
+Status ColumnReader::healthy_status() const {
+    RETURN_IF_ERROR(_healthy_status.status());
+    // Child ownership is fixed before publication. Array/Map metadata can have
+    // an unused nullable-helper slot, so only inspect populated child slots.
+    for (const auto& reader : _sub_readers) {
+        if (reader != nullptr) {
+            RETURN_IF_ERROR(reader->healthy_status());
+        }
+    }
+    // Index readers, unlike column children, are added lazily under this lock.
+    std::shared_lock lock(_load_index_lock);
+    for (const auto& [id, reader] : _index_readers) {
+        RETURN_IF_ERROR(reader->healthy_status());
+    }
+    return Status::OK();
+}
 
 int64_t ColumnReader::get_metadata_size() const {
     return sizeof(ColumnReader) + (_segment_zone_map ? _segment_zone_map->ByteSizeLong() : 0);
@@ -865,14 +889,19 @@ Status ColumnReader::_load_ordinal_index(bool use_page_cache, bool kept_in_memor
     if (!_ordinal_index) {
         return Status::InternalError("ordinal_index not inited");
     }
-    return _ordinal_index->load(use_page_cache, kept_in_memory, iter_opts.stats, &iter_opts.io_ctx);
+    return _load_with_health_check([&] {
+        return _ordinal_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
+                                    &iter_opts.io_ctx);
+    });
 }
 
 Status ColumnReader::_load_zone_map_index(bool use_page_cache, bool kept_in_memory,
                                           const ColumnIteratorOptions& iter_opts) {
     if (_zone_map_index != nullptr) {
-        return _zone_map_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
-                                     &iter_opts.io_ctx);
+        return _load_with_health_check([&] {
+            return _zone_map_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
+                                         &iter_opts.io_ctx);
+        });
     }
     return Status::OK();
 }
@@ -1009,8 +1038,10 @@ bool ColumnReader::has_bloom_filter_index(bool ngram) const {
 Status ColumnReader::_load_bloom_filter_index(bool use_page_cache, bool kept_in_memory,
                                               const ColumnIteratorOptions& iter_opts) {
     if (_bloom_filter_index != nullptr) {
-        return _bloom_filter_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
-                                         &iter_opts.io_ctx);
+        return _load_with_health_check([&] {
+            return _bloom_filter_index->load(use_page_cache, kept_in_memory, iter_opts.stats,
+                                             &iter_opts.io_ctx);
+        });
     }
     return Status::OK();
 }
@@ -1029,8 +1060,9 @@ Status ColumnReader::get_ordinal_index_reader(OrdinalIndexReader*& reader,
                                               OlapReaderStatistics* index_load_stats) {
     CHECK(_ordinal_index) << fmt::format("ordinal index is null for column reader of type {}",
                                          std::to_string(int(_meta_type)));
-    RETURN_IF_ERROR(
-            _ordinal_index->load(_use_index_page_cache, _opts.kept_in_memory, index_load_stats));
+    RETURN_IF_ERROR(_load_with_health_check([&] {
+        return _ordinal_index->load(_use_index_page_cache, _opts.kept_in_memory, index_load_stats);
+    }));
     reader = _ordinal_index.get();
     return Status::OK();
 }
@@ -1191,7 +1223,7 @@ void ColumnIterator::_recovery_from_place_holder_column(MutableColumnPtr& dst) {
 }
 
 Result<ColumnIterator::AccessPathSplit> ColumnIterator::_split_access_paths(
-        TColumnAccessPaths access_paths) const {
+        TColumnAccessPaths access_paths, bool owns_offset_meta) const {
     AccessPathSplit split;
     for (auto& path : access_paths) {
         const bool uses_legacy_encoding = uses_legacy_access_path_encoding(path);
@@ -1255,7 +1287,22 @@ Result<ColumnIterator::AccessPathSplit> ColumnIterator::_split_access_paths(
                 components->size() == 1 && is_meta_access_path_component((*components)[0]) &&
                 (path.type == TAccessPathType::META || uses_legacy_encoding);
         if (is_current_level_meta) {
-            if (StringCaseEqual()((*components)[0], ACCESS_OFFSET)) {
+            const bool is_offset = StringCaseEqual()((*components)[0], ACCESS_OFFSET);
+            if (is_offset && !owns_offset_meta) {
+                if (uses_legacy_encoding) {
+                    // A legacy sender never requests offsets from an iterator that has none, so a
+                    // trailing OFFSET on a Struct can only name a data field literally called
+                    // "offset". Keep the pre-typed routing and forward it to that field instead of
+                    // consuming it as metadata, which would silently skip every field.
+                    split.descendant_paths.emplace_back(std::move(path));
+                    continue;
+                }
+                return ResultError(Status::InternalError(
+                        "Invalid META access path for column '{}': OFFSET metadata is not "
+                        "supported at this level",
+                        _column_name));
+            }
+            if (is_offset) {
                 split.current_meta_mode = MetaReadMode::OFFSET_ONLY;
             } else if (split.current_meta_mode == MetaReadMode::DEFAULT) {
                 split.current_meta_mode = MetaReadMode::NULL_MAP_ONLY;
@@ -1278,13 +1325,14 @@ Result<ColumnIterator::NestedAccessPathPlan> ColumnIterator::_prepare_nested_acc
     }
 
     NestedAccessPathPlan plan;
-    auto all_split = _split_access_paths(all_access_paths);
+    const bool owns_offset_meta = meta_support == NestedMetaSupport::NULL_MAP_AND_OFFSET;
+    auto all_split = _split_access_paths(all_access_paths, owns_offset_meta);
     if (!all_split.has_value()) {
         return ResultError(std::move(all_split).error());
     }
     plan.all = std::move(all_split).value();
 
-    auto predicate_split = _split_access_paths(predicate_access_paths);
+    auto predicate_split = _split_access_paths(predicate_access_paths, owns_offset_meta);
     if (!predicate_split.has_value()) {
         return ResultError(std::move(predicate_split).error());
     }
@@ -1298,9 +1346,7 @@ Result<ColumnIterator::NestedAccessPathPlan> ColumnIterator::_prepare_nested_acc
 
     if (!plan.predicate.has_descendant_paths()) {
         RETURN_IF_ERROR_RESULT(_check_and_set_meta_read_mode(requirement_before, plan.all));
-        plan.skip_data_descendants =
-                read_null_map_only() ||
-                (meta_support == NestedMetaSupport::NULL_MAP_AND_OFFSET && read_offset_only());
+        plan.skip_data_descendants = read_null_map_only() || read_offset_only();
         if (plan.skip_data_descendants) {
             set_all_data_descendants_read_requirement(ReadRequirement::SKIP);
         }
@@ -2578,8 +2624,11 @@ Status FileColumnIterator::set_access_paths(const TColumnAccessPaths& all_access
         set_read_requirement(ReadRequirement::PREDICATE);
     }
 
-    auto all_split = DORIS_TRY(_split_access_paths(all_access_paths));
-    auto predicate_split = DORIS_TRY(_split_access_paths(predicate_access_paths));
+    // Scalar iterators have no data children, so a NULL/OFFSET tail is always current-level
+    // metadata regardless of the encoding.
+    auto all_split = DORIS_TRY(_split_access_paths(all_access_paths, /*owns_offset_meta=*/true));
+    auto predicate_split =
+            DORIS_TRY(_split_access_paths(predicate_access_paths, /*owns_offset_meta=*/true));
     if (all_split.reads_current_data) {
         set_lazy_output_requirement();
     }

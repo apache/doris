@@ -51,6 +51,7 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.QuotaExceedException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.load.DeleteJob;
 import org.apache.doris.load.routineload.RLTaskTxnCommitAttachment;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -67,6 +68,7 @@ import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.transaction.BeginTransactionException;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TabletCommitInfo;
+import org.apache.doris.transaction.TransactionNotFoundException;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.transaction.TxnStateChangeCallback;
@@ -86,6 +88,7 @@ import org.mockito.Mockito;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -429,6 +432,57 @@ public class CloudGlobalTransactionMgrTest {
             }
         };
         masterTransMgr.abortTransaction(CatalogTestUtil.testDbId1, transactionId, "User Cancelled");
+    }
+
+    @Test
+    public void testAbortDeleteRemovesCallback() throws UserException, RpcException {
+        checkAbortDeleteRemovesCallback(false);
+    }
+
+    @Test
+    public void testAlreadyAbortedDeleteRemovesCallback() throws UserException, RpcException {
+        checkAbortDeleteRemovesCallback(true);
+    }
+
+    private void checkAbortDeleteRemovesCallback(boolean alreadyAborted) throws UserException, RpcException {
+        long transactionId = 123535;
+        long jobId = 1002;
+        DeleteJob job = Mockito.spy(new DeleteJob(jobId, transactionId, "delete_abort", Collections.emptyMap(), null));
+        masterTransMgr.getCallbackFactory().addCallback(job);
+
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> mocked = Mockito.mockStatic(MetaServiceProxy.class)) {
+            mocked.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            TxnInfoPB aborted = buildTxnInfo(transactionId).toBuilder().setListenerId(jobId)
+                    .setStatus(Cloud.TxnStatusPB.TXN_STATUS_ABORTED).setReason("User Cancelled").build();
+            TxnInfoPB beforeAbort = alreadyAborted ? aborted
+                    : aborted.toBuilder().setStatus(Cloud.TxnStatusPB.TXN_STATUS_PREPARED).clearReason().build();
+            Mockito.when(proxy.getTxn(Mockito.any())).thenReturn(Cloud.GetTxnResponse.newBuilder()
+                    .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
+                    .setTxnInfo(beforeAbort).build());
+            AbortTxnResponse.Builder response = AbortTxnResponse.newBuilder()
+                    .setStatus(Cloud.MetaServiceResponseStatus.newBuilder()
+                            .setCode(alreadyAborted ? MetaServiceCode.TXN_ALREADY_ABORTED : MetaServiceCode.OK));
+            if (!alreadyAborted) {
+                response.setTxnInfo(aborted);
+            }
+            Mockito.when(proxy.abortTxn(Mockito.any())).thenReturn(response.build());
+
+            if (alreadyAborted) {
+                TransactionNotFoundException failure = Assertions.assertThrows(TransactionNotFoundException.class,
+                        () -> masterTransMgr.abortTransaction(CatalogTestUtil.testDbId1, transactionId,
+                                "User Cancelled"));
+                Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("is already aborted"));
+            } else {
+                masterTransMgr.abortTransaction(CatalogTestUtil.testDbId1, transactionId, "User Cancelled");
+            }
+
+            Mockito.verify(job).beforeAborted(Mockito.any());
+            Mockito.verify(job).afterAborted(Mockito.any(), Mockito.eq(!alreadyAborted), Mockito.anyString());
+            Assert.assertNull(masterTransMgr.getCallbackFactory().getCallback(jobId));
+        } finally {
+            masterTransMgr.getCallbackFactory().removeCallback(jobId);
+        }
     }
 
     @Test

@@ -953,6 +953,40 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testIndexJobStatementsRejectedWhenLightIndexChangeDisabled() throws Exception {
+        String tableName = "sc_index_job_light_change_off";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int indexChangeJobCount = handler.getIndexChangeJobs().size();
+        boolean enableLightIndexChange = Config.enable_light_index_change;
+        Config.enable_light_index_change = false;
+        try {
+            // These statements only run as index change jobs, so they must fail instead of returning OK.
+            for (String sql : Lists.newArrayList(
+                    "BUILD INDEX idx_v1 ON test." + tableName,
+                    "BUILD INDEX idx_v1 ON test." + tableName + " PARTITION (p1)")) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(sql), sql);
+                Assertions.assertTrue(e.getMessage().contains("requires enable_light_index_change=true"),
+                        e.getMessage());
+            }
+        } finally {
+            Config.enable_light_index_change = enableLightIndexChange;
+        }
+        Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+    }
+
+    @Test
     public void testAddInvertedIndexStoresCanonicalBuiltinAnalyzer() throws Exception {
         createAnalyzerAliasTable("sc_ik_alias");
         alterTable("alter table test.sc_ik_alias add index idx_upper(c1) using inverted "

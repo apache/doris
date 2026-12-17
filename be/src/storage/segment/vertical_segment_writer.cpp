@@ -73,6 +73,7 @@
 #include "storage/segment/page_io.h"
 #include "storage/segment/page_pointer.h"
 #include "storage/segment/segment_loader.h"
+#include "storage/segment/variant/variant_desc_fingerprint.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
 #include "storage/tablet/base_tablet.h"
 #include "storage/tablet/tablet_schema.h"
@@ -332,6 +333,7 @@ Status VerticalSegmentWriter::_create_column_writer(uint32_t cid, const TabletCo
 
     opts.rowset_ctx = _opts.rowset_ctx;
     opts.file_writer = _file_writer;
+    opts.inline_index_bytes = &_inline_index_bytes;
     opts.compression_type = _opts.compression_type;
     opts.footer = &_footer;
     opts.input_rs_readers = _opts.rowset_ctx->input_rs_readers;
@@ -1400,6 +1402,10 @@ Status VerticalSegmentWriter::_finalize_columns_index_impl(uint64_t* index_size)
         *index_size = _file_writer->bytes_appended() - index_start;
     }
     uint64_t file_index_end = _file_writer->bytes_appended();
+    // Readers fetch inline VARIANT indexes through their page pointers. Preloading them would
+    // fetch whole cache blocks, including data pages between nearby indexes in wide segments.
+    *index_size += _inline_index_bytes;
+    _inline_index_bytes = 0;
     _index_file_cache_info.add_index_range(index_start, file_index_end - index_start);
 
     // reset all column writers and data_conveter
@@ -1527,6 +1533,10 @@ Status VerticalSegmentWriter::_write_primary_key_index() {
 
 Status VerticalSegmentWriter::_write_footer() {
     _footer.set_num_rows(_row_count);
+
+    // Capture the column layout before V3 moves the column metadata outside the footer.
+    _variant_desc_fingerprint =
+            variant_util::build_segment_desc_fingerprint(_footer, *_tablet_schema);
 
     // Decide whether to externalize ColumnMetaPB by tablet default, and stamp footer version
 

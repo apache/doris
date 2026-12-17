@@ -17,8 +17,8 @@
 
 #include "core/column/column_variant.h"
 #include "core/column/variant_v2/column_variant_v2.h"
+#include "core/value/variant/variant_assembler.h"
 #include "storage/segment/column_reader.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 
 namespace doris::segment_v2 {
 

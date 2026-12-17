@@ -65,6 +65,7 @@ class MatchPredicate;
 class VExpr;
 class VExprContext;
 struct RowLocation;
+class SharedPredicate;
 
 namespace segment_v2 {
 
@@ -168,7 +169,7 @@ private:
 
     [[nodiscard]] Status _lazy_init(Block* block);
     [[nodiscard]] Status _init_impl(const StorageReadOptions& opts);
-    [[nodiscard]] Status _init_return_column_iterators();
+    [[nodiscard]] Status _init_return_column_iterators(uint64_t* total_raw_bytes);
     [[nodiscard]] Status _init_index_iterators();
 
     // calculate row ranges that fall into requested key ranges using short key index
@@ -198,6 +199,9 @@ private:
             std::vector<std::shared_ptr<ColumnPredicate>>& remaining_predicates,
             bool* continue_apply);
     [[nodiscard]] Status _apply_ann_topn_predicate();
+
+    Status _update_topn_runtime_filter_ranges();
+    void _reset_range_iterator();
     [[nodiscard]] Status _apply_index_expr();
     // Publish _row_bitmap as IndexQueryContext::candidate_rows when it is
     // below the configured engage ratio; refreshed at conjunct boundaries as
@@ -308,8 +312,9 @@ private:
 
     bool _can_evaluated_by_vectorized(std::shared_ptr<ColumnPredicate> predicate);
 
-    [[nodiscard]] Status _extract_common_expr_columns(const VExprSPtr& expr);
-    void _mark_common_expr_column(ColumnId cid);
+    [[nodiscard]] Status _extract_common_expr_columns(const VExprSPtr& expr,
+                                                      bool runtime_generated = false);
+    void _mark_common_expr_column(ColumnId cid, bool runtime_generated);
     // same with _extract_common_expr_columns, but only extract columns that can be used for index
     [[nodiscard]] Status _execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& selected_size,
                                               Block* block);
@@ -395,8 +400,19 @@ private:
     std::vector<std::unique_ptr<IndexIterator>> _index_iterators;
     // after init(), `_row_bitmap` contains all rowid to scan
     roaring::Roaring _row_bitmap;
+    // Cardinality cached when the range iterator is created or rebuilt after TopN pruning.
+    uint64_t _row_bitmap_cardinality = 0;
     // an iterator for `_row_bitmap` that can be used to extract row range to scan
     std::unique_ptr<BitmapRangeIterator> _range_iter;
+    struct TopNRuntimeFilter {
+        std::shared_ptr<SharedPredicate> predicate;
+        uint64_t applied_version;
+        uint64_t last_update_rows = 0;
+    };
+    std::vector<TopNRuntimeFilter> _topn_runtime_filters;
+    uint64_t _topn_rows_read = 0;
+    // Forward: first unread rowid. Reverse: exclusive upper bound of unread rowids.
+    uint64_t _topn_read_position = 0;
     // the next rowid to read
     rowid_t _cur_rowid;
     // members related to lazy materialization read
@@ -406,6 +422,9 @@ private:
     // columns to read after predicate evaluation and remaining expr execute
     std::vector<ColumnId> _non_predicate_columns;
     std::set<ColumnId> _common_expr_columns;
+    // BE-generated TopN/runtime filters may access nested fields outside the FE predicate
+    // access paths. Read all access paths before evaluating expressions on these columns.
+    std::set<ColumnId> _runtime_common_expr_columns;
     // remember the rowids we've read for the current row block.
     // could be a local variable of next_batch(), kept here to reuse vector memory
     std::vector<rowid_t> _block_rowids;
@@ -448,10 +467,6 @@ private:
     StorageReadOptions _opts;
     // Adaptive batch size predictor; null when the feature is disabled.
     std::unique_ptr<AdaptiveBlockSizePredictor> _block_size_predictor;
-    // Build the AdaptiveBlockSizePredictor for this segment based on segment footer
-    // metadata for the projected output columns. Returns nullptr if the feature is
-    // disabled or the byte budget is non-positive.
-    std::unique_ptr<AdaptiveBlockSizePredictor> _make_block_size_predictor() const;
     // Snapshot of _opts.block_row_max at init time; used as the hard upper bound so that
     // dynamic adjustments never exceed the capacity of pre-allocated buffers.
     uint32_t _initial_block_row_max = 0;
