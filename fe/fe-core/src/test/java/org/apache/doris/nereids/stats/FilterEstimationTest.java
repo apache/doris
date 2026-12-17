@@ -36,6 +36,7 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Left;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Sqrt;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -2288,6 +2289,23 @@ class FilterEstimationTest {
         Cast cast = new Cast(slot, type);
         DateTimeV2Literal literal = new DateTimeV2Literal(type, hot.getValue());
         Assertions.assertEquals(750, new FilterEstimation().estimate(new EqualTo(cast, literal), input).getRowCount());
+    }
+
+    @Test
+    public void testNonNullablePreservesOnlyValidHotValues() {
+        SlotReference slot = new SlotReference("d", DoubleType.INSTANCE);
+        DoubleLiteral hot = new DoubleLiteral(0.1);
+        ColumnStatistic column = new ColumnStatisticBuilder(100_000).setNdv(1_000)
+                .setMinValue(0.1).setMinExpr(hot.toLegacyLiteral()).setMaxValue(1000)
+                .setMaxExpr(new DoubleLiteral(1000).toLegacyLiteral()).setHotValues(Map.of(hot, 0.9f)).build();
+        Statistics input = new StatisticsBuilder().setRowCount(100_000).putColumnStatistics(slot, column).build();
+        NonNullable wrapped = new NonNullable(slot);
+        Assertions.assertEquals(90_000, new FilterEstimation().estimate(new EqualTo(wrapped, hot), input)
+                .getRowCount(), 0.01);
+        Assertions.assertEquals(column.getHotValues(),
+                ExpressionEstimation.estimate(new Alias(wrapped, "join_key"), input).getHotValues());
+        NonNullable nested = new NonNullable(new Cast(slot, IntegerType.INSTANCE));
+        Assertions.assertNull(ExpressionEstimation.estimate(nested, input).getHotValues());
     }
 
     @Test

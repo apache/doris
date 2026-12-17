@@ -133,7 +133,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
             // describe the input values, unless the estimator converts them to the output type.
             if (columnStatistic.getHotValues() != null
                     && !(expression instanceof SlotReference || expression instanceof Literal
-                            || expression instanceof Alias
+                            || expression instanceof Alias || expression instanceof NonNullable
                             || (expression instanceof Cast && expression.child(0).getDataType().isStringLikeType()
                                     && expression.getDataType().isDateLikeType()))) {
                 return new ColumnStatisticBuilder(columnStatistic).setHotValues(null).build();
@@ -300,7 +300,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visitNonNullable(NonNullable nonNullable, Statistics context) {
-        ColumnStatistic childColStats = nonNullable.child().accept(this, context);
+        ColumnStatistic childColStats = estimate(nonNullable.child(), context);
         ColumnStatisticBuilder builder = new ColumnStatisticBuilder(childColStats);
         return builder.setNumNulls(0).build();
     }
