@@ -1585,7 +1585,7 @@ TEST_F(ColumnReaderTest, NullableBooleanRowIdsReserveBeforeSplittingRuns) {
         Status read_by_rowids(const rowid_t* ids, ordinal_t first, size_t* n,
                               MutableColumnPtr& dst) override {
             const auto& data = assert_cast<const ColumnUInt8&>(*dst).get_data();
-            EXPECT_EQ(1u, *n);
+            EXPECT_EQ(1U, *n);
             EXPECT_GE(data.capacity(), size_t {num_rows});
             return RlePageDecoder::read_by_rowids(ids, first, n, dst);
         }

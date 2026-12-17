@@ -492,10 +492,10 @@ TEST_F(TestRle, SkipAndCountReportsPartialCounts) {
     RleDecoder<bool> decoder(bytes, sizeof(bytes), 1);
     size_t count = 0;
     ASSERT_TRUE(decoder.SkipAndCount(10, &count));
-    EXPECT_EQ(9u, count);
+    EXPECT_EQ(9U, count);
     EXPECT_FALSE(decoder.SkipAndCount(7, &count));
-    EXPECT_EQ(4u, count);
-    EXPECT_EQ(0u, decoder.Skip(1));
+    EXPECT_EQ(4U, count);
+    EXPECT_EQ(0U, decoder.Skip(1));
 }
 
 TEST_F(TestRle, SkipValuesAcrossRuns) {
