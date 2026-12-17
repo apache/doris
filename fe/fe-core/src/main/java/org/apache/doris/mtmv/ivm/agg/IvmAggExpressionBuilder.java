@@ -18,9 +18,8 @@
 package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.catalog.Column;
-import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmDeltaRewriteHelper;
 import org.apache.doris.mtmv.ivm.IvmFailureClassifier;
-import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -101,13 +100,7 @@ public class IvmAggExpressionBuilder {
 
     /** Finds one slot by name from the raw MV scan output. */
     Slot findSlotByName(LogicalOlapScan rawMvScan, String slotName) {
-        for (Slot slot : rawMvScan.getOutput()) {
-            if (slotName.equals(slot.getName())) {
-                return slot;
-            }
-        }
-        throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
-                "IVM failed to find slot: " + slotName);
+        return IvmDeltaRewriteHelper.INSTANCE.findSlotByName(rawMvScan.getOutput(), slotName);
     }
 
     /** Builds a zero literal cast to the requested data type. */

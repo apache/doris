@@ -72,7 +72,7 @@ public class IvmAggApplyContext {
      * visible owner (pure hidden state) accept the last writer.
      */
     void putFinalExpression(IvmAggTarget target, String columnName, Expression expression) {
-        boolean isVisibleOwner = columnName.equals(target.getVisibleSlot().getName());
+        boolean isVisibleOwner = columnName.equalsIgnoreCase(target.getVisibleSlot().getName());
         boolean columnHasVisibleOwner = visibleColumnNames.contains(columnName);
         if (columnHasVisibleOwner && !isVisibleOwner) {
             return;

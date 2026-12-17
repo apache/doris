@@ -63,6 +63,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -914,6 +915,44 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "same-named identity keys must map to distinct delta key slots");
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(0).getExprId()));
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(1).getExprId()));
+    }
+
+    @Test
+    void testGroupedAggFullKeysMatchesMvColumnCaseInsensitively() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, new Alias(new Sum(idSlot), "sum_val")),
+                true, Optional.empty(), scan);
+
+        PlanBundle bundle = normalizeAggPlan(agg);
+        bundle.rewriteResult.setIdentityKeySlots(ImmutableList.of(idSlot));
+        List<Slot> upperMvSlots = bundle.normalizedPlan.getOutput().stream()
+                .map(slot -> slot.getName().startsWith(Column.HIDDEN_COLUMN_PREFIX)
+                        ? slot
+                        : slot.withName(slot.getName().toUpperCase(Locale.ROOT)))
+                .collect(Collectors.toList());
+        MTMV mtmv = buildMtmvFromPlan(upperMvSlots);
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                bundle.normalizedPlan, bundle.rewriteResult,
+                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+        Assertions.assertInstanceOf(LogicalProject.class, rewritten);
+        LogicalProject<?> finalProject = (LogicalProject<?>) rewritten;
+        List<String> finalNames = finalProject.getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(finalNames.contains("ID"));
+        Assertions.assertTrue(finalNames.contains("SUM_VAL"));
+
+        LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) finalProject.collectFirst(LogicalJoin.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing apply join"));
+        long identityConjunctCount = join.getHashJoinConjuncts().stream()
+                .filter(condition -> condition instanceof NullSafeEqual)
+                .filter(condition -> !condition.toSql().contains(Column.IVM_ROW_ID_COL))
+                .count();
+        Assertions.assertEquals(1L, identityConjunctCount,
+                "case-insensitive MV key column must keep identity join conjunct: " + join.getHashJoinConjuncts());
     }
 
     private static final class AggRewriteResult {

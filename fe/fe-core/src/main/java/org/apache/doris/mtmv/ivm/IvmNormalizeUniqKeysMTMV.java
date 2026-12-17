@@ -85,6 +85,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -1339,7 +1340,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         Set<String> persistedColumns = normalizedPlan.getOutput().stream()
                 .map(Slot::getName)
-                .collect(Collectors.toSet());
+                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
         List<Slot> requiredStateSlots = new ArrayList<>();
         requiredStateSlots.add(aggMeta.getGroupCountSlot());
         // A visible column the analyzer stores under a generated name (an unnamed aggregate such as
@@ -1348,7 +1349,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         Set<String> generatedColumnNames = aggMeta.getAggTargets().stream()
                 .filter(IvmAggTarget::visibleColumnNameIsGenerated)
                 .map(target -> target.getVisibleSlot().getName())
-                .collect(Collectors.toSet());
+                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             if (aggFunctionRegistry.visibleColumnHoldsValueState(target)) {
                 requiredStateSlots.add(target.getValueStateSlot() != null
@@ -1472,7 +1473,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         return table.getBaseSchema(true).stream()
                 .filter(Column::isKey)
                 .map(Column::getName)
-                .collect(Collectors.toSet());
+                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
     }
 
     private ScanRowId buildDeterministicScanRowIdAndKeys(

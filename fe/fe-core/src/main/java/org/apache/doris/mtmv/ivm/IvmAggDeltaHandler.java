@@ -64,6 +64,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -338,7 +340,7 @@ class IvmAggDeltaHandler {
                 aggMeta.getGroupCountSlot().getName());
         Plan joinInput = aggMeta.isScalarAgg() ? join : buildNetZeroFilter(join, delta, mvGroupCount);
 
-        Map<String, Expression> finalByColumnName = new LinkedHashMap<>();
+        Map<String, Expression> finalByColumnName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Expression newGroupCount = aggExpressionBuilder.assertNonNegative(
                 new Add(aggExpressionBuilder.zeroIfNullMvSlot(rawMvScan, aggMeta.getGroupCountSlot().getName()),
                         deltaGroupCount(delta)),
@@ -348,7 +350,7 @@ class IvmAggDeltaHandler {
         // Group keys are emitted from the delta side below, resolved by slot identity, and
         // must not enter the name-keyed map: same-named keys would overwrite each other.
 
-        Set<String> visibleColumnNames = new HashSet<>();
+        Set<String> visibleColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             visibleColumnNames.add(target.getVisibleSlot().getName());
         }
@@ -367,7 +369,7 @@ class IvmAggDeltaHandler {
                         new TinyIntLiteral((byte) -1), new TinyIntLiteral((byte) 1));
 
         List<NamedExpression> finalOutputs = new ArrayList<>();
-        Set<String> emittedColumnNames = new HashSet<>();
+        Set<String> emittedColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         // Keep the normalized aggregate schema here. The normalize-added top project computes row-id above this
         // project, and the final sink project reorders columns by MV schema.
         for (Slot target : normalizedAgg.getOutput()) {
@@ -465,6 +467,19 @@ class IvmAggDeltaHandler {
         if (direct != null) {
             return direct;
         }
+        Slot caseInsensitiveMatch = null;
+        for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(name)) {
+                if (caseInsensitiveMatch != null) {
+                    throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                            "IVM ambiguous identity key match for key name: " + name);
+                }
+                caseInsensitiveMatch = entry.getValue();
+            }
+        }
+        if (caseInsensitiveMatch != null) {
+            return caseInsensitiveMatch;
+        }
         String embedded = parseHiddenKeyOriginalName(name);
         if (embedded == null) {
             return null;
@@ -473,7 +488,7 @@ class IvmAggDeltaHandler {
         // possibly truncated), so the delta group keys must be sanitized the same way to match.
         Slot matched = null;
         for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
-            if (IvmUtil.sanitizeIvmKeyName(entry.getKey()).equals(embedded)) {
+            if (IvmUtil.sanitizeIvmKeyName(entry.getKey()).equalsIgnoreCase(embedded)) {
                 if (matched != null) {
                     throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                             "IVM ambiguous identity key match for embedded key name: " + embedded);
