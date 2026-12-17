@@ -168,6 +168,11 @@ public class PhysicalSqlCache extends PhysicalLeaf
     }
 
     @Override
+    public boolean canComputeResultInFe(List<Slot> outputSlots) {
+        return resultSet.isPresent();
+    }
+
+    @Override
     public Optional<ResultSet> computeResultInFe(
             CascadesContext cascadesContext, Optional<SqlCacheContext> sqlCacheContext, List<Slot> outputSlots) {
         return resultSet;

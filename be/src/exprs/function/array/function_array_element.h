@@ -51,6 +51,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
@@ -111,6 +112,12 @@ public:
     }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        // A bare NULL container (element_at(NULL, x)) reaches the BE as a null-literal type when
+        // the FE skips constant folding. It carries no array/map type, so resolve it the way the
+        // default null implementation does (Nullable(Nothing)) instead of reading it as BOOL.
+        if (arguments[0]->is_null_literal()) {
+            return make_nullable(std::make_shared<DataTypeNothing>());
+        }
         DataTypePtr arg_0 = remove_nullable(arguments[0]);
         DCHECK(arg_0->get_primitive_type() == TYPE_ARRAY || arg_0->get_primitive_type() == TYPE_MAP)
                 << "first argument for function: " << name
