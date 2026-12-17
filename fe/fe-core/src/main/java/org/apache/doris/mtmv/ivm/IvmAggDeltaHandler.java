@@ -64,8 +64,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -340,7 +338,7 @@ class IvmAggDeltaHandler {
                 aggMeta.getGroupCountSlot().getName());
         Plan joinInput = aggMeta.isScalarAgg() ? join : buildNetZeroFilter(join, delta, mvGroupCount);
 
-        Map<String, Expression> finalByColumnName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Map<String, Expression> finalByColumnName = new LinkedHashMap<>();
         Expression newGroupCount = aggExpressionBuilder.assertNonNegative(
                 new Add(aggExpressionBuilder.zeroIfNullMvSlot(rawMvScan, aggMeta.getGroupCountSlot().getName()),
                         deltaGroupCount(delta)),
@@ -350,7 +348,7 @@ class IvmAggDeltaHandler {
         // Group keys are emitted from the delta side below, resolved by slot identity, and
         // must not enter the name-keyed map: same-named keys would overwrite each other.
 
-        Set<String> visibleColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        Set<String> visibleColumnNames = new HashSet<>();
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             visibleColumnNames.add(target.getVisibleSlot().getName());
         }
@@ -369,7 +367,7 @@ class IvmAggDeltaHandler {
                         new TinyIntLiteral((byte) -1), new TinyIntLiteral((byte) 1));
 
         List<NamedExpression> finalOutputs = new ArrayList<>();
-        Set<String> emittedColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        Set<String> emittedColumnNames = new HashSet<>();
         // Keep the normalized aggregate schema here. The normalize-added top project computes row-id above this
         // project, and the final sink project reorders columns by MV schema.
         for (Slot target : normalizedAgg.getOutput()) {
@@ -434,7 +432,7 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey);
+                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
                 if (deltaKey == null) {
                     continue;
                 }
@@ -453,13 +451,28 @@ class IvmAggDeltaHandler {
      * own delta slot), falling back to the name-keyed lookup for legacy callers whose keys
      * have distinct names.
      */
-    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey) {
-        for (Slot keySlot : delta.deltaGroupKeySlots) {
-            if (keySlot.getExprId().equals(identityKey.getExprId())) {
-                return keySlot;
+    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey, IvmRewriteResult rewriteResult) {
+        Slot direct = findDeltaGroupKeyByExprId(delta, identityKey);
+        if (direct != null) {
+            return direct;
+        }
+        Slot originKey = rewriteResult == null ? null : rewriteResult.getIdentityKeySource(identityKey.getExprId());
+        if (originKey != null) {
+            Slot resolved = findDeltaGroupKeyByExprId(delta, originKey);
+            if (resolved != null) {
+                return resolved;
             }
         }
         return findDeltaKeyByName(delta, identityKey.getName());
+    }
+
+    private Slot findDeltaGroupKeyByExprId(DeltaPlanParts delta, Slot target) {
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (keySlot.getExprId().equals(target.getExprId())) {
+                return keySlot;
+            }
+        }
+        return null;
     }
 
     private Slot findDeltaKeyByName(DeltaPlanParts delta, String name) {
@@ -467,36 +480,41 @@ class IvmAggDeltaHandler {
         if (direct != null) {
             return direct;
         }
-        Slot caseInsensitiveMatch = null;
-        for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(name)) {
-                if (caseInsensitiveMatch != null) {
-                    throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
-                            "IVM ambiguous identity key match for key name: " + name);
-                }
-                caseInsensitiveMatch = entry.getValue();
-            }
-        }
-        if (caseInsensitiveMatch != null) {
-            return caseInsensitiveMatch;
-        }
         String embedded = parseHiddenKeyOriginalName(name);
         if (embedded == null) {
             return null;
         }
         // The embedded name was sanitized at the sink (IVM/Doris prefixes and _COL__ stripped,
         // possibly truncated), so the delta group keys must be sanitized the same way to match.
-        Slot matched = null;
+        // Prefer an exact sanitized match before considering a unique case-insensitive match so
+        // distinct keys such as l.id and r.ID stay unambiguous.
+        Slot exactMatched = null;
+        Slot foldedMatched = null;
+        boolean foldedAmbiguous = false;
         for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
-            if (IvmUtil.sanitizeIvmKeyName(entry.getKey()).equalsIgnoreCase(embedded)) {
-                if (matched != null) {
+            String sanitized = IvmUtil.sanitizeIvmKeyName(entry.getKey());
+            if (sanitized.equals(embedded)) {
+                if (exactMatched != null) {
                     throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                             "IVM ambiguous identity key match for embedded key name: " + embedded);
                 }
-                matched = entry.getValue();
+                exactMatched = entry.getValue();
+            } else if (sanitized.equalsIgnoreCase(embedded)) {
+                if (foldedMatched != null) {
+                    foldedAmbiguous = true;
+                } else {
+                    foldedMatched = entry.getValue();
+                }
             }
         }
-        return matched;
+        if (exactMatched != null) {
+            return exactMatched;
+        }
+        if (foldedAmbiguous) {
+            throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                    "IVM ambiguous identity key match for embedded key name: " + embedded);
+        }
+        return foldedMatched;
     }
 
     private String parseHiddenKeyOriginalName(String hiddenName) {

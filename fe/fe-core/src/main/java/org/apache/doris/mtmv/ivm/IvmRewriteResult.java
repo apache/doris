@@ -19,11 +19,13 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.mtmv.ivm.agg.IvmAggMeta;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 
 import com.google.common.base.Preconditions;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +47,9 @@ public class IvmRewriteResult {
     private boolean normalizeRewritten;
     private boolean incrRefreshRewritten;
     private List<Slot> identityKeySlots;
+    // Maps derived identity-key ExprIds (aliases or hidden key carriers created by projects/sinks)
+    // back to their originating key slot so downstream apply joins resolve them by slot identity.
+    private Map<ExprId, Slot> identityKeySources = Collections.emptyMap();
     // The key type -- and with it the table model, DUP or UNIQUE + merge-on-write -- the MV this
     // statement builds is created with. Fixed while the MV is created and read back from its own
     // key model on every later statement, which is why it is carried per statement: CREATE has no
@@ -128,6 +133,15 @@ public class IvmRewriteResult {
 
     public void setIdentityKeySlots(List<Slot> identityKeySlots) {
         this.identityKeySlots = identityKeySlots;
+    }
+
+    public Slot getIdentityKeySource(ExprId exprId) {
+        return identityKeySources.get(exprId);
+    }
+
+    public void setIdentityKeySources(Map<ExprId, Slot> identityKeySources) {
+        this.identityKeySources = identityKeySources == null
+                ? Collections.emptyMap() : new LinkedHashMap<>(identityKeySources);
     }
 
     public KeysType getKeysType() {

@@ -33,6 +33,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -212,6 +213,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     private Long resolvedMinMaxTopK;
     private Set<TableNameInfo> excludedTriggerTables = ImmutableSet.of();
     private final IdentityHashMap<Plan, List<Slot>> identityKeysByNode = new IdentityHashMap<>();
+    private final Map<ExprId, Slot> identityKeySources = new LinkedHashMap<>();
     private int sinkKeyCounter;
     private int unionIdxCounter;
     private int baseTableRowIdRenameCounter;
@@ -470,7 +472,11 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             for (Slot keySlot : childKeys) {
                 NamedExpression projected = findProjectedKey(baseOutputs, keySlot);
                 if (projected != null) {
-                    survivingKeys.add(projected.toSlot());
+                    Slot projectedSlot = projected.toSlot();
+                    survivingKeys.add(projectedSlot);
+                    if (!projectedSlot.getExprId().equals(keySlot.getExprId())) {
+                        recordIdentityKeySource(projectedSlot.getExprId(), keySlot);
+                    }
                 } else if (IvmUtil.isIvmHiddenColumn(keySlot.getName())) {
                     // Already materialized by a lower layer: keep the hidden key slot as is.
                     survivingKeys.add(keySlot);
@@ -483,7 +489,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                     // still gets its own hidden column.
                     Alias hiddenAlias = materializeHiddenKey(keySlot);
                     extendedOutputs.add(hiddenAlias);
-                    survivingKeys.add(hiddenAlias.toSlot());
+                    Slot hiddenSlot = hiddenAlias.toSlot();
+                    survivingKeys.add(hiddenSlot);
+                    recordIdentityKeySource(hiddenSlot.getExprId(), keySlot);
                 }
             }
             finalOutputs = ImmutableList.copyOf(extendedOutputs);
@@ -523,6 +531,11 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * the hidden column to the original key slot by identity; it resolves it through the
      * hidden column name (see the agg handler's sanitized-name fallback).
      */
+    private void recordIdentityKeySource(ExprId derivedExprId, Slot parentKey) {
+        Slot origin = identityKeySources.getOrDefault(parentKey.getExprId(), parentKey);
+        identityKeySources.put(derivedExprId, origin);
+    }
+
     private Alias materializeHiddenKey(Slot keySlot) {
         String hiddenName = Column.IVM_KEY_COL_PREFIX + (++sinkKeyCounter) + "_"
                 + IvmUtil.sanitizeIvmKeyName(keySlot.getName()) + "_COL__";
@@ -1071,7 +1084,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 } else {
                     Alias hiddenAlias = materializeHiddenKey(keySlot);
                     finalOutputs.add(hiddenAlias);
-                    sinkKeys.add(hiddenAlias.toSlot());
+                    Slot hiddenSlot = hiddenAlias.toSlot();
+                    sinkKeys.add(hiddenSlot);
+                    recordIdentityKeySource(hiddenSlot.getExprId(), keySlot);
                 }
             }
         }
@@ -1084,6 +1099,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         if (useFullKeys) {
             rewriteResult.setIdentityKeySlots(sinkKeys);
+            rewriteResult.setIdentityKeySources(identityKeySources);
         }
         return result;
     }
@@ -1105,6 +1121,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // Incremental/full refresh plans root at an olap table sink (no ResultSink above),
             // so the identity keys must be published here for the agg apply join.
             rewriteResult.setIdentityKeySlots(childKeys);
+            rewriteResult.setIdentityKeySources(identityKeySources);
         }
         return result;
     }

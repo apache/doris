@@ -74,20 +74,20 @@ public class IvmDeltaRewriteHelper {
      */
     public static final class SlotNameIndex {
         private final Map<String, Slot> exactByName = new LinkedHashMap<>();
-        private final Map<String, Slot> lowerByName = new HashMap<>();
-        private final Set<String> ambiguousLowerNames = new HashSet<>();
+        private final Map<String, Slot> foldedByName = new HashMap<>();
+        private final Set<String> ambiguousFoldedNames = new HashSet<>();
 
         private SlotNameIndex(List<Slot> slots) {
             for (Slot slot : slots) {
                 exactByName.putIfAbsent(slot.getName(), slot);
-                String lower = slot.getName().toLowerCase(Locale.ROOT);
-                if (ambiguousLowerNames.contains(lower)) {
+                String folded = foldSlotName(slot.getName());
+                if (ambiguousFoldedNames.contains(folded)) {
                     continue;
                 }
-                Slot existing = lowerByName.putIfAbsent(lower, slot);
-                if (existing != null && !existing.getName().equals(slot.getName())) {
-                    lowerByName.remove(lower);
-                    ambiguousLowerNames.add(lower);
+                Slot existing = foldedByName.putIfAbsent(folded, slot);
+                if (existing != null) {
+                    foldedByName.remove(folded);
+                    ambiguousFoldedNames.add(folded);
                 }
             }
         }
@@ -97,12 +97,16 @@ public class IvmDeltaRewriteHelper {
             if (exact != null) {
                 return exact;
             }
-            return lowerByName.get(name.toLowerCase(Locale.ROOT));
+            return foldedByName.get(foldSlotName(name));
         }
 
         public Set<String> exactNames() {
             return exactByName.keySet();
         }
+    }
+
+    private static String foldSlotName(String name) {
+        return name.toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT);
     }
 
     public Slot findSlotByName(List<Slot> slots, String name) {
@@ -115,13 +119,14 @@ public class IvmDeltaRewriteHelper {
     }
 
     Slot findSlotByNameOrNull(List<Slot> slots, String name) {
+        String targetFolded = foldSlotName(name);
         Slot caseInsensitiveMatch = null;
         boolean ambiguous = false;
         for (Slot slot : slots) {
             if (name.equals(slot.getName())) {
                 return slot;
             }
-            if (name.equalsIgnoreCase(slot.getName())) {
+            if (targetFolded.equals(foldSlotName(slot.getName()))) {
                 if (caseInsensitiveMatch == null) {
                     caseInsensitiveMatch = slot;
                 } else {
@@ -267,6 +272,36 @@ public class IvmDeltaRewriteHelper {
             current = projects.get(i).withChildren(ImmutableList.of(current));
         }
         return current;
+    }
+
+    /**
+     * Aligns append-only dry-run output column labels with the MV's stored column spelling
+     * when delta scan slot replacement reverted a bare slot to the base table's casing.
+     */
+    Plan alignDryRunOutputNames(Plan plan, List<String> columnNames) {
+        List<Slot> outputs = plan.getOutput();
+        if (outputs.size() != columnNames.size()) {
+            return plan;
+        }
+        boolean needsRename = false;
+        for (int i = 0; i < outputs.size(); i++) {
+            String expected = columnNames.get(i);
+            String actual = outputs.get(i).getName();
+            if (!expected.equals(actual) && foldSlotName(expected).equals(foldSlotName(actual))) {
+                needsRename = true;
+                break;
+            }
+        }
+        if (!needsRename) {
+            return plan;
+        }
+        ImmutableList.Builder<NamedExpression> projects = ImmutableList.builderWithExpectedSize(outputs.size());
+        for (int i = 0; i < outputs.size(); i++) {
+            Slot slot = outputs.get(i);
+            String expected = columnNames.get(i);
+            projects.add(expected.equals(slot.getName()) ? slot : new Alias(slot, expected));
+        }
+        return new LogicalProject<>(projects.build(), plan);
     }
 
     public List<NamedExpression> rebindSinkOutputs(List<NamedExpression> outputs, List<Slot> childOutputs,

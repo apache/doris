@@ -16,6 +16,9 @@
 // under the License.
 
 suite("test_ivm_column_case_insensitive") {
+    sql """SET enable_materialized_view_rewrite = false"""
+    sql """SET enable_dml_materialized_view_rewrite = false"""
+
     sql """DROP MATERIALIZED VIEW IF EXISTS mv_ivm_case_up_on_lo"""
     sql """DROP MATERIALIZED VIEW IF EXISTS mv_ivm_case_up_on_lo_fk"""
     sql """DROP MATERIALIZED VIEW IF EXISTS mv_ivm_case_lo_on_up_auto"""
@@ -31,7 +34,8 @@ suite("test_ivm_column_case_insensitive") {
         def tasks = sql_return_maparray """
             SELECT Status, IvmRefreshMethod, IvmFallbackReason, ErrorMsg
             FROM tasks('type'='mv')
-            WHERE MvName = '${mvName}'
+            WHERE MvDatabaseName = '${context.dbName}'
+              AND MvName = '${mvName}'
             ORDER BY CreateTime DESC
             LIMIT 1
         """
@@ -75,12 +79,12 @@ suite("test_ivm_column_case_insensitive") {
     """
     waitingMTMVTaskFinishedByMvName("mv_ivm_case_up_on_lo_fk")
 
-    // Aggregate MV where SELECT and GROUP BY differ in case
+    // Aggregate MV where SELECT and GROUP BY differ in case (with ivm_use_full_keys)
     sql """
         CREATE MATERIALIZED VIEW mv_ivm_case_agg_gb_diff
         BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY RANDOM BUCKETS 2
-        PROPERTIES ("replication_num" = "1")
+        PROPERTIES ("replication_num" = "1", "ivm_use_full_keys" = "true")
         AS SELECT GrpKey, SUM(ValAmt) AS S FROM t_ivm_case_lower GROUP BY grpkey
     """
     waitingMTMVTaskFinishedByMvName("mv_ivm_case_agg_gb_diff")
@@ -99,10 +103,10 @@ suite("test_ivm_column_case_insensitive") {
     sql """UPDATE t_ivm_case_lower SET valamt = 250 WHERE id = 2"""
     sql """DELETE FROM t_ivm_case_lower WHERE id = 1"""
 
-    // Verify apply-join keeps identity key conjunct (grpkey <=> GrpKey) for ivm_use_full_keys
-    def explainLines = sql """EXPLAIN ANALYZED PLAN REFRESH MATERIALIZED VIEW mv_ivm_case_agg_collist_fk INCREMENTAL"""
+    // Verify apply-join keeps identity key conjunct (GrpKey <=> grpkey) for ivm_use_full_keys
+    def explainLines = sql """EXPLAIN ANALYZED PLAN REFRESH MATERIALIZED VIEW mv_ivm_case_agg_gb_diff INCREMENTAL"""
     def explainText = explainLines.collect { it[0] }.join("\n")
-    assertTrue(explainText.contains("<=> GrpKey#"),
+    assertTrue((explainText =~ /GrpKey#\d+\s*<=>\s*grpkey#\d+/).find(),
             "Expected case-insensitive identity key join conjunct in explain:\n${explainText}")
 
     sql """REFRESH MATERIALIZED VIEW mv_ivm_case_up_on_lo INCREMENTAL"""

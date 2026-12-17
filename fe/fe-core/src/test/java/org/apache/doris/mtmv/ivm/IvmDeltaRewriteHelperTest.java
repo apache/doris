@@ -160,6 +160,31 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         Assertions.assertSame(upperId, helper.findSlotByName(both, "ID"));
         Assertions.assertNull(helper.findSlotByNameOrNull(both, "Id"));
         Assertions.assertThrows(IvmException.class, () -> helper.findSlotByName(both, "Id"));
+
+        // Indexed and linear lookups share the same ambiguity contract for duplicate-named slots
+        Slot upperId2 = new SlotReference("ID", IntegerType.INSTANCE, true);
+        List<Slot> dupUpper = ImmutableList.of(upperId, upperId2);
+        IvmDeltaRewriteHelper.SlotNameIndex dupIndex = helper.indexOutputsByName(dupUpper);
+        Assertions.assertSame(upperId, helper.findSlotByNameOrNull(dupUpper, "ID"));
+        Assertions.assertSame(upperId, dupIndex.get("ID"));
+        Assertions.assertNull(helper.findSlotByNameOrNull(dupUpper, "id"));
+        Assertions.assertNull(dupIndex.get("id"));
+    }
+
+    @Test
+    void testAlignDryRunOutputNames() {
+        Slot upperId = new SlotReference("ID", IntegerType.INSTANCE, true);
+        Slot valSlot = new SlotReference("val", IntegerType.INSTANCE, true);
+        LogicalEmptyRelation deltaPlan = new LogicalEmptyRelation(new RelationId(204),
+                ImmutableList.of(upperId, valSlot));
+
+        Plan aligned = helper.alignDryRunOutputNames(deltaPlan, ImmutableList.of("id", "val"));
+        Assertions.assertInstanceOf(LogicalProject.class, aligned);
+        Assertions.assertEquals(ImmutableList.of("id", "val"),
+                aligned.getOutput().stream().map(Slot::getName).collect(Collectors.toList()));
+
+        Plan unchanged = helper.alignDryRunOutputNames(deltaPlan, ImmutableList.of("ID", "val"));
+        Assertions.assertSame(deltaPlan, unchanged);
     }
 
     @Test
