@@ -40,13 +40,17 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Sqrt;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.DateTimeType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateType;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.VarcharType;
@@ -54,12 +58,14 @@ import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.statistics.model.StatisticsBuilder;
+import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.Lists;
 import org.apache.commons.math3.util.Precision;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -2182,6 +2188,35 @@ class FilterEstimationTest {
         Statistics input = new StatisticsBuilder().setRowCount(1_600).putColumnStatistics(slot, column).build();
         Statistics output = new FilterEstimation().estimate(new EqualTo(slot, new IntegerLiteral(1)), input);
         Assertions.assertEquals(0, output.getRowCount());
+    }
+
+    @Test
+    public void testDateTimeHotValueScale() {
+        DateTimeV2Type type = DateTimeV2Type.of(1);
+        assertHotValueEstimates("2020-01-01 00:00:00.1 :0.75 ;2020-01-01 00:00:00.2 :0.25",
+                new DateTimeV2Literal(type, "2020-01-01 00:00:00.1"),
+                new DateTimeV2Literal(type, "2020-01-01 00:00:00.2"));
+    }
+
+    @Test
+    public void testDecimalHotValueScale() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 12);
+        assertHotValueEstimates("1.123456789001 :0.75 ;1.123456789002 :0.25",
+                new DecimalV3Literal(type, new BigDecimal("1.123456789001")),
+                new DecimalV3Literal(type, new BigDecimal("1.123456789002")));
+    }
+
+    private void assertHotValueEstimates(String encoded, Literal first, Literal second) {
+        SlotReference slot = new SlotReference("v", first.getDataType());
+        Map<Literal, Float> hotValues = StatisticsUtil.getHotValues(encoded, slot.getDataType().toCatalogDataType());
+        Assertions.assertEquals(Map.of(first, 0.75f, second, 0.25f), hotValues);
+
+        ColumnStatistic column = new ColumnStatisticBuilder(1_000).setNdv(2).setHotValues(hotValues)
+                .setMinValue(first.getDouble()).setMaxValue(second.getDouble()).build();
+        Statistics input = new StatisticsBuilder().setRowCount(1_000).putColumnStatistics(slot, column).build();
+        FilterEstimation estimator = new FilterEstimation();
+        Assertions.assertEquals(750, estimator.estimate(new EqualTo(slot, first), input).getRowCount());
+        Assertions.assertEquals(250, estimator.estimate(new EqualTo(slot, second), input).getRowCount());
     }
 
     @Test
