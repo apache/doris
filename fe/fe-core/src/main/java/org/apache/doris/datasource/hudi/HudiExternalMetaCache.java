@@ -20,6 +20,7 @@ package org.apache.doris.datasource.hudi;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.NameMapping;
@@ -56,6 +57,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
 
@@ -80,6 +82,7 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
     private static final Logger LOG = LogManager.getLogger(HudiExternalMetaCache.class);
 
     public static final String ENGINE = "hudi";
+    public static final String INCREMENTAL_SYNC = FileSystemViewStorageConfig.INCREMENTAL_TIMELINE_SYNC_ENABLE.key();
     public static final String ENTRY_PARTITION = "partition";
     public static final String ENTRY_FS_VIEW = "fs_view";
     public static final String ENTRY_META_CLIENT = "meta_client";
@@ -260,20 +263,28 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
     protected HudiFsViewCacheValue createFsView(HudiFsViewCacheKey key) {
         HoodieTableMetaClient tableMetaClient = metaClientEntry.get(key.getNameMapping().getCtlId())
                 .get(HudiMetaClientCacheKey.of(key.getNameMapping()));
-        return new HudiFsViewCacheValue(createIncrementalView(tableMetaClient));
+        CatalogIf<?> catalog = getCatalog(key.getNameMapping().getCtlId());
+        String setting = catalog == null ? null : catalog.getProperties().get(INCREMENTAL_SYNC);
+        return new HudiFsViewCacheValue(createFileSystemView(tableMetaClient, setting));
     }
 
     @VisibleForTesting
-    static HoodieTableFileSystemView createIncrementalView(HoodieTableMetaClient tableMetaClient) {
-        // Hudi 1.0.2's createInMemoryFileSystemView shortcut disables incremental sync and
-        // clears all loaded partitions on every sync. Let Hudi diff the timeline and fall back
-        // to a full rebuild when it cannot apply the changes incrementally.
-        FileSystemViewStorageConfig viewConfig = FileSystemViewStorageConfig.newBuilder()
-                .withStorageType(FileSystemViewStorageType.MEMORY)
-                .withIncrementalTimelineSync(true)
-                .build();
+    static HoodieTableFileSystemView createFileSystemView(HoodieTableMetaClient tableMetaClient, String setting) {
         HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().build();
         HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(tableMetaClient.getStorageConf());
+        // Only forward this option. Other view properties could change the storage type or reader lifetime.
+        Properties options = new Properties();
+        if (setting != null) {
+            options.setProperty(INCREMENTAL_SYNC, setting);
+        }
+        FileSystemViewStorageConfig viewConfig = FileSystemViewStorageConfig.newBuilder()
+                .fromProperties(options)
+                .withStorageType(FileSystemViewStorageType.MEMORY)
+                .build();
+        if (!viewConfig.isIncrementalTimelineSyncEnabled()) {
+            return FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig);
+        }
+        // The shortcut above always disables incremental sync in Hudi 1.0.2.
         // Preserve the original metadata reader policy. Only the view escapes this factory,
         // and the existing cache lease owns its lifetime.
         FileSystemViewManager manager = FileSystemViewManager.createViewManager(ctx, metadataConfig,

@@ -17,6 +17,10 @@
 
 package org.apache.doris.datasource.hudi;
 
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.NameMapping;
+
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -50,8 +54,11 @@ import org.mockito.Mockito;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 public class HudiIncrementalFsViewTest {
@@ -108,12 +115,53 @@ public class HudiIncrementalFsViewTest {
     }
 
     @Test
+    public void testCatalogSettingAfterCacheReset() throws Exception {
+        init(HoodieTableType.COPY_ON_WRITE);
+        CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        HudiExternalMetaCache cache = new HudiExternalMetaCache(executor) {
+            @Override
+            protected CatalogIf<?> getCatalog(long id) {
+                return catalog;
+            }
+        };
+        NameMapping name = new NameMapping(1L, "db", "t", "db", "t");
+        try {
+            for (String setting : new String[] {null, "true", "false"}) {
+                Map<String, String> properties = setting == null ? ImmutableMap.of()
+                        : ImmutableMap.of("hoodie.filesystem.view.incr.timeline.sync.enable", setting);
+                Mockito.when(catalog.getProperties()).thenReturn(properties);
+                cache.initCatalog(1L, properties);
+                HoodieStorage storage = Mockito.spy(client.getStorage());
+                HoodieTableMetaClient reader = Mockito.spy(client);
+                Mockito.doReturn(storage).when(reader).getStorage();
+                cache.entry(1L, HudiExternalMetaCache.ENTRY_META_CLIENT,
+                        HudiMetaClientCacheKey.class, HoodieTableMetaClient.class)
+                        .put(HudiMetaClientCacheKey.of(name), reader);
+                HudiExternalMetaCache.FsViewGeneration generation = cache.captureFsViewGeneration(1L);
+                for (int i = 0; i < 2; i++) {
+                    try (HudiFsViewCacheValue.Lease lease = generation.getFsView(name,
+                            new ExecutionAuthenticator() { })) {
+                        Assert.assertEquals(ImmutableSet.of(baseFile), files(lease.get(), FIRST));
+                    }
+                }
+                Mockito.verify(storage, Mockito.times(Boolean.parseBoolean(setting) ? 1 : 2)).listDirectEntries(
+                        Mockito.argThat((StoragePath path) -> PARTITION.equals(path.getName())),
+                        Mockito.any(StoragePathFilter.class));
+                cache.invalidateCatalog(1L);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     public void testHotPartitionAndLateCommitDoNotRelist() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
         HoodieStorage storage = Mockito.spy(client.getStorage());
         HoodieTableMetaClient reader = Mockito.spy(client);
         Mockito.doReturn(storage).when(reader).getStorage();
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createIncrementalView(reader)) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(reader, "true")) {
             view.sync();
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             view.sync();
@@ -137,7 +185,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testClusteringReplacesFileGroup() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createIncrementalView(client)) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             String id = UUID.randomUUID() + "-0";
             String replacement = id + "_0-0-0_" + SECOND + ".parquet";
@@ -165,7 +213,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testTimelineGapRebuildsLoadedPartition() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createIncrementalView(client)) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             // Simulate an archive/clean cycle that leaves no overlap with the cached timeline.
             HoodieInstant first = client.getActiveTimeline().lastInstant().get();
@@ -185,7 +233,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testRollbackRemovesNewFile() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createIncrementalView(client)) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             String id = UUID.randomUUID() + "-0";
             String added = id + "_0-0-0_" + SECOND + ".parquet";
@@ -220,7 +268,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testDeltaLogAndCompaction() throws Exception {
         init(HoodieTableType.MERGE_ON_READ);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createIncrementalView(client)) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             String log = "." + fileId + "_" + SECOND + ".log.1_0-0-0";
             HoodieCommitMetadata delta = new HoodieCommitMetadata();
