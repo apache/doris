@@ -30,12 +30,14 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "cloud/config.h"
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/signal_handler.h"
@@ -195,6 +197,52 @@ static void scatter_scan_blocks_to_result_block(
         }
         dst_col->insert_from_multi_column(scan_src_columns, scan_positions);
     }
+}
+
+ScannerScheduler* RowIdStorageReader::select_scan_scheduler(const PMultiGetRequestV2& request,
+                                                            ScannerScheduler* local,
+                                                            ScannerScheduler* remote) {
+    // Cloud reads can fetch data from object storage even for internal tables.
+    if (config::is_cloud_mode()) {
+        return remote;
+    }
+    // Only consult the in-memory mappings pinned by the scan. Leave missing or
+    // expired mappings to the reader, which also handles empty calls from older BEs.
+    auto files = ExecEnv::GetInstance()->get_id_manager()->get_id_file_map(request.query_id());
+    if (!files) {
+        return remote;
+    }
+
+    // A join can fetch several relations, and a single table can span local and
+    // cold rowsets. Only the entire RPC can switch queues. Consecutive rows from
+    // the same segment share both lookups without allocating a set on the RPC thread.
+    std::optional<uint32_t> last_local_file;
+    for (const auto& block : request.request_block_descs()) {
+        // A reused descriptor with no rows can retain the previous batch's version.
+        if (block.row_id_size() == 0) {
+            continue;
+        }
+        if (block.file_id_size() != block.row_id_size() ||
+            block.row_location_version() != static_cast<uint32_t>(ROW_VERSION::FILE_LOCAL_ROW_ID)) {
+            return remote;
+        }
+        for (auto file_id : block.file_id()) {
+            if (last_local_file == file_id) {
+                continue;
+            }
+            auto mapping = files->get_file_mapping(file_id);
+            if (!mapping || mapping->type != FileMappingType::INTERNAL) {
+                return remote;
+            }
+            const auto [tablet_id, rowset_id, segment_id] = mapping->get_doris_format_info();
+            auto rowset = files->get_temp_rowset(tablet_id, rowset_id);
+            if (!rowset || !rowset->is_local()) {
+                return remote;
+            }
+            last_local_file = file_id;
+        }
+    }
+    return last_local_file ? local : remote;
 }
 
 void RowIdStorageReader::read_by_rowids_for_rpc(const PMultiGetRequestV2& request,

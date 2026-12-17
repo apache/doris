@@ -86,10 +86,15 @@ public:
     static const std::string TopNLazyMaterializationSecondPhaseRowsRead;
     static const std::string TopNLazyMaterializationSecondPhaseSegmentsRead;
 
+    // Keep local row fetches off the workload group's remote file scan queue.
+    static ScannerScheduler* select_scan_scheduler(const PMultiGetRequestV2& request,
+                                                   ScannerScheduler* local,
+                                                   ScannerScheduler* remote);
+
     static Status read_by_rowids(const PMultiGetRequestV2& request, PMultiGetResponseV2* response);
 
     // Runs read_by_rowids() for the multiget_data_v2 RPC and serializes the outcome into the
-    // response status. The remote scan scheduler runs the RPC callback on a plain ThreadPool
+    // response status. Either scan scheduler can run the RPC callback on a plain ThreadPool
     // worker, which has no exception boundary of its own, so a doris::Exception thrown while
     // reading (for example by a slot of the request whose PTypeNode this BE does not know) is
     // converted into an error status here instead of terminating the process.
