@@ -1045,6 +1045,8 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
             }
             std::vector<RowsetSharedPtr> empty_vec;
             RETURN_IF_ERROR(_new_tablet->delete_rowsets(rowsets_to_delete, false));
+            // Old compaction paths can bypass converted rowsets during MoW bitmap calculation.
+            _new_tablet->clear_stale_rowsets_unlocked();
             // inherit cumulative_layer_point from base_tablet
             // check if new_tablet.ce_point > base_tablet.ce_point?
             _new_tablet->set_cumulative_layer_point(-1);

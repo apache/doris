@@ -433,6 +433,14 @@ TEST_F(TestTimestampedVersionTracker, construct_version_tracker_by_stale_meta) {
     EXPECT_EQ(10, tracker._version_graph._version_graph.size());
     EXPECT_EQ(4, tracker._stale_version_path_map.size());
     EXPECT_EQ(5, tracker._next_path_id);
+
+    // Rebuilding with no active rowsets must also discard the old compaction paths.
+    rs_metas.clear();
+    tracker.construct_versioned_tracker(rs_metas);
+    EXPECT_TRUE(tracker._stale_version_path_map.empty());
+    EXPECT_EQ(1, tracker._next_path_id);
+    EXPECT_TRUE(tracker._version_graph._version_graph.empty());
+    EXPECT_TRUE(tracker._version_graph._vertex_index_map.empty());
 }
 
 TEST_F(TestTimestampedVersionTracker, construct_versioned_tracker_with_same_rowset) {
