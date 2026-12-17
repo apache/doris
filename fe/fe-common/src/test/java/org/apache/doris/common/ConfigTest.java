@@ -280,4 +280,23 @@ public class ConfigTest {
             Config.cloud_warm_up_job_scheduler_interval_millisecond = original;
         }
     }
+
+    @Test
+    public void testGrpcConnectTimeoutMustBePositive() throws ConfigException {
+        // Netty reads a zero connect timeout as no timeout at all, and a negative one is invalid.
+        int original = Config.grpc_connect_timeout_ms;
+        try {
+            ConfigBase.setMutableConfig("grpc_connect_timeout_ms", "1");
+            Assert.assertEquals(1, Config.grpc_connect_timeout_ms);
+
+            for (String invalid : new String[] {"0", "-1"}) {
+                ConfigException exception = Assert.assertThrows(ConfigException.class,
+                        () -> ConfigBase.setMutableConfig("grpc_connect_timeout_ms", invalid));
+                Assert.assertTrue(exception.getMessage().contains("must be greater than 0"));
+                Assert.assertEquals(1, Config.grpc_connect_timeout_ms);
+            }
+        } finally {
+            Config.grpc_connect_timeout_ms = original;
+        }
+    }
 }
