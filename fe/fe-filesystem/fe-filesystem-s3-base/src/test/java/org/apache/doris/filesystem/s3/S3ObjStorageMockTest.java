@@ -410,6 +410,26 @@ class S3ObjStorageMockTest {
     // ------------------------------------------------------------------
 
     @Test
+    void timedSessionFitsChainedRoleLimit() throws Exception {
+        StsClient sts = Mockito.mock(StsClient.class);
+        S3ObjStorage source = new TestableS3ObjStorage(Map.of("AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com",
+                "AWS_REGION", "us-east-1", "AWS_ROLE_ARN", "example-role"), mockS3) {
+            @Override
+            protected StsClient buildStsClient(AwsCredentialsProvider provider, String region) {
+                return sts;
+            }
+        };
+        Credentials session = Credentials.builder().accessKeyId("session").secretAccessKey("session-secret")
+                .sessionToken("token").expiration(Instant.now().plusSeconds(3600)).build();
+        Mockito.when(sts.assumeRole(ArgumentMatchers.any(AssumeRoleRequest.class)))
+                .thenReturn(AssumeRoleResponse.builder().credentials(session).build());
+        Assertions.assertEquals("token", source.getStsToken(3550).getSecurityToken());
+        ArgumentCaptor<AssumeRoleRequest> request = ArgumentCaptor.forClass(AssumeRoleRequest.class);
+        Mockito.verify(sts).assumeRole(request.capture());
+        Assertions.assertEquals(3600, request.getValue().durationSeconds());
+    }
+
+    @Test
     void timedSessionUsesRoleSourceAndChecksActualExpiry() throws Exception {
         StsClient sts = Mockito.mock(StsClient.class);
         Map<String, String> props = Map.of("AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com",

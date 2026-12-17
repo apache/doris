@@ -506,8 +506,10 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
         try {
             try (StsClient stsClient = buildStsClient(
                     buildStsSourceCredentialsProvider(), s3Properties.getRegion())) {
-                // Allow for STS round-trip time. A shorter session must fail before OUTFILE deletes files.
-                int duration = Math.max(SESSION_EXPIRE_SECONDS, Math.addExact(minimumValiditySeconds, 60));
+                // Chained roles cap sessions at one hour. Only request a longer session when the
+                // timeout itself needs it, and always check the actual remaining lifetime below.
+                int duration = minimumValiditySeconds < SESSION_EXPIRE_SECONDS
+                        ? SESSION_EXPIRE_SECONDS : Math.addExact(minimumValiditySeconds, 60);
                 AssumeRoleRequest.Builder reqBuilder = AssumeRoleRequest.builder()
                         .roleArn(s3Properties.getRoleArn())
                         .durationSeconds(duration)

@@ -27,6 +27,7 @@ suite("test_outfile_s3_resource", "p0") {
     def suffix = UUID.randomUUID().toString().replace("-", "")
     def resource = "outfile_store_${suffix}"
     def spacedResource = "outfile_spaced_${suffix}"
+    def envResource = "outfile_env_${suffix}"
     def user = "outfile_user_${suffix}"
     def password = UUID.randomUUID().toString()
     String prefix = "regression/test_outfile_s3_resource/${suffix}/"
@@ -75,6 +76,7 @@ suite("test_outfile_s3_resource", "p0") {
         String spaced = prefix + "export archive/"
         sql """CREATE RESOURCE "${spacedResource}" PROPERTIES (
             "type" = "s3", "s3.bucket" = "${bucket}", "s3.root.path" = "${spaced}",
+            "s3.credentials_provider_type" = "ENVIRONMENT",
             "s3_validity_check" = "false", ${helper.storageProperties()})"""
         sql """SELECT 1 INTO OUTFILE "${helper.uri(spaced + 'part')}"
             PROPERTIES ("s3.resource" = "${spacedResource}", "success_file_name" = "_SUCCESS")"""
@@ -82,8 +84,24 @@ suite("test_outfile_s3_resource", "p0") {
         assertTrue(spacedKeys.contains(spaced + "part_SUCCESS"))
         assertTrue(spacedKeys.any { it.endsWith(".csv") })
 
+        sql """CREATE RESOURCE "${envResource}" PROPERTIES (
+            "type" = "s3", "s3.bucket" = "${bucket}", "s3.root.path" = "${prefix}",
+            "s3.endpoint" = "https://s3.us-east-1.amazonaws.com", "s3.region" = "us-east-1",
+            "s3.credentials_provider_type" = "ENV", "s3_validity_check" = "false")"""
+        test {
+            sql """SELECT 1 INTO OUTFILE "${target}" PROPERTIES ("s3.resource" = "${envResource}")"""
+            exception "requires static credentials or a role"
+        }
+
         def deleteConfig = sql "ADMIN SHOW FRONTEND CONFIG LIKE 'enable_delete_existing_files'"
         if (deleteConfig[0][1].toBoolean()) {
+            // Collapsing the extra slash would erase the marker created by the preceding export.
+            test {
+                sql """SELECT 1 INTO OUTFILE "${helper.uri(spaced + '/part')}"
+                    PROPERTIES ("s3.resource" = "${resource}", "delete_existing_files" = "true")"""
+                exception "repeated slashes"
+            }
+            assertTrue(helper.keys(spaced).contains(spaced + "part_SUCCESS"))
             sql """SELECT 7 INTO OUTFILE "${helper.uri(prefix + 'new_')}"
                 PROPERTIES ("s3.resource" = "${resource}", "delete_existing_files" = "true")"""
             assertTrue(helper.keys(prefix + "part").isEmpty())
@@ -101,6 +119,7 @@ suite("test_outfile_s3_resource", "p0") {
         try_sql "DROP USER IF EXISTS '${user}'"
         try_sql """DROP RESOURCE IF EXISTS "${resource}" """
         try_sql """DROP RESOURCE IF EXISTS "${spacedResource}" """
+        try_sql """DROP RESOURCE IF EXISTS "${envResource}" """
         helper.deleteFiles(prefix)
     }
 }

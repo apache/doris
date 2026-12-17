@@ -53,6 +53,7 @@ class OutFileS3ResourceTest extends TestWithFeService {
                 + "'s3.bucket'='example-bucket', 's3.root.path'='/exports/', 's3_validity_check'='false')");
         executeSql("CREATE RESOURCE 'space_store' PROPERTIES ('type'='s3',"
                 + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.access_key'='example', 's3.secret_key'='example',"
                 + "'s3.root.path'='export archive', 's3_validity_check'='false')");
         executeSql("CREATE RESOURCE 'key_role_store' PROPERTIES ('type'='s3',"
                 + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
@@ -74,6 +75,43 @@ class OutFileS3ResourceTest extends TestWithFeService {
         Assertions.assertEquals(path, analyze(path, "orc", props).toSinkOptions().getFilePath());
         assertRejected("s3://example-bucket/export archive/../other/part", props, "outside the S3 resource");
         assertRejected("s3://example-bucket/export%20archive/part", props, "outside the S3 resource");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ENVIRONMENT", "WEB_IDENTITY_TOKEN_FILE"})
+    void acceptsResourceProviderAliases(String mode) throws Exception {
+        String name = "alias_" + mode;
+        executeSql("CREATE RESOURCE '" + name + "' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.access_key'='example', 's3.secret_key'='example', 's3.credentials_provider_type'='" + mode + "',"
+                + "'s3.root.path'='exports/archive', 's3_validity_check'='false')");
+        Map<String, String> props = Map.of("s3.resource", name);
+        String path = "s3://example-bucket/exports/archive/a/part";
+        TResultFileSinkOptions options = analyze(path, "orc", props).toSinkOptions();
+        Assertions.assertEquals(path, options.getFilePath());
+        Assertions.assertEquals("example", options.getBrokerProperties().get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals(mode.equals("ENVIRONMENT") ? "ENV" : "WEB_IDENTITY",
+                options.getBrokerProperties().get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+    }
+
+    @Test
+    void neverRedirectsRepeatedSeparators() throws Exception {
+        executeSql("CREATE RESOURCE 'double_slash_store' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.root.path'='exports//archive', 's3.role_arn'='example-role', 's3_validity_check'='false')");
+        Map<String, String> props = Map.of("s3.resource", "double_slash_store");
+        assertRejected("s3://example-bucket/exports//archive/part", props, "repeated slashes");
+        assertRejected("s3://example-bucket/exports/archive/part", props, "repeated slashes");
+        assertRejected("s3://example-bucket/exports/a//part", Map.of("s3.resource", "role_store"),
+                "repeated slashes");
+    }
+
+    @Test
+    void rejectsProcessLocalCredentials() throws Exception {
+        executeSql("CREATE RESOURCE 'env_store' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.credentials_provider_type'='ENV', 's3_validity_check'='false')");
+        assertRejected(DESTINATION, Map.of("s3.resource", "env_store"), "requires static credentials or a role");
     }
 
     @Test
@@ -187,6 +225,7 @@ class OutFileS3ResourceTest extends TestWithFeService {
 
     @ParameterizedTest
     @ValueSource(strings = {"s3://other-bucket/exports/result_", "s3://example-bucket/exports",
+            "s3://example-bucket/exports/./part", "s3://example-bucket/exports/a/../part",
             "s3://example-bucket/exports_other/result_", "s3://example-bucket/exports/../result_",
             "s3://example-bucket/exports/result_?query", "s3://example-bucket/exports/result_#fragment"})
     void confinesOutputToResourceDirectory(String path) {

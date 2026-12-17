@@ -40,6 +40,7 @@ import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.datasource.storage.S3ResourceCompat;
+import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileFormatType;
@@ -500,7 +501,7 @@ public class OutFileClause {
             }
         }
         if (properties != null && properties.keySet().stream().anyMatch(PROP_S3_RESOURCE::equalsIgnoreCase)) {
-            // The object store consumes a literal key. Normalize its segments in analyzeS3Resource.
+            // The object store consumes a literal key. Check its segments in analyzeS3Resource.
             return;
         }
         // delete repeated '/'
@@ -629,6 +630,7 @@ public class OutFileClause {
         } finally {
             resource.readUnlock();
         }
+        StorageAdapter.canonicalizeS3ResourceProvider(storage);
         brokerDesc = new BrokerDesc(null, storage);
         if (brokerDesc.getStorageType() != StorageBackend.StorageType.S3) {
             throw new AnalysisException("Invalid S3 storage configuration for resource '" + name + "'");
@@ -639,32 +641,36 @@ public class OutFileClause {
         filePath = brokerDesc.getFileLocationForExport(filePath);
         String bucket = storage.get(S3ResourceCompat.BUCKET);
         String prefix = "s3://" + bucket + "/";
-        String root = StringUtils.strip(storage.get(S3ResourceCompat.ROOT_PATH), "/");
+        String root = StringUtils.stripStart(storage.get(S3ResourceCompat.ROOT_PATH), "/");
+        if (StringUtils.isNotEmpty(root)) {
+            root = StringUtils.appendIfMissing(root, "/");
+        }
         String outside = "OUTFILE destination is outside the S3 resource '" + name + "'";
         if (StringUtils.isBlank(bucket) || !filePath.startsWith(prefix)
                 || StringUtils.containsAny(filePath, '?', '#') || filePath.indexOf("://", prefix.length()) >= 0) {
             throw new AnalysisException(outside);
         }
-        // Quote the raw key exactly once. A literal space and the three characters "%20"
-        // name distinct objects in both the FE filesystem and the BE writer.
-        String path;
-        try {
-            path = new URI("s3", bucket, filePath.substring(prefix.length() - 1), null, null)
-                    .normalize().getPath();
-        } catch (URISyntaxException e) {
-            throw new AnalysisException(outside, e);
+        // The BE AWS SDK drops empty path segments while FE cleanup uses a literal prefix.
+        // Reject ambiguous keys before either operation can target the wrong directory.
+        String key = filePath.substring(prefix.length());
+        if (key.startsWith("/") || key.contains("//") || StringUtils.contains(root, "//")) {
+            throw new AnalysisException("s3.resource does not support repeated slashes in S3 keys");
         }
-        // The BE strips leading whitespace from the key. Never authorize a different prefix.
-        if ((path.length() > 1 && Character.isWhitespace(path.charAt(1)))
-                || path.equals("/..") || path.startsWith("/../")
-                || (StringUtils.isNotEmpty(root) && !path.startsWith("/" + root + "/"))) {
+        // Keep spaces and literal percent escapes distinct. Reject traversal without rewriting the key.
+        if ((!key.isEmpty() && Character.isWhitespace(key.charAt(0)))
+                || StringUtils.containsAny("/" + key + "/", "/./", "/../")
+                || (StringUtils.isNotEmpty(root) && !key.startsWith(root))) {
             throw new AnalysisException(outside);
         }
-        filePath = "s3://" + bucket + path;
-        assumeResourceRole = StringUtils.isNotBlank(
-                brokerDesc.getBackendConfigProperties().get(S3ResourceCompat.Env.ROLE_ARN));
+        Map<String, String> backend = brokerDesc.getBackendConfigProperties();
+        assumeResourceRole = StringUtils.isNotBlank(backend.get(S3ResourceCompat.Env.ROLE_ARN));
         if (!assumeResourceRole && StringUtils.isNotBlank(storage.get(S3ResourceCompat.ROLE_ARN))) {
             throw new AnalysisException("The storage provider does not support the configured S3 role");
+        }
+        // Process-local provider chains can let FE delete an output that BE cannot replace.
+        if (!assumeResourceRole && StringUtils.isAnyBlank(backend.get(S3ResourceCompat.Env.ACCESS_KEY),
+                backend.get(S3ResourceCompat.Env.SECRET_KEY))) {
+            throw new AnalysisException("s3.resource requires static credentials or a role for OUTFILE");
         }
     }
 

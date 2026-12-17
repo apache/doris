@@ -549,6 +549,29 @@ TEST_F(S3ClientFactoryTest, ReusesS3ClientsWithinEachBucket) {
     EXPECT_EQ(factory.create(first.client, true, first.bucket).client, raw.client);
 }
 
+TEST_F(S3ClientFactoryTest, ReleasesSessionClientsAfterLastWriter) {
+    auto& factory = ObjStorageClientFactory::instance();
+    auto config = make_factory_conf("https://sessions.example.com");
+    config.auth.source = AccessKeyObjStorageAuth {
+            .access_key = "example", .secret_key = "example-secret", .session_token = "first"};
+    std::weak_ptr<ObjStorageClient> previous;
+    {
+        auto first = factory.create(config, true, "bucket");
+        ASSERT_NE(first.client, nullptr) << first.error;
+        previous = first.client;
+        EXPECT_EQ(first.client, factory.create(config, true, "bucket").client);
+        auto other = factory.create(config, true, "other");
+        ASSERT_NE(other.client, nullptr) << other.error;
+        EXPECT_NE(first.client, other.client);
+        EXPECT_EQ(first.client, factory.create(config, true, "bucket").client);
+        std::get<AccessKeyObjStorageAuth>(config.auth.source).session_token = "second";
+        auto second = factory.create(config, true, "bucket");
+        ASSERT_NE(second.client, nullptr) << second.error;
+        EXPECT_NE(first.client, second.client);
+    }
+    EXPECT_TRUE(previous.expired());
+}
+
 TEST_F(S3ClientFactoryTest, CacheFlagControlsClientReuse) {
     auto& factory = ObjStorageClientFactory::instance();
     auto config = make_factory_conf("https://cache-policy-reuse.example.com");

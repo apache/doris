@@ -2131,7 +2131,7 @@ public class StmtExecutor {
         }
     }
 
-    static void prepareOutfile(ResultFileSink fileSink, int timeoutSeconds) throws UserException {
+    void prepareOutfile(ResultFileSink fileSink, int timeoutSeconds) throws UserException {
         BrokerDesc execution = fileSink.prepareForExecution(timeoutSeconds);
         OutFileClause outFileClause = fileSink.getOutFileClause();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
@@ -2147,6 +2147,12 @@ public class StmtExecutor {
         String filePath = execution.getFileLocation(outFileClause.getFilePath());
         try (org.apache.doris.filesystem.FileSystem fs =
                 FileSystemFactory.getFileSystem(execution)) {
+            // Cancellation during STS or filesystem initialization prevents coordinator dispatch.
+            // Recheck before deleting the output that the cancelled query cannot replace.
+            Status cancelReason = getPendingCancelReason();
+            if (cancelReason != null) {
+                throw new UserException(cancelReason.getErrorMsg());
+            }
             fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
