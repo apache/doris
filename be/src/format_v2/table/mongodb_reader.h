@@ -22,7 +22,7 @@
 #include <memory>
 #include <vector>
 
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/native_table_reader.h"
 
 struct _bson_t;
@@ -82,7 +82,7 @@ Status configure_mongodb_read_preference(_mongoc_collection_t* collection,
 // network I/O; open binds a file-local request and creates its stream; get_block copies BSON values
 // into Doris columns through their SerDes. EOF/error/early termination all end in close.
 // Scanner execution is serial for this reader; RuntimeState and slot descriptors outlive it.
-class MongoFileReader final : public FileReader {
+class MongoFileReader final : public MaterializedFileReader {
 public:
     MongoFileReader(std::shared_ptr<io::FileSystemProperties>& properties,
                     std::unique_ptr<io::FileDescription>& description,
@@ -101,18 +101,18 @@ public:
     void set_batch_size(size_t size) override;
     // Resolve local column bindings and open a fresh cursor. A second open needs an intervening close.
     Status open(std::shared_ptr<FileScanRequest> request) override;
-    // Produce locally filtered rows, releasing the cursor on EOF/error. An empty block can still
-    // have eof=false when local predicates remove the entire source batch.
-    Status get_block(Block* block, size_t* rows, bool* eof) override;
     // Release the cursor/request and mark EOF. Repeated close and destructor cleanup are safe.
     Status close() override;
 
 private:
+    // Produce locally filtered rows, releasing the cursor on EOF/error. An empty block can still
+    // have eof=false when local predicates remove the entire source batch.
+    Status _read_block(Block* block, size_t* rows, bool* eof) override;
     // Attribute native transport time to the common FileReader I/O hierarchy as well as Mongo timers.
     void _init_profile() override;
     // Append whole rows until the row/BSON-byte budget is reached, then evaluate localized filters.
     // SerDes roll back partial cells; this method also rolls back earlier columns in a failed row.
-    Status _read_block(Block* block, size_t* rows, bool* eof);
+    Status _read_rows(Block* block, size_t* rows, bool* eof);
     Status _open_stream();
     const TFileRangeDesc _range;
     const std::vector<SlotDescriptor*> _slots;

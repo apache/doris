@@ -169,7 +169,7 @@ DelimitedTextReader::DelimitedTextReader(
         const std::vector<SlotDescriptor*>& file_slot_descs,
         TFileCompressType::type range_compress_type, std::optional<TUniqueId> stream_load_id,
         std::string reader_name)
-        : FileReader(system_properties, file_description, std::move(io_ctx), profile),
+        : MaterializedFileReader(system_properties, file_description, std::move(io_ctx), profile),
           _scan_params(scan_params),
           _source_file_slot_descs(file_slot_descs),
           _range_compress_type(range_compress_type),
@@ -354,7 +354,7 @@ std::unique_ptr<TableColumnMapper> DelimitedTextReader::create_column_mapper(
 
 Status DelimitedTextReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_text_profile.total_time);
-    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
     DORIS_CHECK(_request != nullptr);
     RETURN_IF_ERROR(_build_requested_columns(*_request, &_requested_columns));
     {
@@ -376,7 +376,7 @@ void DelimitedTextReader::set_batch_size(size_t batch_size) {
     _batch_size = std::max(size_t {1}, batch_size);
 }
 
-Status DelimitedTextReader::get_block(Block* file_block, size_t* rows, bool* eof) {
+Status DelimitedTextReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_text_profile.total_time);
     Defer profile_flush {[this] { _flush_profile(); }};
     DORIS_CHECK(file_block != nullptr);
@@ -410,28 +410,28 @@ Status DelimitedTextReader::get_block(Block* file_block, size_t* rows, bool* eof
                 break;
             }
             const auto status = _fill_columns_from_line(line, &columns, rows);
-            if (!status.ok()) {
-                if (!_request->reject_invalid_rows ||
-                    (!status.is<ErrorCode::DATA_QUALITY_ERROR>() &&
-                     !status.is<ErrorCode::INVALID_ARGUMENT>())) {
-                    return status;
+            if (status.ok()) {
+                continue;
+            }
+            if (!_request->reject_invalid_rows || (!status.is<ErrorCode::DATA_QUALITY_ERROR>() &&
+                                                   !status.is<ErrorCode::INVALID_ARGUMENT>())) {
+                return status;
+            }
+            // A bad cell may follow already appended cells. Roll back the entire record.
+            for (auto& column : columns) {
+                if (column->size() > *rows) {
+                    column->pop_back(column->size() - *rows);
                 }
-                // A bad cell may follow already appended cells. Roll back the entire record.
-                for (auto& column : columns) {
-                    if (column->size() > *rows) {
-                        column->pop_back(column->size() - *rows);
-                    }
-                }
-                RETURN_IF_ERROR(_runtime_state->append_error_msg_to_file(
-                        [&] {
-                            return _scan_params->format_type == TFileFormatType::FORMAT_PROTO
-                                           ? std::string("binary record")
-                                           : line.to_string();
-                        },
-                        [&] { return status.to_string(); }));
-                if (_io_ctx != nullptr) {
-                    ++_io_ctx->load_filtered_rows;
-                }
+            }
+            RETURN_IF_ERROR(_runtime_state->append_error_msg_to_file(
+                    [&] {
+                        return _scan_params->format_type == TFileFormatType::FORMAT_PROTO
+                                       ? std::string("binary record")
+                                       : line.to_string();
+                    },
+                    [&] { return status.to_string(); }));
+            if (_io_ctx != nullptr) {
+                ++_io_ctx->load_filtered_rows;
             }
         }
     }
@@ -446,8 +446,7 @@ Status DelimitedTextReader::get_block(Block* file_block, size_t* rows, bool* eof
     filter_profile.rows_filtered_by_delete_conjunct =
             _text_profile.rows_filtered_by_delete_conjunct;
     filter_profile.rows_filtered_by_conjunct = _text_profile.rows_filtered_by_conjunct;
-    RETURN_IF_ERROR(apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block,
-                                                      rows, &filter_profile));
+    RETURN_IF_ERROR(_project_and_filter(file_block, rows, &filter_profile));
     update_counter(_text_profile.rows_returned, *rows);
     *eof = _line_reader_eof && *rows == 0;
     _eof = *eof;

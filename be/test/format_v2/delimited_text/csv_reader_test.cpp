@@ -32,6 +32,8 @@
 #include "common/object_pool.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_array.h"
+#include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_struct.h"
@@ -47,6 +49,7 @@
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/schema_projection.h"
 #include "io/fs/stream_load_pipe.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
@@ -1161,6 +1164,102 @@ TEST_F(CsvV2ReaderTest, FullStructColumnSupportsChildConjunctFiltering) {
     ASSERT_EQ(rows, 1);
     EXPECT_EQ(nullable_struct_int_child_at(*block.get_by_position(0).column, 0, 0), 22);
     EXPECT_EQ(nullable_struct_int_child_at(*block.get_by_position(0).column, 1, 0), 20);
+}
+
+TEST_F(CsvV2ReaderTest, ProjectsSecondStructChildBeforeFiltering) {
+    const auto complex_path = (_test_dir / "projected.csv").string();
+    std::ofstream output(complex_path, std::ios::binary);
+    output << "id|s|score\n";
+    output << "1|{\"a\": 11, \"b\": 5}|10\n";
+    output << "2|{\"a\": 22, \"b\": 20}|20\n";
+    output.close();
+
+    _params.file_attributes.text_params.__set_column_separator("|");
+    _params.__set_column_idxs({0, 1, 2});
+    auto slots = build_struct_slots(&_pool);
+    auto reader = create_reader(complex_path, &_params, slots, &_state, &_profile);
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+
+    auto request = std::make_shared<FileScanRequest>();
+    auto root = LocalColumnIndex::partial_local(1);
+    root.children.push_back(LocalColumnIndex::local(1));
+    request->non_predicate_columns = {root};
+    request->local_positions.emplace(LocalColumnId(1), LocalIndex(0));
+    request->conjuncts = {prepared_conjunct(
+            &_state, std::make_shared<StructIntChildGreaterThanExpr>(
+                             /*block_position=*/0, /*child_index=*/0, /*value=*/10))};
+    ASSERT_TRUE(reader->open(request).ok());
+
+    ColumnDefinition projected;
+    ASSERT_TRUE(project_column_definition(schema[1], root, &projected).ok());
+    Block block;
+    block.insert({projected.type, projected.name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    EXPECT_TRUE(block.get_by_position(0).type->equals(*projected.type));
+    EXPECT_EQ(nullable_struct_int_child_at(*block.get_by_position(0).column, 0, 0), 20);
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    EXPECT_EQ(rows, 0);
+    EXPECT_TRUE(eof);
+    EXPECT_TRUE(block.get_by_position(0).type->equals(*projected.type));
+}
+
+void check_projected_collections(const Block& block) {
+    const auto& xs = assert_cast<const ColumnArray&>(
+            block.get_by_position(1).get_nullable_column().get_nested_column());
+    EXPECT_EQ(xs.get_offsets()[0], 2);
+    EXPECT_EQ(xs.get_offsets()[1], 2);
+    ASSERT_EQ(xs.get_data().size(), 2);
+    EXPECT_FALSE(xs.get_data().is_null_at(0));
+    EXPECT_TRUE(xs.get_data().is_null_at(1));
+    const auto& kv = assert_cast<const ColumnMap&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    EXPECT_EQ(kv.get_offsets()[0], 1);
+    EXPECT_EQ(kv.get_offsets()[1], 1);
+    EXPECT_EQ(nullable_string_at(*kv.get_keys_ptr(), 0), "k");
+    EXPECT_EQ(nullable_struct_int_child_at(*kv.get_values_ptr(), 0, 0), 2);
+}
+
+TEST_F(CsvV2ReaderTest, PreservesCollectionOffsetsAndNullStructValues) {
+    const auto path = (_test_dir / "collections.csv").string();
+    std::ofstream output(path, std::ios::binary);
+    output << "id|xs|kv\n";
+    output << R"(1|[{"a":1,"b":"x"},null]|{"k":{"a":2,"b":"y"}})"
+           << "\n";
+    output << "2|[]|{}\n";
+    output.close();
+
+    _params.file_attributes.text_params.__set_column_separator("|");
+    _params.__set_column_idxs({0, 1, 2});
+    auto slots = build_nested_complex_slots(&_pool);
+    auto reader = create_reader(path, &_params, slots, &_state, &_profile);
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 3);
+
+    auto array = LocalColumnIndex::partial_local(1);
+    array.children.push_back(LocalColumnIndex::nullability_only(0));
+    auto map = LocalColumnIndex::partial_local(2);
+    map.children.push_back(LocalColumnIndex::partial_local(1));
+    map.children[0].children.push_back(LocalColumnIndex::local(0));
+    auto request = std::make_shared<FileScanRequest>();
+    Block block;
+    for (const auto& root : {map, array}) {
+        ColumnDefinition projected;
+        ASSERT_TRUE(project_column_definition(schema[root.local_id()], root, &projected).ok());
+        block.insert({projected.type, projected.name});
+        ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_non_predicate_column(root).ok());
+    }
+    ASSERT_TRUE(reader->open(request).ok());
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = reader->get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 2);
+    ASSERT_NO_FATAL_FAILURE(check_projected_collections(block));
 }
 
 // Scenario: a table-level scan can need only partition/default columns, leaving the CSV

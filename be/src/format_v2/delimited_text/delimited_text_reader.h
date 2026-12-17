@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "core/data_type_serde/data_type_serde.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 #include "util/slice.h"
@@ -43,7 +43,7 @@ namespace doris::format {
 // FileScanRequest local positions, read physical lines, materialize requested columns, apply
 // file-local conjuncts, and optionally count rows by scanning. This base keeps that contract in one
 // place while derived readers provide only format-specific hooks.
-class DelimitedTextReader : public FileReader {
+class DelimitedTextReader : public MaterializedFileReader {
 public:
     ~DelimitedTextReader() override;
 
@@ -54,7 +54,6 @@ public:
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
-    Status get_block(Block* file_block, size_t* rows, bool* eof) override;
     void set_batch_size(size_t batch_size) override;
     Status get_aggregate_result(const FileAggregateRequest& request,
                                 FileAggregateResult* result) override;
@@ -177,6 +176,7 @@ protected:
     DelimitedTextProfile _text_profile;
 
 private:
+    Status _read_block(Block* file_block, size_t* rows, bool* eof) override;
     Status _build_requested_columns(const FileScanRequest& request,
                                     std::vector<RequestedColumn>* columns) const;
     Status _open_file();

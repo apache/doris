@@ -23,6 +23,7 @@
 #include "common/status.h"
 #include "core/column/column.h"
 #include "core/data_type/data_type.h"
+#include "format_v2/file_reader.h"
 #include "runtime/runtime_profile.h"
 
 namespace doris {
@@ -33,8 +34,6 @@ struct IOContext;
 } // namespace io
 
 namespace format {
-struct FileScanRequest;
-struct ColumnDefinition;
 
 // Describe children of already materialized ARRAY/MAP/STRUCT values in their local schema.
 std::vector<ColumnDefinition> materialized_schema_children(const DataTypePtr& type);
@@ -63,6 +62,30 @@ struct MaterializedReaderFilterProfile {
 Status apply_materialized_reader_filters(const FileScanRequest* request, io::IOContext* io_ctx,
                                          Block* file_block, size_t* rows,
                                          const MaterializedReaderFilterProfile* profile = nullptr);
+
+// Row decoders consume whole fields. Give them the original physical types and narrow the
+// decoded columns before evaluating expressions bound to the projected file-block layout.
+class MaterializedFileReader : public FileReader {
+public:
+    using FileReader::FileReader;
+    Status open(std::shared_ptr<FileScanRequest> request) override;
+    Status get_block(Block* block, size_t* rows, bool* eof) final;
+
+protected:
+    Status _project_and_filter(Block* block, size_t* rows,
+                               const MaterializedReaderFilterProfile* profile = nullptr) const;
+
+private:
+    virtual Status _read_block(Block* block, size_t* rows, bool* eof) = 0;
+
+    struct ProjectedColumn {
+        size_t position;
+        ColumnDefinition field;
+        LocalColumnIndex projection;
+        DataTypePtr output_type;
+    };
+    std::vector<ProjectedColumn> _projections;
+};
 
 } // namespace format
 } // namespace doris

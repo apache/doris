@@ -21,7 +21,7 @@
 #include <optional>
 #include <vector>
 
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "runtime/runtime_profile.h"
 
 namespace arrow {
@@ -46,7 +46,7 @@ class ArrowInputStream;
 // IPC decoding binds the load planner's typed source slots, including expression inputs.
 // These describe the pipe's input contract; destination casts, defaults, and row rejection
 // belong to LoadTableReader.
-class ArrowStreamReader final : public FileReader {
+class ArrowStreamReader final : public MaterializedFileReader {
 public:
     ArrowStreamReader(std::shared_ptr<io::FileSystemProperties>& properties,
                       std::unique_ptr<io::FileDescription>& file,
@@ -59,10 +59,10 @@ public:
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
-    Status get_block(Block* block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
+    Status _read_block(Block* block, size_t* rows, bool* eof) override;
     void _init_profile() override;
     Status _next_batch();
     Status _open_next_stream();

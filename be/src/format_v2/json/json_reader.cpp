@@ -157,7 +157,7 @@ JsonReader::JsonReader(std::shared_ptr<io::FileSystemProperties>& system_propert
                        const std::vector<SlotDescriptor*>& file_slot_descs,
                        TFileCompressType::type range_compress_type,
                        std::optional<TUniqueId> stream_load_id)
-        : FileReader(system_properties, file_description, std::move(io_ctx), profile),
+        : MaterializedFileReader(system_properties, file_description, std::move(io_ctx), profile),
           _scan_params(scan_params),
           _range(range),
           _source_file_slot_descs(file_slot_descs),
@@ -336,7 +336,7 @@ std::unique_ptr<TableColumnMapper> JsonReader::create_column_mapper(
 Status JsonReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_total_time);
     SCOPED_TIMER(_open_time);
-    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
     DORIS_CHECK(_request != nullptr);
     RETURN_IF_ERROR(_build_requested_columns(*_request, &_requested_columns));
     _slot_name_to_index.clear();
@@ -366,7 +366,7 @@ Status JsonReader::open(std::shared_ptr<FileScanRequest> request) {
     return Status::OK();
 }
 
-Status JsonReader::get_block(Block* file_block, size_t* rows, bool* eof) {
+Status JsonReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     DORIS_CHECK(file_block != nullptr);
     DORIS_CHECK(rows != nullptr);
@@ -399,12 +399,11 @@ Status JsonReader::get_block(Block* file_block, size_t* rows, bool* eof) {
                 SCOPED_TIMER(_parse_time);
                 st = _parse_next_json(&size, &_reader_eof);
             }
+            if (st.ok() && !_reader_eof && size == 0) {
+                continue;
+            }
             if (st.ok() && !_reader_eof) {
-                if (size == 0) {
-                    is_empty_row = true;
-                } else {
-                    st = _extract_json_value(size, &_reader_eof, &is_empty_row);
-                }
+                st = _extract_json_value(size, &_reader_eof, &is_empty_row);
             }
             if (st.ok() && !_reader_eof && !is_empty_row) {
                 SCOPED_TIMER(_materialize_time);
@@ -432,7 +431,7 @@ Status JsonReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     _record_scan_rows(cast_set<int64_t>(*rows));
     {
         SCOPED_TIMER(_filter_time);
-        RETURN_IF_ERROR(_apply_filters(file_block, rows));
+        RETURN_IF_ERROR(_project_and_filter(file_block, rows));
     }
     *eof = _reader_eof && *rows == 0;
     _eof = *eof;
@@ -1150,10 +1149,6 @@ Status JsonReader::_handle_json_error(const Status& status, Block* block, size_t
         return Status::OK();
     }
     return status;
-}
-
-Status JsonReader::_apply_filters(Block* file_block, size_t* rows) {
-    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows);
 }
 
 void JsonReader::_truncate_block_to_rows(Block* block, size_t num_rows) {

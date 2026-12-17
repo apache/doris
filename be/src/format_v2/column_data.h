@@ -366,22 +366,22 @@ inline ColumnDefinition global_rowid_column_definition() {
     return field;
 }
 
+// The logical file-block shape is independent of how a reader decodes the physical data.
+enum class ProjectionMode {
+    FULL,      // All children, including ones without explicit timestamp annotations.
+    PARTIAL,   // Selected child paths in file order.
+    NULL_ONLY, // STRUCT presence as a UInt8 carrier with the original null map.
+};
+
 // Recursive file-local projection path.
 //
 // For a root entry in FileScanRequest::{predicate_columns, non_predicate_columns}, index is the
 // top-level file column id and column_id() is valid. For children, index is the file-local child id
 // under the parent node. This is the reader schema local id, not an Iceberg/Parquet field id, not a
 // table child id, and not a child output ordinal.
-//
-// project_all_children=true means the whole subtree under this node is needed. When false, children
-// lists the selected child paths. File readers can use this to avoid constructing readers for
-// unprojected nested children.
 struct LocalColumnIndex {
     int32_t index = -1;
-    bool project_all_children = true;
-    // Only a STRUCT's null state is needed, e.g. for the default of a missing payload.k.
-    // Its file-block value is an opaque UInt8 carrier; no child payload may be interpreted.
-    bool read_null_only = false;
+    ProjectionMode mode = ProjectionMode::FULL;
     std::vector<LocalColumnIndex> children {};
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
 
@@ -392,21 +392,23 @@ struct LocalColumnIndex {
     static LocalColumnIndex local(int32_t local_id) { return {.index = local_id}; }
 
     static LocalColumnIndex partial_local(int32_t local_id) {
-        return {.index = local_id, .project_all_children = false};
+        return {.index = local_id, .mode = ProjectionMode::PARTIAL};
     }
 
     static LocalColumnIndex nullability_only(int32_t local_id) {
-        return {.index = local_id, .project_all_children = false, .read_null_only = true};
+        return {.index = local_id, .mode = ProjectionMode::NULL_ONLY};
     }
 
+    bool is_full() const { return mode == ProjectionMode::FULL; }
+    bool is_null_only() const { return mode == ProjectionMode::NULL_ONLY; }
     LocalColumnId column_id() const { return LocalColumnId(index); }
     int32_t local_id() const { return index; }
     std::string debug_string() const;
 };
 
 inline bool same_local_column_index(const LocalColumnIndex& lhs, const LocalColumnIndex& rhs) {
-    if (lhs.index != rhs.index || lhs.project_all_children != rhs.project_all_children ||
-        lhs.read_null_only != rhs.read_null_only || lhs.children.size() != rhs.children.size()) {
+    if (lhs.index != rhs.index || lhs.mode != rhs.mode ||
+        lhs.children.size() != rhs.children.size()) {
         return false;
     }
     for (size_t i = 0; i < lhs.children.size(); ++i) {
@@ -418,11 +420,11 @@ inline bool same_local_column_index(const LocalColumnIndex& lhs, const LocalColu
 }
 
 inline bool is_full_projection(const LocalColumnIndex* projection) {
-    return projection == nullptr || projection->project_all_children;
+    return projection == nullptr || projection->is_full();
 }
 
 inline bool is_partial_projection(const LocalColumnIndex* projection) {
-    return projection != nullptr && !projection->project_all_children;
+    return projection != nullptr && !projection->is_full();
 }
 
 inline const LocalColumnIndex* find_child_projection(const LocalColumnIndex* projection,
@@ -456,7 +458,7 @@ inline bool carries_timestamp_semantics(const LocalColumnIndex& projection) {
 // A full projection selects every child, so its children list stops being a selection -- but it is
 // also the only way a per-child timestamp semantic travels: attach_timestamp_semantics() puts a
 // child on a full projection for exactly that purpose, and readers resolve those children by id
-// without looking at project_all_children, so they must survive the collapse.
+// regardless of projection mode, so they must survive the collapse.
 inline void keep_only_semantic_children(LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     std::erase_if(projection->children, [](const LocalColumnIndex& child) {
@@ -483,12 +485,12 @@ inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColu
         return Status::InvalidArgument("Conflicting timestamp semantics for file-local column {}",
                                        target->index);
     }
-    const bool full = target->project_all_children || source.project_all_children;
-    // Reading any real value also provides its null state. Preserve deeper value demands when
-    // another missing key only needs the presence of this same ancestor.
-    target->read_null_only = target->read_null_only && source.read_null_only;
+    // Reading any value also supplies its null state. Two NULL_ONLY requests stay NULL_ONLY.
+    if (target->is_null_only() || source.is_full()) {
+        target->mode = source.mode;
+    }
+    const bool full = target->is_full();
     if (full) {
-        target->project_all_children = true;
         keep_only_semantic_children(target);
     }
     for (const auto& source_child : source.children) {

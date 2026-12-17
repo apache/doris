@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 
 namespace doris {
 class WalFileReader;
@@ -34,7 +34,7 @@ namespace doris::format::wal {
 
 Status parse_wal_column_ids(const std::string& encoded, std::vector<int32_t>* column_ids);
 
-class WalReader final : public FileReader {
+class WalReader final : public MaterializedFileReader {
 public:
     WalReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
               std::unique_ptr<io::FileDescription>& file_description,
@@ -47,10 +47,10 @@ public:
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
     Status open(std::shared_ptr<FileScanRequest> request) override;
-    Status get_block(Block* file_block, size_t* rows, bool* eof) override;
     Status close() override;
 
 private:
+    Status _read_block(Block* file_block, size_t* rows, bool* eof) override;
     Status _ensure_schema_loaded() const;
     Status _validate_block_version(const PBlock& pblock) const;
     Status _init_schema_from_block(const PBlock* pblock) const;

@@ -619,7 +619,7 @@ AdbcFileReader::AdbcFileReader(std::shared_ptr<io::FileSystemProperties>& system
                                const TFileRangeDesc& range,
                                const std::vector<SlotDescriptor*>& file_slot_descs,
                                AdbcStreamFactory stream_factory)
-        : FileReader(system_properties, file_description, std::move(io_ctx), profile),
+        : MaterializedFileReader(system_properties, file_description, std::move(io_ctx), profile),
           _range(range),
           _file_slot_descs(file_slot_descs),
           _stream_factory(std::move(stream_factory)) {
@@ -686,13 +686,13 @@ std::unique_ptr<TableColumnMapper> AdbcFileReader::create_column_mapper(
 Status AdbcFileReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_total_time);
     SCOPED_TIMER(_open_stream_time);
-    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(MaterializedFileReader::open(std::move(request)));
     RETURN_IF_ERROR(_open_stream());
     _eof = false;
     return Status::OK();
 }
 
-Status AdbcFileReader::get_block(Block* file_block, size_t* rows, bool* eof) {
+Status AdbcFileReader::_read_block(Block* file_block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     DORIS_CHECK(file_block != nullptr);
     DORIS_CHECK(rows != nullptr);
@@ -729,8 +729,7 @@ Status AdbcFileReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     _record_scan_rows(cast_set<int64_t>(*rows));
     {
         SCOPED_TIMER(_filter_time);
-        RETURN_IF_ERROR(
-                apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows));
+        RETURN_IF_ERROR(_project_and_filter(file_block, rows));
     }
     return Status::OK();
 }

@@ -20,6 +20,10 @@
 #include <utility>
 
 #include "core/block/block.h"
+#include "core/column/column_array.h"
+#include "core/column/column_map.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
@@ -28,7 +32,7 @@
 #include "core/types.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/schema_projection.h"
 #include "io/io_common.h"
 
 namespace doris::format {
@@ -154,6 +158,124 @@ Status apply_materialized_reader_filters(const FileScanRequest* request, io::IOC
     }
     *rows = rows_after_filter;
     return Status::OK();
+}
+
+// Keep the selected buffers in file order. Collection offsets and null maps belong to the
+// original parent and remain valid when its children are narrowed.
+static ColumnPtr project_materialized_column(const ColumnPtr& column, const ColumnDefinition& field,
+                                             const LocalColumnIndex& projection) {
+    if (projection.is_full()) {
+        return column;
+    }
+    if (is_column_const(*column)) {
+        return project_materialized_column(column->convert_to_full_column_if_const(), field,
+                                           projection);
+    }
+    if (column->is_nullable()) {
+        const auto& nullable = assert_cast<const ColumnNullable&>(*column);
+        return ColumnNullable::create(
+                project_materialized_column(nullable.get_nested_column_ptr(), field, projection),
+                nullable.get_null_map_column_ptr());
+    }
+    if (projection.is_null_only()) {
+        return ColumnUInt8::create(column->size(), 0);
+    }
+    auto child = [&](size_t index) {
+        return find_child_projection(&projection, field.children[index].file_local_id());
+    };
+    switch (field.type->get_primitive_type()) {
+    case TYPE_STRUCT: {
+        const auto& tuple = assert_cast<const ColumnStruct&>(*column);
+        Columns selected;
+        for (size_t i = 0; i < field.children.size(); ++i) {
+            if (const auto* path = child(i)) {
+                selected.push_back(project_materialized_column(tuple.get_column_ptr(i),
+                                                               field.children[i], *path));
+            }
+        }
+        return ColumnStruct::create(selected);
+    }
+    case TYPE_ARRAY: {
+        const auto& array = assert_cast<const ColumnArray&>(*column);
+        DORIS_CHECK(child(0) != nullptr);
+        return ColumnArray::create(
+                project_materialized_column(array.get_data_ptr(), field.children[0], *child(0)),
+                array.get_offsets_ptr());
+    }
+    case TYPE_MAP: {
+        const auto& map = assert_cast<const ColumnMap&>(*column);
+        DORIS_CHECK(child(1) != nullptr);
+        return ColumnMap::create(
+                map.get_keys_ptr(),
+                project_materialized_column(map.get_values_ptr(), field.children[1], *child(1)),
+                map.get_offsets_ptr());
+    }
+    default:
+        return column;
+    }
+}
+
+Status MaterializedFileReader::open(std::shared_ptr<FileScanRequest> request) {
+    RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    _projections.clear();
+    std::vector<ColumnDefinition> schema;
+    auto add = [&](const LocalColumnIndex& projection, LocalIndex position) -> Status {
+        if (projection.is_full()) {
+            return Status::OK();
+        }
+        if (schema.empty()) {
+            RETURN_IF_ERROR(get_schema(&schema));
+        }
+        auto field = std::ranges::find_if(schema, [&](const ColumnDefinition& candidate) {
+            return candidate.file_local_id() == projection.local_id();
+        });
+        if (field == schema.end()) {
+            return Status::InvalidArgument("Unknown projected file column {}",
+                                           projection.local_id());
+        }
+        ColumnDefinition projected;
+        RETURN_IF_ERROR(project_column_definition(*field, projection, &projected));
+        _projections.push_back({position.value(), *field, projection, projected.type});
+        return Status::OK();
+    };
+    for (const auto& projection : _request->predicate_columns) {
+        RETURN_IF_ERROR(add(projection, _request->local_positions.at(projection.column_id())));
+    }
+    for (const auto& projection : _request->non_predicate_columns) {
+        RETURN_IF_ERROR(add(projection, _request->non_predicate_position(projection.column_id())));
+    }
+    return Status::OK();
+}
+
+Status MaterializedFileReader::get_block(Block* block, size_t* rows, bool* eof) {
+    if (_projections.empty()) {
+        return _read_block(block, rows, eof);
+    }
+    // Keep the caller's layout intact on cancellation, EOF and decode errors.
+    Block decoded = block->clone_empty();
+    for (const auto& item : _projections) {
+        auto& slot = decoded.get_by_position(item.position);
+        slot = ColumnWithTypeAndName(item.field.type, slot.name);
+    }
+    RETURN_IF_ERROR(_read_block(&decoded, rows, eof));
+    if (*rows > 0) {
+        block->swap(decoded);
+    } else {
+        block->clear_column_data(block->columns());
+    }
+    return Status::OK();
+}
+
+Status MaterializedFileReader::_project_and_filter(
+        Block* block, size_t* rows, const MaterializedReaderFilterProfile* profile) const {
+    if (*rows > 0) {
+        for (const auto& item : _projections) {
+            auto& slot = block->get_by_position(item.position);
+            slot.column = project_materialized_column(slot.column, item.field, item.projection);
+            slot.type = item.output_type;
+        }
+    }
+    return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows, profile);
 }
 
 } // namespace doris::format

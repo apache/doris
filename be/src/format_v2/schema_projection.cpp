@@ -111,8 +111,8 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
         return Status::InvalidArgument("projected_field is null");
     }
     *projected_field = field;
-    if (projection.read_null_only) {
-        DORIS_CHECK(!projection.project_all_children && projection.children.empty());
+    if (projection.is_null_only()) {
+        DORIS_CHECK(projection.children.empty());
         if (remove_nullable(field.type)->get_primitive_type() != TYPE_STRUCT) {
             return Status::InvalidArgument("Nullability projection requires a STRUCT: {}",
                                            field.name);
@@ -125,7 +125,7 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
                                         : DataTypePtr(std::make_shared<DataTypeUInt8>());
         return Status::OK();
     }
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         return Status::OK();
     }
 
