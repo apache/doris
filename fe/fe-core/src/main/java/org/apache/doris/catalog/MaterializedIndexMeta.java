@@ -316,7 +316,7 @@ public class MaterializedIndexMeta implements GsonPostProcessable {
                             ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
                         }
                     }
-                    command.validate(ctx);
+                    command.analyzeDefinition(ctx);
                 } finally {
                     if (tmpCreate) {
                         ctx.cleanup();

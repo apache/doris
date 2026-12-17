@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
@@ -59,15 +60,20 @@ public class RewriteSearchToSlots extends OneRewriteRuleFactory {
     public Rule build() {
         return logicalFilter(logicalOlapScan())
                 .when(filter -> ExpressionUtils.containsTypes(filter.getExpressions(), Search.class))
-                .then(this::rewriteSearchExpressions)
+                .thenApply(ctx -> rewriteSearchExpressions(ctx.root, ctx.statementContext))
                 .toRule(RuleType.REWRITE_SEARCH_TO_SLOTS);
     }
 
-    private Plan rewriteSearchExpressions(LogicalFilter<LogicalOlapScan> filter) {
+    private Plan rewriteSearchExpressions(LogicalFilter<LogicalOlapScan> filter,
+            StatementContext statementContext) {
         List<Expression> newExpressions = new ArrayList<>();
 
         for (Expression expr : filter.getExpressions()) {
             Expression rewritten = rewriteExpression(expr, filter.child());
+            if (rewritten.anyMatch(e -> e instanceof SearchExpression
+                    && ((SearchExpression) e).getQsPlan().hasAnalyzerOptions())) {
+                statementContext.recordSearchAnalyzerOptions();
+            }
             newExpressions.add(rewritten);
         }
 

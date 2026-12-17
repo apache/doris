@@ -692,6 +692,7 @@ public class MTMVPlanUtil {
             // Row TTL injects a time-dependent internal predicate. Report the unsupported table policy before
             // the generic nondeterministic-expression check so the policy cannot be bypassed by MV properties.
             MTMVUtil.checkNoRowTtlBaseTable(relation);
+            MaterializedViewUtils.checkAnalyzerOptions(statementContext);
             // can not contain Random function
             analyzeExpressions(analyzedPlan, mvProperties);
             // can not contain partition or tablets
