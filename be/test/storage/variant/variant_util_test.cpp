@@ -43,6 +43,60 @@
 
 namespace doris::variant_util {
 
+static TabletSchema variant_schema(bool escaped, VariantSerializeTypePB serialize_type) {
+    TabletSchemaPB pb;
+    pb.set_variant_escape_dots_in_keys(escaped);
+    ColumnPB* column = pb.add_column();
+    column->set_unique_id(1);
+    column->set_name("v");
+    column->set_type("VARIANT");
+    column->set_is_nullable(true);
+    column->set_aggregation("NONE");
+    column->set_variant_serialize_type(serialize_type);
+    TabletSchema schema;
+    schema.init_from_pb(pb);
+    return schema;
+}
+
+TEST(VariantUtilTest, VariantExecutingAsV2ChecksExecutionTypeBeforeSchemaPromotion) {
+    const TabletSchema plain = variant_schema(false, VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+    const TabletSchema escaped = variant_schema(true, VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+    const TabletSchema v2_column =
+            variant_schema(false, VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    for (bool nullable : {false, true}) {
+        for (bool doc_mode : {false, true}) {
+            for (int cap : {0, 1, 10}) {
+                DataTypePtr v1 = std::make_shared<DataTypeVariant>(cap, doc_mode);
+                DataTypePtr v2 = std::make_shared<DataTypeVariantV2>(cap, doc_mode);
+                if (nullable) {
+                    v1 = make_nullable(v1);
+                    v2 = make_nullable(v2);
+                }
+                EXPECT_TRUE(check_variant_execution(plain, 1, v1).ok());
+                EXPECT_TRUE(check_variant_execution(plain, 1, v2).ok());
+                // escaped keys and the serialize type V2 make BE execute the column as V2
+                for (const TabletSchema* schema : {&escaped, &v2_column}) {
+                    EXPECT_TRUE(check_variant_execution(*schema, 1, v2).ok());
+                    auto rejected = check_variant_execution(*schema, 1, v1);
+                    EXPECT_TRUE(rejected.is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+                    EXPECT_NE(rejected.to_string().find("requires V2 execution"),
+                              std::string::npos);
+                }
+
+                TabletSchemaPB pb;
+                pb.set_variant_escape_dots_in_keys(true);
+                TabletSchema promoted;
+                promoted.init_from_pb(pb);
+                promoted.append_column(get_column_by_type(v1, "v", {}));
+                EXPECT_TRUE(promoted.column(0).variant_is_v2());
+                EXPECT_FALSE(
+                        check_variant_execution(promoted, promoted.column(0).unique_id(), v1).ok());
+            }
+        }
+    }
+    EXPECT_TRUE(check_variant_execution(escaped, 1, std::make_shared<DataTypeString>()).ok());
+}
+
 static ColumnString::MutablePtr _make_json_column(const std::vector<std::string_view>& rows) {
     auto col = ColumnString::create();
     for (const auto& s : rows) {

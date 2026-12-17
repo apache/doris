@@ -26,6 +26,7 @@ suite("test_paimon_hms_catalog_write", "p2,external,paimon,new_catalog_property"
     String hmsPort = context.config.otherConfigs.get("hive3HmsPort")
     String hdfsPort = context.config.otherConfigs.get("hive3HdfsPort")
     String catalogName = "test_paimon_hms_catalog_write"
+    String mixedCatalog = "test_hive_catalog_paimon_write_reader"
     String dbName = "hdfs_db"
     String appendTable = "test_paimon_hms_write_append"
     String primaryKeyTable = "test_paimon_hms_write_pk"
@@ -40,6 +41,10 @@ suite("test_paimon_hms_catalog_write", "p2,external,paimon,new_catalog_property"
             'fs.defaultFS' = 'hdfs://${externalEnvIp}:${hdfsPort}'
         )
     """
+    sql "DROP CATALOG IF EXISTS ${mixedCatalog}"
+    sql """CREATE CATALOG ${mixedCatalog} PROPERTIES (
+        'type'='hms', 'hive.metastore.uris'='thrift://${externalEnvIp}:${hmsPort}',
+        'fs.defaultFS'='hdfs://${externalEnvIp}:${hdfsPort}')"""
     sql """SWITCH `${catalogName}`"""
     sql """USE `${dbName}`"""
 
@@ -105,9 +110,15 @@ suite("test_paimon_hms_catalog_write", "p2,external,paimon,new_catalog_property"
             FROM `${primaryKeyTable}`
             ORDER BY user_id, event_time
         """
+        [appendTable, primaryKeyTable].each { name ->
+            def orderBy = name == appendTable ? "id" : "user_id, event_time"
+            assertEquals(sql("SELECT * FROM ${catalogName}.${dbName}.${name} ORDER BY ${orderBy}"),
+                    sql("SELECT * FROM ${mixedCatalog}.${dbName}.${name} ORDER BY ${orderBy}"))
+        }
     } finally {
         sql """DROP TABLE IF EXISTS `${appendTable}`"""
         sql """DROP TABLE IF EXISTS `${primaryKeyTable}`"""
+        sql "DROP CATALOG IF EXISTS ${mixedCatalog}"
         sql """DROP CATALOG IF EXISTS `${catalogName}`"""
     }
 }

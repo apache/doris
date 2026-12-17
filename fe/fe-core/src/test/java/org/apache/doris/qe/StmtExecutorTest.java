@@ -17,21 +17,52 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.ColumnRenameClause;
+import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InternalSchemaInitializer;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
+import org.apache.doris.mysql.authenticate.TestLogAppender;
+import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.StatementContext.TableFrom;
+import org.apache.doris.nereids.analyzer.UnboundRelation;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.thrift.TQueryOptions;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -40,6 +71,8 @@ import com.google.common.collect.Lists;
 import org.junit.Assert;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -50,12 +83,306 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 public class StmtExecutorTest extends TestWithFeService {
+    private static final String AI_RESOURCE_LOG_SECRET = "sk-test-secret";
+    private static final String MASKED_STMT_FALLBACK = "/* masked statement unavailable */";
+
+    @Test
+    public void testLateCoordinatorReceivesFirstCancelReason() {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status first = new Status(TStatusCode.CANCELLED, "first cancellation");
+        Status second = new Status(TStatusCode.CANCELLED, "second cancellation");
+
+        stmtExecutor.cancel(first, false);
+        stmtExecutor.cancel(second, false);
+
+        Assertions.assertSame(first, stmtExecutor.getPendingCancelReason());
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        stmtExecutor.setCoord(coordinator);
+        Mockito.verify(coordinator).cancel(first);
+        Mockito.verifyNoMoreInteractions(coordinator);
+    }
+
+    @Test
+    public void testPublishedCoordinatorRetainsFirstCancelReason() {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        stmtExecutor.setCoord(coordinator);
+        Status first = new Status(TStatusCode.CANCELLED, "first cancellation");
+        Status second = new Status(TStatusCode.CANCELLED, "second cancellation");
+
+        stmtExecutor.cancel(first, false);
+        stmtExecutor.cancel(second, false);
+
+        Assertions.assertSame(first, stmtExecutor.getPendingCancelReason());
+        Mockito.verify(coordinator, Mockito.times(2)).cancel(first);
+        Mockito.verifyNoMoreInteractions(coordinator);
+    }
+
+    @Test
+    public void testInsertSourceCollectionDoesNotHoldTargetLock() throws Exception {
+        assertInsertSourceCollectionFence(false);
+    }
+
+    @Test
+    public void testInsertReplansWhenNormalizationSchemaChanges() throws Exception {
+        assertInsertSourceCollectionFence(true);
+    }
+
+    @Test
+    public void testInsertDefaultAfterRealColumnRenameFastPath() throws Exception {
+        assertInsertDefaultAfterRealColumnRename(true, true);
+    }
+
+    @Test
+    public void testInsertDefaultAfterRealColumnRenameOrdinaryPath() throws Exception {
+        assertInsertDefaultAfterRealColumnRename(false, true);
+    }
+
+    @Test
+    public void testInsertReplansAfterColumnRenameRestoresSchemaNames() throws Exception {
+        assertInsertDefaultAfterRealColumnRename(true, false);
+        assertEmptyStatementSucceedsAfterCleanup();
+        assertInsertDefaultAfterRealColumnRename(false, false);
+        assertEmptyStatementSucceedsAfterCleanup();
+    }
+
+    private void assertInsertDefaultAfterRealColumnRename(boolean fastPath, boolean reuseName) throws Exception {
+        boolean originalFastPath = connectContext.getSessionVariable().isEnableFastAnalyzeInsertIntoValues();
+        connectContext.getSessionVariable().setEnableFastAnalyzeInsertIntoValues(fastPath);
+        try {
+            for (boolean beginTransaction : Arrays.asList(false, true)) {
+                String targetName = "hms_backport_rename_" + (fastPath ? "fast" : "ordinary")
+                        + (reuseName ? "_reuse" : "_restore") + (beginTransaction ? "_exec" : "_plan");
+                createTable("create table if not exists testDb." + targetName
+                        + " (a int not null default '1', b int not null default '2', c int not null default '9') "
+                        + "duplicate key(a) distributed by hash(a) buckets 1 "
+                        + "properties('replication_num'='1', 'light_schema_change'='true')");
+                Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("testDb");
+                OlapTable target = (OlapTable) database.getTableOrMetaException(targetName);
+                List<Column> originalSchema = target.getFullSchema();
+                int originalVersion = target.getIndexMetaByIndexId(target.getBaseIndexId()).getSchemaVersion();
+                String sql = "insert into testDb." + targetName + "(b) values(default)";
+                connectContext.setQueryId(new TUniqueId(68363L, target.getId()));
+                AtomicBoolean renamed = new AtomicBoolean();
+                AtomicInteger retries = new AtomicInteger();
+                StatementContext statement = new StatementContext(connectContext, new OriginStatement(sql, 0)) {
+                    @Override
+                    public TableIf getAndCacheTable(List<String> tableQualifier, TableFrom tableFrom,
+                            Optional<UnboundRelation> unboundRelation) {
+                        TableIf table = super.getAndCacheTable(tableQualifier, tableFrom, unboundRelation);
+                        if (tableFrom == TableFrom.INSERT_TARGET && renamed.compareAndSet(false, true)) {
+                            Assertions.assertSame(target, table);
+                            Assertions.assertTrue(target.tryWriteLock(1, TimeUnit.SECONDS));
+                            target.writeUnlock();
+                            try {
+                                Env.getCurrentEnv().renameColumn(database, target,
+                                        new ColumnRenameClause("b", "old_b"));
+                                Env.getCurrentEnv().renameColumn(database, target,
+                                        new ColumnRenameClause(reuseName ? "c" : "old_b", "b"));
+                            } catch (Exception exception) {
+                                throw new IllegalStateException(exception);
+                            }
+                            Assertions.assertEquals(originalSchema, target.getFullSchema());
+                            Assertions.assertEquals(originalVersion + 2,
+                                    target.getIndexMetaByIndexId(target.getBaseIndexId()).getSchemaVersion());
+                            Assertions.assertSame(originalSchema.get(reuseName ? 2 : 1), target.getColumn("b"));
+                        }
+                        return table;
+                    }
+
+                    @Override
+                    public void resetMvccSnapshotsForRetry() {
+                        retries.incrementAndGet();
+                        super.resetMvccSnapshotsForRetry();
+                    }
+                };
+                StmtExecutor executor = new StmtExecutor(connectContext, sql);
+                executor.setStatementContext(statement);
+                AbstractInsertExecutor insert = null;
+                try {
+                    InsertIntoTableCommand command = (InsertIntoTableCommand) new NereidsParser().parseSingle(sql);
+                    insert = command.initPlan(connectContext, executor, beginTransaction);
+                    Assertions.assertSame(target, insert.getTable());
+                    Assertions.assertTrue(renamed.get());
+                    Assertions.assertEquals(1, retries.get());
+                    NereidsPlanner planner = (NereidsPlanner) executor.planner();
+                    boolean plannedFastPath = Deencapsulation.getField(planner, "fastInsertIntoValues");
+                    Assertions.assertEquals(fastPath, plannedFastPath);
+                    PhysicalOlapTableSink<?> sink = planner.getPhysicalPlan()
+                            .<PhysicalOlapTableSink<?>>collect(PhysicalOlapTableSink.class::isInstance)
+                            .iterator().next();
+                    Assertions.assertEquals(Collections.singletonList("b"),
+                            sink.getCols().stream().map(Column::getName).collect(Collectors.toList()));
+                    Assertions.assertSame(target.getColumn("b"), sink.getCols().get(0));
+                    List<Slot> targetSlots = sink.getTargetTableSlots();
+                    Assertions.assertEquals(Arrays.asList("a", reuseName ? "old_b" : "b", reuseName ? "b" : "c"),
+                            targetSlots.stream().map(Slot::getName).collect(Collectors.toList()));
+                    Assertions.assertEquals(targetSlots.size(), sink.getOutput().size());
+                    List<String> boundValues = new ArrayList<>();
+                    for (int columnIndex = 0; columnIndex < targetSlots.size(); columnIndex++) {
+                        Expression value = ExpressionUtils.shuttleExpressionWithLineage(
+                                sink.getOutput().get(columnIndex), sink.child());
+                        value = FoldConstantRuleOnFE.evaluate(value,
+                                new ExpressionRewriteContext(planner.getCascadesContext()));
+                        Assertions.assertInstanceOf(Literal.class, value);
+                        boundValues.add(((Literal) value).getStringValue());
+                    }
+                    Assertions.assertEquals(Arrays.asList("1", "2", "9"), boundValues);
+                } finally {
+                    if (insert != null && insert.getTxnId() != -1) {
+                        try {
+                            Deencapsulation.invoke(insert, "onFail", new RuntimeException("test cleanup"));
+                        } finally {
+                            connectContext.getState().reset();
+                        }
+                    }
+                    statement.close();
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableFastAnalyzeInsertIntoValues(originalFastPath);
+        }
+    }
+
+    private void assertInsertSourceCollectionFence(boolean changeSchema) throws Exception {
+        String targetName = changeSchema ? "hms_backport_schema_target" : "hms_backport_lock_target";
+        createTable("create table if not exists testDb.hms_backport_source (a int not null) "
+                + "duplicate key(a) distributed by hash(a) buckets 1 properties('replication_num'='1')");
+        createTable("create table if not exists testDb." + targetName + " (a int not null, "
+                + "b int not null default '2') duplicate key(a) distributed by hash(a) buckets 1 "
+                + "properties('replication_num'='1')");
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("testDb");
+        OlapTable target = (OlapTable) database.getTableOrMetaException(targetName);
+        TableIf source = database.getTableOrMetaException("hms_backport_source");
+        List<Column> originalSchema = target.getFullSchema();
+        String sql = "insert into testDb." + targetName + "(a) select a from testDb.hms_backport_source";
+        connectContext.setQueryId(new TUniqueId(68363L, changeSchema ? 2L : 1L));
+        AtomicInteger attempts = new AtomicInteger();
+        StatementContext statement = new StatementContext(connectContext, new OriginStatement(sql, 0)) {
+            @Override
+            public void registerExternalTableForPreload(TableIf table, Optional<TableSnapshot> snapshot,
+                    Optional<TableScanParams> scanParams) {
+                super.registerExternalTableForPreload(table, snapshot, scanParams);
+                if (table == source && attempts.incrementAndGet() == 1) {
+                    Assertions.assertTrue(target.tryWriteLock(1, TimeUnit.SECONDS),
+                            "INSERT must release its target lock before source metadata collection");
+                    try {
+                        if (changeSchema) {
+                            List<Column> changed = originalSchema.stream()
+                                    .map(Column::new).collect(Collectors.toList());
+                            changed.get(1).setDefaultValueInfo(new Column("b",
+                                    originalSchema.get(1).getType(), false, null, "9", ""));
+                            target.setNewFullSchema(changed);
+                        }
+                    } finally {
+                        target.writeUnlock();
+                    }
+                }
+            }
+        };
+        StmtExecutor executor = new StmtExecutor(connectContext, sql);
+        executor.setStatementContext(statement);
+        try {
+            InsertIntoTableCommand command = (InsertIntoTableCommand) new NereidsParser().parseSingle(sql);
+            Assertions.assertNotNull(command.initPlan(connectContext, executor, false));
+            Assertions.assertEquals(changeSchema ? 2 : 1, attempts.get());
+            Assertions.assertEquals(target.getFullSchema(), statement.getInsertTargetSchema());
+        } finally {
+            target.writeLock();
+            try {
+                target.setNewFullSchema(originalSchema);
+            } finally {
+                target.writeUnlock();
+            }
+            statement.close();
+        }
+    }
+
+    @Test
+    public void testInsertReplansAfterRealTargetReplacementBeforeBinding() throws Exception {
+        createTable("create table if not exists testDb.hms_backport_replace_source (a int not null) "
+                + "duplicate key(a) distributed by hash(a) buckets 1 properties('replication_num'='1')");
+        for (boolean beginTransaction : Arrays.asList(false, true)) {
+            String suffix = beginTransaction ? "exec" : "plan";
+            String targetName = "hms_backport_replace_target_" + suffix;
+            String replacementName = "hms_backport_replacement_" + suffix;
+            createTable("create table if not exists testDb." + targetName + " (a int not null) "
+                    + "duplicate key(a) distributed by hash(a) buckets 1 properties('replication_num'='1')");
+            createTable("create table if not exists testDb." + replacementName
+                    + " (a int not null, b int not null default '7') duplicate key(a) "
+                    + "distributed by hash(a) buckets 1 properties('replication_num'='1')");
+            Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("testDb");
+            OlapTable target = (OlapTable) database.getTableOrMetaException(targetName);
+            OlapTable replacement = (OlapTable) database.getTableOrMetaException(replacementName);
+            TableIf source = database.getTableOrMetaException("hms_backport_replace_source");
+            String sql = "insert into testDb." + targetName
+                    + "(a) select a from testDb.hms_backport_replace_source";
+            connectContext.setQueryId(new TUniqueId(68363L, beginTransaction ? 4L : 3L));
+            AtomicInteger attempts = new AtomicInteger();
+            StatementContext statement = new StatementContext(connectContext, new OriginStatement(sql, 0)) {
+                @Override
+                public void registerExternalTableForPreload(TableIf table, Optional<TableSnapshot> snapshot,
+                        Optional<TableScanParams> scanParams) {
+                    super.registerExternalTableForPreload(table, snapshot, scanParams);
+                    if (table == source && attempts.incrementAndGet() == 1) {
+                        try {
+                            Assertions.assertTrue(target.tryWriteLock(1, TimeUnit.SECONDS));
+                            target.writeUnlock();
+                            Env.getCurrentEnv().getAlterInstance().processReplaceTable(
+                                    database, target, replacementName, true, false);
+                        } catch (Exception exception) {
+                            throw new IllegalStateException(exception);
+                        }
+                    }
+                }
+            };
+            StmtExecutor executor = new StmtExecutor(connectContext, sql);
+            executor.setStatementContext(statement);
+            AbstractInsertExecutor insert = null;
+            try {
+                InsertIntoTableCommand command = (InsertIntoTableCommand) new NereidsParser().parseSingle(sql);
+                insert = command.initPlan(connectContext, executor, beginTransaction);
+                Assertions.assertSame(replacement, insert.getTable());
+                Assertions.assertEquals(2, attempts.get());
+                Assertions.assertEquals(replacement.getFullSchema(), statement.getInsertTargetSchema());
+            } finally {
+                if (insert != null && insert.getTxnId() != -1) {
+                    try {
+                        Deencapsulation.invoke(insert, "onFail", new RuntimeException("test cleanup"));
+                    } finally {
+                        connectContext.getState().reset();
+                    }
+                }
+                if (database.getTableOrMetaException(targetName) == replacement) {
+                    Env.getCurrentEnv().getAlterInstance().processReplaceTable(
+                            database, replacement, replacementName, true, false);
+                }
+                statement.close();
+            }
+        }
+        assertEmptyStatementSucceedsAfterCleanup();
+    }
+
+    private void assertEmptyStatementSucceedsAfterCleanup() throws Exception {
+        new StmtExecutor(connectContext, "").execute();
+        Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+    }
 
     @Override
     protected void runBeforeAll() throws Exception {
@@ -78,6 +405,68 @@ public class StmtExecutorTest extends TestWithFeService {
         StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
         stmtExecutor.execute();
         Assert.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TStatusCode.class, names = {"CANCELLED", "TIMEOUT"})
+    public void testTerminateBeforeCoordinatorIsPublished(TStatusCode statusCode) {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status cancelReason = new Status(statusCode, "terminate before coordinator publication");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+
+        stmtExecutor.cancel(cancelReason, false);
+        stmtExecutor.setCoord(coordinator);
+
+        Mockito.verify(coordinator).cancel(cancelReason);
+    }
+
+    @Test
+    public void testCancelAfterCoordinatorIsPublished() {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status cancelReason = new Status(TStatusCode.CANCELLED, "cancel after coordinator publication");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+
+        stmtExecutor.setCoord(coordinator);
+        stmtExecutor.cancel(cancelReason, false);
+
+        Mockito.verify(coordinator).cancel(cancelReason);
+    }
+
+    @Test
+    public void testFirstTerminalReasonWinsAcrossCoordinatorPublication() throws Exception {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status timeout = new Status(TStatusCode.TIMEOUT, "first timeout");
+        Status cancelled = new Status(TStatusCode.CANCELLED, "later cancellation");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        CountDownLatch publicationReachedCoordinator = new CountDownLatch(1);
+        CountDownLatch finishPublication = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        List<Status> delivered = new CopyOnWriteArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            delivered.add(invocation.getArgument(0));
+            if (calls.getAndIncrement() == 0) {
+                publicationReachedCoordinator.countDown();
+                Assertions.assertTrue(finishPublication.await(10, TimeUnit.SECONDS));
+            }
+            return null;
+        }).when(coordinator).cancel(Mockito.any(Status.class));
+
+        stmtExecutor.cancel(timeout, false);
+        ExecutorService executorService = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> publication = executorService.submit(() -> stmtExecutor.setCoord(coordinator));
+            Assertions.assertTrue(publicationReachedCoordinator.await(10, TimeUnit.SECONDS));
+            stmtExecutor.cancel(cancelled, false);
+            finishPublication.countDown();
+            publication.get(10, TimeUnit.SECONDS);
+        } finally {
+            finishPublication.countDown();
+            executorService.shutdownNow();
+        }
+
+        Assertions.assertEquals(2, delivered.size());
+        Assertions.assertTrue(delivered.stream().allMatch(status -> status.getErrorCode() == TStatusCode.TIMEOUT));
+        Assertions.assertTrue(delivered.stream().allMatch(status -> "first timeout".equals(status.getErrorMsg())));
     }
 
     // The deferral gate (#67503): a coordinator is kept alive past GetFlightInfo only when the BE
@@ -417,7 +806,57 @@ public class StmtExecutorTest extends TestWithFeService {
         Assertions.assertEquals(2, sendPrepareMetadata(true).size());
     }
 
+    @Test
+    public void testPrepareMetadataPreservesColumnAliases() throws IOException {
+        Column column = new Column("id", PrimitiveType.INT);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.when(database.getFullName()).thenReturn("db1");
+        TableIf table = Mockito.mock(TableIf.class);
+        Mockito.when(table.getName()).thenReturn("tbl1");
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        List<byte[]> packets = sendPrepareMetadata(true, Collections.emptyList(),
+                Lists.newArrayList(new Alias(new ExprId(2), output, "first_alias").toSlot(), output,
+                        new Alias(new ExprId(3), new IntegerLiteral(1), "expr_alias").toSlot(),
+                        new Alias(new ExprId(4), output, "second_alias").toSlot()));
+
+        Assertions.assertEquals(5, packets.size()); // prepare OK + four column definitions
+        Assertions.assertEquals(4, packets.get(0)[5]); // num_columns
+        assertFieldNames(packets.get(1), "def", "db1", "tbl1", "tbl1", "first_alias", "id");
+        assertFieldNames(packets.get(2), "def", "db1", "tbl1", "tbl1", "id", "id");
+        assertFieldNames(packets.get(3), "def", "", "", "", "expr_alias");
+        assertFieldNames(packets.get(4), "def", "db1", "tbl1", "tbl1", "second_alias", "id");
+    }
+
+    @Test
+    public void testPrepareMetadataKeepsTableNameConsistent() throws IOException {
+        Column column = new Column("id", PrimitiveType.INT);
+        TableIf table = Mockito.mock(TableIf.class);
+        // Simulate a table rename between successive reads after the planner releases its lock.
+        Mockito.when(table.getName()).thenReturn("tbl1", "renamed_tbl");
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        List<byte[]> packets = sendPrepareMetadata(true, Collections.emptyList(), Collections.singletonList(output));
+
+        Assertions.assertEquals(2, packets.size());
+        assertFieldNames(packets.get(1), "def", "", "tbl1", "tbl1", "id", "id");
+        Mockito.verify(table).getName();
+    }
+
+    private static void assertFieldNames(byte[] payload, String... names) {
+        ByteBuffer buffer = ByteBuffer.wrap(payload);
+        for (String name : names) {
+            Assertions.assertEquals(name, new String(MysqlProto.readLenEncodedString(buffer), StandardCharsets.UTF_8));
+        }
+    }
+
     private List<byte[]> sendPrepareMetadata(boolean clientDeprecatedEof) throws IOException {
+        return sendPrepareMetadata(clientDeprecatedEof, Collections.singletonList("p"), Collections.emptyList());
+    }
+
+    private List<byte[]> sendPrepareMetadata(boolean clientDeprecatedEof, List<String> labels, List<Slot> output)
+            throws IOException {
         ConnectContext mockCtx = Mockito.mock(ConnectContext.class);
         MysqlChannel channel = Mockito.mock(MysqlChannel.class);
         Mockito.when(mockCtx.getConnectType()).thenReturn(ConnectType.MYSQL);
@@ -436,8 +875,7 @@ public class StmtExecutorTest extends TestWithFeService {
             return null;
         }).when(channel).sendOnePacket(Mockito.any(ByteBuffer.class));
 
-        new StmtExecutor(mockCtx, new OriginStatement("", 0), true).sendStmtPrepareOK(
-                1, Collections.singletonList("p"), Collections.emptyList());
+        new StmtExecutor(mockCtx, new OriginStatement("", 0), true).sendStmtPrepareOK(1, labels, output);
         return packets;
     }
 
@@ -660,5 +1098,131 @@ public class StmtExecutorTest extends TestWithFeService {
 
         StmtExecutor executor = new StmtExecutor(mockCtx, new OriginStatement("", 1), false);
         executor.sendBinaryResultRow(resultSet);
+    }
+
+    @Test
+    public void testEmptyOriginStmtSkipsAuditMaskingReparse() throws Exception {
+        org.apache.doris.nereids.trees.plans.logical.LogicalPlan logicalPlan = Mockito.mock(
+                org.apache.doris.nereids.trees.plans.logical.LogicalPlan.class,
+                Mockito.withSettings().extraInterfaces(
+                        org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption.class));
+        Mockito.doThrow(new AssertionError("empty SQL should not trigger audit masking reparse"))
+                .when((org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption) logicalPlan)
+                .geneEncryptionSQL("");
+
+        org.apache.doris.analysis.StatementBase parsedStmt = new org.apache.doris.nereids.glue.LogicalPlanAdapter(
+                logicalPlan, new org.apache.doris.nereids.StatementContext());
+        parsedStmt.setOrigStmt(new OriginStatement("", 0));
+        StmtExecutor executor = new StmtExecutor(connectContext, parsedStmt);
+
+        // Empty internal SQL must bypass audit masking reparsing in both logging paths.
+        Method getStmtForLogging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
+        getStmtForLogging.setAccessible(true);
+        Assertions.assertEquals("", getStmtForLogging.invoke(executor, ""));
+
+        Method getStmtForLoggingBeforeParse = StmtExecutor.class.getDeclaredMethod("getStmtForLoggingBeforeParse");
+        getStmtForLoggingBeforeParse.setAccessible(true);
+        Assertions.assertEquals("", getStmtForLoggingBeforeParse.invoke(executor));
+    }
+
+    @Test
+    public void testNeedAuditEncryptionStatementLogsMaskedSql() throws Exception {
+        String resourceName = newAiResourceName();
+        boolean originalPrintRequest = Config.enable_print_request_before_execution;
+        Config.enable_print_request_before_execution = true;
+        try (TestLogAppender appender = TestLogAppender.attach(StmtExecutor.class)) {
+            connectContext.getState().reset();
+            StmtExecutor stmtExecutor = new StmtExecutor(connectContext, buildCreateAiResourceSql(resourceName,
+                    AI_RESOURCE_LOG_SECRET));
+            stmtExecutor.execute();
+
+            Assertions.assertFalse(appender.contains(org.apache.logging.log4j.Level.INFO, AI_RESOURCE_LOG_SECRET));
+            Assertions.assertTrue(appender.contains(org.apache.logging.log4j.Level.INFO, "*XXX"));
+            Assertions.assertFalse(appender.contains(org.apache.logging.log4j.Level.DEBUG, AI_RESOURCE_LOG_SECRET));
+            Assertions.assertTrue(appender.contains(org.apache.logging.log4j.Level.DEBUG, "*XXX"));
+        } finally {
+            Config.enable_print_request_before_execution = originalPrintRequest;
+        }
+        connectContext.getState().reset();
+        StmtExecutor showExecutor = new StmtExecutor(connectContext, "");
+        showExecutor.execute();
+        Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+    }
+
+    @Test
+    public void testAlterResourceSuccessLogDoesNotPrintResourceObject() throws Exception {
+        String resourceName = newAiResourceName();
+        createResource(buildCreateAiResourceSql(resourceName, AI_RESOURCE_LOG_SECRET));
+        String alterSql = "ALTER RESOURCE \"" + resourceName + "\" PROPERTIES ("
+                + "\"ai.api_key\" = \"sk-updated-secret\")";
+        String fullResourceJson = Env.getCurrentEnv().getResourceMgr().getResource(resourceName).toString();
+
+        try (TestLogAppender appender = TestLogAppender.attach(ResourceMgr.class)) {
+            connectContext.getState().reset();
+            StmtExecutor stmtExecutor = new StmtExecutor(connectContext, alterSql);
+            stmtExecutor.execute();
+
+            Assertions.assertFalse(appender.contains(org.apache.logging.log4j.Level.INFO, "sk-updated-secret"));
+            Assertions.assertFalse(appender.contains(org.apache.logging.log4j.Level.INFO, "\"properties\""));
+            Assertions.assertFalse(appender.contains(org.apache.logging.log4j.Level.INFO, fullResourceJson));
+        }
+    }
+
+    @Test
+    public void testGetStmtForLoggingFailsClosedWhenMaskingThrows() throws Exception {
+        org.apache.doris.nereids.trees.plans.logical.LogicalPlan logicalPlan = Mockito.mock(
+                org.apache.doris.nereids.trees.plans.logical.LogicalPlan.class,
+                Mockito.withSettings().extraInterfaces(
+                        org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption.class));
+        Mockito.doThrow(new IllegalStateException("masking failed"))
+                .when((org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption) logicalPlan)
+                .geneEncryptionSQL(Mockito.anyString());
+
+        org.apache.doris.analysis.StatementBase parsedStmt = new org.apache.doris.nereids.glue.LogicalPlanAdapter(
+                logicalPlan, new org.apache.doris.nereids.StatementContext());
+        parsedStmt.setOrigStmt(new OriginStatement("CREATE EXTERNAL RESOURCE \"ai_resource\" PROPERTIES ("
+                + "\"ai.api_key\" = \"" + AI_RESOURCE_LOG_SECRET + "\")", 0));
+        StmtExecutor executor = new StmtExecutor(connectContext, parsedStmt);
+
+        Method getStmtForLogging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
+        getStmtForLogging.setAccessible(true);
+        Assertions.assertEquals(MASKED_STMT_FALLBACK, getStmtForLogging.invoke(executor,
+                parsedStmt.getOrigStmt().originStmt));
+    }
+
+    @Test
+    public void testGetStmtForLoggingBeforeParseFailsClosedOnParseError() throws Exception {
+        StmtExecutor executor = new StmtExecutor(connectContext,
+                "CREATE EXTERNAL RESOURCE \"broken_ai_resource\" PROPERTIES (\"ai.api_key\" = \""
+                        + AI_RESOURCE_LOG_SECRET + "\"");
+
+        Method getStmtForLoggingBeforeParse = StmtExecutor.class.getDeclaredMethod("getStmtForLoggingBeforeParse");
+        getStmtForLoggingBeforeParse.setAccessible(true);
+        Assertions.assertEquals(MASKED_STMT_FALLBACK, getStmtForLoggingBeforeParse.invoke(executor));
+    }
+
+    private void createResource(String sql) throws Exception {
+        connectContext.getState().reset();
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
+        stmtExecutor.execute();
+        Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+    }
+
+    // Use unique resource names to keep log-masking tests isolated across the PER_CLASS test fixture.
+    private static String newAiResourceName() {
+        return "ai_resource_log_test_" + System.nanoTime();
+    }
+
+    // Build resource SQL with a caller-provided name so tests do not share catalog state.
+    private static String buildCreateAiResourceSql(String resourceName, String apiKey) {
+        return "CREATE EXTERNAL RESOURCE \"" + resourceName + "\"\n"
+                + "PROPERTIES\n"
+                + "(\n"
+                + "   \"type\" = \"ai\",\n"
+                + "   \"ai.provider_type\" = \"openai\",\n"
+                + "   \"ai.endpoint\" = \"https://api.test\",\n"
+                + "   \"ai.model_name\" = \"gpt-test\",\n"
+                + "   \"ai.api_key\" = \"" + apiKey + "\"\n"
+                + ");";
     }
 }

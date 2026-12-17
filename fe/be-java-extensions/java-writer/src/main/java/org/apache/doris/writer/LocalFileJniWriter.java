@@ -98,11 +98,14 @@ public class LocalFileJniWriter extends JniWriter {
         LOG.info("LocalFileJniWriter closing: filePath=" + filePath
                 + ", totalWrittenRows=" + writtenRows + ", totalWrittenBytes=" + writtenBytes);
         if (fileWriter != null) {
-            fileWriter.flush();
-            fileWriter.close();
-            fileWriter = null;
+            try {
+                // BufferedWriter.close flushes and closes its delegate even if flushing fails.
+                fileWriter.close();
+            } finally {
+                fileWriter = null;
+            }
+            LOG.info("closed " + filePath + " after " + writtenRows + " rows, " + writtenBytes + " bytes");
         }
-        LOG.info("LocalFileJniWriter closed successfully: " + filePath);
     }
 
     @Override

@@ -24,6 +24,7 @@ import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex.GroupId;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.TabletSlidingWindowAccessStats;
 import org.apache.doris.cloud.catalog.CloudColocatePlacement;
 import org.apache.doris.cloud.catalog.CloudComputeGroupMeta;
 import org.apache.doris.cloud.catalog.CloudEnv;
@@ -41,6 +42,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.RandomIdentifierGenerator;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.metric.MetricRepo;
@@ -577,6 +579,7 @@ public class CloudSystemInfoService extends SystemInfoService {
             be.setAlive(false);
             be.setLastMissingHeartbeatTime(System.currentTimeMillis());
             Env.getCurrentEnv().getEditLog().logDropBackend(be);
+            TabletSlidingWindowAccessStats.getInstance().removeBackend(be.getId());
             LOG.info("dropped cloud backend={}, and lastMissingHeartbeatTime={}", be, be.getLastMissingHeartbeatTime());
         }
 
@@ -1841,7 +1844,7 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.ClusterStatus lastLoggedStatus = clusterStatus;
         boolean lastLoggedExistAliveBe = existAliveBe;
 
-        while ((clusterStatus != Cloud.ClusterStatus.NORMAL || !existAliveBe)
+        while ((clusterStatus != Cloud.ClusterStatus.NORMAL || !existAliveBe || pauseForResumeDebugPoint())
             && retryTime < retryTimes) {
             hasAutoStart = true;
             ++retryTime;
@@ -1888,6 +1891,13 @@ public class CloudSystemInfoService extends SystemInfoService {
         if (hasAutoStart) {
             LOG.info("auto start cluster {}, start cost {} ms", clusterName, stopWatch.getTime());
         }
+    }
+
+    private boolean pauseForResumeDebugPoint() {
+        DebugPointUtil.DebugPoint pause =
+                DebugPointUtil.getDebugPoint("CloudSystemInfoService.waitForClusterToResume.pause");
+        ConnectContext ctx = ConnectContext.get();
+        return pause != null && ctx != null && ctx.getConnectionId() == pause.param("connection_id", -1);
     }
 
     /**

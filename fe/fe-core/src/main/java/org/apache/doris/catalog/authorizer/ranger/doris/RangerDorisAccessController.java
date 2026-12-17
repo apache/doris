@@ -76,7 +76,12 @@ public class RangerDorisAccessController extends RangerAccessController {
     @Override
     protected RangerAccessRequestImpl createRequest(UserIdentity currentUser) {
         RangerAccessRequestImpl request = new RangerAccessRequestImpl();
-        request.setUser(ClusterNamespace.getNameFromFullName(currentUser.getQualifiedUser()));
+        String user = ClusterNamespace.getNameFromFullName(currentUser.getQualifiedUser());
+        request.setUser(user);
+        // The groups are Ranger's own, out of the user store this source's plugin downloads: Doris has no
+        // groups to offer, and without them a policy item written against a group never matches, allow or
+        // deny. See RangerUserStoreGroups, including for how a deployment switches it off.
+        request.setUserGroups(groupsOf(user));
         request.setClientIPAddress(currentUser.getHost());
         request.setClusterType(CLIENT_TYPE_DORIS);
         request.setClientType(CLIENT_TYPE_DORIS);

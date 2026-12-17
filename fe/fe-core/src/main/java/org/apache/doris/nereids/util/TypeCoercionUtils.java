@@ -49,7 +49,6 @@ import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -69,7 +68,6 @@ import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Result;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeV2Literal;
@@ -288,6 +286,9 @@ public class TypeCoercionUtils {
             // If the expected type
             // is already a parent of the input type, no need to cast.
             return Optional.of(input);
+        }
+        if (expected instanceof AnyDataType) {
+            return expected.acceptsType(input) ? Optional.of(input) : Optional.empty();
         }
         if (input instanceof NullType) {
             // Cast null type (usually from null literals) into target types
@@ -899,6 +900,8 @@ public class TypeCoercionUtils {
      * process BoundFunction type coercion
      */
     public static Expression processBoundFunction(BoundFunction boundFunction) {
+        // prepare, before the legality check and the signature read the arguments
+        boundFunction = (BoundFunction) boundFunction.prepareBeforeTypeCoercion();
         if (boundFunction instanceof GreatestLeast || boundFunction instanceof NullIf) {
             checkNoVarbinaryComparison(boundFunction.getName(), boundFunction.children());
         }
@@ -1025,18 +1028,8 @@ public class TypeCoercionUtils {
         // but if string literal could be cast to small type, we could use smaller type than double.
         binaryArithmetic = TypeCoercionUtils.processCharacterLiteralInBinaryOperator(binaryArithmetic);
 
-        // check string literal can cast to double
-        for (Expression expr : binaryArithmetic.children()) {
-            if (expr instanceof StringLikeLiteral) {
-                try {
-                    new BigDecimal(((StringLikeLiteral) expr).getStringValue());
-                } catch (NumberFormatException e) {
-                    throw new IllegalStateException(String.format(
-                            "string literal %s cannot be cast to double", expr.toSql()));
-                }
-            }
-        }
-
+        // Keep other strings for the CAST expressions below. CAST evaluation must use enable_strict_cast.
+        // For example, 'abc' + 1 returns NULL in non-strict mode and reports an error in strict mode.
         Expression left = binaryArithmetic.left();
         Expression right = binaryArithmetic.right();
         // 1. choose default numeric type for left and right
@@ -1557,8 +1550,7 @@ public class TypeCoercionUtils {
                 && ((VariantType) left.getDataType()).isExecutionV2();
         boolean rightIsVariant = right.getDataType() instanceof VariantType
                 && ((VariantType) right.getDataType()).isExecutionV2();
-        // V2 equality is shared by scalar predicates and canonical hash join keys. Keep
-        // ordering and mixed Variant/scalar comparisons on their existing coercion paths.
+        // V2 equality is shared by scalar predicates and canonical hash join keys.
         if (leftIsVariant && rightIsVariant && comparisonPredicate instanceof EqualPredicate) {
             return comparisonPredicate;
         }
@@ -1570,11 +1562,10 @@ public class TypeCoercionUtils {
             return comparisonPredicate.withChildren(castIfNotSameType(left, variantDataType),
                     castIfNotSameType(right, variantDataType));
         }
-        boolean isDirectVariantSubpathScalarComparison = leftIsVariant != rightIsVariant
-                && ((leftIsVariant && left instanceof ElementAt)
-                        || (rightIsVariant && right instanceof ElementAt));
-        if ((leftIsVariant || rightIsVariant)
-                && !isDirectVariantSubpathScalarComparison) {
+        DataType peerType = (leftIsVariant ? right : left).getDataType();
+        boolean isMixedVariantComparison = leftIsVariant != rightIsVariant
+                && !peerType.isVariantType() && !peerType.isNullType();
+        if ((leftIsVariant || rightIsVariant) && !isMixedVariantComparison) {
             DataType variantDataType = leftIsVariant
                     ? left.getDataType() : right.getDataType();
             throw new AnalysisException("data type " + variantDataType
@@ -1889,12 +1880,18 @@ public class TypeCoercionUtils {
             boolean stringIsHighPriority, boolean comparison) {
         List<DataType> dataTypes = expressions.stream()
                 .map(Expression::getDataType).collect(Collectors.toList());
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
-            return findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority);
+        Optional<DataType> result = GlobalVariable.enableNewTypeCoercionBehavior
+                ? findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority)
+                : (comparison
+                        ? findWiderCommonTypeForComparison(dataTypes, true)
+                        : findWiderCommonTypeForCaseWhen(dataTypes));
+        if (!comparison && result.isPresent() && result.get() instanceof VariantType
+                && ((VariantType) result.get()).isExecutionV2()) {
+            VariantType variantResult = (VariantType) result.get();
+            return Optional.of(variantResult.isComputeV2()
+                    ? VariantType.COMPUTE_V2_INSTANCE : VariantType.INSTANCE);
         }
-        return comparison
-                ? findWiderCommonTypeForComparison(dataTypes, true)
-                : findWiderCommonTypeForCaseWhen(dataTypes);
+        return result;
     }
 
     /** Find an indexed-ANY common type, including nested temporal types. */
@@ -2398,8 +2395,7 @@ public class TypeCoercionUtils {
             return Optional.of(t1);
         }
 
-        if (t1 instanceof VariantType && t2 instanceof VariantType
-                && (((VariantType) t1).isExecutionV2() || ((VariantType) t2).isExecutionV2())) {
+        if (t1 instanceof VariantType && t2 instanceof VariantType) {
             return findCommonVariantType((VariantType) t1, (VariantType) t2);
         }
 
@@ -2551,17 +2547,27 @@ public class TypeCoercionUtils {
         DecimalV3Type dt2 =
                 DecimalV3Type.forType(TypeCoercionUtils.getNumResultType(right.getDataType()));
 
-        // check return type whether overflow, if true, turn to double
-        DecimalV3Type retType = binaryArithmetic.getDataTypeForDecimalV3(dt1, dt2);
-
-        // add, subtract and mod should cast children to exactly same type as return type
+        // add, subtract and mod should cast children to exactly same type as return type.
+        // That return type is capped by enable_decimal256 and keeps the widest integral part of
+        // the operands, so an operand whose integral part alone exceeds the decimal128 cap
+        // (a decimal256 column, or a view output analyzed with the variable on) is narrowed first.
         if (binaryArithmetic instanceof Add || binaryArithmetic instanceof Subtract
                 || binaryArithmetic instanceof Mod) {
+            dt1 = narrowIfIntegralPartExceedsDecimal128(dt1);
+            dt2 = narrowIfIntegralPartExceedsDecimal128(dt2);
+            DecimalV3Type retType = binaryArithmetic.getDataTypeForDecimalV3(dt1, dt2);
             return castChildren(binaryArithmetic, left, right, retType);
         }
         // multiply do not need to cast children to same type
         return binaryArithmetic.withChildren(castIfNotSameType(left, dt1),
                 castIfNotSameType(right, dt2));
+    }
+
+    private static DecimalV3Type narrowIfIntegralPartExceedsDecimal128(DecimalV3Type type) {
+        if (type.getRange() <= DecimalV3Type.MAX_DECIMAL128_PRECISION) {
+            return type;
+        }
+        return DecimalV3Type.narrowToDecimal128IfDisabled(type);
     }
 
     /**

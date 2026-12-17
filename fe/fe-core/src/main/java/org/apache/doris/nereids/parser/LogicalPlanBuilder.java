@@ -1111,11 +1111,13 @@ import org.apache.doris.policy.PolicyTypeEnum;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadActionMeta;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadConditionMeta;
 import org.apache.doris.statistics.AnalysisInfo;
 import org.apache.doris.system.NodeType;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -1166,6 +1168,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     private static String DEFAULT_NESTED_COLUMN_NAME = "unnest";
     private static String DEFAULT_ORDINALITY_COLUMN_NAME = "ordinality";
+    // The built-in values of the debug_variant_* session variables.
+    private static final SessionVariable BUILT_IN_SESSION_VARIABLE = new SessionVariable();
 
     private static class ColumnDefinitionWithPath {
         private final ColumnDefinition columnDefinition;
@@ -1617,7 +1621,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
      * - Static partition with values: PARTITION (col='val', ...)
      * - No partition specified
      */
-    private InsertPartitionSpec parseInsertPartitionSpec(PartitionSpecContext ctx) {
+    protected InsertPartitionSpec parseInsertPartitionSpec(PartitionSpecContext ctx) {
         if (ctx == null) {
             return InsertPartitionSpec.none();
         }
@@ -1959,7 +1963,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         TableNameInfo mvName = new TableNameInfo(nameParts);
         AlterMTMVInfo alterMTMVInfo = null;
         if (ctx.RENAME() != null) {
-            alterMTMVInfo = new AlterMTMVRenameInfo(mvName, ctx.newName.getText());
+            alterMTMVInfo = new AlterMTMVRenameInfo(mvName,
+                    new TableNameInfo(visitMultipartIdentifier(ctx.renameNewName)));
         } else if (ctx.REFRESH() != null) {
             MTMVRefreshInfo refreshInfo = new MTMVRefreshInfo();
             if (ctx.refreshMethod() != null) {
@@ -1973,7 +1978,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             alterMTMVInfo = new AlterMTMVPropertyInfo(mvName,
                     Maps.newHashMap(visitPropertyItemList(ctx.fileProperties)));
         } else if (ctx.REPLACE() != null) {
-            String newName = ctx.newName.getText();
+            String newName = ctx.replaceNewName.getText();
             Map<String, String> properties = ctx.propertyClause() != null
                     ? Maps.newHashMap(visitPropertyClause(ctx.propertyClause())) : Maps.newHashMap();
             alterMTMVInfo = new AlterMTMVReplaceInfo(mvName, newName, properties);
@@ -2418,7 +2423,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     /**
      * process CTE and store the results in a logical plan node LogicalCTE
      */
-    private LogicalPlan withCte(LogicalPlan plan, CteContext ctx) {
+    protected LogicalPlan withCte(LogicalPlan plan, CteContext ctx) {
         if (ctx == null) {
             return plan;
         }
@@ -3255,7 +3260,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     throw new ParseException("Only supported: " + Operator.ADD, ctx);
                 }
                 Interval interval = (Interval) left;
-                return new TimestampArithmetic(Operator.ADD, right, interval.value(), interval.timeUnit());
+                return buildDateArithmetic(right, interval, Operator.ADD);
             }
 
             if (right instanceof Interval) {
@@ -3268,7 +3273,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     throw new ParseException("Only supported: " + Operator.ADD + " and " + Operator.SUBTRACT, ctx);
                 }
                 Interval interval = (Interval) right;
-                return new TimestampArithmetic(op, left, interval.value(), interval.timeUnit());
+                return buildDateArithmetic(left, interval, op);
             }
 
             return ParserUtils.withOrigin(ctx, () -> {
@@ -3299,6 +3304,25 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 }
             });
         });
+    }
+
+    private static Expression buildDateArithmetic(Expression date, Interval interval, Operator operation) {
+        switch (interval.timeUnit()) {
+            case YEAR:
+            case QUARTER:
+            case MONTH:
+            case WEEK:
+            case DAY:
+            case HOUR:
+            case MINUTE:
+            case SECOND:
+                // Preserve 4.2 timestamp arithmetic plans and object/complex type validation.
+                return new TimestampArithmetic(operation, date, interval.value(), interval.timeUnit());
+            default:
+                // Compound units and MICROSECOND require the date function binder.
+                String function = operation == Operator.ADD ? "DATE_ADD" : "DATE_SUB";
+                return new UnboundFunction(function, ImmutableList.of(date, interval));
+        }
     }
 
     @Override
@@ -4553,9 +4577,13 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             List<OrderKey> newOrderKeys = sort.getOrderKeys().stream()
                     .map(key -> {
                         if (key.getExpr() instanceof IntegerLikeLiteral) {
-                            return key.withExpression(
-                                    new UnboundSlot(String.valueOf(
-                                            ((IntegerLikeLiteral) key.getExpr()).getIntValue())));
+                            // The slot is named after the literal, so narrowing it renames it:
+                            // getIntValue() truncates to the low 32 bits, turning
+                            // `order by 4294967297` into a reference to "1". Keep the digits
+                            // the user wrote.
+                            return key.withExpression(new UnboundSlot(
+                                    ((IntegerLikeLiteral) key.getExpr())
+                                            .getBigDecimalValue().toBigIntegerExact().toString()));
                         }
                         return key;
                     })
@@ -5258,14 +5286,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         }
     }
 
-    private String parsePropertyKey(PropertyKeyContext item) {
+    String parsePropertyKey(PropertyKeyContext item) {
         if (item.constant() != null) {
             return parseConstant(item.constant()).trim();
         }
         return item.getText().trim();
     }
 
-    private String parsePropertyValue(PropertyValueContext item) {
+    String parsePropertyValue(PropertyValueContext item) {
         if (item.constant() != null) {
             return parseConstant(item.constant());
         }
@@ -5375,29 +5403,34 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 ? visitVariantSubColTypeList(variantCtx.variantSubColTypeList()) : Lists.newArrayList();
         Map<String, String> properties = variantCtx.properties != null
                 ? Maps.newHashMap(visitPropertyClause(variantCtx.properties)) : Maps.newHashMap();
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS)) {
+            throw new NotSupportedException("variant_escape_dots_in_keys is a table property; "
+                    + "use CREATE TABLE PROPERTIES(\"variant_escape_dots_in_keys\"=\"true\")");
+        }
+        if (defaultVariantSerializeType() == TVariantSerializeType.V1) {
+            return buildV1VariantType(fields, properties);
+        }
 
-        int variantMaxSubcolumnsCount = ConnectContext.get() == null ? 0 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantMaxSubcolumnsCount();
-        boolean enableTypedPathsToSparse = ConnectContext.get() == null ? false :
-                ConnectContext.get().getSessionVariable().getDefaultEnableTypedPathsToSparse();
-        int variantMaxSparseColumnStatisticsSize = ConnectContext.get() == null ? 0 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantMaxSparseColumnStatisticsSize();
-        // default no bucketing
-        int variantSparseHashShardCount = ConnectContext.get() == null ? 0 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantSparseHashShardCount();
+        // The debug_variant_* session variables only drive the tests, which run with debug points enabled.
+        // Elsewhere, and without a session, the properties a DDL leaves out take the built-in values, whatever the
+        // session holds (a fuzzed session, or a global value set while debug points were enabled), so a DDL text,
+        // such as the one CREATE TABLE LIKE prints and parses, creates the same column in every session.
+        SessionVariable variantDefaults = getVariantDefaults(ConnectContext.get());
+        int variantMaxSubcolumnsCount = variantDefaults.getDefaultVariantMaxSubcolumnsCount();
+        boolean enableTypedPathsToSparse = variantDefaults.getDefaultEnableTypedPathsToSparse();
+        int variantMaxSparseColumnStatisticsSize = variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize();
+        // The shard count in either mode. It is stored in the field of the column's mode, variantDocShardCount with
+        // doc mode and variantSparseHashShardCount without, as each mode had its own property before.
+        int variantDocHashShardCount = variantDefaults.getDefaultVariantDocHashShardCount();
 
-        boolean enableVariantDocMode = ConnectContext.get() == null ? false :
-                ConnectContext.get().getSessionVariable().getDefaultVariantEnableDocMode();
-        long variantDocMaterializationMinRows = ConnectContext.get() == null ? 0L :
-                ConnectContext.get().getSessionVariable().getDefaultVariantDocMaterializationMinRows();
-        int variantDocHashShardCount = ConnectContext.get() == null ? 128 :
-                ConnectContext.get().getSessionVariable().getDefaultVariantDocHashShardCount();
+        boolean enableVariantDocMode = variantDefaults.getDefaultVariantEnableDocMode();
+        // The row threshold of subcolumn extraction, with or without doc mode
+        long variantDocMaterializationMinRows = variantDefaults.getDefaultVariantDocMaterializationMinRows();
 
-        boolean enableNestedGroup = ConnectContext.get() == null ? true :
-                ConnectContext.get().getSessionVariable().getDefaultVariantEnableNestedGroup();
+        boolean enableNestedGroup = variantDefaults.getDefaultVariantEnableNestedGroup();
 
         try {
-            // validate properties: variant_enable_doc_mode cannot be set together with other properties
+            // validate the combinations of properties
             PropertyAnalyzer.validateVariantProperties(properties);
 
             variantMaxSubcolumnsCount = PropertyAnalyzer
@@ -5406,8 +5439,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                                         .analyzeEnableTypedPathsToSparse(properties, enableTypedPathsToSparse);
             variantMaxSparseColumnStatisticsSize = PropertyAnalyzer.analyzeVariantMaxSparseColumnStatisticsSize(
                                         properties, variantMaxSparseColumnStatisticsSize);
-            variantSparseHashShardCount =
-                    PropertyAnalyzer.analyzeVariantSparseHashShardCount(properties, variantSparseHashShardCount);
+            // The DDL of older versions sets the shard count without doc mode with it; variant_doc_hash_shard_count
+            // sets the shard count in either mode now, so the value is ignored.
+            PropertyAnalyzer.analyzeVariantSparseHashShardCount(properties, 0);
             enableVariantDocMode = PropertyAnalyzer
                     .analyzeEnableVariantDocMode(properties, enableVariantDocMode);
             variantDocMaterializationMinRows = PropertyAnalyzer
@@ -5420,47 +5454,96 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             throw new NotSupportedException(e.getMessage());
         }
 
-        if (enableNestedGroup) {
-            enableVariantDocMode = false;
-            variantMaxSubcolumnsCount = 0;
-            enableTypedPathsToSparse = false;
-            variantMaxSparseColumnStatisticsSize = 0;
-            variantSparseHashShardCount = 0;
-        }
-
-        // When doc mode is enabled, disable subcolumn extraction and sparse column features
-        if (enableVariantDocMode) {
-            // Disable sparse column features
-            variantMaxSubcolumnsCount = 0;
-            enableTypedPathsToSparse = false;
-            variantMaxSparseColumnStatisticsSize = 0;
-            variantSparseHashShardCount = 0;
-            // Validate that all typed fields use data types supported in doc mode
-            // document mode only supports string, integral, float, and boolean types
-            for (VariantField field : fields) {
-                DataType dataType = field.getDataType();
-                if (dataType.isArrayType()) {
-                    ArrayType arrayType = (ArrayType) dataType;
-                    DataType elementType = arrayType.getItemType();
-                    if (!isSupportedVariantDocModeType(elementType)) {
-                        throw new NotSupportedException("data type " + arrayType.toSql()
-                                + " is not supported when variant_enable_doc_mode is true");
-                    }
-                } else if (!isSupportedVariantDocModeType(dataType)) {
-                    throw new NotSupportedException("data type " + dataType.toSql()
-                            + " is not supported when variant_enable_doc_mode is true");
-                }
-            }
-        } else {
-            // When doc mode is disabled, clear doc mode specific settings
-            variantDocMaterializationMinRows = 0;
-            variantDocHashShardCount = 0;
+        // Doc mode keeps the whole document beside the subcolumns; the subcolumn count, the row threshold
+        // and the shard count apply as without it
+        if (!enableNestedGroup && enableVariantDocMode) {
+            checkDocModeFieldTypes(fields);
         }
 
         if (!properties.isEmpty()) {
             throw new NotSupportedException("only support for "
-                    + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE
-                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT
+                    + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_DOC_MODE
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_MATERIALIZATION_MIN_ROWS
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_NESTED_GROUP);
+        }
+
+        return buildStorageVariantType(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantDocHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, enableNestedGroup);
+    }
+
+    /**
+     * A new column of serialize type V1 (Config.enable_variant_v2 = false) keeps the rules of the versions before
+     * the serialize type, so that BE reads it as it reads the columns those versions created:
+     * without doc mode, a count of 0 extracts every path, variant_sparse_hash_shard_count shards the sparse column,
+     * and the row threshold and the doc shard count are 0; with doc mode, the count is 0, so a segment extracts every
+     * path once it reaches the row threshold and none below it. A property of the other mode is refused.
+     * variant_enable_typed_paths_to_sparse is ignored, as on a V2 column.
+     */
+    private static VariantType buildV1VariantType(List<VariantField> fields, Map<String, String> properties) {
+        SessionVariable variantDefaults = getVariantDefaults(ConnectContext.get());
+        int variantMaxSubcolumnsCount = variantDefaults.getDefaultVariantMaxSubcolumnsCount();
+        boolean enableTypedPathsToSparse = variantDefaults.getDefaultEnableTypedPathsToSparse();
+        int variantMaxSparseColumnStatisticsSize = variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize();
+        // the one shard count of the session defaults (built in 0) shards the binary column of either mode
+        int variantSparseHashShardCount = variantDefaults.getDefaultVariantDocHashShardCount();
+        boolean enableVariantDocMode = variantDefaults.getDefaultVariantEnableDocMode();
+        long variantDocMaterializationMinRows = variantDefaults.getDefaultVariantDocMaterializationMinRows();
+        int variantDocHashShardCount = variantDefaults.getDefaultVariantDocHashShardCount();
+        boolean enableNestedGroup = variantDefaults.getDefaultVariantEnableNestedGroup();
+        boolean explicitDocMode = properties.containsKey(PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_DOC_MODE);
+
+        try {
+            PropertyAnalyzer.validateVariantProperties(properties);
+            enableVariantDocMode = PropertyAnalyzer.analyzeEnableVariantDocMode(properties, enableVariantDocMode);
+            enableNestedGroup = PropertyAnalyzer.analyzeEnableNestedGroup(properties, enableNestedGroup);
+            // A doc mode that only a debug session default turns on keeps clearing the other mode's properties,
+            // as the fuzzy tests expect; a doc mode the DDL sets, or the built-in one, refuses them.
+            if (!enableNestedGroup && (explicitDocMode || !enableVariantDocMode)) {
+                // with doc mode the properties of the sparse column, without it those of the doc value column
+                List<String> refused = enableVariantDocMode
+                        ? ImmutableList.of(PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT,
+                                PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE,
+                                PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE,
+                                PropertyAnalyzer.PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT)
+                        : ImmutableList.of(PropertyAnalyzer.PROPERTIES_VARIANT_DOC_MATERIALIZATION_MIN_ROWS,
+                                PropertyAnalyzer.PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT);
+                for (String property : refused) {
+                    if (properties.containsKey(property)) {
+                        throw new NotSupportedException(property + " cannot be set when variant_enable_doc_mode is "
+                                + enableVariantDocMode + " on a VARIANT column of serialize type V1"
+                                + " (enable_variant_v2 = false)");
+                    }
+                }
+            }
+            variantMaxSubcolumnsCount = PropertyAnalyzer
+                    .analyzeVariantMaxSubcolumnsCount(properties, variantMaxSubcolumnsCount);
+            // ignored on a new column, as on a V2 column
+            enableTypedPathsToSparse = PropertyAnalyzer
+                    .analyzeEnableTypedPathsToSparse(properties, enableTypedPathsToSparse);
+            variantMaxSparseColumnStatisticsSize = PropertyAnalyzer.analyzeVariantMaxSparseColumnStatisticsSize(
+                    properties, variantMaxSparseColumnStatisticsSize);
+            variantSparseHashShardCount = PropertyAnalyzer
+                    .analyzeVariantSparseHashShardCount(properties, variantSparseHashShardCount);
+            variantDocMaterializationMinRows = PropertyAnalyzer
+                    .analyzeVariantDocMaterializationMinRows(properties, variantDocMaterializationMinRows);
+            variantDocHashShardCount = PropertyAnalyzer
+                    .analyzeVariantDocHashShardCount(properties, variantDocHashShardCount);
+        } catch (org.apache.doris.common.AnalysisException e) {
+            throw new NotSupportedException(e.getMessage());
+        }
+
+        if (!enableNestedGroup && enableVariantDocMode) {
+            checkDocModeFieldTypes(fields);
+        }
+
+        if (!properties.isEmpty()) {
+            throw new NotSupportedException("only support for "
+                    + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_DOC_MODE
@@ -5470,9 +5553,94 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         }
 
         return new VariantType(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
-                    variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount,
-                    enableVariantDocMode, variantDocMaterializationMinRows, variantDocHashShardCount,
-                    enableNestedGroup);
+                variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, variantDocHashShardCount, enableNestedGroup,
+                TVariantSerializeType.V1).asNewV1Column();
+    }
+
+    // document mode only supports string, integral, float, and boolean types
+    private static void checkDocModeFieldTypes(List<VariantField> fields) {
+        for (VariantField field : fields) {
+            DataType dataType = field.getDataType();
+            if (dataType.isArrayType()) {
+                ArrayType arrayType = (ArrayType) dataType;
+                DataType elementType = arrayType.getItemType();
+                if (!isSupportedVariantDocModeType(elementType)) {
+                    throw new NotSupportedException("data type " + arrayType.toSql()
+                            + " is not supported when variant_enable_doc_mode is true");
+                }
+            } else if (!isSupportedVariantDocModeType(dataType)) {
+                throw new NotSupportedException("data type " + dataType.toSql()
+                        + " is not supported when variant_enable_doc_mode is true");
+            }
+        }
+    }
+
+    /** Fresh storage VARIANT type with default properties for derived CTAS/MV columns. */
+    public static VariantType defaultStorageVariantType(ConnectContext ctx) {
+        SessionVariable variantDefaults = getVariantDefaults(ctx);
+        return buildStorageVariantType(ImmutableList.of(),
+                variantDefaults.getDefaultVariantMaxSubcolumnsCount(),
+                variantDefaults.getDefaultEnableTypedPathsToSparse(),
+                variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize(),
+                variantDefaults.getDefaultVariantDocHashShardCount(),
+                variantDefaults.getDefaultVariantEnableDocMode(),
+                variantDefaults.getDefaultVariantDocMaterializationMinRows(),
+                variantDefaults.getDefaultVariantEnableNestedGroup());
+    }
+
+    /**
+     * Fresh storage VARIANT type for legacy ColumnVariant derived CTAS/MV columns, matching the
+     * expression's runtime (maxSubcolumnsCount, enableDocMode) layout so BindSink needs no cast.
+     */
+    public static VariantType defaultStorageVariantType(ConnectContext ctx,
+            int variantMaxSubcolumnsCount, boolean enableVariantDocMode) {
+        SessionVariable variantDefaults = getVariantDefaults(ctx);
+        return buildStorageVariantType(ImmutableList.of(),
+                variantMaxSubcolumnsCount,
+                variantDefaults.getDefaultEnableTypedPathsToSparse(),
+                variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize(),
+                variantDefaults.getDefaultVariantDocHashShardCount(),
+                enableVariantDocMode,
+                variantDefaults.getDefaultVariantDocMaterializationMinRows(),
+                false);
+    }
+
+    private static VariantType buildStorageVariantType(List<VariantField> fields,
+            int variantMaxSubcolumnsCount, boolean enableTypedPathsToSparse,
+            int variantMaxSparseColumnStatisticsSize, int variantDocHashShardCount,
+            boolean enableVariantDocMode, long variantDocMaterializationMinRows,
+            boolean enableNestedGroup) {
+        if (enableNestedGroup) {
+            enableVariantDocMode = false;
+            variantMaxSubcolumnsCount = 0;
+            enableTypedPathsToSparse = false;
+            variantMaxSparseColumnStatisticsSize = 0;
+            variantDocHashShardCount = 0;
+            variantDocMaterializationMinRows = 0;
+        } else if (enableVariantDocMode) {
+            enableTypedPathsToSparse = false;
+            variantMaxSparseColumnStatisticsSize = 0;
+        }
+        // internal, not a property: on 4.2 new columns follow Config.enable_variant_v2
+        TVariantSerializeType serializeType = defaultVariantSerializeType();
+        VariantType type = new VariantType(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, enableVariantDocMode ? 0 : variantDocHashShardCount,
+                enableVariantDocMode, variantDocMaterializationMinRows,
+                enableVariantDocMode ? variantDocHashShardCount : 0,
+                enableNestedGroup, serializeType);
+        return serializeType == TVariantSerializeType.V1 ? type.asNewV1Column() : type;
+    }
+
+    public static TVariantSerializeType defaultVariantSerializeType() {
+        return Config.enable_variant_v2 ? TVariantSerializeType.V2 : TVariantSerializeType.V1;
+    }
+
+    public static SessionVariable getVariantDefaults(ConnectContext ctx) {
+        if (Config.enable_debug_points && ctx != null) {
+            return ctx.getSessionVariable();
+        }
+        return BUILT_IN_SESSION_VARIABLE;
     }
 
     private static boolean isSupportedVariantDocModeType(DataType type) {
@@ -7143,7 +7311,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public LogicalPlan visitShowCharset(ShowCharsetContext ctx) {
-        return new ShowCharsetCommand();
+        if (ctx.wildWhere() != null) {
+            if (ctx.wildWhere().LIKE() != null) {
+                return new ShowCharsetCommand(
+                        SqlLiteralUtils.parseStringLiteral(ctx.wildWhere().STRING_LITERAL().getText()), null);
+            }
+            return new ShowCharsetCommand(null, getExpression(ctx.wildWhere().expression()));
+        }
+        return new ShowCharsetCommand(null, null);
     }
 
     @Override
@@ -9477,7 +9652,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (ctx.IDENTIFIED() == null) {
             return new UserDesc(userIdentity);
         }
-        String password = stripQuotes(ctx.STRING_LITERAL().getText());
+        if (ctx.integration != null) {
+            return new UserDesc(userIdentity, stripQuotes(ctx.integration.getText()),
+                    ctx.identity == null ? null : SqlLiteralUtils.parseStringLiteral(ctx.identity.getText()));
+        }
+        String password = stripQuotes(ctx.pwd.getText());
         boolean isPlain = ctx.PASSWORD() == null;
         return new UserDesc(userIdentity, new PassVar(password, isPlain));
     }

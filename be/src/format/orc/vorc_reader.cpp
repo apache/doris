@@ -499,7 +499,7 @@ Status OrcReader::_create_file_reader() {
         return Status::OK();
     };
 
-    if (_meta_cache == nullptr) {
+    if (_meta_cache == nullptr || _file_description.bypass_shared_cache) {
         _statistics.file_footer_read_calls++;
         RETURN_IF_ERROR(create_orc_reader());
     } else {
@@ -1704,9 +1704,7 @@ void OrcReader::_init_file_description() {
     if (_scan_range.__isset.fs_name) {
         _file_description.fs_name = _scan_range.fs_name;
     }
-    if (_scan_range.__isset.file_cache_admission) {
-        _file_description.file_cache_admission = _scan_range.file_cache_admission;
-    }
+    _file_description.set_cache_policy(_scan_range, _system_properties.system_type);
 }
 
 DataTypePtr OrcReader::convert_to_doris_type(const orc::Type* orc_type) {

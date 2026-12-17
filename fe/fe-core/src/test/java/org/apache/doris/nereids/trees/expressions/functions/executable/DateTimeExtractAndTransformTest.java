@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -40,6 +41,48 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 class DateTimeExtractAndTransformTest {
+    @Test
+    void testCalendarDiffAtMonthEnd() {
+        assertCalendarDiff("2023-03-01 11:00:00", "2023-01-31 12:00:00", 1, 0, 0);
+        assertCalendarDiff("2023-03-01 11:00:00", "2022-11-30 12:00:00", 3, 1, 0);
+        assertCalendarDiff("2021-03-01 11:00:00", "2020-02-29 12:00:00", 12, 4, 1);
+        assertCalendarDiff("2023-02-28 11:00:00", "2023-01-31 12:00:00", 0, 0, 0);
+        assertCalendarDiff("2023-03-31 11:00:00", "2023-01-31 12:00:00", 1, 0, 0);
+        assertCalendarDiff("2021-02-28 11:00:00", "2020-02-29 12:00:00", 11, 3, 0);
+        assertCalendarDiff("2021-03-01 11:00:00", "2020-03-01 12:00:00", 11, 3, 0);
+        assertCalendarDiff("2021-03-01 12:00:00", "2020-03-01 12:00:00", 12, 4, 1);
+        Assertions.assertEquals(new BigIntLiteral(1), DateTimeExtractAndTransform.monthsDiff(
+                new DateV2Literal("2023-03-01"), new DateTimeV2Literal("2023-01-31 12:00:00")));
+        Assertions.assertEquals(new BigIntLiteral(-1), DateTimeExtractAndTransform.monthsDiff(
+                new DateTimeV2Literal("2023-01-31 12:00:00"), new DateV2Literal("2023-03-01")));
+    }
+
+    private void assertCalendarDiff(String end, String start, long months, long quarters, long years) {
+        // Check both argument positions, including the negative differences used by pruning.
+        for (int sign : new int[] {1, -1}) {
+            String left = sign == 1 ? end : start;
+            String right = sign == 1 ? start : end;
+            DateTimeV2Literal dt1 = new DateTimeV2Literal(left);
+            DateTimeV2Literal dt2 = new DateTimeV2Literal(right);
+            TimeStampNsLiteral ns1 = new TimeStampNsLiteral(left);
+            TimeStampNsLiteral ns2 = new TimeStampNsLiteral(right);
+            TimestampTzLiteral tz1 = new TimestampTzLiteral(left);
+            TimestampTzLiteral tz2 = new TimestampTzLiteral(right);
+            BigIntLiteral expectedMonths = new BigIntLiteral(sign * months);
+            BigIntLiteral expectedQuarters = new BigIntLiteral(sign * quarters);
+            BigIntLiteral expectedYears = new BigIntLiteral(sign * years);
+            Assertions.assertEquals(expectedMonths, DateTimeExtractAndTransform.monthsDiff(dt1, dt2));
+            Assertions.assertEquals(expectedMonths, DateTimeExtractAndTransform.monthsDiff(ns1, ns2));
+            Assertions.assertEquals(expectedMonths, DateTimeExtractAndTransform.monthsDiff(tz1, tz2));
+            Assertions.assertEquals(expectedQuarters, DateTimeExtractAndTransform.quartersDiff(dt1, dt2));
+            Assertions.assertEquals(expectedQuarters, DateTimeExtractAndTransform.quartersDiff(ns1, ns2));
+            Assertions.assertEquals(expectedQuarters, DateTimeExtractAndTransform.quartersDiff(tz1, tz2));
+            Assertions.assertEquals(expectedYears, DateTimeExtractAndTransform.yearsDiff(dt1, dt2));
+            Assertions.assertEquals(expectedYears, DateTimeExtractAndTransform.yearsDiff(ns1, ns2));
+            Assertions.assertEquals(expectedYears, DateTimeExtractAndTransform.yearsDiff(tz1, tz2));
+        }
+    }
+
     @Test
     void testAdditionalTimestampNsCalendarFunctions() {
         TimeStampNsLiteral leapDay = new TimeStampNsLiteral("2024-02-29 12:34:56.123456789");
@@ -69,7 +112,7 @@ class DateTimeExtractAndTransformTest {
         try {
             DecimalV3Literal gap = (DecimalV3Literal) DateTimeExtractAndTransform.unixTimestamp(
                     new TimeStampNsLiteral("2024-03-10 02:30:00.123456789"));
-            Assertions.assertEquals(new BigDecimal("1710054000.123456789"), gap.getValue());
+            Assertions.assertEquals(new BigDecimal("1710055800.123456789"), gap.getValue());
 
             DecimalV3Literal overlap = (DecimalV3Literal) DateTimeExtractAndTransform.unixTimestamp(
                     new TimeStampNsLiteral("2024-11-03 01:30:00.123456789"));
@@ -246,11 +289,11 @@ class DateTimeExtractAndTransformTest {
 
     @Test
     void testConvertTzDstTransition() {
-        // Spring gap maps skipped local times to the transition instant.
+        // Move gap input forward by the gap length. Keep the fraction.
         Assertions.assertEquals(
-                new DateTimeV2Literal("2021-03-28 01:00:00"),
+                new DateTimeV2Literal("2021-03-28 01:15:00.123456"),
                 DateTimeExtractAndTransform.convertTz(
-                        new DateTimeV2Literal("2021-03-28 02:15:00"),
+                        new DateTimeV2Literal("2021-03-28 02:15:00.123456"),
                         new VarcharLiteral("Europe/Paris"),
                         new VarcharLiteral("UTC")));
         Assertions.assertEquals(
@@ -264,6 +307,12 @@ class DateTimeExtractAndTransformTest {
                 DateTimeExtractAndTransform.convertTz(
                         new DateTimeV2Literal("2021-03-28 03:00:00"),
                         new VarcharLiteral("Europe/Paris"),
+                        new VarcharLiteral("UTC")));
+        Assertions.assertEquals(
+                new TimeStampNsLiteral("2024-10-05 15:45:00.123456789"),
+                DateTimeExtractAndTransform.convertTz(
+                        new TimeStampNsLiteral("2024-10-06 02:15:00.123456789"),
+                        new VarcharLiteral("Australia/Lord_Howe"),
                         new VarcharLiteral("UTC")));
         // Fall overlap uses the pre-transition offset.
         Assertions.assertEquals(
@@ -284,5 +333,49 @@ class DateTimeExtractAndTransformTest {
                         new DateTimeV2Literal("2021-10-31 03:00:00"),
                         new VarcharLiteral("Europe/Paris"),
                         new VarcharLiteral("UTC")));
+    }
+
+    // from_second and from_millisecond widen their argument to microseconds BEFORE the range
+    // check in fromMicroSecond runs. Without an overflow-checked multiply the product wraps back
+    // into the accepted range and folds to a bogus datetime instead of reporting the argument as
+    // out of range: 18446744073710 * 1_000_000 wraps to 448384, and 18446744073709552 * 1000
+    // wraps to 384. The BE rejects both, so only FE constant folding disagreed.
+    @Test
+    void testFromSecondRejectsOverflowingArgument() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromSecond(new BigIntLiteral(18446744073710L)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromSecond(new BigIntLiteral(Long.MAX_VALUE)));
+
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromMilliSecond(new BigIntLiteral(18446744073709552L)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromMilliSecond(new BigIntLiteral(Long.MAX_VALUE)));
+    }
+
+    // The pre-existing range check must keep rejecting a value that is out of range without
+    // overflowing, and negative arguments must still be rejected.
+    @Test
+    void testFromSecondStillRejectsOutOfRangeArgument() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromSecond(new BigIntLiteral(253402272000L)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromSecond(new BigIntLiteral(-20L)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> DateTimeExtractAndTransform.fromMilliSecond(new BigIntLiteral(-20L)));
+    }
+
+    // In-range arguments must still fold. The exact datetime depends on the session time zone,
+    // so this only asserts that folding happens and produces a datetime literal.
+    @Test
+    void testFromSecondStillFoldsInRangeArgument() {
+        Assertions.assertInstanceOf(DateTimeV2Literal.class,
+                DateTimeExtractAndTransform.fromSecond(new BigIntLiteral(0L)));
+        Assertions.assertInstanceOf(DateTimeV2Literal.class,
+                DateTimeExtractAndTransform.fromSecond(new BigIntLiteral(1735689600L)));
+        Assertions.assertInstanceOf(DateTimeV2Literal.class,
+                DateTimeExtractAndTransform.fromMilliSecond(new BigIntLiteral(1735689600000L)));
+        Assertions.assertInstanceOf(DateTimeV2Literal.class,
+                DateTimeExtractAndTransform.fromMicroSecond(new BigIntLiteral(1735689600000000L)));
     }
 }

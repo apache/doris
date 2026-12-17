@@ -21,6 +21,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.Scope;
@@ -82,9 +83,33 @@ import java.util.stream.Collectors;
  * Util for plan
  */
 public class PlanUtils {
+    /** Create a filter, merging predicates into a directly adjacent logical filter. */
     public static Optional<LogicalFilter<? extends Plan>> filter(Set<Expression> predicates, Plan plan) {
         if (predicates.isEmpty()) {
             return Optional.empty();
+        }
+        if (plan instanceof LogicalFilter) {
+            LogicalFilter<?> filter = (LogicalFilter<?>) plan;
+            Map<Expression, Expression> conjuncts = Maps.newLinkedHashMapWithExpectedSize(
+                    filter.getConjuncts().size() + predicates.size());
+            for (Expression predicate : filter.getConjuncts()) {
+                conjuncts.put(predicate, predicate);
+            }
+            boolean changed = false;
+            for (Expression predicate : predicates) {
+                Expression existing = conjuncts.get(predicate);
+                // Original SQL predicates take precedence over equal inferred predicates.
+                if (existing == null || (ExpressionUtils.isInferred(existing)
+                        && !ExpressionUtils.isInferred(predicate))) {
+                    conjuncts.put(predicate, predicate);
+                    changed = true;
+                }
+            }
+            if (!changed) {
+                return Optional.of(filter);
+            }
+            predicates = ImmutableSet.copyOf(conjuncts.values());
+            plan = filter.child();
         }
         return Optional.of(new LogicalFilter<>(predicates, plan));
     }
@@ -482,7 +507,7 @@ public class PlanUtils {
         @Override
         public Expr visitSlotReference(SlotReference slotReference, PlanTranslatorContext context) {
             SlotRef slotRef = new SlotRef(slotReference.getDataType().toCatalogDataType(), slotReference.nullable());
-            slotRef.setLabel(slotReference.getName());
+            slotRef.setLabel(SqlUtils.getIdentSql(slotReference.getName()));
             slotRef.setCol(slotReference.getName());
             slotRef.disableTableName();
             return slotRef;

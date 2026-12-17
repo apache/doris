@@ -97,7 +97,7 @@ class AuthenticationPluginAuthenticatorTest {
                 .remoteHost("127.0.0.1")
                 .credentialType("bearer")
                 .credential("token".getBytes(StandardCharsets.UTF_8))
-                .build());
+                .build().withSecureTransport(true));
 
         Assertions.assertTrue(response.isSuccess());
         Assertions.assertTrue(response.isTemp());
@@ -143,7 +143,7 @@ class AuthenticationPluginAuthenticatorTest {
         Assertions.assertEquals(CredentialType.OAUTH_TOKEN, request.getCredentialType());
         Assertions.assertArrayEquals("token-from-client".getBytes(StandardCharsets.UTF_8), request.getCredential());
 
-        AuthenticateResponse response = authenticator.authenticate(request);
+        AuthenticateResponse response = authenticator.authenticate(request.withSecureTransport(true));
         Assertions.assertTrue(response.isSuccess());
 
         ArgumentCaptor<AuthenticationRequest> requestCaptor = ArgumentCaptor.forClass(AuthenticationRequest.class);
@@ -175,11 +175,32 @@ class AuthenticationPluginAuthenticatorTest {
                 .remoteHost("127.0.0.1")
                 .credentialType(CredentialType.OIDC_ID_TOKEN)
                 .credential("token".getBytes(StandardCharsets.UTF_8))
-                .build());
+                .build().withSecureTransport(true));
 
         Assertions.assertTrue(response.isSuccess());
         Assertions.assertTrue(response.getCredentialExpiresAtMillis().isPresent());
         Assertions.assertEquals(expiresAtMillis, response.getCredentialExpiresAtMillis().getAsLong());
+    }
+
+    @Test
+    void testPrimaryIamRejectsClearCredentialUnlessTransportIsSecure() throws Exception {
+        Mockito.when(pluginManager.hasFactory("aws_iam")).thenReturn(true);
+        Mockito.when(plugin.requiresClearPassword()).thenReturn(true);
+        AuthenticationPluginAuthenticator authenticator = new AuthenticationPluginAuthenticator(
+                "aws_iam", java.util.Collections.singletonMap("enable_jit_user", "true"), pluginManager);
+        AuthenticateRequest request = AuthenticateRequest.builder().userName(USER_NAME).remoteHost(REMOTE_IP)
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD).credential(new byte[] {1}).build();
+
+        Assertions.assertTrue(authenticator.requiresSecureTransport());
+        AuthenticateResponse blocked = authenticator.authenticate(request);
+        Assertions.assertFalse(blocked.isSuccess());
+        Assertions.assertTrue(blocked.getFailureSummary().getClientVisibleMessage().contains("secure transport"));
+        Mockito.verify(plugin, Mockito.never()).authenticate(Mockito.any(), Mockito.any());
+
+        Mockito.when(plugin.supports(Mockito.any())).thenReturn(true);
+        Mockito.when(plugin.authenticate(Mockito.any(), Mockito.any())).thenReturn(AuthenticationResult.success(
+                BasicPrincipal.builder().name(USER_NAME).authenticator("aws_iam").build()));
+        Assertions.assertTrue(authenticator.authenticate(request.withSecureTransport(true)).isSuccess());
     }
 
     @Test

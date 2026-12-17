@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -114,6 +115,9 @@ public:
     // Effective adaptive batch size byte budget.
     size_t preferred_block_size_bytes = 8388608UL;
 
+    // Number of leading schema column IDs materialized in the Block, excluding delete-only
+    // suffixes. Callers without a separate output schema use all schema column IDs.
+    std::optional<size_t> num_block_columns;
     TabletSchemaSPtr tablet_schema = nullptr;
     bool enable_unique_key_merge_on_write = false;
     bool record_rowids = false;

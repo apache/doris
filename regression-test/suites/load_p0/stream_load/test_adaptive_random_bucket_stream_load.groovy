@@ -37,7 +37,8 @@ suite("test_adaptive_random_bucket_stream_load", "p0,nonConcurrent") {
             DUPLICATE KEY(k)
             DISTRIBUTED BY RANDOM BUCKETS 1
             PROPERTIES (
-                "replication_allocation" = "tag.location.default: 1"
+                "replication_allocation" = "tag.location.default: 1",
+                "group_commit_interval_ms" = "200"
             )
         """
 
@@ -48,18 +49,19 @@ suite("test_adaptive_random_bucket_stream_load", "p0,nonConcurrent") {
 
         int rowsPerLoad = 10
         int totalRows = 0
-        backendIps.each { backendId, backendIp ->
+        def loadFromBackend = { backendId, boolean groupCommit ->
             StringBuilder data = new StringBuilder()
             for (int i = 0; i < rowsPerLoad; i++) {
                 data.append("${totalRows + i},value_${totalRows + i}\n")
             }
             totalRows += rowsPerLoad
-            // The entry backend is the sink backend. Only one of them owns the single tablet, the
-            // others must send the partition to the owning backend instead of failing with
-            // "unknown partition channel".
             streamLoad {
                 table "test_adaptive_random_bucket_stream_load"
-                directToBe backendIp, backendHttpPorts.get(backendId) as int
+                directToBe backendIps.get(backendId), backendHttpPorts.get(backendId) as int
+                if (groupCommit) {
+                    unset 'label'
+                    set 'group_commit', 'sync_mode'
+                }
                 set 'column_separator', ','
                 inputText data.toString()
                 time 60000
@@ -70,14 +72,36 @@ suite("test_adaptive_random_bucket_stream_load", "p0,nonConcurrent") {
                     }
                     def json = parseJson(result)
                     assertTrue(json.Status.toString().equalsIgnoreCase("success"), "load failed: ${result}")
+                    if (groupCommit) {
+                        assertTrue(json.GroupCommit, "expected Group Commit: ${result}")
+                    }
                     assertEquals(rowsPerLoad, json.NumberLoadedRows.toString().toInteger(), "load failed: ${result}")
                 }
             }
             sql "sync"
         }
 
-        def count = sql "SELECT count(*) FROM test_adaptive_random_bucket_stream_load"
-        assertEquals(totalRows, count[0][0] as int)
+        // Exercise both plan paths on the tablet owner and on BEs that have to write remotely.
+        backendIps.keySet().each { backendId ->
+            loadFromBackend(backendId, false)
+            loadFromBackend(backendId, true)
+        }
+
+        def previousMode = sql("SELECT @@group_commit")[0][0]
+        try {
+            sql "SET group_commit = sync_mode"
+            prepareStatement("INSERT INTO test_adaptive_random_bucket_stream_load "
+                    + "VALUES (${totalRows}, 'from_insert')").withCloseable { stmt ->
+                stmt.executeUpdate()
+                assertTrue(stmt.results.getServerInfo().contains("'label':'group_commit_"))
+            }
+            totalRows++
+        } finally {
+            sql "SET group_commit = '${previousMode}'"
+        }
+        sql "sync"
+        def keys = sql "SELECT k FROM test_adaptive_random_bucket_stream_load ORDER BY k"
+        assertEquals((0..<totalRows).toList(), keys.collect { it[0] as int })
     } finally {
         sql """ ADMIN SET FRONTEND CONFIG ('enable_adaptive_random_bucket_load' = '${oldEnableAdaptiveRandomBucket}') """
     }

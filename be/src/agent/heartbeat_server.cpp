@@ -41,6 +41,7 @@
 #include "util/debug_util.h"
 #include "util/mem_info.h"
 #include "util/network_util.h"
+#include "util/string_util.h"
 #include "util/thrift_server.h"
 #include "util/time.h"
 
@@ -87,7 +88,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         heartbeat_result.backend_info.__set_arrow_flight_sql_port(config::arrow_flight_sql_port);
         heartbeat_result.backend_info.__set_version(get_short_version());
         heartbeat_result.backend_info.__set_be_start_time(_be_epoch);
-        heartbeat_result.backend_info.__set_be_node_role(config::be_node_role);
+        heartbeat_result.backend_info.__set_be_node_role(to_lower(config::be_node_role));
         // If be is gracefully stop, then k_doris_exist is set to true
         heartbeat_result.backend_info.__set_is_shutdown(doris::k_doris_exit);
         heartbeat_result.backend_info.__set_fragment_executing_count(
@@ -219,10 +220,9 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     if (master_info.__isset.token) {
         if (_cluster_info->token == "") {
             _cluster_info->token = master_info.token;
-            LOG(INFO) << "get token. token: " << _cluster_info->token;
+            LOG(INFO) << "get token";
         } else if (_cluster_info->token != master_info.token) {
-            return Status::InternalError("invalid token. local: {}, master: {}",
-                                         _cluster_info->token, master_info.token);
+            return Status::InternalError("invalid token");
         }
     }
 
@@ -322,10 +322,9 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     if (master_info.__isset.auth_token) {
         if (_cluster_info->curr_auth_token == "") {
             _cluster_info->curr_auth_token = master_info.auth_token;
-            LOG(INFO) << "set new auth token: " << master_info.auth_token;
+            LOG(INFO) << "set new auth token";
         } else if (_cluster_info->curr_auth_token != master_info.auth_token) {
-            LOG(INFO) << "last auth token: " << _cluster_info->last_auth_token
-                      << "set new auth token: " << master_info.auth_token;
+            LOG(INFO) << "update auth token";
             _cluster_info->last_auth_token = _cluster_info->curr_auth_token;
             _cluster_info->curr_auth_token = master_info.auth_token;
         }

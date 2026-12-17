@@ -72,6 +72,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdatePartitionSpec;
 import org.apache.iceberg.UpdateProperties;
 import org.apache.iceberg.UpdateSchema;
+import org.apache.iceberg.catalog.BaseViewSessionCatalog;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SessionCatalog;
@@ -86,7 +87,6 @@ import org.apache.iceberg.expressions.Term;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.jdbc.JdbcCatalog;
-import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
@@ -151,7 +151,7 @@ public class IcebergMetadataOps implements ExternalMetadataOps {
         // Other catalog types have no session-aware capability.
         this.userSessionCatalog = dorisCatalog instanceof IcebergUserSessionCatalog
                 ? (IcebergUserSessionCatalog) dorisCatalog : null;
-        RESTSessionCatalog restSessionCatalog =
+        BaseViewSessionCatalog restSessionCatalog =
                 userSessionCatalog == null ? null : userSessionCatalog.getRestSessionCatalog();
         IcebergRestProperties.DelegatedTokenMode delegatedTokenMode =
                 userSessionCatalog == null ? IcebergRestProperties.DelegatedTokenMode.ACCESS_TOKEN
@@ -547,7 +547,15 @@ public class IcebergMetadataOps implements ExternalMetadataOps {
                 ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_TABLE, remoteTblName, remoteDbName);
             }
         }
-        catalog(ctx).dropTable(getTableIdentifier(remoteDbName, remoteTblName), true);
+        catalog(ctx).dropTable(getTableIdentifier(remoteDbName, remoteTblName), shouldPurgeOnDrop());
+    }
+
+    private boolean shouldPurgeOnDrop() {
+        // REST can unregister without deleting files; HadoopCatalog may delete its directory even with purge=false.
+        Map<String, String> properties = catalogProperties;
+        return !IcebergExternalCatalog.ICEBERG_REST.equalsIgnoreCase(
+                properties.get(IcebergExternalCatalog.ICEBERG_CATALOG_TYPE))
+                || Boolean.parseBoolean(properties.getOrDefault(IcebergRestProperties.DROP_WITH_PURGE_ENABLED, "true"));
     }
 
     public void renameTableImpl(String dbName, String tblName, String newTblName) throws DdlException {
@@ -2193,7 +2201,7 @@ public class IcebergMetadataOps implements ExternalMetadataOps {
         return defaultViewCatalog;
     }
 
-    private Optional<ViewCatalog> resolveDefaultViewCatalog(Catalog catalog, RESTSessionCatalog restSessionCatalog,
+    private Optional<ViewCatalog> resolveDefaultViewCatalog(Catalog catalog, BaseViewSessionCatalog restSessionCatalog,
             boolean viewEnabled) {
         // Branch on whether this is a REST (session-aware) catalog, not on whether restSessionCatalog happens to
         // be built: for REST the default Catalog (asCatalog) is not a ViewCatalog, so views must come from the

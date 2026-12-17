@@ -26,6 +26,7 @@ import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
@@ -37,15 +38,18 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertOverwriteTable
 import org.apache.doris.nereids.trees.plans.commands.insert.OlapGroupCommitInsertExecutor;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeIntoCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.planner.GroupCommitPlanner;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.PointQueryExecutor;
 import org.apache.doris.qe.PreparedStatementContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShortCircuitQueryContext;
 import org.apache.doris.qe.StmtExecutor;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -62,6 +66,7 @@ import java.util.stream.Collectors;
  */
 public class ExecuteCommand extends Command {
     private static final Logger LOG = LogManager.getLogger(ExecuteCommand.class);
+
     private final String stmtName;
     private final PrepareCommand prepareCommand;
     private final StatementContext statementContext;
@@ -75,6 +80,18 @@ public class ExecuteCommand extends Command {
 
     public String getStmtName() {
         return stmtName;
+    }
+
+    @VisibleForTesting
+    static boolean hasShortCircuitRoutingHint(LogicalPlan plan) {
+        // Direct execution skips preprocessing (and therefore SET_VAR). Re-plan statements with
+        // routing hints rather than comparing a cached effective value with the bare session.
+        return plan.anyMatch(node -> node instanceof LogicalSelectHint
+                && ((LogicalSelectHint<?>) node).getHints().stream()
+                    .filter(hint -> hint instanceof SelectHintSetVar)
+                    .anyMatch(hint -> ((SelectHintSetVar) hint).getParameters().keySet().stream().anyMatch(key ->
+                            key.equalsIgnoreCase(SessionVariable.ENABLE_SHORT_CIRCUIT_QUERY)
+                            || key.equalsIgnoreCase(SessionVariable.ENABLE_PRUNE_NESTED_COLUMN))));
     }
 
     @Override
@@ -156,6 +173,7 @@ public class ExecuteCommand extends Command {
                 .allMatch(Literal.class::isInstance);
         boolean hasShortCircuitContext = preparedStmtCtx.shortCircuitQueryContext.isPresent();
         boolean shortCircuitContextReusable = hasLiteralBindings && hasShortCircuitContext
+                && !hasShortCircuitRoutingHint(logicalPlan)
                 && preparedStmtCtx.shortCircuitQueryContext.get().isReusable(ctx);
         // Reuse the cached short-circuit plan only when table metadata is unchanged and the statement
         // has no nondeterministic functions. Otherwise fall back to the normal execution path below.
@@ -186,13 +204,12 @@ public class ExecuteCommand extends Command {
         if (statementContext.isShortCircuitQuery() && hasShortCircuitContext && !shortCircuitContextReusable) {
             statementContext = refreshPreparedPlan(preparedStmtCtx, executor, prepareCommand, statementContext);
         } else {
-            // A failed execution can leave the flag set without publishing a cached context.
-            statementContext.setShortCircuitQuery(false);
             statementContext.setShortCircuitQueryContext(null);
         }
         // Drop the previously cached short-circuit context: either it was reusable and returned
         // early above, has just been refreshed here, or is stale and we are about to re-plan.
         preparedStmtCtx.shortCircuitQueryContext = Optional.empty();
+        statementContext.setShortCircuitQuery(false);
         executor.execute();
         StatementContext executedStatementContext = executor.getContext().getStatementContext();
         ShortCircuitQueryContext shortCircuitQueryContext =
@@ -259,6 +276,7 @@ public class ExecuteCommand extends Command {
             }
             reparsedStatementContext.setPlaceholders(refreshedPlaceholders);
 
+            reparsedAdapter.setOrigStmt(currentCommand.getOriginalStmt());
             executor.setStatementContext(reparsedStatementContext);
             executor.setParsedStmt(reparsedAdapter);
             PrepareCommand refreshedCommand = new PrepareCommand(currentCommand.getName(),
@@ -289,7 +307,7 @@ public class ExecuteCommand extends Command {
         if (!oldPlaceholder.hasMysqlColType()) {
             return refreshedPlaceholder;
         }
-        int mysqlTypeCode = oldPlaceholder.getMysqlColType().getCode();
+        int mysqlTypeCode = oldPlaceholder.getMysqlTypeCode() & MysqlColType.MYSQL_CODE_MASK;
         if (oldPlaceholder.isUnsigned()) {
             mysqlTypeCode |= MysqlColType.UNSIGNED_MASK;
         }

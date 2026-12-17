@@ -32,7 +32,6 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.FileQueryScanNode;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.spi.Split;
 import org.apache.doris.statistics.StatisticalType;
@@ -162,7 +161,7 @@ public class RemoteDorisScanNode extends FileQueryScanNode {
         createColumns();
         createFilters();
 
-        if (isExplainStatement()) {
+        if (scanContext.isExplainOnly()) {
             return new ArrayList<>();
         }
 
@@ -278,12 +277,6 @@ public class RemoteDorisScanNode extends FileQueryScanNode {
         }
 
         return expr.toExternalSql(TableIf.TableType.DORIS_EXTERNAL_TABLE, tbl);
-    }
-
-    // TODO: Use AST parsing instead of string matching for EXPLAIN detection
-    private boolean isExplainStatement() {
-        return ConnectContext.get().getStatementContext().getOriginStatement().originStmt
-            .trim().toLowerCase().startsWith("explain");
     }
 
     private FlightClient createFlightClient(BufferAllocator allocator,

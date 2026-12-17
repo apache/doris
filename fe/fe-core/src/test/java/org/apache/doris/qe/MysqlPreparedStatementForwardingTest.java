@@ -20,6 +20,8 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MysqlColType;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
@@ -30,8 +32,10 @@ import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TMasterOpRequest;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TNetworkAddress;
 
+import com.google.common.collect.ImmutableSet;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Assertions;
@@ -46,6 +50,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 
 public class MysqlPreparedStatementForwardingTest {
     @Test
@@ -55,6 +60,7 @@ public class MysqlPreparedStatementForwardingTest {
         follower.setCurrentUserIdentity(UserIdentity.ROOT);
         follower.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
         Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSqlCacheManager()).thenReturn(new NereidsSqlCacheManager());
         Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
         PreparedStatementContext prepared = prepare(follower);
         try (MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class);
@@ -100,6 +106,101 @@ public class MysqlPreparedStatementForwardingTest {
                         .get(new PlaceholderId(1));
                 Assertions.assertEquals(wideInteger ? "1099511627776" : "4294967295", integer.getStringValue());
                 Assertions.assertEquals(!wideInteger, proxyPrepared.command.getPlaceholders().get(1).isUnsigned());
+            }
+        }
+    }
+
+    @Test
+    public void testForwardedAuditOwnershipPreservesSessionSetting() throws Exception {
+        ConnectContext follower = new ConnectContext();
+        follower.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        follower.setCurrentUserIdentity(UserIdentity.ROOT);
+        follower.getSessionVariable().enablePreparedStmtAuditLog = true;
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
+        boolean previous = Config.query_audit_always_on;
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            Config.query_audit_always_on = false;
+            FEOpExecutor forwarder = new FEOpExecutor(new TNetworkAddress("127.0.0.1", 9010),
+                    new OriginStatement("SELECT 1", 0), follower, true);
+            Assertions.assertFalse(forwarder.buildStmtForwardParams().getSessionVariables()
+                    .containsKey(QueryAuditPolicy.PREPARED_AUDIT_BY_RECEIVER));
+            Config.query_audit_always_on = true;
+            TMasterOpRequest forwarded = forwarder.buildStmtForwardParams();
+            Assertions.assertEquals("true", forwarded.getSessionVariables()
+                    .get(QueryAuditPolicy.PREPARED_AUDIT_BY_RECEIVER));
+            Assertions.assertEquals("true", forwarded.getSessionVariables()
+                    .get(SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG));
+        } finally {
+            Config.query_audit_always_on = previous;
+        }
+    }
+
+    @Test
+    public void testProxyExecuteReturnsExecutingBackendIds() throws Exception {
+        assertProxyBackendIds(true);
+        assertProxyBackendIds(false);
+    }
+
+    private void assertProxyBackendIds(boolean preparedExecution) throws Exception {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext master = new ConnectContext(null, true);
+        master.getSessionVariable().enableServeSidePreparedStatement = true;
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(env.getCatalogMgr().getCatalog(Mockito.anyString()).getDb(Mockito.anyString()))
+                .thenReturn(Optional.empty());
+        Mockito.when(env.getSqlCacheManager()).thenReturn(new NereidsSqlCacheManager());
+        TMasterOpRequest request = new TMasterOpRequest();
+        request.setDb("");
+        request.setUser("root");
+        request.setSql("select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?");
+        if (preparedExecution) {
+            // PREPARE registers the context; the actual MySQL EXECUTE handler binds these values.
+            ByteBuffer parameters = packet(0, true, false);
+            byte[] forwarded = new byte[parameters.remaining()];
+            parameters.get(forwarded);
+            request.setPrepareExecuteBuffer(forwarded);
+        }
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<AuditLogHelper> audit = Mockito.mockStatic(AuditLogHelper.class);
+                MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                        (executor, construction) -> {
+                            boolean prepareExecutor = preparedExecution && construction.getCount() == 1;
+                            Mockito.when(executor.getAuditStatisticsBackendIds()).thenReturn(prepareExecutor
+                                    ? ImmutableSet.of() : ImmutableSet.of(10001L, 10002L));
+                            if (prepareExecutor) {
+                                Mockito.when(executor.getPrepareStmtName()).thenReturn("7");
+                                Mockito.doAnswer(invocation -> {
+                                    Assertions.assertEquals(MysqlCommand.COM_STMT_PREPARE, master.getCommand());
+                                    master.addPreparedStatementContext("7", prepare(master));
+                                    return null;
+                                }).when(executor).execute();
+                            }
+                        })) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            audit.when(() -> AuditLogHelper.getAuditStatisticsBackendIds(Mockito.any()))
+                    .thenCallRealMethod();
+            TMasterOpResult result = new MysqlConnectProcessor(master).proxyExecute(request);
+            Assertions.assertNotEquals(QueryState.MysqlStateType.ERR, master.getState().getStateType(),
+                    master.getState().getErrorMessage());
+            Assertions.assertEquals(ImmutableSet.of(10001L, 10002L),
+                    ImmutableSet.copyOf(result.getAuditStatisticsBackendIds()));
+            Assertions.assertEquals(preparedExecution ? 2 : 1, executors.constructed().size());
+            if (preparedExecution) {
+                StmtExecutor execute = executors.constructed().get(1);
+                Assertions.assertSame(execute, master.getExecutor());
+                Mockito.verify(execute).execute(Mockito.any(org.apache.doris.thrift.TUniqueId.class));
+                Assertions.assertEquals(MysqlCommand.COM_STMT_EXECUTE, master.getCommand());
+            } else {
+                Mockito.verify(executors.constructed().get(0))
+                        .queryRetry(Mockito.any(org.apache.doris.thrift.TUniqueId.class));
+            }
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
             }
         }
     }

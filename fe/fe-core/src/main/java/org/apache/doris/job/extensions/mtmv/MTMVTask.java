@@ -589,19 +589,24 @@ public class MTMVTask extends AbstractTask {
     public void runTask() throws JobException {
         LOG.info("mtmv task runTask, taskId: {}", super.getTaskId());
         MTMVJob job = (MTMVJob) getJobOrJobException();
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("mtmv task get writeLock start, taskId: {}", super.getTaskId());
+        }
+        job.writeLock();
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("mtmv task get writeLock end, taskId: {}", super.getTaskId());
+        }
         try {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("mtmv task get writeLock start, taskId: {}", super.getTaskId());
-            }
-            job.writeLock();
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("mtmv task get writeLock end, taskId: {}", super.getTaskId());
-            }
+            Env.getCurrentEnv().getMtmvService().beginRefresh(mtmvId);
             super.runTask();
         } finally {
+            boolean changed = Env.getCurrentEnv().getMtmvService().finishRefresh(mtmvId);
             job.writeUnlock();
             if (LOG.isDebugEnabled()) {
                 LOG.debug("mtmv task release writeLock, taskId: {}", super.getTaskId());
+            }
+            if (changed) {
+                Env.getCurrentEnv().getMtmvService().triggerOnCommitAfterRefresh(dbId, mtmvId);
             }
         }
     }

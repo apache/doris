@@ -39,6 +39,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.InternalDatabaseUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
 import org.apache.doris.datasource.lance.LanceExternalDatabase;
@@ -169,6 +170,9 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         if (tableIf.isTemporary()) {
             throw new AnalysisException("Do not support alter temporary table[" + tableName + "]");
         }
+        if (tableIf instanceof HMSExternalTable && !isLocalAnalyzePolicyChange()) {
+            HMSExternalTable.checkWriteTarget(tableIf, "ALTER TABLE");
+        }
         checkColumnOperationsSupported(tableIf, ops);
         if (tableIf instanceof LanceExternalTable) {
             // Top-level CREATE/DROP INDEX on Lance catalog tables: static-validate, then either
@@ -214,6 +218,15 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         } else {
             checkExternalTableOperationAllow(tableIf);
         }
+    }
+
+    // A standalone auto_analyze_policy is stored by Doris and never modifies the remote table.
+    private boolean isLocalAnalyzePolicyChange() {
+        if (ops.size() != 1 || !(ops.get(0) instanceof ModifyTablePropertiesOp)) {
+            return false;
+        }
+        Map<String, String> properties = ops.get(0).getProperties();
+        return properties.size() == 1 && properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY);
     }
 
     /**

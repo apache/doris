@@ -512,7 +512,7 @@ public class IcebergUtils {
         return schema.caseInsensitiveFindField(colName);
     }
 
-    private static Expression checkConversion(Expression expression, Schema schema, boolean requireExact) {
+    static Expression checkConversion(Expression expression, Schema schema, boolean requireExact) {
         if (expression == null) {
             return null;
         }
@@ -1690,10 +1690,12 @@ public class IcebergUtils {
             zone = explicitZone != null ? explicitZone : DateUtils.getTimeZone();
         }
 
-        long epochSecond = ldt.atZone(zone).toInstant().getEpochSecond();
-        long microSecond = DateUtils.getOrDefault(temporal, ChronoField.NANO_OF_SECOND) / 1_000L;
-
-        return epochSecond * 1_000_000L + microSecond;
+        // Static overwrite values are still raw literals on branch-4.2. Match the writer's
+        // microsecond rounding before resolving the zone: a carry can leave a DST gap.
+        int remainder = ldt.getNano() % 1000;
+        ldt = ldt.plusNanos(remainder >= 500 ? 1000 - remainder : -remainder);
+        java.time.Instant instant = DateUtils.convertLocalToInstant(ldt, zone);
+        return instant.getEpochSecond() * 1_000_000L + instant.getNano() / 1000L;
     }
 
     private static void updateIcebergColumnMetadata(Column column, Types.NestedField icebergField) {
@@ -2266,6 +2268,16 @@ public class IcebergUtils {
 
     // read schema from iceberg.schema entry
     public static IcebergSchemaCacheValue getSchemaCacheValue(ExternalTable dorisTable, long schemaId) {
+        if (dorisTable instanceof IcebergExternalTable && dorisTable.isView()) {
+            // Per-user view metadata must not be read through the shared catalog cache.
+            if (useSessionCatalog(dorisTable)) {
+                IcebergSchemaCacheValue value =
+                        (IcebergSchemaCacheValue) loadViewSchemaCacheValue(dorisTable, schemaId).get();
+                value.validateSchema();
+                return value;
+            }
+            return icebergExternalMetaCache(dorisTable).getIcebergViewSchemaCacheValue(dorisTable, schemaId);
+        }
         if (useSessionCatalog(dorisTable)) {
             return buildTableSchemaCacheValue(dorisTable, schemaId, loadIcebergTableWithSession(dorisTable));
         }
@@ -2748,6 +2760,9 @@ public class IcebergUtils {
     }
 
     public static List<Column> getIcebergSchema(ExternalTable dorisTable, Optional<MvccSnapshot> snapshot) {
+        if (dorisTable instanceof IcebergExternalTable && dorisTable.isView()) {
+            return getSchemaCacheValue(dorisTable, NEWEST_SCHEMA_ID).getSchema();
+        }
         if (useSessionCatalog(dorisTable) && dorisTable.isView()) {
             return loadViewSchemaCacheValue(dorisTable, NEWEST_SCHEMA_ID).get().getSchema();
         }

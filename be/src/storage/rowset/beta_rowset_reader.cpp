@@ -206,6 +206,7 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     }
     _read_options.use_page_cache = _read_context->use_page_cache;
     _read_options.tablet_schema = _read_context->tablet_schema;
+    _read_options.num_block_columns = _read_context->return_columns->size();
     _read_options.enable_unique_key_merge_on_write =
             _read_context->enable_unique_key_merge_on_write;
     _read_options.record_rowids = _read_context->record_rowids;
@@ -338,7 +339,12 @@ Status BetaRowsetReader::_init_iterator() {
                 }
             }
         }
-        _iterator = new_merge_iterator(std::move(iterators), sequence_loc, _read_context->is_unique,
+        // Only a merge by the whole key may drop the older versions of a key. A storage TopN merges
+        // by its ORDER BY key prefix, on which rows of different keys compare equal, and it only
+        // reads merge-on-write tables, whose delete bitmap already filters the older versions.
+        const bool drop_older_versions =
+                _read_context->is_unique && _read_context->read_orderby_key_columns == nullptr;
+        _iterator = new_merge_iterator(std::move(iterators), sequence_loc, drop_older_versions,
                                        _read_context->read_orderby_key_reverse,
                                        _read_context->merged_rows, _output_schema);
     } else {

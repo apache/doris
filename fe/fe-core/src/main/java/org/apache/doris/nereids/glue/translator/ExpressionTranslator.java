@@ -109,6 +109,7 @@ import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdtf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdaf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdtf;
+import org.apache.doris.nereids.trees.expressions.functions.window.Ntile;
 import org.apache.doris.nereids.trees.expressions.functions.window.WindowFunction;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -234,7 +235,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
             return null;
         }
         OlapTable olapTbl = (OlapTable) slotRef.getDesc().getParent().getTable();
-        return olapTbl.getInvertedIndex(column, slotRef.getDesc().getSubColLables());
+        return olapTbl.getInvertedIndexByStoragePath(column, slotRef.getDesc().getSubColLables(), null);
     }
 
     @Override
@@ -245,7 +246,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
     @Override
     public Expr visitMatch(Match match, PlanTranslatorContext context) {
         // Get the first slot from match's left expr
-        SlotReference slot = match.getInputSlots().stream()
+        SlotReference slot = match.left().getInputSlots().stream()
                         .findFirst()
                         .filter(SlotReference.class::isInstance)
                         .map(SlotReference.class::cast)
@@ -265,7 +266,14 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         }
         Column column = slot.getOriginalColumn().orElse(null);
         OlapTable olapTbl = getOlapTableDirectly(slot);
-        if (column != null && olapTbl != null) {
+        if (Match.isVariantRootSlot(match.left())) {
+            invertedIndex = column != null && olapTbl != null
+                    ? olapTbl.getVariantValuesIndex(column, analyzer) : null;
+            if (invertedIndex == null) {
+                throw new AnalysisException("VARIANT root MATCH requires a values index matching its analyzer"
+                        + (analyzer == null ? "" : " '" + analyzer + "'"));
+            }
+        } else if (column != null && olapTbl != null) {
             invertedIndex = olapTbl.getInvertedIndex(column, slot.getSubPath(), analyzer);
             if (analyzer != null && invertedIndex == null) {
                 throw new AnalysisException("No inverted index found for analyzer '" + analyzer
@@ -509,6 +517,14 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                 inList, false, allConstant);
         in.setNullableFromNereids(inPredicate.nullable());
         return in;
+    }
+
+    @Override
+    public Expr visitNtile(Ntile ntile, PlanTranslatorContext context) {
+        // The rewrite rules that fold the bucket and run checkLegalityAfterRewrite on window expressions can be
+        // disabled, so check again before the bucket reaches the backend, which uses it as a divisor.
+        ntile.checkLegalityAfterRewrite();
+        return visitWindowFunction(ntile, context);
     }
 
     @Override

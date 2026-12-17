@@ -17,12 +17,16 @@
 
 package org.apache.doris.common.util;
 
+import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.UserException;
 
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
@@ -72,6 +76,20 @@ public class S3UtilTest {
         Config.s3_client_http_scheme = "http";
         Assert.assertEquals("https://s3.us-east-1.amazonaws.com",
                 S3Util.buildEndpointUrl("https://s3.us-east-1.amazonaws.com"));
+    }
+
+    @Test
+    public void testEndpointProbeUsesConfiguredScheme() throws Exception {
+        Config.s3_client_http_scheme = "https";
+        SecurityChecker checker = Mockito.mock(SecurityChecker.class);
+        try (MockedStatic<SecurityChecker> security = Mockito.mockStatic(SecurityChecker.class)) {
+            security.when(SecurityChecker::getInstance).thenReturn(checker);
+            // Stop at the request boundary so the test never opens a network connection.
+            Mockito.doThrow(new SecurityException("stop probe")).when(checker).startSSRFChecking(Mockito.anyString());
+
+            Assert.assertThrows(UserException.class, () -> S3Util.validateAndTestEndpoint("s3.example.com"));
+            Mockito.verify(checker).startSSRFChecking("https://s3.example.com");
+        }
     }
 
     @Test

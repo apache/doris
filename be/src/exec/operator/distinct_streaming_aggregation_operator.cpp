@@ -205,12 +205,11 @@ Status DistinctStreamingAggLocalState::_distinct_pre_agg_with_serialized_key(
         DCHECK_EQ(out_block->columns(), key_size);
         if (_stop_emplace_flag && _distinct_row.empty()) {
             // If _stop_emplace_flag is true and _distinct_row is also empty, it means it is in streaming mode, outputting what is input
-            // swap the column directly, to solve Check failed: d.column->use_count() == 1 (2 vs. 1)
+            // Share the evaluated keys as immutable columns. A repeated input position may
+            // already have been replaced, but its column is retained by the earlier output key.
             for (int i = 0; i < key_size; ++i) {
                 auto output_column = out_block->get_by_position(i).column;
-                auto input_column = IColumn::mutate(
-                        std::move(in_block->get_by_position(result_idxs[i]).column));
-                out_block->replace_by_position(i, std::move(input_column));
+                out_block->replace_by_position(i, key_columns[i]->get_ptr());
                 in_block->replace_by_position(result_idxs[i], output_column);
             }
         } else {
@@ -243,11 +242,9 @@ Status DistinctStreamingAggLocalState::_distinct_pre_agg_with_serialized_key(
         ColumnsWithTypeAndName columns_with_schema;
         for (int i = 0; i < key_size; ++i) {
             if (_stop_emplace_flag) {
-                columns_with_schema.emplace_back(
-                        IColumn::mutate(
-                                std::move(in_block->get_by_position(result_idxs[i]).column)),
-                        _probe_expr_ctxs[i]->root()->data_type(),
-                        _probe_expr_ctxs[i]->root()->expr_name());
+                columns_with_schema.emplace_back(key_columns[i]->get_ptr(),
+                                                 _probe_expr_ctxs[i]->root()->data_type(),
+                                                 _probe_expr_ctxs[i]->root()->expr_name());
             } else {
                 auto distinct_column = key_columns[i]->clone_empty();
                 key_columns[i]->append_data_by_selector(distinct_column, _distinct_row);
@@ -370,7 +367,9 @@ Status DistinctStreamingAggOperatorX::push(RuntimeState* state, Block* in_block,
     RETURN_IF_ERROR(local_state._distinct_pre_agg_with_serialized_key(
             in_block, local_state._aggregated_block.get()));
     // Prevents exceeding the row limit when the aggregated block reaches or equals the threshold.
-    if (_limit != -1 &&
+    // With HAVING, apply LIMIT in pull() after filtering. For example, if HAVING rejects
+    // group 1 and keeps group 2, LIMIT 1 must not stop input after group 1.
+    if (_limit != -1 && local_state._conjuncts.empty() &&
         (local_state._num_rows_returned + local_state._aggregated_block->rows()) >= _limit) {
         auto limit_rows = _limit - local_state._num_rows_returned;
         local_state._aggregated_block->set_num_rows(limit_rows);
@@ -392,10 +391,13 @@ Status DistinctStreamingAggOperatorX::pull(RuntimeState* state, Block* block, bo
 
     local_state._make_nullable_output_key(block);
     if (!_is_streaming_preagg) {
-        // dispose the having clause, should not be execute in prestreaming agg
+        // Apply HAVING before LIMIT. Only groups that pass the filter count toward LIMIT.
         RETURN_IF_ERROR(local_state.filter_block(local_state._conjuncts, block, block->columns()));
+        local_state.reached_limit(block, &local_state._reach_limit);
+    } else {
+        // Keep the streaming preaggregation row count separate from the final-stage limit.
+        local_state.add_num_rows_returned(block->rows());
     }
-    local_state.add_num_rows_returned(block->rows());
     // If the limit is not reached, it is important to ensure that _aggregated_block is empty
     // because it may still contain data.
     // However, if the limit is reached, there is no need to output data even if some exists.

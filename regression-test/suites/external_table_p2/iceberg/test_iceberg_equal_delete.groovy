@@ -26,13 +26,15 @@ suite("test_iceberg_equal_delete", "p2,external,iceberg,external_remote,external
     String secret_key = context.config.otherConfigs.get("dlf_secret_key")
 
 
+    String bucket = getConfigOrDefault("aliYunBucket", getS3BucketName())
+    String endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
     sql """drop catalog if exists ${catalog};"""
     sql  """
         create catalog if not exists ${catalog} properties (
-            "warehouse" = "oss://selectdb-qa-datalake-test/iceberg_temp/warehouse",
+            "warehouse" = "oss://${bucket}/iceberg_temp/warehouse",
             "type" = "iceberg",
             "oss.secret_key" = "${secret_key}",
-            "oss.endpoint" = "oss-cn-beijing-internal.aliyuncs.com",
+            "oss.endpoint" = "${endpoint}",
             "oss.access_key" = "${access_key}",
             "iceberg.catalog.type" = "hadoop"
             ); 

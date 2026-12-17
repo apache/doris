@@ -578,7 +578,11 @@ protected:
     Status _open_local_filter_exprs(const FileScanRequest& file_request);
     Status _init_reader_condition_cache(const FileScanRequest& file_request);
     void _finalize_reader_condition_cache();
-    bool _should_enable_condition_cache(const FileScanRequest& file_request) const;
+    // Return the file-local predicate digest only when its row bitmap is cacheable. Table formats
+    // must reject unstable physical bindings (such as Iceberg positional ID fallback), even when
+    // the scanner and localized expression digests stay unchanged.
+    virtual std::optional<uint64_t> _condition_cache_localized_digest(
+            const FileScanRequest& file_request) const;
 
     Status _evaluate_constant_filters(bool* can_filter_all) {
         DORIS_CHECK(can_filter_all != nullptr);

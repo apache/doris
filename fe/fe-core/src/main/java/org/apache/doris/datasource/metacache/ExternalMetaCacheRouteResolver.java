@@ -83,6 +83,7 @@ public class ExternalMetaCacheRouteResolver {
         if (catalog instanceof HMSExternalCatalog) {
             resolved.add(registry.resolve(ENGINE_HIVE));
             resolved.add(registry.resolve(ENGINE_HUDI));
+            resolved.add(registry.resolve(ENGINE_PAIMON));
             resolved.add(registry.resolve(ENGINE_ICEBERG));
             return;
         }

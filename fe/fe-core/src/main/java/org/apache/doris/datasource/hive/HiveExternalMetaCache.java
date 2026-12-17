@@ -84,6 +84,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -579,6 +580,37 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         return partitionValuesEntry.get(key.nameMapping.getCtlId()).get(key);
     }
 
+    /** Cheap scheduling hint only: do not list directories or initialize a cache on a miss. */
+    public long getCachedFileCount(List<HivePartition> partitions) {
+        if (partitions.isEmpty()) {
+            return 0;
+        }
+        HivePartition first = partitions.get(0);
+        long catalogId = first.getNameMapping().getCtlId();
+        MetaCacheEntry<FileCacheKey, FileCacheValue> entry = fileEntryIfInitialized(catalogId);
+        if (entry == null) {
+            return -1;
+        }
+        long fileId = Util.genIdByName(first.getNameMapping().getLocalDbName(),
+                first.getNameMapping().getLocalTblName());
+        long count = 0;
+        for (HivePartition partition : partitions) {
+            FileCacheKey key = partition.isDummyPartition()
+                    ? FileCacheKey.createDummyCacheKey(catalogId, fileId,
+                            partition.getPath(), partition.getInputFormat())
+                    : new FileCacheKey(catalogId, fileId, partition.getPath(),
+                            partition.getInputFormat(), partition.getPartitionValues());
+            FileCacheValue value = entry.peekIfPresent(key);
+            if (value == null) {
+                return -1;
+            }
+            if (value.getFiles() != null) {
+                count += value.getFiles().size();
+            }
+        }
+        return count;
+    }
+
     public List<FileCacheValue> getFilesByPartitions(List<HivePartition> partitions,
             boolean withCache,
             boolean concurrent,
@@ -647,11 +679,36 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
         return getAllPartitions(dorisTable, partitionValuesList, false);
     }
 
+    /** Cache-only scan probe. A miss must not perform remote I/O on the split producer. */
+    public Optional<List<HivePartition>> getCachedPartitions(NameMapping nameMapping,
+            List<List<String>> partitionValuesList) {
+        MetaCacheEntry<PartitionCacheKey, HivePartition> entry = partitionEntry.get(nameMapping.getCtlId());
+        List<HivePartition> partitions = new ArrayList<>(partitionValuesList.size());
+        for (List<String> values : partitionValuesList) {
+            HivePartition partition = entry.getIfPresent(new PartitionCacheKey(nameMapping, values));
+            if (partition == null) {
+                return Optional.empty();
+            }
+            partitions.add(partition);
+        }
+        return Optional.of(partitions);
+    }
+
+    /** Load one bounded scan batch, allowing partitions dropped after pruning to be absent. */
+    public List<HivePartition> getExistingPartitionsWithCache(NameMapping nameMapping,
+            List<List<String>> partitionValuesList) {
+        return getAllPartitions(nameMapping, partitionValuesList, true, true);
+    }
+
     private List<HivePartition> getAllPartitions(ExternalTable dorisTable,
             List<List<String>> partitionValuesList,
             boolean withCache) {
+        return getAllPartitions(dorisTable.getOrBuildNameMapping(), partitionValuesList, withCache, false);
+    }
+
+    private List<HivePartition> getAllPartitions(NameMapping nameMapping,
+            List<List<String>> partitionValuesList, boolean withCache, boolean ignoreMissing) {
         long start = System.currentTimeMillis();
-        NameMapping nameMapping = dorisTable.getOrBuildNameMapping();
         long catalogId = nameMapping.getCtlId();
         List<PartitionCacheKey> keys = partitionValuesList.stream()
                 .map(p -> new PartitionCacheKey(nameMapping, p))
@@ -682,7 +739,11 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
                 HivePartition partition = resolved.get(key);
                 // A key the bulk load did not return (partition dropped remotely) falls back to the
                 // per-key loader, preserving the original single-load not-found error for that partition.
-                partitions.add(partition != null ? partition : partitionEntry.get(key));
+                if (partition != null) {
+                    partitions.add(partition);
+                } else if (!ignoreMissing) {
+                    partitions.add(partitionEntry.get(key));
+                }
             }
         } else {
             partitions = new ArrayList<>(loadPartitions(keys).values());
@@ -836,7 +897,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
             mergedPartNames.addAll(newPartNames);
             if (!mergedPartNames.isEmpty()) {
                 addPartitionsCache(table.getOrBuildNameMapping(), mergedPartNames,
-                        table.getPartitionColumnTypes(java.util.Optional.empty()));
+                        table.getPartitionColumnTypes(Optional.empty()));
             }
 
             LOG.info("Refreshed cache for table {}: {} modified partitions, {} new partitions",
@@ -1350,8 +1411,8 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
             return first == null ? 0 : first.size();
         }
 
-        public java.util.Optional<SortedPartitionRanges<String>> getSortedPartitionRanges() {
-            return java.util.Optional.ofNullable(sortedPartitionRanges);
+        public Optional<SortedPartitionRanges<String>> getSortedPartitionRanges() {
+            return Optional.ofNullable(sortedPartitionRanges);
         }
 
         private SortedPartitionRanges<String> buildSortedPartitionRanges() {

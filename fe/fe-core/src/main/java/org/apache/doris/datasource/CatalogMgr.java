@@ -43,6 +43,7 @@ import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalDatabase;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
+import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -191,6 +192,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             Env.getCurrentEnv().getExtMetaCacheMgr().removeCatalog(removedCatalog.catalogId);
         }
         Env.getCurrentEnv().getQueryStats().clear(removedCatalog.catalogId);
+        Env.getCurrentEnv().onCatalogChanged(removedCatalog.catalogName);
         LOG.info("Removed catalog with id {}, name {}", removedCatalog.catalogId, removedCatalog.catalogName);
     }
 
@@ -441,40 +443,73 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      * Modify the catalog property and write the meta log.
      */
     public void alterCatalogProps(String catalogName, Map<String, String> newProperties) throws UserException {
-        writeLock();
-        try {
-            CatalogIf catalog = nameToCatalog.get(catalogName);
-            if (catalog == null) {
-                throw new DdlException("No catalog found with name: " + catalogName);
+        while (true) {
+            CatalogIf catalog;
+            Map<String, String> oldProperties;
+            readLock();
+            try {
+                catalog = nameToCatalog.get(catalogName);
+                if (catalog == null) {
+                    throw new DdlException("No catalog found with name: " + catalogName);
+                }
+                oldProperties = Maps.newHashMap(catalog.getProperties());
+                if (newProperties.containsKey("type") && !catalog.getType()
+                        .equalsIgnoreCase(newProperties.get("type"))) {
+                    throw new DdlException("Can't modify the type of catalog property with name: " + catalogName);
+                }
+            } finally {
+                readUnlock();
             }
-            Map<String, String> oldProperties = catalog.getProperties();
-            if (newProperties.containsKey("type") && !catalog.getType()
-                    .equalsIgnoreCase(newProperties.get("type"))) {
-                throw new DdlException("Can't modify the type of catalog property with name: " + catalogName);
+            Map<String, String> preparedProperties = newProperties;
+            if (catalog instanceof JdbcExternalCatalog) {
+                preparedProperties = JdbcExternalCatalog.prepareAlterUrlProperties(oldProperties, newProperties);
             }
-            CatalogLog log = new CatalogLog();
-            log.setCatalogId(catalog.getId());
-            Map<String, String> loggedProperties = Maps.newHashMap(newProperties);
-            if (catalog instanceof ExternalCatalog
-                    && loggedProperties.containsKey(CatalogProperty.ENABLE_MAPPING_VARBINARY)) {
-                // Older FEs replay this map verbatim, so normalize the durable record, not just
-                // the live CatalogProperty. Do not mutate the caller's possibly immutable map.
-                loggedProperties.put(CatalogProperty.ENABLE_MAPPING_VARBINARY, "true");
+            if (catalog instanceof ExternalCatalog) {
+                // Checks that may block on the network (the SSRF endpoint probe) must not hold the global catalog
+                // write lock: run them on the snapshot, and apply below only if no other DDL changed it meanwhile.
+                ((ExternalCatalog) catalog).validatePropertiesBeforeUpdateUnlocked(oldProperties, preparedProperties);
             }
-            if (catalog instanceof ExternalCatalog
-                    && loggedProperties.containsKey(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ)) {
-                // Replicate the effective type policy so older followers infer the same schema.
-                loggedProperties.put(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ, "true");
+            writeLock();
+            try {
+                if (nameToCatalog.get(catalogName) != catalog
+                        || !oldProperties.equals(catalog.getProperties())) {
+                    // The catalog was replaced or altered after the snapshot: check the current one again.
+                    continue;
+                }
+                alterCatalogPropsLocked(catalog, preparedProperties, oldProperties);
+                return;
+            } finally {
+                writeUnlock();
             }
-            log.setNewProps(loggedProperties);
-            replayAlterCatalogProps(log, oldProperties, false);
-            if (!(catalog instanceof ExternalCatalog)) {
-                // External catalogs journal the committed change from the fenced helper once publication
-                // has happened; non-external catalogs only reach this point on success.
-                Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
-            }
-        } finally {
-            writeUnlock();
+        }
+    }
+
+    /**
+     * Journals and applies one ALTER CATALOG ... SET PROPERTIES. The caller holds the write lock and has already
+     * run {@link ExternalCatalog#validatePropertiesBeforeUpdateUnlocked} on these same old properties.
+     */
+    private void alterCatalogPropsLocked(CatalogIf catalog, Map<String, String> newProperties,
+            Map<String, String> oldProperties) throws DdlException {
+        CatalogLog log = new CatalogLog();
+        log.setCatalogId(catalog.getId());
+        Map<String, String> loggedProperties = Maps.newHashMap(newProperties);
+        if (catalog instanceof ExternalCatalog
+                && loggedProperties.containsKey(CatalogProperty.ENABLE_MAPPING_VARBINARY)) {
+            // Older FEs replay this map verbatim, so normalize the durable record, not just
+            // the live CatalogProperty. Do not mutate the caller's possibly immutable map.
+            loggedProperties.put(CatalogProperty.ENABLE_MAPPING_VARBINARY, "true");
+        }
+        if (catalog instanceof ExternalCatalog
+                && loggedProperties.containsKey(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ)) {
+            // Replicate the effective type policy so older followers infer the same schema.
+            loggedProperties.put(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ, "true");
+        }
+        log.setNewProps(loggedProperties);
+        replayAlterCatalogProps(log, oldProperties, false);
+        if (!(catalog instanceof ExternalCatalog)) {
+            // External catalogs journal the committed change from the fenced helper once publication
+            // has happened; non-external catalogs only reach this point on success.
+            Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
         }
     }
 
@@ -669,11 +704,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                     if (PrintableMap.HIDDEN_KEY.contains(key)) {
                         return;
                     }
-                    if (PrintableMap.SENSITIVE_KEY.contains(key)) {
-                        sortedMap.put(key, PrintableMap.PASSWORD_MASK);
-                    } else {
-                        sortedMap.put(key, value);
-                    }
+                    sortedMap.put(key, PrintableMap.redactProperty(key, value));
                 }
         );
         return sortedMap;
@@ -1141,15 +1172,18 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         }
 
         HMSExternalTable hmsTable = (HMSExternalTable) table;
-        List<Type> partitionColumnTypes;
-        try {
-            partitionColumnTypes = hmsTable.getPartitionColumnTypes(MvccUtil.getSnapshotFromContext(hmsTable));
-        } catch (NotSupportedException e) {
-            LOG.warn("Ignore not supported hms table, message: {} ", e.getMessage());
-            return;
+        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+        if (!cacheMgr.invalidatePaimonOnHmsPartitionEvent(hmsTable)) {
+            List<Type> partitionColumnTypes;
+            try {
+                partitionColumnTypes = hmsTable.getPartitionColumnTypes(MvccUtil.getSnapshotFromContext(hmsTable));
+            } catch (NotSupportedException e) {
+                LOG.warn("Ignore not supported hms table, message: {} ", e.getMessage());
+                return;
+            }
+            HiveExternalMetaCache cache = cacheMgr.hive(catalog.getId());
+            cache.addPartitionsCache(hmsTable.getOrBuildNameMapping(), partitionNames, partitionColumnTypes);
         }
-        HiveExternalMetaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().hive(catalog.getId());
-        cache.addPartitionsCache(hmsTable.getOrBuildNameMapping(), partitionNames, partitionColumnTypes);
         hmsTable.setUpdateTime(updateTime);
     }
 
@@ -1203,8 +1237,10 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         }
 
         HMSExternalTable hmsTable = (HMSExternalTable) table;
-        Env.getCurrentEnv().getExtMetaCacheMgr().hive(catalog.getId())
-                .dropPartitionsCache(hmsTable, partitionNames, true);
+        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+        if (!cacheMgr.invalidatePaimonOnHmsPartitionEvent(hmsTable)) {
+            cacheMgr.hive(catalog.getId()).dropPartitionsCache(hmsTable, partitionNames, true);
+        }
         hmsTable.setUpdateTime(updateTime);
     }
 

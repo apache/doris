@@ -18,12 +18,16 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.IPv4Literal;
+import org.apache.doris.analysis.IPv6Literal;
 import org.apache.doris.analysis.InPredicate;
+import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.common.AnalysisException;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -37,6 +41,58 @@ import java.util.Map;
 import java.util.Set;
 
 public class HashDistributionPrunerTest {
+
+    @Test
+    public void testIpEqualityAndInPredicates() throws AnalysisException {
+        // CRC32 values from BE's binary tablet routing, not from PartitionKey.getHashValue().
+        assertIpPruning(PrimitiveType.IPV4,
+                Lists.newArrayList(new IPv4Literal("198.51.100.169"), new IPv4Literal("128.0.0.1")),
+                Lists.newArrayList(3633703130L, 1950366553L));
+        assertIpPruning(PrimitiveType.IPV6,
+                Lists.newArrayList(new IPv6Literal("::"), new IPv6Literal("2001:db8::1"),
+                        new IPv6Literal("::ffff:192.0.2.1")),
+                Lists.newArrayList(3971697493L, 2964864619L, 3683663142L));
+    }
+
+    private static void assertIpPruning(PrimitiveType type, List<LiteralExpr> literals, List<Long> hashes) {
+        for (int buckets : new int[] {1, 2, 3, 8}) {
+            List<Long> tabletIds = Lists.newArrayList();
+            for (int i = 0; i < buckets; i++) {
+                tabletIds.add(1000L + i);
+            }
+            PartitionColumnFilter filter = new PartitionColumnFilter();
+            Map<String, PartitionColumnFilter> filters = new CaseInsensitiveMap();
+            filters.put("ip", filter);
+            HashDistributionPruner pruner = new HashDistributionPruner(null, tabletIds,
+                    Lists.newArrayList(new Column("ip", type, false)), filters, buckets, true);
+            Set<Long> expectedInTablets = Sets.newHashSet();
+            for (int i = 0; i < literals.size(); i++) {
+                filter.setLowerBound(literals.get(i), true);
+                filter.setUpperBound(literals.get(i), true);
+                long expectedTablet = 1000 + hashes.get(i) % buckets;
+                Assert.assertEquals(Lists.newArrayList(expectedTablet), pruner.prune());
+                expectedInTablets.add(expectedTablet);
+                filter = new PartitionColumnFilter();
+                filters.put("ip", filter);
+            }
+            filter.setInPredicate(new InPredicate(new SlotRef(null, "ip"),
+                    Lists.newArrayList(literals), false));
+            Assert.assertEquals(expectedInTablets, Sets.newHashSet(pruner.prune()));
+        }
+    }
+
+    @Test
+    public void testCompositeIpDistributionHash() throws AnalysisException {
+        PartitionKey key = new PartitionKey();
+        key.pushColumn(new IPv4Literal("198.51.100.169"), PrimitiveType.IPV4);
+        key.pushColumn(new IPv6Literal("2001:db8::1"), PrimitiveType.IPV6);
+        Assert.assertEquals(2166269152L, key.getHashValue());
+
+        PartitionKey reversed = new PartitionKey();
+        reversed.pushColumn(new IPv6Literal("2001:db8::1"), PrimitiveType.IPV6);
+        reversed.pushColumn(new IPv4Literal("198.51.100.169"), PrimitiveType.IPV4);
+        Assert.assertEquals(4248487806L, reversed.getHashValue());
+    }
 
     @Test
     public void testEqualityWithInPredicate() {

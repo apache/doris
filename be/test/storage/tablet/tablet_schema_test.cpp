@@ -20,9 +20,13 @@
 #include <gen_cpp/Descriptors_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/olap_file.pb.h>
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/dynamic_message.h>
 #include <gtest/gtest.h>
 
 #include <set>
+#include <tuple>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "core/data_type/data_type_variant_v2.h"
@@ -56,6 +60,7 @@ TEST_F(TabletSchemaTest, test_tablet_column_init_from_pb) {
     column_pb.set_variant_max_subcolumns_count(100);
     column_pb.set_pattern_type(PatternTypePB::MATCH_NAME_GLOB);
     column_pb.set_variant_enable_typed_paths_to_sparse(true);
+    column_pb.set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
 
     TabletColumn tablet_column;
     tablet_column.init_from_pb(column_pb);
@@ -74,6 +79,30 @@ TEST_F(TabletSchemaTest, test_tablet_column_init_from_pb) {
     EXPECT_EQ(100, tablet_column.variant_max_subcolumns_count());
     EXPECT_EQ(PatternTypePB::MATCH_NAME_GLOB, tablet_column.pattern_type());
     EXPECT_TRUE(tablet_column.variant_enable_typed_paths_to_sparse());
+    EXPECT_EQ(VariantSerializeTypePB::VARIANT_SERIALIZE_V2, tablet_column.variant_serialize_type());
+}
+
+TEST_F(TabletSchemaTest, test_tablet_column_variant_serialize_type_defaults_to_v1) {
+    // A ColumnPB persisted before the field existed carries no serialize type.
+    ColumnPB column_pb;
+    column_pb.set_unique_id(1002);
+    column_pb.set_name("v");
+    column_pb.set_type("VARIANT");
+    column_pb.set_variant_max_subcolumns_count(0);
+    TabletColumn from_pb;
+    from_pb.init_from_pb(column_pb);
+    EXPECT_EQ(VariantSerializeTypePB::VARIANT_SERIALIZE_V1, from_pb.variant_serialize_type());
+
+    // A TColumn from an FE that does not set the field leaves the thrift default, V1.
+    TColumn tcolumn;
+    tcolumn.__set_column_name("v");
+    TColumnType column_type;
+    column_type.__set_type(TPrimitiveType::VARIANT);
+    column_type.__set_variant_max_subcolumns_count(0);
+    tcolumn.__set_column_type(column_type);
+    TabletColumn from_thrift;
+    from_thrift.init_from_thrift(tcolumn);
+    EXPECT_EQ(VariantSerializeTypePB::VARIANT_SERIALIZE_V1, from_thrift.variant_serialize_type());
 }
 
 TEST_F(TabletSchemaTest, test_tablet_column_type_does_not_depend_on_frac) {
@@ -110,6 +139,7 @@ TEST_F(TabletSchemaTest, test_tablet_column_init_from_thrift) {
     tcolumn.__set_visible(false);
     tcolumn.__set_default_value("default_test");
     tcolumn.__set_variant_enable_typed_paths_to_sparse(false);
+    tcolumn.__set_variant_serialize_type(TVariantSerializeType::V2);
     tcolumn.__set_pattern_type(TPatternType::MATCH_NAME_GLOB);
 
     TabletColumn tablet_column;
@@ -126,6 +156,7 @@ TEST_F(TabletSchemaTest, test_tablet_column_init_from_thrift) {
     EXPECT_TRUE(tablet_column.has_default_value());
     EXPECT_EQ("default_test", tablet_column.default_value());
     EXPECT_FALSE(tablet_column.variant_enable_typed_paths_to_sparse());
+    EXPECT_EQ(VariantSerializeTypePB::VARIANT_SERIALIZE_V2, tablet_column.variant_serialize_type());
 }
 
 TEST_F(TabletSchemaTest, test_tablet_index_init_from_pb) {
@@ -343,9 +374,11 @@ TEST_F(TabletSchemaTest, test_tablet_column_protobuf_roundtrip) {
     original.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
     original.set_is_nullable(true);
     original.set_variant_max_subcolumns_count(500);
+    original.set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
 
     ColumnPB column_pb;
     original.to_schema_pb(&column_pb);
+    EXPECT_EQ(VariantSerializeTypePB::VARIANT_SERIALIZE_V2, column_pb.variant_serialize_type());
 
     TabletColumn deserialized;
     deserialized.init_from_pb(column_pb);
@@ -358,6 +391,7 @@ TEST_F(TabletSchemaTest, test_tablet_column_protobuf_roundtrip) {
     EXPECT_EQ(original.pattern_type(), deserialized.pattern_type());
     EXPECT_EQ(original.variant_enable_typed_paths_to_sparse(),
               deserialized.variant_enable_typed_paths_to_sparse());
+    EXPECT_EQ(original.variant_serialize_type(), deserialized.variant_serialize_type());
 }
 
 // remove_index() rebuilds the (index_type, col_uid, suffix) -> position lookup
@@ -894,7 +928,7 @@ TEST_F(TabletSchemaTest, test_tablet_schema_need_record_variant_extended_schema)
     EXPECT_FALSE(schema_multiple_variants.need_record_variant_extended_schema());
 }
 
-TEST_F(TabletSchemaTest, test_tablet_schema_get_index) {
+TEST_F(TabletSchemaTest, test_tablet_schema_index_lookups) {
     TabletSchema schema;
 
     TabletColumn col1;
@@ -909,13 +943,23 @@ TEST_F(TabletSchemaTest, test_tablet_schema_get_index) {
     col2.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
     schema.append_column(col2);
 
-    TabletIndex inverted_index;
-    TabletIndexPB inverted_index_pb;
-    inverted_index_pb.set_index_id(5001);
-    inverted_index_pb.set_index_name("inverted_idx");
-    inverted_index_pb.set_index_type(IndexType::INVERTED);
-    inverted_index_pb.add_col_unique_id(14001);
-    inverted_index.init_from_pb(inverted_index_pb);
+    TabletIndex inverted_index_1;
+    TabletIndexPB inverted_index_pb_1;
+    inverted_index_pb_1.set_index_id(5001);
+    inverted_index_pb_1.set_index_name("inverted_idx_1");
+    inverted_index_pb_1.set_index_type(IndexType::INVERTED);
+    inverted_index_pb_1.add_col_unique_id(14001);
+    (*inverted_index_pb_1.mutable_properties())["analyzer"] = "icu";
+    inverted_index_1.init_from_pb(inverted_index_pb_1);
+
+    TabletIndex inverted_index_2;
+    TabletIndexPB inverted_index_pb_2;
+    inverted_index_pb_2.set_index_id(5002);
+    inverted_index_pb_2.set_index_name("inverted_idx_2");
+    inverted_index_pb_2.set_index_type(IndexType::INVERTED);
+    inverted_index_pb_2.add_col_unique_id(14001);
+    (*inverted_index_pb_2.mutable_properties())["analyzer"] = "bigram";
+    inverted_index_2.init_from_pb(inverted_index_pb_2);
 
     TabletIndex ann_index;
     TabletIndexPB ann_index_pb;
@@ -933,41 +977,29 @@ TEST_F(TabletSchemaTest, test_tablet_schema_get_index) {
     ngram_bf_index_pb.add_col_unique_id(14002);
     ngram_bf_index.init_from_pb(ngram_bf_index_pb);
 
-    schema.append_index(std::move(inverted_index));
+    schema.append_index(std::move(inverted_index_1));
+    schema.append_index(std::move(inverted_index_2));
     schema.append_index(std::move(ann_index));
     schema.append_index(std::move(ngram_bf_index));
 
-    const TabletIndex* found_inverted = schema.get_index(14001, IndexType::INVERTED, "");
-    EXPECT_NE(nullptr, found_inverted);
-    EXPECT_EQ("inverted_idx", found_inverted->index_name());
-    EXPECT_EQ(5001, found_inverted->index_id());
-    const TabletIndex* found_ann = schema.get_index(14002, IndexType::ANN, "");
-    EXPECT_NE(nullptr, found_ann);
+    auto found_inverted = schema.inverted_indexs(14001, "");
+    ASSERT_EQ(2, found_inverted.size());
+    EXPECT_EQ("inverted_idx_1", found_inverted[0]->index_name());
+    EXPECT_EQ(5001, found_inverted[0]->index_id());
+    EXPECT_EQ("inverted_idx_2", found_inverted[1]->index_name());
+    EXPECT_EQ(5002, found_inverted[1]->index_id());
+    EXPECT_TRUE(schema.inverted_indexs(99999, "").empty());
+    EXPECT_TRUE(schema.inverted_indexs(14001, "test_suffix").empty());
+
+    const TabletIndex* found_ann = schema.ann_index(14002, "");
+    ASSERT_NE(nullptr, found_ann);
     EXPECT_EQ("ann_idx", found_ann->index_name());
     EXPECT_EQ(5003, found_ann->index_id());
-    const TabletIndex* found_ngram_bf = schema.get_index(14002, IndexType::NGRAM_BF, "");
-    EXPECT_NE(nullptr, found_ngram_bf);
+
+    const TabletIndex* found_ngram_bf = schema.get_ngram_bf_index(14002);
+    ASSERT_NE(nullptr, found_ngram_bf);
     EXPECT_EQ("ngram_bf_idx", found_ngram_bf->index_name());
     EXPECT_EQ(5004, found_ngram_bf->index_id());
-    const TabletIndex* not_found = schema.get_index(99999, IndexType::INVERTED, "");
-    EXPECT_EQ(nullptr, not_found);
-    const TabletIndex* empty_suffix = schema.get_index(14001, IndexType::INVERTED, "");
-    EXPECT_NE(nullptr, empty_suffix);
-    EXPECT_EQ("inverted_idx", empty_suffix->index_name());
-    const TabletIndex* with_suffix = schema.get_index(14001, IndexType::INVERTED, "test_suffix");
-    EXPECT_EQ(nullptr, with_suffix);
-
-    EXPECT_TRUE(found_inverted->is_inverted_index());
-    EXPECT_EQ(IndexType::INVERTED, found_inverted->index_type());
-    EXPECT_EQ(IndexType::ANN, found_ann->index_type());
-    EXPECT_EQ(IndexType::NGRAM_BF, found_ngram_bf->index_type());
-
-    const auto& inverted_col_ids = found_inverted->col_unique_ids();
-    EXPECT_EQ(1, inverted_col_ids.size());
-    EXPECT_EQ(14001, inverted_col_ids[0]);
-    const auto& ann_col_ids = found_ann->col_unique_ids();
-    EXPECT_EQ(1, ann_col_ids.size());
-    EXPECT_EQ(14002, ann_col_ids[0]);
 }
 
 // Rolling-upgrade compat: a TabletSchemaPB persisted by an old BE has the three
@@ -1034,6 +1066,216 @@ TEST_F(TabletSchemaTest, to_schema_pb_v2_skips_legacy_flags) {
     EXPECT_FALSE(out.integer_type_default_use_plain_encoding());
     EXPECT_NE(BinaryPlainEncodingTypePB::BINARY_PLAIN_ENCODING_V2,
               out.binary_plain_encoding_default_impl());
+}
+
+TEST_F(TabletSchemaTest, EscapedVariantPropertyAndIndexSuffixRoundTrip) {
+    TabletColumn column;
+    column.set_unique_id(7);
+    column.set_name("v");
+    column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    TabletIndex index;
+    index.set_escaped_escaped_index_suffix_path("v.a%2Eb_x");
+    EXPECT_EQ(index.get_index_suffix(), "v%2Ea%2Eb%5Fx");
+    index.set_escaped_escaped_index_suffix_path("v.a%2Eb_x", true);
+    EXPECT_EQ(index.get_index_suffix(), "v%2Ea%252Eb%5Fx");
+    index.set_escaped_escaped_index_suffix_path("v.a.b_x", true);
+    EXPECT_EQ(index.get_index_suffix(), "v%2Ea%2Eb%5Fx");
+    TabletSchema schema;
+    TabletSchemaPB schema_pb;
+    schema_pb.set_variant_escape_dots_in_keys(true);
+    schema.init_from_pb(schema_pb);
+    schema.append_column(column);
+    for (auto kind : {IndexType::INVERTED, IndexType::ANN}) {
+        TabletIndexPB index_pb;
+        index_pb.set_index_id(kind == IndexType::INVERTED ? 70 : 71);
+        index_pb.set_index_type(kind);
+        index_pb.add_col_unique_id(7);
+        TabletIndex child_index;
+        child_index.init_from_pb(index_pb);
+        child_index.set_escaped_escaped_index_suffix_path("v.a%2Eb_x", true);
+        schema.append_index(std::move(child_index));
+    }
+    TabletColumn scalar;
+    scalar.set_name("v.a%2Eb_x");
+    scalar.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    scalar.set_parent_unique_id(7);
+    scalar.set_path_info(PathInData("v.a%2Eb_x"));
+    const auto indexes = schema.inverted_indexs(scalar);
+    ASSERT_EQ(indexes.size(), 1);
+    EXPECT_EQ(indexes[0]->index_id(), 70);
+    EXPECT_EQ(schema.inverted_indexs(7, "v.a%2Eb_x")[0], indexes[0]);
+    auto array = scalar;
+    array.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+    ASSERT_NE(schema.ann_index(array), nullptr);
+    EXPECT_EQ(schema.ann_index(array)->index_id(), 71);
+    EXPECT_EQ(schema.ann_index(7, "v.a%2Eb_x"), schema.ann_index(array));
+}
+
+TEST_F(TabletSchemaTest, MasterPersistedEncodingGoldenBytes) {
+    // Physical segment expectations remain in the writer/reader golden test. The table
+    // policy now lives in TabletSchemaPB 47 (f8 02 01), never in ColumnPB 36.
+    const auto golden = std::string("\xf8\x02\x01", 3);
+    TabletSchemaPB pb;
+    ASSERT_TRUE(pb.ParseFromString(golden));
+    TabletSchema schema;
+    schema.init_from_pb(pb);
+    EXPECT_TRUE(schema.variant_escape_dots_in_keys());
+    TabletSchemaPB restored;
+    schema.to_schema_pb(&restored);
+    auto projection = restored;
+    for (int i = 0; i < projection.GetDescriptor()->field_count(); ++i) {
+        const auto* field = projection.GetDescriptor()->field(i);
+        if (field->number() != 47) projection.GetReflection()->ClearField(&projection, field);
+    }
+    EXPECT_EQ(projection.SerializeAsString(), golden);
+    EXPECT_EQ(ColumnPB::descriptor()->FindFieldByNumber(36), nullptr);
+}
+
+TEST_F(TabletSchemaTest, EscapedSchemaPolicySurvivesCopies) {
+    TabletSchemaPB pb;
+    pb.set_keys_type(KeysType::DUP_KEYS);
+    auto* root = pb.add_column();
+    root->set_unique_id(7);
+    root->set_name("v");
+    root->set_type("VARIANT");
+    TabletSchema legacy;
+    legacy.init_from_pb(pb, false, true);
+    pb.set_variant_escape_dots_in_keys(true);
+    TabletSchema escaped;
+    escaped.init_from_pb(pb, false, true);
+    EXPECT_FALSE(legacy.variant_escape_dots_in_keys());
+    EXPECT_TRUE(escaped.variant_escape_dots_in_keys());
+    EXPECT_TRUE(escaped.column(0).variant_is_v2());
+    EXPECT_FALSE(legacy.column(0).variant_is_v2());
+    EXPECT_NE(&escaped.column(0), &legacy.column(0));
+    TabletSchema copied;
+    copied.copy_from(escaped);
+    copied.clear_columns();
+    TabletColumn added;
+    added.set_name("added");
+    added.set_unique_id(8);
+    added.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    copied.append_column(added);
+    EXPECT_TRUE(copied.variant_escape_dots_in_keys());
+    TabletSchemaPB persisted;
+    copied.to_schema_pb(&persisted);
+    TabletSchema reloaded;
+    reloaded.init_from_pb(persisted, false, true);
+    EXPECT_TRUE(reloaded.variant_escape_dots_in_keys());
+    EXPECT_TRUE(reloaded.column(0).variant_is_v2());
+}
+
+TEST_F(TabletSchemaTest, CurrentSchemaKeepsPersistedTablePolicy) {
+    TabletSchemaPB pb;
+    pb.set_keys_type(KeysType::DUP_KEYS);
+    pb.set_variant_escape_dots_in_keys(true);
+    auto* root = pb.add_column();
+    root->set_name("v");
+    root->set_unique_id(7);
+    root->set_type("VARIANT");
+    TabletSchema persisted;
+    persisted.init_from_pb(pb, false, true);
+    TabletColumn incoming(*root);
+    OlapTableIndexSchema index;
+    index.columns = {&incoming};
+    TabletSchema current;
+    current.build_current_tablet_schema(1, 2, &index, persisted);
+    EXPECT_TRUE(current.variant_escape_dots_in_keys());
+    EXPECT_TRUE(current.column(0).variant_is_v2());
+}
+
+// FE executes every statement on a VARIANT column of serialize type V2 as V2, so BE reads and writes such a
+// column, and its paths, as V2 too. Compaction of a NestedGroup streams it through ColumnVariant.
+TEST_F(TabletSchemaTest, SerializeTypeV2SelectsV2ExceptNestedGroup) {
+    TabletSchemaPB pb;
+    const auto add_root = [&](int32_t uid, const std::string& name,
+                              VariantSerializeTypePB serialize_type, bool nested_group) {
+        auto* column = pb.add_column();
+        column->set_name(name);
+        column->set_unique_id(uid);
+        column->set_type("VARIANT");
+        column->set_variant_serialize_type(serialize_type);
+        column->set_variant_enable_nested_group(nested_group);
+    };
+    add_root(1, "v2", VariantSerializeTypePB::VARIANT_SERIALIZE_V2, false);
+    add_root(2, "v1", VariantSerializeTypePB::VARIANT_SERIALIZE_V1, false);
+    add_root(3, "v2_nested_group", VariantSerializeTypePB::VARIANT_SERIALIZE_V2, true);
+    TabletSchema schema;
+    schema.init_from_pb(pb, false, true);
+
+    TabletColumn path;
+    path.set_name("v2.a");
+    path.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    path.set_parent_unique_id(1);
+    path.set_path_info(PathInData("v2.a"));
+    ASSERT_TRUE(path.is_extracted_column());
+    schema.append_column(path, TabletSchema::ColumnType::VARIANT);
+
+    const auto check = [](const TabletSchema& s) {
+        EXPECT_TRUE(s.column(0).variant_is_v2());
+        EXPECT_FALSE(s.column(1).variant_is_v2());
+        EXPECT_FALSE(s.column(2).variant_is_v2());
+        EXPECT_TRUE(s.column(3).variant_is_v2());
+    };
+    check(schema);
+    TabletSchema copied;
+    copied.copy_from(schema);
+    check(copied);
+    TabletSchemaPB reloaded_pb;
+    schema.to_schema_pb(&reloaded_pb);
+    TabletSchema reloaded;
+    reloaded.init_from_pb(reloaded_pb, false, true);
+    check(reloaded);
+}
+
+TEST_F(TabletSchemaTest, SniiValuesIndexSelectsV2WithLegacyKeys) {
+    TabletSchemaPB pb;
+    pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::SNII);
+    for (int32_t uid : {7, 8}) {
+        auto* column = pb.add_column();
+        column->set_name(uid == 7 ? "indexed" : "unindexed");
+        column->set_unique_id(uid);
+        column->set_type("VARIANT");
+    }
+    TabletSchema plain;
+    plain.init_from_pb(pb, false, true);
+
+    auto* values_index = pb.add_index();
+    values_index->set_index_id(70);
+    values_index->set_index_type(IndexType::INVERTED);
+    values_index->add_col_unique_id(7);
+    (*values_index->mutable_properties())["variant_index_scope"] = "values";
+
+    TabletSchema indexed;
+    indexed.init_from_pb(pb, false, true);
+    EXPECT_FALSE(indexed.variant_escape_dots_in_keys());
+    EXPECT_TRUE(indexed.column(0).variant_is_v2());
+    EXPECT_FALSE(indexed.column(1).variant_is_v2());
+    EXPECT_FALSE(plain.column(0).variant_is_v2());
+    EXPECT_EQ(&plain.column(1), &indexed.column(1));
+
+    TabletSchema copied;
+    copied.copy_from(indexed);
+    EXPECT_TRUE(copied.column(0).variant_is_v2());
+    auto rewrite = indexed.copy_without_variant_extracted_columns();
+    EXPECT_TRUE(rewrite->column(0).variant_is_v2());
+
+    TabletColumn indexed_column(pb.column(0));
+    TabletColumn other_column(pb.column(1));
+    TabletIndex incoming_index;
+    incoming_index.init_from_pb(*values_index);
+    OlapTableIndexSchema index_schema;
+    index_schema.columns = {&indexed_column, &other_column};
+    index_schema.indexes = {&incoming_index};
+    TabletSchema current;
+    current.build_current_tablet_schema(1, 2, &index_schema, plain);
+    EXPECT_TRUE(current.column(0).variant_is_v2());
+    EXPECT_FALSE(current.column(1).variant_is_v2());
+
+    pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V2);
+    TabletSchema old_format;
+    old_format.init_from_pb(pb, false, true);
+    EXPECT_FALSE(old_format.column(0).variant_is_v2());
 }
 
 } // namespace doris

@@ -320,9 +320,8 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
             if (rewrittenPlan == null) {
                 continue;
             }
-            Pair<Map<BaseTableInfo, Set<String>>, Map<BaseColInfo, Set<String>>> invalidPartitions;
-            if (PartitionCompensator.needUnionRewrite(materializationContext, cascadesContext.getStatementContext())
-                    && sessionVariable.isEnableMaterializedViewUnionRewrite()) {
+            // Validate partition coverage even when union compensation is disabled.
+            if (PartitionCompensator.needUnionRewrite(materializationContext, cascadesContext.getStatementContext())) {
                 MTMV mtmv = ((AsyncMaterializationContext) materializationContext).getMtmv();
                 Map<List<String>, Set<String>> queryUsedPartitions = PartitionCompensator.getQueryUsedPartitions(
                         cascadesContext.getStatementContext(), queryStructInfo.getRelationBitSet());
@@ -357,6 +356,7 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
                     }
                     return rewriteResults;
                 }
+                Pair<Map<BaseTableInfo, Set<String>>, Map<BaseColInfo, Set<String>>> invalidPartitions;
                 try {
                     invalidPartitions = calcInvalidPartitions(queryUsedPartitions, rewrittenPlan,
                             cascadesContext, (AsyncMaterializationContext) materializationContext);
@@ -377,6 +377,13 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
                 }
                 boolean needRemoveMvPartitions = !invalidPartitions.key().isEmpty();
                 boolean needBaseTableUnion = !invalidPartitions.value().isEmpty();
+                if (needBaseTableUnion && !sessionVariable.isEnableMaterializedViewUnionRewrite()) {
+                    materializationContext.recordFailReason(queryStructInfo,
+                            "Base table partition compensation is disabled",
+                            () -> String.format("base table partitions requiring compensation: %s",
+                                    invalidPartitions.value()));
+                    return rewriteResults;
+                }
                 if (needBaseTableUnion && !canUnionRewrite(queryPlan,
                         (AsyncMaterializationContext) materializationContext, cascadesContext)) {
                     materializationContext.recordFailReason(queryStructInfo,
@@ -856,11 +863,21 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
         }
         PredicateCompensation finalPredicateCompensation =
                 Predicates.compensatePredicates(queryStructInfo, viewStructInfo,
-                        viewToQuerySlotMapping, comparisonResult, cascadesContext);
+                        viewToQuerySlotMapping, comparisonResult, cascadesContext,
+                        aggregateOutputIsRecomputed(queryStructInfo, viewStructInfo));
         if (finalPredicateCompensation == null) {
             return SplitPredicate.INVALID_INSTANCE;
         }
         return finalPredicateCompensation.toSplitPredicate();
+    }
+
+    /**
+     * Whether the rewrite answers the query by aggregating the view rows again, instead of reading the
+     * aggregate values that the view stored. A predicate the view enforced over its own aggregate output
+     * says nothing about such a recomputed value, so compensation can not treat it as redundant.
+     */
+    protected boolean aggregateOutputIsRecomputed(StructInfo queryStructInfo, StructInfo viewStructInfo) {
+        return false;
     }
 
     /**

@@ -26,6 +26,7 @@
 #include <google/protobuf/extension_set.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <climits>
 #include <memory>
 #include <unordered_map>
@@ -38,6 +39,7 @@
 #include "common/status.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type_serde/data_type_serde.h"
+#include "exec/common/variant_util.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -54,6 +56,7 @@
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_fwd.h"
+#include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
@@ -61,6 +64,8 @@
 #include "util/lru_cache.h"
 #include "util/simd/bits.h"
 #include "util/thrift_util.h"
+#include "util/time.h"
+#include "util/timezone_utils.h"
 
 namespace doris {
 
@@ -129,12 +134,26 @@ static void extract_slot_ref(const VExprSPtr& expr, TupleDescriptor* tuple_desc,
 }
 
 Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExpr>& output_exprs,
-                      const TQueryOptions& query_options, const TabletSchema& schema,
+                      const TQueryOptions& query_options, const std::string& timezone,
+                      const std::string& lc_time_names, const TabletSchema& schema,
                       size_t block_size) {
     _runtime_state = RuntimeState::create_unique();
     _runtime_state->set_query_options(query_options);
+    // Expressions capture timezone and locale during open.
+    _runtime_state->set_timezone(timezone);
+    _runtime_state->set_lc_time_names(lc_time_names);
     RETURN_IF_ERROR(DescriptorTbl::create(_runtime_state->obj_pool(), t_desc_tbl, &_desc_tbl));
     _runtime_state->set_desc_tbl(_desc_tbl);
+    // Point queries decode full row-store values and do not interpret access paths.
+    // Keep old FE descriptors with access paths away from the row-store decoder.
+    for (const auto* slot : tuple_desc()->slots()) {
+        if (!slot->all_access_paths().empty() || !slot->predicate_access_paths().empty()) {
+            return Status::InternalError(
+                    "Short-circuit point query does not support column access paths, "
+                    "slot: {}. Please upgrade FE to use normal planning for these queries.",
+                    slot->col_name());
+        }
+    }
     _block_pool.resize(block_size);
     for (auto& i : _block_pool) {
         i = Block::create_unique(tuple_desc()->slots(), 2);
@@ -177,6 +196,17 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     }
     get_missing_and_include_cids(schema, output_slot_descs, _row_store_column_ids,
                                  _missing_col_uids, _include_col_uids);
+    // An empty include set means JSONB decodes every slot only for full-row storage.
+    // Otherwise, e.g. tuple [k, v, delete_sign] with row-store columns [v, z, w], k is
+    // read by neither storage path even though the two collections have the same size.
+    if (!has_full_row_store()) {
+        for (size_t i = 0; i < tuple_desc()->slots().size(); ++i) {
+            int uid = tuple_desc()->slots()[i]->col_unique_id();
+            if (!_include_col_uids.contains(uid) && !_missing_col_uids.contains(uid)) {
+                _unmaterialized_slot_indices.push_back(i);
+            }
+        }
+    }
 
     return Status::OK();
 }
@@ -287,6 +317,12 @@ void PointQueryExecutor::_init_remote_scan_cache_write_limiter() {
     }
 }
 
+bool Reusable::matches_timezone_and_locale(const std::string& timezone,
+                                           const std::string& lc_time_names) const {
+    return _runtime_state->timezone() == timezone &&
+           _runtime_state->lc_time_names() == lc_time_names;
+}
+
 Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
                                 PTabletKeyLookupResponse* response) {
     SCOPED_TIMER(&_profile_metrics.init_ns);
@@ -296,9 +332,17 @@ Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
             static_cast<__int128_t>(request->uuid().uuid_high()) << 64 | request->uuid().uuid_low();
     SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->point_query_executor_mem_tracker());
     auto cache_handle = LookupConnectionCache::instance()->get(uuid);
+    const auto& timezone = request->has_time_zone() && !request->time_zone().empty()
+                                   ? request->time_zone()
+                                   : TimezoneUtils::default_time_zone;
+    const auto& lc_time_names = request->lc_time_names();
     _binary_row_format = request->is_binary_row();
     _tablet = DORIS_TRY(ExecEnv::get_tablet(request->tablet_id()));
-    if (cache_handle != nullptr) {
+    // SET time_zone or lc_time_names can reuse the same prepared UUID, but expressions
+    // capture these settings at open (e.g. monthname changes from zh_CN to en_US).
+    // Rebuild on changes; existing requests retain their original contexts.
+    if (cache_handle != nullptr &&
+        cache_handle->matches_timezone_and_locale(timezone, lc_time_names)) {
         _reusable = cache_handle;
         _profile_metrics.hit_lookup_cache = true;
     } else {
@@ -342,16 +386,17 @@ Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
                     &t_query_options));
         }
         RETURN_IF_ERROR(reusable_ptr->init(t_desc_tbl, t_output_exprs.exprs, t_query_options,
-                                           *_tablet->tablet_schema(), 1));
+                                           timezone, lc_time_names, *_tablet->tablet_schema(), 1));
         if (uuid != 0) {
             LookupConnectionCache::instance()->add(uuid, reusable_ptr);
         }
     }
-    _init_remote_scan_cache_write_limiter();
-    // Set timezone from request for functions like from_unixtime()
-    if (request->has_time_zone() && !request->time_zone().empty()) {
-        _reusable->runtime_state()->set_timezone(request->time_zone());
+    // Also validate cached query contexts against this tablet's persisted storage policy.
+    for (const auto* slot : _reusable->tuple_desc()->slots()) {
+        RETURN_IF_ERROR(variant_util::check_variant_execution(*_tablet->tablet_schema(),
+                                                              slot->col_unique_id(), slot->type()));
     }
+    _init_remote_scan_cache_write_limiter();
     if (request->has_version() && request->version() >= 0) {
         _version = request->version();
     }
@@ -367,6 +412,11 @@ Status PointQueryExecutor::lookup_up() {
     RETURN_IF_ERROR(_lookup_row_key());
     RETURN_IF_ERROR(_lookup_row_data());
     RETURN_IF_ERROR(_output_data());
+    if (_tablet != nullptr) {
+        // Timestamp before the counter -- see olap_scanner.cpp.
+        _tablet->last_query_scan_time_ms.store(UnixMillis(), std::memory_order_relaxed);
+        _tablet->query_scan_count->increment(1);
+    }
     return Status::OK();
 }
 
@@ -479,9 +529,12 @@ Status PointQueryExecutor::_lookup_row_key() {
     io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
     io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());
+    // A cached partial row (e.g. only v) has no row location for reading k or the delete sign.
+    const bool use_row_cache =
+            !config::disable_storage_row_cache && _reusable->has_full_row_store();
     for (size_t i = 0; i < _row_read_ctxs.size(); ++i) {
         RowLocation location;
-        if (!config::disable_storage_row_cache) {
+        if (use_row_cache) {
             RowCache::CacheHandle cache_handle;
             auto hit_cache = RowCache::instance()->lookup(
                     {_tablet->tablet_id(), _row_read_ctxs[i]._primary_key}, &cache_handle);
@@ -534,7 +587,9 @@ Status PointQueryExecutor::_lookup_row_data() {
             std::string value;
             // fill block by row store
             if (_reusable->rs_column_uid() != -1) {
-                bool use_row_cache = !config::disable_storage_row_cache;
+                // Match the lookup guard: partial payloads cannot satisfy column-store reads.
+                const bool use_row_cache =
+                        !config::disable_storage_row_cache && _reusable->has_full_row_store();
                 io::IOContext io_ctx;
                 io_ctx.reader_type = ReaderType::READER_QUERY;
                 io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
@@ -553,8 +608,11 @@ Status PointQueryExecutor::_lookup_row_data() {
                 if (!_reusable->runtime_state()->enable_short_circuit_query_access_column_store()) {
                     std::string missing_columns;
                     for (int cid : _reusable->missing_col_uids()) {
-                        missing_columns +=
-                                _tablet->tablet_schema()->column_by_uid(cid).name() + ",";
+                        // Named from the query, not the tablet schema: a column a light schema
+                        // change just added is not in the tablet schema yet, and column_by_uid
+                        // throws on a uid it does not hold.
+                        const int pos = _reusable->get_col_uid_to_idx().at(cid);
+                        missing_columns += _reusable->tuple_desc()->slots()[pos]->col_name() + ",";
                     }
                     return Status::InternalError(
                             "Not support column store, set store_row_column=true or "
@@ -582,6 +640,7 @@ Status PointQueryExecutor::_lookup_row_data() {
                                            return seg->id() == row_loc.segment_id;
                                        });
                 const auto& segment = *it;
+                const auto tablet_schema = _tablet->tablet_schema();
                 for (int cid : _reusable->missing_col_uids()) {
                     int pos = _reusable->get_col_uid_to_idx().at(cid);
                     std::vector<segment_v2::rowid_t> row_ids {
@@ -589,44 +648,30 @@ Status PointQueryExecutor::_lookup_row_data() {
                     auto& column = result_columns[pos];
                     std::unique_ptr<ColumnIterator> iter;
                     SlotDescriptor* slot = _reusable->tuple_desc()->slots()[pos];
-                    if (slot->col_unique_id() >= 0 &&
-                        _tablet->tablet_schema()->field_index(slot->col_unique_id()) < 0) {
-                        // Light schema change can reach FE before a load updates the BE schema.
-                        // Use the same FE defaults as the row-store decoder for new columns.
-                        const auto& default_value = _reusable->get_col_default_values()[pos];
-                        if (default_value.empty()) {
-                            column->insert_default();
-                        } else {
-                            Slice input(default_value.data(), default_value.size());
-                            DataTypeSerDe::FormatOptions options;
-                            options.converted_from_string = true;
-                            RETURN_IF_ERROR(_reusable->get_data_type_serdes()[pos]
-                                                    ->deserialize_one_cell_from_json(*column, input,
-                                                                                     options));
-                        }
-                        continue;
+                    int32_t index = slot->col_unique_id() >= 0
+                                            ? tablet_schema->field_index(slot->col_unique_id())
+                                            : tablet_schema->field_index(slot->col_name());
+                    // A light schema change adds a column without writing anything, and
+                    // BaseTablet::_max_version_schema only moves forward on write, so until the
+                    // next load on this BE the tablet schema here does not have it. Describe it
+                    // from the slot and let the segment answer: its value where a segment written
+                    // elsewhere holds the column, its default where none does.
+                    TabletSchemaSPtr read_schema = tablet_schema;
+                    if (index < 0) {
+                        read_schema = std::make_shared<TabletSchema>();
+                        read_schema->append_column(Schema::tablet_column_from_slot(*slot));
                     }
                     StorageReadOptions storage_read_options;
                     storage_read_options.stats = &_read_stats;
                     storage_read_options.io_ctx = io_ctx;
-                    RETURN_IF_ERROR(segment->seek_and_read_by_rowid(*_tablet->tablet_schema(), slot,
-                                                                    row_ids, column,
-                                                                    storage_read_options, iter));
+                    RETURN_IF_ERROR(segment->seek_and_read_by_rowid(
+                            *read_schema, slot, row_ids, column, storage_read_options, iter));
                 }
             }
-        }
-        if (result_columns.size() > _reusable->include_col_uids().size()) {
-            // Padding rows for some columns that no need to output to mysql client
-            // eg. SELECT k1,v1,v2 FROM TABLE WHERE k1 = 1, k1 is not in output slots, tuple as bellow
-            // TupleDescriptor{id=1, tbl=table_with_column_group}
-            // SlotDescriptor{id=8, col=v1, colUniqueId=1 ...}
-            // SlotDescriptor{id=9, col=v2, colUniqueId=2 ...}
-            // thus missing in include_col_uids and missing_col_uids
-            for (auto& column : result_columns) {
-                int padding_rows = _row_hits - cast_set<int>(column->size());
-                if (padding_rows > 0) {
-                    column->insert_many_defaults(padding_rows);
-                }
+            // Keep every tuple slot aligned before the next key: JSONB decoding uses the
+            // first column's size as the number of rows already materialized.
+            for (size_t pos : _reusable->unmaterialized_slot_indices()) {
+                result_columns[pos]->insert_default();
             }
         }
     }

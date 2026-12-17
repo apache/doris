@@ -97,6 +97,10 @@ public class Placeholder extends Expression implements LeafExpression {
         return mysqlColType.isPresent();
     }
 
+    public int getMysqlTypeCode() {
+        return mysqlTypeCode;
+    }
+
     public MysqlColType getMysqlColType() {
         return mysqlColType.get();
     }

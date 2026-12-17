@@ -25,12 +25,49 @@
 #include <string_view>
 
 #include "common/cast_set.h"
+#include "common/status.h"
 #include "exec/common/sip_hash.h"
 #include "exec/common/variant_util.h"
 
 namespace doris {
 
 #include "common/compile_check_begin.h"
+
+std::string encode_variant_path_component(std::string_view key) {
+    std::string result;
+    result.reserve(key.size());
+    for (char ch : key) {
+        if (ch == '%') {
+            result += "%25";
+        } else if (ch == '.') {
+            result += "%2E";
+        } else {
+            result += ch;
+        }
+    }
+    return result;
+}
+
+Status decode_variant_path_component(std::string_view key, std::string* decoded) {
+    decoded->clear();
+    decoded->reserve(key.size());
+    for (size_t i = 0; i < key.size(); ++i) {
+        if (key[i] != '%') {
+            *decoded += key[i];
+            continue;
+        }
+        const auto code = key.substr(i, 3);
+        if (code == "%25") {
+            *decoded += '%';
+        } else if (code == "%2E") {
+            *decoded += '.';
+        } else {
+            return Status::Corruption("Invalid escaped Variant path component: {}", key);
+        }
+        i += 2;
+    }
+    return Status::OK();
+}
 
 PathInData::PathInData(std::string_view path_, bool is_typed_) : path(path_), is_typed(is_typed_) {
     const char* begin = path.data();
@@ -119,10 +156,8 @@ void PathInData::build_path(const Parts& other_parts) {
     }
 }
 void PathInData::build_parts(const Parts& other_parts) {
-    if (other_parts.empty()) {
-        return;
-    }
     parts.clear();
+    has_nested = false;
     parts.reserve(other_parts.size());
     const char* begin = path.data();
     for (const auto& part : other_parts) {

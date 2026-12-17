@@ -249,6 +249,42 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testIcebergPartitionOverwriteMode() throws Exception {
+        SessionVariable sessionVar = new SessionVariable();
+        Assertions.assertEquals("static", sessionVar.getIcebergPartitionOverwriteMode());
+        VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
+                SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE, new StringLiteral(" DyNaMiC ")));
+        Assertions.assertEquals("dynamic", sessionVar.getIcebergPartitionOverwriteMode());
+        Assertions.assertEquals("dynamic",
+                sessionVar.getForwardVariables().get(SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE));
+        SessionVariable forwarded = new SessionVariable();
+        forwarded.setForwardedSessionVariables(sessionVar.getForwardVariables());
+        Assertions.assertEquals("dynamic", forwarded.getIcebergPartitionOverwriteMode());
+        sessionVar.setIcebergPartitionOverwriteMode("StAtIc");
+        Assertions.assertEquals("static", sessionVar.getIcebergPartitionOverwriteMode());
+        for (String invalid : new String[] {null, "", "replace"}) {
+            Assertions.assertThrows(UnsupportedOperationException.class,
+                    () -> sessionVar.checkIcebergPartitionOverwriteMode(invalid));
+        }
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "iceberg_partition_overwrite_mode must be 'dynamic' or 'static'",
+                () -> VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
+                        SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE, new StringLiteral("replace"))));
+    }
+
+    @Test
+    public void testIcebergPartitionOverwriteModeInHint() {
+        connectContext.setThreadLocalInfo();
+        new NereidsParser().parseSQL("select /*+ set_var(iceberg_partition_overwrite_mode='DyNaMiC') */ "
+                + "* from test_t1");
+        Assertions.assertEquals("dynamic", connectContext.getSessionVariable().getIcebergPartitionOverwriteMode());
+        RuntimeException exception = Assertions.assertThrows(RuntimeException.class,
+                () -> new NereidsParser().parseSQL(
+                        "select /*+ set_var(iceberg_partition_overwrite_mode='replace') */ * from test_t1"));
+        Assertions.assertTrue(exception.getMessage().contains("iceberg_partition_overwrite_mode"));
+    }
+
+    @Test
     public void testSetVarInHint() {
         String sql = "insert into test_t1 select /*+ set_var(enable_nereids_dml_with_pipeline=false)*/ * from test_t1 where enable_nereids_dml_with_pipeline=true";
         new NereidsParser().parseSQL(sql);
@@ -356,6 +392,35 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testAnnSessionVariableChecker() throws Exception {
+        SessionVariable sv = new SessionVariable();
+
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.HNSW_EF_SEARCH,
+                new IntLiteral(1)));
+        Assertions.assertEquals(1, sv.hnswEFSearch);
+        DdlException hnswException = Assertions.assertThrows(DdlException.class,
+                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
+                        SessionVariable.HNSW_EF_SEARCH, new IntLiteral(0))));
+        Assertions.assertTrue(hnswException.getMessage().contains("hnsw_ef_search must be >= 1"));
+
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+        Assertions.assertEquals(0.05, sv.ivfNprobeRatio);
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
+                new IntLiteral(2)));
+        Assertions.assertEquals(2, sv.ivfNprobe);
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
+                new IntLiteral(-1)));
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+        for (int invalid : new int[] {0, -2}) {
+            DdlException nprobeException = Assertions.assertThrows(DdlException.class,
+                    () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
+                            SessionVariable.IVF_NPROBE, new IntLiteral(invalid))));
+            Assertions.assertTrue(nprobeException.getMessage().contains("ivf_nprobe must be -1 or >= 1"));
+            Assertions.assertEquals(-1, sv.ivfNprobe);
+        }
+    }
+
+    @Test
     public void testFileCacheQueryLimitBytesToThrift() throws Exception {
         SessionVariable variable = new SessionVariable();
         VariableMgr.setVar(variable, new SetVar(SetType.SESSION,
@@ -377,4 +442,25 @@ public class SessionVariablesTest extends TestWithFeService {
 
         Assertions.assertFalse(variable.toThrift().isEnableHyperscanFallback());
     }
+
+    @Test
+    public void testSplitBatchAndQueueLimitsUseTheirOwnVariableCheckers() throws Exception {
+        SessionVariable variable = new SessionVariable();
+        for (String name : new String[] {SessionVariable.SPLIT_BATCH_SIZE,
+                SessionVariable.SPLIT_QUEUE_CAPACITY, SessionVariable.SPLIT_INITIAL_BATCH_SIZE}) {
+            Field field = VariableMgr.getVarContext(name).getField();
+            for (int value : new int[] {1, 9}) {
+                VariableMgr.setVar(variable, new SetVar(SetType.SESSION, name, new IntLiteral(value)));
+                Assertions.assertEquals(value, field.getInt(variable));
+            }
+            for (int value : new int[] {0, -1}) {
+                DdlException failure = Assertions.assertThrows(DdlException.class,
+                        () -> VariableMgr.setVar(variable, new SetVar(SetType.SESSION, name, new IntLiteral(value))));
+                Assertions.assertTrue(failure.getMessage().contains(name + " value should greater than or equal 1"));
+                Assertions.assertEquals(9, field.getInt(variable));
+            }
+        }
+    }
+
+
 }

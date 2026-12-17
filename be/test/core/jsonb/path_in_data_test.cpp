@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include "common/status.h"
+
 namespace doris {
 
 class PathInDataTest : public ::testing::Test {
@@ -130,6 +132,29 @@ TEST_F(PathInDataTest, AssignmentOperatorIsTyped) {
         EXPECT_EQ(target.get_path(), source.get_path());
         EXPECT_EQ(target.get_parts().size(), source.get_parts().size());
     }
+}
+
+TEST_F(PathInDataTest, AssignmentDistinguishesRootFromEmptyKey) {
+    PathInData target("a.b", false);
+    target = PathInData {};
+    EXPECT_TRUE(target.empty());
+    EXPECT_TRUE(target.get_path().empty());
+    EXPECT_TRUE(target.get_parts().empty());
+
+    target = PathInData("", false);
+    EXPECT_FALSE(target.empty());
+    EXPECT_TRUE(target.get_path().empty());
+    ASSERT_EQ(target.get_parts().size(), 1);
+    EXPECT_TRUE(target.get_parts().front().key.empty());
+}
+
+TEST_F(PathInDataTest, AssignmentRecomputesNestedFlag) {
+    PathInData target(PathInData::Parts {{"a", true, 0}});
+    ASSERT_TRUE(target.has_nested_part());
+    target = PathInData("b", false);
+    EXPECT_FALSE(target.has_nested_part());
+    ASSERT_EQ(target.get_parts().size(), 1);
+    EXPECT_EQ(target.get_parts().front().key, "b");
 }
 
 TEST_F(PathInDataTest, CopyPopFrontIsTyped) {
@@ -244,6 +269,20 @@ TEST_F(PathInDataTest, ComparisonWithIsTyped) {
     PathInData::Hash hasher;
     EXPECT_NE(hasher(path1), hasher(path2));
     EXPECT_EQ(hasher(path1), hasher(path3));
+}
+
+TEST_F(PathInDataTest, EscapedComponentsAreStrictAndReversible) {
+    for (const std::string_view key : {"", "a.b", "a%2Eb", "50%", "%25", "a_b", "..", "中文.键"}) {
+        const auto encoded = encode_variant_path_component(key);
+        EXPECT_EQ(encoded.find('.'), std::string::npos);
+        std::string decoded;
+        ASSERT_TRUE(decode_variant_path_component(encoded, &decoded).ok());
+        EXPECT_EQ(decoded, key);
+    }
+    for (const auto& key : {"%", "%2", "%2e", "%20", "%252e%"}) {
+        std::string decoded;
+        EXPECT_FALSE(decode_variant_path_component(key, &decoded).ok());
+    }
 }
 
 } // namespace doris

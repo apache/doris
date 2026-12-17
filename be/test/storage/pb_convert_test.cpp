@@ -22,6 +22,7 @@
 #include <iostream>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "google/protobuf/message.h"
@@ -187,6 +188,35 @@ auto set_diff = [](auto a, auto b) {
 
 // ensure that PBs need to be converted have identical fields, so that they can
 // be inter-converted
+TEST(PbConvert, VariantDescFingerprintRoundTrip) {
+    RowsetMetaPB local;
+    local.set_rowset_id(0);
+    const auto legacy_size = local.ByteSizeLong();
+    const auto legacy_cloud_size = doris_rowset_meta_to_cloud(local).ByteSizeLong();
+    auto* fingerprint = local.mutable_variant_desc_fingerprint();
+    fingerprint->set_layout_digest(std::string(32, '\0'));
+    fingerprint->set_segment_set_digest(std::string(32, '\xff'));
+    const auto expected = fingerprint->SerializeAsString();
+    EXPECT_EQ(71, local.ByteSizeLong() - legacy_size);
+
+    auto cloud = doris_rowset_meta_to_cloud(local);
+    EXPECT_EQ(71, cloud.ByteSizeLong() - legacy_cloud_size);
+    EXPECT_EQ(expected, cloud.variant_desc_fingerprint().SerializeAsString());
+    EXPECT_EQ(expected, cloud_rowset_meta_to_doris(cloud).variant_desc_fingerprint().SerializeAsString());
+
+    auto moved_cloud = doris_rowset_meta_to_cloud(std::move(local));
+    EXPECT_EQ(expected, moved_cloud.variant_desc_fingerprint().SerializeAsString());
+    auto moved_local = cloud_rowset_meta_to_doris(std::move(moved_cloud));
+    EXPECT_EQ(expected, moved_local.variant_desc_fingerprint().SerializeAsString());
+
+    RowsetMetaPB legacy_local;
+    legacy_local.set_rowset_id(0);
+    doris_rowset_meta_to_cloud(&cloud, legacy_local);
+    EXPECT_FALSE(cloud.has_variant_desc_fingerprint());
+    cloud_rowset_meta_to_doris(&moved_local, std::move(cloud));
+    EXPECT_FALSE(moved_local.has_variant_desc_fingerprint());
+}
+
 TEST(PbConvert, ensure_identical_fields) {
     EXPECT_EQ(RowsetMetaPB::GetDescriptor()->field_count(), RowsetMetaCloudPB::GetDescriptor()->field_count());
     EXPECT_EQ(TabletSchemaPB::GetDescriptor()->field_count(), TabletSchemaCloudPB::GetDescriptor()->field_count());
@@ -461,6 +491,44 @@ TEST(PbConvert, test_return_value_overloads) {
 }
 
 // clang-format on
+
+TEST(PBConvertTest, VariantEscapeTablePolicyRoundTrip) {
+    for (bool escaped : {false, true}) {
+        TabletSchemaPB schema;
+        schema.set_variant_escape_dots_in_keys(escaped);
+        const auto cloud = doris_tablet_schema_to_cloud(schema);
+        EXPECT_TRUE(cloud.has_variant_escape_dots_in_keys());
+        EXPECT_EQ(cloud.variant_escape_dots_in_keys(), escaped);
+        const auto restored_schema = cloud_tablet_schema_to_doris(cloud);
+        EXPECT_TRUE(restored_schema.has_variant_escape_dots_in_keys());
+        EXPECT_EQ(restored_schema.variant_escape_dots_in_keys(), escaped);
+        auto moving_schema = schema;
+        auto moving_cloud = doris_tablet_schema_to_cloud(std::move(moving_schema));
+        EXPECT_TRUE(moving_cloud.has_variant_escape_dots_in_keys());
+        EXPECT_EQ(moving_cloud.variant_escape_dots_in_keys(), escaped);
+        const auto moved_schema = cloud_tablet_schema_to_doris(std::move(moving_cloud));
+        EXPECT_TRUE(moved_schema.has_variant_escape_dots_in_keys());
+        EXPECT_EQ(moved_schema.variant_escape_dots_in_keys(), escaped);
+    }
+}
+
+TEST(PBConvertTest, VariantEscapeTablePolicyAbsent) {
+    const TabletSchemaPB schema;
+    const auto cloud = doris_tablet_schema_to_cloud(schema);
+    EXPECT_FALSE(cloud.has_variant_escape_dots_in_keys());
+    EXPECT_FALSE(cloud.variant_escape_dots_in_keys());
+    const TabletSchemaCloudPB cloud_schema;
+    const auto restored_schema = cloud_tablet_schema_to_doris(cloud_schema);
+    EXPECT_FALSE(restored_schema.has_variant_escape_dots_in_keys());
+    EXPECT_FALSE(restored_schema.variant_escape_dots_in_keys());
+
+    const auto moving_cloud = doris_tablet_schema_to_cloud(TabletSchemaPB());
+    EXPECT_FALSE(moving_cloud.has_variant_escape_dots_in_keys());
+    EXPECT_FALSE(moving_cloud.variant_escape_dots_in_keys());
+    const auto moving_schema = cloud_tablet_schema_to_doris(TabletSchemaCloudPB());
+    EXPECT_FALSE(moving_schema.has_variant_escape_dots_in_keys());
+    EXPECT_FALSE(moving_schema.variant_escape_dots_in_keys());
+}
 
 } // namespace doris
 

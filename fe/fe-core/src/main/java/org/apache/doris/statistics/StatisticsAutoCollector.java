@@ -27,7 +27,6 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
-import org.apache.doris.persist.TableStatsDeletionLog;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 import org.apache.doris.statistics.AnalysisInfo.ScheduleType;
@@ -45,6 +44,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -200,8 +200,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
             LOG.info("Table {} is empty, remove its old stats and skip auto analyze it.", table.getName());
             // Remove the table's old stats if exists.
             if (tableStatsStatus != null && !tableStatsStatus.isColumnsStatsEmpty()) {
-                manager.removeTableStats(table.getId());
-                Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(table.getId()));
+                manager.removeTableStatsAndLog(table);
                 manager.dropStats(table, null);
             }
             return false;
@@ -267,7 +266,9 @@ public class StatisticsAutoCollector extends MasterDaemon {
                 .setUpdateRows(tableStatsStatus == null ? 0 : tableStatsStatus.updatedRows.get())
                 .setTableVersion(version)
                 .setPriority(priority)
-                .setPartitionUpdateRows(tableStatsStatus == null ? null : tableStatsStatus.partitionUpdateRows)
+                // Must not alias TableStatsMeta.partitionUpdateRows: cleared at the job terminal state.
+                .setPartitionUpdateRows(tableStatsStatus == null ? null
+                        : new ConcurrentHashMap<>(tableStatsStatus.partitionUpdateRows))
                 .setEnablePartition(StatisticsUtil.enablePartitionAnalyze())
                 .build();
     }

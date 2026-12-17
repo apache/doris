@@ -46,6 +46,10 @@ namespace doris::io {
 struct IOContext;
 } // namespace doris::io
 
+namespace doris::format::parquet {
+struct ParquetLocalReadAhead;
+}
+
 namespace doris::format::parquet::native {
 using ::doris::ColumnString;
 using segment_v2::RowRange;
@@ -253,7 +257,8 @@ public:
             const std::set<uint64_t>& filter_column_ids = {},
             const std::string& page_cache_file_key = {}, const ParquetReaderCompat& compat = {},
             bool enable_strict_mode = false,
-            std::optional<const cctz::time_zone*> int96_timezone_override = std::nullopt);
+            std::optional<const cctz::time_zone*> int96_timezone_override = std::nullopt,
+            ParquetLocalReadAhead* local_read_ahead = nullptr);
     virtual const std::vector<level_t>& get_rep_level() const = 0;
     virtual const std::vector<level_t>& get_def_level() const = 0;
     virtual ColumnStatistics column_statistics() = 0;
@@ -302,7 +307,8 @@ public:
     ~ScalarColumnReader() override { close(); }
     Status init(io::FileReaderSPtr file, NativeFieldSchema* field, size_t max_buf_size,
                 RuntimeState* state, const std::string& page_cache_file_key,
-                const ParquetReaderCompat& compat, bool enable_strict_mode);
+                const ParquetReaderCompat& compat, bool enable_strict_mode,
+                ParquetLocalReadAhead* local_read_ahead = nullptr);
     Status read_column_data(ColumnPtr& doris_column, const DataTypePtr& type,
                             const std::shared_ptr<NativeSchemaNode>& root_node,
                             FilterMap& filter_map, size_t batch_size, size_t* read_rows, bool* eof,
@@ -444,7 +450,9 @@ private:
     size_t retained_batch_scratch_bytes() const;
     size_t active_batch_scratch_bytes() const;
 
-    Status _get_page_read_ranges(int64_t* right_row, RowRanges* read_ranges);
+    Status _get_page_read_ranges(int64_t* right_row, RowRanges* read_ranges,
+                                 bool reconcile_selected_header = true);
+    Status _reconcile_page_read_ranges(int64_t* right_row, RowRanges* read_ranges);
     Status _skip_values(size_t num_values);
     Status _read_values(size_t num_values, ColumnPtr& doris_column, const DataTypePtr& type,
                         FilterMap& filter_map, bool is_dict_filter);

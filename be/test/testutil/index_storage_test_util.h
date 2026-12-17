@@ -77,6 +77,8 @@ struct VariantColumnSpec {
     bool nullable = false;
     bool is_bf_column = false;
     int32_t max_subcolumns_count = 8;
+    bool enable_typed_paths_to_sparse = false;
+    VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     int32_t max_sparse_column_statistics_size = 10000;
     int32_t sparse_hash_shard_count = 0;
     bool enable_doc_mode = false;
@@ -102,12 +104,14 @@ struct IndexSpec {
 struct IndexTabletOptions {
     int64_t tablet_id = 100000;
     bool include_key_column = true;
+    bool enable_unique_key_merge_on_write = false;
     bool external_segment_meta = true;
     int64_t storage_page_size = 0;
     InvertedIndexStorageFormatPB index_storage_format = InvertedIndexStorageFormatPB::V2;
     std::vector<TextColumnSpec> text_columns;
     std::vector<VariantColumnSpec> variant_columns;
     std::vector<IndexSpec> inverted_indexes;
+    bool use_variant_v2 = false;
 };
 
 struct IndexBatch {
@@ -167,6 +171,7 @@ struct IndexReadOptions {
     bool use_variant_v2 = false;
     bool enable_inverted_index_query = true;
     bool enable_fallback_on_missing_inverted_index = true;
+    bool enable_match_without_inverted_index = false;
     bool enable_no_need_read_data_opt = true;
     bool enable_common_expr_pushdown = true;
     bool enable_inverted_index_query_cache = false;
@@ -336,6 +341,7 @@ private:
     std::string _test_dir;
     std::string _tmp_dir;
     TabletSchemaSPtr _tablet_schema;
+    bool _use_variant_v2 = false;
     TabletSharedPtr _tablet;
     StorageEngine* _engine_ref = nullptr;
     std::unique_ptr<DataDir> _data_dir;
