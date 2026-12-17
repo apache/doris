@@ -5130,8 +5130,8 @@ TEST(MetaServiceTest, GetTxnByLabelTest) {
         req.set_db_id(db_id);
         req.set_label(l);
         GetTxnIdResponse res;
-        meta_service->get_txn_id(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
-                                 &req, &res, nullptr);
+        meta_service->get_txn_id(reinterpret_cast<::google::protobuf::RpcController*>(&cntl), &req,
+                                 &res, nullptr);
         return res;
     };
 

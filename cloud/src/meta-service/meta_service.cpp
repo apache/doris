@@ -120,44 +120,30 @@ std::string get_instance_id(const std::shared_ptr<ResourceManager>& rc_mgr,
             return "";
         }
 
-        if (config::enable_check_instance_id) {
-            InstanceInfoPB instance;
-            auto [code, msg] = rc_mgr->get_instance(nullptr, id, &instance);
-            { TEST_SYNC_POINT_CALLBACK("is_instance_id_registered", &code); }
-            if (code == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-                LOG(WARNING)
-                        << "use degraded format cloud_unique_id, but instance is not registered, "
-                           "instance_id="
-                        << id;
-                return "";
-            }
-            if (code != TxnErrorCode::TXN_OK) {
-                // Reject rather than accept a cloud_unique_id whose node membership is unchecked.
-                LOG(WARNING) << "use degraded format cloud_unique_id, but failed to get instance, "
-                                "instance_id="
-                             << id << " err=" << msg;
-                return "";
-            }
-            if (instance.has_status() && instance.status() == InstanceInfoPB::DELETED) {
-                msg = "instance status has been set delete, plz check it, recycle_state=" +
-                      InstanceRecycleState_Name(instance.recycle_state());
-                LOG(WARNING) << msg << ", instance_id=" << id;
-                return "";
-            }
-            // Anyone knowing the instance_id can build a degraded format cloud_unique_id, so it
-            // is only trusted when it is a registered node of that instance.
-            bool registered = false;
-            for (const auto& cluster : instance.clusters()) {
-                for (const auto& node : cluster.nodes()) {
-                    registered |= node.cloud_unique_id() == cloud_unique_id;
-                }
-            }
-            if (!registered) {
-                LOG(WARNING) << "use degraded format cloud_unique_id, but node is not registered, "
-                                "instance_id="
-                             << id;
-                return "";
-            }
+        InstanceInfoPB instance;
+        auto [code, msg] = rc_mgr->get_instance(nullptr, id, &instance);
+        { TEST_SYNC_POINT_CALLBACK("is_instance_id_registered", &code); }
+        if (code == TxnErrorCode::TXN_KEY_NOT_FOUND && !config::enable_check_instance_id) {
+            return id;
+        }
+        if (code != TxnErrorCode::TXN_OK) {
+            LOG(WARNING) << "use degraded format cloud_unique_id, but failed to get instance, "
+                            "instance_id="
+                         << id << " err=" << msg;
+            return "";
+        }
+        if (instance.status() == InstanceInfoPB::DELETED) {
+            LOG(WARNING) << "instance status has been set delete, recycle_state="
+                         << InstanceRecycleState_Name(instance.recycle_state())
+                         << ", instance_id=" << id;
+            return "";
+        }
+        if (!ResourceManager::accepts_cloud_unique_id(instance, cloud_unique_id,
+                                                      config::enable_check_instance_id)) {
+            LOG(WARNING) << "use degraded format cloud_unique_id, but node is not registered "
+                            "or ID has expired, instance_id="
+                         << id;
+            return "";
         }
         return id;
     }
@@ -6306,6 +6292,9 @@ std::pair<MetaServiceCode, std::string> MetaServiceImpl::get_instance_info(
     // maybe do not decrypt ak/sk?
     MetaServiceCode code = MetaServiceCode::OK;
     std::string msg;
+    for (auto& cluster : *instance->mutable_clusters()) {
+        clear_rotation_history(cluster);
+    }
     decrypt_instance_info(*instance, cloned_instance_id, code, msg, txn);
     return {code, std::move(msg)};
 }
