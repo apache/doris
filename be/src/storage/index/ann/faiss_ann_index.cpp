@@ -53,6 +53,7 @@
 #include "faiss/IndexIVFPQ.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/MetricType.h"
+#include "faiss/impl/AuxIndexStructures.h"
 #include "faiss/impl/DistanceComputer.h"
 #include "faiss/impl/FaissException.h"
 #include "faiss/impl/IDSelector.h"
@@ -830,33 +831,43 @@ Status FaissVectorIndex::_search_by_list(const float* query, int k,
     return Status::OK();
 }
 
-static void search_filtered_ivf_on_disk(const faiss::IndexIVF& ivf, const float* query, int k,
-                                        const faiss::SearchParametersIVF& params, float* distances,
-                                        faiss::idx_t* labels) {
+template <typename ScanList>
+static void scan_filtered_ivf_on_disk(const faiss::IndexIVF& ivf, const float* query,
+                                      const faiss::SearchParametersIVF& params,
+                                      ScanList scan_list) {
     DorisVector<faiss::idx_t> lists(params.nprobe);
     DorisVector<float> coarse(params.nprobe);
     ivf.quantizer->search(1, query, cast_set<faiss::idx_t>(params.nprobe), coarse.data(),
                           lists.data());
 
-    // All on-disk scanners use iterate_codes(), which checks the base selector.
-    // Set it explicitly because the pinned IVFPQScanner initializes a shadowing sel.
+    // Both iterate_codes() and iterate_codes_range() check the base selector.
+    // The pinned IVFPQScanner initializes only its own shadowing sel.
     std::unique_ptr<faiss::InvertedListScanner> scanner(
             ivf.get_InvertedListScanner(false, params.sel, &params));
     scanner->sel = params.sel;
     scanner->set_query(query);
+    for (size_t i = 0; i < lists.size(); ++i) {
+        // Faiss pads missing neighbors with -1.
+        if (lists[i] < 0 || ivf.invlists->is_empty(lists[i], nullptr)) {
+            continue;
+        }
+        scanner->set_list(lists[i], coarse[i]);
+        std::unique_ptr<faiss::InvertedListsIterator> it(
+                ivf.invlists->get_iterator(lists[i], nullptr));
+        size_t scanned = 0;
+        scan_list(*scanner, it.get(), scanned);
+    }
+}
+
+static void search_filtered_ivf_on_disk(const faiss::IndexIVF& ivf, const float* query, int k,
+                                        const faiss::SearchParametersIVF& params, float* distances,
+                                        faiss::idx_t* labels) {
     auto scan = [&]<typename Heap>() {
         faiss::heap_heapify<Heap>(k, distances, labels);
-        for (size_t i = 0; i < lists.size(); ++i) {
-            // Faiss pads missing neighbors with -1.
-            if (lists[i] < 0) {
-                continue;
-            }
-            scanner->set_list(lists[i], coarse[i]);
-            std::unique_ptr<faiss::InvertedListsIterator> it(
-                    ivf.invlists->get_iterator(lists[i], nullptr));
-            size_t scanned = 0;
-            scanner->iterate_codes(it.get(), distances, labels, k, scanned);
-        }
+        scan_filtered_ivf_on_disk(ivf, query, params,
+                                  [&](auto& scanner, auto* it, size_t& scanned) {
+                                      scanner.iterate_codes(it, distances, labels, k, scanned);
+                                  });
         faiss::heap_reorder<Heap>(k, distances, labels);
     };
     if (ivf.metric_type == faiss::METRIC_INNER_PRODUCT) {
@@ -1173,20 +1184,31 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
             // Include equality by moving the bound one float toward the outside.
             // Complementing flips inclusiveness: L2 > 3 must exclude L2 <= 3.
             const bool include_boundary = params.include_boundary != needs_complement;
+            float search_radius = radius;
             if (_metric == AnnIndexMetric::L2) {
-                float search_radius = radius > 0 ? radius * radius : 0.0F;
+                search_radius = radius > 0 ? radius * radius : 0.0F;
                 // Negative L2 bounds have no matching distances, including at zero.
                 if (include_boundary && radius >= 0) {
                     search_radius =
                             std::nextafter(search_radius, std::numeric_limits<float>::infinity());
                 }
-                search_index->range_search(1, query_vec, search_radius, &native_search_result,
-                                           search_param.get());
-            } else if (_metric == AnnIndexMetric::IP) {
-                const float search_radius =
-                        include_boundary
-                                ? std::nextafter(radius, -std::numeric_limits<float>::infinity())
-                                : radius;
+            } else if (_metric == AnnIndexMetric::IP && include_boundary) {
+                search_radius = std::nextafter(radius, -std::numeric_limits<float>::infinity());
+            }
+            const auto* disk_ivf = _index_type == AnnIndexType::IVF_ON_DISK && ivf_params && sel
+                                           ? static_cast<const faiss::IndexIVF*>(search_index)
+                                           : nullptr;
+            if (disk_ivf && disk_ivf->invlists->use_iterator) {
+                faiss::RangeSearchPartialResult partial(&native_search_result);
+                auto& hits = partial.new_result(0);
+                scan_filtered_ivf_on_disk(
+                        *disk_ivf, query_vec,
+                        static_cast<const faiss::SearchParametersIVF&>(*search_param),
+                        [&](auto& scanner, auto* it, size_t& scanned) {
+                            scanner.iterate_codes_range(it, search_radius, hits, scanned);
+                        });
+                partial.finalize();
+            } else {
                 search_index->range_search(1, query_vec, search_radius, &native_search_result,
                                            search_param.get());
             }
