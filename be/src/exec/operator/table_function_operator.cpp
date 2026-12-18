@@ -838,13 +838,18 @@ void TableFunctionLocalState::_finish_child_block() {
         fn->process_close();
     }
     _cur_child_offset = -1;
-    _reset_block_fast_path_state();
     // The outer join still needs the input to emit unmatched rows after filtering.
     if (!_need_to_handle_outer_conjuncts) {
+        // Keep the fast path's nested_col reference through clear_column_data().
+        // For example, SUM(x) over EXPLODE of a projected ARRAY copies ranges
+        // into the output. Without this reference the child can clear its ARRAY
+        // in place and retain its capacity while building the next one. Keeping
+        // the elements shared makes the child replace the ARRAY with an empty clone.
         _child_block->clear_column_data(_parent->cast<TableFunctionOperatorX>()
                                                 ._child->operator_row_desc_after_projection()
                                                 .num_slots());
     }
+    _reset_block_fast_path_state();
 }
 
 void TableFunctionLocalState::process_next_child_row() {

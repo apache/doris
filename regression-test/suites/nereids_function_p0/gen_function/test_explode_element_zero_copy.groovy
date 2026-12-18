@@ -60,6 +60,19 @@ suite("test_explode_element_zero_copy", "unnest") {
         SELECT id, x FROM tf_element_zero_copy t, unnest(t.a) u(x)
     """
 
+    // GROUP BY makes the child project a computed ARRAY slot for EXPLODE.
+    // With one group per batch, the two groups produce [1, 2] and [1].
+    // SUM cannot consume oversized blocks, so [1, 2] needs two range copies.
+    // Both groups must contribute even when the child slot is cleared and reused.
+    qt_copy_computed_arrays """
+        SELECT /*+ SET_VAR(batch_size=1, parallel_pipeline_task_num=1) */ sum(x)
+        FROM (
+            SELECT number, array_range(1, cast(3 - number as int)) AS a
+            FROM numbers("number" = "2")
+            GROUP BY number
+        ) g LATERAL VIEW explode(g.a) u AS x
+    """
+
     // The final partial batch must not re-emit the full array.
     sql "INSERT INTO tf_element_zero_copy VALUES (6, array_range(0, 10001), NULL)"
     qt_split """

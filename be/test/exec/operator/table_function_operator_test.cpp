@@ -22,6 +22,7 @@
 #include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -38,6 +39,9 @@
 #include "core/data_type/data_type_nullable.h"
 #include "exec/operator/aggregation_sink_operator.h"
 #include "exec/operator/operator_helper.h"
+#include "exec/pipeline/pipeline.h"
+#include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/pipeline_task.h"
 #include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/function/array/function_array_utils.h"
 #include "exprs/vectorized_agg_fn.h"
@@ -1365,11 +1369,11 @@ struct UnnestTest : public ::testing::Test {
         // end of tplan_node_table_function_node
     }
 
-    std::shared_ptr<TableFunctionOperatorX> init_test_operator(DescriptorTbl* desc_tbl,
-                                                               const TPlanNode& node) {
+    std::shared_ptr<TableFunctionOperatorX> init_test_operator(
+            DescriptorTbl* desc_tbl, const TPlanNode& node,
+            OperatorPtr child = std::make_shared<MockSourceOperator>()) {
         runtime_state->set_desc_tbl(desc_tbl);
         auto op = std::make_shared<TableFunctionOperatorX>(obj_pool.get(), node, 0, *desc_tbl);
-        auto child = std::make_shared<MockSourceOperator>();
         child->_row_descriptor = RowDescriptor(*desc_tbl, {tuple0.id});
         EXPECT_TRUE(op->set_child(child));
         EXPECT_TRUE(op->init(node, runtime_state.get()).ok());
@@ -1472,30 +1476,127 @@ struct UnnestTest : public ::testing::Test {
         ASSERT_TRUE(op.push(runtime_state.get(), state._child_block.get(), eos).ok());
     }
 
-    void check_consumed_block(TableFunctionOperatorX& op, Block& result, bool last) const {
-        bool eos = false;
-        // Simulate an array expression whose buffer has no other owner once
-        // the child block is finished. Holding a test reference hides the bug.
-        constexpr size_t rows = 65536;
-        ColumnPtr values =
-                ColumnNullable::create(ColumnInt32::create(rows, 42), ColumnUInt8::create(rows, 0));
-        ASSERT_NO_FATAL_FAILURE(push_arrays(op, values, {rows}, {0}, last));
-        values.reset();
-        ASSERT_TRUE(op.get_block_after_projects(runtime_state.get(), &result, &eos).ok());
-        ASSERT_EQ(last, eos);
-        ASSERT_EQ(rows, result.rows());
-        ASSERT_GE(result.allocated_bytes(), rows * sizeof(Int32));
-        op.clear_block_for_reuse(runtime_state.get(), &result,
-                                 op.operator_row_desc_after_projection());
-        EXPECT_EQ(0, result.allocated_bytes());
+    // Produce one computed ARRAY per pull. With batch_size = 1, [1, 2] is the
+    // smallest oversized result and [3] is the smallest nonempty next input.
+    // Construct each column here so no fixture reference masks exclusive ownership.
+    struct ArraySource final : OperatorX<DummyOperatorLocalState> {
+        ArraySource() : OperatorX<DummyOperatorLocalState>(nullptr, 1, -1) {}
+
+        bool is_source() const override { return true; }
+
+        Status get_block_impl(RuntimeState*, Block* block, bool* eos) override {
+            *eos = pulls++ == 1;
+            if (*eos) {
+                before_second_array(*block);
+            }
+            auto values = ColumnInt32::create();
+            if (*eos) {
+                values->insert_value(3);
+            } else {
+                values->insert_value(1);
+                values->insert_value(2);
+            }
+            auto offsets = ColumnOffset64::create();
+            offsets->insert_value(values->size());
+            auto array = create_nullable_nested_array_column(std::move(values), std::move(offsets));
+            block->clear();
+            block->insert({make_nullable(std::move(array)),
+                           _row_descriptor.tuple_descriptors()[0]->slots()[0]->type(), "tags"});
+            return Status::OK();
+        }
+
+        int pulls = 0;
+        std::function<void(const Block&)> before_second_array;
+    };
+
+    // Reproduce the sink's ownership contract. Record batch sizes without
+    // retaining a ColumnPtr, just as a direct COUNT(x) consumes its input.
+    struct ArraySink final : DataSinkOperatorX<DummySinkLocalState> {
+        explicit ArraySink(LargeBlockInput input)
+                : DataSinkOperatorX<DummySinkLocalState>(1, 2, 3), _input(input) {}
+
+        LargeBlockInput large_block_input() const override { return _input; }
+
+        Status sink_impl(RuntimeState*, Block* block, bool) override {
+            EXPECT_GT(block->allocated_bytes(), 0);
+            batches.push_back(block->rows());
+            return Status::OK();
+        }
+
+        void check_consumed_input(const Block& child_block, const Block& task_block) const {
+            // Observe both owners before the second allocation. Looking only
+            // after execute() returns would miss the peak between pulls.
+            EXPECT_EQ(0, child_block.allocated_bytes());
+            if (_input == LargeBlockInput::DIRECT_COLUMN) {
+                EXPECT_EQ((std::vector<size_t> {2}), batches);
+                EXPECT_EQ(0, task_block.allocated_bytes());
+            } else {
+                // SUM(x) must copy [1] then [2]. Only the single-row output
+                // buffer can be reused, never the previous input ARRAY.
+                EXPECT_EQ((std::vector<size_t> {1, 1}), batches);
+            }
+        }
+
+        LargeBlockInput _input;
+        std::vector<size_t> batches;
+    };
+
+    Status prepare_array_pipeline(const PipelinePtr& pipeline, OperatorPtr source,
+                                  DataSinkOperatorPtr sink, bool project_slot) {
+        setup_exec_env();
+        runtime_state->_batch_size = 1;
+        TDescriptorTable descriptors;
+        descriptors.tupleDescriptors = {tuple0, tuple1, tuple2};
+        // Keep only the ARRAY in the child so its retained bytes are unambiguous.
+        descriptors.slotDescriptors = {slot_desc_tags, slot_desc_unnest_tag, slot_desc_id_2};
+        DescriptorTbl* desc;
+        RETURN_IF_ERROR(DescriptorTbl::create(obj_pool.get(), descriptors, &desc));
+        TPlanNode node;
+        setup_explode_plan_node(node, false);
+        node.row_tuples = {tuple1.id};
+        node.table_function_node.__set_child_slot_ids({});
+        node.table_function_node.outputSlotIds = {slot_desc_unnest_tag.id};
+        if (project_slot) {
+            // The last owner moves from the projection input to the task output.
+            node.__set_projections({node.projections.back()});
+            node.__set_output_tuple_id(tuple2.id);
+        }
+        OperatorPtr root = init_test_operator(desc, node, source);
+        RETURN_IF_ERROR(pipeline->add_operator(root, 1));
+        RETURN_IF_ERROR(pipeline->add_operator(source, 1));
+        RETURN_IF_ERROR(pipeline->set_sink(sink));
+        return pipeline->prepare(runtime_state.get());
     }
 
-    void check_consecutive_blocks(TableFunctionOperatorX& op) const {
-        op.configure_large_block_output(LargeBlockInput::DIRECT_COLUMN);
-        runtime_state->_batch_size = 2;
-        Block result;
-        ASSERT_NO_FATAL_FAILURE(check_consumed_block(op, result, false));
-        ASSERT_NO_FATAL_FAILURE(check_consumed_block(op, result, true));
+    void run_array_pipeline(LargeBlockInput input, bool project_slot = false) {
+        auto source = std::make_shared<ArraySource>();
+        auto sink = std::make_shared<ArraySink>(input);
+        auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
+        ASSERT_TRUE(prepare_array_pipeline(pipeline, source, sink, project_slot).ok());
+        auto fragment = std::make_shared<PipelineFragmentContext>(
+                query_ctx->query_id(), TPipelineFragmentParams(), query_ctx, ExecEnv::GetInstance(),
+                [](RuntimeState*, Status*) {});
+        runtime_state->set_task_execution_context(fragment);
+        auto task = std::make_shared<PipelineTask>(pipeline, 0, runtime_state.get(), fragment,
+                                                   runtime_profile.get(),
+                                                   decltype(PipelineTask::_shared_state_map) {}, 0);
+        ASSERT_TRUE(task->prepare({}, 0, TDataSink()).ok());
+        query_ctx->get_execution_dependency()->set_ready();
+        // Run both pulls in one time slice, as in PipelineTaskTest.TEST_EXECUTE.
+        task->_exec_time_slice = 10'000'000'000ULL;
+        source->before_second_array = [&](const Block& child_block) {
+            sink->check_consumed_input(child_block, *task->_block);
+        };
+        bool done = false;
+        ASSERT_TRUE(task->execute(&done).ok());
+        EXPECT_TRUE(done);
+        EXPECT_EQ(2, source->pulls);
+        const std::vector<size_t> expected = input == LargeBlockInput::DIRECT_COLUMN
+                                                     ? std::vector<size_t> {2, 1}
+                                                     : std::vector<size_t> {1, 1, 1};
+        EXPECT_EQ(expected, sink->batches);
+        ASSERT_TRUE(task->close(Status::OK()).ok());
+        ASSERT_TRUE(task->finalize().ok());
     }
 
     // The child rows are ([1, 2], 2) and ([3], 4). Keeping only id moves it from
@@ -1813,33 +1914,28 @@ TEST_F(UnnestTest, large_column_requires_safe_projection_and_no_limit) {
     EXPECT_EQ(LargeBlockInput::ROW_COUNT_ONLY, op->_large_block_output);
 }
 
+TEST_F(UnnestTest, release_copied_array_before_next_input) {
+    run_array_pipeline(LargeBlockInput::DISABLED);
+}
+
 TEST_F(UnnestTest, release_consumed_elements_before_next_input) {
-    std::shared_ptr<TableFunctionOperatorX> op;
-    ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op));
-    check_consecutive_blocks(*op);
+    run_array_pipeline(LargeBlockInput::DIRECT_COLUMN);
 }
 
 TEST_F(UnnestTest, release_projected_elements_before_next_input) {
-    TPlanNode node;
-    setup_explode_plan_node(node, false);
-    node.row_tuples = {tuple1.id};
-    node.table_function_node.__set_child_slot_ids({});
-    // Project only the generated element, without the child id.
-    node.__set_projections({node.projections.back()});
-    node.__set_output_tuple_id(tuple2.id);
-    std::shared_ptr<TableFunctionOperatorX> op;
-    ASSERT_NO_FATAL_FAILURE(prepare_explode(node, &op));
-    check_consecutive_blocks(*op);
+    run_array_pipeline(LargeBlockInput::DIRECT_COLUMN, true);
 }
 
 TEST_F(UnnestTest, count_star_keeps_literal_across_large_and_small_blocks) {
     std::shared_ptr<TableFunctionOperatorX> op;
     ASSERT_NO_FATAL_FAILURE(prepare_count_projection(&op));
     op->configure_large_block_output(LargeBlockInput::ROW_COUNT_ONLY);
-    runtime_state->_batch_size = 2;
+    // Two rows cross the smallest batch limit. One more row exercises reuse
+    // on a short final block without allocating a large test fixture.
+    runtime_state->_batch_size = 1;
     Block result;
     bool eos = false;
-    for (size_t rows : {65536, 1}) {
+    for (size_t rows : {2, 1}) {
         result.clear_column_data();
         // NULL elements still contribute to COUNT(*).
         ColumnPtr values =
@@ -1848,7 +1944,7 @@ TEST_F(UnnestTest, count_star_keeps_literal_across_large_and_small_blocks) {
         values.reset();
         ASSERT_TRUE(op->get_block_after_projects(runtime_state.get(), &result, &eos).ok());
         EXPECT_EQ(rows == 1, eos);
-        if (rows > 2) {
+        if (rows > 1) {
             EXPECT_EQ(0, op->get_local_state(runtime_state.get())._origin_block.allocated_bytes());
         }
         ASSERT_EQ(1, result.columns());
