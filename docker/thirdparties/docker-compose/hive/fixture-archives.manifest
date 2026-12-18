@@ -1,0 +1,26 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Format: <bucket-relative object path> <SHA-256>
+regression/datalake/pipeline_data/tpch1.db.tar.gz af97e46d7a5d92561c6aff692e018eaed9f26c50b278c20660e7c2683ab7aaa2
+regression/datalake/pipeline_data/tvf_data.tar.gz 06bb15f6a426a83c2ed217f9200519382f8abf0fa393011bed91b99c6fd49583
+regression/datalake/pipeline_data/multi_catalog/test_complex_types/data.tar.gz 5471f37a27b5b2dfec6a15690467325efdb54f6a1cbb6b1b542df1f076e0309a
+regression/datalake/pipeline_data/multi_catalog/test_compress_partitioned/data.tar.gz 0ea209909e990c716f23b1d7a0159cda13b3a411a1c9f49f9a1839f76fbb47ee
+regression/datalake/pipeline_data/multi_catalog/test_wide_table/data.tar.gz 5872173ab8a0397b9597d40515e9aa2a7f80c5f426ea3d511618db3a3ac07ec5
+regression/datalake/pipeline_data/test_hdfs_tvf_compression/test_data.tar.gz 4ba2299df22c08362c87522c4dc15325adf93e10c50e089bd718a1123f143daf
+regression/datalake/pipeline_data/test_tvf/data.tar.gz a58e64cbc8cf0b15d3c702ba764b411c2b0c4e86d035299b8f95d7ea9a15d2a2
+regression/datalake/pipeline_data/multi_catalog/logs1_parquet/data.tar.gz a33134ba57622a7290023aca56ce99ab65e026bf03be34a031cd1d1b62c1033f
