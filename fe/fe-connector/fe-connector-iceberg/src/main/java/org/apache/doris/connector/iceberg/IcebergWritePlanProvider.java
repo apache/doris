@@ -983,18 +983,17 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         if (handle.isOverwrite()) {
             throw new DorisConnectorException("REWRITE writes cannot be overwrite operations");
         }
-        Schema writeSchema = rewriteSchemaContext.getSchema();
-        // The source reads the operation's pinned schema. A schema-only commit can replace a field
-        // under the same name without changing the data snapshot, before the sink binds its columns.
-        if (tableHandle.getSchemaId() != writeSchema.schemaId()) {
+        long writeSchemaId = rewriteSchemaContext.getSchema().schemaId();
+        // A schema-only commit can recreate a field under the same name while preserving the snapshot ID.
+        if (tableHandle.getSchemaId() != writeSchemaId) {
             throw new DorisConnectorException("Iceberg rewrite source schema " + tableHandle.getSchemaId()
-                    + " differs from write schema " + writeSchema.schemaId() + "; retry the rewrite");
+                    + " differs from write schema " + writeSchemaId + "; retry the rewrite");
         }
         TIcebergTableSink tSink = buildSink(table, tableHandle, handle, rewriteSchemaContext);
         tSink.setWriteType(TIcebergWriteType.REWRITE);
-        if (rewriteSchemaContext.getFormatVersion() >= 3) {
+        if (IcebergWriterHelper.getFormatVersion(table) >= 3) {
             // iceberg v3 format requires the row-lineage fields when rewriting data files.
-            Schema rewriteSchema = IcebergWriterHelper.appendRowLineageFieldsForV3(writeSchema);
+            Schema rewriteSchema = IcebergWriterHelper.appendRowLineageFieldsForV3(table.schema());
             tSink.setSchemaJson(SchemaParser.toJson(rewriteSchema));
             // #65782: the collect flag must reflect the same (v3-appended) schema the sink advertises.
             tSink.setCollectColumnStats(IcebergWriterHelper.shouldCollectColumnStats(table, rewriteSchema));

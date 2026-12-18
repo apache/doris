@@ -333,25 +333,14 @@ public class PluginDrivenMvccExternalTableTest {
 
         Mockito.when(f.metadata.beginQuerySnapshot(f.session, f.handle)).thenReturn(Optional.of(
                 ConnectorMvccSnapshot.builder().snapshotId(PINNED_SNAPSHOT_ID + 1).build()));
-        PluginDrivenMvccSnapshot groupSnapshot = f.table.loadRewriteGroupSnapshot(readSnapshot);
+        PluginDrivenMvccSnapshot groupSnapshot = (PluginDrivenMvccSnapshot)
+                f.table.loadSnapshot(Optional.empty(), Optional.empty(), Optional.of(readSnapshot));
 
         Assertions.assertSame(readSnapshot.getConnectorSnapshot(), groupSnapshot.getConnectorSnapshot());
         Assertions.assertTrue(groupSnapshot.isPartitionViewMaterialized());
         Assertions.assertEquals(2, groupSnapshot.getNameToPartitionItem().size());
         Mockito.verify(f.metadata).getMvccPartitionView(f.session, f.pinnedHandle);
         Mockito.verify(f.metadata).beginQuerySnapshot(f.session, f.handle);
-    }
-
-    @Test
-    public void rewriteGroupRejectsAnUnavailableReadTable() {
-        Fixture f = Fixture.partitioned();
-        PluginDrivenMvccSnapshot readSnapshot = f.table.loadRewriteSnapshot();
-        Mockito.when(f.metadata.getTableHandle(f.session, "REMOTE_DB", "REMOTE_TBL"))
-                .thenReturn(Optional.empty());
-
-        IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
-                () -> f.table.loadRewriteGroupSnapshot(readSnapshot));
-        Assertions.assertTrue(failure.getMessage().contains("Cannot load rewrite read snapshot " + PINNED_SNAPSHOT_ID));
     }
 
     @Test

@@ -274,7 +274,7 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
         statementContext.setConnectContext(taskContext);
         taskContext.setStatementContext(statementContext);
         operationSnapshot.ifPresent(snapshot ->
-                statementContext.setSnapshot(new MvccTableInfo(dorisTable), snapshot));
+                statementContext.setLatestSnapshotFence(new MvccTableInfo(dorisTable), snapshot));
         return taskContext;
     }
 

@@ -27,9 +27,7 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalTable;
-import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -143,15 +141,8 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
         BuildResult buildResult;
         try {
             if (prepareConnectorRewrite) {
-                PluginDrivenMvccExternalTable rewriteTable = (PluginDrivenMvccExternalTable) targetTableIf;
-                PluginDrivenMvccSnapshot readSnapshot = (PluginDrivenMvccSnapshot) statementContext
-                        .getSnapshot(rewriteTable, Optional.empty(), Optional.empty())
-                        .orElseThrow(() -> new IllegalStateException(
-                                "Missing read snapshot for rewrite of " + rewriteTable.getName()));
-                // Use the group's scope and timeout. The projection can read partition metadata, so do
-                // this after authorization and before taking planner locks.
-                PluginDrivenMvccSnapshot groupSnapshot = rewriteTable.loadRewriteGroupSnapshot(readSnapshot);
-                statementContext.setSnapshot(new MvccTableInfo(rewriteTable), groupSnapshot);
+                // Load the group's pinned snapshot under its timeout, before taking planner locks.
+                statementContext.loadSnapshots(targetTableIf, Optional.empty(), Optional.empty());
                 Status cancelled = stmtExecutor.getPendingCancelReason();
                 if (cancelled != null && !cancelled.ok()) {
                     throw new AnalysisException("Rewrite is cancelled: " + cancelled.getErrorMsg());

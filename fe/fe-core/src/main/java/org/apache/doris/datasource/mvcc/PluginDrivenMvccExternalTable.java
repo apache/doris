@@ -159,18 +159,6 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return materializeLatest(Optional.empty(), true);
     }
 
-    /** Projects the retained read generation under the worker statement's normal partition planning policy. */
-    public PluginDrivenMvccSnapshot loadRewriteGroupSnapshot(PluginDrivenMvccSnapshot readSnapshot) {
-        ConnectorMvccSnapshot fence = readSnapshot.getConnectorSnapshot();
-        PluginDrivenMvccSnapshot groupSnapshot = materializeLatest(Optional.of(fence));
-        if (!fence.equals(groupSnapshot.getConnectorSnapshot())) {
-            // A concurrently dropped table or catalog can return the ordinary empty placeholder.
-            throw new IllegalStateException("Cannot load rewrite read snapshot " + fence.getSnapshotId()
-                    + " for " + getName());
-        }
-        return groupSnapshot;
-    }
-
     private PluginDrivenMvccSnapshot materializeLatest(Optional<ConnectorMvccSnapshot> existingFence,
             boolean deferForRewrite) {
         makeSureInitialized();
