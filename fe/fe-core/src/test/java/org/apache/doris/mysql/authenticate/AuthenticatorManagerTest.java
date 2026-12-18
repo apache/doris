@@ -26,6 +26,7 @@ import org.apache.doris.authentication.BasicPrincipal;
 import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
 import org.apache.doris.authentication.spi.AuthenticationPlugin;
+import org.apache.doris.authentication.spi.AuthenticationPluginFactory;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.Config;
@@ -181,10 +182,19 @@ class AuthenticatorManagerTest {
         AuthenticationIntegrationMgr integrations = Mockito.mock(AuthenticationIntegrationMgr.class);
         Mockito.when(integrations.getAuthenticationIntegration("company_login")).thenReturn(meta);
         Mockito.when(env.getAuthenticationIntegrationMgr()).thenReturn(integrations);
-        AuthenticationPluginManager plugins = Mockito.mock(AuthenticationPluginManager.class);
+        AuthenticationPluginManager plugins = new AuthenticationPluginManager();
         AuthenticationPlugin plugin = Mockito.mock(AuthenticationPlugin.class);
-        Mockito.when(plugins.hasFactory("aws_iam")).thenReturn(true);
-        Mockito.when(plugins.getPlugin(Mockito.any())).thenReturn(plugin);
+        plugins.registerFactory(new AuthenticationPluginFactory() {
+            @Override
+            public String name() {
+                return "aws_iam";
+            }
+
+            @Override
+            public AuthenticationPlugin create() {
+                return plugin;
+            }
+        });
         Mockito.when(plugin.supports(Mockito.any())).thenReturn(true);
         Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(new AuthenticationIntegrationRuntime(plugins));
         return plugin;

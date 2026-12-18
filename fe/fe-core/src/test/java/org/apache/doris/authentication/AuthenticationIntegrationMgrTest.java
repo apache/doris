@@ -210,6 +210,24 @@ class AuthenticationIntegrationMgrTest {
     }
 
     @Test
+    void testNoOpPropertyAlterDoesNotMarkRuntimeDirty() throws Exception {
+        AuthenticationIntegrationMgr mgr = new AuthenticationIntegrationMgr();
+        mgr.createAuthenticationIntegration("corp_ldap", false, map(
+                "type", "ldap",
+                "ldap.server", "ldap://127.0.0.1:389"), "comment", CREATE_USER);
+        Mockito.clearInvocations(editLog, runtime);
+
+        // Same-value SET and absent-key UNSET still persist metadata/EditLog, without dirtying runtime cache.
+        mgr.alterAuthenticationIntegrationProperties(
+                "corp_ldap", map("ldap.server", "ldap://127.0.0.1:389"), ALTER_USER);
+        mgr.alterAuthenticationIntegrationUnsetProperties(
+                "corp_ldap", set("ldap.nonexistent"), ALTER_USER);
+
+        Mockito.verify(editLog, Mockito.times(2)).logAlterAuthenticationIntegration(Mockito.any());
+        Mockito.verifyNoInteractions(runtime);
+    }
+
+    @Test
     void testWriteReadRoundTrip() throws IOException, DdlException {
         AuthenticationIntegrationMgr mgr = new AuthenticationIntegrationMgr();
         AuthenticationIntegrationMeta meta = AuthenticationIntegrationMeta.fromCreateSql(

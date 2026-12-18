@@ -93,8 +93,10 @@ public class AuthenticationIntegrationMgr implements Writable {
             AuthenticationIntegrationMeta updated = current.withAlterProperties(properties, alterUser);
             nameToIntegration.put(integrationName, updated);
             Env.getCurrentEnv().getEditLog().logAlterAuthenticationIntegration(updated);
-            Env.getCurrentEnv().getAuthenticationIntegrationRuntime().markAuthenticationIntegrationDirty(
-                    integrationName);
+            if (!current.hasSameRuntimeConfig(updated)) {
+                Env.getCurrentEnv().getAuthenticationIntegrationRuntime().markAuthenticationIntegrationDirty(
+                        integrationName);
+            }
         } finally {
             writeUnlock();
         }
@@ -108,8 +110,10 @@ public class AuthenticationIntegrationMgr implements Writable {
             AuthenticationIntegrationMeta updated = current.withUnsetProperties(propertiesToUnset, alterUser);
             nameToIntegration.put(integrationName, updated);
             Env.getCurrentEnv().getEditLog().logAlterAuthenticationIntegration(updated);
-            Env.getCurrentEnv().getAuthenticationIntegrationRuntime().markAuthenticationIntegrationDirty(
-                    integrationName);
+            if (!current.hasSameRuntimeConfig(updated)) {
+                Env.getCurrentEnv().getAuthenticationIntegrationRuntime().markAuthenticationIntegrationDirty(
+                        integrationName);
+            }
         } finally {
             writeUnlock();
         }
@@ -157,27 +161,52 @@ public class AuthenticationIntegrationMgr implements Writable {
     }
 
     public void replayCreateAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
+        replayCreateAuthenticationIntegration(meta, null);
+    }
+
+    public void replayCreateAuthenticationIntegration(
+            AuthenticationIntegrationMeta meta, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
             nameToIntegration.put(meta.getName(), meta);
+            if (runtime != null) {
+                runtime.replayUpsertAuthenticationIntegration(meta);
+            }
         } finally {
             writeUnlock();
         }
     }
 
     public AuthenticationIntegrationMeta replayAlterAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
+        return replayAlterAuthenticationIntegration(meta, null);
+    }
+
+    public AuthenticationIntegrationMeta replayAlterAuthenticationIntegration(
+            AuthenticationIntegrationMeta meta, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
-            return nameToIntegration.put(meta.getName(), meta);
+            AuthenticationIntegrationMeta previous = nameToIntegration.put(meta.getName(), meta);
+            if (runtime != null && (previous == null || !previous.hasSameRuntimeConfig(meta))) {
+                runtime.replayUpsertAuthenticationIntegration(meta);
+            }
+            return previous;
         } finally {
             writeUnlock();
         }
     }
 
     public void replayDropAuthenticationIntegration(DropAuthenticationIntegrationOperationLog log) {
+        replayDropAuthenticationIntegration(log, null);
+    }
+
+    public void replayDropAuthenticationIntegration(
+            DropAuthenticationIntegrationOperationLog log, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
             nameToIntegration.remove(log.getIntegrationName());
+            if (runtime != null) {
+                runtime.removeAuthenticationIntegration(log.getIntegrationName());
+            }
         } finally {
             writeUnlock();
         }

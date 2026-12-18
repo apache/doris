@@ -53,6 +53,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -266,9 +267,9 @@ public class AuthenticationPluginManagerTest {
 
     @Test
     @DisplayName("UT-HANDLER-PM-024: getPlugin recreates and closes cached plugin when config changes")
-    void testGetPluginRecreatesAndClosesWhenConfigChanges() throws AuthenticationException {
-        List<String> initialized = new ArrayList<>();
-        List<String> closed = new ArrayList<>();
+    void testGetPluginRecreatesAndClosesWhenConfigChanges() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
         pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
 
         AuthenticationIntegration v1 = AuthenticationIntegration.builder()
@@ -291,6 +292,7 @@ public class AuthenticationPluginManagerTest {
         Assertions.assertNotSame(first, second);
         Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
         Assertions.assertEquals(Arrays.asList("v1", "v2"), initialized);
+        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
         Assertions.assertEquals(Collections.singletonList("v1"), closed);
     }
 
@@ -512,7 +514,7 @@ public class AuthenticationPluginManagerTest {
 
     @Test
     @DisplayName("UT-HANDLER-PM-026: RuntimeException in close() does not abort eviction, replace, or clearCache")
-    void testCloseRuntimeExceptionDoesNotAbortEvictionOrClearCache() throws AuthenticationException {
+    void testCloseRuntimeExceptionDoesNotAbortEvictionOrClearCache() throws Exception {
         List<String> initialized = Collections.synchronizedList(new ArrayList<>());
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
         pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
@@ -563,6 +565,7 @@ public class AuthenticationPluginManagerTest {
         pluginManager.clearCache();
 
         Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
         Assertions.assertTrue(closed.contains("throwing_v1"));
         Assertions.assertTrue(closed.contains("throwing_v2"));
         Assertions.assertTrue(closed.contains("throwing_v3"));
@@ -609,6 +612,7 @@ public class AuthenticationPluginManagerTest {
             AuthenticationPlugin warmedC = pluginManager.getPlugin(fastC);
             Assertions.assertNotNull(warmedC);
             pluginManager.removePlugin("B");
+            Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
             Assertions.assertEquals(Collections.singletonList("fast_b"), closed);
 
             releaseSlowInit.countDown();
@@ -622,8 +626,8 @@ public class AuthenticationPluginManagerTest {
     }
 
     @Test
-    @DisplayName("UT-HANDLER-PM-028: detachPluginIfConfigMismatch preserves matching config and detaches stale")
-    void testDetachPluginIfConfigMismatchPreservesMatchingAndDetachesStale() throws AuthenticationException {
+    @DisplayName("UT-HANDLER-PM-028: retirePluginIfConfigMismatch preserves matching config and retires stale")
+    void testRetirePluginIfConfigMismatchPreservesMatchingAndRetiresStale() throws Exception {
         List<String> initialized = Collections.synchronizedList(new ArrayList<>());
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
         pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
@@ -652,27 +656,101 @@ public class AuthenticationPluginManagerTest {
                 .property("endpoint", "v1")
                 .build();
 
-        AuthenticationPluginManager.EvictionResult absentResult =
-                pluginManager.detachPluginIfConfigMismatch(absent);
-        Assertions.assertFalse(absentResult.isPreservedMatching());
-        Assertions.assertNull(absentResult.getDetachedPlugin());
+        Assertions.assertFalse(pluginManager.retirePluginIfConfigMismatch(absent));
 
         AuthenticationPlugin installedV1 = pluginManager.getPlugin(v1);
-        AuthenticationPluginManager.EvictionResult preservedResult =
-                pluginManager.detachPluginIfConfigMismatch(sameConfigDifferentComment);
-        Assertions.assertTrue(preservedResult.isPreservedMatching());
-        Assertions.assertNull(preservedResult.getDetachedPlugin());
-        Assertions.assertSame(installedV1, pluginManager.getCachedPlugin(sameConfigDifferentComment));
+        Assertions.assertTrue(pluginManager.retirePluginIfConfigMismatch(sameConfigDifferentComment));
+        try (AuthenticationPluginManager.PluginLease lease =
+                pluginManager.acquireCachedPluginLease(sameConfigDifferentComment)) {
+            Assertions.assertNotNull(lease);
+            Assertions.assertSame(installedV1, lease.getPlugin());
+        }
         Assertions.assertTrue(closed.isEmpty());
 
-        AuthenticationPluginManager.EvictionResult detachedResult =
-                pluginManager.detachPluginIfConfigMismatch(v2);
-        Assertions.assertFalse(detachedResult.isPreservedMatching());
-        Assertions.assertSame(installedV1, detachedResult.getDetachedPlugin());
+        Assertions.assertFalse(pluginManager.retirePluginIfConfigMismatch(v2));
         Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
-        Assertions.assertTrue(closed.isEmpty());
+        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
+        Assertions.assertEquals(Collections.singletonList("v1"), closed);
+    }
 
-        AuthenticationPluginManager.closePluginSafely("corp_rec", detachedResult.getDetachedPlugin());
+    @Test
+    @DisplayName("UT-HANDLER-PM-029: Concurrent cold lookups share a single plugin initialization")
+    void testConcurrentColdLookupsShareSingleInitialization() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch firstInitEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstInit = new CountDownLatch(1);
+        pluginManager.registerFactory(new BlockingInitPluginFactory(
+                initialized, closed, "shared_cold", firstInitEntered, releaseFirstInit));
+
+        AuthenticationIntegration integration = AuthenticationIntegration.builder()
+                .name("shared")
+                .type("blocking-init")
+                .property("endpoint", "shared_cold")
+                .build();
+
+        int concurrency = 4;
+        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
+        try {
+            Future<AuthenticationPlugin> first = executor.submit(() -> pluginManager.getPlugin(integration));
+            Assertions.assertTrue(firstInitEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for first cold initialization to enter");
+
+            List<Future<AuthenticationPlugin>> waiters = new ArrayList<>();
+            for (int i = 1; i < concurrency; i++) {
+                waiters.add(executor.submit(() -> pluginManager.getPlugin(integration)));
+            }
+
+            releaseFirstInit.countDown();
+            AuthenticationPlugin firstPlugin = first.get(5, TimeUnit.SECONDS);
+            Assertions.assertNotNull(firstPlugin);
+            for (Future<AuthenticationPlugin> waiter : waiters) {
+                Assertions.assertSame(firstPlugin, waiter.get(5, TimeUnit.SECONDS));
+            }
+            Assertions.assertEquals(Collections.singletonList("shared_cold"), initialized);
+            Assertions.assertTrue(closed.isEmpty());
+            Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
+        } finally {
+            releaseFirstInit.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-030: Retired plugin stays alive until active lease closes and closes off-thread")
+    void testRetiredPluginStaysAliveUntilActiveLeaseClosesAndClosesAsync() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch closeEntered = new CountDownLatch(1);
+        CountDownLatch releaseClose = new CountDownLatch(1);
+        pluginManager.registerFactory(new BlockingClosePluginFactory(
+                initialized, closed, closeEntered, releaseClose));
+
+        AuthenticationIntegration integration = AuthenticationIntegration.builder()
+                .name("leased")
+                .type("blocking-close")
+                .property("endpoint", "v1")
+                .build();
+
+        AuthenticationPluginManager.PluginLease activeLease = pluginManager.acquireOrCreatePluginLease(
+                integration, new Object(), null);
+        Assertions.assertNotNull(activeLease);
+        BlockingClosePlugin plugin = (BlockingClosePlugin) activeLease.getPlugin();
+        Assertions.assertFalse(plugin.isClosed());
+
+        // Removing while a lease is held detaches cache immediately without waiting for or triggering close().
+        pluginManager.removePlugin("leased");
+        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+        Assertions.assertFalse(plugin.isClosed());
+        Assertions.assertEquals(1, closeEntered.getCount());
+
+        // Releasing the last lease schedules async close() without blocking lease.close().
+        activeLease.close();
+        Assertions.assertTrue(closeEntered.await(5, TimeUnit.SECONDS),
+                "Timed out waiting for async close() to start");
+        releaseClose.countDown();
+        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(plugin.isClosed());
         Assertions.assertEquals(Collections.singletonList("v1"), closed);
     }
 
@@ -1009,6 +1087,68 @@ public class AuthenticationPluginManagerTest {
         @Override
         public String name() {
             return "blocking-init";
+        }
+    }
+
+    private static class BlockingClosePluginFactory implements AuthenticationPluginFactory {
+        private final List<String> initialized;
+        private final List<String> closed;
+        private final CountDownLatch closeEntered;
+        private final CountDownLatch releaseClose;
+
+        private BlockingClosePluginFactory(List<String> initialized, List<String> closed,
+                CountDownLatch closeEntered, CountDownLatch releaseClose) {
+            this.initialized = initialized;
+            this.closed = closed;
+            this.closeEntered = closeEntered;
+            this.releaseClose = releaseClose;
+        }
+
+        @Override
+        public String name() {
+            return "blocking-close";
+        }
+
+        @Override
+        public AuthenticationPlugin create() {
+            return new BlockingClosePlugin(initialized, closed, closeEntered, releaseClose);
+        }
+    }
+
+    private static class BlockingClosePlugin extends ConfigurableRecordingPlugin {
+        private final CountDownLatch closeEntered;
+        private final CountDownLatch releaseClose;
+        private final AtomicBoolean closedFlag = new AtomicBoolean(false);
+
+        private BlockingClosePlugin(List<String> initialized, List<String> closed,
+                CountDownLatch closeEntered, CountDownLatch releaseClose) {
+            super(initialized, closed);
+            this.closeEntered = closeEntered;
+            this.releaseClose = releaseClose;
+        }
+
+        @Override
+        public void close() {
+            closeEntered.countDown();
+            try {
+                if (!releaseClose.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Timed out waiting to release plugin close");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted during plugin close", e);
+            }
+            closedFlag.set(true);
+            super.close();
+        }
+
+        private boolean isClosed() {
+            return closedFlag.get();
+        }
+
+        @Override
+        public String name() {
+            return "blocking-close";
         }
     }
 
