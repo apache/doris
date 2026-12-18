@@ -20,6 +20,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 
 #include <limits>
+#include <type_traits>
 
 #include "common/exception.h"
 #include "common/status.h"
@@ -294,7 +295,17 @@ private:
                 }
             } else {
                 while (build_idx) {
-                    if (!visited[build_idx] && _eq(keys[probe_idx], build_keys[build_idx])) {
+                    if constexpr (std::is_same_v<Key, uint32_t> || std::is_same_v<Key, uint64_t>) {
+                        // The first equality-only probe marks every duplicate. In a chain
+                        // A -> B -> A, a visited A lets us stop for A, but not for B.
+                        if (_eq(keys[probe_idx], build_keys[build_idx])) {
+                            if (visited[build_idx]) {
+                                break;
+                            }
+                            visited[build_idx] = 1;
+                        }
+                    } else if (!visited[build_idx] && _eq(keys[probe_idx], build_keys[build_idx])) {
+                        // Keep skipping comparisons on visited rows for expensive keys like StringRef.
                         visited[build_idx] = 1;
                     }
                     build_idx = next[build_idx];
