@@ -22,6 +22,7 @@
 
 #include "util/defer_op.h"
 // IWYU pragma: no_include <bits/chrono.h>
+#include <algorithm>
 #include <chrono> // IWYU pragma: keep
 #include <map>
 #include <memory>
@@ -234,35 +235,39 @@ Status EnginePublishVersionTask::execute() {
                     _engine.txn_manager()->update_tablet_version_txn(
                             tablet_info.tablet_id, version.second, transaction_id);
                 }
-                int64_t max_version;
+                int64_t actual_max_version;
+                int64_t schema_change_required_version;
                 TabletState tablet_state;
-                bool allow_discontinuous_version = false;
+                bool is_shadow_tablet;
+                bool schema_change_conversion_started;
+                auto read_tablet_state_unlocked = [&]() {
+                    actual_max_version = tablet->max_version_unlocked();
+                    tablet_state = tablet->tablet_state();
+                    is_shadow_tablet = tablet_state == TabletState::TABLET_NOTREADY &&
+                                       !tablet->tablet_meta()->in_restore_mode();
+                    schema_change_conversion_started =
+                            tablet->schema_change_conversion_started_unlocked();
+                    schema_change_required_version =
+                            tablet->schema_change_required_version_unlocked();
+                };
                 {
                     std::shared_lock rdlock(tablet->get_header_lock());
-                    max_version = tablet->max_version_unlocked();
-                    tablet_state = tablet->tablet_state();
-                    allow_discontinuous_version =
-                            tablet_state == TabletState::TABLET_NOTREADY &&
-                            !tablet->tablet_meta()->in_restore_mode() &&
-                            !tablet->schema_change_conversion_started_unlocked();
+                    read_tablet_state_unlocked();
                 }
-                // Fast path above only takes shared_lock. Only when a pre-conversion shadow
-                // tablet sees a discontinuous version do we take the exclusive lock and re-check
-                // before recording the missing-version bound.
-                if (allow_discontinuous_version && version.first > max_version + 1) {
+
+                // Before conversion, history must cover the predecessor of every admitted jump.
+                if (is_shadow_tablet && !schema_change_conversion_started &&
+                    version.first > actual_max_version + 1) {
                     std::lock_guard wrlock(tablet->get_header_lock());
-                    max_version = tablet->max_version_unlocked();
-                    tablet_state = tablet->tablet_state();
-                    allow_discontinuous_version =
-                            tablet_state == TabletState::TABLET_NOTREADY &&
-                            !tablet->tablet_meta()->in_restore_mode() &&
-                            !tablet->schema_change_conversion_started_unlocked();
-                    if (allow_discontinuous_version && version.first > max_version + 1) {
-                        tablet->update_schema_change_max_missing_version_unlocked(version.first -
-                                                                                  1);
+                    // Conversion may have started while switching locks.
+                    read_tablet_state_unlocked();
+                    if (is_shadow_tablet && !schema_change_conversion_started &&
+                        version.first > actual_max_version + 1) {
+                        tablet->update_schema_change_required_version_unlocked(version.first - 1);
                     }
                 }
-                if (version.first != max_version + 1) {
+
+                if (version.first != actual_max_version + 1) {
                     if (tablet->check_version_exist(version)) {
                         _engine.txn_manager()->remove_txn_tablet_info(partition_id, transaction_id,
                                                                       tablet->tablet_id(),
@@ -270,21 +275,38 @@ Status EnginePublishVersionTask::execute() {
                         continue;
                     }
 
-                    // The versions during the schema change period need to be also continuous
-                    if (tablet_state == TabletState::TABLET_NOTREADY &&
-                        !allow_discontinuous_version) {
-                        if (max_version > 1 && version.first > max_version) {
+                    if (is_shadow_tablet) {
+                        // History may still be installing rowsets. Defer gaps beyond its
+                        // coverage without cloning the active shadow tablet.
+                        if (schema_change_conversion_started &&
+                            version.first >
+                                    std::max(actual_max_version, schema_change_required_version) +
+                                            1) {
                             _handle_publish_version_not_continuous(
                                     partition_id, tablet_info, tablet, version,
-                                    par_ver_info.commit_tso, max_version, first_time_update, res,
-                                    attach_changelog.column_mappings);
+                                    par_ver_info.commit_tso,
+                                    std::max(actual_max_version, schema_change_required_version),
+                                    first_time_update, res, attach_changelog.column_mappings,
+                                    /*allow_clone=*/false);
                             continue;
                         }
-                    } else if (tablet_state != TabletState::TABLET_NOTREADY) {
-                        _handle_publish_version_not_continuous(partition_id, tablet_info, tablet,
-                                                               version, par_ver_info.commit_tso,
-                                                               max_version, first_time_update, res,
-                                                               attach_changelog.column_mappings);
+                    } else if (tablet_state == TabletState::TABLET_NOTREADY) {
+                        // Restore tablets retain the original continuity check.
+                        Version max_continuous_version = {-1, 0};
+                        tablet->max_continuous_version_from_beginning(&max_continuous_version);
+                        if (actual_max_version > 1 && version.first > actual_max_version &&
+                            max_continuous_version.second != actual_max_version) {
+                            _handle_publish_version_not_continuous(
+                                    partition_id, tablet_info, tablet, version,
+                                    par_ver_info.commit_tso, actual_max_version, first_time_update,
+                                    res, attach_changelog.column_mappings);
+                            continue;
+                        }
+                    } else {
+                        _handle_publish_version_not_continuous(
+                                partition_id, tablet_info, tablet, version, par_ver_info.commit_tso,
+                                actual_max_version, first_time_update, res,
+                                attach_changelog.column_mappings);
                         continue;
                     }
                 }
@@ -397,8 +419,8 @@ void EnginePublishVersionTask::_handle_publish_version_not_continuous(
         int64_t partition_id, const TabletInfo& tablet_info, const TabletSharedPtr& tablet,
         const Version& version, const int64_t commit_tso, int64_t max_version,
         bool first_time_update, Status& res,
-        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings) {
-    if (config::enable_auto_clone_on_mow_publish_missing_version) {
+        std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings, bool allow_clone) {
+    if (allow_clone && config::enable_auto_clone_on_mow_publish_missing_version) {
         LOG_INFO("mow publish submit missing rowset clone task.")
                 .tag("tablet_id", tablet->tablet_id())
                 .tag("version", version.second)

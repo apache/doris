@@ -331,7 +331,7 @@ Status StorageEngine::_open() {
         if (tablet->tablet_state() != TABLET_NOTREADY || tablet->tablet_meta()->in_restore_mode()) {
             return;
         }
-        tablet->rebuild_schema_change_max_missing_version_unlocked();
+        tablet->rebuild_schema_change_required_version_unlocked();
     });
 
     _disk_num = cast_set<int>(dirs.size());

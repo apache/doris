@@ -1017,7 +1017,7 @@ Status Tablet::capture_rs_readers(const Version& spec_version, std::vector<RowSe
     return Status::OK();
 }
 
-void Tablet::rebuild_schema_change_max_missing_version_unlocked() {
+void Tablet::rebuild_schema_change_required_version_unlocked() {
     Versions existing_versions;
     const auto& all_rs_metas = _tablet_meta->all_rs_metas();
     existing_versions.reserve(all_rs_metas.size());
@@ -1037,7 +1037,7 @@ void Tablet::rebuild_schema_change_max_missing_version_unlocked() {
         last_end = std::max(last_end, ver.second);
     }
     if (max_missing >= 0) {
-        update_schema_change_max_missing_version_unlocked(max_missing);
+        update_schema_change_required_version_unlocked(max_missing);
     }
 }
 

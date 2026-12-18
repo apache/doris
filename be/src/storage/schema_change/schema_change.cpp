@@ -27,7 +27,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <roaring/roaring.hh>
 #include <thread>
 #include <tuple>
@@ -48,6 +47,7 @@
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "cpp/sync_point.h"
 #include "exec/common/util.hpp"
 #include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -998,85 +998,88 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
 
         do {
             RowsetSharedPtr max_rowset;
-            static constexpr auto kWaitBaseVersionTimeout = std::chrono::seconds(10);
-            static constexpr auto kWaitBaseVersionInterval = std::chrono::milliseconds(50);
-            auto wait_timeout =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(kWaitBaseVersionTimeout);
-            DBUG_EXECUTE_IF(
-                    "SchemaChangeJob._do_process_alter_tablet.wait_base_version_timeout_ms", {
-                        wait_timeout = std::chrono::milliseconds(dp->param<int>("timeout_ms", 100));
-                    });
-            std::optional<std::chrono::steady_clock::time_point> wait_deadline;
-
-            while (true) {
-                versions_to_be_changed.clear();
-                max_rowset.reset();
-                // get history data to be converted and it will check if there is hold in base tablet
-                res = _get_versions_to_be_changed(&versions_to_be_changed, &max_rowset);
-                if (!res) {
-                    LOG(WARNING) << "fail to get version to be changed. res=" << res;
-                    break;
-                }
-
-                DBUG_EXECUTE_IF("SchemaChangeJob.process_alter_tablet.alter_fail", {
-                    res = Status::InternalError(
-                            "inject alter tablet failed. base_tablet={}, new_tablet={}",
-                            request.base_tablet_id, request.new_tablet_id);
-                    LOG(WARNING) << "inject error. res=" << res;
-                    break;
-                });
-
-                int64_t required_version = request.alter_version;
-                if (_new_tablet->enable_unique_key_merge_on_write()) {
-                    required_version =
-                            std::max(required_version,
-                                     _new_tablet->schema_change_max_missing_version_unlocked());
-                }
-                int64_t base_max_version = max_rowset == nullptr ? 0 : max_rowset->end_version();
-                // History must cover the gaps admitted by publish scheduling.
-                if (max_rowset != nullptr && base_max_version >= required_version) {
-                    break;
-                }
-
-                // If base already satisfies FE's alter_version but lags behind the shadow
-                // tablet's missing-version bound, freeze further advances and wait outside
-                // tablet locks for the in-flight base publish to land.
-                if (_new_tablet->enable_unique_key_merge_on_write() && max_rowset != nullptr &&
-                    base_max_version >= request.alter_version && !_local_storage_engine.stopped()) {
-                    _new_tablet->set_schema_change_conversion_started_unlocked();
-                    if (!wait_deadline.has_value()) {
-                        wait_deadline = std::chrono::steady_clock::now() + wait_timeout;
-                    }
-                    if (std::chrono::steady_clock::now() < *wait_deadline) {
-                        new_tablet_wlock.unlock();
-                        base_tablet_wlock.unlock();
-                        new_tablet_lock.unlock();
-                        base_tablet_lock.unlock();
-
-                        std::this_thread::sleep_for(kWaitBaseVersionInterval);
-
-                        base_tablet_lock.lock();
-                        new_tablet_lock.lock();
-                        base_tablet_wlock.lock();
-                        new_tablet_wlock.lock();
-                        continue;
-                    }
-                    res = Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR>(
-                            "base tablet's max version={} is less than required version={} "
-                            "(request alter_version={}), wait timed out",
-                            base_max_version, required_version, request.alter_version);
-                    break;
-                }
-
-                res = Status::InternalError(
-                        "base tablet's max version={} is less than required version={} "
-                        "(request alter_version={})",
-                        base_max_version, required_version, request.alter_version);
-                break;
-            }
+            // get history data to be converted and it will check if there is hold in base tablet
+            res = _get_versions_to_be_changed(&versions_to_be_changed, &max_rowset);
             if (!res) {
+                LOG(WARNING) << "fail to get version to be changed. res=" << res;
                 break;
             }
+
+            DBUG_EXECUTE_IF("SchemaChangeJob.process_alter_tablet.alter_fail", {
+                res = Status::InternalError(
+                        "inject alter tablet failed. base_tablet={}, new_tablet={}",
+                        request.base_tablet_id, request.new_tablet_id);
+                LOG(WARNING) << "inject error. res=" << res;
+                break;
+            });
+
+            // should check the max_version >= request.alter_version, if not the convert is useless
+            if (max_rowset == nullptr || max_rowset->end_version() < request.alter_version) {
+                res = Status::InternalError(
+                        "base tablet's max version={} is less than request version={}",
+                        (max_rowset == nullptr ? 0 : max_rowset->end_version()),
+                        request.alter_version);
+                break;
+            }
+
+            const bool is_mow = _new_tablet->enable_unique_key_merge_on_write();
+            if (is_mow) {
+                int timeout_ms = 10000;
+                DBUG_EXECUTE_IF(
+                        "SchemaChangeJob._do_process_alter_tablet.wait_base_version_timeout_ms",
+                        { timeout_ms = dp->param<int>("timeout_ms", 100); });
+                const auto deadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+                auto wait_for_base_publish = [&]() {
+                    new_tablet_wlock.unlock();
+                    base_tablet_wlock.unlock();
+                    new_tablet_lock.unlock();
+                    base_tablet_lock.unlock();
+
+                    TEST_SYNC_POINT("SchemaChangeJob::wait_for_base_publish");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+                    base_tablet_lock.lock();
+                    new_tablet_lock.lock();
+                    base_tablet_wlock.lock();
+                    new_tablet_wlock.lock();
+                };
+
+                // Shadow publishes can raise the required version while the locks are released.
+                // Recheck it against the refreshed base history without extending the deadline.
+                while (max_rowset->end_version() <
+                       _new_tablet->schema_change_required_version_unlocked()) {
+                    if (_local_storage_engine.stopped()) {
+                        res = Status::InternalError(
+                                "storage engine stopped waiting for base publishes, "
+                                "base_max_version={}, required_version={}, alter_version={}",
+                                max_rowset->end_version(),
+                                _new_tablet->schema_change_required_version_unlocked(),
+                                request.alter_version);
+                        break;
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        res = Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR>(
+                                "timed out waiting for base publishes, "
+                                "base_max_version={}, required_version={}, alter_version={}",
+                                max_rowset->end_version(),
+                                _new_tablet->schema_change_required_version_unlocked(),
+                                request.alter_version);
+                        break;
+                    }
+
+                    wait_for_base_publish();
+                    res = _get_versions_to_be_changed(&versions_to_be_changed, &max_rowset);
+                    if (!res) {
+                        break;
+                    }
+                }
+                if (!res) {
+                    break;
+                }
+            }
+
             // before calculating version_to_be_changed,
             // remove all data from new tablet, prevent to rewrite data(those double pushed when wait)
             LOG(INFO) << "begin to remove all data before end version from new tablet to prevent "
@@ -1105,6 +1108,11 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                 }
             }
             std::vector<RowsetSharedPtr> empty_vec;
+            if (is_mow) {
+                // Record the selected history before removing its physical coverage.
+                _new_tablet->update_schema_change_required_version_unlocked(
+                        max_rowset->end_version());
+            }
             RETURN_IF_ERROR(_new_tablet->delete_rowsets(rowsets_to_delete, false));
             // inherit cumulative_layer_point from base_tablet
             // check if new_tablet.ce_point > base_tablet.ce_point?
@@ -1170,7 +1178,7 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                     break;
                 }
             }
-            if (res.ok() && _new_tablet->enable_unique_key_merge_on_write()) {
+            if (res.ok() && is_mow) {
                 _new_tablet->set_schema_change_conversion_started_unlocked();
             }
         } while (false);
