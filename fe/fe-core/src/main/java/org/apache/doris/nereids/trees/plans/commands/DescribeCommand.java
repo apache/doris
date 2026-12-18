@@ -21,6 +21,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.MysqlTable;
@@ -40,6 +41,7 @@ import org.apache.doris.common.proc.ProcService;
 import org.apache.doris.common.proc.RemoteIndexSchemaProcDir;
 import org.apache.doris.common.proc.RemoteIndexSchemaProcNode;
 import org.apache.doris.common.proc.TableProcDir;
+import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalTable;
@@ -87,15 +89,13 @@ public class DescribeCommand extends ShowCommand {
 
     private TableNameInfo dbTableName;
     private boolean isAllTables = false;
-    private boolean isOlapTable = false;
+    private ShowResultSetMetaData allMetaData;
     private boolean showComment = false;
 
     private PartitionNamesInfo partitionNames;
 
     private TableValuedFunctionRefInfo tableValuedFunctionRefInfo;
     private boolean isTableValuedFunction;
-
-    private List<List<String>> rows = new LinkedList<List<String>>();
 
     public DescribeCommand(TableNameInfo dbTableName, boolean isAllTables, PartitionNamesInfo partitionNames) {
         super(PlanType.DESCRIBE);
@@ -145,6 +145,24 @@ public class DescribeCommand extends ShowCommand {
         return builder.build();
     }
 
+    private static ShowResultSetMetaData getJdbcMetaData() {
+        // The protocol uses the metadata width to serialize each row, including Resource and TableType.
+        ShowResultSetMetaData.Builder builder = ShowResultSetMetaData.builder();
+        for (String name : Arrays.asList("JdbcUrl", "User", "Password", "DriverClass", "DriverUrl", "Table",
+                "Resource", "TableType")) {
+            builder.addColumn(new Column(name, ScalarType.createStringType()));
+        }
+        return builder.build();
+    }
+
+    private static List<String> describeJdbcTable(JdbcTable table) {
+        // URLs may carry credentials independently of the password field.
+        return Arrays.asList(PrintableMap.redactProperty(JdbcResource.JDBC_URL, table.getJdbcUrl()),
+                table.getJdbcUser(), PrintableMap.PASSWORD_MASK, table.getDriverClass(),
+                PrintableMap.redactProperty(JdbcResource.DRIVER_URL, table.getDriverUrl()),
+                table.getExternalTableName(), table.getResourceName(), table.getJdbcTypeName());
+    }
+
     /**
      * initEmptyRow
      */
@@ -170,13 +188,61 @@ public class DescribeCommand extends ShowCommand {
                 builder.addColumn(new Column(IndexSchemaProcNode.COMMENT_COLUMN_TITLE, ScalarType.createStringType()));
             }
             return builder.build();
-        } else {
-            if (isOlapTable) {
-                return getAllMetaData();
-            } else {
-                return getMysqlMetaData();
-            }
         }
+        return allMetaData == null ? getMysqlMetaData() : allMetaData;
+    }
+
+    private void checkShowPrivilege(ConnectContext ctx) throws AnalysisException {
+        checkShowPrivilege(ctx, dbTableName.getTbl());
+    }
+
+    private void checkShowPrivilege(ConnectContext ctx, String table) throws AnalysisException {
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, dbTableName.getCtl(),
+                dbTableName.getDb(), table, PrivPredicate.SHOW)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "DESCRIBE",
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(), dbTableName.toString());
+        }
+    }
+
+    private static ShowResultSetMetaData getAllMetaDataForTable(TableIf table) {
+        if (table instanceof OlapTable) {
+            return getAllMetaData();
+        }
+        return table.getType() == TableIf.TableType.JDBC ? getJdbcMetaData() : getMysqlMetaData();
+    }
+
+    private Optional<SysTableResolver.SysTableDescribe> resolveSystemTable(ConnectContext ctx, DatabaseIf db)
+            throws UserException {
+        // A real table containing '$' takes precedence over the system-table suffix.
+        Pair<String, String> names = SysTable.getTableNameWithSysTableName(dbTableName.getTbl());
+        if (Strings.isNullOrEmpty(names.second) || db.getTableNullable(dbTableName.getTbl()) != null) {
+            return Optional.empty();
+        }
+        checkShowPrivilege(ctx, names.first);
+        TableIf base = db.getTableOrDdlException(names.first);
+        Optional<SysTableResolver.SysTableDescribe> resolved = SysTableResolver.resolveForDescribe(
+                base, dbTableName.getCtl(), dbTableName.getDb(), dbTableName.getTbl());
+        if (!resolved.isPresent()) {
+            throw new AnalysisException("sys table not found: " + names.second);
+        }
+        return resolved;
+    }
+
+    ShowResultSetMetaData getPrepareMetaData(ConnectContext ctx) throws UserException {
+        if (!isAllTables) {
+            return getMetaData();
+        }
+        // COM_STMT_PREPARE needs the table-specific columns before doRun builds any result rows.
+        dbTableName.analyze(ctx);
+        CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
+        DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
+        // Native system tables return the same six columns before ordinary ALL validation in doRun.
+        if (resolveSystemTable(ctx, db).filter(SysTableResolver.SysTableDescribe::isNative).isPresent()) {
+            return getMysqlMetaData();
+        }
+        checkShowPrivilege(ctx);
+        Util.prohibitExternalCatalog(dbTableName.getCtl(), getClass().getSimpleName() + " ALL");
+        return getAllMetaDataForTable(db.getTableOrDdlException(dbTableName.getTbl()));
     }
 
     /**
@@ -196,43 +262,34 @@ public class DescribeCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        // A prepared statement reuses this command. Each result must retain only its own rows.
+        List<List<String>> rows = new LinkedList<>();
         if (dbTableName != null) {
             dbTableName.analyze(ctx);
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
             DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
-            TableIf fullTable = db.getTableNullable(dbTableName.getTbl());
-            if (fullTable == null) {
-                Pair<String, String> tableNameWithSysTableName
-                        = SysTable.getTableNameWithSysTableName(dbTableName.getTbl());
-                if (!Strings.isNullOrEmpty(tableNameWithSysTableName.second)) {
-                    TableIf table = db.getTableOrDdlException(tableNameWithSysTableName.first);
-                    Optional<SysTableResolver.SysTableDescribe> sysTableDescribeOpt =
-                            SysTableResolver.resolveForDescribe(
-                                    table, dbTableName.getCtl(), dbTableName.getDb(), dbTableName.getTbl());
-                    if (!sysTableDescribeOpt.isPresent()) {
-                        throw new AnalysisException("sys table not found: " + tableNameWithSysTableName.second);
+            Optional<SysTableResolver.SysTableDescribe> resolved = resolveSystemTable(ctx, db);
+            if (resolved.isPresent()) {
+                SysTableResolver.SysTableDescribe sysTableDescribe = resolved.get();
+                if (sysTableDescribe.isNative()) {
+                    ExternalTable sysTable = sysTableDescribe.getSysExternalTable();
+                    List<Column> columns = sysTable.getFullSchema();
+                    for (Column column : columns) {
+                        List<String> row = Arrays.asList(
+                                column.getName(),
+                                column.getOriginType().hideVersionForVersionColumn(true),
+                                column.isAllowNull() ? "Yes" : "No",
+                                ((Boolean) column.isKey()).toString(),
+                                column.getDefaultValue() == null
+                                        ? FeConstants.null_string : column.getDefaultValue(),
+                                "NONE");
+                        rows.add(row);
                     }
-                    SysTableResolver.SysTableDescribe sysTableDescribe = sysTableDescribeOpt.get();
-                    if (sysTableDescribe.isNative()) {
-                        ExternalTable sysTable = sysTableDescribe.getSysExternalTable();
-                        List<Column> columns = sysTable.getFullSchema();
-                        for (Column column : columns) {
-                            List<String> row = Arrays.asList(
-                                    column.getName(),
-                                    column.getOriginType().hideVersionForVersionColumn(true),
-                                    column.isAllowNull() ? "Yes" : "No",
-                                    ((Boolean) column.isKey()).toString(),
-                                    column.getDefaultValue() == null
-                                            ? FeConstants.null_string : column.getDefaultValue(),
-                                    "NONE");
-                            rows.add(row);
-                        }
-                        return new ShowResultSet(getMetaData(), rows);
-                    }
-
-                    isTableValuedFunction = true;
-                    tableValuedFunctionRefInfo = sysTableDescribe.getTvfRef();
+                    return new ShowResultSet(isAllTables ? getMysqlMetaData() : getMetaData(), rows);
                 }
+
+                isTableValuedFunction = true;
+                tableValuedFunctionRefInfo = sysTableDescribe.getTvfRef();
             }
         }
 
@@ -260,17 +317,7 @@ public class DescribeCommand extends ShowCommand {
             }
         }
 
-        if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(),
-                        dbTableName.getCtl(),
-                        dbTableName.getDb(),
-                        dbTableName.getTbl(),
-                        PrivPredicate.SHOW)) {
-            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "DESCRIBE",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
-                    dbTableName.toString());
-        }
-
+        checkShowPrivilege(ctx);
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
         DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
         TableIf table = db.getTableOrDdlException(dbTableName.getTbl());
@@ -314,8 +361,8 @@ public class DescribeCommand extends ShowCommand {
                 }
             } else {
                 Util.prohibitExternalCatalog(dbTableName.getCtl(), this.getClass().getSimpleName() + " ALL");
+                allMetaData = getAllMetaDataForTable(table);
                 if (table instanceof OlapTable) {
-                    isOlapTable = true;
                     OlapTable olapTable = (OlapTable) table;
                     Set<String> bfColumns = olapTable.getCopiedBfColumns();
                     Map<Long, List<Column>> indexIdToSchema = olapTable.getIndexIdToSchema();
@@ -387,7 +434,6 @@ public class DescribeCommand extends ShowCommand {
                         }
                     } // end for indices
                 } else if (table.getType() == TableIf.TableType.ODBC) {
-                    isOlapTable = false;
                     OdbcTable odbcTable = (OdbcTable) table;
                     List<String> row = Arrays.asList(odbcTable.getHost(),
                             odbcTable.getPort(),
@@ -399,19 +445,8 @@ public class DescribeCommand extends ShowCommand {
                             odbcTable.getOdbcTableTypeName());
                     rows.add(row);
                 } else if (table.getType() == TableIf.TableType.JDBC) {
-                    isOlapTable = false;
-                    JdbcTable jdbcTable = (JdbcTable) table;
-                    List<String> row = Arrays.asList(jdbcTable.getJdbcUrl(),
-                            jdbcTable.getJdbcUser(),
-                            jdbcTable.getJdbcPasswd(),
-                            jdbcTable.getDriverClass(),
-                            jdbcTable.getDriverUrl(),
-                            jdbcTable.getExternalTableName(),
-                            jdbcTable.getResourceName(),
-                            jdbcTable.getJdbcTypeName());
-                    rows.add(row);
+                    rows.add(describeJdbcTable((JdbcTable) table));
                 } else if (table.getType() == TableIf.TableType.MYSQL) {
-                    isOlapTable = false;
                     MysqlTable mysqlTable = (MysqlTable) table;
                     List<String> row = Arrays.asList(mysqlTable.getHost(),
                             mysqlTable.getPort(),
