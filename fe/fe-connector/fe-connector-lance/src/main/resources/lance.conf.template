@@ -19,3 +19,10 @@
 # query execution.
 # Default: 268435456 (256 MiB)
 # lance_catalog_arrow_memory_limit_bytes=268435456
+
+# Maximum total encoded ZoneMap index-file bytes read for one ordinary scan's FE fragment pruning.
+# Zero disables this optimization. Default: 8388608 (8 MiB). This is an index I/O budget, not a limit on
+# decoded native or Java memory. Statistics are reused within a statement, not cached across queries.
+# Only integer columns (excluding UInt64), a single logical ZoneMap per column, and fragments with
+# complete zone coverage and no overlays are eligible. Fragment reuse retains the existing scan plan.
+# lance_zonemap_pruning_max_bytes=8388608

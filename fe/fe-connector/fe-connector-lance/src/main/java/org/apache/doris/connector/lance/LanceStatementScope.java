@@ -17,10 +17,12 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -39,6 +41,7 @@ final class LanceStatementScope {
     static final String INDEX_METADATA_NAMESPACE = "lance.index_metadata";
     /** Namespace for the per-statement memo of the datasets file table functions name, one per resolved handle. */
     static final String FILE_METADATA_NAMESPACE = "lance.file_metadata";
+    static final String ZONEMAP_STATISTICS_NAMESPACE = "lance.zonemap_statistics";
 
     private LanceStatementScope() {
     }
@@ -93,5 +96,14 @@ final class LanceStatementScope {
         return ConnectorStatementScopes.resolveInStatement(session, INDEX_METADATA_NAMESPACE, handle.getDbName(),
                 versionKey(handle.getTableName(), metadata.getBranch(), String.valueOf(metadata.getVersion())),
                 loader);
+    }
+
+    static ZoneMapStatistics sharedZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
+            LanceTableMetadata metadata, Set<String> pruningColumnNames, Supplier<ZoneMapStatistics> loader) {
+        String pruningColumnKey = pruningColumnNames.stream().sorted()
+                .collect(java.util.stream.Collectors.joining(","));
+        return ConnectorStatementScopes.resolveInStatement(session, ZONEMAP_STATISTICS_NAMESPACE,
+                handle.getDbName(), versionKey(handle.getTableName(), metadata.getBranch(),
+                        String.valueOf(metadata.getVersion())) + "#" + pruningColumnKey, loader);
     }
 }

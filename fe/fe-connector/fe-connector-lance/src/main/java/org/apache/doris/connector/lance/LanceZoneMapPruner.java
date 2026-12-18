@@ -1,0 +1,199 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.lance;
+
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
+import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
+import org.apache.doris.connector.spi.pushdown.ConnectorOr;
+
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.lance.index.IndexType;
+import org.lance.index.scalar.ZoneStats;
+
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+
+/** Whole-fragment pruning only: unknown bounds always retain the fragment and BE rechecks the full filter. */
+final class LanceZoneMapPruner {
+    private static final int MAX_PRUNING_COLUMNS = 4;
+    private static final int MAX_PREDICATE_DEPTH = 32;
+
+    private LanceZoneMapPruner() {
+    }
+
+    /** Restrict JNI reads to supported predicate columns with one unambiguous logical ZoneMap. */
+    static Set<String> selectPruningColumns(LanceTableMetadata metadata, LanceIndexMetadata indexMetadata,
+            List<ConnectorExpression> pushedConjuncts) {
+        Set<String> predicateColumnNames = new HashSet<>();
+        for (ConnectorExpression predicate : pushedConjuncts) {
+            collectPredicateColumns(predicate, predicateColumnNames, 0);
+        }
+        Set<String> pruningColumnNames = new LinkedHashSet<>();
+        Set<String> resolvedColumnNames = new HashSet<>();
+        for (Field field : metadata.getSchema().getFields()) {
+            String normalizedColumnName = normalizeColumnName(field.getName());
+            if (!resolvedColumnNames.add(normalizedColumnName)
+                    || !LanceZoneMapValueComparator.forArrowType(field.getType()).isPresent()
+                    || !predicateColumnNames.contains(normalizedColumnName)) {
+                continue;
+            }
+            int columnFieldId = indexMetadata.getLanceFieldId(field.getName()).orElse(-1);
+            long logicalZoneMapIndexCount = indexMetadata.getIndexes().stream().filter(indexGroup -> {
+                LanceIndexSegmentInfo firstSegment = indexGroup.getSegments().get(0);
+                return firstSegment.getIndexType() == IndexType.ZONEMAP
+                        && !firstSegment.getFieldIds().isEmpty() && firstSegment.getFieldIds().get(0) == columnFieldId;
+            }).count();
+            // getZonemapStats(column) chooses the first logical ZoneMap without identifying it in its result.
+            if (logicalZoneMapIndexCount == 1 && pruningColumnNames.size() < MAX_PRUNING_COLUMNS) {
+                pruningColumnNames.add(field.getName());
+            }
+        }
+        return pruningColumnNames;
+    }
+
+    private static void collectPredicateColumns(ConnectorExpression predicate, Set<String> predicateColumnNames,
+            int predicateDepth) {
+        if (predicateDepth > MAX_PREDICATE_DEPTH) {
+            return;
+        }
+        if (predicate instanceof ConnectorAnd || predicate instanceof ConnectorOr) {
+            for (ConnectorExpression child : predicate.getChildren()) {
+                collectPredicateColumns(child, predicateColumnNames, predicateDepth + 1);
+            }
+        } else {
+            findPredicateColumn(predicate)
+                    .ifPresent(column -> predicateColumnNames.add(normalizeColumnName(column.getColumnName())));
+        }
+    }
+
+    /** The shared leaf-predicate contract for column selection and fragment evaluation. */
+    private static Optional<ConnectorColumnRef> findPredicateColumn(ConnectorExpression predicate) {
+        if (!(predicate instanceof ConnectorComparison || predicate instanceof ConnectorIn
+                || predicate instanceof ConnectorIsNull)) {
+            return Optional.empty();
+        }
+        List<ConnectorExpression> operands = predicate.getChildren();
+        if (operands.isEmpty() || !(operands.get(0) instanceof ConnectorColumnRef)) {
+            return Optional.empty();
+        }
+        return Optional.of((ConnectorColumnRef) operands.get(0));
+    }
+
+    /** One logical index and its fully covered fragments for a single column. */
+    static final class ColumnZoneMapStatistics {
+        private final String logicalIndexName;
+        private final Map<Long, List<ZoneStats>> zonesByFragmentId;
+        private final LanceZoneMapPredicateEvaluator predicateEvaluator;
+
+        ColumnZoneMapStatistics(String logicalIndexName, ArrowType columnType,
+                Map<Long, List<ZoneStats>> zonesByFragmentId) {
+            this.logicalIndexName = logicalIndexName;
+            this.zonesByFragmentId = zonesByFragmentId;
+            this.predicateEvaluator = new LanceZoneMapPredicateEvaluator(
+                    LanceZoneMapValueComparator.forArrowType(columnType).orElseThrow(
+                            () -> new IllegalArgumentException("Unsupported ZoneMap column type: " + columnType)));
+        }
+    }
+
+    /** Fragment IDs to exclude and the logical indexes consulted during this evaluation. */
+    static final class FragmentPruningResult {
+        static final FragmentPruningResult EMPTY =
+                new FragmentPruningResult(Collections.emptySet(), Collections.emptySet());
+
+        final Set<Long> prunedFragmentIds;
+        final Set<String> evaluatedIndexNames;
+
+        FragmentPruningResult(Set<Long> prunedFragmentIds, Set<String> evaluatedIndexNames) {
+            this.prunedFragmentIds = Collections.unmodifiableSet(new HashSet<>(prunedFragmentIds));
+            this.evaluatedIndexNames = Collections.unmodifiableSet(new TreeSet<>(evaluatedIndexNames));
+        }
+    }
+
+    /** Statistics shared by scans of the same pinned version within one statement. */
+    static final class ZoneMapStatistics {
+        static final ZoneMapStatistics EMPTY = new ZoneMapStatistics(Collections.emptyMap());
+
+        private final Map<String, ColumnZoneMapStatistics> columnStatisticsByName;
+
+        ZoneMapStatistics(Map<String, ColumnZoneMapStatistics> columnStatisticsByName) {
+            this.columnStatisticsByName = columnStatisticsByName;
+        }
+
+        FragmentPruningResult pruneFragments(List<LanceFragmentInfo> visibleFragments,
+                List<ConnectorExpression> pushedConjuncts) {
+            Set<Long> prunedFragmentIds = new HashSet<>();
+            Set<String> evaluatedIndexNames = new HashSet<>();
+            for (LanceFragmentInfo fragment : visibleFragments) {
+                for (ConnectorExpression predicate : pushedConjuncts) {
+                    if (!fragmentMayMatch(predicate, fragment.getId(), 0, evaluatedIndexNames)) {
+                        prunedFragmentIds.add(fragment.getId());
+                        break;
+                    }
+                }
+            }
+            return new FragmentPruningResult(prunedFragmentIds, evaluatedIndexNames);
+        }
+
+        private boolean fragmentMayMatch(ConnectorExpression predicate, long fragmentId, int predicateDepth,
+                Set<String> evaluatedIndexNames) {
+            if (predicateDepth > MAX_PREDICATE_DEPTH) {
+                return true;
+            }
+            if (predicate instanceof ConnectorAnd) {
+                return predicate.getChildren().stream()
+                        .allMatch(child -> fragmentMayMatch(child, fragmentId, predicateDepth + 1,
+                                evaluatedIndexNames));
+            }
+            if (predicate instanceof ConnectorOr) {
+                return predicate.getChildren().stream()
+                        .anyMatch(child -> fragmentMayMatch(child, fragmentId, predicateDepth + 1,
+                                evaluatedIndexNames));
+            }
+            Optional<ConnectorColumnRef> predicateColumn = findPredicateColumn(predicate);
+            if (!predicateColumn.isPresent()) {
+                return true;
+            }
+            String columnName = normalizeColumnName(predicateColumn.get().getColumnName());
+            ColumnZoneMapStatistics columnStatistics = columnStatisticsByName.get(columnName);
+            List<ZoneStats> fragmentZones = columnStatistics == null ? null
+                    : columnStatistics.zonesByFragmentId.get(fragmentId);
+            if (fragmentZones == null) {
+                return true;
+            }
+            evaluatedIndexNames.add(columnStatistics.logicalIndexName);
+            return fragmentZones.stream()
+                    .anyMatch(zone -> columnStatistics.predicateEvaluator.zoneMayMatch(predicate, zone));
+        }
+    }
+
+    static String normalizeColumnName(String columnName) {
+        return columnName.toLowerCase(Locale.ROOT);
+    }
+}

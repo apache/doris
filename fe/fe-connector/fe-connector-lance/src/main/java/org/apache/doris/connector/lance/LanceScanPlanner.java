@@ -18,6 +18,7 @@
 package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceSearchPlan.VectorIndexStatus;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.FragmentPruningResult;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
@@ -61,11 +62,20 @@ final class LanceScanPlanner {
     static LanceScanPlan plan(LanceTableMetadata metadata, LancePredicateConverter converter,
             List<ConnectorExpression> pushedConjuncts, int fragmentsPerSplit,
             Supplier<LanceIndexMetadata> indexMetadata) {
+        return plan(metadata, converter, pushedConjuncts, fragmentsPerSplit, indexMetadata,
+                FragmentPruningResult.EMPTY);
+    }
+
+    static LanceScanPlan plan(LanceTableMetadata metadata, LancePredicateConverter converter,
+            List<ConnectorExpression> pushedConjuncts, int fragmentsPerSplit,
+            Supplier<LanceIndexMetadata> indexMetadata, FragmentPruningResult fragmentPruningResult) {
         if (fragmentsPerSplit < 0) {
             throw new DorisConnectorException("lance_fragments_per_split must be non-negative");
         }
         Map<Long, LanceFragmentInfo> visibleFragments = visibleFragments(metadata);
         int fragmentCount = visibleFragments.size();
+        visibleFragments.keySet().removeAll(fragmentPruningResult.prunedFragmentIds);
+        int prunedFragmentCount = fragmentCount - visibleFragments.size();
         if (fragmentsPerSplit > 0) {
             // Keep the debug grouping exact, even when it produces fewer splits than BEs.
             LanceSplitBuilder splits = new LanceSplitBuilder(metadata.getDatasetUri(), metadata.getVersion(), 0);
@@ -92,7 +102,8 @@ final class LanceScanPlanner {
                 || LanceScalarIndexPlanner.shouldDisableFragmentIndex(pushedConjuncts));
         return new LanceScanPlan(splits, fragmentCount, 0,
                 scalarIndexPlan == null ? null : scalarIndexPlan.indexName, indexSegments, indexedFragments,
-                scalarIndexPlan == null ? 0 : fragmentCount - indexedFragments);
+                scalarIndexPlan == null ? 0 : visibleFragments.size() - indexedFragments, prunedFragmentCount,
+                fragmentPruningResult.evaluatedIndexNames);
     }
 
     /**

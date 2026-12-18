@@ -19,6 +19,7 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.index.ConnectorIndex;
 import org.apache.doris.filesystem.properties.StorageProperties;
@@ -59,6 +60,7 @@ import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -103,6 +105,7 @@ final class LanceCatalogClient implements AutoCloseable {
     private final LanceCatalogProperties properties;
     private final Supplier<List<StorageProperties>> storageProperties;
     private final LongSupplier arrowMemoryLimitBytes;
+    private final LongSupplier zoneMapPruningMaxBytes;
     private final ResourceFactory resources;
     private final Ticker ticker;
     /** The catalog's secrets to strip from provider errors: its REST credentials and credential headers. */
@@ -123,15 +126,29 @@ final class LanceCatalogClient implements AutoCloseable {
                 Ticker.systemTicker());
     }
 
+    LanceCatalogClient(LanceCatalogProperties properties, Supplier<List<StorageProperties>> storageProperties,
+            LongSupplier arrowMemoryLimitBytes, LongSupplier zoneMapPruningMaxBytes) {
+        this(properties, storageProperties, arrowMemoryLimitBytes, new LanceResourceFactory(),
+                Ticker.systemTicker(), zoneMapPruningMaxBytes);
+    }
+
     /**
      * @param resources where each generation's allocator, namespace and Session come from
      * @param ticker the clock of the table-access cache
      */
     LanceCatalogClient(LanceCatalogProperties properties, Supplier<List<StorageProperties>> storageProperties,
             LongSupplier arrowMemoryLimitBytes, ResourceFactory resources, Ticker ticker) {
+        this(properties, storageProperties, arrowMemoryLimitBytes, resources, ticker,
+                () -> LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES);
+    }
+
+    private LanceCatalogClient(LanceCatalogProperties properties, Supplier<List<StorageProperties>> storageProperties,
+            LongSupplier arrowMemoryLimitBytes, ResourceFactory resources, Ticker ticker,
+            LongSupplier zoneMapPruningMaxBytes) {
         this.properties = properties;
         this.storageProperties = storageProperties;
         this.arrowMemoryLimitBytes = arrowMemoryLimitBytes;
+        this.zoneMapPruningMaxBytes = zoneMapPruningMaxBytes;
         this.resources = resources;
         this.ticker = ticker;
         this.catalogSecrets = properties.secretValues();
@@ -294,6 +311,27 @@ final class LanceCatalogClient implements AutoCloseable {
         return readTable(state, metrics, (generation, readAllocator, timer) -> {
             try (Dataset dataset = openDataset(generation, readAllocator, state.access, state.version, timer)) {
                 return LanceIndexMetadata.read(dataset, timer);
+            }
+        });
+    }
+
+    ZoneMapStatistics loadZoneMapStatistics(String dbName, String tableName,
+            LanceTableMetadata metadata, LanceIndexMetadata indexMetadata, Set<String> pruningColumnNames,
+            LanceMetadataMetrics metrics) {
+        long maxIndexReadBytes = zoneMapPruningMaxBytes.getAsLong();
+        if (maxIndexReadBytes == 0) {
+            return ZoneMapStatistics.EMPTY;
+        }
+        ReadState readState = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
+                dbName + "." + tableName);
+        readState.access = metadata.getAccess();
+        readState.version = OptionalLong.of(metadata.getVersion());
+        readState.branchExists = true;
+        return readTable(readState, metrics, (generation, readAllocator, timer) -> {
+            try (Dataset dataset = openDataset(generation, readAllocator, readState.access, readState.version, timer)) {
+                return timer.measure(Stage.ZONEMAP_STATISTICS,
+                        () -> LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, metadata.getSchema(),
+                                indexMetadata, pruningColumnNames, maxIndexReadBytes));
             }
         });
     }

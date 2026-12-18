@@ -18,6 +18,8 @@
 package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.FragmentPruningResult;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -310,8 +312,20 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
     private LanceScanPlan plan(ConnectorSession session, ConnectorTableHandle handle, LanceTableMetadata metadata,
             LanceMetadataMetrics metrics, LancePredicateConverter converter,
             LancePredicateConverter.ConversionResult pushdown) {
-        return LanceScanPlanner.plan(metadata, converter, pushdown.getPushedConjuncts(), fragmentsPerSplit(session),
-                () -> source.indexMetadata(session, handle, metadata, metrics));
+        int fragmentsPerSplit = fragmentsPerSplit(session);
+        List<ConnectorExpression> pushedConjuncts = pushdown.getPushedConjuncts();
+        if (pushedConjuncts.isEmpty() || fragmentsPerSplit != 0) {
+            return LanceScanPlanner.plan(metadata, converter, pushedConjuncts, fragmentsPerSplit,
+                    () -> source.indexMetadata(session, handle, metadata, metrics));
+        }
+        LanceIndexMetadata indexMetadata = source.indexMetadata(session, handle, metadata, metrics);
+        Set<String> pruningColumnNames = LanceZoneMapPruner.selectPruningColumns(metadata, indexMetadata,
+                pushedConjuncts);
+        FragmentPruningResult fragmentPruningResult = pruningColumnNames.isEmpty() ? FragmentPruningResult.EMPTY
+                : source.zoneMapStatistics(session, handle, metadata, indexMetadata, pruningColumnNames, metrics)
+                        .pruneFragments(metadata.getFragments(), pushedConjuncts);
+        return LanceScanPlanner.plan(metadata, converter, pushedConjuncts, 0, () -> indexMetadata,
+                fragmentPruningResult);
     }
 
     private LanceSearchPlan planSearch(ConnectorSession session, LanceSearchTableHandle search,
@@ -388,6 +402,12 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         LanceIndexMetadata indexMetadata(ConnectorSession session, ConnectorTableHandle handle,
                 LanceTableMetadata metadata, LanceMetadataMetrics metrics);
 
+        default ZoneMapStatistics zoneMapStatistics(ConnectorSession session, ConnectorTableHandle handle,
+                LanceTableMetadata metadata, LanceIndexMetadata indexMetadata, Set<String> pruningColumnNames,
+                LanceMetadataMetrics metrics) {
+            return ZoneMapStatistics.EMPTY;
+        }
+
         /** The options the BE opens the dataset with. */
         Map<String, String> storageOptions(ConnectorTableHandle handle, LanceTableMetadata metadata);
 
@@ -412,6 +432,16 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
             this.client = client;
             this.catalogType = catalogType;
             this.backendStorageProperties = backendStorageProperties;
+        }
+
+        @Override
+        public ZoneMapStatistics zoneMapStatistics(ConnectorSession session, ConnectorTableHandle handle,
+                LanceTableMetadata metadata, LanceIndexMetadata indexMetadata, Set<String> pruningColumnNames,
+                LanceMetadataMetrics metrics) {
+            LanceTableHandle table = lanceHandle(handle);
+            return LanceStatementScope.sharedZoneMapStatistics(session, table, metadata, pruningColumnNames,
+                    () -> client.loadZoneMapStatistics(table.getDbName(), table.getTableName(), metadata,
+                            indexMetadata, pruningColumnNames, metrics));
         }
 
         @Override

@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -42,6 +44,7 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.lance.index.IndexType;
+import org.lance.index.scalar.ZoneStats;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -488,7 +491,7 @@ class LanceScanPlanProviderTest {
         Assertions.assertTrue(uncovered.isSetUseScalarIndex());
         Assertions.assertFalse(uncovered.isUseScalarIndex());
         Assertions.assertTrue(explain(provider, Optional.of(ID_IS_5), Collections.emptyMap()).contains(
-                "  lanceFragmentGrouping=INDEX_SEGMENT\n  lanceScalarIndexScan=SEGMENT\n  lanceGroupingIndex=id_idx\n"
+                "  lanceFragmentGrouping=INDEX_SEGMENT\n  lanceGroupingIndex=id_idx\n"
                         + "  lanceGroupingIndexSegments=2\n  lanceGroupingIndexedFragments=2\n"
                         + "  lanceGroupingUnindexedFragments=1\n"));
 
@@ -500,6 +503,49 @@ class LanceScanPlanProviderTest {
         for (ConnectorScanRange range : complement) {
             Assertions.assertFalse(rangeParams(range).isSetIndexSegmentUuids());
             Assertions.assertFalse(rangeParams(range).isUseScalarIndex());
+        }
+    }
+
+    @Test
+    void explainNamesZoneMapThatPrunesFragments() {
+        assertZoneMapPruningExplain(ID_IS_5, 1);
+    }
+
+    @Test
+    void explainOmitsZoneMapWhenNoFragmentsArePruned() {
+        ConnectorExpression nonNegative = new ConnectorComparison(ConnectorComparison.Operator.GE,
+                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofLong(0));
+        assertZoneMapPruningExplain(nonNegative, 0);
+    }
+
+    private void assertZoneMapPruningExplain(ConnectorExpression pushedPredicate, int expectedPrunedFragmentCount) {
+        LanceTableMetadata metadata = metadata(Collections.emptyMap(), new LanceFragmentInfo(0, 10, 10),
+                new LanceFragmentInfo(1, 10, 10));
+        readInThisStatement(metadata);
+        LanceIndexMetadata indexMetadata = new LanceIndexMetadata(Collections.singletonMap("id", 7),
+                Collections.singletonList(new LanceIndexSegmentInfo(new UUID(1, 2), "id_zonemap",
+                        Collections.singletonList(7), Arrays.asList(0L, 1L), IndexType.ZONEMAP)));
+        LanceStatementScope.sharedIndexMetadata(session, handle, metadata, () -> indexMetadata);
+        Map<Long, List<ZoneStats>> zonesByFragmentId = new HashMap<>();
+        zonesByFragmentId.put(0L, Collections.singletonList(new ZoneStats(0, 0, 10, 1L, 10L, 0)));
+        zonesByFragmentId.put(1L, Collections.singletonList(new ZoneStats(1, 0, 10, 20L, 29L, 0)));
+        ZoneMapStatistics zoneMapStatistics = new ZoneMapStatistics(Collections.singletonMap("id",
+                new ColumnZoneMapStatistics("id_zonemap", new ArrowType.Int(64, true), zonesByFragmentId)));
+        LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, Collections.singleton("id"),
+                () -> zoneMapStatistics);
+        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+
+        List<ConnectorScanRange> ranges = plan(provider, request().filter(Optional.of(pushedPredicate)));
+        Assertions.assertEquals(2 - expectedPrunedFragmentCount, ranges.size());
+        Assertions.assertEquals(Collections.singletonList(0L), rangeParams(ranges.get(0)).getFragmentIds());
+        String output = explain(provider, Optional.of(pushedPredicate), Collections.emptyMap());
+        Assertions.assertTrue(output.contains("lanceFragmentGrouping=FRAGMENT\n"));
+        if (expectedPrunedFragmentCount > 0) {
+            Assertions.assertTrue(output.contains("lanceZonemapIndexes=[id_zonemap]\n"));
+            Assertions.assertTrue(output.contains("lanceZonemapPrunedFragments=1\n"));
+        } else {
+            Assertions.assertFalse(output.contains("lanceZonemapIndexes="));
+            Assertions.assertFalse(output.contains("lanceZonemapPrunedFragments="));
         }
     }
 

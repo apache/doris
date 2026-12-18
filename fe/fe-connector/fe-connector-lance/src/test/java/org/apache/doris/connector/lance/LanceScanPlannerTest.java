@@ -17,6 +17,9 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.FragmentPruningResult;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -38,6 +41,7 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.lance.index.IndexType;
+import org.lance.index.scalar.ZoneStats;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -56,6 +60,42 @@ import java.util.UUID;
 class LanceScanPlannerTest {
     private static final UUID FIRST = UUID.fromString("11111111-2222-3333-4444-555555555555");
     private static final UUID SECOND = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+
+    @Test
+    void zoneMapIndexNamesFollowPredicateEvaluation() {
+        Map<String, ColumnZoneMapStatistics> columnStatisticsByName = new LinkedHashMap<>();
+        columnStatisticsByName.put("key", new ColumnZoneMapStatistics("z_key_zonemap", new ArrowType.Int(64, true),
+                Collections.singletonMap(1L, Collections.singletonList(new ZoneStats(1, 0, 10, 0L, 9L, 0)))));
+        columnStatisticsByName.put("other", new ColumnZoneMapStatistics("a_other_zonemap", new ArrowType.Int(64, true),
+                Collections.singletonMap(1L, Collections.singletonList(new ZoneStats(1, 0, 10, 0L, 9L, 0)))));
+        ZoneMapStatistics zoneMapStatistics = new ZoneMapStatistics(columnStatisticsByName);
+        List<LanceFragmentInfo> visibleFragments = Collections.singletonList(new LanceFragmentInfo(1, 10, 10));
+        ConnectorExpression missingKey = keyEquals(50);
+        ConnectorExpression matchingOther = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("other", ConnectorType.of("BIGINT")), ConnectorLiteral.ofLong(5));
+
+        // The first false conjunct excludes the fragment without consulting the other column.
+        FragmentPruningResult shortCircuitedAnd = zoneMapStatistics.pruneFragments(visibleFragments,
+                Collections.singletonList(new ConnectorAnd(Arrays.asList(missingKey, matchingOther))));
+        Assertions.assertEquals(Collections.singleton(1L), shortCircuitedAnd.prunedFragmentIds);
+        Assertions.assertEquals(Collections.singleton("z_key_zonemap"), shortCircuitedAnd.evaluatedIndexNames);
+
+        FragmentPruningResult evaluatedAnd = zoneMapStatistics.pruneFragments(visibleFragments,
+                Collections.singletonList(new ConnectorAnd(Arrays.asList(matchingOther, missingKey))));
+        Assertions.assertEquals(Collections.singleton(1L), evaluatedAnd.prunedFragmentIds);
+        Assertions.assertEquals("[a_other_zonemap, z_key_zonemap]", evaluatedAnd.evaluatedIndexNames.toString());
+
+        FragmentPruningResult shortCircuitedOr = zoneMapStatistics.pruneFragments(visibleFragments,
+                Collections.singletonList(new ConnectorOr(Arrays.asList(matchingOther, missingKey))));
+        Assertions.assertTrue(shortCircuitedOr.prunedFragmentIds.isEmpty());
+        Assertions.assertEquals(Collections.singleton("a_other_zonemap"), shortCircuitedOr.evaluatedIndexNames);
+
+        // Reusing cached statistics must not carry names from an earlier evaluation.
+        FragmentPruningResult uncoveredFragmentResult = zoneMapStatistics.pruneFragments(
+                Collections.singletonList(new LanceFragmentInfo(2, 10, 10)), Collections.singletonList(missingKey));
+        Assertions.assertTrue(uncoveredFragmentResult.prunedFragmentIds.isEmpty());
+        Assertions.assertTrue(uncoveredFragmentResult.evaluatedIndexNames.isEmpty());
+    }
 
     @Test
     void labelListSegmentsForAlreadyPushedArrayFilter() {

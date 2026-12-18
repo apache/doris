@@ -1,0 +1,351 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.lance;
+
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
+import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.ConnectorOr;
+
+import org.apache.arrow.vector.types.DateUnit;
+import org.apache.arrow.vector.types.FloatingPointPrecision;
+import org.apache.arrow.vector.types.TimeUnit;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.lance.index.IndexType;
+import org.lance.index.scalar.ZoneStats;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+/** Predicate results and a row-level oracle for each supported ZoneMap comparison domain. */
+class LanceZoneMapPrunerTest {
+    private static final ArrowType.Int INTEGER = new ArrowType.Int(64, true);
+    private static final ArrowType.FloatingPoint FLOAT = new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE);
+    private static final ArrowType.FloatingPoint DOUBLE = new ArrowType.FloatingPoint(FloatingPointPrecision.DOUBLE);
+    private static final ConnectorColumnRef COLUMN = new ConnectorColumnRef("value", ConnectorType.of("STRING"));
+    private static final List<ConnectorComparison.Operator> OPERATORS = Arrays.asList(
+            ConnectorComparison.Operator.EQ, ConnectorComparison.Operator.EQ_FOR_NULL,
+            ConnectorComparison.Operator.LT, ConnectorComparison.Operator.LE,
+            ConnectorComparison.Operator.GT, ConnectorComparison.Operator.GE);
+
+    @Test
+    void columnSelectionUsesTheSameTypeSupportAsEvaluation() {
+        List<ArrowType> supported = Arrays.asList(INTEGER, new ArrowType.Int(32, false), ArrowType.Bool.INSTANCE,
+                ArrowType.Utf8.INSTANCE, ArrowType.LargeUtf8.INSTANCE, new ArrowType.Date(DateUnit.DAY),
+                timestamp(TimeUnit.SECOND), timestamp(TimeUnit.MILLISECOND), timestamp(TimeUnit.MICROSECOND),
+                FLOAT, DOUBLE);
+        List<ArrowType> unsupported = Arrays.asList(new ArrowType.Int(64, false),
+                new ArrowType.Date(DateUnit.MILLISECOND), timestamp(TimeUnit.NANOSECOND),
+                new ArrowType.Timestamp(TimeUnit.MICROSECOND, "UTC"),
+                new ArrowType.FloatingPoint(FloatingPointPrecision.HALF), new ArrowType.Decimal(20, 2, 128),
+                ArrowType.Binary.INSTANCE, ArrowType.List.INSTANCE);
+        for (ArrowType type : supported) {
+            Assertions.assertEquals(Collections.singleton("value"), selectColumn(type), type.toString());
+        }
+        for (ArrowType type : unsupported) {
+            Assertions.assertTrue(selectColumn(type).isEmpty(), type.toString());
+        }
+    }
+
+    @Test
+    void integerRangesKeepExactLargeIntegerComparisons() {
+        ZoneStats zone = zone(Long.MAX_VALUE - 1, Long.MAX_VALUE, 0);
+        Assertions.assertTrue(mayMatch(INTEGER, zone, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofLong(Long.MAX_VALUE)));
+        ConnectorLiteral beyondLong = new ConnectorLiteral(ConnectorType.of("LARGEINT"), "9223372036854775808");
+        Assertions.assertFalse(mayMatch(INTEGER, zone, ConnectorComparison.Operator.EQ, beyondLong));
+        Assertions.assertFalse(mayMatch(INTEGER, zone, ConnectorComparison.Operator.GE, beyondLong));
+        Assertions.assertTrue(mayMatch(INTEGER, zone, ConnectorComparison.Operator.LT, beyondLong));
+        Assertions.assertTrue(mayMatch(INTEGER, zone, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofString("9223372036854775808")));
+    }
+
+    @Test
+    void booleanBoundsExcludeMissingValues() {
+        ZoneStats onlyFalse = zone(false, false, 0);
+        Assertions.assertFalse(mayMatch(ArrowType.Bool.INSTANCE, onlyFalse, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofBoolean(true)));
+        Assertions.assertTrue(mayMatch(ArrowType.Bool.INSTANCE, onlyFalse, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofBoolean(false)));
+        assertNoFalseNegatives(ArrowType.Bool.INSTANCE, zone(false, true, 0), Arrays.asList(false, true),
+                Arrays.asList(ConnectorLiteral.ofBoolean(false), ConnectorLiteral.ofBoolean(true)));
+    }
+
+    @Test
+    void stringComparisonUsesUtf8OrderIncludingSupplementaryCharacters() {
+        String bmp = Character.toString(0xE000);
+        String supplementary = new String(Character.toChars(0x10000));
+        // Java UTF-16 order is reversed here; applying it to UTF-8 bounds would prune a real match.
+        Assertions.assertTrue(bmp.compareTo(supplementary) > 0);
+        ZoneStats zone = zone(bmp, supplementary, 0);
+        Assertions.assertTrue(mayMatch(ArrowType.Utf8.INSTANCE, zone, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofString(supplementary)));
+        Assertions.assertTrue(mayMatch(ArrowType.LargeUtf8.INSTANCE, zone, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofString(bmp)));
+        Assertions.assertFalse(mayMatch(ArrowType.Utf8.INSTANCE, zone("apple", "orange", 0),
+                ConnectorComparison.Operator.EQ, ConnectorLiteral.ofString("zebra")));
+        assertNoFalseNegatives(ArrowType.Utf8.INSTANCE, zone("", supplementary, 0),
+                Arrays.asList("", "a", "apple", "apples", "中文", bmp, supplementary),
+                Arrays.asList("", "a", "apple", "apples", "中文", bmp, supplementary).stream()
+                        .map(ConnectorLiteral::ofString).collect(Collectors.toList()));
+    }
+
+    @Test
+    void largeIntegerTextIsNotAStringConstant() {
+        ConnectorLiteral integerText = new ConnectorLiteral(ConnectorType.of("LARGEINT"), "1000");
+        Assertions.assertTrue(mayMatch(ArrowType.Utf8.INSTANCE, zone("a", "z", 0),
+                ConnectorComparison.Operator.EQ, integerText));
+        ConnectorLiteral paddedChar = new ConnectorLiteral(ConnectorType.of("CHAR"), "a ");
+        Assertions.assertTrue(mayMatch(ArrowType.Utf8.INSTANCE, zone("a", "a", 0),
+                ConnectorComparison.Operator.EQ, paddedChar));
+    }
+
+    @Test
+    void datesCompareEpochDaysAcrossTheEpochAndLeapDays() {
+        List<LocalDate> dates = Arrays.asList(LocalDate.of(1969, 12, 31), LocalDate.of(1970, 1, 1),
+                LocalDate.of(2000, 2, 29));
+        ZoneStats zone = zone(dates.get(0).toEpochDay(), dates.get(2).toEpochDay(), 0);
+        assertNoFalseNegatives(new ArrowType.Date(DateUnit.DAY), zone, dates,
+                Arrays.asList(ConnectorLiteral.ofDate(dates.get(0)), ConnectorLiteral.ofDate(dates.get(1)),
+                        ConnectorLiteral.ofDate(dates.get(2)), ConnectorLiteral.ofDate(LocalDate.of(2000, 3, 1))));
+        Assertions.assertFalse(mayMatch(new ArrowType.Date(DateUnit.DAY), zone, ConnectorComparison.Operator.GE,
+                ConnectorLiteral.ofDate(LocalDate.of(2000, 3, 1))));
+        Assertions.assertTrue(mayMatch(new ArrowType.Date(DateUnit.DAY), zone, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofDatetime(LocalDateTime.of(2100, 1, 1, 0, 0))));
+    }
+
+    @Test
+    void timestampUnitsPreservePreEpochAndFractionalBounds() {
+        LocalDateTime epoch = LocalDateTime.of(1970, 1, 1, 0, 0);
+        for (TimeUnit unit : Arrays.asList(TimeUnit.SECOND, TimeUnit.MILLISECOND, TimeUnit.MICROSECOND)) {
+            long ticksPerSecond = unit == TimeUnit.SECOND ? 1 : unit == TimeUnit.MILLISECOND ? 1000 : 1_000_000;
+            long nanosPerTick = 1_000_000_000L / ticksPerSecond;
+            LocalDateTime before = epoch.minusNanos(nanosPerTick);
+            LocalDateTime after = epoch.plusNanos(nanosPerTick);
+            ZoneStats zone = zone(-1L, 1L, 0);
+            assertNoFalseNegatives(timestamp(unit), zone, Arrays.asList(before, epoch, after),
+                    Arrays.asList(ConnectorLiteral.ofDatetime(before), ConnectorLiteral.ofDatetime(epoch),
+                            ConnectorLiteral.ofDatetime(after),
+                            ConnectorLiteral.ofDatetime(after.plusNanos(nanosPerTick))));
+            Assertions.assertFalse(mayMatch(timestamp(unit), zone, ConnectorComparison.Operator.GT,
+                    ConnectorLiteral.ofDatetime(after)));
+            Assertions.assertTrue(mayMatch(timestamp(unit), zone, ConnectorComparison.Operator.GE,
+                    ConnectorLiteral.ofDatetime(after)));
+            // Comparing against a fractional constant must never truncate it onto a matching boundary.
+            Assertions.assertFalse(mayMatch(timestamp(unit), zone(0L, 0L, 0), ConnectorComparison.Operator.EQ,
+                    ConnectorLiteral.ofDatetime(epoch.plusNanos(1000))));
+        }
+    }
+
+    @Test
+    void timestampNormalizationCannotOverflowLongArithmetic() {
+        LocalDateTime year9999 = LocalDateTime.of(9999, 12, 31, 23, 59, 59, 999999000);
+        long micros = year9999.toEpochSecond(ZoneOffset.UTC) * 1_000_000 + 999999;
+        ZoneStats zone = zone(micros, micros, 0);
+        Assertions.assertTrue(mayMatch(timestamp(TimeUnit.MICROSECOND), zone, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofDatetime(year9999)));
+        Assertions.assertFalse(mayMatch(timestamp(TimeUnit.MICROSECOND), zone, ConnectorComparison.Operator.LT,
+                ConnectorLiteral.ofDatetime(year9999)));
+    }
+
+    @Test
+    void floatingPointBoundsRespectZeroAndFp32LiteralRounding() {
+        for (ArrowType type : Arrays.asList(FLOAT, DOUBLE)) {
+            Assertions.assertTrue(mayMatch(type, zone(-0.0, -0.0, 0), ConnectorComparison.Operator.EQ,
+                    ConnectorLiteral.ofDouble(0.0)));
+            Assertions.assertTrue(mayMatch(type, zone(0.0, 0.0, 0), ConnectorComparison.Operator.EQ,
+                    ConnectorLiteral.ofDouble(-0.0)));
+            Assertions.assertFalse(mayMatch(type, zone(-0.0, 0.0, 0), ConnectorComparison.Operator.GT,
+                    ConnectorLiteral.ofDouble(0.0)));
+        }
+        double rounded = (double) 0.1f;
+        Assertions.assertTrue(mayMatch(FLOAT, zone(rounded, rounded, 0), ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofDouble(0.1)));
+        Assertions.assertFalse(mayMatch(DOUBLE, zone(rounded, rounded, 0), ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofDouble(0.1)));
+        Assertions.assertFalse(mayMatch(DOUBLE, zone(-1.0, 1.0, 0), ConnectorComparison.Operator.GT,
+                ConnectorLiteral.ofDouble(1.0)));
+    }
+
+    @Test
+    void nanAndMissingBoundsAlwaysRemainCandidates() {
+        for (ZoneStats zone : Arrays.asList(zone(-1.0, Double.NaN, 0), zone(Double.NaN, Double.NaN, 0),
+                zone(null, null, 0), zone(null, 1.0, 0))) {
+            for (ConnectorComparison.Operator operator : OPERATORS) {
+                Assertions.assertTrue(mayMatch(DOUBLE, zone, operator, ConnectorLiteral.ofDouble(100)));
+            }
+        }
+        for (double literal : new double[] {Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY}) {
+            Assertions.assertTrue(mayMatch(DOUBLE, zone(1.0, 2.0, 0), ConnectorComparison.Operator.EQ,
+                    ConnectorLiteral.ofDouble(literal)));
+        }
+        Assertions.assertTrue(mayMatch(FLOAT, zone(1.0, 2.0, 0), ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofDouble(Double.MAX_VALUE)));
+    }
+
+    @Test
+    void infiniteBoundsRemainUsableForFiniteConstants() {
+        ZoneStats zone = zone(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0);
+        assertNoFalseNegatives(DOUBLE, zone,
+                Arrays.asList(Double.NEGATIVE_INFINITY, -1.0, -0.0, 0.0, 1.0, Double.POSITIVE_INFINITY),
+                Arrays.asList(ConnectorLiteral.ofDouble(-1), ConnectorLiteral.ofDouble(0),
+                        ConnectorLiteral.ofDouble(1)));
+        Assertions.assertFalse(mayMatch(DOUBLE, zone(Double.NEGATIVE_INFINITY, -1.0, 0),
+                ConnectorComparison.Operator.GT, ConnectorLiteral.ofDouble(0)));
+    }
+
+    @Test
+    void nullAndInPredicatesShareTheTypeSpecificComparison() {
+        LanceZoneMapPredicateEvaluator evaluator = evaluator(ArrowType.Utf8.INSTANCE);
+        ZoneStats noNulls = zone("a", "c", 0);
+        Assertions.assertFalse(evaluator.zoneMayMatch(new ConnectorIsNull(COLUMN, false), noNulls));
+        Assertions.assertTrue(evaluator.zoneMayMatch(new ConnectorIsNull(COLUMN, true), noNulls));
+        ZoneStats allNulls = zone(null, null, 10);
+        Assertions.assertTrue(evaluator.zoneMayMatch(new ConnectorIsNull(COLUMN, false), allNulls));
+        Assertions.assertFalse(evaluator.zoneMayMatch(new ConnectorIsNull(COLUMN, true), allNulls));
+        Assertions.assertFalse(mayMatch(ArrowType.Utf8.INSTANCE, allNulls, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofString("a")));
+        Assertions.assertTrue(mayMatch(ArrowType.Utf8.INSTANCE, allNulls, ConnectorComparison.Operator.EQ_FOR_NULL,
+                ConnectorLiteral.ofNull(ConnectorType.of("STRING"))));
+        Assertions.assertFalse(evaluator.zoneMayMatch(new ConnectorIn(COLUMN, Arrays.asList(
+                ConnectorLiteral.ofString("x"), ConnectorLiteral.ofString("z")), false), noNulls));
+        Assertions.assertTrue(evaluator.zoneMayMatch(new ConnectorIn(COLUMN, Arrays.asList(
+                ConnectorLiteral.ofString("b"), ConnectorLiteral.ofString("z")), false), noNulls));
+        Assertions.assertTrue(evaluator.zoneMayMatch(new ConnectorIn(COLUMN,
+                Collections.singletonList(ConnectorLiteral.ofString("x")), true), noNulls));
+    }
+
+    @Test
+    void typedStatisticsPruneOnlyFullyCoveredFragments() {
+        Map<String, ColumnZoneMapStatistics> columns = new HashMap<>();
+        columns.put("value", new ColumnZoneMapStatistics("name_zonemap", ArrowType.Utf8.INSTANCE,
+                Collections.singletonMap(1L, Arrays.asList(zone("a", "c", 0), zone("x", "z", 0)))));
+        columns.put("day", new ColumnZoneMapStatistics("day_zonemap", new ArrowType.Date(DateUnit.DAY),
+                Collections.singletonMap(1L, Collections.singletonList(zone(0L, 1L, 0)))));
+        ZoneMapStatistics statistics = new ZoneMapStatistics(columns);
+        List<LanceFragmentInfo> fragments = Arrays.asList(new LanceFragmentInfo(1, 20, 20),
+                new LanceFragmentInfo(2, 20, 20));
+        ConnectorExpression absentText = comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofString("m"));
+        ConnectorExpression matchingDay = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("day", ConnectorType.of("DATEV2")),
+                ConnectorLiteral.ofDate(LocalDate.of(1970, 1, 1)));
+        Assertions.assertEquals(Collections.singleton(1L), statistics.pruneFragments(fragments,
+                Collections.singletonList(new ConnectorAnd(Arrays.asList(absentText, matchingDay)))).prunedFragmentIds);
+        Assertions.assertTrue(statistics.pruneFragments(fragments,
+                Collections.singletonList(new ConnectorOr(Arrays.asList(absentText, matchingDay))))
+                .prunedFragmentIds.isEmpty());
+    }
+
+    /** Row-level comparisons use each value's native order, independently of zone min/max evaluation. */
+    private static <T extends Comparable<? super T>> void assertNoFalseNegatives(ArrowType type, ZoneStats zone,
+            List<T> rows, List<ConnectorLiteral> literals) {
+        for (ConnectorComparison.Operator operator : OPERATORS) {
+            for (ConnectorLiteral literal : literals) {
+                boolean actualMatch = rows.stream().anyMatch(row -> rowMatches(row, literal, operator));
+                if (actualMatch) {
+                    Assertions.assertTrue(mayMatch(type, zone, operator, literal),
+                            () -> type + " " + operator + " " + literal);
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Comparable<? super T>> boolean rowMatches(T row, ConnectorLiteral literal,
+            ConnectorComparison.Operator operator) {
+        int comparison;
+        if (row instanceof String) {
+            // Unicode scalar-value order agrees with UTF-8 bytes for valid strings, unlike UTF-16 order.
+            comparison = Arrays.compare(((String) row).codePoints().toArray(),
+                    ((String) literal.getValue()).codePoints().toArray());
+        } else if (row instanceof Double && ((Double) row).doubleValue() == (Double) literal.getValue()) {
+            comparison = 0;
+        } else {
+            comparison = row.compareTo((T) literal.getValue());
+        }
+        switch (operator) {
+            case EQ:
+            case EQ_FOR_NULL:
+                return comparison == 0;
+            case LT:
+                return comparison < 0;
+            case LE:
+                return comparison <= 0;
+            case GT:
+                return comparison > 0;
+            case GE:
+                return comparison >= 0;
+            default:
+                throw new AssertionError(operator);
+        }
+    }
+
+    private static boolean mayMatch(ArrowType type, ZoneStats zone, ConnectorComparison.Operator operator,
+            ConnectorLiteral literal) {
+        return evaluator(type).zoneMayMatch(comparison(operator, literal), zone);
+    }
+
+    private static ConnectorExpression comparison(ConnectorComparison.Operator operator, ConnectorLiteral literal) {
+        return new ConnectorComparison(operator, COLUMN, literal);
+    }
+
+    private static LanceZoneMapPredicateEvaluator evaluator(ArrowType type) {
+        return new LanceZoneMapPredicateEvaluator(LanceZoneMapValueComparator.forArrowType(type).orElseThrow(
+                () -> new AssertionError("Unsupported test type " + type)));
+    }
+
+    private static ZoneStats zone(Comparable<?> min, Comparable<?> max, long nullCount) {
+        return new ZoneStats(1, 0, 10, min, max, nullCount);
+    }
+
+    private static ArrowType.Timestamp timestamp(TimeUnit unit) {
+        return new ArrowType.Timestamp(unit, null);
+    }
+
+    private static Set<String> selectColumn(ArrowType type) {
+        Schema schema = new Schema(Collections.singletonList(Field.nullable("value", type)));
+        LanceTableMetadata metadata = new LanceTableMetadata(
+                new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 1, schema,
+                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)));
+        LanceIndexMetadata indexes = new LanceIndexMetadata(Collections.singletonMap("value", 7),
+                Collections.singletonList(new LanceIndexSegmentInfo(new UUID(0, 1), "value_zonemap",
+                        Collections.singletonList(7), Collections.singletonList(1L), IndexType.ZONEMAP)));
+        return LanceZoneMapPruner.selectPruningColumns(metadata, indexes,
+                Collections.singletonList(new ConnectorIsNull(COLUMN, false)));
+    }
+}

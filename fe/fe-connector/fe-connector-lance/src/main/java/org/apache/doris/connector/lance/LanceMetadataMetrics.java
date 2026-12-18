@@ -74,7 +74,8 @@ final class LanceMetadataMetrics {
         /** Reading the Lance field ids, the known schema-conversion fallback included. */
         FIELD_IDS("FieldIdsRead"),
         /** Discovering the user indexes and their segments. */
-        INDEXES("IndexMetadataRead");
+        INDEXES("IndexMetadataRead"),
+        ZONEMAP_STATISTICS("ZonemapStatisticsRead");
 
         private final String prefix;
 
