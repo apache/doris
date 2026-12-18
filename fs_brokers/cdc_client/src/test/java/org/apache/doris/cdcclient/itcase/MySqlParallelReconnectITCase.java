@@ -20,13 +20,19 @@ package org.apache.doris.cdcclient.itcase;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.source.reader.mysql.MySqlSourceReader;
 import org.apache.doris.cdcclient.source.reader.mysql.debezium.MySqlParallelEventProcessor;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.UpdateRowsEventData;
 import io.debezium.relational.StructGenerator;
 import io.debezium.relational.TableId;
 import io.debezium.relational.TableSchema;
+import org.apache.flink.cdc.connectors.mysql.debezium.reader.BinlogSplitReader;
+import org.apache.flink.cdc.connectors.mysql.debezium.task.context.StatefulTaskContext;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
@@ -35,10 +41,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MySQLContainer;
 
+import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -49,25 +58,20 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 class MySqlParallelReconnectITCase {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int ROW_COUNT = 500;
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @Timeout(120)
     void reconnectWhilePublishQueueIsFull(boolean gtid) throws Exception {
-        try (MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.0")
-                .withPassword("123456")
-                .withCommand("--gtid-mode=" + (gtid ? "ON" : "OFF"), "--enforce-gtid-consistency=ON")) {
+        try (MySQLContainer<?> mysql = mysqlContainer(gtid)) {
             mysql.start();
             BinaryLogClient client = new BinaryLogClient(
                     mysql.getHost(), mysql.getMappedPort(3306), "root", mysql.getPassword());
             try (Connection connection = DriverManager.getConnection(mysql.getJdbcUrl(), "root", mysql.getPassword());
                     Statement statement = connection.createStatement()) {
-                // Force several multi-row events in one transaction with full row images.
-                statement.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT, pad VARCHAR(128))");
-                statement.execute("INSERT INTO t VALUES " + IntStream.rangeClosed(1, ROW_COUNT)
-                        .mapToObj(id -> "(" + id + ",0,REPEAT('x',128))")
-                        .collect(Collectors.joining(",")));
+                prepareTable(statement, ROW_COUNT);
                 try (ResultSet status = statement.executeQuery("SHOW MASTER STATUS")) {
                     assertThat(status.next()).isTrue();
                     if (gtid) {
@@ -82,6 +86,121 @@ class MySqlParallelReconnectITCase {
                 verifyReplay(client, statement);
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(120)
+    void reconnectThroughBinlogSplitReader(boolean gtid) throws Exception {
+        String jobId = gtid ? "971001" : "971002";
+        int rows = 10_000;
+        try (MySQLContainer<?> mysql = mysqlContainer(gtid)) {
+            mysql.start();
+            try (Connection connection = DriverManager.getConnection(mysql.getJdbcUrl(), "root", mysql.getPassword());
+                    Statement statement = connection.createStatement();
+                    MockDorisServer mock = new MockDorisServer();
+                    CdcClientWriteHarness harness = CdcClientWriteHarness.mysql(
+                            jobId, mysql.getHost(), mysql.getMappedPort(3306), "root", mysql.getPassword(),
+                            mysql.getDatabaseName(), "t", "latest", "doris_target_db", mock)
+                            .withBinlogOptions(4, 2, true)) {
+                prepareTable(statement, rows);
+                harness.enterBinlogFromStartupMode();
+                StatefulTaskContext task = liveTask(jobId);
+                BinaryLogClient client = task.getBinaryLogClient();
+                long connectionId = client.getConnectionId();
+                assertThat(client.isConnected()).isTrue();
+                assertThat(client.getGtidSet() != null).isEqualTo(gtid);
+                AtomicInteger firstConnectionRows = new AtomicInteger();
+                client.registerEventListener(event -> {
+                    if (client.getConnectionId() == connectionId
+                            && event.getData() instanceof UpdateRowsEventData update) {
+                        firstConnectionRows.addAndGet(update.getRows().size());
+                    }
+                });
+
+                // Leave the live split between tasks. The publisher fills the real Debezium
+                // queue and the two pending events then block the socket listener mid-transaction.
+                statement.execute("UPDATE t SET v=id ORDER BY id");
+                var queue = task.getQueue();
+                await("full source queue").atMost(15, TimeUnit.SECONDS).until(() -> {
+                    synchronized (queue) {
+                        int queuedRows = queue.totalCapacity() - queue.remainingCapacity();
+                        return firstConnectionRows.get() > queuedRows && (queue.remainingCapacity() == 0
+                                || (queue.maxQueueSizeInBytes() > 0
+                                        && queue.currentQueueSizeInBytes() >= queue.maxQueueSizeInBytes()));
+                    }
+                });
+                // The initial 60s check can miss the stall, letting the idle-reader reaper
+                // win before the second check. Wake only this client's timer to re-arm it.
+                client.setKeepAliveInterval(2 * client.getHeartbeatInterval());
+                String keepAlive = "blc-keepalive-" + mysql.getHost() + ":" + mysql.getMappedPort(3306);
+                Thread.getAllStackTraces().keySet().stream()
+                        .filter(thread -> thread.getName().equals(keepAlive))
+                        .findFirst().orElseThrow().interrupt();
+                await("keepalive disconnect").atMost(25, TimeUnit.SECONDS).until(() -> !client.isConnected());
+
+                // A replay can satisfy a row count before the transaction has committed.
+                await("committed offset caught up").pollInSameThread().atMost(30, TimeUnit.SECONDS).until(() -> {
+                    harness.continueBinlog(1, Duration.ofSeconds(5));
+                    return harness.sourceLogLagBytes() == 0;
+                });
+                await("same reader reconnected").atMost(15, TimeUnit.SECONDS)
+                        .until(() -> client.isConnected() && client.getConnectionId() != connectionId);
+                assertThat(liveTask(jobId)).isSameAs(task);
+                assertThat(firstConnectionRows.get()).isBetween(1, rows - 1);
+
+                // Only the prefix submitted on the old connection may be replayed.
+                List<String> records = harness.loadedRecords();
+                int prefix = records.size() - rows;
+                assertThat(prefix).isIn(0, firstConnectionRows.get());
+                for (int i = 0; i < records.size(); i++) {
+                    int expectedId = i < prefix ? i + 1 : i - prefix + 1;
+                    JsonNode row = MAPPER.readTree(records.get(i));
+                    assertThat(row.get("id").asInt()).as("row %s", i).isEqualTo(expectedId);
+                    assertThat(row.get("v").asInt()).isEqualTo(expectedId);
+                }
+
+                statement.execute("UPDATE t SET v=-1 WHERE id=1");
+                assertSingleUpdate(harness.continueBinlog(1, Duration.ofSeconds(15)), -1);
+                assertThat(harness.sourceLogLagBytes()).isZero();
+
+                // A fresh reader must start from the submitted offset, including writes made
+                // while the next task was not yet running.
+                statement.execute("UPDATE t SET v=-2 WHERE id=1");
+                harness.rebuildReaderOnNextWrite();
+                assertSingleUpdate(harness.continueBinlog(1, Duration.ofSeconds(15)), -2);
+                assertThat(liveTask(jobId)).isNotSameAs(task);
+                assertThat(harness.sourceLogLagBytes()).isZero();
+            }
+        }
+    }
+
+    private static StatefulTaskContext liveTask(String jobId) throws Exception {
+        MySqlSourceReader reader = (MySqlSourceReader) Env.getCurrentEnv().getReaderIfPresent(jobId);
+        Field context = BinlogSplitReader.class.getDeclaredField("statefulTaskContext");
+        context.setAccessible(true);
+        return (StatefulTaskContext) context.get(reader.getBinlogReader());
+    }
+
+    private static void assertSingleUpdate(List<String> records, int expectedValue) throws Exception {
+        assertThat(records).hasSize(1);
+        JsonNode row = MAPPER.readTree(records.get(0));
+        assertThat(row.get("id").asInt()).isEqualTo(1);
+        assertThat(row.get("v").asInt()).isEqualTo(expectedValue);
+    }
+
+    private static MySQLContainer<?> mysqlContainer(boolean gtid) {
+        return new MySQLContainer<>("mysql:8.0")
+                .withPassword("123456")
+                .withCommand("--gtid-mode=" + (gtid ? "ON" : "OFF"), "--enforce-gtid-consistency=ON");
+    }
+
+    private static void prepareTable(Statement statement, int rows) throws Exception {
+        // Force several multi-row events in one transaction with full row images.
+        statement.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT, pad VARCHAR(128))");
+        statement.execute("INSERT INTO t VALUES " + IntStream.rangeClosed(1, rows)
+                .mapToObj(id -> "(" + id + ",0,REPEAT('x',128))")
+                .collect(Collectors.joining(",")));
     }
 
     private void verifyReplay(BinaryLogClient client, Statement statement) throws Exception {
