@@ -69,9 +69,9 @@ public final class ConnectorMvccSnapshot {
     }
 
     /**
-     * Connector-specific metadata carried alongside the snapshot, read back only by the connector that
-     * produced it (in {@code applySnapshot}, and in hudi's synthetic-predicate hook). fe-core never reads
-     * these entries and never forwards them anywhere. Unmodifiable, never null.
+     * Metadata carried alongside the snapshot, normally read by the connector that produced it.
+     * An engine rewrite pin uses {@code doris.rewrite.snapshot=true} to acknowledge that the connector
+     * validates rewrite commits against this same read snapshot. Unmodifiable, never null.
      */
     public Map<String, String> getProperties() {
         return properties;

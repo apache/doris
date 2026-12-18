@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.iceberg.IcebergStatementScopeTest.ScopeSession;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.WriteOperation;
@@ -210,7 +211,15 @@ public class IcebergRewriteSnapshotTest {
         RecordingConnectorContext context = new RecordingConnectorContext();
         IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(fixture.ops, props, context);
         IcebergTableHandle handle = new IcebergTableHandle("db", "events");
-        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(fixture, handle).orElseThrow();
+        ConnectorMvccSnapshot ordinaryPin = metadata.beginQuerySnapshot(fixture, handle).orElseThrow();
+        Assertions.assertTrue(ordinaryPin.getProperties().isEmpty());
+        TestStatementScope scope = new TestStatementScope();
+        scope.computeIfAbsentForPlanning("doris.rewrite.snapshot", () -> true);
+        ConnectorSession rewriteSession = new ScopeSession(fixture.getCatalogId(), "rewrite-pin", scope);
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(rewriteSession, handle).orElseThrow();
+        Assertions.assertEquals("true", pin.getProperties().get("doris.rewrite.snapshot"));
+        Assertions.assertEquals(ordinaryPin.getSnapshotId(), pin.getSnapshotId());
+        Assertions.assertEquals(ordinaryPin.getSchemaId(), pin.getSchemaId());
         IcebergTableHandle pinnedHandle = (IcebergTableHandle) metadata.applySnapshot(fixture, handle, pin);
 
         table.updateSchema().renameColumn("x", "a").renameColumn("y", "b").commit();

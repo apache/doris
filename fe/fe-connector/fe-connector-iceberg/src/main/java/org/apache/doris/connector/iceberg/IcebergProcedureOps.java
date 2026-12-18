@@ -24,6 +24,7 @@ import org.apache.doris.connector.iceberg.rewrite.RewriteDataFilePlanner;
 import org.apache.doris.connector.iceberg.rewrite.RewriteDataGroup;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
@@ -159,6 +160,12 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             throw new DorisConnectorException("Unsupported distributed iceberg procedure: " + procedureName);
         }
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        // Older frontends pass the unresolved table handle and let each worker pin its own read.
+        if (session != null && session.getStatementScope() != ConnectorStatementScope.NONE
+                && !handle.hasRewriteSnapshot()) {
+            throw new DorisConnectorException(
+                    "The frontend must provide a shared Iceberg rewrite snapshot. Upgrade Doris FE.");
+        }
         IcebergRewriteDataFilesAction action = new IcebergRewriteDataFilesAction(
                 properties, partitionNames, whereCondition);
         action.validate();

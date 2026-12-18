@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.iceberg.IcebergStatementScopeTest.ScopeSession;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
@@ -323,6 +324,19 @@ public class IcebergProcedureOpsTest {
         Assertions.assertEquals(
                 "min-file-size-bytes must be less than or equal to max-file-size-bytes", e.getMessage());
         Assertions.assertTrue(ops.log.isEmpty(), "validation must fail before the catalog is loaded");
+    }
+
+    @Test
+    public void planRewriteRejectsAnUnresolvedHandleFromAnOlderFrontend() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        IcebergProcedureOps procOps = new IcebergProcedureOps(Collections.emptyMap(), ops, null);
+        ConnectorSession session = new ScopeSession(1L, "legacy-fe-rewrite", new TestStatementScope());
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> procOps.planRewrite(session, new IcebergTableHandle("db1", "t"), "rewrite_data_files",
+                        Collections.emptyMap(), null, Collections.emptyList()));
+        Assertions.assertTrue(error.getMessage().contains("Upgrade Doris FE"), error::getMessage);
+        Assertions.assertTrue(ops.log.isEmpty(), "reject the unresolved handle before loading the table");
     }
 
     @Test

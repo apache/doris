@@ -212,13 +212,19 @@ public class ConnectorRewriteGroupTaskTest {
         ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
         ConnectContext parent = new ConnectContext();
         parent.getSessionVariable().setEnableSqlCache(false);
-        ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
-                Mockito.mock(ConnectorTransaction.class), table, parent, Optional.empty(), null);
         CountDownLatch released = new CountDownLatch(1);
         CompletableFuture<Void> splitsFinished = new CompletableFuture<>();
         AtomicReference<ConnectContext> worker = new AtomicReference<>();
         DorisConnectorException mismatch =
                 new DorisConnectorException("rewrite source schema differs from write schema");
+        ConnectorRewriteGroupTask.RewriteResultCallback callback =
+                Mockito.mock(ConnectorRewriteGroupTask.RewriteResultCallback.class);
+        Mockito.doAnswer(invocation -> {
+            Assertions.assertTrue(splitsFinished.isDone(), "stop split generation before reporting failure");
+            return null;
+        }).when(callback).onTaskFailed(Mockito.anyLong(), Mockito.same(mismatch));
+        ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
+                Mockito.mock(ConnectorTransaction.class), table, parent, Optional.empty(), callback);
 
         ConnectContext previous = ConnectContext.get();
         try (MockedConstruction<RewriteTableCommand> rewrite = Mockito.mockConstruction(RewriteTableCommand.class,
@@ -246,7 +252,7 @@ public class ConnectorRewriteGroupTaskTest {
                         }))) {
             JobException failure = Assertions.assertThrows(JobException.class, task::execute);
             Assertions.assertSame(mismatch, failure.getCause());
-            Assertions.assertTrue(splitsFinished.isDone(), "failed sink binding must stop split generation");
+            Mockito.verify(callback).onTaskFailed(Mockito.anyLong(), Mockito.same(mismatch));
             Assertions.assertTrue(released.await(5, TimeUnit.SECONDS),
                     "failed sink binding must release the retained scan scope");
         } finally {

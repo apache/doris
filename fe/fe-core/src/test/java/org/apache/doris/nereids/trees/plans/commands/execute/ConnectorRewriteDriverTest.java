@@ -40,6 +40,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.nereids.StatementContext;
@@ -163,25 +164,40 @@ public class ConnectorRewriteDriverTest {
     }
 
     @Test
-    public void reusesAnAlreadyPinnedOperationSnapshot() throws Exception {
+    public void reusesOnlyAnAcknowledgedOperationSnapshot() throws Exception {
         ConnectorProcedureOps procedureOps = Mockito.mock(ConnectorProcedureOps.class);
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
         ConnectorSession session = Mockito.mock(ConnectorSession.class);
         ConnectorTableHandle input = Mockito.mock(ConnectorTableHandle.class);
         ConnectorTableHandle pinned = Mockito.mock(ConnectorTableHandle.class);
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        ExternalTable table = mvccTable(catalog);
+        PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.when(table.getName()).thenReturn("events");
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        Mockito.when(database.getFullName()).thenReturn("db");
+        Mockito.when(database.getCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getName()).thenReturn("catalog");
         ConnectContext context = new ConnectContext();
         StatementContext statement = new StatementContext(context, null);
         context.setStatementContext(statement);
-        ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
+        ConnectorRewriteDriver driver = new ConnectorRewriteDriver(context, table, catalog, metadata,
+                procedureOps, session, input, "rewrite_data_files", Collections.emptyMap(),
+                Collections.emptyList(), null, null);
+        ConnectorMvccSnapshot legacyPin = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
+        statement.setSnapshot(new MvccTableInfo(table), PluginDrivenMvccSnapshot.deferred(legacyPin));
+        UserException refusal = Assertions.assertThrows(UserException.class, driver::run);
+        Assertions.assertTrue(refusal.getMessage().contains("does not support shared rewrite snapshots"));
+        Mockito.verifyNoInteractions(metadata, procedureOps);
+
+        ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L)
+                .property("doris.rewrite.snapshot", "true").build();
         statement.setSnapshot(new MvccTableInfo(table), PluginDrivenMvccSnapshot.deferred(identity));
         Mockito.when(metadata.applySnapshot(session, input, identity)).thenReturn(pinned);
 
-        new ConnectorRewriteDriver(context, table, catalog, metadata, procedureOps, session, input,
-                "rewrite_data_files", Collections.emptyMap(), Collections.emptyList(), null, null).run();
+        driver.run();
 
-        Mockito.verify((MvccTable) table, Mockito.never()).loadSnapshot(Mockito.any(), Mockito.any());
+        Mockito.verify(table, Mockito.never()).loadRewriteSnapshot();
         Mockito.verify(procedureOps).planRewrite(session, pinned, "rewrite_data_files", Collections.emptyMap(),
                 null, Collections.emptyList());
         Mockito.verify(metadata, Mockito.never()).beginTransaction(Mockito.any(), Mockito.any());

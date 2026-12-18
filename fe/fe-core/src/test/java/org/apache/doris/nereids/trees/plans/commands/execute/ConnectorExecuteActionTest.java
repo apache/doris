@@ -258,7 +258,7 @@ public class ConnectorExecuteActionTest {
         Mockito.when(f.db.getFullName()).thenReturn(REMOTE_DB);
         ConnectorTableHandle pinnedHandle = Mockito.mock(ConnectorTableHandle.class);
         ConnectorMvccSnapshot pin = ConnectorMvccSnapshot.builder().snapshotId(12L)
-                .schemaId(3L).retainSchema(true).build();
+                .schemaId(3L).retainSchema(true).property("doris.rewrite.snapshot", "true").build();
         Mockito.when(f.metadata.beginQuerySnapshot(f.session, scanHandle)).thenReturn(Optional.of(pin));
         Mockito.when(f.metadata.applySnapshot(f.session, scanHandle, pin)).thenReturn(pinnedHandle);
         Mockito.when(f.metadata.getTableSchema(f.session, pinnedHandle, pin)).thenReturn(

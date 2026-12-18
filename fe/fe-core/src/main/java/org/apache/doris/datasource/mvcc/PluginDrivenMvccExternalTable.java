@@ -191,7 +191,13 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
         // An empty (no-snapshot) connector still pins: fall back to a snapshot id of -1.
         ConnectorMvccSnapshot connectorSnapshot = existingFence.orElseGet(
-                () -> read.execute(() -> metadata.beginQuerySnapshot(session, handle)).orElseGet(this::emptySnapshot));
+                () -> read.execute(() -> {
+                    if (deferForRewrite) {
+                        session.getStatementScope().computeIfAbsentForPlanning(
+                                PluginDrivenMvccSnapshot.REWRITE_SNAPSHOT_KEY, () -> true);
+                    }
+                    return metadata.beginQuerySnapshot(session, handle);
+                }).orElseGet(this::emptySnapshot));
 
         // A connector that can materialize a partition predicate remotely must not populate the latest
         // snapshot with every partition before Nereids has supplied that predicate. Plain Hive reaches this

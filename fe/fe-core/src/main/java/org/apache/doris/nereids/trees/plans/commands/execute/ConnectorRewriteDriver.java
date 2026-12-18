@@ -36,6 +36,7 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.nereids.StatementContext;
@@ -206,6 +207,15 @@ public class ConnectorRewriteDriver {
         ConnectorTableHandle rewriteHandle;
         try {
             operationSnapshot = pinOperationSnapshot(ctx, table);
+            if (table instanceof PluginDrivenMvccExternalTable) {
+                MvccSnapshot pin = operationSnapshot.orElse(null);
+                if (!(pin instanceof PluginDrivenMvccSnapshot)
+                        || !((PluginDrivenMvccSnapshot) pin).supportsSharedRewriteSnapshot()) {
+                    throw new DorisConnectorException(
+                            "The installed connector does not support shared rewrite snapshots."
+                                    + " Upgrade the connector.");
+                }
+            }
             rewriteHandle = PluginDrivenScanNode.applyMvccSnapshotPin(
                     metadata, session, tableHandle, operationSnapshot);
             groups = procedureOps.planRewrite(session, rewriteHandle, procedureName, properties, whereCondition,

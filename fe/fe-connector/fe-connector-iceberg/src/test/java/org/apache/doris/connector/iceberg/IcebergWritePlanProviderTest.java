@@ -1344,7 +1344,10 @@ public class IcebergWritePlanProviderTest {
         IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(
                 ops, IcebergCatalogProperties.of(NON_REST_PROPS), ctx);
         IcebergTableHandle tableHandle = new IcebergTableHandle("db1", "t2");
-        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, tableHandle).orElseThrow();
+        WriteSession rewriteSession = new WriteSession(null);
+        rewriteSession.getStatementScope().computeIfAbsentForPlanning(
+                IcebergConnectorMetadata.REWRITE_SNAPSHOT_KEY, () -> true);
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(rewriteSession, tableHandle).orElseThrow();
         IcebergTableHandle readHandle = (IcebergTableHandle) metadata.applySnapshot(null, tableHandle, pin);
 
         table.updateSchema().renameColumn("renamed", "name").commit();
@@ -1355,11 +1358,13 @@ public class IcebergWritePlanProviderTest {
         Assertions.assertNotEquals(readSchema.findField("renamed").fieldId(),
                 table.schema().findField("renamed").fieldId());
 
+        IcebergWritePlanProvider writer = providerFor(table, ctx);
+        WriteSession session = sessionFor(table, ctx);
         WriteHandle handle = new WriteHandle(readHandle).writeOperation(WriteOperation.REWRITE)
-                .boundTargetColumns(boundDataColumns(table))
-                .boundWriteMetadataIdentity(IcebergWritePlanProvider.writeMetadataIdentity(table));
+                .boundTargetColumns(writer.getWriteColumns(session, tableHandle, Optional.empty()).orElseThrow())
+                .boundWriteMetadataIdentity(writer.getWriteMetadataIdentity(session, tableHandle));
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
-                () -> planSink(table, ctx, handle));
+                () -> writer.planWrite(session, handle));
         Assertions.assertTrue(ex.getMessage().contains("Iceberg rewrite schema " + readHandle.getSchemaId()
                 + " changed"), ex::getMessage);
     }

@@ -227,6 +227,10 @@ public class IcebergTableHandle implements ConnectorTableHandle {
         return snapshotResolved && snapshotId < 0 && ref == null;
     }
 
+    boolean hasRewriteSnapshot() {
+        return schemaFingerprint != null || isResolvedEmptySnapshot();
+    }
+
     /** Partition style captured atomically with a resolved-empty query-begin snapshot. */
     ConnectorMvccPartitionView.Style getResolvedEmptyPartitionStyle() {
         return resolvedEmptyPartitionStyle;
