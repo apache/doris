@@ -208,16 +208,22 @@ bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         return false;
     }
 #endif
-    if (UNLIKELY(doris::thread_context()->thread_mem_tracker_mgr->skip_memory_check != 0)) {
+    auto* thread_mem_ctx = doris::thread_context()->thread_mem_tracker_mgr.get();
+    if (UNLIKELY(thread_mem_ctx->skip_memory_check != 0)) {
         return false;
     }
 
-    auto st = doris::thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker()->check_limit(
-            size);
+    const int64_t reserved = thread_mem_ctx->reserved_mem();
+    if (reserved > 0 && size <= static_cast<size_t>(reserved)) {
+        return false;
+    }
+    const int64_t check_bytes = reserved > 0
+                                        ? static_cast<int64_t>(size - static_cast<size_t>(reserved))
+                                        : static_cast<int64_t>(size);
+    auto st = thread_mem_ctx->limiter_mem_tracker()->check_limit(check_bytes);
     if (!st) {
         *err_msg += fmt::format("Allocator mem tracker check failed, {}", st.to_string());
-        doris::thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker()->print_log_usage(
-                *err_msg);
+        thread_mem_ctx->limiter_mem_tracker()->print_log_usage(*err_msg);
         return true;
     }
     return false;
