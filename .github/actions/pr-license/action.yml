@@ -21,23 +21,15 @@ description: Check license headers using the pinned Apache SkyWalking Eyes relea
 runs:
   using: composite
   steps:
-    - name: Cache the Apache release archive
-      uses: actions/cache@v4
-      with:
-        path: ${{ runner.temp }}/skywalking-license-eye-0.8.0-bin.tgz
-        key: license-eye-dist-0.8.0-8493745585a39e24
-
-    - name: Verify and extract license-eye
+    - name: Download, verify and extract license-eye
       shell: bash
       env:
         LICENSE_EYE_SHA512: 8493745585a39e2464a71a4187fddef5b02c539725fba598d97cf7e37755a2e00f2b58cbc83de4995232787450dac4b43d22f2f80fe82e4f45dd9f4dceb8d43a
       run: |
         cd "$RUNNER_TEMP"
         archive=skywalking-license-eye-0.8.0-bin.tgz
-        if [[ ! -f "$archive" ]]; then
-          curl -fsSL --retry 2 -o "$archive" "https://dlcdn.apache.org/skywalking/eyes/0.8.0/$archive" ||
-            curl -fsSL --retry 2 -o "$archive" "https://archive.apache.org/dist/skywalking/eyes/0.8.0/$archive"
-        fi
+        curl -fsSL --retry 2 -o "$archive" "https://dlcdn.apache.org/skywalking/eyes/0.8.0/$archive" ||
+          curl -fsSL --retry 2 -o "$archive" "https://archive.apache.org/dist/skywalking/eyes/0.8.0/$archive"
         echo "$LICENSE_EYE_SHA512  $archive" | sha512sum -c -
         tar -xzf "$archive" --strip-components=3 skywalking-license-eye-0.8.0-bin/bin/linux/license-eye
 
