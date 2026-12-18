@@ -24,6 +24,8 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 
+import org.jetbrains.annotations.Nullable;
+
 import java.text.DecimalFormat;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -187,14 +189,21 @@ public class Statistics {
     }
 
     public boolean isInputSlotsUnknown(Set<Slot> inputs) {
-        boolean unknown = true;
+        return isInputSlotsUnknown(inputs, null);
+    }
+
+    /** All input slots must have an explicit unknown statistic across the available inputs. */
+    public boolean isInputSlotsUnknown(Set<Slot> inputs, @Nullable Statistics otherInputStats) {
         for (Slot input : inputs) {
-            if (!(expressionToColumnStats.containsKey(input)
-                    && expressionToColumnStats.get(input).isUnKnown)) {
-                unknown = false;
+            ColumnStatistic column = findColumnStatistics(input);
+            if (column == null && otherInputStats != null) {
+                column = otherInputStats.findColumnStatistics(input);
+            }
+            if (column == null || !column.isUnKnown) {
+                return false;
             }
         }
-        return unknown;
+        return true;
     }
 
     public double computeTupleSize(List<Slot> slots) {

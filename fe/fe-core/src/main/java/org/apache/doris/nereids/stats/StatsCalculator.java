@@ -310,9 +310,16 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
 
         // We ensure that the rowCount remains unchanged in order to make the cost of each plan comparable.
         if (groupExpression.getOwnerGroup().getStatistics() == null) {
+            Statistics inputStats = newStats;
+            Statistics otherInputStats = null;
+            if (plan instanceof Join && ((Join) plan).getJoinType().isSemiOrAntiJoin()) {
+                // The output omits the matching side, but the predicates still reference both inputs.
+                inputStats = groupExpression.childStatistics(0);
+                otherInputStats = groupExpression.childStatistics(1);
+            }
             boolean isReliable = true;
-            for (Expression expression : groupExpression.getPlan().getExpressions()) {
-                if (newStats.isInputSlotsUnknown(expression.getInputSlots())) {
+            for (Expression expression : plan.getExpressions()) {
+                if (inputStats.isInputSlotsUnknown(expression.getInputSlots(), otherInputStats)) {
                     isReliable = false;
                     break;
                 }
