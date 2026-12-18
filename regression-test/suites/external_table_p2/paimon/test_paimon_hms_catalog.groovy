@@ -205,6 +205,29 @@ suite("test_paimon_hms_catalog", "p2,external") {
     testQuery(paimon_hms_catalog_properties + oss_warehouse_properties + oss_storage_properties, "oss", "ali_db")
     testQuery(paimon_hms_catalog_properties + obs_warehouse_properties + obs_storage_properties, "obs", "hw_db")
     testQuery(paimon_hms_catalog_properties + cos_warehouse_properties + cos_storage_properties, "cos", "tx_db")
+
+    // The warehouse is on OSS, but HMS also returns COS table locations. Compare both readers
+    // with the single-store catalogs above, then revisit OSS after warming the COS filesystem.
+    sql """DROP CATALOG IF EXISTS test_paimon_on_hms_mixed_catalog"""
+    sql """
+        CREATE CATALOG test_paimon_on_hms_mixed_catalog PROPERTIES (
+            ${paimon_hms_catalog_properties}
+            ${oss_warehouse_properties}
+            ${oss_storage_properties},
+            ${cos_storage_properties}
+        )
+    """
+    [false, true].each { forceJni ->
+        sql """SET force_jni_scanner = ${forceJni}"""
+        ["oss", "cos", "oss"].each { store ->
+            String db = store == "oss" ? "ali_db" : "tx_db"
+            def rows = { String catalog ->
+                sql """SELECT * FROM ${catalog}.${db}.external_test_table ORDER BY 1, 2"""
+            }
+            assertEquals(rows("test_paimon_on_hms_${store}_catalog"), rows("test_paimon_on_hms_mixed_catalog"))
+        }
+    }
+
     testQuery(paimon_hms_catalog_properties + s3_warehouse_properties + s3_storage_properties, "s3", "aws_db")
     testQuery(paimon_hms_catalog_properties + gcs_warehouse_properties + gcs_storage_properties, "gcs", "gcs_db")
     testQuery(paimon_hms_catalog_properties + gcs_warehouse_properties + gcs_storage_s3_properties, "gcs_s3", "gcs_db")

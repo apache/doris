@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.hadoop.conf.Configuration;
@@ -51,6 +53,7 @@ import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -90,7 +93,7 @@ public class PaimonHmsCatalogTest {
         HadoopAuthenticator storageAuth = HadoopAuthenticator.getHadoopAuthenticator(storageConf);
 
         Catalog catalog = storageAuth.doAs(() -> PaimonConnector.createHmsCatalog(
-                catalogContext, hmsAuth, properties, new HashMap<>()));
+                catalogContext, hmsAuth, properties, new HashMap<>(), ConnectorStorageContext.NOOP));
         Assertions.assertEquals("paimon-storage-user", fileIO.checkUser);
 
         Catalog loaded = storageAuth.doAs(() -> catalog.catalogLoader().load());
@@ -98,6 +101,42 @@ public class PaimonHmsCatalogTest {
         Field clients = HiveCatalog.class.getDeclaredField("clients");
         clients.setAccessible(true);
         Assertions.assertInstanceOf(PaimonHmsClientPool.class, clients.get(loadedRoot));
+    }
+
+    @Test
+    public void tableFileIOReplacesWarehouseKeysWithoutMutatingTheSharedConfiguration() throws Exception {
+        Map<String, String> warehouse = Map.of("fs.s3a.access.key", "warehouse", "fs.s3a.session.token", "token");
+        Configuration conf = new Configuration(false);
+        warehouse.forEach(conf::set);
+        conf.set("dfs.nameservices", "ns");
+        FileIOLoader loader = new FileIOLoader() {
+            @Override
+            public String getScheme() {
+                return "record";
+            }
+
+            @Override
+            public FileIO load(Path path) {
+                return new RecordingFileIO();
+            }
+        };
+        CatalogContext context = CatalogContext.create(new Options(), conf, loader, null);
+        ConnectorStorageContext storage = new ConnectorStorageContext() {
+            @Override
+            public Optional<ResolvedStorage> resolveStorage(String location) {
+                Assertions.assertEquals("record://data/db/t", location);
+                return Optional.of(new ResolvedStorage(Map.of("fs.s3a.access.key", "table",
+                        "fs.s3a.connection.maximum", "20"), Map.of()));
+            }
+        };
+        RecordingFileIO fileIO = (RecordingFileIO) PaimonConnector.openHmsFileIO(
+                new Path("record://data/db/t"), context, storage, warehouse,
+                Map.of("fs.s3a.connection.maximum", "50"));
+        Assertions.assertEquals("table", fileIO.conf.get("fs.s3a.access.key"));
+        Assertions.assertNull(fileIO.conf.get("fs.s3a.session.token"));
+        Assertions.assertEquals("50", fileIO.conf.get("fs.s3a.connection.maximum"));
+        Assertions.assertEquals("ns", fileIO.conf.get("dfs.nameservices"));
+        Assertions.assertEquals("token", context.hadoopConf().get("fs.s3a.session.token"));
     }
 
     static Stream<Arguments> formatTableStorageClasses() {
@@ -201,6 +240,12 @@ public class PaimonHmsCatalogTest {
 
     private static final class RecordingFileIO extends LocalFileIO {
         private String checkUser;
+        private Configuration conf;
+
+        @Override
+        public void configure(CatalogContext context) {
+            conf = context.hadoopConf();
+        }
 
         @Override
         public boolean exists(Path path) throws IOException {

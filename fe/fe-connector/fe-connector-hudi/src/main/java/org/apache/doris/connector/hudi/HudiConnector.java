@@ -196,8 +196,7 @@ public class HudiConnector implements Connector {
 
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session) {
-        return new HudiConnectorMetadata(getOrCreateClient(), props, metaClientExecutor(),
-                HudiScanPlanProvider.storageHadoopConfig(context));
+        return new HudiConnectorMetadata(getOrCreateClient(), props, metaClientExecutor(), context.getStorageContext());
     }
 
     /**

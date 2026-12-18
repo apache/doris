@@ -23,6 +23,7 @@ import org.apache.doris.filesystem.properties.StorageProperties;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.UnaryOperator;
 
 /**
@@ -278,6 +279,16 @@ public interface ConnectorStorageContext {
      */
     default List<StorageProperties> getStorageProperties() {
         return Collections.emptyList();
+    }
+
+    /**
+     * Resolves static credentials for a warehouse or table before its URI is normalized. When multiple
+     * object stores share the same Hadoop and native property keys, use the returned maps in place of
+     * the catalog-wide maps. Overlaying them would retain optional keys from a different provider.
+     * Empty means the catalog needs no disambiguation. Vended credentials remain a separate concern.
+     */
+    default Optional<ResolvedStorage> resolveStorage(String location) {
+        return Optional.empty();
     }
 
     /**

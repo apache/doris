@@ -39,6 +39,7 @@ import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.credentials.CredentialUtils;
@@ -48,6 +49,7 @@ import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.fs.SpiSwitchingFileSystem;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
@@ -72,9 +74,11 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -345,6 +349,35 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
             LOG.warn("Failed to normalize vended credentials", e);
             return null;
         }
+    }
+
+    @Override
+    public Optional<ResolvedStorage> resolveStorage(String location) {
+        Map<StorageTypeId, StorageAdapter> bindings = storagePropertiesSupplier.get();
+        if (bindings.values().stream().filter(DefaultConnectorContext::isObjectStore).count() < 2) {
+            return Optional.empty();
+        }
+
+        // Route the original URI exactly as the engine filesystem does. Keep shared Hadoop settings
+        // (including HA and authentication), but never merge two object stores into the same key space.
+        StorageAdapter selected = LocationPath.ofAdapters(location, bindings).getStorageAdapter();
+        Map<StorageTypeId, StorageAdapter> scoped = new LinkedHashMap<>();
+        bindings.forEach((type, adapter) -> {
+            if (adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
+                scoped.put(type, adapter);
+            }
+        });
+        if (selected != null) {
+            scoped.put(selected.getType(), selected);
+        }
+        Map<String, String> hadoop = new HashMap<>();
+        scoped.values().forEach(adapter -> adapter.getSpiProperties().toHadoopProperties()
+                .ifPresent(properties -> hadoop.putAll(properties.toHadoopConfigurationMap())));
+        return Optional.of(new ResolvedStorage(hadoop, CredentialUtils.getBackendPropertiesFromStorageMap(scoped)));
+    }
+
+    private static boolean isObjectStore(StorageAdapter adapter) {
+        return adapter.getSpiProperties().kind() == StorageKind.OBJECT_STORAGE;
     }
 
     @Override

@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -5238,6 +5239,29 @@ public class PaimonScanPlanProviderTest {
 
     private static PaimonTableHandle plainHandle() {
         return new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
+    }
+
+    @Test
+    public void hmsScanUsesTableLocationForNativeCredentials(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            FileStoreTable table = createSingleSchemaTable(catalog);
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.storageProperties = List.of(fakeBackendStorage(Map.of("AWS_TOKEN", "warehouse-token")));
+            context.resolvedStorage = new ResolvedStorage(Map.of(), Map.of("AWS_ACCESS_KEY", "table"));
+            PaimonCatalogProperties properties = PaimonCatalogProperties.of(Map.of(
+                    "paimon.catalog.type", "hms", "warehouse", "oss://other/warehouse",
+                    "hive.metastore.uris", "thrift://hms:9083"));
+            PaimonTableHandle handle = plainHandle();
+            handle.setPaimonTable(table);
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    properties, new RecordingPaimonCatalogOps(), context);
+            Map<String, String> result = provider.getScanNodeProperties(
+                    null, handle, Collections.emptyList(), Optional.empty());
+            Assertions.assertEquals(table.location().toString(), context.resolvedLocation);
+            Assertions.assertEquals("table", result.get("location.AWS_ACCESS_KEY"));
+            Assertions.assertFalse(result.containsKey("location.AWS_TOKEN"));
+        }
     }
 
     @Test

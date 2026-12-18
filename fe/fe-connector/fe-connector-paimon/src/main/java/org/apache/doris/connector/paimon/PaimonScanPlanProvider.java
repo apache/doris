@@ -24,6 +24,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -622,7 +623,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         FileStoreTable table = (FileStoreTable) resolved;
         PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session,
                 backendCapabilities.contains(PaimonRustReaderSelector.BACKEND_CAPABILITY), table,
-                Collections.emptyList(), backendStorageProperties(),
+                Collections.emptyList(), backendStorageProperties(table),
                 usesFallbackRead(table, paimonHandle), false, false);
         if (!selector.canPlanVectorSearch()) {
             return Optional.empty();
@@ -1102,7 +1103,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         PaimonRustReaderSelector rustReaderSelector = table instanceof FileStoreTable
                 && !requiresMetadataColumns
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
-                        (FileStoreTable) table, columns, backendStorageProperties(),
+                        (FileStoreTable) table, columns, backendStorageProperties(table),
                         usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
                 : null;
 
@@ -1504,26 +1505,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             props.put("paimon.options_json", sb.toString());
         }
 
-        // FIX-STATIC-CREDS-BE (B-9): static catalog-level storage credentials/config, normalized to
-        // BE-canonical keys (AWS_* for object stores). BE's native (FILE_S3) reader understands ONLY the
-        // canonical keys, so the raw catalog aliases (s3.access_key, oss.access_key, …) must be translated
-        // before they leave FE — copying them verbatim gives the native reader no usable creds (403 on a
-        // private bucket). Sourced from the typed fe-filesystem StorageProperties bound by fe-core and
-        // handed over via storage().getStorageProperties() (P1-T04): each backend's toBackendProperties().toMap()
-        // yields the canonical map (e.g. S3FileSystemProperties IS-A BackendStorageProperties → AWS_*).
-        // This replaces the legacy getBackendStorageProperties() seam so the connector derives BOTH its
-        // Hadoop config (P1-T03) and its BE creds from the SAME typed source (design D-003). Empty when no
-        // context (offline unit tests) → no storage props emitted (never the broken raw aliases).
-        //
-        // HDFS (DV-004 / R-007 — CLOSED by FU-T01): fe-filesystem now has a typed HDFS BE model
-        // (HdfsFileSystemProperties); HdfsFileSystemProvider.bind() yields it, so an HDFS-warehouse catalog
-        // emits the hadoop/dfs/HA/kerberos keys here (→ THdfsParams) at parity with the legacy path
-        // (hadoop.config.resources resolved under the operator-configured Config.hadoop_config_dir).
-        // KNOWN GAP 2 (R-008): the typed OSS/COS/OBS models omit AWS_CREDENTIALS_PROVIDER_TYPE, which legacy
-        // emitted as ANONYMOUS for credential-less catalogs — a fe-filesystem parity gap (out of P1 whitelist),
-        // tracked as a follow-up; only affects OSS/COS/OBS catalogs with no static ak/sk.
+        // Use the same table location for native reads and Rust reader eligibility.
         if (context != null) {
-            for (Map.Entry<String, String> e : backendStorageProperties().entrySet()) {
+            for (Map.Entry<String, String> e : backendStorageProperties(table).entrySet()) {
                 props.put(ScanNodePropertyKeys.LOCATION_PREFIX + e.getKey(), e.getValue());
             }
         }
@@ -3381,9 +3365,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return context.getStorageContext();
     }
 
-    private Map<String, String> backendStorageProperties() {
+    private Map<String, String> backendStorageProperties(Table table) {
         if (context == null) {
             return Collections.emptyMap();
+        }
+        if (PaimonCatalogProperties.HMS.equals(catalogProps.getFlavor()) && table instanceof FileStoreTable) {
+            String location = ((FileStoreTable) table).location().toString();
+            Optional<ResolvedStorage> resolved = storage().resolveStorage(location);
+            if (resolved.isPresent()) {
+                return resolved.get().getBackendProperties();
+            }
         }
         Map<String, String> properties = new HashMap<>();
         for (StorageProperties storageProperties : storage().getStorageProperties()) {

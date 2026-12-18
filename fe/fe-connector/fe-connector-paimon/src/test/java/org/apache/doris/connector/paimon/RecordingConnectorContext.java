@@ -21,12 +21,14 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.function.UnaryOperator;
 
@@ -48,6 +50,15 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
     @Override
     public ConnectorStorageContext getStorageContext() {
         return this;
+    }
+
+    ResolvedStorage resolvedStorage;
+    String resolvedLocation;
+
+    @Override
+    public Optional<ResolvedStorage> resolveStorage(String location) {
+        resolvedLocation = location;
+        return Optional.ofNullable(resolvedStorage);
     }
 
     int authCount;

@@ -23,6 +23,7 @@ import org.apache.doris.connector.metastore.DlfMetaStoreProperties;
 import org.apache.doris.connector.metastore.paimon.jdbc.PaimonJdbcMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.AbstractHmsMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.JdbcDriverSupport;
+import org.apache.doris.connector.metastore.spi.MetaStoreParseUtils;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
@@ -33,6 +34,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.ConnectorValidationContext;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
@@ -75,6 +77,8 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Paimon connector implementation managing the lifecycle of a
@@ -559,7 +563,7 @@ public class PaimonConnector implements Connector {
             return context.executeAuthenticated(() -> {
                 Catalog catalog = PaimonCatalogProperties.HMS.equals(flavor)
                         ? createHmsCatalog(catalogContext, hmsAuth, catalogProps.getRaw(),
-                                storageHadoopConfig)
+                                storageHadoopConfig, storage())
                         : CatalogFactory.createUnwrappedCatalog(catalogContext, getClass().getClassLoader());
                 // SDK 2.1 removed warehouse ACL enforcement. Check before a cache wrapper takes
                 // ownership, while FileIO probes and rejected-catalog cleanup remain authenticated.
@@ -577,7 +581,8 @@ public class PaimonConnector implements Connector {
     }
 
     static Catalog createHmsCatalog(CatalogContext catalogContext, HadoopAuthenticator hmsAuth,
-            Map<String, String> properties, Map<String, String> storageHadoopConfig) {
+            Map<String, String> properties, Map<String, String> storageHadoopConfig,
+            ConnectorStorageContext storage) {
         HiveConf hiveConf = HiveCatalog.createHiveConf(catalogContext);
         Options options = catalogContext.options();
         String warehouse = options.get(CatalogOptions.WAREHOUSE);
@@ -589,19 +594,43 @@ public class PaimonConnector implements Connector {
         Path fileIoPath = warehousePath.toUri().getScheme() == null
                 ? new Path(FileSystem.getDefaultUri(hiveConf)) : warehousePath;
         try {
-            FileIO fileIO = FileIO.get(fileIoPath, catalogContext);
+            // HMS can point a table at a different store from the warehouse. Only the scoped Hadoop
+            // configuration travels with the FileIO to JNI. The engine context stays in the FE catalog.
+            Function<Path, FileIO> open = path -> openHmsFileIO(path, catalogContext,
+                    storage, storageHadoopConfig, properties);
+            FileIO fileIO = open.apply(fileIoPath);
             // Paimon checks or creates the warehouse eagerly; it must retain the outer storage identity.
             fileIO.checkOrMkdirs(warehousePath);
             String clientClass = options.get(HiveCatalogOptions.METASTORE_CLIENT_CLASS);
-            Catalog catalog = hmsAuth == null
-                    ? new HiveCatalog(fileIO, hiveConf, clientClass, catalogContext,
-                            warehousePath.toUri().toString())
-                    : hmsAuth.doAs(() -> new HiveCatalog(
-                            fileIO, hiveConf, clientClass, catalogContext,
-                            warehousePath.toUri().toString()));
+            Supplier<HiveCatalog> factory = () -> new HiveCatalog(
+                    fileIO, hiveConf, clientClass, catalogContext, warehousePath.toUri().toString()) {
+                @Override
+                protected FileIO fileIO(Path path) {
+                    return open.apply(path);
+                }
+            };
+            Catalog catalog = hmsAuth == null ? factory.get() : hmsAuth.doAs(factory::get);
             catalog = PaimonHmsClientPool.install(catalog, hmsAuth);
             catalog = PaimonHmsCatalog.install(catalog, properties, storageHadoopConfig);
             return catalog;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    static FileIO openHmsFileIO(Path path, CatalogContext context, ConnectorStorageContext storage,
+            Map<String, String> storageHadoopConfig, Map<String, String> properties) {
+        Optional<ResolvedStorage> resolved = storage.resolveStorage(path.toString());
+        if (resolved.isPresent()) {
+            // The HMS configuration already contains catalog-wide translations. Replace them as a
+            // group, including optional session tokens, then restore explicit Hadoop overrides last.
+            Configuration conf = new Configuration(context.hadoopConf());
+            storageHadoopConfig.keySet().forEach(conf::unset);
+            MetaStoreParseUtils.applyStorageConfig(resolved.get().getHadoopProperties(), properties, conf::set);
+            context = CatalogContext.create(context.options(), conf, context.preferIO(), context.fallbackIO());
+        }
+        try {
+            return FileIO.get(path, context);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

@@ -162,6 +162,7 @@ org.apache.doris.connector.spi.ConnectorStorageContext#getStorageProperties():ja
 org.apache.doris.connector.spi.ConnectorStorageContext#newStorageUriNormalizer(java.util.Map):java.util.function.UnaryOperator
 org.apache.doris.connector.spi.ConnectorStorageContext#normalizeStorageUri(java.lang.String):java.lang.String
 org.apache.doris.connector.spi.ConnectorStorageContext#normalizeStorageUri(java.lang.String,java.util.Map):java.lang.String
+org.apache.doris.connector.spi.ConnectorStorageContext#resolveStorage(java.lang.String):java.util.Optional
 org.apache.doris.connector.spi.ConnectorStorageContext#supportsNativeFileEncryption():boolean
 org.apache.doris.connector.spi.ConnectorStorageContext#testBackendStorageConnectivity(int,java.util.Map):void
 org.apache.doris.connector.spi.ConnectorStorageContext#vendStorageCredentials(java.util.Map):java.util.Map
@@ -277,6 +278,8 @@ org.apache.doris.connector.spi.ConnectorViewOps#listViewNames(org.apache.doris.c
 org.apache.doris.connector.spi.ConnectorViewOps#viewExists(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,java.lang.String):boolean
 org.apache.doris.connector.spi.DiagnosticException#getDiagnosticMessage():java.lang.String
 org.apache.doris.connector.spi.DiagnosticException#getDiagnosticStackTrace(java.lang.Throwable):java.lang.String
+org.apache.doris.connector.spi.ResolvedStorage#getBackendProperties():java.util.Map
+org.apache.doris.connector.spi.ResolvedStorage#getHadoopProperties():java.util.Map
 org.apache.doris.connector.spi.SiblingConnector#call(java.util.function.Function):java.lang.Object
 org.apache.doris.connector.spi.SiblingConnector#close():void
 org.apache.doris.connector.spi.SiblingConnector#execute(org.apache.doris.connector.spi.ConnectorSession,java.util.function.Consumer):void
