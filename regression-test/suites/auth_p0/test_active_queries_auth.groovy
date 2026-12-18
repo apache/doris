@@ -38,10 +38,13 @@ suite("test_active_queries_auth", "p0,auth") {
         sql "CREATE DATABASE ${db}"
         sql """CREATE TABLE ${db}.active_queries (id INT)
                DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
+        sql """CREATE VIEW ${db}.active_queries_view AS
+               SELECT COUNT(*) AS query_count FROM information_schema.active_queries"""
         sql "GRANT SELECT_PRIV ON ${db}.* TO '${reader}'"
 
         connect(reader, password, readerUrl) {
             expectAdminDenied(countQuery)
+            sql "SELECT query_count FROM ${db}.active_queries_view"
             expectAdminDenied("SELECT SQL FROM information_schema.active_queries")
             expectAdminDenied("SELECT SQL FROM information_schema.active_queries LIMIT 0")
             expectAdminDenied("SELECT * FROM information_schema.active_queries WHERE 1 = 0")
@@ -63,6 +66,5 @@ suite("test_active_queries_auth", "p0,auth") {
         }
     } finally {
         sql "DROP USER IF EXISTS '${reader}'"
-        sql "DROP DATABASE IF EXISTS ${db} FORCE"
     }
 }
