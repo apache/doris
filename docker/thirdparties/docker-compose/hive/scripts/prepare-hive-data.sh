@@ -19,10 +19,10 @@ set -eo pipefail
 
 CUR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 . "${CUR_DIR}/bootstrap/bootstrap-groups.sh"
+. "${CUR_DIR}/bootstrap/hive-fixture-artifacts.sh"
 
 BOOTSTRAP_GROUPS="$(bootstrap_normalize_groups "${HIVE_BOOTSTRAP_GROUPS:-}")"
-PIPELINE_DATA_URL_PREFIX="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data"
-HIVE_AUXLIB_URL_PREFIX="https://${s3BucketName}.${s3Endpoint}/regression/docker/hive3"
+HIVE_FIXTURE_URL="$(hive_fixture_base_url)"
 echo "Prepare hive data with bootstrap groups: ${BOOTSTRAP_GROUPS}"
 
 extract_archives=()
@@ -42,11 +42,25 @@ if (( ${#extract_archives[@]} > 0 )); then
     '
 fi
 
+install_hive_archive() (
+    local stage
+    stage="$(mktemp -d "$1/.hive-fixture.XXXXXX")" || return
+    trap 'rm -rf "${stage}"' EXIT
+    fetch_hive_fixture "${HIVE_FIXTURE_URL}" "regression/datalake/pipeline_data/$2" "${stage}/fixture.tar.gz" || return
+    mkdir "${stage}/data" || return
+    tar -xzf "${stage}/fixture.tar.gz" -C "${stage}/data" || return
+    local extracted="${stage}/data/$3"
+    if [[ ! -d "${extracted}" || -z "$(find "${extracted}" -type f -print -quit)" ]]; then
+        echo "Hive fixture archive $2 does not contain $3" >&2
+        return 1
+    fi
+    mv "${extracted}" "$(dirname "$4")/"
+)
+
 download_archive_if_missing() {
     local relative_dir="$1"
     local workdir="$2"
     local remote_path="$3"
-    local archive_name="$4"
     local target_dir="${CUR_DIR}/${relative_dir}"
 
     if ! bootstrap_item_selected "${BOOTSTRAP_GROUPS}" "download_dir" "${relative_dir}"; then
@@ -55,32 +69,28 @@ download_archive_if_missing() {
 
     if [[ ! -d "${target_dir}" ]] || [[ -z "$(find "${target_dir}" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
         echo "${target_dir} is missing or empty"
-        rm -rf "${target_dir}"
-        pushd "${CUR_DIR}/${workdir}" >/dev/null
-        curl -O "${PIPELINE_DATA_URL_PREFIX}/${remote_path}"
-        tar -xzf "${archive_name}"
-        rm -rf "${archive_name}"
-        popd >/dev/null
+        install_hive_archive "${CUR_DIR}/${workdir}" "${remote_path}" \
+            "${relative_dir##*/}" "${target_dir}" || return
     else
         echo "${target_dir} exists and is non-empty, continue !"
     fi
 }
 
 download_specs=(
-    "tpch1.db|.|tpch1.db.tar.gz|tpch1.db.tar.gz"
-    "tvf_data|.|tvf_data.tar.gz|tvf_data.tar.gz"
-    "data/multi_catalog/test_complex_types/data|data/multi_catalog/test_complex_types|multi_catalog/test_complex_types/data.tar.gz|data.tar.gz"
-    "data/multi_catalog/test_compress_partitioned/data|data/multi_catalog/test_compress_partitioned|multi_catalog/test_compress_partitioned/data.tar.gz|data.tar.gz"
-    "data/multi_catalog/test_wide_table/data|data/multi_catalog/test_wide_table|multi_catalog/test_wide_table/data.tar.gz|data.tar.gz"
-    "data/tvf/test_hdfs_tvf_compression/test_data|data/tvf/test_hdfs_tvf_compression|test_hdfs_tvf_compression/test_data.tar.gz|test_data.tar.gz"
-    "data/tvf/test_tvf/tvf|data/tvf/test_tvf|test_tvf/data.tar.gz|data.tar.gz"
-    "data/multi_catalog/logs1_parquet/data|data/multi_catalog/logs1_parquet|multi_catalog/logs1_parquet/data.tar.gz|data.tar.gz"
+    "tpch1.db|.|tpch1.db.tar.gz"
+    "tvf_data|.|tvf_data.tar.gz"
+    "data/multi_catalog/test_complex_types/data|data/multi_catalog/test_complex_types|multi_catalog/test_complex_types/data.tar.gz"
+    "data/multi_catalog/test_compress_partitioned/data|data/multi_catalog/test_compress_partitioned|multi_catalog/test_compress_partitioned/data.tar.gz"
+    "data/multi_catalog/test_wide_table/data|data/multi_catalog/test_wide_table|multi_catalog/test_wide_table/data.tar.gz"
+    "data/tvf/test_hdfs_tvf_compression/test_data|data/tvf/test_hdfs_tvf_compression|test_hdfs_tvf_compression/test_data.tar.gz"
+    "data/tvf/test_tvf/tvf|data/tvf/test_tvf|test_tvf/data.tar.gz"
+    "data/multi_catalog/logs1_parquet/data|data/multi_catalog/logs1_parquet|multi_catalog/logs1_parquet/data.tar.gz"
 )
 
 download_spec=""
 for download_spec in "${download_specs[@]}"; do
-    IFS='|' read -r relative_dir workdir remote_path archive_name <<<"${download_spec}"
-    download_archive_if_missing "${relative_dir}" "${workdir}" "${remote_path}" "${archive_name}"
+    IFS='|' read -r relative_dir workdir remote_path <<<"${download_spec}"
+    download_archive_if_missing "${relative_dir}" "${workdir}" "${remote_path}" || exit 1
 done
 
 # download auxiliary jars
@@ -99,14 +109,12 @@ jars=(
     cos_api-bundle-5.6.244.4.jar
     hadoop-aws-3.2.1.jar
     paimon-hive-connector-3.1-1.3-SNAPSHOT.jar
-    gcs-connector-hadoop3-2.2.24-shaded.jar
 )
 
-cd ${CUR_DIR}/auxlib
 for jar in "${jars[@]}"; do
-    if [[ -f "${CUR_DIR}/auxlib/${jar}" ]]; then
+    if [[ -s "${CUR_DIR}/auxlib/${jar}" ]]; then
         echo "Reuse cached hive aux jar ${jar}"
         continue
     fi
-    curl -O "${HIVE_AUXLIB_URL_PREFIX}/${jar}"
+    install_hive_aux_jar "${HIVE_FIXTURE_URL}" "${jar}" "${CUR_DIR}/auxlib/${jar}" || exit 1
 done

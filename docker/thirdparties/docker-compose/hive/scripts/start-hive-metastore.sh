@@ -24,6 +24,7 @@ fi
 . /mnt/scripts/hive-common-lib.sh
 
 prepare_hive_aux_lib
+configure_hive_gcs
 start_hive_metastore_service
 wait_hive_metastore_ready
 tail -f /dev/null

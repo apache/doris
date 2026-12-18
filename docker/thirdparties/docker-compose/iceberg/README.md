@@ -102,6 +102,10 @@ CONTAINER_UID=dorismac- /opt/homebrew/bin/bash \
     docker/thirdparties/run-thirdparties-docker.sh -c iceberg-rest
 ```
 
+Use `-c iceberg-rest-hdfs` to start just the HDFS catalog and its NameNode
+and DataNode. This mode requires no cloud buckets. The full `-c iceberg-rest`
+stack requires the AWS, OSS, COS, and OBS bucket settings.
+
 ## Server-side scan planning regression
 
 The `iceberg` stack also starts `rest-scan-planning` and `scan-planning-init`.
