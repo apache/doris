@@ -26,6 +26,7 @@ import com.google.common.base.Suppliers;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -63,6 +64,7 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
 
     private final ConnectorMvccSnapshot connectorSnapshot;
     private final PluginDrivenPartitionView partitionView;
+    private volatile PluginDrivenMvccSnapshot materializedPartitions;
     private final SchemaCacheValue pinnedSchema;
     // Memoized per pin, never a new latest read. Released after loading along with its captured loader.
     private final Supplier<PluginDrivenMvccSnapshot> deferredPartitions;
@@ -214,7 +216,11 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
         this.snapshotIdFreshness = false;
         this.newestUpdateMonotonicMarker = 0L;
         this.newestUpdateWallClockMillis = 0L;
-        this.deferredPartitions = Suppliers.memoize(partitionLoader::get);
+        this.deferredPartitions = Suppliers.memoize(() -> {
+            PluginDrivenMvccSnapshot loaded = partitionLoader.get();
+            materializedPartitions = loaded;
+            return loaded;
+        });
         this.partitionViewState = PartitionViewState.DEFERRED;
     }
 
@@ -228,6 +234,15 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
 
     PluginDrivenPartitionView getPartitionView() {
         return partitionSnapshot().partitionView;
+    }
+
+    /** Returns range estimates already loaded by planning, without invoking the deferred loader. */
+    public Optional<PluginDrivenPartitionView> getMaterializedRangeViewWithRowCounts() {
+        PluginDrivenMvccSnapshot pin = hasDeferredPartitions() ? materializedPartitions : this;
+        if (pin != null && pin.partitionType == PartitionType.RANGE && pin.partitionView.hasRowCounts()) {
+            return Optional.of(pin.partitionView);
+        }
+        return Optional.empty();
     }
 
     public ConnectorMvccSnapshot getConnectorSnapshot() {

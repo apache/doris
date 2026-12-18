@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 51 adds portable partition snapshot fingerprints and restoration.
-        Assertions.assertEquals("51.0", version.getProperty("api.version"));
+        // Major 52 adds partition row estimates to the API 51 snapshot surface.
+        Assertions.assertEquals("52.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -143,6 +143,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorTableSchema.class,
             ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
+            org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
             ConnectorScanPlanProvider.class,
