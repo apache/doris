@@ -43,6 +43,7 @@ struct PageBuilderOptions {
     // dict-overflow fallback page (PLAIN_ENCODING / PLAIN_ENCODING_V2 / PLAIN_ENCODING_V3).
     // Consumed only by BinaryDictPageBuilder.
     EncodingTypePB dict_binary_plain_encoding = PLAIN_ENCODING;
+    bool enable_narrow_dictionary_ids = false;
 };
 
 struct PageDecoderOptions {

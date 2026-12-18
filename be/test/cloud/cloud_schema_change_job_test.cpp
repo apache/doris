@@ -120,7 +120,9 @@ public:
     void SetUp() override {
         _cluster_info = std::make_shared<CloudClusterInfo>();
         _cluster_info->_is_in_standby = false;
-        ExecEnv::GetInstance()->_cluster_info = _cluster_info.get();
+        auto* env = ExecEnv::GetInstance();
+        _previous_cluster_info = env->cluster_info();
+        env->set_cluster_info(_cluster_info.get());
         _engine.set_latest_fs(std::make_shared<LocalRemoteFileSystem>("/tmp"));
 
         _json_rowset_meta = R"({
@@ -150,6 +152,7 @@ public:
         auto* sp = SyncPoint::get_instance();
         sp->disable_processing();
         sp->clear_all_call_backs();
+        ExecEnv::GetInstance()->set_cluster_info(_previous_cluster_info);
     }
 
 protected:
@@ -173,6 +176,7 @@ protected:
     std::string _json_rowset_meta;
     CloudStorageEngine _engine;
     std::shared_ptr<CloudClusterInfo> _cluster_info;
+    ClusterInfo* _previous_cluster_info = nullptr;
 };
 
 // GTest assertion macros inflate cognitive complexity for this linear scenario.

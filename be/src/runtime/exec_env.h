@@ -296,6 +296,7 @@ public:
     FragmentMgr* fragment_mgr() { return _fragment_mgr; }
     ResultCache* result_cache() { return _result_cache; }
     ClusterInfo* cluster_info() { return _cluster_info; }
+    bool adaptive_dictionary_ids_enabled() const;
     LoadPathMgr* load_path_mgr() { return _load_path_mgr; }
     BfdParser* bfd_parser() const { return _bfd_parser; }
     BrokerMgr* broker_mgr() const { return _broker_mgr; }
