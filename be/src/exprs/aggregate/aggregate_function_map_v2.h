@@ -28,6 +28,7 @@
 #include "core/column/column_map.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/primitive_type.h"
 #include "core/field.h"
 #include "core/pod_array.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -57,11 +58,45 @@ struct AggregateFunctionMapAggDataV2 {
         _value_column->clear();
     }
 
+    size_t allocated_column_bytes() const {
+        return _key_column->allocated_bytes() + _value_column->allocated_bytes();
+    }
+
+    static void reserve_flat_column(IColumn& column, PrimitiveType type) {
+        // An empty string has an offset and a null bit but no chars. Reserving the nullable
+        // column would retain a chars buffer even when every value in a group is empty or NULL.
+        if (is_string_type(type) || type == TYPE_JSONB) {
+            auto& nullable = assert_cast<ColumnNullable&>(column);
+            nullable.get_null_map_data().reserve(1);
+            assert_cast<ColumnString&>(nullable.get_nested_column()).get_offsets().reserve(1);
+        } else {
+            column.reserve(1);
+        }
+    }
+
+    void reserve_for_first_append() {
+        // For a new key with an empty ARRAY value, recursively reserving one value row
+        // would allocate its zero-row descendants. Reserve only flat key/value columns.
+        if (_key_column->empty()) {
+            const auto key_type = _key_type->get_primitive_type();
+            const auto value_type = _value_type->get_primitive_type();
+            if (!is_complex_type(key_type) && key_type != TYPE_VARIANT) {
+                reserve_flat_column(*_key_column, key_type);
+            }
+            // AGG_STATE can have an ARRAY-backed physical column despite its scalar type tag.
+            if (!is_complex_type(value_type) && value_type != TYPE_VARIANT &&
+                value_type != TYPE_AGG_STATE) {
+                reserve_flat_column(*_value_column, value_type);
+            }
+        }
+    }
+
     void add_single(const Field& key, const Field& value) {
         if (UNLIKELY(_map.find(key) != _map.end())) {
             return;
         }
 
+        reserve_for_first_append();
         _map.emplace(key, _key_column->size());
         _key_column->insert(key);
         _value_column->insert(value);
@@ -82,6 +117,7 @@ struct AggregateFunctionMapAggDataV2 {
                 continue;
             }
 
+            reserve_for_first_append();
             _map.emplace(key, _key_column->size());
             _key_column->insert(key);
             _value_column->insert(value_array[i]);
@@ -101,6 +137,7 @@ struct AggregateFunctionMapAggDataV2 {
                 continue;
             }
 
+            reserve_for_first_append();
             _map.emplace(key, _key_column->size());
             _key_column->insert(key);
 

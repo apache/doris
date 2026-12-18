@@ -30,6 +30,9 @@
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/data_type/primitive_type.h"
 #include "core/types.h"
 #include "exec/sort/sort_block.h"
 #include "exec/sort/sort_description.h"
@@ -97,6 +100,7 @@ struct AggregateFunctionSortData {
                 << fmt::format("block.columns()!=columns_num, block.columns()={}, columns_num={}",
                                block.columns(), columns_num);
 
+        reserve_for_first_append(1);
         for (size_t i = 0; i < columns_num; ++i) {
             block.get_column_by_position(i)->insert_from(*columns[i], row_num);
         }
@@ -111,8 +115,36 @@ struct AggregateFunctionSortData {
     }
 
 private:
+    void reserve_for_first_append(size_t rows) {
+        // An empty ARRAY sort key has one parent row but zero child rows; reserve would
+        // allocate every nested field. Flat columns still avoid batch-sized first buffers.
+        if (rows != 0 && block.rows() == 0) {
+            for (size_t i = 0; i < block.columns(); ++i) {
+                const auto type = block.get_datatype_by_position(i)->get_primitive_type();
+                // AGG_STATE can use a physical ARRAY column, despite its scalar logical tag.
+                if (!is_complex_type(type) && type != TYPE_VARIANT && type != TYPE_AGG_STATE) {
+                    auto& column = *block.get_column_by_position(i);
+                    // STRING and JSONB both use ColumnString. Empty or NULL rows need offsets
+                    // (and null bits), not a chars buffer of the same size as the row count.
+                    if (is_string_type(type) || type == TYPE_JSONB) {
+                        IColumn* nested = &column;
+                        if (column.is_nullable()) {
+                            auto& nullable = assert_cast<ColumnNullable&>(column);
+                            nullable.get_null_map_data().reserve(rows);
+                            nested = &nullable.get_nested_column();
+                        }
+                        assert_cast<ColumnString&>(*nested).get_offsets().reserve(rows);
+                    } else {
+                        column.reserve(rows);
+                    }
+                }
+            }
+        }
+    }
+
     void append_block(const AggregateFunctionSortData& rhs, size_t start, size_t length) {
         DCHECK_EQ(block.columns(), rhs.block.columns());
+        reserve_for_first_append(length);
         for (size_t i = 0; i < block.columns(); ++i) {
             DCHECK(block.get_datatype_by_position(i)->equals(
                     *rhs.block.get_datatype_by_position(i)))

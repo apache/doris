@@ -147,13 +147,24 @@ struct AggregateFunctionDistinctGenericData {
 
     void clear() { data.clear(); }
 
+    void insert_borrowed(StringRef key, Arena& arena) {
+        // An overlapping merge or repeated input owns no new bytes in this arena.
+        if (data.contains(key)) {
+            return;
+        }
+        key.data = arena.insert(key.data, key.size);
+        if constexpr (stable) {
+            data.emplace(key, data.size());
+        } else {
+            data.emplace(key);
+        }
+    }
+
     void merge(const Self& rhs, Arena& arena) {
         DCHECK(!stable);
         if constexpr (!stable) {
             for (const auto& elem : rhs.data) {
-                StringRef key = elem;
-                key.data = arena.insert(key.data, key.size);
-                data.emplace(key);
+                insert_borrowed(elem, arena);
             }
         }
     }
@@ -195,14 +206,7 @@ struct AggregateFunctionDistinctSingleGenericData
     using Base = AggregateFunctionDistinctGenericData<stable>;
     using Base::data;
     void add(const IColumn** columns, size_t /* columns_num */, size_t row_num, Arena& arena) {
-        auto key = columns[0]->get_data_at(row_num);
-        key.data = arena.insert(key.data, key.size);
-
-        if constexpr (stable) {
-            data.emplace(key, data.size());
-        } else {
-            data.insert(key);
-        }
+        Base::insert_borrowed(columns[0]->get_data_at(row_num), arena);
     }
 
     MutableColumns get_arguments(const DataTypes& argument_types) const {
@@ -232,18 +236,29 @@ struct AggregateFunctionDistinctMultipleGenericData
     using Base = AggregateFunctionDistinctGenericData<stable>;
     using Base::data;
     void add(const IColumn** columns, size_t columns_num, size_t row_num, Arena& arena) {
-        const char* begin = nullptr;
-        StringRef key(begin, 0);
+        size_t key_size = 0;
         for (size_t i = 0; i < columns_num; ++i) {
-            auto cur_ref = columns[i]->serialize_value_into_arena(row_num, arena, begin);
-            key.data = cur_ref.data - key.size;
-            key.size += cur_ref.size;
+            key_size += columns[i]->serialize_size_at(row_num);
         }
+        char* key_data = arena.alloc(key_size);
+        size_t written = 0;
+        for (size_t i = 0; i < columns_num; ++i) {
+            written += columns[i]->serialize_impl(key_data + written, row_num);
+        }
+        DCHECK_EQ(written, key_size);
+        StringRef key(key_data, key_size);
 
+        bool inserted;
         if constexpr (stable) {
-            data.emplace(key, data.size());
+            inserted = data.emplace(key, data.size()).second;
         } else {
-            data.emplace(key);
+            inserted = data.emplace(key).second;
+        }
+        // With a tuple that straddles a chunk, alloc_continue leaves an old prefix behind.
+        // One complete allocation makes this failed insertion the exact last arena allocation.
+        if (!inserted) {
+            const auto* rolled_back = static_cast<const char*>(arena.rollback(key.size));
+            DCHECK_EQ(rolled_back, key.data);
         }
     }
 
