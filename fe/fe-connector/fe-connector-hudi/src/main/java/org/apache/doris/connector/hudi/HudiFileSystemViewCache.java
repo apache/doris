@@ -28,15 +28,20 @@ import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 
+import java.util.List;
+import java.util.Objects;
+
 /** Doris owns view lifetime. Hudi owns partition listings and incremental timeline sync. */
 final class HudiFileSystemViewCache {
-    private record Key(String db, String table, String path, boolean metadataEnabled) {
+    private record Key(String db, String table, String path, boolean metadataEnabled,
+            int layoutVersion, String timelinePath) {
     }
 
     private final MetaCache<Key, Entry> views;
@@ -44,9 +49,11 @@ final class HudiFileSystemViewCache {
 
     HudiFileSystemViewCache(CatalogMetaCache owner, HudiCatalogProperties properties) {
         config = properties.getViewConfig();
+        // A catalog can explicitly retain a full-sync view or disable retention even with native sync on.
+        // With no cache override, preserve the opt-in and the original per-scan default.
         CacheSpec spec = CacheSpec.fromProperties(properties.getRaw(), "hudi", "fs_view",
-                CacheSpec.of(true, 300, 100));
-        if (!config.isIncrementalTimelineSyncEnabled() || !spec.isCacheEnabled()) {
+                CacheSpec.of(config.isIncrementalTimelineSyncEnabled(), 300, 100));
+        if (!spec.isCacheEnabled() || spec.getCapacity() < 0 || spec.getTtlSecond() < CacheSpec.CACHE_NO_TTL) {
             views = null;
             return;
         }
@@ -63,30 +70,28 @@ final class HudiFileSystemViewCache {
         // A live view grows after admission. A load-time estimate cannot enforce a byte budget.
         if (cache != null && cache.views != null && !cache.views.isWeightBounded()
                 && handle.getQueryInstant() == null && handle.getBeginInstant() == null) {
-            Key key = new Key(handle.getDbName(), handle.getTableName(), handle.getBasePath(), metadataEnabled);
-            Entry entry = cache.views.get(key, k -> new Entry(cache.create(client, metadataEnabled)));
-            Lease lease = entry.acquire();
-            if (lease != null) {
-                try {
-                    lease.view.sync();
+            Key key = new Key(handle.getDbName(), handle.getTableName(), handle.getBasePath(), metadataEnabled,
+                    client.getTimelineLayoutVersion().getVersion(), client.getTimelinePath().toString());
+            Entry entry = cache.views.get(key, k -> cache.create(client, metadataEnabled));
+            try {
+                Lease lease = entry.acquire(client);
+                if (lease != null) {
                     return lease;
-                } catch (RuntimeException | Error e) {
-                    // Do not reuse a partially synchronized view or evict its replacement.
-                    try (lease) {
-                        cache.views.observe(key, entry).ifPresent(o -> o.invalidateIfCurrent(() -> true));
-                    }
-                    throw e;
                 }
+            } catch (RuntimeException | Error e) {
+                // Never evict a replacement installed by a concurrent refresh.
+                cache.views.observe(key, entry).ifPresent(o -> o.invalidateIfCurrent(() -> true));
+                throw e;
             }
-            // Refresh or eviction won the race before the lease was pinned.
         }
+        // An incompatible or busy view must not advance the statement's timeline.
         HoodieMetadataConfig metadata = HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build();
         HoodieTableFileSystemView local = FileSystemViewManager.createInMemoryFileSystemView(
                 new HoodieLocalEngineContext(client.getStorageConf()), client, metadata);
         return new Lease(local, local::close);
     }
 
-    private HoodieTableFileSystemView create(HoodieTableMetaClient source, boolean metadataEnabled) {
+    private Entry create(HoodieTableMetaClient source, boolean metadataEnabled) {
         // sync() reloads the active timeline. Never mutate the statement's schema/scan client.
         HoodieTableMetaClient client = HoodieTableMetaClient.reload(source);
         HoodieMetadataConfig metadata = HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build();
@@ -94,25 +99,71 @@ final class HudiFileSystemViewCache {
         FileSystemViewManager manager = FileSystemViewManager.createViewManager(ctx, metadata, config,
                 HoodieCommonConfig.newBuilder().build(),
                 c -> HoodieTableMetadata.create(ctx, c.getStorage(), metadata, c.getBasePath().toString()));
-        return (HoodieTableFileSystemView) manager.getFileSystemView(client);
+        return new Entry(client, (HoodieTableFileSystemView) manager.getFileSystemView(client));
     }
 
     // Eviction prevents new leases immediately. Existing scans keep the view open until their last close.
     private static final class Entry {
+        private final HoodieTableMetaClient client;
         private final HoodieTableFileSystemView view;
         private boolean retired;
+        private boolean syncing;
         private int readers;
 
-        Entry(HoodieTableFileSystemView view) {
+        Entry(HoodieTableMetaClient client, HoodieTableFileSystemView view) {
+            this.client = client;
             this.view = view;
         }
 
-        synchronized Lease acquire() {
-            if (retired) {
-                return null;
+        Lease acquire(HoodieTableMetaClient statement) {
+            boolean refresh;
+            synchronized (this) {
+                if (retired || syncing) {
+                    return null;
+                }
+                // Hudi streams can consult the replacement map during consumption. Only the first
+                // reader may sync, and its lease pins that generation until the last stream is done.
+                refresh = readers == 0;
+                readers++;
+                syncing = refresh;
             }
-            readers++;
-            return new Lease(view, this::release);
+            boolean acquired = false;
+            try {
+                if (refresh) {
+                    view.sync();
+                    synchronized (this) {
+                        syncing = false;
+                    }
+                }
+                if (!sameTimeline(statement, client)) {
+                    return null;
+                }
+                Lease lease = new Lease(view, this::release);
+                acquired = true;
+                return lease;
+            } finally {
+                if (!acquired) {
+                    release();
+                }
+            }
+        }
+
+        // A late commit can leave the last requested instant unchanged. Compare the complete active
+        // timeline, including pending actions. HoodieInstant.equals omits the completion time.
+        private static boolean sameTimeline(HoodieTableMetaClient statement, HoodieTableMetaClient cached) {
+            List<HoodieInstant> expected = statement.getActiveTimeline().getInstants();
+            List<HoodieInstant> actual = cached.getActiveTimeline().getInstants();
+            if (expected.size() != actual.size()) {
+                return false;
+            }
+            for (int i = 0; i < expected.size(); i++) {
+                HoodieInstant a = expected.get(i);
+                HoodieInstant b = actual.get(i);
+                if (!a.equals(b) || !Objects.equals(a.getCompletionTime(), b.getCompletionTime())) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         void retire() {

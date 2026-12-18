@@ -17,7 +17,6 @@
 
 package org.apache.doris.connector.hudi;
 
-import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.hms.HmsClientConfig;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
@@ -99,7 +98,7 @@ public final class HudiCatalogProperties {
         this.raw = Collections.unmodifiableMap(new LinkedHashMap<>(properties));
         String key = FileSystemViewStorageConfig.INCREMENTAL_TIMELINE_SYNC_ENABLE.key();
         String value = properties.get(key);
-        CacheSpec.checkBooleanProperty(value, key);
+        // The HMS gateway validates new settings. An invalid legacy switch must stay off during replay.
         viewConfig = FileSystemViewStorageConfig.newBuilder()
                 .withIncrementalTimelineSync(Boolean.parseBoolean(value))
                 .withStorageType(FileSystemViewStorageType.MEMORY).build();
