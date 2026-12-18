@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -114,6 +115,7 @@ auto date_time_add(const typename PrimitiveTypeTraits<ArgType>::DataType::FieldT
         /* return type must be same with arg type. cast have already be planned in FE */         \
         static constexpr PrimitiveType ArgPType = PType;                                         \
         static constexpr PrimitiveType ReturnType = PType;                                       \
+        static constexpr TimeUnit interval_unit = TimeUnit::UNIT;                                \
         /* for interval <= minute, use bigint. otherwise int. */                                 \
         static constexpr PrimitiveType IntervalPType =                                           \
                 (TimeUnit::UNIT == TimeUnit::YEAR || TimeUnit::UNIT == TimeUnit::QUARTER ||      \
@@ -422,6 +424,7 @@ DEFINE_ADD_UNION_TYPE_IMPL(AddYearMonthImpl, YEAR_MONTH);
 
 template <PrimitiveType PType>
 struct AddQuartersImpl {
+    static constexpr TimeUnit interval_unit = TimeUnit::QUARTER;
     static constexpr PrimitiveType ArgPType = PType;
     static constexpr PrimitiveType ReturnType = PType;
     static constexpr PrimitiveType IntervalPType = PrimitiveType::TYPE_INT;
@@ -445,6 +448,7 @@ struct AddQuartersImpl {
 
 template <typename Transform>
 struct SubtractIntervalImpl {
+    static constexpr TimeUnit interval_unit = Transform::interval_unit;
     static constexpr PrimitiveType ArgPType = Transform::ArgPType;
     static constexpr PrimitiveType ReturnType = Transform::ReturnType;
     using InputValueType = typename Transform::InputValueType;
@@ -772,25 +776,36 @@ struct DateTimeOp {
     // arg1 maybe just delta value(e.g. DataTypeInt32, not datelike type)
     constexpr static bool CastType1 = is_date_type(DataType1);
 
-    static ToType execute(const ValueType0& from, const ValueType1& delta,
-                          FunctionContext* context) {
-        if constexpr (std::is_same_v<Transform, AddMinutesImpl<DataType0>> ||
-                      std::is_same_v<Transform, SubtractMinutesImpl<DataType0>>) {
+    static void check_interval(const ValueType0& from, const ValueType1& delta) {
+        if constexpr (Transform::interval_unit == TimeUnit::MINUTE) {
             // Check both signs before negation or abs (INT64_MIN). Scaling 2^62 + 5 minutes
             // to seconds wraps to 300, so the later calendar range check cannot catch it.
             constexpr Int64 minute_span = static_cast<Int64>(DATE_MAX_DAYNR) * 24 * 60;
             if (delta <= -minute_span || delta >= minute_span) [[unlikely]] {
                 throw_out_of_bound_date_int(Transform::name, from, delta);
             }
-        }
-        if constexpr (std::is_same_v<Transform, AddMillisecondsImpl<DataType0>> ||
-                      std::is_same_v<Transform, SubtractMillisecondsImpl<DataType0>>) {
+        } else if constexpr (Transform::interval_unit == TimeUnit::MILLISECOND) {
             // Check both signs before negation or abs (INT64_MIN). Scaling 2^61 + 1000 ms
             // to microseconds wraps to one second, so the later calendar check cannot catch it.
             constexpr Int64 millisecond_span = static_cast<Int64>(DATE_MAX_DAYNR) * 86400 * 1000;
             if (delta <= -millisecond_span || delta >= millisecond_span) [[unlikely]] {
                 throw_out_of_bound_date_int(Transform::name, from, delta);
             }
+        } else if constexpr (Transform::interval_unit != TimeUnit::QUARTER) {
+            // Quarters keep the negated INT in Int64 through conversion to months.
+            // Other units can overflow in abs or negation, or narrow +2147483648 in years_sub.
+            if (delta == std::numeric_limits<ValueType1>::min()) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
+    }
+
+    static ToType execute(const ValueType0& from, const ValueType1& delta,
+                          FunctionContext* context) {
+        // Check the original interval before SUB or local-year conversion. Nanoseconds use
+        // checked arithmetic instead, so epoch + INT64_MIN nanoseconds is valid.
+        if constexpr (requires { Transform::interval_unit; }) {
+            check_interval(from, delta);
         }
         // Date add/sub needs the session zone; diff and extract transforms take two arguments.
         if constexpr (std::is_same_v<Transform, AddYearsImpl<TYPE_TIMESTAMPTZ>> ||
