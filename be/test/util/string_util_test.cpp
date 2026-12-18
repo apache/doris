@@ -21,10 +21,6 @@
 #include <gtest/gtest-test-part.h>
 #include <stdint.h>
 
-#include <string>
-#include <utility>
-#include <vector>
-
 #include "gtest/gtest_pred_impl.h"
 
 namespace doris {
@@ -217,24 +213,6 @@ TEST_F(StringUtilTest, safe_stoll) {
     auto out_of_range = safe_stoll("9223372036854775808", "content-length");
     EXPECT_FALSE(out_of_range.has_value());
     EXPECT_TRUE(out_of_range.error().is<ErrorCode::INVALID_ARGUMENT>());
-}
-
-TEST_F(StringUtilTest, NextLexicographicPrefix) {
-    const std::vector<std::pair<std::string, std::string>> cases {
-            {"a", "b"},
-            {"ab", "ac"},
-            {"abc", "abd"},
-            {std::string("a\xff", 2), "b"},
-            {std::string("ab\xff\xff", 4), "ac"},
-            {std::string("\xfe", 1), std::string("\xff", 1)},
-            {std::string("\x00", 1), std::string("\x01", 1)},
-            {"中文", std::string("\xe4\xb8\xad\xe6\x96\x88", 6)}};
-    for (const auto& [prefix, expected] : cases) {
-        EXPECT_EQ(next_lexicographic_prefix(prefix), std::make_optional(expected));
-    }
-    EXPECT_EQ(next_lexicographic_prefix(""), std::nullopt);
-    EXPECT_EQ(next_lexicographic_prefix(std::string("\xff", 1)), std::nullopt);
-    EXPECT_EQ(next_lexicographic_prefix(std::string("\xff\xff\xff", 3)), std::nullopt);
 }
 
 } // namespace doris

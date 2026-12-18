@@ -44,50 +44,6 @@
 
 namespace doris {
 
-std::optional<std::string> extract_like_literal_prefix(std::string_view pattern,
-                                                       size_t max_prefix_length,
-                                                       bool* is_exact_prefix) {
-    if (is_exact_prefix != nullptr) {
-        *is_exact_prefix = false;
-    }
-    // Embedded NUL has different handling across LIKE regex backends; skip inference.
-    if (max_prefix_length == 0 || pattern.find('\0') != std::string_view::npos) {
-        return std::nullopt;
-    }
-    std::string prefix;
-    prefix.reserve(std::min<size_t>(pattern.size(), max_prefix_length));
-    bool has_escape = false;
-    for (size_t i = 0; i < pattern.size(); ++i) {
-        char c = pattern[i];
-        if (c == '\\') {
-            has_escape = true;
-            if (i + 1 < pattern.size() &&
-                (pattern[i + 1] == '\\' || pattern[i + 1] == '%' || pattern[i + 1] == '_')) {
-                c = pattern[++i];
-            } else {
-                // Only \%, \_, \\ have unambiguous literal bytes across all LIKE paths.
-                return std::nullopt;
-            }
-        } else if (c == '%' || c == '_') {
-            if (prefix.empty()) {
-                return std::nullopt;
-            }
-            if (is_exact_prefix != nullptr && !has_escape && c == '%') {
-                *is_exact_prefix = pattern.find_first_not_of('%', i) == std::string_view::npos;
-            }
-            return prefix;
-        }
-        if (prefix.size() == max_prefix_length) {
-            // A shorter prefix of a longer literal prefix is still a sound necessary bound:
-            // e.g. LIKE "abcdef%" with max_prefix_length=3 still implies "abc" <= k < "abd".
-            return prefix;
-        }
-        prefix.push_back(c);
-    }
-    // Wildcard-free patterns shorter than or equal to max_prefix_length are already rewritten to '=' in FE.
-    return std::nullopt;
-}
-
 // A regex to match any regex pattern is equivalent to a substring search.
 static const RE2 SUBSTRING_RE(R"((?:\.\*)*([^\.\^\{\[\(\|\)\]\}\+\*\?\$\\]*)(?:\.\*)*)");
 

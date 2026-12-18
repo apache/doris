@@ -28,7 +28,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -46,16 +45,6 @@
 
 namespace doris {
 class Block;
-
-// Extract a necessary nonempty literal prefix from a standard 2-argument SQL LIKE pattern
-// (default '\' escape) before the first unescaped wildcard ('%' or '_'). If the literal prefix
-// exceeds `max_prefix_length` bytes, return the truncated `max_prefix_length`-byte prefix, which
-// remains a sound necessary bound. When `is_exact_prefix` is non-null, it is set to true iff the
-// pattern is an unescaped, untruncated pure-prefix match (`<literal>%+`), which is bytewise
-// equivalent to `[prefix, next_lexicographic_prefix(prefix))` on VARCHAR keys.
-std::optional<std::string> extract_like_literal_prefix(std::string_view pattern,
-                                                       size_t max_prefix_length,
-                                                       bool* is_exact_prefix = nullptr);
 
 // FastPath types for LIKE pattern matching optimization
 // This allows per-row pattern analysis to avoid regex when possible
