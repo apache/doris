@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
@@ -97,6 +98,16 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
                 + ")ENGINE=OLAP AGGREGATE KEY(a)\n "
                 + "DISTRIBUTED BY random BUCKETS 3\n"
                 + "PROPERTIES (\"replication_num\"= \"1\");");
+        Config.enable_feature_changelog = true;
+        createTable("CREATE TABLE db1.t_mow_no_history ( \n"
+                + " \ta INT,\n"
+                + " \tb INT\n"
+                + ")ENGINE=OLAP UNIQUE KEY(a)\n"
+                + "DISTRIBUTED BY HASH(a) BUCKETS 1\n"
+                + "PROPERTIES (\"replication_num\"= \"1\", "
+                + "\"enable_unique_key_merge_on_write\"= \"true\", "
+                + "\"changelog.enable\"= \"true\", "
+                + "\"changelog.need_historical_value\"= \"false\");");
         connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
     }
 
@@ -650,6 +661,17 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
                                 + "FROM db1.t@incr(\"incrementType\" = \"DETAIL\")"));
 
         Assertions.assertEquals("INCR query requires changelog enabled on base table.", exception.getMessage());
+    }
+
+    @Test
+    void rejectDetailIncrementalReadWithoutHistoricalValue() {
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> PlanChecker.from(connectContext)
+                        .analyze("SELECT a, b, __DORIS_CHANGELOG_OP__ "
+                                + "FROM db1.t_mow_no_history@incr(\"incrementType\" = \"DETAIL\")"));
+
+        Assertions.assertTrue(exception.getMessage().contains(
+                "DETAIL INCR query requires base table to enable changelog.need_historical_value=true"));
     }
 
     @Test
