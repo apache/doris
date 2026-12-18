@@ -25,6 +25,7 @@ import org.apache.doris.common.profile.ProfileManager;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.QueryStatisticsFormatter;
+import org.apache.doris.httpv2.client.InternalHttpClientProvider;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.SystemInfoService.HostInfo;
@@ -162,7 +163,9 @@ class QueryProfileActionTest {
             http.when(() -> HttpUtils.parseResponse(Mockito.anyString())).thenCallRealMethod();
             http.when(HttpUtils::getFeList).thenReturn(List.of(
                     Pair.of("127.0.0.1", 8030), Pair.of("127.0.0.2", 8030)));
-            http.when(() -> HttpUtils.doGet(Mockito.anyString(), Mockito.anyMap())).thenAnswer(invocation -> {
+            MockedStatic.Verification getFromFe = () -> HttpUtils.doInternalGet(
+                    Mockito.anyString(), Mockito.anyMap(), Mockito.eq(InternalHttpClientProvider.Target.FE));
+            http.when(getFromFe).thenAnswer(invocation -> {
                 String url = invocation.getArgument(0);
                 Assertions.assertTrue(url.contains("is_all_node=false"));
                 Assertions.assertEquals(Map.of(NodeAction.AUTHORIZATION, authorization), invocation.getArgument(1));
@@ -186,7 +189,7 @@ class QueryProfileActionTest {
                     Assertions.assertEquals("Query", row.get(2));
                 }
             }
-            http.verify(() -> HttpUtils.doGet(Mockito.anyString(), Mockito.anyMap()), Mockito.times(2));
+            http.verify(getFromFe, Mockito.times(2));
         }
     }
 

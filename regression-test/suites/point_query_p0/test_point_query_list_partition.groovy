@@ -65,7 +65,7 @@ suite("test_point_query_list_partition") {
     }
     def prepare_url = "jdbc:mysql://" + sql_ip + ":" + sql_port + "/" + context.dbName + "?&useServerPrepStmts=true"
 
-    connect(user, password, prepare_url) {
+    connectToDoris(user, password, prepare_url) {
         def stmt = prepareStatement "select * from tbl_point_query_list_partition where pk = ? and _id = ?"
         assertEquals(stmt.class, com.mysql.cj.jdbc.ServerPreparedStatement);
         stmt.setString(1, 'abcd')
