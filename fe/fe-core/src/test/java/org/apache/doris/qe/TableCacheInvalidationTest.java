@@ -283,11 +283,11 @@ class TableCacheInvalidationTest extends TestWithFeService {
         }
         Assertions.assertEquals(4, manager.getSqlCaches().estimatedSize(),
                 "VISIBLE must publish versions without walking or evicting cached queries under table write locks");
-        assertCacheHit(first, false);
+        assertCacheHit(first, true);
         assertCacheHit(second, false);
         assertCacheHit(whole, false);
         assertCacheHit(other, true);
-        Assertions.assertEquals(1, manager.getSqlCaches().estimatedSize());
+        Assertions.assertEquals(2, manager.getSqlCaches().estimatedSize());
         Assertions.assertTrue(aggregates.invalidated.isEmpty());
     }
 
@@ -430,7 +430,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
 
     @ParameterizedTest
     @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-    void publicationPreservesBranchTableVersionValidation(boolean backend, boolean writeOtherPartition)
+    void publicationPreservesUnchangedPartitionDependencies(boolean backend, boolean writeOtherPartition)
             throws Exception {
         String query = "SELECT id FROM target PARTITION(p1)";
         SqlCacheContext cached = prepareCachedQuery(query, target);
@@ -446,8 +446,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
         }
         publishCachedQuery(backend, query);
         Assertions.assertTrue(cached.metadataVersionsMatch());
-        Assertions.assertEquals(writeOtherPartition ? 0 : 1,
-                Env.getCurrentEnv().getSqlCacheManager().getSqlCaches().estimatedSize());
+        Assertions.assertEquals(1, Env.getCurrentEnv().getSqlCacheManager().getSqlCaches().estimatedSize());
     }
 
     private void publishCachedQuery(boolean backend, String query) {
@@ -515,6 +514,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
         cached.addUsedTable(table);
         if (table.isPartitionedTable() && partitionName != null) {
             Partition partition = table.getPartition(partitionName);
+            cached.addOlapScan(table, ImmutableMap.of(partition.getId(), partition.getCachedVisibleVersion()));
             ScanTable scan = new ScanTable(new FullTableName(
                     InternalCatalog.INTERNAL_CATALOG_NAME, database.getFullName(), table.getName()));
             scan.addScanPartition(partition.getId());
