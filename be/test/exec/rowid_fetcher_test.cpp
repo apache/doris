@@ -530,6 +530,11 @@ protected:
     }
 };
 
+DORIS_TEST_SUITE_CONFIG(RowIdFetchSchedulingTest) {
+    config::deploy_mode.clear();
+    config::cloud_unique_id.clear();
+}
+
 TEST_F(RowIdFetchSchedulingTest, LocalFetchProgressesWhileRemoteWorkerIsBusy) {
     add_row(_block_desc, pin_rowset(1, true));
     CountDownLatch started(1);
