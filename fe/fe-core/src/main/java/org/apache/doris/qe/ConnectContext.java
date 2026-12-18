@@ -252,6 +252,7 @@ public class ConnectContext {
 
     private StatsErrorEstimator statsErrorEstimator;
 
+    private boolean exportTask;
     private List<Map<String, String>> resultAttachedInfo = Lists.newArrayList();
 
     private String workloadGroupName = "";
@@ -1553,6 +1554,14 @@ public class ConnectContext {
             return 0L;
         }
         return env.getAuth().getExecMemLimit(getQualifiedUser());
+    }
+
+    public boolean isExportTask() {
+        return exportTask;
+    }
+
+    public void setExportTask(boolean exportTask) {
+        this.exportTask = exportTask;
     }
 
     public void addResultAttachedInfo(Map<String, String> resultAttachedInfo) {

@@ -39,6 +39,7 @@
 #include "core/data_type/primitive_type.h"
 #include "core/value/decimalv2_value.h"
 #include "core/value/large_int_value.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/result_sink_operator.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
 #include "exprs/function/cast/cast_to_string.h"
@@ -115,11 +116,22 @@ void VFileResultWriter::_init_profile(RuntimeProfile* parent_profile) {
 }
 
 Status VFileResultWriter::_create_next_file_writer() {
-    return _create_file_writer(_get_next_file_name());
+    auto file_name = _get_next_file_name();
+    RETURN_IF_ERROR(_create_file_writer(file_name));
+    // Object writers resolve HTTPS destinations to the bucket and key used by S3().
+    if (_storage_type == TStorageBackendType::S3 || _storage_type == TStorageBackendType::AZURE) {
+        _file_name = _file_writer_impl->path().native();
+    } else {
+        _file_name = std::move(file_name);
+    }
+    return Status::OK();
 }
 
-Status VFileResultWriter::_create_file_writer(const std::string& file_name) {
+Status VFileResultWriter::_create_file_writer(std::string file_name) {
     auto file_type = DORIS_TRY(FileFactory::outfile_file_type(_storage_type));
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("VFileResultWriter::create_file_writer", &file_type, &file_name);
+#endif
     _file_writer_impl = DORIS_TRY(FileFactory::create_file_writer(
             file_type, _state->exec_env(), _file_opts->broker_addresses,
             _file_opts->broker_properties, file_name,
@@ -320,7 +332,10 @@ Status VFileResultWriter::_send_result() {
     attach_infos.insert(
             std::make_pair("TotalRows", std::to_string(_written_rows_counter->value())));
     attach_infos.insert(std::make_pair("FileSize", std::to_string(_written_data_bytes->value())));
-    attach_infos.insert(std::make_pair("URL", file_url));
+    // EXPORT consumes the attachment. Keep the MySQL wildcard above, but avoid a third
+    // copy of a long destination in the size-limited result batch.
+    const bool single_file = _file_opts->return_single_file_url && _file_idx == 1;
+    attach_infos.emplace("URL", single_file ? _file_name : file_url);
     attach_infos.insert(std::make_pair("WriteTimeSec", formatted_write_time));
     attach_infos.insert(std::make_pair("WriteSpeedKB", formatted_write_speed));
 

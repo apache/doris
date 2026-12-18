@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.ExportTestHelper
+
 suite("test_export_with_parallelism", "p2") {
     // open nereids
     sql """ set enable_nereids_planner=true """
@@ -59,7 +61,7 @@ suite("test_export_with_parallelism", "p2") {
     qt_select_export """ SELECT * FROM ${table_export_name} t ORDER BY id; """
 
 
-    def waiting_export = { export_label, parallelism ->
+    def waiting_export = { export_label, parallelism, parallelWriters = false ->
         while (true) {
             def res = sql """ show export where label = "${export_label}" """
             logger.info("export state: " + res[0][2])
@@ -70,10 +72,19 @@ suite("test_export_with_parallelism", "p2") {
                 // because parallelism = min(parallelism, tablets_num)
                 assertEquals(Integer.min(3, parallelism), json.size())
 
+                if (parallelWriters) {
+                    def writers = json[0]
+                    assertTrue(writers.size() > 1)
+                    writers.each { assertEquals("1", it.fileNumber) }
+                    return writers.collect { it.url }
+                }
+
                 List<String> resultUrl = new ArrayList<String>();
                 // because parallelism = min(parallelism, tablets_num)
                 for (int idx = 0; idx < parallelism && idx < 3; ++idx) {
                     assertEquals("1", json.fileNumber[idx][0])
+                    assertFalse(json.url[idx][0].contains("*"))
+                    assertTrue(json.url[idx][0].contains("_0."))
                     log.info("outfile_path: ${json.url[idx][0]}")
                     resultUrl.add(json.url[idx][0])
                 }
@@ -110,6 +121,7 @@ suite("test_export_with_parallelism", "p2") {
         """
 
         def outfile_url_list = waiting_export.call(uuid, parallelism)
+        outfile_url_list.each { assertTrue(it.endsWith("_0.${file_suffix}")) }
 
         // create table and insert
         sql """ DROP TABLE IF EXISTS ${table_load_name} """
@@ -135,7 +147,7 @@ suite("test_export_with_parallelism", "p2") {
             // check data correctness
             sql """ insert into ${table_load_name}
                         select * from s3(
-                        "uri" = "http://${bucket}.${s3_endpoint}${outfile_url_list.get(j).substring(5 + bucket.length())}.${file_suffix}",
+                        "uri" = "http://${bucket}.${s3_endpoint}${outfile_url_list.get(j).substring(5 + bucket.length())}",
                         "s3.access_key"= "${ak}",
                         "s3.secret_key" = "${sk}",
                         "format" = "${format}",
@@ -181,4 +193,30 @@ suite("test_export_with_parallelism", "p2") {
     test_export('parquet', 'parquet', true, 9,  """ where age = 13 """);
     test_export('orc', 'orc', true, 10, " where id = 13 ");
 
+    // One FE task can receive a separate attachment from each parallel writer.
+    def helper = new ExportTestHelper(delegate)
+    def label = "parallel_writers_${UUID.randomUUID().toString().replace('-', '')}"
+    def directory = "regression/test_export_with_parallelism/${label}/"
+    def oldParallel = sql("select @@enable_parallel_outfile, @@parallel_pipeline_task_num")[0]
+    try {
+        sql "set enable_parallel_outfile = true"
+        sql "set parallel_pipeline_task_num = 3"
+        sql """EXPORT TABLE ${table_export_name} TO "${helper.uri(directory)}part_"
+               PROPERTIES("label" = "${label}", "format" = "parquet", "parallelism" = "1",
+                          "data_consistency" = "none")
+               WITH S3 (${helper.storageProperties()})"""
+        def urls = waiting_export(label, 1, true)
+        assertEquals(urls.size(), urls.toSet().size())
+        assertEquals(helper.keys(directory).collect { helper.uri(it) }.toSet(), urls.toSet())
+        def reads = urls.collect { url ->
+            """SELECT * FROM S3("uri" = "${url}", "format" = "parquet", ${helper.storageProperties()})"""
+        }
+        def actual = sql "SELECT * FROM (${reads.join(' UNION ALL ')}) t ORDER BY id"
+        def expected = sql "SELECT * FROM ${table_export_name} ORDER BY id"
+        assertEquals(expected, actual)
+    } finally {
+        sql "set enable_parallel_outfile = ${oldParallel[0]}"
+        sql "set parallel_pipeline_task_num = ${oldParallel[1]}"
+        helper.deleteFiles(directory)
+    }
 }

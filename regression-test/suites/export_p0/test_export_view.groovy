@@ -279,6 +279,8 @@ suite("test_export_view", "p0") {
                 def json = parseJson(res[0][11])
                 assert json instanceof List
                 assertEquals("1", json.fileNumber[0][0])
+                assertFalse(json.url[0][0].contains("*"))
+                assertTrue(json.url[0][0].contains("_0."))
                 logger.info("outfile_path: ${json.url[0][0]}")
                 outfile_url = json.url[0][0];
                 break;
