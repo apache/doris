@@ -189,7 +189,7 @@ Status IndexBuilder::update_inverted_index_info() {
                 return size_st;
             }
         }
-        size_t drop_index_size = 0;
+        int64_t drop_index_size = 0;
 
         if (_is_drop_op) {
             for (const auto& t_inverted_index : _alter_inverted_indexes) {
@@ -383,11 +383,24 @@ Status IndexBuilder::update_inverted_index_info() {
                            << " total_disk_size:" << input_rowset_meta->total_disk_size()
                            << " index_disk_size:" << input_rowset_meta->index_disk_size()
                            << " drop_index_size:" << drop_index_size;
-                rowset_meta->set_total_disk_size(input_rowset_meta->total_disk_size() -
-                                                 drop_index_size);
-                rowset_meta->set_data_disk_size(input_rowset_meta->data_disk_size());
-                rowset_meta->set_index_disk_size(input_rowset_meta->index_disk_size() -
-                                                 drop_index_size);
+                int64_t data_disk_size = std::max<int64_t>(0, input_rowset_meta->data_disk_size());
+                int64_t index_disk_size = input_rowset_meta->index_disk_size() - drop_index_size;
+                // Legacy or drifted rowset metadata may record an index_disk_size smaller than
+                // the actual on-disk V1 index file size (e.g., index_disk_size = 0 while
+                // drop_index_size = 4096). Clamp to 0 so index_disk_size and total_disk_size
+                // never underflow below zero.
+                if (index_disk_size < 0) {
+                    LOG(WARNING) << "index_disk_size underflow on V1 index drop, tablet="
+                                 << _tablet->tablet_id()
+                                 << ", rowset=" << input_rowset_meta->rowset_id()
+                                 << ", input_index_disk_size="
+                                 << input_rowset_meta->index_disk_size()
+                                 << ", drop_index_size=" << drop_index_size;
+                    index_disk_size = 0;
+                }
+                rowset_meta->set_data_disk_size(data_disk_size);
+                rowset_meta->set_index_disk_size(index_disk_size);
+                rowset_meta->set_total_disk_size(data_disk_size + index_disk_size);
             } else {
                 rowset_meta->set_total_disk_size(input_rowset_meta->total_disk_size());
                 rowset_meta->set_data_disk_size(input_rowset_meta->data_disk_size());
@@ -428,11 +441,23 @@ Status IndexBuilder::update_inverted_index_info() {
                         std::make_pair(output_rs_writer->rowset_id().to_string(), seg.id()),
                         std::move(idx_file_reader));
             }
-            rowset_meta->set_total_disk_size(input_rowset_meta->total_disk_size() -
-                                             total_index_size);
-            rowset_meta->set_data_disk_size(input_rowset_meta->data_disk_size());
-            rowset_meta->set_index_disk_size(input_rowset_meta->index_disk_size() -
-                                             total_index_size);
+            int64_t data_disk_size = std::max<int64_t>(0, input_rowset_meta->data_disk_size());
+            int64_t index_disk_size = input_rowset_meta->index_disk_size() - total_index_size;
+            // Legacy or drifted rowset metadata may record an index_disk_size smaller than the
+            // on-disk index file size (e.g., index_disk_size = 0 while total_index_size = 4096).
+            // Clamp to 0 before rewriting index files so index_disk_size and total_disk_size
+            // never underflow below zero.
+            if (index_disk_size < 0) {
+                LOG(WARNING) << "index_disk_size underflow on index update, tablet="
+                             << _tablet->tablet_id()
+                             << ", rowset=" << input_rowset_meta->rowset_id()
+                             << ", input_index_disk_size=" << input_rowset_meta->index_disk_size()
+                             << ", total_index_size=" << total_index_size;
+                index_disk_size = 0;
+            }
+            rowset_meta->set_data_disk_size(data_disk_size);
+            rowset_meta->set_index_disk_size(index_disk_size);
+            rowset_meta->set_total_disk_size(data_disk_size + index_disk_size);
         }
         rowset_meta->set_empty(input_rowset_meta->empty());
         rowset_meta->set_num_segments(input_rowset_meta->num_segments());
