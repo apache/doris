@@ -43,6 +43,7 @@
 #include "storage/olap_define.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/stopwatch.hpp"
 
 namespace doris {
@@ -584,6 +585,17 @@ void MemTable::_add_aggregate_value(RowInBlock* dst, size_t cid, const IColumn* 
     // AGG_STATE values have private accumulators and keep the normal write tracker.
     if (UNLIKELY(_tablet_schema->column(cid).type() == FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE)) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_resource_ctx->memory_context()->mem_tracker());
+        auto* tracker_mgr = thread_context()->thread_mem_tracker_mgr.get();
+        if (_active_task_reservation != nullptr) {
+            tracker_mgr->adopt_reserved_memory(std::move(*_active_task_reservation));
+        }
+        // Return remaining reserved bytes before SwitchThreadMemTrackerLimiter
+        // destructs, because detach_limiter_tracker() calls shrink_reserved().
+        Defer return_reservation {[&]() {
+            if (_active_task_reservation != nullptr) {
+                *_active_task_reservation = tracker_mgr->take_reserved_memory();
+            }
+        }};
         _agg_functions[cid]->add(place, &column, row_pos, _arena);
         return;
     }
@@ -795,12 +807,28 @@ void MemTable::_aggregate_for_flexible_partial_update_with_seq_col(
 }
 
 void MemTable::shrink_memtable_by_agg() {
-    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
-            _resource_ctx->memory_context()->mem_tracker()->write_tracker());
+    ScopedInitThreadContext init_thread_context;
+    auto* tracker_mgr = thread_context()->thread_mem_tracker_mgr.get();
+    const auto task_limiter = _resource_ctx->memory_context()->mem_tracker();
+    ReservedMemoryToken task_reservation;
+    const bool restore_task_reservation = tracker_mgr->limiter_mem_tracker() == task_limiter.get();
+    if (restore_task_reservation) {
+        task_reservation = tracker_mgr->take_reserved_memory();
+    }
+    // Declared before SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER so it runs after
+    // the outer limiter is restored, including on exception unwinding.
+    Defer restore_reservation {[&]() {
+        if (restore_task_reservation) {
+            tracker_mgr->adopt_reserved_memory(std::move(task_reservation));
+        }
+    }};
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(task_limiter->write_tracker());
     SCOPED_CONSUME_MEM_TRACKER(_mem_tracker);
     if (_keys_type == KeysType::DUP_KEYS) {
         return;
     }
+    _active_task_reservation = restore_task_reservation ? &task_reservation : nullptr;
+    Defer clear_reservation_ptr {[&]() { _active_task_reservation = nullptr; }};
     size_t same_keys_num = _sort();
     if (same_keys_num != 0) {
         (_skip_bitmap_col_idx == -1) ? _aggregate<false, false>() : _aggregate<false, true>();

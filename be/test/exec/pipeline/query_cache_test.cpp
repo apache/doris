@@ -450,6 +450,61 @@ TEST_F(QueryCacheTest, SkipUncacheableQuantilesBeforeAllocation) {
     EXPECT_EQ(baseline, tracker->consumption());
 }
 
+DORIS_TEST_CONFIG(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
+    auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
+    const auto tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = tracker->consumption();
+
+    auto make_multi_digest_input = [](size_t count, int64_t* block_bytes) {
+        CacheResult input;
+        auto column = ColumnQuantileState::create();
+        auto& rows = column->get_data();
+        rows.resize(count);
+        for (size_t r = 0; r < count; ++r) {
+            for (int i = 0; i < 4096; ++i) {
+                rows[r].add_value(i + static_cast<int>(r));
+            }
+        }
+        auto block = Block::create_unique();
+        block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+        *block_bytes = static_cast<int64_t>(block->allocated_bytes());
+        input.emplace_back(std::move(block));
+        return input;
+    };
+
+    const int64_t one_digest = 4096 * static_cast<int64_t>(sizeof(Centroid));
+    int64_t two_bytes = 0;
+    auto two_input = make_multi_digest_input(2, &two_bytes);
+    int64_t three_bytes = 0;
+    auto three_input = make_multi_digest_input(3, &three_bytes);
+
+    const auto previous_limit = tracker->limit();
+    Defer restore {[&] { tracker->set_limit(previous_limit); }};
+    // Enough for small metadata/block staging, too small to allocate even one 32 KiB digest copy.
+    tracker->set_limit(baseline + 4096);
+
+    Status two_st;
+    Status three_st;
+    std::thread writer([&] {
+        // Budget fits one digest, not two.
+        two_st = cache->insert("two", 1, two_input, {0}, two_bytes, 0,
+                               two_bytes + one_digest + 4096);
+        // Budget fits two digests, not three.
+        three_st = cache->insert("three", 1, three_input, {0}, three_bytes, 0,
+                                 three_bytes + 2 * one_digest + 4096);
+    });
+    writer.join();
+
+    EXPECT_TRUE(two_st.ok()) << two_st.to_string();
+    EXPECT_TRUE(three_st.ok()) << three_st.to_string();
+    EXPECT_EQ(0, cache->get_usage());
+    EXPECT_EQ(baseline, tracker->consumption());
+}
+
 DORIS_TEST_CONFIG(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }

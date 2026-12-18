@@ -40,6 +40,7 @@
 namespace doris {
 class IColumn;
 
+class ReservedMemoryToken;
 class SlotDescriptor;
 class TabletSchema;
 struct TabletAddRowsPayload;
@@ -312,6 +313,9 @@ private:
     int32_t _seq_col_unique_id {-1};
 
     bool _is_partial_update_and_auto_inc = false;
+    // Non-null only during shrink_memtable_by_agg() when the caller holds an
+    // active reservation on _resource_ctx->memory_context()->mem_tracker().
+    ReservedMemoryToken* _active_task_reservation = nullptr;
 }; // class MemTable
 
 } // namespace doris

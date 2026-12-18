@@ -20,6 +20,7 @@
 #include <functional>
 #include <utility>
 
+#include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "exec/operator/operator.h"
@@ -259,11 +260,11 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
                 local_state.custom_profile()->add_info_string(
                         "InsertCache", std::to_string(local_state._need_insert_cache));
                 if (local_state._need_insert_cache) {
-                    RETURN_IF_ERROR(local_state._global_cache->insert(
+                    auto st = local_state._global_cache->insert(
                             local_state._cache_key, local_state._version,
                             local_state._local_cache_blocks, local_state._slot_orders,
                             local_state._current_query_cache_bytes, local_state._insert_delta_count,
-                            _cache_param.entry_max_bytes));
+                            _cache_param.entry_max_bytes);
                     local_state._local_cache_blocks.clear();
                     // Latch off so the commit is exactly-once by construction:
                     // a spurious re-poll after eos (no in-tree driver does
@@ -274,6 +275,17 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
                     // global side effect, so it must not rely on the pull
                     // protocol never poking it again.
                     local_state._need_insert_cache = false;
+                    if (!st.ok()) {
+                        // Cache write-back is optional once the result block is ready.
+                        // Skip caching on memory exhaustion instead of failing the query.
+                        if (st.is<ErrorCode::MEM_LIMIT_EXCEEDED>() ||
+                            st.is<ErrorCode::MEM_ALLOC_FAILED>()) {
+                            LOG(WARNING) << "Skip query cache write-back due to memory limit: "
+                                         << st.msg();
+                            return Status::OK();
+                        }
+                        return st;
+                    }
                 }
             }
             return Status::OK();
