@@ -150,8 +150,9 @@ public class HudiBackendDescriptorTest {
             @Override
             public Optional<ResolvedStorage> resolveStorage(String location) {
                 Assertions.assertEquals("cosn://bucket/db/t", location);
-                return Optional.of(new ResolvedStorage(Map.of("fs.s3a.access.key", "cos"),
-                        Map.of("AWS_ACCESS_KEY", "cos")));
+                return Optional.of(new ResolvedStorage("COS", location,
+                        Map.of("fs.s3a.access.key", "cos"),
+                        Map.of("AWS_ACCESS_KEY", "cos"), path -> path));
             }
 
             @Override

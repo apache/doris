@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -8163,6 +8164,32 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals("ak", props.get("location.AWS_ACCESS_KEY"));
         Assertions.assertEquals("sk", props.get("location.AWS_SECRET_KEY"));
         Assertions.assertEquals("ep", props.get("location.AWS_ENDPOINT"));
+    }
+
+    @Test
+    public void mixedHmsMetadataRowsKeepCatalogResolverOnFe() {
+        FakeIcebergTable table = fakeTable("t1");
+        table.setIo(new PropsOnlyFileIO(Map.of()));
+        Assertions.assertFalse(IcebergScanPlanProvider.requiresLocalMetadataRows(table));
+        FileIO io = new DorisHiveCatalog.LocationAwareFileIO();
+        table.setIo(new IcebergScanFileIO(new IcebergV4FileIO(io, table.location()), () -> { }));
+        Assertions.assertTrue(IcebergScanPlanProvider.requiresLocalMetadataRows(table));
+    }
+
+    @Test
+    public void hmsScanResolvesStaticCredentialsFromTheTableLocation() {
+        FakeIcebergTable table = fakeTable("t1");
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        context.storageProperties = List.of(fakeBackendStorage(Map.of("AWS_ENDPOINT", "oss", "AWS_TOKEN", "other")));
+        context.resolvedStorage = new ResolvedStorage("COS", table.location(), Map.of(),
+                Map.of("AWS_ENDPOINT", "cos"), path -> path);
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")), opsReturning(table), context);
+        Map<String, String> props = provider.getScanNodeProperties(
+                null, new IcebergTableHandle("db1", "t1"), Collections.emptyList(), Optional.empty());
+        Assertions.assertEquals("cos", props.get("location.AWS_ENDPOINT"));
+        Assertions.assertEquals(table.location(), context.resolvedLocation);
+        Assertions.assertFalse(props.containsKey("location.AWS_TOKEN"));
     }
 
     @Test

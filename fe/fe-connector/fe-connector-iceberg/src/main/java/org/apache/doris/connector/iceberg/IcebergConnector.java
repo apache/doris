@@ -1116,7 +1116,8 @@ public class IcebergConnector implements Connector {
             }
             HadoopAuthenticator hmsAuth = buildHmsAuthenticator(properties, storageHadoopConfig);
             applyHmsTableOwner(catalogOptions, hmsAuth);
-            Catalog catalog = CatalogUtil.buildIcebergCatalog(catalogName, catalogOptions, conf);
+            Catalog catalog = DorisHiveCatalog.build(catalogName, catalogOptions, conf, storage(),
+                    storageHadoopConfig, properties);
             return IcebergHmsClientPool.install(catalog, hmsAuth);
         });
     }

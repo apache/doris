@@ -352,15 +352,25 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
     }
 
     @Override
+    public boolean hasMultipleObjectStores() {
+        return hasMultipleObjectStores(storagePropertiesSupplier.get());
+    }
+
+    private static boolean hasMultipleObjectStores(Map<StorageTypeId, StorageAdapter> bindings) {
+        return bindings.values().stream().filter(DefaultConnectorContext::isObjectStore).limit(2).count() == 2;
+    }
+
+    @Override
     public Optional<ResolvedStorage> resolveStorage(String location) {
         Map<StorageTypeId, StorageAdapter> bindings = storagePropertiesSupplier.get();
-        if (bindings.values().stream().filter(DefaultConnectorContext::isObjectStore).count() < 2) {
+        if (!hasMultipleObjectStores(bindings)) {
             return Optional.empty();
         }
 
         // Route the original URI exactly as the engine filesystem does. Keep shared Hadoop settings
         // (including HA and authentication), but never merge two object stores into the same key space.
-        StorageAdapter selected = LocationPath.ofAdapters(location, bindings).getStorageAdapter();
+        LocationPath root = LocationPath.ofAdapters(location, bindings);
+        StorageAdapter selected = root.getStorageAdapter();
         Map<StorageTypeId, StorageAdapter> scoped = new LinkedHashMap<>();
         bindings.forEach((type, adapter) -> {
             if (adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
@@ -373,7 +383,18 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         Map<String, String> hadoop = new HashMap<>();
         scoped.values().forEach(adapter -> adapter.getSpiProperties().toHadoopProperties()
                 .ifPresent(properties -> hadoop.putAll(properties.toHadoopConfigurationMap())));
-        return Optional.of(new ResolvedStorage(hadoop, CredentialUtils.getBackendPropertiesFromStorageMap(scoped)));
+        String storageId = selected == null ? StorageTypeId.LOCAL.name() : selected.getType().name();
+        return Optional.of(new ResolvedStorage(storageId, root.toStorageLocation().toString(), hadoop,
+                CredentialUtils.getBackendPropertiesFromStorageMap(scoped), raw -> {
+                    LocationPath file = LocationPath.ofAdapters(raw, bindings);
+                    StorageAdapter actual = file.getStorageAdapter();
+                    // The BE receives only one set of AWS_* keys per scan, even with streaming splits.
+                    if (actual != null && isObjectStore(actual) && actual != selected) {
+                        throw new DorisConnectorException("A single scan cannot use object storage "
+                                + actual.getType() + " with table storage " + storageId);
+                    }
+                    return file.toStorageLocation().toString();
+                }));
     }
 
     private static boolean isObjectStore(StorageAdapter adapter) {

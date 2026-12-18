@@ -281,6 +281,11 @@ public interface ConnectorStorageContext {
         return Collections.emptyList();
     }
 
+    /** Whether a catalog-wide object-store configuration would conflate distinct providers. */
+    default boolean hasMultipleObjectStores() {
+        return false;
+    }
+
     /**
      * Resolves static credentials for a warehouse or table before its URI is normalized. When multiple
      * object stores share the same Hadoop and native property keys, use the returned maps in place of

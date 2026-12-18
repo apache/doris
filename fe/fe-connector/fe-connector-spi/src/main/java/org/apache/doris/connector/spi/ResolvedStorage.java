@@ -18,15 +18,37 @@
 package org.apache.doris.connector.spi;
 
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
-/** Immutable Hadoop and native-reader properties derived from the same storage binding. */
+/** One static storage binding, scoped to a catalog generation. Never serialize its engine callback. */
 public final class ResolvedStorage {
+    private final String storageId;
+    private final String normalizedLocation;
     private final Map<String, String> hadoopProperties;
     private final Map<String, String> backendProperties;
+    private final UnaryOperator<String> scanUriNormalizer;
 
-    public ResolvedStorage(Map<String, String> hadoopProperties, Map<String, String> backendProperties) {
+    public ResolvedStorage(String storageId, String normalizedLocation, Map<String, String> hadoopProperties,
+            Map<String, String> backendProperties, UnaryOperator<String> scanUriNormalizer) {
+        this.storageId = storageId;
+        this.normalizedLocation = normalizedLocation;
         this.hadoopProperties = Map.copyOf(hadoopProperties);
         this.backendProperties = Map.copyOf(backendProperties);
+        this.scanUriNormalizer = scanUriNormalizer;
+    }
+
+    /** Identifies a provider within this catalog generation only. */
+    public String getStorageId() {
+        return storageId;
+    }
+
+    public String getNormalizedLocation() {
+        return normalizedLocation;
+    }
+
+    /** Normalize a physical data or delete path only after checking its binding against this scan. */
+    public String normalizeScanUri(String location) {
+        return scanUriNormalizer.apply(location);
     }
 
     public Map<String, String> getHadoopProperties() {

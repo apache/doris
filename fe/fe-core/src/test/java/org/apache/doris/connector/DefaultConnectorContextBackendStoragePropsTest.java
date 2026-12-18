@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector;
 
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
@@ -88,6 +89,11 @@ public class DefaultConnectorContextBackendStoragePropsTest {
         DefaultConnectorContext context = new DefaultConnectorContext("c", 1L, NOOP_AUTH, () -> bindings);
         ResolvedStorage oss = context.resolveStorage("oss://warehouse/db/t").orElseThrow();
         ResolvedStorage cos = context.resolveStorage("cosn://data/db/t").orElseThrow();
+        Assertions.assertTrue(context.hasMultipleObjectStores());
+        Assertions.assertEquals("COS", cos.getStorageId());
+        Assertions.assertEquals("s3://data/db/t", cos.getNormalizedLocation());
+        Assertions.assertEquals("s3://data/db/t/f", cos.normalizeScanUri("cosn://data/db/t/f"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> cos.normalizeScanUri("oss://data/db/t/f"));
         Assertions.assertEquals("oss-cn-beijing.aliyuncs.com", oss.getBackendProperties().get("AWS_ENDPOINT"));
         Assertions.assertEquals("cos.ap-guangzhou.myqcloud.com", cos.getHadoopProperties().get("fs.s3a.endpoint"));
         Assertions.assertEquals("oss-ak", oss.getHadoopProperties().get("fs.s3a.access.key"));

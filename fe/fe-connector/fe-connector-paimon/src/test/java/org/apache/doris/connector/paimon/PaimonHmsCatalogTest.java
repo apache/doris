@@ -125,8 +125,9 @@ public class PaimonHmsCatalogTest {
             @Override
             public Optional<ResolvedStorage> resolveStorage(String location) {
                 Assertions.assertEquals("record://data/db/t", location);
-                return Optional.of(new ResolvedStorage(Map.of("fs.s3a.access.key", "table",
-                        "fs.s3a.connection.maximum", "20"), Map.of()));
+                return Optional.of(new ResolvedStorage("COS", location,
+                        Map.of("fs.s3a.access.key", "table",
+                        "fs.s3a.connection.maximum", "20"), Map.of(), path -> path));
             }
         };
         RecordingFileIO fileIO = (RecordingFileIO) PaimonConnector.openHmsFileIO(

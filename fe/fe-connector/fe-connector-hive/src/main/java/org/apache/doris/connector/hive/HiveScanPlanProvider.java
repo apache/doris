@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
@@ -62,6 +63,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 /**
  * Scan plan provider for Hive tables.
@@ -206,12 +208,13 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
 
         // Borrow the engine's per-catalog Doris FileSystem to list partition directories (see field javadoc).
         FileSystem fs = storage().getFileSystem(session);
+        UnaryOperator<String> normalize = scanNormalizer(hiveHandle);
         for (PartitionScanInfo partition : partitions) {
             HiveFileFormat partFormat = partition.fileFormat != null
                     ? partition.fileFormat : fileFormat;
             listAndSplitFiles(dbName, tableName, partition, partFormat,
                     splittable, isLzo, selectFeSplitSize(targetSplitSize, partFormat, coarseSplitSize(request)),
-                    fs, ranges, completeness, request.getScanContext());
+                    fs, ranges, completeness, request.getScanContext(), normalize);
         }
 
         LOG.info("Hive scan plan: table={}.{}, partitions={}, splits={}",
@@ -402,6 +405,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         private final long targetSplitSize;
         private final long coarseSplitSize;
         private final int partitionBatchSize;
+        private final UnaryOperator<String> normalize;
         private HivePartitionBatchLoader partitionLoader;
         private CompletableFuture<Void> blockedOnPartitions;
         private Iterator<PartitionScanInfo> partitions = Collections.emptyIterator();
@@ -432,6 +436,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                     readHiveJsonInOneColumn(session), handle.isFirstColumnString());
             HiveAvroSchemaPolicy.validate(handle, tableFormat, Collections.emptyList());
             this.fs = storage().getFileSystem(session);
+            this.normalize = scanNormalizer(handle);
             this.isLzo = isLzoInputFormat(handle.getInputFormat());
             this.splittable = tableFormat.isSplittable() && !isLzo;
             this.targetSplitSize = getTargetSplitSize(session);
@@ -508,7 +513,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             }
             HiveFileFormat format = partition.fileFormat == null ? tableFormat : partition.fileFormat;
             ranges = splitFileRanges(file.getPath(), file.getLength(), file.getModificationTime(),
-                    partition, format, splittable, selectFeSplitSize(targetSplitSize, format, coarseSplitSize));
+                    partition, format, splittable, selectFeSplitSize(targetSplitSize, format, coarseSplitSize),
+                    normalize);
         }
 
         private void loadNextPartitionFiles() {
@@ -739,23 +745,14 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", partKeys));
         }
 
-        // Location properties (Hadoop/S3 config for BE file access).
-        //  (1) BE-canonical static credentials (AWS_* for object stores, resolved hadoop.*/dfs.* for HDFS): BE's
-        //      native (FILE_S3) reader understands ONLY these canonical keys — it reads AWS_ACCESS_KEY /
-        //      AWS_SECRET_KEY / AWS_ENDPOINT (s3_util.cpp), NOT the raw s3.access_key/... aliases — so without
-        //      them a private bucket 403s. Legacy HiveScanNode.getLocationProperties() emitted exactly this
-        //      (hmsTable.getBackendStorageProperties()); the new path had dropped it. Empty for a null context
-        //      (offline tests) or a credential-less warehouse.
-        if (context != null) {
-            storage().getBackendStorageProperties()
-                    .forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
-        }
-        //  (2) Raw catalog aliases + inline fs./hadoop./dfs. keys. Emitted AFTER the canonical set so a user-inline
-        //      fs./hadoop. key wins; the s3./oss./cos./obs. aliases are harmless to BE (ignored by the native
-        //      reader) but kept so no configured key is dropped.
+        // The raw table URI still distinguishes COS and OSS. The normalized range path may not.
+        ConnectorStorageContext storage = storage();
+        Optional<ResolvedStorage> resolved = storage.resolveStorage(hiveHandle.getLocation());
+        resolved.map(ResolvedStorage::getBackendProperties).orElseGet(storage::getBackendStorageProperties)
+                .forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
         for (Map.Entry<String, String> entry : catalogProperties.getRaw().entrySet()) {
             String key = entry.getKey();
-            if (isLocationProperty(key)) {
+            if (isLocationProperty(key, resolved.isPresent())) {
                 props.put(ScanNodePropertyKeys.LOCATION_PREFIX + key, entry.getValue());
             }
         }
@@ -925,7 +922,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
     private void listAndSplitFiles(String dbName, String tableName,
             PartitionScanInfo partition, HiveFileFormat fileFormat,
             boolean splittable, boolean isLzo, long targetSplitSize, FileSystem fs,
-            List<ConnectorScanRange> ranges, PlanCompleteness completeness, ConnectorScanContext scanContext) {
+            List<ConnectorScanRange> ranges, PlanCompleteness completeness, ConnectorScanContext scanContext,
+            UnaryOperator<String> normalize) {
         int start = ranges.size();
         try (HiveFileIterator files = openPartitionFiles(dbName, tableName, partition, fs, scanContext)) {
             while (files.hasNext()) {
@@ -933,8 +931,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                 if (isLzo && !isLzoDataFile(file.getPath())) {
                     continue;
                 }
-                splitFile(file.getPath(), file.getLength(), file.getModificationTime(),
-                        partition, fileFormat, splittable, targetSplitSize, ranges);
+                splitFileRanges(file.getPath(), file.getLength(), file.getModificationTime(),
+                        partition, fileFormat, splittable, targetSplitSize, normalize).forEachRemaining(ranges::add);
             }
         } catch (HiveDirectoryListingException e) {
             // Inline planning has not published any ranges, so the whole failed partition can be removed.
@@ -1015,36 +1013,21 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         return path.toLowerCase(Locale.ROOT).endsWith(".lzo");
     }
 
-    /**
-     * Normalizes a raw HMS storage URI into BE's canonical scheme for a BE-facing native reader path
-     * (e.g. {@code s3a://}/{@code oss://}/{@code cos://} &rarr; {@code s3://}), delegating to the engine seam
-     * {@link ConnectorStorageContext#normalizeStorageUri(String)} — the connector cannot import fe-core's
-     * {@code LocationPath}. BE's native S3 file factory (S3URI) accepts ONLY {@code s3://}, so an un-normalized
-     * {@code s3a://} scan path fails the native read with "Invalid S3 URI". Mirrors iceberg/paimon/hudi and hive's
-     * OWN write path ({@code HiveWritePlanProvider}); legacy {@code HiveScanNode} normalized via the 2-arg
-     * {@code LocationPath.of(path, storagePropertiesMap)}. Non-object-store schemes (hdfs://, local) pass through
-     * unchanged. A null context (offline unit tests) preserves the raw URI.
-     */
-    private String normalizeNativeUri(String rawUri) {
-        return context != null ? storage().normalizeStorageUri(rawUri) : rawUri;
-    }
-
-    /**
-     * Splits a file into scan ranges based on target split size.
-     */
-    private void splitFile(String filePath, long fileSize, long modTime, PartitionScanInfo partition,
-            HiveFileFormat fileFormat, boolean splittable, long targetSplitSize,
-            List<ConnectorScanRange> ranges) {
-        splitFileRanges(filePath, fileSize, modTime, partition, fileFormat, splittable,
-                targetSplitSize).forEachRemaining(ranges::add);
+    // Capture the binding once per scan or batch. Validate the actual file before scheme normalization.
+    private UnaryOperator<String> scanNormalizer(HiveTableHandle handle) {
+        ConnectorStorageContext storage = storage();
+        return storage.resolveStorage(handle.getLocation())
+                .<UnaryOperator<String>>map(binding -> binding::normalizeScanUri)
+                .orElse(storage::normalizeStorageUri);
     }
 
     private Iterator<ConnectorScanRange> splitFileRanges(String filePath, long fileSize, long modTime,
-            PartitionScanInfo partition, HiveFileFormat fileFormat, boolean splittable, long targetSplitSize) {
+            PartitionScanInfo partition, HiveFileFormat fileFormat, boolean splittable, long targetSplitSize,
+            UnaryOperator<String> normalize) {
         if (fileSize == 0) {
             return Collections.emptyIterator();
         }
-        String normalizedPath = normalizeNativeUri(filePath);
+        String normalizedPath = normalize.apply(filePath);
         // Native text/CSV readers cannot restart compressed streams at nonzero offsets, even for
         // codecs Hadoop considers splittable. Use the same inference as the codec sent to BE;
         // columnar readers handle range boundaries independently of filename compression suffixes.
@@ -1105,16 +1088,13 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         return DEFAULT_TARGET_SPLIT_SIZE;
     }
 
-    private boolean isLocationProperty(String key) {
+    private boolean isLocationProperty(String key, boolean scoped) {
         return key.startsWith("fs.")
                 || key.startsWith("hadoop.")
                 || key.startsWith("dfs.")
-                || key.startsWith("s3.")
-                || key.startsWith("s3a.")
-                || key.startsWith("cos.")
-                || key.startsWith("obs.")
-                || key.startsWith("oss.")
-                || key.equals("uri");
+                || key.equals("uri")
+                || (!scoped && (key.startsWith("s3.") || key.startsWith("s3a.") || key.startsWith("cos.")
+                        || key.startsWith("obs.") || key.startsWith("oss.")));
     }
 
     /**
@@ -1135,7 +1115,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
 
     /** This catalog's engine-owned storage services (see {@link ConnectorContext#getStorageContext()}). */
     private ConnectorStorageContext storage() {
-        return context.getStorageContext();
+        return context == null ? ConnectorStorageContext.NOOP : context.getStorageContext();
     }
 
     /** Thread-safe aggregation because partition-batch scan planning runs on the shared metadata executor. */

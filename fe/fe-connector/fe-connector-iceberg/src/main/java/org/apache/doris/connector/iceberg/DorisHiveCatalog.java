@@ -17,18 +17,70 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.metastore.spi.MetaStoreParseUtils;
+import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ResolvedStorage;
+
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.hadoop.HadoopFileIO;
+import org.apache.iceberg.hadoop.HadoopInputFile;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 /** Owns and closes the shared FileIO created by one Iceberg HiveCatalog generation. */
 public class DorisHiveCatalog extends HiveCatalog {
     private final AtomicBoolean closed = new AtomicBoolean();
     private FileIO ownedFileIO;
+
+    static Catalog build(String name, Map<String, String> options, Configuration conf,
+            ConnectorStorageContext storage, Map<String, String> translated, Map<String, String> raw) {
+        // HiveCatalog opens metadata_location before a Table exists. Keep any explicit FileIO,
+        // including the native GCS resolver, and change only the default Hadoop reader.
+        if (!storage.hasMultipleObjectStores() || options.containsKey(CatalogProperties.FILE_IO_IMPL)) {
+            return CatalogUtil.buildIcebergCatalog(name, options, conf);
+        }
+        Map<String, String> scopedOptions = new HashMap<>(options);
+        scopedOptions.put(CatalogProperties.FILE_IO_IMPL, LocationAwareFileIO.class.getName());
+        DorisHiveCatalog catalog = (DorisHiveCatalog) CatalogUtil.buildIcebergCatalog(name, scopedOptions, conf);
+        Map<String, Configuration> configurations = new ConcurrentHashMap<>();
+        ((LocationAwareFileIO) catalog.ownedFileIO).resolve = path -> {
+            ResolvedStorage binding = storage.resolveStorage(path).orElseThrow();
+            return configurations.computeIfAbsent(binding.getStorageId(), ignored -> {
+                Configuration scoped = new Configuration(conf);
+                translated.keySet().forEach(scoped::unset);
+                MetaStoreParseUtils.applyStorageConfig(binding.getHadoopProperties(), raw, scoped::set);
+                return scoped;
+            });
+        };
+        return catalog;
+    }
+
+    /** Loaded by Iceberg via io-impl. The resolver belongs to this FE catalog, never to a JNI task. */
+    public static final class LocationAwareFileIO extends HadoopFileIO {
+        private transient Function<String, Configuration> resolve;
+
+        @Override
+        public InputFile newInputFile(String path) {
+            return HadoopInputFile.fromLocation(path, resolve.apply(path));
+        }
+
+        @Override
+        public InputFile newInputFile(String path, long length) {
+            return HadoopInputFile.fromLocation(path, length, resolve.apply(path));
+        }
+    }
 
     @Override
     public void initialize(String name, Map<String, String> properties) {

@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
@@ -509,7 +510,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * {@code enable_external_table_batch_mode} on. Returns that file count (the BE concurrency hint) or -1 to stay
      * on the synchronous {@link #planScan} path. Cheap: sums manifest metadata counts, never enumerates splits.
      *
-     * <p>Excluded from streaming (return -1): system tables (JNI serialized-split path); batch mode disabled;
+     * <p>Excluded from streaming (return -1): system tables using JNI serialized splits; batch mode disabled;
      * empty table (no snapshot); a servable {@code COUNT(*)} pushdown (collapsed to one range); and
      * plaintext format-version &ge; 3 — v3 carries the commit-bridge rewritable-delete stash that the write side
      * reads at write-plan time, which streaming would fill too late (at BE-pull time), resurrecting deleted rows.
@@ -529,7 +530,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (iceHandle.isSystemTable()) {
             Table base = resolveSysBaseTable(session, iceHandle);
             return !isPositionDeletesSysTable(iceHandle) && !IcebergLabelsSysTable.isLabels(iceHandle)
-                    && IcebergEncryptionRead.isEncrypted(base) ? 1 : -1;
+                    && requiresLocalMetadataRows(base) ? 1 : -1;
         }
         Table table = resolveTable(session, iceHandle);
         TableScan scan = buildScan(table, iceHandle, filter, session);
@@ -623,7 +624,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (iceHandle.isSystemTable()) {
             Table metadataTable = resolveSysTable(session, iceHandle, request.getScanContext());
             if (isPositionDeletesSysTable(iceHandle) || IcebergLabelsSysTable.isLabels(iceHandle)
-                    || !IcebergEncryptionRead.isEncrypted(((BaseMetadataTable) metadataTable).table())) {
+                    || !requiresLocalMetadataRows(((BaseMetadataTable) metadataTable).table())) {
                 throw new UnsupportedOperationException("This Iceberg metadata table requires synchronous planning");
             }
             TableScan metadataScan = projectedMetadataScan(metadataTable, iceHandle, columns, filter, session);
@@ -1227,9 +1228,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             List<ConnectorColumnHandle> columns, Optional<ConnectorExpression> filter,
             ConnectorSession session, ConnectorScanContext scanContext) {
         // One caller-thread auth scope spans the base-table load and metadata planFiles, including
-        // the $files manifest-list read. Plaintext tasks retain their serializable original IO.
-        // Encrypted metadata keeps authenticated IO decorators local to this FE and publishes only
-        // detached row batches; an authenticator-bearing FileIO must never be serialized to JNI.
+        // the $files manifest-list read. Tasks with serializable IO can travel to JNI directly.
+        // Keep authenticators and catalog storage resolvers on the FE by publishing detached rows.
         // Lazy row pulls re-enter the same authentication boundary in IcebergMetadataSplitSource.
         if (context == null) {
             return doPlanSystemTableScan(handle, columns, filter, session, scanContext);
@@ -1262,7 +1262,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
         TableScan scan = projectedMetadataScan(metadataTable, handle, columns, filter, session);
         List<ConnectorScanRange> ranges = new ArrayList<>();
-        if (IcebergEncryptionRead.isEncrypted(((BaseMetadataTable) metadataTable).table())) {
+        if (requiresLocalMetadataRows(((BaseMetadataTable) metadataTable).table())) {
             try (IcebergMetadataSplitSource source = new IcebergMetadataSplitSource(
                     scan::planFiles, scan.schema(), metadataTable.schema(), scanContext, context)) {
                 ranges = source.collectForPlanning(64L << 20);
@@ -2453,11 +2453,26 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         return null;
     }
 
+    private static Table baseTable(Table table) {
+        return table instanceof BaseMetadataTable ? ((BaseMetadataTable) table).table() : table;
+    }
+
+    private Optional<ResolvedStorage> resolveHmsStorage(Table table) {
+        if (context == null || !IcebergCatalogProperties.TYPE_HMS.equals(catalogProps.getFlavor())
+                || !storage().hasMultipleObjectStores()) {
+            return Optional.empty();
+        }
+        return storage().resolveStorage(table.location());
+    }
+
     /** Resolve table-relative physical locations before storage-scheme normalization. */
     private UnaryOperator<String> newUriNormalizer(Table table, Map<String, String> vendedToken) {
-        UnaryOperator<String> normalize = newUriNormalizer(vendedToken);
-        // Metadata-table properties omit the format version; native delete-table ranges use the base version.
-        Table base = table instanceof BaseMetadataTable ? ((BaseMetadataTable) table).table() : table;
+        // Metadata tables inherit the base table's storage and format version. Resolve v4 relative
+        // paths first, then check the physical data/delete file before normalizing its scheme.
+        Table base = baseTable(table);
+        UnaryOperator<String> normalize = resolveHmsStorage(base)
+                .<UnaryOperator<String>>map(binding -> binding::normalizeScanUri)
+                .orElseGet(() -> newUriNormalizer(vendedToken));
         if (getFormatVersion(base) < 4) {
             return normalize;
         }
@@ -2646,20 +2661,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", partitionKeys));
             }
         }
-        // Static storage credentials (T09, all flavors): the catalog's bound fe-filesystem StorageProperties,
-        // normalized to BE-canonical scan keys (AWS_* for object stores, hadoop/dfs for HDFS) and shipped under
-        // location.*. BLOCKER: BE's native (FILE_S3) reader understands ONLY the canonical keys, so the raw
-        // catalog aliases (s3.access_key, oss.access_key, …) must be translated before they leave FE — copying
-        // them verbatim gives BE no usable creds (403 on a private bucket). Mirrors paimon getScanNodeProperties
-        // + legacy IcebergScanNode.getLocationProperties (backendStorageProperties). Empty for no context
-        // (offline tests) or a REST-vended catalog (whose static storage map is empty by design) -> no static
-        // overlay, just the vended one below.
+        // Native scans share one credential set across data and delete files.
         if (context != null) {
-            Map<String, String> backendStorageProps = new HashMap<>();
-            for (StorageProperties sp : IcebergCatalogFactory.selectEffectiveStorages(
-                    storage().getStorageProperties())) {
-                sp.toBackendProperties().ifPresent(b -> backendStorageProps.putAll(b.toMap()));
-            }
+            Map<String, String> backendStorageProps = resolveHmsStorage(baseTable(table))
+                    .map(ResolvedStorage::getBackendProperties).orElseGet(this::staticBackendProperties);
             backendStorageProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
         }
         // Vended-credential overlay (T09, REST per-table token): the raw token is extracted from the live,
@@ -4283,13 +4288,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * load the BASE table and build the metadata-table instance ({@code MetadataTableUtils}).
      * {@code getSysTableName()} is the already-validated lowercase name, so {@code MetadataTableType.from}
      * never returns null. Synchronous planning and engine metadata binding own the caller's auth scope;
-     * lazy encrypted row pulls additionally re-enter it in {@link IcebergMetadataSplitSource}. Only detached
-     * encrypted rows are serialized, so their authenticated IO decorators stay on this FE.
+     * lazy row pulls additionally re-enter it in {@link IcebergMetadataSplitSource}. Only detached rows
+     * are serialized when the FileIO depends on an authenticator or a catalog storage resolver.
      */
     private Table resolveSysTable(ConnectorSession session, IcebergTableHandle handle,
             ConnectorScanContext scanContext) {
         Table table = resolveSysBaseTable(session, handle);
-        if (IcebergEncryptionRead.isEncrypted(table)) {
+        if (requiresLocalMetadataRows(table)) {
             // This request's cancellation must reach metadata IO without entering shared catalog state.
             BaseTable base = (BaseTable) table;
             TableOperations operations = base.operations();
@@ -4332,10 +4337,30 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                         directLoader);
         rejectServerSideScanPlanning(base, handle);
         IcebergEncryptionRead.check(base, catalogProps, context);
-        // Encrypted metadata is materialized into keyless rows on this FE, so authenticated decorators
-        // stay local. Plain metadata still serializes the SDK's original IO-bearing task to JNI.
-        return IcebergEncryptionRead.isEncrypted(base)
+        return requiresLocalMetadataRows(base)
                 ? wrapTableForScan(base) : IcebergSnapshotTableOperations.v4ReadTable(base);
+    }
+
+    // A task containing a catalog-owned resolver or an authenticator cannot travel to BE. Reuse the
+    // bounded metadata row path for both cases, including v4 and authenticated FileIO decorators.
+    static boolean requiresLocalMetadataRows(Table table) {
+        if (IcebergEncryptionRead.isEncrypted(table)) {
+            return true;
+        }
+        FileIO io = table.io();
+        while (io instanceof IcebergV4FileIO.Delegating || io instanceof IcebergV4FileIO) {
+            io = io instanceof IcebergV4FileIO ? ((IcebergV4FileIO) io).delegate()
+                    : ((IcebergV4FileIO.Delegating) io).delegate();
+        }
+        return io instanceof DorisHiveCatalog.LocationAwareFileIO;
+    }
+
+    private Map<String, String> staticBackendProperties() {
+        Map<String, String> properties = new HashMap<>();
+        for (StorageProperties sp : IcebergCatalogFactory.selectEffectiveStorages(storage().getStorageProperties())) {
+            sp.toBackendProperties().ifPresent(b -> properties.putAll(b.toMap()));
+        }
+        return properties;
     }
 
     /** This catalog's engine-owned storage services (see {@link ConnectorContext#getStorageContext()}). */

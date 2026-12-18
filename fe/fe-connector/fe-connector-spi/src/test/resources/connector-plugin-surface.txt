@@ -159,6 +159,7 @@ org.apache.doris.connector.spi.ConnectorStorageContext#getBackendStorageProperti
 org.apache.doris.connector.spi.ConnectorStorageContext#getBrokerAddresses():java.util.List
 org.apache.doris.connector.spi.ConnectorStorageContext#getFileSystem(org.apache.doris.connector.spi.ConnectorSession):org.apache.doris.filesystem.FileSystem
 org.apache.doris.connector.spi.ConnectorStorageContext#getStorageProperties():java.util.List
+org.apache.doris.connector.spi.ConnectorStorageContext#hasMultipleObjectStores():boolean
 org.apache.doris.connector.spi.ConnectorStorageContext#newStorageUriNormalizer(java.util.Map):java.util.function.UnaryOperator
 org.apache.doris.connector.spi.ConnectorStorageContext#normalizeStorageUri(java.lang.String):java.lang.String
 org.apache.doris.connector.spi.ConnectorStorageContext#normalizeStorageUri(java.lang.String,java.util.Map):java.lang.String
@@ -280,6 +281,9 @@ org.apache.doris.connector.spi.DiagnosticException#getDiagnosticMessage():java.l
 org.apache.doris.connector.spi.DiagnosticException#getDiagnosticStackTrace(java.lang.Throwable):java.lang.String
 org.apache.doris.connector.spi.ResolvedStorage#getBackendProperties():java.util.Map
 org.apache.doris.connector.spi.ResolvedStorage#getHadoopProperties():java.util.Map
+org.apache.doris.connector.spi.ResolvedStorage#getNormalizedLocation():java.lang.String
+org.apache.doris.connector.spi.ResolvedStorage#getStorageId():java.lang.String
+org.apache.doris.connector.spi.ResolvedStorage#normalizeScanUri(java.lang.String):java.lang.String
 org.apache.doris.connector.spi.SiblingConnector#call(java.util.function.Function):java.lang.Object
 org.apache.doris.connector.spi.SiblingConnector#close():void
 org.apache.doris.connector.spi.SiblingConnector#execute(org.apache.doris.connector.spi.ConnectorSession,java.util.function.Consumer):void

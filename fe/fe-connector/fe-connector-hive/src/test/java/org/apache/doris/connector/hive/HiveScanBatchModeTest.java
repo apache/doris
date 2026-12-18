@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
@@ -1894,6 +1895,51 @@ public class HiveScanBatchModeTest {
         Assertions.assertEquals("s3://bucket/db/t/p/000000_0",
                 ((HiveScanRange) ranges.get(0)).getPath().orElse(null),
                 "native hive range path must be scheme-normalized s3a->s3 for BE's native reader");
+    }
+
+    @Test
+    public void mixedCatalogUsesOriginalLocationForHiveScan() throws Exception {
+        FakeConnectorContext context = new FakeConnectorContext() {
+            @Override
+            public Optional<ResolvedStorage> resolveStorage(String location) {
+                Assertions.assertEquals("cosn://bucket/db/t", location);
+                return Optional.of(new ResolvedStorage("COS", "s3://bucket/db/t", Map.of(),
+                        Map.of("AWS_ACCESS_KEY", "cos"), path -> path.replace("cosn://", "s3://")));
+            }
+
+            @Override
+            public Map<String, String> getBackendStorageProperties() {
+                return Map.of("AWS_ACCESS_KEY", "oss", "AWS_TOKEN", "other");
+            }
+        };
+        HiveCatalogProperties catalog = HiveTestProperties.with("oss.access_key", "other");
+        HiveFileListingCache cache = new HiveFileListingCache(catalog, (location, fs) ->
+                List.of(new HiveFileStatus("cosn://bucket/db/t/f.parquet", 10L, 1L)));
+        HiveScanPlanProvider provider = new HiveScanPlanProvider(new FakeHmsClient(), catalog, context, cache);
+        HiveTableHandle handle = new HiveTableHandle.Builder("db", "t", HiveTableType.HIVE)
+                .inputFormat(PARQUET_INPUT_FORMAT).serializationLib(PARQUET_SERDE)
+                .location("cosn://bucket/db/t").build();
+        Map<String, String> props = provider.getScanNodeProperties(
+                new FakeSession(), handle, Collections.emptyList(), Optional.empty());
+        Assertions.assertEquals("cos", props.get("location.AWS_ACCESS_KEY"));
+        Assertions.assertFalse(props.containsKey("location.AWS_TOKEN"));
+        Assertions.assertFalse(props.containsKey("location.oss.access_key"));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList()).build();
+        String expected = "s3://bucket/db/t/f.parquet";
+        FakeSession session = new FakeSession();
+        Assertions.assertEquals(expected, provider.planScan(session, request).get(0).getPath().orElseThrow());
+        String partition = "year=2024/month=01";
+        HiveTableHandle partitioned = parquetHandle(PART_KEYS).toBuilder().location(handle.getLocation())
+                .prunedPartitions(List.of(part(partition))).build();
+        ConnectorScanRequest batch = ConnectorScanRequest.builder(partitioned, Collections.emptyList())
+                .requiredPartitions(List.of(partition)).build();
+        Assertions.assertEquals(expected, provider.planScanForPartitionBatch(session, batch, List.of(partition))
+                .get(0).getPath().orElseThrow());
+        try (ConnectorSplitSource source = provider.streamSplits(session, batch)) {
+            Assertions.assertTrue(source.hasNext());
+            Assertions.assertEquals(expected, source.next().getPath().orElseThrow());
+            Assertions.assertFalse(source.hasNext());
+        }
     }
 
     @Test

@@ -5248,7 +5248,8 @@ public class PaimonScanPlanProviderTest {
             FileStoreTable table = createSingleSchemaTable(catalog);
             RecordingConnectorContext context = new RecordingConnectorContext();
             context.storageProperties = List.of(fakeBackendStorage(Map.of("AWS_TOKEN", "warehouse-token")));
-            context.resolvedStorage = new ResolvedStorage(Map.of(), Map.of("AWS_ACCESS_KEY", "table"));
+            context.resolvedStorage = new ResolvedStorage("LOCAL", table.location().toString(),
+                    Map.of(), Map.of("AWS_ACCESS_KEY", "table"), path -> path);
             PaimonCatalogProperties properties = PaimonCatalogProperties.of(Map.of(
                     "paimon.catalog.type", "hms", "warehouse", "oss://other/warehouse",
                     "hive.metastore.uris", "thrift://hms:9083"));
