@@ -43,18 +43,17 @@ if [[ ! -x "${ZK_CLI}" ]]; then
     exit 1
 fi
 
-zk_get() {
-    local path="$1"
-    local namespaced_path
-    local output
-    # Fluss' Curator client connects with zookeeper.path.root as its namespace;
-    # zkCli connects to the server root, so it must add that namespace itself.
-    namespaced_path="${ZK_ROOT%/}${path}"
-    output="$(timeout "${ZK_COMMAND_TIMEOUT_SECONDS}" "${ZK_CLI}" \
-        -server "${ZK_SERVER}" get "${namespaced_path}" 2>/dev/null)" || return 1
-    # Fluss' serdes write one compact JSON object. Keep the last such line so
-    # CLI banners, prompts and JVM diagnostics cannot be mistaken for data.
-    printf '%s\n' "${output}" | awk '/^\{.*\}$/ { json=$0 } END { if (json != "") print json }'
+# zkCli executes stdin in order. Require one JSON line per get before pairing
+# results by position. Missing znodes otherwise shift every subsequent table.
+zk_get_batch() {
+    local path
+    {
+        for path in "$@"; do
+            printf 'get %s%s\n' "${ZK_ROOT%/}" "$path"
+        done
+        printf 'quit\n'
+    } | timeout "$ZK_COMMAND_TIMEOUT_SECONDS" "$ZK_CLI" -server "$ZK_SERVER" 2>/dev/null \
+        | awk '/^\{.*\}$/ { print }'
 }
 
 table_id() {
@@ -64,7 +63,7 @@ table_id() {
 
 latest_readable_snapshot() {
     local json="$1"
-    if printf '%s\n' "${json}" | grep -q '"version"[[:space:]]*:[[:space:]]*1'; then
+    if printf '%s\n' "${json}" | grep -q '"version"[[:space:]]*:[[:space:]]*1[[:space:]]*[,}]'; then
         # Legacy v1 stored one readable snapshot directly in the znode.
         printf '%s\n' "${json}" \
             | sed -n 's/.*"snapshot_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
@@ -81,6 +80,32 @@ latest_readable_snapshot() {
         || true
 }
 
+export_snapshots() {
+    local table row registrations lakes id snapshot i
+    local -a paths=() rows=()
+    for table in "${TABLES[@]}"; do
+        paths+=("/metadata/databases/fluss_test/tables/$table")
+    done
+    registrations=$(zk_get_batch "${paths[@]}") || return 1
+    mapfile -t rows <<<"$registrations"
+    (( ${#rows[@]} == ${#TABLES[@]} )) || return 1
+
+    paths=()
+    for row in "${rows[@]}"; do
+        id=$(table_id "$row") || return 1
+        [[ $id =~ ^[0-9]+$ ]] || return 1
+        paths+=("/tabletservers/tables/$id/laketable")
+    done
+    lakes=$(zk_get_batch "${paths[@]}") || return 1
+    mapfile -t rows <<<"$lakes"
+    (( ${#rows[@]} == ${#TABLES[@]} )) || return 1
+    for i in "${!TABLES[@]}"; do
+        snapshot=$(latest_readable_snapshot "${rows[i]}") || return 1
+        [[ $snapshot =~ ^[0-9]+$ ]] || return 1
+        printf '%s=%s\n' "${TABLES[i]}" "$snapshot" || return 1
+    done
+}
+
 touch "${CONTROL_DIR}/READY"
 
 while :; do
@@ -93,34 +118,14 @@ while :; do
         fi
         snapshots_tmp="$(mktemp "${CONTROL_DIR}/SNAPSHOTS.XXXXXX")"
         printf 'generation=%s\n' "${request_id}" >>"${snapshots_tmp}"
-        failure=""
 
-        for table in "${TABLES[@]}"; do
-            registration="$(zk_get "/metadata/databases/fluss_test/tables/${table}")" \
-                || registration=""
-            id="$(table_id "${registration}")"
-            if [[ -z "${id}" ]]; then
-                failure="table metadata is not published for fluss_test.${table}"
-                break
-            fi
-
-            lake_table="$(zk_get "/tabletservers/tables/${id}/laketable")" \
-                || lake_table=""
-            snapshot="$(latest_readable_snapshot "${lake_table}")"
-            if [[ -z "${snapshot}" ]]; then
-                failure="no readable lake snapshot is published for fluss_test.${table} (table id ${id})"
-                break
-            fi
-            printf '%s=%s\n' "${table}" "${snapshot}" >>"${snapshots_tmp}"
-        done
-
-        if [[ -z "${failure}" ]]; then
+        if export_snapshots >>"$snapshots_tmp"; then
             chmod 0644 "${snapshots_tmp}"
             mv "${snapshots_tmp}" "${CONTROL_DIR}/SNAPSHOTS.${request_id}"
         else
             rm -f "${snapshots_tmp}"
             failed_tmp="$(mktemp "${CONTROL_DIR}/EXPORT_FAILED.XXXXXX")"
-            printf '%s\n' "${failure}" >"${failed_tmp}"
+            printf 'Incomplete table registrations or readable lake snapshots for generation %s\n' "$request_id" >"${failed_tmp}"
             chmod 0644 "${failed_tmp}"
             mv "${failed_tmp}" "${CONTROL_DIR}/EXPORT_FAILED.${request_id}"
         fi
