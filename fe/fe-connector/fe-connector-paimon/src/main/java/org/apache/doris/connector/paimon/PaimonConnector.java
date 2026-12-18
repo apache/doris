@@ -536,6 +536,18 @@ public class PaimonConnector implements Connector {
     // Package-private (not private) so PaimonCatalogFactoryTest can drive the storage().getStorageProperties()
     // -> toHadoopProperties() -> Configuration wiring end-to-end (visible for testing).
     Map<String, String> buildStorageHadoopConfig() {
+        // Both SDK catalogs open a single FileIO rooted at the warehouse. HMS instead opens
+        // each table separately, and the REST service supplies its own storage configuration.
+        String flavor = catalogProps.getFlavor();
+        if (PaimonCatalogProperties.FILESYSTEM.equals(flavor) || PaimonCatalogProperties.JDBC.equals(flavor)) {
+            String warehouse = catalogProps.getRaw().get(CatalogOptions.WAREHOUSE.key());
+            if (warehouse != null) {
+                Optional<ResolvedStorage> resolved = storage().resolveStorage(warehouse);
+                if (resolved.isPresent()) {
+                    return resolved.get().getHadoopProperties();
+                }
+            }
+        }
         Map<String, String> merged = new HashMap<>();
         for (StorageProperties sp : storage().getStorageProperties()) {
             sp.toHadoopProperties().ifPresent(h -> merged.putAll(h.toHadoopConfigurationMap()));

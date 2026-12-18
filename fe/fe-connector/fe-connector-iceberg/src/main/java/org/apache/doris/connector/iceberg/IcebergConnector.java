@@ -38,6 +38,7 @@ import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.ConnectorValidationContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
@@ -1065,7 +1066,11 @@ public class IcebergConnector implements Connector {
 
         Map<String, String> catalogOptions =
                 IcebergCatalogFactory.buildCatalogProperties(catalogProps, chosenS3, hasMetaCacheWeightLimit());
-        Map<String, String> storageHadoopConfig = buildStorageHadoopConfig();
+        // HadoopCatalog accesses the warehouse filesystem before opening its FileIO.
+        Map<String, String> storageHadoopConfig = IcebergCatalogProperties.TYPE_HADOOP.equals(flavor)
+                ? storage().resolveStorage(catalogOptions.get(CatalogProperties.WAREHOUSE_LOCATION))
+                        .map(ResolvedStorage::getHadoopProperties).orElseGet(this::buildStorageHadoopConfig)
+                : buildStorageHadoopConfig();
 
         Configuration conf;
         switch (flavor) {
@@ -1098,6 +1103,8 @@ public class IcebergConnector implements Connector {
         }
 
         IcebergCatalogFactory.preserveHadoopGcsFileIO(catalogProps, catalogOptions, conf);
+        Configuration inputConf = LocationAwareFileIO.configure(flavor, catalogOptions, conf, storage(),
+                storageHadoopConfig, properties);
 
         // Every REST catalog (plain or iceberg.rest.session=user) is built as a session-aware RESTSessionCatalog
         // (not the all-in-one RESTCatalog) wrapped for 401 re-authentication. The default (non-delegated) catalog
@@ -1105,19 +1112,18 @@ public class IcebergConnector implements Connector {
         // token expiry (#64966), and for session=user the shared session catalog + adapter also drive per-request
         // asCatalog(ctx)/asViewCatalog(ctx) delegated-credential routing (#63068).
         if (IcebergCatalogProperties.TYPE_REST.equals(flavor)) {
-            return buildRestSessionCatalogDefault(catalogName, catalogOptions, conf);
+            return buildRestSessionCatalogDefault(catalogName, catalogOptions, inputConf);
         }
 
         LOG.info("Creating Iceberg catalog '{}' flavor='{}' impl='{}'",
                 catalogName, flavor, catalogOptions.get(CatalogProperties.CATALOG_IMPL));
         return buildCatalogAuthenticated(flavor, () -> {
             if (!IcebergCatalogProperties.TYPE_HMS.equals(flavor)) {
-                return CatalogUtil.buildIcebergCatalog(catalogName, catalogOptions, conf);
+                return CatalogUtil.buildIcebergCatalog(catalogName, catalogOptions, inputConf);
             }
             HadoopAuthenticator hmsAuth = buildHmsAuthenticator(properties, storageHadoopConfig);
             applyHmsTableOwner(catalogOptions, hmsAuth);
-            Catalog catalog = DorisHiveCatalog.build(catalogName, catalogOptions, conf, storage(),
-                    storageHadoopConfig, properties);
+            Catalog catalog = DorisHiveCatalog.build(catalogName, catalogOptions, inputConf);
             return IcebergHmsClientPool.install(catalog, hmsAuth);
         });
     }

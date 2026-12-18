@@ -142,6 +142,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
     int newNormalizerCount;
     /** The vended token the connector passed to the most recent 2-arg {@link #normalizeStorageUri} (T09). */
     Map<String, String> lastVendedToken;
+    Map<String, String> lastCredentialRequest;
 
     /** BE file type the fake returns from {@link #getBackendFileType} (T06 iceberg write sink). */
     TFileType backendFileType = TFileType.FILE_S3;
@@ -206,6 +207,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
         // Mirror DefaultConnectorContext: an empty/null token yields no overlay; a non-empty token yields the
         // configured BE-canonical creds. The real normalization (StorageProperties.createAll ->
         // getBackendPropertiesFromStorageMap) is covered by fe-core's DefaultConnectorContext tests.
+        lastCredentialRequest = rawVendedCredentials;
         return (rawVendedCredentials == null || rawVendedCredentials.isEmpty())
                 ? Collections.emptyMap() : vendedBeProps;
     }

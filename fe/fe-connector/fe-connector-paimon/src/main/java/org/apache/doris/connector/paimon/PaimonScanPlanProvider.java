@@ -3369,7 +3369,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         if (context == null) {
             return Collections.emptyMap();
         }
-        if (PaimonCatalogProperties.HMS.equals(catalogProps.getFlavor()) && table instanceof FileStoreTable) {
+        // The SDK owns token refresh. A vended table may use a scheme absent from the static catalog.
+        if (table instanceof FileStoreTable && storage().hasMultipleObjectStores()) {
+            if (table.fileIO() instanceof RESTTokenFileIO) {
+                return Collections.emptyMap();
+            }
             String location = ((FileStoreTable) table).location().toString();
             Optional<ResolvedStorage> resolved = storage().resolveStorage(location);
             if (resolved.isPresent()) {

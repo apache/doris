@@ -61,6 +61,17 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
         return Optional.ofNullable(resolvedStorage);
     }
 
+    @Override
+    public boolean hasMultipleObjectStores() {
+        return resolvedStorage != null;
+    }
+
+    @Override
+    public Map<String, String> vendStorageCredentials(Map<String, String> raw) {
+        return raw.containsKey("s3.session-token") ? Map.of("AWS_TOKEN", raw.get("s3.session-token"))
+                : Collections.emptyMap();
+    }
+
     int authCount;
     int authDepth;
     boolean failAuth;

@@ -50,6 +50,7 @@ import org.apache.doris.thrift.schema.external.TSchema;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
@@ -64,8 +65,11 @@ import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.rest.RESTToken;
+import org.apache.paimon.rest.RESTTokenFileIO;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -97,6 +101,8 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -5241,8 +5247,56 @@ public class PaimonScanPlanProviderTest {
         return new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
     }
 
+    private static final class RotatingFileIO extends RESTTokenFileIO {
+        private String token;
+
+        RotatingFileIO(FileStoreTable table) {
+            super(CatalogContext.create(Options.fromMap(Map.of(DATA_TOKEN_ENABLED.key(), "true"))),
+                    null, Identifier.create("db", "t"), table.location());
+        }
+
+        @Override
+        public org.apache.paimon.fs.FileIO fileIO() {
+            return LocalFileIO.create();
+        }
+
+        @Override
+        public RESTToken validToken() {
+            return new RESTToken(Map.of("s3.session-token", token), Long.MAX_VALUE);
+        }
+    }
+
     @Test
-    public void hmsScanUsesTableLocationForNativeCredentials(@TempDir Path warehouse) throws Exception {
+    public void restRefreshesCredentialsWithoutStaticLocationLookup(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            FileStoreTable local = createSingleSchemaTable(catalog);
+            RotatingFileIO io = new RotatingFileIO(local);
+            FileStoreTable table = FileStoreTableFactory.create(io, local.location(), local.schema());
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.storageProperties = List.of(fakeBackendStorage(Map.of("AWS_ENDPOINT", "unrelated")));
+            context.resolvedStorage = new ResolvedStorage("OSS", "s3://other", Map.of(),
+                    Map.of("AWS_TOKEN", "static"), path -> path);
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Map.of("paimon.catalog.type", "rest",
+                            "paimon.rest.uri", "http://rest:8080", "warehouse", "test")),
+                    new RecordingPaimonCatalogOps(), context);
+            for (String token : List.of("first", "renewed")) {
+                io.token = token;
+                PaimonTableHandle handle = plainHandle();
+                handle.setPaimonTable(table);
+                Map<String, String> result = provider.getScanNodeProperties(
+                        null, handle, Collections.emptyList(), Optional.empty());
+                Assertions.assertEquals(token, result.get("location.AWS_TOKEN"));
+                Assertions.assertFalse(result.containsKey("location.AWS_ENDPOINT"));
+                Assertions.assertNull(context.resolvedLocation);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hms", "filesystem", "jdbc"})
+    public void scanUsesTableLocationForNativeCredentials(String flavor, @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             FileStoreTable table = createSingleSchemaTable(catalog);
@@ -5251,7 +5305,7 @@ public class PaimonScanPlanProviderTest {
             context.resolvedStorage = new ResolvedStorage("LOCAL", table.location().toString(),
                     Map.of(), Map.of("AWS_ACCESS_KEY", "table"), path -> path);
             PaimonCatalogProperties properties = PaimonCatalogProperties.of(Map.of(
-                    "paimon.catalog.type", "hms", "warehouse", "oss://other/warehouse",
+                    "paimon.catalog.type", flavor, "warehouse", "oss://other/warehouse",
                     "hive.metastore.uris", "thrift://hms:9083"));
             PaimonTableHandle handle = plainHandle();
             handle.setPaimonTable(table);

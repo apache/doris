@@ -2457,9 +2457,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         return table instanceof BaseMetadataTable ? ((BaseMetadataTable) table).table() : table;
     }
 
-    private Optional<ResolvedStorage> resolveHmsStorage(Table table) {
-        if (context == null || !IcebergCatalogProperties.TYPE_HMS.equals(catalogProps.getFlavor())
-                || !storage().hasMultipleObjectStores()) {
+    private Optional<ResolvedStorage> resolveStaticStorage(Table table, Map<String, String> vendedToken) {
+        if (context == null || !vendedToken.isEmpty() || !storage().hasMultipleObjectStores()) {
             return Optional.empty();
         }
         return storage().resolveStorage(table.location());
@@ -2470,7 +2469,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Metadata tables inherit the base table's storage and format version. Resolve v4 relative
         // paths first, then check the physical data/delete file before normalizing its scheme.
         Table base = baseTable(table);
-        UnaryOperator<String> normalize = resolveHmsStorage(base)
+        UnaryOperator<String> normalize = resolveStaticStorage(base, vendedToken)
                 .<UnaryOperator<String>>map(binding -> binding::normalizeScanUri)
                 .orElseGet(() -> newUriNormalizer(vendedToken));
         if (getFormatVersion(base) < 4) {
@@ -2661,22 +2660,17 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", partitionKeys));
             }
         }
-        // Native scans share one credential set across data and delete files.
+        // A vended table may live outside the static catalog. Keep single-store defaults for partial
+        // tokens, but never fill a missing field from an arbitrary provider in a mixed catalog.
         if (context != null) {
-            Map<String, String> backendStorageProps = resolveHmsStorage(baseTable(table))
-                    .map(ResolvedStorage::getBackendProperties).orElseGet(this::staticBackendProperties);
-            backendStorageProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
-        }
-        // Vended-credential overlay (T09, REST per-table token): the raw token is extracted from the live,
-        // snapshot-pinned table's FileIO (gated on the catalog flag iceberg.rest.vended-credentials-enabled,
-        // legacy IcebergVendedCredentialsProvider parity), then normalized to BE-facing AWS_* keys by the engine
-        // (the connector cannot import fe-core's StorageProperties). Vended overlays static (legacy precedence —
-        // a colliding location.* key takes the vended value). Skipped when no context (offline tests) or the
-        // table yields no vended token (flag off / non-REST -> empty -> no-op).
-        if (context != null) {
-            Map<String, String> vendedBeProps =
-                    storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
-            vendedBeProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
+            Map<String, String> token = extractVendedToken(table, restVendedCredentialsEnabled());
+            Map<String, String> vended = storage().vendStorageCredentials(token);
+            if (vended.isEmpty() || !storage().hasMultipleObjectStores()) {
+                resolveStaticStorage(baseTable(table), vended).map(ResolvedStorage::getBackendProperties)
+                        .orElseGet(this::staticBackendProperties)
+                        .forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
+            }
+            vended.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
         }
         // Field-id schema dictionary (T06). Under a time-travel pin (T07, Option A): the query slots carry the
         // PINNED schema's names, but the generic node builds the column handles from the LATEST schema (the pin
@@ -4352,7 +4346,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             io = io instanceof IcebergV4FileIO ? ((IcebergV4FileIO) io).delegate()
                     : ((IcebergV4FileIO.Delegating) io).delegate();
         }
-        return io instanceof DorisHiveCatalog.LocationAwareFileIO;
+        return io instanceof LocationAwareFileIO || io instanceof LocationAwareFileIO.Rest;
     }
 
     private Map<String, String> staticBackendProperties() {
