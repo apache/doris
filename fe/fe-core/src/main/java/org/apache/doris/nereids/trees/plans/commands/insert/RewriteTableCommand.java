@@ -150,10 +150,6 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
             }
             buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
         } catch (Throwable e) {
-            if (prepareConnectorRewrite) {
-                // Early worker planning can exit before scan cleanup has been registered.
-                statementContext.closeConnectorStatementScope();
-            }
             Throwables.throwIfInstanceOf(e, RuntimeException.class);
             throw new IllegalStateException(e.getMessage(), e);
         }

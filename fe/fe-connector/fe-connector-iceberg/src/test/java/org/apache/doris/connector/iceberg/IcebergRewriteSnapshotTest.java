@@ -167,6 +167,35 @@ public class IcebergRewriteSnapshotTest {
     }
 
     @Test
+    public void rejectsExpiredRewriteSchemaWithRetainedSnapshot() {
+        Fixture fixture = new Fixture();
+        Table table = fixture.currentTable();
+        // A metadata-only schema can expire even while the read snapshot remains reachable.
+        table.updateSchema().renameColumn("id", "payload").commit();
+        int readSchemaId = table.schema().schemaId();
+        IcebergTableHandle readHandle = new IcebergTableHandle("db", "events")
+                .withSnapshot(fixture.readSnapshot, null, readSchemaId);
+
+        table.updateSchema().renameColumn("payload", "renamed_payload").commit();
+        table.expireSnapshots().cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        fixture.ops.table = fixture.currentTable();
+        Assertions.assertNotNull(fixture.ops.table.snapshot(fixture.readSnapshot));
+        Assertions.assertNull(fixture.ops.table.schemas().get(readSchemaId));
+
+        IcebergScanPlanProvider scans = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), fixture.ops);
+        ConnectorScanRequest ordinaryScan = ConnectorScanRequest.builder(
+                readHandle, Collections.emptyList()).build();
+        Assertions.assertEquals(1, scans.planScan(fixture, ordinaryScan).size());
+        ConnectorScanRequest rewriteScan = ConnectorScanRequest.builder(
+                readHandle.withRewriteFileScope(Collections.singleton(ORIGINAL)), Collections.emptyList()).build();
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> scans.planScan(fixture, rewriteScan));
+        Assertions.assertTrue(failure.getMessage().contains("Rewrite read schema " + readSchemaId
+                + " is no longer available"), failure::getMessage);
+    }
+
+    @Test
     public void rejectsNewerReadFromAnotherGroup() {
         Fixture fixture = new Fixture();
         fixture.begin(fixture.readSnapshot);

@@ -21,8 +21,11 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.DebugUtil;
+import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
@@ -38,23 +41,30 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
+import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.commands.insert.RewriteTableCommand;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.scheduler.exception.JobException;
 
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -183,6 +193,68 @@ public class ConnectorRewriteGroupTaskTest {
             Assertions.assertSame(groupSnapshot, workerStatement.get()
                     .getSnapshot(table, Optional.empty(), Optional.empty()).orElseThrow());
         } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void sinkBindingFailureReleasesWorkerScanResources() throws InterruptedException {
+        ExternalTable table = Mockito.mock(ExternalTable.class);
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        Mockito.doReturn(catalog).when(table).getCatalog();
+        Mockito.when(catalog.getName()).thenReturn("catalog");
+        Mockito.when(table.getDbName()).thenReturn("db");
+        Mockito.when(table.getName()).thenReturn("events");
+        ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
+        ConnectContext parent = new ConnectContext();
+        parent.getSessionVariable().setEnableSqlCache(false);
+        ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
+                Mockito.mock(ConnectorTransaction.class), table, parent, Optional.empty(), null);
+        CountDownLatch released = new CountDownLatch(1);
+        CompletableFuture<Void> splitsFinished = new CompletableFuture<>();
+        AtomicReference<ConnectContext> worker = new AtomicReference<>();
+        DorisConnectorException mismatch =
+                new DorisConnectorException("rewrite source schema differs from write schema");
+
+        ConnectContext previous = ConnectContext.get();
+        try (MockedConstruction<RewriteTableCommand> rewrite = Mockito.mockConstruction(RewriteTableCommand.class,
+                (command, construction) -> Mockito.when(command.initPlan(Mockito.any(), Mockito.any()))
+                        .thenAnswer(invocation -> {
+                            ConnectContext context = invocation.getArgument(0);
+                            worker.set(context);
+                            ConnectorStatementScopeImpl scope = (ConnectorStatementScopeImpl)
+                                    context.getStatementContext().getOrCreateConnectorStatementScope();
+                            scope.computeIfAbsent("rewrite-test:borrowed-table",
+                                    () -> (AutoCloseable) released::countDown);
+                            String queryId = DebugUtil.printId(context.queryId());
+                            // Batch planning registers split shutdown before retaining the connector scope.
+                            QeProcessorImpl.INSTANCE.registerQueryFinishCallback(
+                                    queryId, () -> splitsFinished.complete(null));
+                            ConnectorSession session = Mockito.mock(ConnectorSession.class);
+                            Mockito.when(session.getQueryId()).thenReturn(queryId);
+                            Mockito.when(session.getStatementScope()).thenReturn(scope);
+                            SplitAssignment assignment = Mockito.mock(SplitAssignment.class);
+                            Mockito.when(assignment.getTerminationFuture()).thenReturn(splitsFinished);
+                            Object cleanup = Deencapsulation.invoke(
+                                    PluginDrivenScanNode.class, "registerQueryFinishCleanup", session);
+                            Deencapsulation.invoke(cleanup, "waitFor", assignment);
+                            throw mismatch;
+                        }))) {
+            JobException failure = Assertions.assertThrows(JobException.class, task::execute);
+            Assertions.assertSame(mismatch, failure.getCause());
+            Assertions.assertTrue(splitsFinished.isDone(), "failed sink binding must stop split generation");
+            Assertions.assertTrue(released.await(5, TimeUnit.SECONDS),
+                    "failed sink binding must release the retained scan scope");
+        } finally {
+            ConnectContext context = worker.get();
+            if (context != null) {
+                QeProcessorImpl.INSTANCE.finishQueryCallbacks(context.queryId());
+                context.getStatementContext().closeConnectorStatementScope();
+            }
             if (previous == null) {
                 ConnectContext.remove();
             } else {
