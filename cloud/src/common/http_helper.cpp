@@ -33,7 +33,6 @@
 #include <rapidjson/stringbuffer.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -41,6 +40,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "common/http_token_manager.h"
 #include "common/metric.h"
 #include "cpp/obj-storage/rate_limit/token_bucket_rate_limiter.h"
 #include "meta-service/meta_service.h"
@@ -454,6 +454,8 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
                  {.handler = [](void* s,
                                 brpc::Controller* c) { return process_update_config((MS*)s, c); },
                   .role = HttpRole::BOTH}},
+                {"rotate_http_token",
+                 {.handler = process_rotate_http_token, .role = HttpRole::BOTH}},
                 {"rotate_cloud_unique_id",
                  {.handler =
                           [](void* s, brpc::Controller* c) {
@@ -1435,6 +1437,42 @@ HttpResponse process_get_snapshot_property(MetaServiceImpl* service, brpc::Contr
     doc.Accept(writer);
 
     return http_json_reply(MetaServiceCode::OK, "", buffer.GetString());
+}
+
+// Optional JSON body: {"grace_period_seconds": <non-negative int>}; empty body uses default 10800s.
+HttpResponse process_rotate_http_token(void*, brpc::Controller* cntl) {
+    if (cntl->http_request().method() != brpc::HTTP_METHOD_POST) {
+        return {.status_code = brpc::HTTP_STATUS_METHOD_NOT_ALLOWED,
+                .msg = "Only POST method is allowed",
+                .body = R"({"code":"METHOD_NOT_ALLOWED","msg":"Only POST method is allowed"})"};
+    }
+
+    int64_t grace_period_seconds = HttpTokenManager::kDefaultGracePeriodSeconds;
+    std::string body = cntl->request_attachment().to_string();
+    if (!body.empty()) {
+        rapidjson::Document doc;
+        doc.Parse(body.data(), body.size());
+        if (body.find('\0') != std::string::npos || doc.HasParseError() || !doc.IsObject()) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT, "invalid request JSON");
+        }
+        if (auto it = doc.FindMember("grace_period_seconds"); it != doc.MemberEnd()) {
+            if (!it->value.IsInt64()) {
+                return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                       "grace_period_seconds must be an integer");
+            }
+            grace_period_seconds = it->value.GetInt64();
+        }
+    }
+
+    auto res = HttpTokenManager::instance().rotate(grace_period_seconds);
+    if (res.code != MetaServiceCode::OK) {
+        return http_json_reply(res.code, res.err_msg);
+    }
+    std::string result_body =
+            res.previous_expire_at_ms > 0
+                    ? fmt::format(R"({{"previous_expire_at_ms":"{}"}})", res.previous_expire_at_ms)
+                    : "{}";
+    return http_json_reply(MetaServiceCode::OK, "OK", std::move(result_body));
 }
 
 static HttpResponse rotation_reply(const std::vector<RotateCloudUniqueIdNodeResult>& result) {
