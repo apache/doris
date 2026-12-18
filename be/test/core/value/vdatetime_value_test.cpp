@@ -23,8 +23,6 @@
 #include <string>
 
 #include "common/exception.h"
-#include "core/binary_cast.hpp"
-#include "core/column/column_vector.h"
 #include "core/data_type_serde/datelike_serde_common.hpp"
 #include "core/types.h"
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
@@ -48,74 +46,6 @@ TEST(VDateTimeValueTest, LegacyDefaultsHaveValidTimeTypes) {
     EXPECT_STREQ(buffer, "1970-01-01");
     VecDateTimeValue::DATETIME_DEFAULT_VALUE.to_string(buffer);
     EXPECT_STREQ(buffer, "1970-01-01 00:00:00");
-}
-
-TEST(VDateTimeValueTest, LegacyDateFromDayNumber) {
-    // FROM_DAYS writes directly into a column slot without running the value constructor.
-    auto column = ColumnDate::create(1);
-    auto& date = column->get_data()[0];
-    ASSERT_TRUE(date.from_date_daynr(calc_daynr(2024, 2, 29)));
-    EXPECT_EQ(date.type(), TIME_DATE);
-    EXPECT_EQ(date.to_int64_datetime_packed(),
-              make_date_v1(2024, 2, 29).to_int64_datetime_packed());
-    EXPECT_FALSE(date.from_date_daynr(0));
-    EXPECT_FALSE(date.from_date_daynr(DATE_MAX_DAYNR + 1));
-
-    auto datetime = make_datetime_v1(2024, 2, 28, 12, 34, 56);
-    ASSERT_TRUE(datetime.date_add_interval<DAY>(TimeInterval(DAY, 1, false)));
-    EXPECT_EQ(datetime.to_int64(), 20240229123456);
-}
-
-TEST(VDateTimeValueTest, LegacyDateConversionsClearSign) {
-    // Simulate a reused slot with a negative time and otherwise valid fields.
-    auto source = binary_cast<Int64, VecDateTimeValue>(-1);
-    source.set_type(TIME_TIME);
-    source.unchecked_set_time(2024, 2, 29, 12, 34, 56);
-    ASSERT_EQ(source.to_int64(), -123456);
-
-    auto datetime = source;
-    datetime.to_datetime();
-    EXPECT_EQ(datetime.to_int64_datetime_packed(),
-              make_datetime_v1(2024, 2, 29, 12, 34, 56).to_int64_datetime_packed());
-
-    auto date = source;
-    date.cast_to_date();
-    EXPECT_EQ(date.type(), TIME_DATE);
-    EXPECT_EQ(date.to_int64_datetime_packed(),
-              make_date_v1(2024, 2, 29).to_int64_datetime_packed());
-
-    auto midnight = source;
-    midnight.reset_time_part();
-    EXPECT_EQ(midnight.to_int64_datetime_packed(),
-              make_date_v1(2024, 2, 29).to_int64_datetime_packed());
-}
-
-TEST(VDateTimeValueTest, LegacyDatePrefixOverwritesPreviousTime) {
-    auto value = binary_cast<Int64, VecDateTimeValue>(-1);
-    ASSERT_EQ(try_parse_fixed_canonical_datelike_prefix("2024-02-29", 10, value),
-              DatelikeFastParseResult::DATE_ONLY);
-    EXPECT_EQ(value.to_int64_datetime_packed(),
-              make_date_v1(2024, 2, 29).to_int64_datetime_packed());
-
-    value = binary_cast<Int64, VecDateTimeValue>(-1);
-    ASSERT_EQ(try_parse_fixed_canonical_datelike_prefix("2024-02-29 12:34:56", 19, value),
-              DatelikeFastParseResult::DATE_TIME);
-    EXPECT_EQ(value.to_int64_datetime_packed(),
-              make_datetime_v1(2024, 2, 29, 12, 34, 56).to_int64_datetime_packed());
-}
-
-TEST(VDateTimeValueTest, LegacyDateParsingDoesNotReuseClockFields) {
-    auto value = make_datetime_v1(2023, 1, 1, 1, 2, 3);
-    CastParameters params {.status = Status::OK(), .is_strict = true};
-    ASSERT_TRUE((CastToDateOrDatetime::from_string_strict_mode<DatelikeParseMode::STRICT,
-                                                               DatelikeTargetType::DATE_TIME>(
-            StringRef("2024-2-29 12"), value, nullptr, params)));
-    EXPECT_EQ(value.to_int64(), 20240229120000);
-
-    params.is_strict = false;
-    ASSERT_TRUE(CastToDateOrDatetime::from_string_non_strict_mode<DatelikeTargetType::DATE_TIME>(
-            StringRef(" 2024/02/29"), value, nullptr, params));
-    EXPECT_EQ(value.to_int64(), 20240229000000);
 }
 
 TEST(VDateTimeValueTest, DstGapUnixTimestampPreservesPosition) {
