@@ -24,10 +24,14 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.planner.BlackholeSink;
+import org.apache.doris.planner.DataSink;
+import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.runtime.MultiFragmentsPipelineTask;
@@ -346,6 +350,71 @@ public class CoordinatorTest extends TestWithFeService {
         Assertions.assertFalse(planner.getDistributedPlans().isEmpty());
         Assertions.assertEquals(Coordinator.class,
                 EnvFactory.getInstance().createCoordinator(connectContext, planner, null).getClass());
+    }
+
+    @Test
+    public void testWarmUpSelectSendsFileCacheEnabledOptionsToBe() throws IOException {
+        boolean oldDisable = connectContext.getSessionVariable().disableFileCache;
+        boolean oldEnable = connectContext.getSessionVariable().enableFileCache;
+        connectContext.getSessionVariable().disableFileCache = false;
+        connectContext.getSessionVariable().enableFileCache = true;
+        try {
+            NereidsPlanner planner = plan("select * from test.tbl where id = 1");
+            // WARM UP SELECT differs from a plain query only by its terminal sink, so patching the
+            // sink here reproduces exactly the plan an insert executor hands to the coordinator.
+            PlanFragment rootFragment = topFragment(planner);
+            replaceSink(rootFragment, new BlackholeSink(rootFragment.getPlanRoot().getId()));
+
+            Coordinator coordinator = createInsertCoordinator(planner);
+
+            assertCoordinatorUsesSinkOf(coordinator, rootFragment);
+            Assertions.assertFalse(coordinator.getCoordinatorContext().queryOptions.isDisableFileCache(),
+                    "WARM UP SELECT must keep file cache writes enabled so preloaded blocks "
+                            + "enter the normal cache queue instead of the disposable one");
+        } finally {
+            connectContext.getSessionVariable().disableFileCache = oldDisable;
+            connectContext.getSessionVariable().enableFileCache = oldEnable;
+        }
+    }
+
+    @Test
+    public void testLoadSendsFileCacheDisabledOptionsToBe() throws IOException {
+        NereidsPlanner planner = plan("select * from test.tbl where id = 1");
+        PlanFragment rootFragment = topFragment(planner);
+        // Any non-blackhole sink takes the load path, which must keep evicting hot blocks.
+        replaceSink(rootFragment, Mockito.mock(OlapTableSink.class));
+        Coordinator coordinator = createInsertCoordinator(planner);
+
+        assertCoordinatorUsesSinkOf(coordinator, rootFragment);
+        Assertions.assertTrue(coordinator.getCoordinatorContext().queryOptions.isDisableFileCache(),
+                "loads must keep routing freshly read data into the disposable cache queue");
+    }
+
+    /**
+     * Guard against a silent false pass: if the coordinator ever reads its sink from a fragment other
+     * than the patched one, the assertions below would no longer prove anything.
+     */
+    private void assertCoordinatorUsesSinkOf(Coordinator coordinator, PlanFragment patchedFragment) {
+        PlanFragment usedFragment = coordinator.getCoordinatorContext()
+                .topDistributedPlan.getFragmentJob().getFragment();
+        Assertions.assertSame(patchedFragment, usedFragment,
+                "coordinator does not read the sink from the fragment patched by the test");
+    }
+
+    private PlanFragment topFragment(NereidsPlanner planner) {
+        List<PlanFragment> fragments = planner.getFragments();
+        Assertions.assertFalse(fragments.isEmpty(), "planner produced no fragment");
+        return fragments.get(0);
+    }
+
+    private Coordinator createInsertCoordinator(NereidsPlanner planner) {
+        return EnvFactory.getInstance().createCoordinator(
+                connectContext, planner, connectContext.getStatsErrorEstimator(), 1L);
+    }
+
+    private void replaceSink(PlanFragment fragment, DataSink sink) {
+        Deencapsulation.setField(fragment, "sink", null);
+        fragment.setSink(sink);
     }
 
     private NereidsPlanner plan(String sql) throws IOException {
