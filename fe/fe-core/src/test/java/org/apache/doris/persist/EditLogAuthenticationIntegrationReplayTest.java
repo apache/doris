@@ -801,6 +801,8 @@ public class EditLogAuthenticationIntegrationReplayTest {
                     }
                 }));
             }
+            Assertions.assertTrue(pluginManager.awaitInFlightWaiters(2, 5, TimeUnit.SECONDS),
+                    "Timed out waiting for concurrent peers to join single-flight wait");
 
             releaseSlowInit.countDown();
             Assertions.assertTrue(first.get(5, TimeUnit.SECONDS).isSuccess());
@@ -851,6 +853,76 @@ public class EditLogAuthenticationIntegrationReplayTest {
             Assertions.assertTrue(runtime.authenticate(Collections.singletonList(v1), request()).isSuccess());
             Assertions.assertEquals(1, createdPlugins.size());
             Assertions.assertEquals(2, createdPlugins.get(0).getAuthCount());
+        }
+    }
+
+    @Test
+    public void testDropReclaimsGenerationTokenAndFencesStaleReaderAfterRecreate() throws Exception {
+        List<String> initializedMarkers = new CopyOnWriteArrayList<>();
+        List<String> closedMarkers = new CopyOnWriteArrayList<>();
+        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
+        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers));
+        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
+
+        CountDownLatch oldReaderPaused = new CountDownLatch(1);
+        CountDownLatch recreateCompleted = new CountDownLatch(1);
+        BlockingAfterReadMgr mgr = new BlockingAfterReadMgr("v1", oldReaderPaused, recreateCompleted);
+
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getAuthenticationIntegrationMgr()).thenReturn(mgr);
+        Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(runtime);
+        Mockito.when(env.getRoleMappingMgr()).thenReturn(new RoleMappingMgr());
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+
+            // Dropping an uninitialized integration leaves no generation token retained.
+            AuthenticationIntegrationMeta ephemeral = AuthenticationIntegrationMeta.fromCreateSql(
+                    "corp_ephemeral", map("type", "recording", "marker", "unused"), null, CREATE_USER);
+            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, ephemeral));
+            EditLog.loadJournal(env, 2L, entity(
+                    OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
+                    new DropAuthenticationIntegrationOperationLog("corp_ephemeral")));
+            Map<?, ?> tokensAfterEphemeralDrop = Deencapsulation.getField(runtime, "integrationTokens");
+            Assertions.assertTrue(tokensAfterEphemeralDrop.isEmpty());
+
+            // Warm corp_rec with v1, pause an old reader, DROP (reclaiming token), then recreate with v2.
+            AuthenticationIntegrationMeta v1 = AuthenticationIntegrationMeta.fromCreateSql(
+                    "corp_rec", map("type", "recording", "marker", "v1"), null, CREATE_USER);
+            EditLog.loadJournal(env, 3L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1));
+            Assertions.assertTrue(runtime.authenticate(Collections.singletonList(v1), request()).isSuccess());
+
+            mgr.armPauseOnNextMatch();
+            Future<AuthenticationOutcome> oldReaderFuture = executor.submit(() -> {
+                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
+                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
+                    return runtime.authenticate(Collections.singletonList(v1), request());
+                }
+            });
+            Assertions.assertTrue(oldReaderPaused.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for stale reader to pause");
+
+            EditLog.loadJournal(env, 4L, entity(
+                    OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
+                    new DropAuthenticationIntegrationOperationLog("corp_rec")));
+            Map<?, ?> tokensAfterDrop = Deencapsulation.getField(runtime, "integrationTokens");
+            Assertions.assertTrue(tokensAfterDrop.isEmpty());
+            Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
+
+            AuthenticationIntegrationMeta v2 = AuthenticationIntegrationMeta.fromCreateSql(
+                    "corp_rec", map("type", "recording", "marker", "v2"), null, CREATE_USER);
+            EditLog.loadJournal(env, 5L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v2));
+
+            recreateCompleted.countDown();
+            AuthenticationOutcome outcome = oldReaderFuture.get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(outcome.isSuccess());
+            Assertions.assertEquals("v2", outcome.getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals(Arrays.asList("v1", "v2"), initializedMarkers);
+            Assertions.assertEquals(Collections.singletonList("v1"), closedMarkers);
+        } finally {
+            recreateCompleted.countDown();
+            executor.shutdownNow();
         }
     }
 

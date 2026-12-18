@@ -18,6 +18,7 @@
 package org.apache.doris.authentication.handler;
 
 import org.apache.doris.authentication.AuthenticationException;
+import org.apache.doris.authentication.AuthenticationFailureType;
 import org.apache.doris.authentication.AuthenticationIntegration;
 import org.apache.doris.authentication.AuthenticationRequest;
 import org.apache.doris.authentication.AuthenticationResult;
@@ -700,6 +701,8 @@ public class AuthenticationPluginManagerTest {
             for (int i = 1; i < concurrency; i++) {
                 waiters.add(executor.submit(() -> pluginManager.getPlugin(integration)));
             }
+            Assertions.assertTrue(pluginManager.awaitInFlightWaiters(concurrency - 1, 5, TimeUnit.SECONDS),
+                    "Timed out waiting for concurrent peers to reach single-flight wait");
 
             releaseFirstInit.countDown();
             AuthenticationPlugin firstPlugin = first.get(5, TimeUnit.SECONDS);
@@ -752,6 +755,66 @@ public class AuthenticationPluginManagerTest {
         Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
         Assertions.assertTrue(plugin.isClosed());
         Assertions.assertEquals(Collections.singletonList("v1"), closed);
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-031: Slow closes are isolated across integrations and bounded per integration")
+    void testSlowCloseIsolationAndBoundedRetirements() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch slowClosesEntered = new CountDownLatch(2);
+        CountDownLatch releaseSlowCloses = new CountDownLatch(1);
+        CountDownLatch fastCloseDone = new CountDownLatch(1);
+
+        AuthenticationPluginManager boundedManager = new AuthenticationPluginManager(
+                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
+                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
+                4,
+                2);
+        boundedManager.registerFactory(new BlockingClosePluginFactory(
+                initialized, closed, slowClosesEntered, releaseSlowCloses, fastCloseDone));
+
+        AuthenticationIntegration slowA1 = AuthenticationIntegration.builder()
+                .name("slow_a").type("blocking-close").property("endpoint", "a1").build();
+        AuthenticationIntegration slowA2 = AuthenticationIntegration.builder()
+                .name("slow_a").type("blocking-close").property("endpoint", "a2").build();
+        AuthenticationIntegration slowA3 = AuthenticationIntegration.builder()
+                .name("slow_a").type("blocking-close").property("endpoint", "a3").build();
+        AuthenticationIntegration fastB1 = AuthenticationIntegration.builder()
+                .name("fast_b").type("blocking-close")
+                .property("endpoint", "b1").property("block_close", "false").build();
+        AuthenticationIntegration fastB2 = AuthenticationIntegration.builder()
+                .name("fast_b").type("blocking-close")
+                .property("endpoint", "b2").property("block_close", "false").build();
+
+        try {
+            boundedManager.getPlugin(slowA1);
+            boundedManager.getPlugin(slowA2);
+            boundedManager.removePlugin("slow_a");
+            Assertions.assertTrue(slowClosesEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for two slow closes to block");
+
+            // While slow_a closes remain blocked, healthy fast_b closes immediately without queuing behind slow_a.
+            boundedManager.getPlugin(fastB1);
+            boundedManager.removePlugin("fast_b");
+            Assertions.assertTrue(fastCloseDone.await(5, TimeUnit.SECONDS),
+                    "Healthy plugin close should not be blocked behind unrelated slow closes");
+            Assertions.assertTrue(closed.contains("b1"));
+
+            // Exceeding maxPendingRetirementsPerIntegration for slow_a is rejected before creating a 3rd instance.
+            AuthenticationException capacityEx = Assertions.assertThrows(AuthenticationException.class,
+                    () -> boundedManager.getPlugin(slowA3));
+            Assertions.assertEquals(AuthenticationFailureType.INTERNAL_ERROR, capacityEx.getFailureType());
+
+            // Unrelated fast_b remains unaffected and can initialize fresh instances.
+            Assertions.assertNotNull(boundedManager.getPlugin(fastB2));
+        } finally {
+            releaseSlowCloses.countDown();
+        }
+
+        Assertions.assertTrue(boundedManager.awaitPendingClosures(5, TimeUnit.SECONDS));
+        Assertions.assertNotNull(boundedManager.getPlugin(slowA3));
+        Assertions.assertTrue(closed.containsAll(Arrays.asList("a1", "a2", "b1")));
     }
 
     private static void createServiceOnlyJar(Path jarPath, String providerClassName) throws IOException {
@@ -1095,13 +1158,20 @@ public class AuthenticationPluginManagerTest {
         private final List<String> closed;
         private final CountDownLatch closeEntered;
         private final CountDownLatch releaseClose;
+        private final CountDownLatch nonBlockingCloseDone;
 
         private BlockingClosePluginFactory(List<String> initialized, List<String> closed,
                 CountDownLatch closeEntered, CountDownLatch releaseClose) {
+            this(initialized, closed, closeEntered, releaseClose, null);
+        }
+
+        private BlockingClosePluginFactory(List<String> initialized, List<String> closed,
+                CountDownLatch closeEntered, CountDownLatch releaseClose, CountDownLatch nonBlockingCloseDone) {
             this.initialized = initialized;
             this.closed = closed;
             this.closeEntered = closeEntered;
             this.releaseClose = releaseClose;
+            this.nonBlockingCloseDone = nonBlockingCloseDone;
         }
 
         @Override
@@ -1111,35 +1181,50 @@ public class AuthenticationPluginManagerTest {
 
         @Override
         public AuthenticationPlugin create() {
-            return new BlockingClosePlugin(initialized, closed, closeEntered, releaseClose);
+            return new BlockingClosePlugin(
+                    initialized, closed, closeEntered, releaseClose, nonBlockingCloseDone);
         }
     }
 
     private static class BlockingClosePlugin extends ConfigurableRecordingPlugin {
         private final CountDownLatch closeEntered;
         private final CountDownLatch releaseClose;
+        private final CountDownLatch nonBlockingCloseDone;
         private final AtomicBoolean closedFlag = new AtomicBoolean(false);
+        private boolean blockOnClose = true;
 
         private BlockingClosePlugin(List<String> initialized, List<String> closed,
-                CountDownLatch closeEntered, CountDownLatch releaseClose) {
+                CountDownLatch closeEntered, CountDownLatch releaseClose, CountDownLatch nonBlockingCloseDone) {
             super(initialized, closed);
             this.closeEntered = closeEntered;
             this.releaseClose = releaseClose;
+            this.nonBlockingCloseDone = nonBlockingCloseDone;
+        }
+
+        @Override
+        public void initialize(AuthenticationIntegration integration) {
+            blockOnClose = Boolean.parseBoolean(integration.getProperty("block_close", "true"));
+            super.initialize(integration);
         }
 
         @Override
         public void close() {
-            closeEntered.countDown();
-            try {
-                if (!releaseClose.await(5, TimeUnit.SECONDS)) {
-                    throw new AssertionError("Timed out waiting to release plugin close");
+            if (blockOnClose) {
+                closeEntered.countDown();
+                try {
+                    if (!releaseClose.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Timed out waiting to release plugin close");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted during plugin close", e);
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError("Interrupted during plugin close", e);
             }
             closedFlag.set(true);
             super.close();
+            if (!blockOnClose && nonBlockingCloseDone != null) {
+                nonBlockingCloseDone.countDown();
+            }
         }
 
         private boolean isClosed() {

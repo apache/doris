@@ -120,13 +120,15 @@ public class AuthenticationService {
         // 2. User binding is mandatory: only try the bound integration
         if (hasUserBinding) {
             AuthenticationIntegration integration = candidates.get(0);
-            AuthenticationPlugin plugin = pluginManager.getPlugin(integration);
-            if (!plugin.supports(request)) {
-                throw new AuthenticationException(
-                        "No authentication integration supports request for user: " + request.getUsername());
+            try (AuthenticationPluginManager.PluginLease lease = pluginManager.getPluginLease(integration)) {
+                AuthenticationPlugin plugin = lease.getPlugin();
+                if (!plugin.supports(request)) {
+                    throw new AuthenticationException(
+                            "No authentication integration supports request for user: " + request.getUsername());
+                }
+                AuthenticationResult result = plugin.authenticate(request, integration);
+                return toOutcome(integration, result);
             }
-            AuthenticationResult result = plugin.authenticate(request, integration);
-            return toOutcome(integration, result);
         }
 
         // 3. No binding: try candidates in order until success or all fail
@@ -135,9 +137,9 @@ public class AuthenticationService {
         boolean anySupported = false;
 
         for (AuthenticationIntegration candidate : candidates) {
-            AuthenticationPlugin candidatePlugin;
+            AuthenticationPluginManager.PluginLease candidateLease;
             try {
-                candidatePlugin = pluginManager.getPlugin(candidate);
+                candidateLease = pluginManager.getPluginLease(candidate);
             } catch (AuthenticationException e) {
                 AuthenticationException wrapped = wrapPreparationException(candidate, e);
                 if (!shouldContinueInChain(wrapped)) {
@@ -147,30 +149,33 @@ public class AuthenticationService {
                 lastFailureResult = AuthenticationResult.failure(wrapped);
                 continue;
             }
-            if (!candidatePlugin.supports(request)) {
-                continue;
-            }
-            anySupported = true;
+            try (AuthenticationPluginManager.PluginLease activeLease = candidateLease) {
+                AuthenticationPlugin candidatePlugin = activeLease.getPlugin();
+                if (!candidatePlugin.supports(request)) {
+                    continue;
+                }
+                anySupported = true;
 
-            AuthenticationResult result;
-            try {
-                result = candidatePlugin.authenticate(request, candidate);
-            } catch (AuthenticationException e) {
-                if (!shouldContinueInChain(e)) {
-                    throw e;
+                AuthenticationResult result;
+                try {
+                    result = candidatePlugin.authenticate(request, candidate);
+                } catch (AuthenticationException e) {
+                    if (!shouldContinueInChain(e)) {
+                        throw e;
+                    }
+                    lastFailureIntegration = candidate;
+                    lastFailureResult = AuthenticationResult.failure(e);
+                    continue;
+                }
+                if (result.isSuccess() || result.isContinue()) {
+                    return toOutcome(candidate, result);
+                }
+                if (!shouldContinueInChain(result)) {
+                    return toOutcome(candidate, result);
                 }
                 lastFailureIntegration = candidate;
-                lastFailureResult = AuthenticationResult.failure(e);
-                continue;
+                lastFailureResult = result;
             }
-            if (result.isSuccess() || result.isContinue()) {
-                return toOutcome(candidate, result);
-            }
-            if (!shouldContinueInChain(result)) {
-                return toOutcome(candidate, result);
-            }
-            lastFailureIntegration = candidate;
-            lastFailureResult = result;
         }
 
         if (lastFailureIntegration != null && lastFailureResult != null) {
