@@ -46,11 +46,19 @@ public:
 
 private:
     ObjStorageClientFactory() = default;
+    std::shared_ptr<ObjStorageClient> get_or_publish_session(
+            const ObjStorageClientConfig& config, const std::string& bucket,
+            const std::shared_ptr<ObjStorageClient>& candidate);
 
     using ClientCache = std::unordered_map<ObjStorageClientConfig,
                                            std::shared_ptr<ObjStorageClient>, ObjStorageClientHash>;
     std::mutex _lock;
     std::unordered_map<std::string, ClientCache> _cache;
+    // Each FE-issued session has a new token. Only active writers should own its SDK client.
+    using SessionCache = std::unordered_map<ObjStorageClientConfig, std::weak_ptr<ObjStorageClient>,
+                                            ObjStorageClientHash>;
+    std::unordered_map<std::string, SessionCache> _sessions;
+    size_t _sessions_until_cleanup = 0;
 #ifdef BE_TEST
     std::function<std::shared_ptr<ObjStorageClient>(const ObjStorageClientConfig&)>
             _test_client_creator;

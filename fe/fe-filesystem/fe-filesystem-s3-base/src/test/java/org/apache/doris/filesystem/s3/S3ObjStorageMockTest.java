@@ -52,6 +52,9 @@ import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
+import software.amazon.awssdk.services.sts.model.AssumeRoleResponse;
+import software.amazon.awssdk.services.sts.model.Credentials;
 
 import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
@@ -405,6 +408,60 @@ class S3ObjStorageMockTest {
     // ------------------------------------------------------------------
     // getStsToken() - requires role ARN
     // ------------------------------------------------------------------
+
+    @Test
+    void timedSessionFitsChainedRoleLimit() throws Exception {
+        StsClient sts = Mockito.mock(StsClient.class);
+        S3ObjStorage source = new TestableS3ObjStorage(Map.of("AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com",
+                "AWS_REGION", "us-east-1", "AWS_ROLE_ARN", "example-role"), mockS3) {
+            @Override
+            protected StsClient buildStsClient(AwsCredentialsProvider provider, String region) {
+                return sts;
+            }
+        };
+        Credentials session = Credentials.builder().accessKeyId("session").secretAccessKey("session-secret")
+                .sessionToken("token").expiration(Instant.now().plusSeconds(3600)).build();
+        Mockito.when(sts.assumeRole(ArgumentMatchers.any(AssumeRoleRequest.class)))
+                .thenReturn(AssumeRoleResponse.builder().credentials(session).build());
+        Assertions.assertEquals("token", source.getStsToken(3550).getSecurityToken());
+        ArgumentCaptor<AssumeRoleRequest> request = ArgumentCaptor.forClass(AssumeRoleRequest.class);
+        Mockito.verify(sts).assumeRole(request.capture());
+        Assertions.assertEquals(3600, request.getValue().durationSeconds());
+    }
+
+    @Test
+    void timedSessionUsesRoleSourceAndChecksActualExpiry() throws Exception {
+        StsClient sts = Mockito.mock(StsClient.class);
+        Map<String, String> props = Map.of("AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com",
+                "AWS_REGION", "us-east-1", "AWS_ROLE_ARN", "example-role", "AWS_EXTERNAL_ID", "example-id",
+                "AWS_ACCESS_KEY", "source", "AWS_SECRET_KEY", "source-secret");
+        S3ObjStorage source = new TestableS3ObjStorage(props, mockS3) {
+            @Override
+            protected StsClient buildStsClient(AwsCredentialsProvider provider, String region) {
+                Assertions.assertEquals("source", provider.resolveCredentials().accessKeyId());
+                return sts;
+            }
+        };
+        Credentials session = Credentials.builder().accessKeyId("session").secretAccessKey("session-secret")
+                .sessionToken("token").expiration(Instant.now().plusSeconds(7300)).build();
+        Mockito.when(sts.assumeRole(ArgumentMatchers.any(AssumeRoleRequest.class)))
+                .thenReturn(AssumeRoleResponse.builder().credentials(session).build())
+                .thenReturn(AssumeRoleResponse.builder().credentials(session.toBuilder()
+                        .expiration(Instant.now().plusSeconds(300)).build()).build())
+                .thenReturn(AssumeRoleResponse.builder().credentials(session.toBuilder()
+                        .sessionToken("").build()).build());
+        Assertions.assertEquals("token", source.getStsToken(7200).getSecurityToken());
+        ArgumentCaptor<AssumeRoleRequest> request = ArgumentCaptor.forClass(AssumeRoleRequest.class);
+        Mockito.verify(sts).assumeRole(request.capture());
+        Assertions.assertEquals("example-role", request.getValue().roleArn());
+        Assertions.assertEquals("example-id", request.getValue().externalId());
+        Assertions.assertTrue(request.getValue().durationSeconds() > 7200);
+        Assertions.assertTrue(Assertions.assertThrows(IOException.class, () -> source.getStsToken(7200))
+                .getMessage().contains("expires before"));
+        Assertions.assertTrue(Assertions.assertThrows(IOException.class, () -> source.getStsToken(7200))
+                .getMessage().contains("incomplete session"));
+        Mockito.verify(sts, Mockito.times(3)).close();
+    }
 
     @Test
     void getStsToken_throwsWhenRoleArnNotConfigured() {

@@ -17,11 +17,17 @@
 
 package org.apache.doris.planner;
 
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.storage.S3ResourceCompat;
+import org.apache.doris.filesystem.spi.ObjFileSystem;
+import org.apache.doris.filesystem.spi.StsCredentials;
+import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TExplainLevel;
@@ -32,11 +38,14 @@ import org.apache.doris.thrift.TResultFileSinkOptions;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Map;
 
 public class ResultFileSink extends DataSink {
     private PlanNodeId exchNodeId;
-    private TResultFileSinkOptions fileSinkOptions;
+    private final OutFileClause outFileClause;
+    private final TResultFileSinkOptions fileSinkOptions;
     private String brokerName;
     private StorageBackend.StorageType storageType;
     private DataPartition outputPartition;
@@ -46,6 +55,7 @@ public class ResultFileSink extends DataSink {
 
     private ResultFileSink(PlanNodeId exchNodeId, OutFileClause outFileClause) {
         this.exchNodeId = exchNodeId;
+        this.outFileClause = outFileClause;
         this.fileSinkOptions = outFileClause.toSinkOptions();
         this.brokerName = outFileClause.getBrokerDesc().getName();
         this.storageType = outFileClause.getBrokerDesc().getStorageType();
@@ -71,6 +81,47 @@ public class ResultFileSink extends DataSink {
             }
             headerType = outFileClause.getHeaderType();
         }
+    }
+
+    public OutFileClause getOutFileClause() {
+        return outFileClause;
+    }
+
+    public BrokerDesc prepareForExecution(int timeoutSeconds) throws UserException {
+        BrokerDesc source = outFileClause.getBrokerDesc();
+        if (!outFileClause.shouldAssumeResourceRole()) {
+            return source;
+        }
+        if (timeoutSeconds <= 0) {
+            throw new UserException("OUTFILE with an S3 role requires a positive query timeout");
+        }
+
+        // BE credential chains differ across versions and prefer static keys over roles.
+        // Bind one FE session for cleanup, data and the marker, without changing the planned source.
+        StsCredentials session;
+        try (ObjFileSystem fs = (ObjFileSystem) FileSystemFactory.getFileSystem(source)) {
+            session = fs.getObjStorage().getStsToken(timeoutSeconds);
+        } catch (IOException e) {
+            throw new UserException("Failed to assume S3 resource role for OUTFILE: " + e.getMessage(), e);
+        }
+        Map<String, String> properties = source.getBackendConfigProperties();
+        properties.remove(S3ResourceCompat.Env.ROLE_ARN);
+        properties.remove(S3ResourceCompat.Env.EXTERNAL_ID);
+        properties.remove(S3ResourceCompat.Env.CREDENTIALS_PROVIDER_TYPE);
+        properties.put(S3ResourceCompat.Env.ACCESS_KEY, session.getAccessKey());
+        properties.put(S3ResourceCompat.Env.SECRET_KEY, session.getSecretKey());
+        properties.put(S3ResourceCompat.Env.TOKEN, session.getSecurityToken());
+        properties.put(S3ResourceCompat.FS_PROVIDER_KEY, "S3");
+        BrokerDesc execution = new BrokerDesc(null, properties);
+        if (execution.getStorageType() != StorageBackend.StorageType.S3) {
+            throw new UserException("Failed to bind S3 session for OUTFILE");
+        }
+        fileSinkOptions.setBrokerProperties(execution.getBackendConfigProperties());
+        return execution;
+    }
+
+    public TResultFileSinkOptions getSuccessFileOptions() {
+        return fileSinkOptions.deepCopy();
     }
 
     public String getBrokerName() {

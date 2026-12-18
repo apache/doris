@@ -43,7 +43,7 @@ class OutFileClauseFileTest {
                         Collections.singletonMap("hadoop.username", "doris"));
                 AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                         () -> clause.analyze(Collections.singletonList(new SlotRef(type, true)),
-                                Collections.singletonList("payload"), true));
+                                Collections.singletonList("payload")));
                 Assertions.assertEquals("OUTFILE does not support FILE", error.getDetailMessage(), format);
             }
         }
@@ -55,8 +55,9 @@ class OutFileClauseFileTest {
                 Collections.singletonMap("hadoop.username", "doris"));
         StructType nested = new StructType(new ArrayList<>(Arrays.asList(
                 new StructField("unit:price", Type.INT), new StructField("item`code", Type.STRING))));
+        // Derive the ORC schema through the same analysis as the planner so nested names are quoted exactly once.
         clause.analyze(Arrays.asList(new SlotRef(Type.INT, true), new SlotRef(nested, true)),
-                Arrays.asList("id", "order, details`"), true);
+                Arrays.asList("id", "order, details`"));
         Assertions.assertEquals("struct<id:int,`order, details```:struct<`unit:price`:int,`item``code`:string>>",
                 clause.toSinkOptions().getOrcSchema());
     }
@@ -66,7 +67,7 @@ class OutFileClauseFileTest {
         OutFileClause clause = new OutFileClause("hdfs://nn/export/schema_", "orc",
                 Map.of("hadoop.username", "doris", "schema", "order:total,int"));
         clause.analyze(Collections.singletonList(new SlotRef(Type.INT, true)),
-                Collections.singletonList("amount"), true);
+                Collections.singletonList("amount"));
         Assertions.assertEquals("struct<`order:total`:int>", clause.toSinkOptions().getOrcSchema());
     }
 
@@ -75,13 +76,13 @@ class OutFileClauseFileTest {
         OutFileClause explicit = new OutFileClause("hdfs://nn/export/schema_", "orc",
                 Map.of("hadoop.username", "doris", "schema", "`order:total`,int;`item``code`,int"));
         explicit.analyze(Arrays.asList(new SlotRef(Type.INT, true), new SlotRef(Type.INT, true)),
-                Arrays.asList("amount", "code"), true);
+                Arrays.asList("amount", "code"));
         Assertions.assertEquals("struct<`order:total`:int,`item``code`:int>", explicit.toSinkOptions().getOrcSchema());
 
         OutFileClause generated = new OutFileClause("hdfs://nn/export/fields_", "orc",
                 Collections.singletonMap("hadoop.username", "doris"));
         generated.analyze(Collections.singletonList(new SlotRef(Type.INT, true)),
-                Collections.singletonList("`order:total`"), true);
+                Collections.singletonList("`order:total`"));
         Assertions.assertEquals("struct<```order:total```:int>", generated.toSinkOptions().getOrcSchema());
     }
 
@@ -92,7 +93,7 @@ class OutFileClauseFileTest {
                     Map.of("hadoop.username", "doris", "schema", name + ",int"));
             AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                     () -> clause.analyze(Collections.singletonList(new SlotRef(Type.INT, true)),
-                            Collections.singletonList("amount"), true), name);
+                            Collections.singletonList("amount")), name);
             Assertions.assertEquals("Invalid ORC schema field name", error.getDetailMessage(), name);
         }
     }
@@ -102,7 +103,7 @@ class OutFileClauseFileTest {
         OutFileClause clause = new OutFileClause("hdfs://nn/export/schema_", "orc",
                 Map.of("hadoop.username", "doris", "schema", "````,int;item`code,int"));
         clause.analyze(Arrays.asList(new SlotRef(Type.INT, true), new SlotRef(Type.INT, true)),
-                Arrays.asList("amount", "code"), true);
+                Arrays.asList("amount", "code"));
         Assertions.assertEquals("struct<````:int,`item``code`:int>", clause.toSinkOptions().getOrcSchema());
     }
 
@@ -112,7 +113,7 @@ class OutFileClauseFileTest {
                 Collections.singletonMap("hadoop.username", "doris"));
         clause.analyze(Arrays.asList(new SlotRef(Type.INT, true),
                         new SlotRef(new ArrayType(Type.STRING), true)),
-                Arrays.asList("id", "items"), true);
+                Arrays.asList("id", "items"));
         Assertions.assertEquals(2, clause.toSinkOptions().getParquetSchemasSize());
     }
 }
