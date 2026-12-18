@@ -26,6 +26,7 @@
 #include <ostream>
 #include <shared_mutex>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 #include "common/logging.h"
@@ -33,6 +34,7 @@
 #include "core/column/column.h"
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_const.h"
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
@@ -118,8 +120,16 @@ struct QuantileState::TDigestHolder {
 
 // Only visit the appended suffix. A struct preserves row positions, but after
 // an array of three elements the next row starts at element 3, not element 1.
-template <typename Visit>
-static void visit_quantile_states(IColumn& column, size_t first_row, const Visit& visit) {
+template <typename Column, typename Visit>
+static void visit_quantile_states(Column& column, size_t first_row, const Visit& visit) {
+    if constexpr (std::is_const_v<Column>) {
+        if (auto* const_col = check_and_get_column<ColumnConst>(column)) {
+            if (const_col->size() > first_row) {
+                visit_quantile_states(const_col->get_data_column(), 0, visit);
+            }
+            return;
+        }
+    }
     if (auto* states = check_and_get_column<ColumnQuantileState>(column)) {
         for (auto& row : std::span(states->get_data()).subspan(first_row)) {
             visit(row);
@@ -190,6 +200,52 @@ void QuantileState::own_batch_digests(MutableBlock& block, size_t first_row) {
             }
         });
     }
+}
+
+bool QuantileState::cache_digests_fit(const std::vector<std::unique_ptr<Block>>& blocks,
+                                      size_t budget, bool* has_digests) {
+    const TDigestHolder* first_holder = nullptr;
+    DorisMap<const TDigestHolder*, uint8_t> seen;
+    size_t remaining = budget;
+    bool fits = true;
+    for (const auto& block : blocks) {
+        for (const auto& col : block->get_columns_with_type_and_name()) {
+            if (!col.column) {
+                continue;
+            }
+            visit_quantile_states(*col.column, 0, [&](const QuantileState& row) {
+                if (!fits || row._type != TDIGEST) {
+                    return;
+                }
+                auto* holder = row._tdigest_ptr.get();
+                if (holder == first_holder || (!seen.empty() && seen.contains(holder))) {
+                    return;
+                }
+                size_t compact = 0;
+                {
+                    std::shared_lock lock(holder->mutex);
+                    compact = holder->digest.compact_bytes();
+                }
+                if (compact > remaining) {
+                    fits = false;
+                    return;
+                }
+                remaining -= compact;
+                if (first_holder == nullptr) {
+                    first_holder = holder;
+                } else {
+                    seen.emplace(holder, 1);
+                }
+            });
+            if (!fits) {
+                return false;
+            }
+        }
+    }
+    if (has_digests != nullptr) {
+        *has_digests = first_holder != nullptr;
+    }
+    return true;
 }
 
 bool QuantileState::own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget,

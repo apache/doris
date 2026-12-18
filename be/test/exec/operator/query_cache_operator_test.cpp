@@ -26,12 +26,15 @@
 #include "common/config.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/operator/cache_sink_operator.h"
 #include "exec/operator/cache_source_operator.h"
@@ -1195,6 +1198,79 @@ TEST_F(QueryCacheOperatorTest, test_failed_final_delta_merge_publishes_nothing) 
     doris::QueryCacheHandle stale_handle;
     EXPECT_TRUE(query_cache->lookup_any_version(cache_key, &stale_handle));
     EXPECT_EQ(stale_handle.get_cache_version(), 100);
+}
+
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, test_quantile_write_back_oom_preserves_query_output) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheOperatorTest, test_quantile_write_back_oom_preserves_query_output) {
+    sink = std::make_unique<CacheSinkOperatorX>();
+    source = std::make_unique<CacheSourceOperatorX>();
+    auto quantile_type = std::make_shared<DataTypeQuantileState>();
+    auto* row_desc = new MockRowDescriptor {{quantile_type}, &pool};
+    child_op->set_mock_row_desc(std::unique_ptr<MockRowDescriptor>(row_desc));
+    EXPECT_TRUE(source->set_child(child_op));
+
+    TQueryCacheParam cache_param;
+    cache_param.node_id = 0;
+    cache_param.digest = "quantile_oom_digest";
+    cache_param.output_slot_mapping[0] = 0;
+    cache_param.tablet_to_range.insert({42, "test"});
+    cache_param.force_refresh_query_cache = false;
+    cache_param.entry_max_bytes = 1024 * 1024;
+    cache_param.entry_max_rows = 1000;
+
+    std::string cache_key;
+    int64_t version = 0;
+    ASSERT_TRUE(QueryCache::build_cache_key(scan_ranges, cache_param, &cache_key, &version).ok());
+
+    source->_cache_param = cache_param;
+    source->_query_cache_runtime = std::make_shared<QueryCacheRuntime>(cache_param, query_cache);
+    source->_row_descriptor = *row_desc;
+    create_local_state();
+    ASSERT_TRUE(source_local_state->_need_insert_cache);
+
+    {
+        auto column = ColumnQuantileState::create();
+        auto& q = column->get_data().emplace_back();
+        for (int i = 0; i < 4096; ++i) {
+            q.add_value(i);
+        }
+        Block input;
+        input.insert({std::move(column), quantile_type, "q"});
+        ASSERT_TRUE(sink->sink(state.get(), &input, true).ok());
+    }
+
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+    const auto previous_limit = cache_tracker->limit();
+    Defer restore_limit {[&] { cache_tracker->set_limit(previous_limit); }};
+    // The entry fits entry_max_bytes and the LRU shard, but the cache-owned digest
+    // copy exceeds the memory limit during optional write-back.
+    cache_tracker->set_limit(baseline + 4096);
+
+    Block output;
+    bool eos = false;
+    Status st;
+    std::thread reader([&] {
+        ScopedInitThreadContext init_ctx;
+        st = source->get_block(state.get(), &output, &eos);
+    });
+    reader.join();
+
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_TRUE(eos);
+    ASSERT_EQ(output.rows(), 1);
+    const auto& out_col =
+            assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+    EXPECT_EQ(4095, out_col.get_element(0).get_value_by_percentile(1.0));
+    EXPECT_FALSE(source_local_state->_need_insert_cache);
+    EXPECT_TRUE(source_local_state->_local_cache_blocks.empty());
+
+    doris::QueryCacheHandle handle;
+    EXPECT_FALSE(query_cache->lookup(cache_key, version, &handle));
+    EXPECT_EQ(baseline, cache_tracker->consumption());
 }
 
 DORIS_TEST_CONFIG(QueryCacheOperatorTest, test_write_back_oom_preserves_query_output) {

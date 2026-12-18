@@ -82,6 +82,15 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
         std::cmp_greater(cache_size, max_entry_charge(key))) {
         return Status::OK();
     }
+    const auto budget = static_cast<size_t>(entry_max_bytes - cache_size);
+    bool has_digests = false;
+    bool fits = false;
+    // Reject over-budget single- or multi-digest entries before copying blocks or digests.
+    RETURN_IF_CATCH_EXCEPTION(fits = QuantileState::cache_digests_fit(res, budget, &has_digests));
+    if (!fits) {
+        return Status::OK();
+    }
+
     CacheResult cache_result;
     for (auto& block_data : res) {
         cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());
@@ -93,13 +102,13 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
     // Charge each retained digest once to the entry, including aliases across blocks.
     // Its buffers are already accounted by the cache allocator. Only the original
     // estimate belongs in the LRU's manual value tracking.
-    const auto budget = static_cast<size_t>(entry_max_bytes - cache_size);
     std::shared_ptr<std::atomic<size_t>> digest_bytes;
-    bool fits;
-    RETURN_IF_CATCH_EXCEPTION(
-            fits = QuantileState::own_cache_digests(cache_result, budget, digest_bytes));
-    if (!fits) {
-        return Status::OK();
+    if (has_digests) {
+        RETURN_IF_CATCH_EXCEPTION(
+                fits = QuantileState::own_cache_digests(cache_result, budget, digest_bytes));
+        if (!fits) {
+            return Status::OK();
+        }
     }
     const auto retained = digest_bytes ? digest_bytes->load(std::memory_order_relaxed) : 0;
     const auto charge = cache_size + static_cast<int64_t>(retained);

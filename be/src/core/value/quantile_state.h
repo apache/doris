@@ -60,6 +60,11 @@ public:
     // The destination block must own its columns, including nested columns.
     static void own_batch_digests(MutableBlock& block, size_t first_row);
 
+    // Check whether the compact byte total of all distinct native digests fits
+    // the remaining entry budget without copying any digest buffers.
+    static bool cache_digests_fit(const std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
+                                  bool* has_digests = nullptr);
+
     // Each distinct digest in an entry has one immutable snapshot. On failure to
     // fit the budget, discard the unpublished blocks. The counter follows readers
     // that keep a snapshot alive after eviction.
