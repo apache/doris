@@ -57,7 +57,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
 
@@ -264,29 +263,24 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
         HoodieTableMetaClient tableMetaClient = metaClientEntry.get(key.getNameMapping().getCtlId())
                 .get(HudiMetaClientCacheKey.of(key.getNameMapping()));
         CatalogIf<?> catalog = getCatalog(key.getNameMapping().getCtlId());
-        String setting = catalog == null ? null : catalog.getProperties().get(INCREMENTAL_SYNC);
-        return new HudiFsViewCacheValue(createFileSystemView(tableMetaClient, setting));
+        boolean incrementalSync = catalog != null
+                && Boolean.parseBoolean(catalog.getProperties().get(INCREMENTAL_SYNC));
+        return new HudiFsViewCacheValue(createFileSystemView(tableMetaClient, incrementalSync));
     }
 
     @VisibleForTesting
-    static HoodieTableFileSystemView createFileSystemView(HoodieTableMetaClient tableMetaClient, String setting) {
+    static HoodieTableFileSystemView createFileSystemView(HoodieTableMetaClient tableMetaClient,
+            boolean incrementalSync) {
         HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder().build();
         HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(tableMetaClient.getStorageConf());
-        // Only forward this option. Other view properties could change the storage type or reader lifetime.
-        Properties options = new Properties();
-        if (setting != null) {
-            options.setProperty(INCREMENTAL_SYNC, setting);
-        }
-        FileSystemViewStorageConfig viewConfig = FileSystemViewStorageConfig.newBuilder()
-                .fromProperties(options)
-                .withStorageType(FileSystemViewStorageType.MEMORY)
-                .build();
-        if (!viewConfig.isIncrementalTimelineSyncEnabled()) {
+        if (!incrementalSync) {
             return FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig);
         }
-        // The shortcut above always disables incremental sync in Hudi 1.0.2.
-        // Preserve the original metadata reader policy. Only the view escapes this factory,
-        // and the existing cache lease owns its lifetime.
+        // Hudi 1.0.2's shortcut above always disables incremental sync.
+        FileSystemViewStorageConfig viewConfig = FileSystemViewStorageConfig.newBuilder()
+                .withIncrementalTimelineSync(incrementalSync)
+                .withStorageType(FileSystemViewStorageType.MEMORY)
+                .build();
         FileSystemViewManager manager = FileSystemViewManager.createViewManager(ctx, metadataConfig,
                 viewConfig, HoodieCommonConfig.newBuilder().build(),
                 client -> HoodieTableMetadata.create(ctx, client.getStorage(), metadataConfig,

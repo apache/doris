@@ -161,7 +161,7 @@ public class HudiIncrementalFsViewTest {
         HoodieStorage storage = Mockito.spy(client.getStorage());
         HoodieTableMetaClient reader = Mockito.spy(client);
         Mockito.doReturn(storage).when(reader).getStorage();
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(reader, "true")) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(reader, true)) {
             view.sync();
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             view.sync();
@@ -185,7 +185,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testClusteringReplacesFileGroup() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, true)) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             String id = UUID.randomUUID() + "-0";
             String replacement = id + "_0-0-0_" + SECOND + ".parquet";
@@ -213,7 +213,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testTimelineGapRebuildsLoadedPartition() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, true)) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             // Simulate an archive/clean cycle that leaves no overlap with the cached timeline.
             HoodieInstant first = client.getActiveTimeline().lastInstant().get();
@@ -233,7 +233,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testRollbackRemovesNewFile() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, true)) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             String id = UUID.randomUUID() + "-0";
             String added = id + "_0-0-0_" + SECOND + ".parquet";
@@ -268,7 +268,7 @@ public class HudiIncrementalFsViewTest {
     @Test
     public void testDeltaLogAndCompaction() throws Exception {
         init(HoodieTableType.MERGE_ON_READ);
-        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, "true")) {
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(client, true)) {
             Assert.assertEquals(ImmutableSet.of(baseFile), files(view, FIRST));
             String log = "." + fileId + "_" + SECOND + ".log.1_0-0-0";
             HoodieCommitMetadata delta = new HoodieCommitMetadata();
