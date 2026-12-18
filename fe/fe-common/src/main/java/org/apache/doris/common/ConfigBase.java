@@ -304,7 +304,7 @@ public class ConfigBase {
     // there is some config in fe.conf like:
     // config_key={CONFIG_VALUE}
     // the "CONFIG_VALUE" should be replaced be env variable CONFIG_VALUE
-    private void replacedByEnv(Properties props) throws Exception {
+    private static void replacedByEnv(Properties props) throws Exception {
         // pattern to match string like "{CONFIG_VALUE}"
         Pattern pattern = Pattern.compile("\\$\\{([^}]*)\\}");
         for (String key : props.stringPropertyNames()) {
@@ -600,5 +600,30 @@ public class ConfigBase {
             }
         }
         return num;
+    }
+
+    // Reads a single string config from fe.conf overlaid by fe_custom.conf without mutating
+    // unrelated runtime configs.
+    public static synchronized String readEffectiveConfigValue(String key) throws Exception {
+        if (Strings.isNullOrEmpty(confFile)) {
+            throw new IOException("FE config file path is not initialized");
+        }
+        Properties merged = new Properties();
+        try (FileReader fr = new FileReader(confFile)) {
+            merged.load(fr);
+        }
+        if (!Strings.isNullOrEmpty(customConfFile) && new File(customConfFile).exists()) {
+            try (FileReader fr = new FileReader(customConfFile)) {
+                merged.load(fr);
+            }
+        }
+        String raw = merged.getProperty(key);
+        if (raw == null) {
+            return "";
+        }
+        Properties single = new Properties();
+        single.setProperty(key, raw);
+        replacedByEnv(single);
+        return single.getProperty(key).trim();
     }
 }
