@@ -17,6 +17,7 @@
 
 package org.apache.doris.persist;
 
+import org.apache.doris.catalog.TokenManager.TokenEntry;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -35,6 +36,11 @@ public class HbPackage implements Writable {
     @SerializedName("hbr")
     private List<HeartbeatResponse> hbResults = Lists.newArrayList();
 
+    @SerializedName("tokens")
+    private List<TokenEntry> tokens;
+    @SerializedName("activeSigningTokenId")
+    private String activeSigningTokenId;
+
     public HbPackage() {
 
     }
@@ -45,6 +51,19 @@ public class HbPackage implements Writable {
 
     public List<HeartbeatResponse> getHbResults() {
         return hbResults;
+    }
+
+    public void setTokens(List<TokenEntry> tokens, String activeSigningTokenId) {
+        this.tokens = List.copyOf(tokens);
+        this.activeSigningTokenId = activeSigningTokenId;
+    }
+
+    public List<TokenEntry> getTokens() {
+        return tokens;
+    }
+
+    public String getActiveSigningTokenId() {
+        return activeSigningTokenId;
     }
 
     public static HbPackage read(DataInput in) throws IOException {

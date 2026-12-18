@@ -870,7 +870,7 @@ public class EditLog {
                 }
                 case OperationType.OP_HEARTBEAT: {
                     final HbPackage hbPackage = (HbPackage) journal.getData();
-                    Env.getCurrentHeartbeatMgr().replayHearbeat(hbPackage);
+                    Env.getCurrentHeartbeatMgr().replayHearbeat(hbPackage, env);
                     break;
                 }
                 case OperationType.OP_ADD_FUNCTION: {
