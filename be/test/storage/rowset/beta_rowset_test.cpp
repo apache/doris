@@ -38,6 +38,7 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <roaring/roaring.hh>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -46,6 +47,7 @@
 
 #include "common/config.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column.h"
 #include "core/data_type/data_type.h"
@@ -73,10 +75,13 @@
 #include "storage/rowset/rowset_reader.h"
 #include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
+#include "storage/segment/lazy_init_segment_iterator.h"
 #include "storage/segment/segment.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
+#include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/test_config.h"
@@ -926,6 +931,71 @@ TEST_F(BetaRowsetTest, WholeKeyMergeKeepsOneRowPerKey) {
 
     auto context = unique_merge_context(*tablet_schema, nullptr);
     EXPECT_EQ(read_keys(rowset.get(), context), expected_keys);
+}
+
+DORIS_TEST_CONFIG(BetaRowsetTest, FirstKeyPruningSkipsDeleteBitmapLookups) {
+    config::segments_key_bounds_truncation_threshold = -1;
+    config::random_segments_key_bounds_truncation = false;
+}
+
+TEST_F(BetaRowsetTest, FirstKeyPruningSkipsDeleteBitmapLookups) {
+    auto schema = std::make_shared<TabletSchema>();
+    create_unique_tablet_schema(schema);
+    auto meta = std::make_shared<RowsetMeta>();
+    init_rs_meta(meta, 2, 2);
+    meta->set_rowset_id(UniqueRowsetIdGenerator(UniqueId::gen_uid()).next_id());
+    meta->set_tablet_schema(schema);
+    meta->set_segment_ids({10, 20, 30, 40});
+    std::vector<KeyBoundsPB> bounds;
+    for (int32_t k : {1, 2, 3, 4}) {
+        RowCursor key;
+        ASSERT_TRUE(key.init_scan_key(schema, {Field::create_field<TYPE_INT>(k)}).ok());
+        auto& bound = bounds.emplace_back();
+        key.encode_key<true>(bound.mutable_min_key(), 1);
+        bound.set_max_key(bound.min_key());
+    }
+    meta->set_segments_key_bounds(bounds, false);
+    auto rowset = std::make_shared<BetaRowset>(schema, meta, "");
+    RowsetReaderSharedPtr reader;
+    ASSERT_TRUE(rowset->create_reader(&reader).ok());
+
+    // The split excludes 10, k1 >= 3 prunes 20, and only 30 has a delete visible at version 7.
+    RowSetSplits split(reader);
+    split.segment_offsets = {1, 4};
+    std::vector<std::optional<RowCursor>> lower(1), upper(1);
+    ASSERT_TRUE(lower[0].emplace().init_scan_key(schema, {Field::create_field<TYPE_INT>(3)}).ok());
+    const std::vector<bool> inclusive {true};
+    auto context = unique_merge_context(*schema, nullptr);
+    context.lower_bound_keys = &lower;
+    context.upper_bound_keys = &upper;
+    context.is_lower_keys_included = &inclusive;
+    context.is_upper_keys_included = &inclusive;
+    context.enable_unique_key_merge_on_write = true;
+    context.version = {0, 7};
+    context.delete_bitmap = std::make_shared<DeleteBitmap>(meta->tablet_id());
+    context.delete_bitmap->add({meta->rowset_id(), 30, 7}, 1);
+    context.delete_bitmap->add({meta->rowset_id(), 30, 8}, 2);
+    ASSERT_TRUE(reader->init(&context, split).ok());
+    {
+        std::vector<RowwiseIteratorUPtr> iterators;
+        ASSERT_TRUE(reader->get_segment_iterators(&context, &iterators).ok());
+        ASSERT_EQ(iterators.size(), 2);
+        const auto& first = assert_cast<segment_v2::LazyInitSegmentIterator&>(*iterators[0]);
+        const auto& second = assert_cast<segment_v2::LazyInitSegmentIterator&>(*iterators[1]);
+        ASSERT_TRUE(first._read_options.delete_bitmap.contains(30));
+        EXPECT_EQ(*first._read_options.delete_bitmap.at(30), roaring::Roaring {1});
+        EXPECT_TRUE(second._read_options.delete_bitmap.empty());
+    }
+
+    // Once the iterators release their handles, the LRU snapshot includes even empty bitmaps.
+    const auto cache = context.delete_bitmap->agg_cache_snapshot();
+    std::vector<int64_t> cached_ids;
+    for (auto segment : rowset->segments()) {
+        if (cache.get(segment.delete_bitmap_key(7)) != nullptr) {
+            cached_ids.push_back(segment.id());
+        }
+    }
+    EXPECT_EQ(cached_ids, (std::vector<int64_t> {30, 40}));
 }
 
 DORIS_TEST_CONFIG(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {

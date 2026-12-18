@@ -318,26 +318,6 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
         }
     }
 
-    // Take a delete-bitmap for each segment, the bitmap contains all deletes
-    // until the max read version, which is read_context->version.second
-    if (_read_context->delete_bitmap != nullptr) {
-        {
-            SCOPED_RAW_TIMER(&_stats->delete_bitmap_get_agg_ns);
-            RowsetId rowset_id = rowset()->rowset_id();
-            for (auto seg : rowset()->segments()) {
-                uint32_t seg_id = cast_set<uint32_t>(seg.id());
-                auto d = _read_context->delete_bitmap->get_agg(
-                        {rowset_id, seg_id, _read_context->version.second});
-                if (d->isEmpty()) {
-                    continue; // Empty delete bitmap for the segment
-                }
-                VLOG_TRACE << "Get the delete bitmap for rowset: " << rowset_id.to_string()
-                           << ", segment id:" << seg_id << ", size:" << d->cardinality();
-                _read_options.delete_bitmap.emplace(seg_id, std::move(d));
-            }
-        }
-    }
-
     if (_should_push_down_value_predicates()) {
         // sequence mapping currently only support merge on read, so can not push down value predicates
         if (_read_context->value_predicates != nullptr &&
@@ -451,6 +431,18 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
             continue;
         }
         const auto seg = segment.ref();
+        if (_read_context->delete_bitmap != nullptr) {
+            SCOPED_RAW_TIMER(&_stats->delete_bitmap_get_agg_ns);
+            auto bitmap = _read_context->delete_bitmap->get_agg(
+                    segment.delete_bitmap_key(_read_context->version.second));
+            if (!bitmap->isEmpty()) {
+                VLOG_TRACE << "Get the delete bitmap for rowset: "
+                           << _rowset->rowset_id().to_string() << ", segment id:" << seg.id
+                           << ", size:" << bitmap->cardinality();
+                _read_options.delete_bitmap.emplace(cast_set<uint32_t>(seg.id), std::move(bitmap));
+            }
+        }
+
         SCOPED_RAW_TIMER(&_stats->rowset_reader_create_iterators_timer_ns);
         std::unique_ptr<RowwiseIterator> iter;
 
@@ -474,6 +466,8 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
                                                              read_schema, local_options);
         }
 
+        // The lazy iterator copied its options. Do not copy this bitmap into later iterators.
+        _read_options.delete_bitmap.clear();
         if (iter->empty()) {
             continue;
         }

@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_first_sort_key_pruning") {
+suite("test_first_sort_key_pruning", "nonConcurrent") {
     sql "DROP TABLE IF EXISTS test_first_sort_key_pruning"
     sql """
         CREATE TABLE test_first_sort_key_pruning (
@@ -27,9 +27,13 @@ suite("test_first_sort_key_pruning") {
         PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",
                     "light_schema_change" = "true")
     """
-    sql "INSERT INTO test_first_sort_key_pruning VALUES (NULL, 7, 90, 1, 1), (-2, 1, 90, 1, 2), (-2, 8, 90, 1, 3)"
-    sql "INSERT INTO test_first_sort_key_pruning VALUES (5, 2, 80, 1, 4), (5, 8, 80, 1, 5)"
-    sql "INSERT INTO test_first_sort_key_pruning VALUES (10, 2, 99, 1, 6)"
+    // The profile check needs all five bytes of each non-NULL INT (marker plus value).
+    setBeConfigTemporary([segments_key_bounds_truncation_threshold: -1,
+                          random_segments_key_bounds_truncation: false]) {
+        sql "INSERT INTO test_first_sort_key_pruning VALUES (NULL, 7, 90, 1, 1), (-2, 1, 90, 1, 2), (-2, 8, 90, 1, 3)"
+        sql "INSERT INTO test_first_sort_key_pruning VALUES (5, 2, 80, 1, 4), (5, 8, 80, 1, 5)"
+        sql "INSERT INTO test_first_sort_key_pruning VALUES (10, 2, 99, 1, 6)"
+    }
 
     order_qt_first_key "SELECT k1,k2,v FROM test_first_sort_key_pruning WHERE k1 IN (-2, 10) ORDER BY k1,k2,v"
     order_qt_first_null "SELECT k1,k2,v FROM test_first_sort_key_pruning WHERE k1 IS NULL ORDER BY k1,k2,v"
