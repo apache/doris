@@ -875,11 +875,10 @@ Status Segment::_create_column_meta(const SegmentFooterPB& footer) {
     _column_meta_accessor = std::make_unique<ColumnMetaAccessor>();
     RETURN_IF_ERROR(_column_meta_accessor->init(footer, _file_reader));
 
-    // Bill the resident external-meta offset table (one shared copy per segment) into the
-    // segment cache weight. Previously it was held by the accessor and re-copied by every
-    // variant root reader, none of it counted in _meta_mem_usage / cache_charge() / the
-    // global estimate. This runs lazily after SegmentCache insertion, so push the updated
-    // charge through the callback, mirroring load_index().
+    // Lazy metadata initialization builds one shared offset table per V3 segment so point reads
+    // can look up offsets directly. Count the table's allocated bytes in the segment metadata
+    // estimate and cache charge. Publish the new charge through the callback when present,
+    // as load_index() does.
     const auto& ext_ptrs = _column_meta_accessor->external_meta_pointers();
     if (ext_ptrs != nullptr) {
         const size_t ext_bytes = ext_ptrs->bytes_used();
