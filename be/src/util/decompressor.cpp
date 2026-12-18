@@ -19,8 +19,11 @@
 
 #include <strings.h>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <ostream>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/logging.h"
@@ -547,19 +550,29 @@ Status Lz4BlockDecompressor::decompress(uint8_t* input, uint32_t input_len,
                 continue;
             }
 
+            constexpr auto lz4_size_limit = static_cast<uint32_t>(std::numeric_limits<int>::max());
+            if (compressed_small_block_len > lz4_size_limit) {
+                return Status::Corruption("LZ4 sub-block input length {} exceeds the decoder limit",
+                                          compressed_small_block_len);
+            }
             if (compressed_small_block_len > input_len) {
                 // Need more input buffer
                 *more_input_bytes = compressed_small_block_len - input_len;
                 break;
             }
 
-            // Decompress this block.
-            auto decompressed_small_block_len = LZ4_decompress_safe(
+            // The outer block fits and each preceding sub-block was checked before advancing.
+            // Pass the actual writable space so LZ4 can use its fast path when there is slack.
+            const auto writable =
+                    static_cast<uint32_t>(remaining_output_len - decompressed_large_block_len);
+            const auto dst_capacity = std::min(writable, lz4_size_limit);
+            const int decompressed_small_block_len = LZ4_decompress_safe(
                     reinterpret_cast<const char*>(input_ptr), reinterpret_cast<char*>(output_ptr),
-                    compressed_small_block_len, remaining_output_len);
-            if (decompressed_small_block_len < 0) {
-                return Status::InvalidArgument("Failed to do Lz4Block decompress, error = {}",
-                                               LZ4F_getErrorName(decompressed_small_block_len));
+                    static_cast<int>(compressed_small_block_len), static_cast<int>(dst_capacity));
+            if (decompressed_small_block_len < 0 ||
+                std::cmp_greater(decompressed_small_block_len,
+                                 remaining_decompressed_large_block_len)) {
+                return Status::Corruption("Invalid LZ4 sub-block or output exceeds block length");
             }
             input_ptr += compressed_small_block_len;
             input_len -= compressed_small_block_len;
@@ -676,6 +689,13 @@ Status SnappyBlockDecompressor::decompress(uint8_t* input, uint32_t input_len,
                                                compressed_small_block_len,
                                                &decompressed_small_block_len)) {
                 return Status::InternalError("Failed to do snappy decompress.");
+            }
+            // RawUncompress has no capacity parameter. The remaining outer block length
+            // is a tighter bound than the available output space at output_ptr.
+            if (decompressed_small_block_len > remaining_decompressed_large_block_len) {
+                return Status::Corruption(
+                        "Snappy sub-block output length {} exceeds remaining block length {}",
+                        decompressed_small_block_len, remaining_decompressed_large_block_len);
             }
             if (!snappy::RawUncompress(reinterpret_cast<const char*>(input_ptr),
                                        compressed_small_block_len,
