@@ -1202,6 +1202,56 @@ TEST(DenseNullMapTest, FormatContract) {
 
 namespace {
 
+// Sparse selections consisting entirely of NULLs still gather the dense placeholders.
+// Account only for decoder scratch: warm the page and reserve the output before tracking.
+void check_null_gather_scratch(const ColumnFile& col, const ColumnNullable& source,
+                               bool only_offsets, bool fallback = false) {
+    OlapReaderStatistics stats;
+    ColumnIteratorOptions opts;
+    opts.file_reader = col.file.get();
+    opts.stats = &stats;
+    opts.only_read_offsets = only_offsets;
+    FileColumnIterator it(col.reader);
+    ASSERT_TRUE(it.init(opts).ok());
+    ASSERT_TRUE(it.seek_to_ordinal(0).ok());
+    auto* page = it.get_current_page();
+    size_t bytes_per_row = sizeof(int64_t);
+    if (col.meta.value_encoding() == DICT_ENCODING) {
+        ASSERT_TRUE(page->is_dict_encoding);
+        bytes_per_row = sizeof(int32_t);
+        if (fallback) {
+            while (page->is_dict_encoding) {
+                const auto next = page->first_ordinal + page->num_rows;
+                ASSERT_LT(next, source.size());
+                ASSERT_TRUE(it.seek_to_ordinal(next).ok());
+                page = it.get_current_page();
+            }
+            bytes_per_row = only_offsets ? sizeof(uint32_t) : sizeof(StringRef);
+        }
+    }
+    ASSERT_TRUE(page->dense_nulls);
+    std::vector<rowid_t> ids;
+    for (rowid_t id = page->first_ordinal; page->contains(id); ++id) {
+        if (source.get_null_map_data()[id]) {
+            ids.push_back(id);
+        }
+    }
+    ASSERT_FALSE(ids.empty());
+    auto dst = source.clone_empty();
+    dst->reserve(ids.size());
+    auto tracker = std::make_shared<MemTracker>("dense-gather-scratch");
+    SCOPED_CONSUME_MEM_TRACKER(tracker);
+    ASSERT_TRUE(it.read_by_rowids(ids.data(), ids.size(), dst).ok());
+    const auto bytes = static_cast<int64_t>(ids.size() * bytes_per_row);
+    if (bytes <= 1024) {
+        EXPECT_EQ(tracker->peak_consumption(), 0);
+    } else {
+        EXPECT_GE(tracker->consumption(), bytes);
+    }
+    page->data_decoder.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
 // Generic round-trip verifier comparing ADAPTIVE_DENSE_NULLS(<value_encoding>) against
 // legacy <value_encoding> across sequential scan, seek, sparse read_by_rowids,
 // NULL_MAP_ONLY, PageCache on/off, raw_data_bytes, and optional ZoneMap equality.
@@ -1299,6 +1349,18 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
         EXPECT_GT(dense_pages, 0);
     }
     EXPECT_EQ(dense.raw_bytes, legacy.raw_bytes);
+
+    if (type == FieldType::OLAP_FIELD_TYPE_BIGINT && value_encoding == PLAIN_ENCODING) {
+        ASSERT_NO_FATAL_FAILURE(check_null_gather_scratch(dense, source, false));
+    } else if (type == FieldType::OLAP_FIELD_TYPE_VARCHAR && value_encoding == DICT_ENCODING) {
+        for (bool only_offsets : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(check_null_gather_scratch(dense, source, only_offsets));
+            if (dict_bytes == 512) {
+                ASSERT_NO_FATAL_FAILURE(
+                        check_null_gather_scratch(dense, source, only_offsets, true));
+            }
+        }
+    }
 
     if (need_zone_map) {
         ASSERT_NE(legacy.reader->_segment_zone_map, nullptr);
@@ -1498,8 +1560,9 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
                 nulls->insert_value(flags[i]);
             }
             auto src = ColumnNullable::create(std::move(vals), std::move(nulls));
+            const size_t page_rows = ft == FieldType::OLAP_FIELD_TYPE_BIGINT ? 512 : 128;
             ASSERT_NO_FATAL_FAILURE(verify_generic_column(ft, sizeof(CppT), 0, 0, enc, fmt, *src,
-                                                          128 * sizeof(CppT), 65536, need_zm,
+                                                          page_rows * sizeof(CppT), 65536, need_zm,
                                                           true));
         };
         test_int.template operator()<ColumnInt8, int8_t>(
@@ -1513,6 +1576,9 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
                 TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
         test_int.template operator()<ColumnInt16, int16_t>(
                 FieldType::OLAP_FIELD_TYPE_SMALLINT, PLAIN_ENCODING,
+                TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+        test_int.template operator()<ColumnInt64, int64_t>(
+                FieldType::OLAP_FIELD_TYPE_BIGINT, PLAIN_ENCODING,
                 TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
         test_int.template operator()<ColumnInt128, int128_t>(
                 FieldType::OLAP_FIELD_TYPE_LARGEINT, BIT_SHUFFLE,
@@ -1790,11 +1856,15 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
         for (auto fmt : {TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2,
                          TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3}) {
             SCOPED_TRACE(fmt::format("VARCHAR DICT overflow fmt={}", int(fmt)));
-            // dict_page_size = 512 forces dictionary overflow into plain fallback pages!
-            ASSERT_NO_FATAL_FAILURE(verify_generic_column(
-                    FieldType::OLAP_FIELD_TYPE_VARCHAR, 64, 0, 0, DICT_ENCODING, fmt, *src, 512,
-                    512, true, true, /*test_only_read_offsets=*/true,
-                    /*test_dict_column_dst=*/true));
+            // Force overflow with both short and large plain gathers. A large dictionary
+            // keeps all rows on a single page for the tracked codeword/length paths.
+            for (auto [page_bytes, dict_bytes] :
+                 {std::pair {512, 512}, std::pair {8192, 512}, std::pair {8192, 65536}}) {
+                ASSERT_NO_FATAL_FAILURE(verify_generic_column(
+                        FieldType::OLAP_FIELD_TYPE_VARCHAR, 64, 0, 0, DICT_ENCODING, fmt, *src,
+                        page_bytes, dict_bytes, true, true, /*test_only_read_offsets=*/true,
+                        /*test_dict_column_dst=*/true));
+            }
         }
     }
 
@@ -1874,7 +1944,7 @@ TEST(DenseNullMapTest, VarcharDictionarySharesEmptyCodeAcrossBatches) {
 TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
     // RlePageBuilder<BOOL>::is_page_full() checks only compressed byte length, so an all-false
     // or alternating BOOL column would otherwise cram millions of rows into one dense page.
-    // Verify kMaxDensePageRows (65536) caps dense pages on both mixed append() and recovery.
+    // Verify kMaxDensePageRows (65536) caps dense pages for mixed append() and append_nulls().
     constexpr size_t kTotal = kMaxDensePageRows + 4464;
     auto vals = ColumnUInt8::create();
     auto nulls = ColumnUInt8::create();
@@ -2174,7 +2244,10 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
     // and all-valid batches split across >100 dense pages in a single append().
     constexpr int32_t kCharLen = 255;
     constexpr size_t kRows = 4096;
-    for (bool alternating_nulls : {true, false}) {
+    for (auto [encoding, alternating_nulls] :
+         {std::pair {PLAIN_ENCODING, true}, std::pair {PLAIN_ENCODING, false},
+          std::pair {PLAIN_ENCODING_V3, true}, std::pair {PLAIN_ENCODING_V3, false}}) {
+        SCOPED_TRACE(EncodingTypePB_Name(encoding));
         auto src = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
         auto& strings = assert_cast<ColumnString&>(src->get_nested_column());
         auto& flags = src->get_null_map_data();
@@ -2200,7 +2273,7 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
         col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_CHAR));
         col.meta.set_length(kCharLen);
         col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-        col.meta.set_value_encoding(PLAIN_ENCODING);
+        col.meta.set_value_encoding(encoding);
         col.meta.set_compression(LZ4F);
         col.meta.set_is_nullable(true);
 
@@ -2262,11 +2335,7 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
         for (size_t i = 0; i < kRows; ++i) {
             ASSERT_EQ(out_nullable.get_null_map_data()[i], flags[i]) << i;
             if (!flags[i]) {
-                auto actual = out_strings.get_data_at(i).to_string_view();
-                while (!actual.empty() && actual.back() == '\0') {
-                    actual.remove_suffix(1);
-                }
-                ASSERT_EQ(actual, expected[i]) << i;
+                ASSERT_EQ(out_strings.get_data_at(i).to_string_view(), expected[i]) << i;
             }
         }
     }

@@ -333,7 +333,14 @@ be/output/lib/meta_tool \
 
 `--rows` applies to each selected top-level column. Doris segments are columnar, so dumping all
 rows from a 43-column segment prints approximately 43 values per logical row, not 1 output line per
-row.
+row. For ARRAY and MAP columns, the tool uses offsets to select all elements belonging to those
+rows. Keys and values use the same element range. Their printed indices are element ordinals,
+not parent row numbers.
+
+Use `--rows=0 --scan_segment_pages=true` to inspect physical streams without formatting values.
+For instance, a scalar AGG_STATE has an ordinal index on the state itself; its argument types do
+not describe additional stored columns. The scan includes dictionaries of empty element streams
+and the root pages of VARIANT columns with embedded children.
 
 If `--rows` exceeds the number of rows remaining after `--row_start`, the range is clamped at the
 segment row count. `--row_start` greater than the segment row count and `--batch_rows=0` are invalid.

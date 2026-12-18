@@ -22,10 +22,10 @@
 #include <stdint.h>
 
 #include <memory>
-#include <vector>
 
 #include "common/status.h"
 #include "core/arena.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/string_ref.h"
 #include "storage/olap_common.h"
@@ -157,7 +157,7 @@ private:
     StringRef* _dict_word_info = nullptr;
     uint32_t _num_dict_items = 0;
 
-    std::vector<int32_t> _buffer;
+    DorisVector<int32_t> _buffer;
 };
 
 } // namespace segment_v2

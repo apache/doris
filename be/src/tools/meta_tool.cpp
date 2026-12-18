@@ -22,18 +22,21 @@
 
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
@@ -53,7 +56,9 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "storage/data_dir.h"
+#include "storage/index/ordinal_page_index.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/segment/column_meta_accessor.h"
@@ -69,6 +74,7 @@
 #include "storage/tablet/tablet_schema_cache.h"
 #include "storage/types.h"
 #include "util/coding.h"
+#include "util/mem_info.h"
 #include "util/unaligned.h"
 
 using doris::DataDir;
@@ -101,7 +107,7 @@ DEFINE_int32(num_short_key_columns, 0, "number of short key columns");
 DEFINE_bool(has_sequence_col, false, "whether has sequence column");
 DEFINE_bool(enable_unique_key_merge_on_write, false, "whether enable unique key merge on write");
 DEFINE_bool(scan_segment_pages, false,
-            "scan every data page referenced by the ordinal index and report checksum ranges");
+            "scan ordinal-indexed data pages and dictionary pages and report checksum ranges");
 DEFINE_int64(rows, 10,
              "maximum logical rows to read per column for show_segment_data; -1 means all rows");
 DEFINE_uint64(row_start, 0, "first logical row ordinal to read for show_segment_data");
@@ -1066,17 +1072,24 @@ Status scan_page_crc_range() {
 
 // Keep the forensic scan linear so every counter and printed example follows page order.
 // NOLINTNEXTLINE(readability-function-size)
-Status print_column_page_checksums(const std::shared_ptr<ColumnReader>& column_reader,
-                                   const doris::segment_v2::ColumnMetaPB& column_meta,
-                                   const FileReaderSPtr& file_reader, int indent_level) {
+Status print_column_page_checksums(const ColumnMetaPB& column_meta, const OrdinalIndexPB* index,
+                                   const FileReaderSPtr& file_reader, uint64_t num_rows,
+                                   int indent_level) {
     std::string indent(indent_level * 2, ' ');
-    doris::OlapReaderStatistics stats;
-    OrdinalIndexReader* ordinal_index = nullptr;
-    Status status = column_reader->get_ordinal_index_reader(ordinal_index, &stats);
-    if (!status.ok()) {
-        status.prepend("failed to load ordinal index for column " +
-                       std::to_string(column_meta.column_id()) + ": ");
-        return status;
+    // Physical pages are independent of logical iteration. An empty element stream
+    // can own a dictionary without an ordinal index, and a VARIANT root can own both.
+    std::optional<OrdinalIndexReader> ordinal_index;
+    int num_pages = 0;
+    if (index != nullptr) {
+        doris::OlapReaderStatistics stats;
+        ordinal_index.emplace(file_reader, num_rows, *index);
+        Status status = ordinal_index->load(false, false, &stats);
+        if (!status.ok()) {
+            status.prepend("failed to load ordinal index for column " +
+                           std::to_string(column_meta.column_id()) + ": ");
+            return status;
+        }
+        num_pages = ordinal_index->num_data_pages();
     }
 
     constexpr uint64_t s3_part_size = 5 * 1024 * 1024;
@@ -1087,14 +1100,15 @@ Status print_column_page_checksums(const std::shared_ptr<ColumnReader>& column_r
     int multipart_crossing_pages = 0;
     bool dict_bad = false;
     bool dict_unreadable = false;
-    uint64_t span_begin = file_reader->size();
+    uint64_t span_begin = num_pages == 0 ? 0 : file_reader->size();
     uint64_t span_end = 0;
     uint64_t previous_end = 0;
     bool have_previous = false;
     int bad_examples = 0;
 
     std::cout << indent << "Page checksum scan:" << std::endl;
-    for (auto iter = ordinal_index->begin(); iter.valid(); iter.next()) {
+    for (int i = 0; i < num_pages; ++i) {
+        OrdinalPageIndexIterator iter(&*ordinal_index, i);
         const PagePointer& pp = iter.page();
         span_begin = std::min(span_begin, pp.offset);
         span_end = std::max(span_end, pp.offset + pp.size);
@@ -1151,10 +1165,9 @@ Status print_column_page_checksums(const std::shared_ptr<ColumnReader>& column_r
         }
     }
 
-    std::cout << indent << "  summary pages=" << ordinal_index->num_data_pages()
-              << " valid=" << valid_pages << " bad=" << bad_pages
-              << " unreadable=" << unreadable_pages << " span=[" << span_begin << "," << span_end
-              << ") noncontiguous=" << noncontiguous_pages
+    std::cout << indent << "  summary pages=" << num_pages << " valid=" << valid_pages
+              << " bad=" << bad_pages << " unreadable=" << unreadable_pages << " span=["
+              << span_begin << "," << span_end << ") noncontiguous=" << noncontiguous_pages
               << " crosses_s3_part=" << multipart_crossing_pages << std::endl;
 
     if (bad_pages > 0 || unreadable_pages > 0 || dict_bad || dict_unreadable) {
@@ -1243,11 +1256,6 @@ Status print_column_data_values(const doris::segment_v2::ColumnMetaPB& column_me
         status.prepend("failed to initialize iterator for column " +
                        std::to_string(column_meta.column_id()) + ": ");
         return status;
-    }
-
-    if (FLAGS_scan_segment_pages && !column_reader->is_empty()) {
-        RETURN_IF_ERROR(
-                print_column_page_checksums(column_reader, column_meta, file_reader, indent_level));
     }
 
     if (rows_to_read == 0) {
@@ -1344,12 +1352,66 @@ Status print_column_data_values(const doris::segment_v2::ColumnMetaPB& column_me
     return Status::OK();
 }
 
+// A zero count is a valid metadata-only request.
+struct ColumnReadRange {
+    uint64_t start = 0;
+    uint64_t count = 0;
+};
+
+// ARRAY items and MAP keys/values share the range [offset(start), offset(end)).
+// Offsets and outer null flags themselves remain in the parent ordinal space.
+Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
+                         const FileReaderSPtr& file_reader, uint64_t num_rows, ColumnReadRange rows,
+                         ColumnReadRange* elements) {
+    if (meta.children_columns_size() <= offset_idx) {
+        return Status::Corruption("missing offset column for column {}", meta.column_id());
+    }
+    const auto& offsets = meta.children_columns(offset_idx);
+    const uint64_t items = meta.children_columns(0).num_rows();
+    if (offsets.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT) ||
+        offsets.num_rows() != num_rows ||
+        (offset_idx == 2 && meta.children_columns(1).num_rows() != items)) {
+        return Status::Corruption("inconsistent nested streams for column {}", meta.column_id());
+    }
+    if (rows.count == 0 || items == 0 || rows.count == num_rows) {
+        *elements = {.start = 0, .count = rows.count == 0 ? 0 : items};
+        return Status::OK();
+    }
+
+    ColumnReaderOptions opts;
+    opts.verify_checksum = FLAGS_verify_checksum;
+    std::shared_ptr<ColumnReader> reader;
+    RETURN_IF_ERROR(ColumnReader::create(opts, offsets, num_rows, file_reader, &reader));
+    OlapReaderStatistics stats;
+    ColumnIteratorOptions iter_opts;
+    iter_opts.file_reader = file_reader.get();
+    iter_opts.stats = &stats;
+    OffsetFileColumnIterator iter(std::make_unique<FileColumnIterator>(reader));
+    RETURN_IF_ERROR(iter.init(iter_opts));
+    uint64_t begin = 0;
+    uint64_t end = items;
+    if (rows.start != 0) {
+        RETURN_IF_ERROR(iter.seek_to_ordinal(rows.start));
+        RETURN_IF_ERROR(iter._peek_one_offset(&begin));
+    }
+    if (rows.start + rows.count != num_rows) {
+        RETURN_IF_ERROR(iter.seek_to_ordinal(rows.start + rows.count));
+        RETURN_IF_ERROR(iter._peek_one_offset(&end));
+    }
+    if (begin > end || end > items) {
+        return Status::Corruption("invalid element range [{}, {}) for {} items in column {}", begin,
+                                  end, items, meta.column_id());
+    }
+    *elements = {.start = begin, .count = end - begin};
+    return Status::OK();
+}
+
 // Helper function to print column metadata. The output intentionally mirrors protobuf field order
 // for forensic readability.
 // NOLINTNEXTLINE(readability-function-size)
 Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
                          const FileReaderSPtr& file_reader, uint64_t num_segment_rows,
-                         uint64_t row_start, uint64_t rows_to_read, int indent_level) {
+                         ColumnReadRange rows, int indent_level) {
     std::string indent(indent_level * 2, ' ');
     std::string column_name;
     if (column_meta.has_column_path_info() && column_meta.column_path_info().has_path()) {
@@ -1390,6 +1452,7 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
     }
 
     // Print indexes info
+    const OrdinalIndexPB* ordinal = nullptr;
     if (column_meta.indexes_size() > 0) {
         std::cout << indent << "Indexes: ";
         for (int i = 0; i < column_meta.indexes_size(); ++i) {
@@ -1400,6 +1463,7 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
             if (index_meta.has_type()) {
                 switch (index_meta.type()) {
                 case doris::segment_v2::ORDINAL_INDEX:
+                    ordinal = &index_meta.ordinal_index();
                     std::cout << "ORDINAL";
                     break;
                 case doris::segment_v2::ZONE_MAP_INDEX:
@@ -1420,31 +1484,66 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         std::cout << std::endl;
     }
 
-    // Handle complex types recursively
+    if (FLAGS_scan_segment_pages && (ordinal != nullptr || column_meta.has_dict_page())) {
+        RETURN_IF_ERROR(print_column_page_checksums(column_meta, ordinal, file_reader,
+                                                    num_segment_rows, indent_level));
+    }
+    if (FLAGS_check_only && !is_scalar_type(field_type)) {
+        return Status::NotSupported(
+                "check_only does not yet support complex column {} with {} children",
+                column_meta.column_id(), column_meta.children_columns_size());
+    }
+
+    // For scalar AGG_STATE storage, children describe function arguments, not columns.
+    // Only states serialized as containers have physical children instead of a root index.
+    if (field_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
+        if (ordinal == nullptr && column_meta.has_function_name()) {
+            std::shared_ptr<ColumnReader> reader;
+            RETURN_IF_ERROR(ColumnReader::create(ColumnReaderOptions(), column_meta,
+                                                 num_segment_rows, file_reader, &reader));
+            field_type = reader->get_meta_type();
+        }
+        if (field_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
+            if (rows.count != 0) {
+                return Status::NotSupported("cannot display aggregate state values for column {}",
+                                            column_meta.column_id());
+            }
+            return Status::OK();
+        }
+    }
+
     if (column_meta.children_columns_size() > 0) {
-        if (FLAGS_check_only) {
-            return Status::NotSupported(
-                    "check_only does not yet support complex column {} with {} children",
-                    column_meta.column_id(), column_meta.children_columns_size());
+        int element_columns = 0;
+        if (field_type == FieldType::OLAP_FIELD_TYPE_ARRAY) {
+            element_columns = 1;
+        } else if (field_type == FieldType::OLAP_FIELD_TYPE_MAP) {
+            element_columns = 2;
+        }
+        ColumnReadRange elements;
+        if (element_columns != 0) {
+            RETURN_IF_ERROR(get_element_range(column_meta, element_columns, file_reader,
+                                              num_segment_rows, rows, &elements));
         }
         std::cout << indent << "Sub-columns: " << column_meta.children_columns_size() << std::endl;
         for (int i = 0; i < column_meta.children_columns_size(); ++i) {
-            // Each physical stream has its own ordinal space. In particular, empty arrays
-            // and maps can have no element rows (and therefore no ordinal index).
             const auto& child = column_meta.children_columns(i);
             const uint64_t child_rows = child.has_num_rows() ? child.num_rows() : num_segment_rows;
-            const uint64_t child_start = std::min(row_start, child_rows);
-            const uint64_t child_count = std::min(rows_to_read, child_rows - child_start);
-            RETURN_IF_ERROR(print_column_meta(child, file_reader, child_rows, child_start,
-                                              child_count, indent_level + 1));
+            const auto range = i < element_columns ? elements : rows;
+            if (range.start > child_rows || range.count > child_rows - range.start) {
+                return Status::Corruption(
+                        "selected range exceeds row count of child {} of column {}", i,
+                        column_meta.column_id());
+            }
+            RETURN_IF_ERROR(
+                    print_column_meta(child, file_reader, child_rows, range, indent_level + 1));
         }
         return Status::OK();
     }
 
     // Print column data values for scalar types
     if (doris::is_scalar_type(field_type)) {
-        return print_column_data_values(column_meta, file_reader, num_segment_rows, row_start,
-                                        rows_to_read, indent_level);
+        return print_column_data_values(column_meta, file_reader, num_segment_rows, rows.start,
+                                        rows.count, indent_level);
     } else {
         return Status::NotSupported("cannot display values for column {} with type {}",
                                     column_meta.column_id(), get_field_type_string(field_type));
@@ -1454,10 +1553,6 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
 // Register hijacked accessors
 ACCESS_PRIVATE_FIELD(ExecEnv_encoding_info_resolver, doris::ExecEnv,
                      doris::segment_v2::EncodingInfoResolver*, _encoding_info_resolver);
-ACCESS_PRIVATE_FIELD(ExecEnv_orphan_mem_tracker, doris::ExecEnv,
-                     std::shared_ptr<doris::MemTrackerLimiter>, _orphan_mem_tracker);
-ACCESS_PRIVATE_STATIC_FIELD(ExecEnv_tracking_memory, doris::ExecEnv, std::atomic_bool,
-                            _s_tracking_memory);
 
 // Keep report sections in execution order so a failure never prints a misleading final summary.
 // NOLINTNEXTLINE(readability-function-size)
@@ -1467,20 +1562,14 @@ Status show_segment_data(const std::string& file_name) {
     auto* exec_env = doris::ExecEnv::GetInstance();
 
     auto resolver = GET_PRIVATE_FIELD(ExecEnv_encoding_info_resolver);
-    auto mem_tracker = GET_PRIVATE_FIELD(ExecEnv_orphan_mem_tracker);
-    auto tracking_memory = GET_PRIVATE_STATIC_FIELD(ExecEnv_tracking_memory);
     // Initialize encoding info resolver for ColumnReader
     if (exec_env->*resolver == nullptr) {
         exec_env->*resolver = new doris::segment_v2::EncodingInfoResolver();
     }
-    // Initialize mem tracker limiter pool and orphan mem tracker for ThreadMemTrackerMgr
-    if (exec_env->mem_tracker_limiter_pool.empty()) {
-        exec_env->mem_tracker_limiter_pool.resize(doris::MEM_TRACKER_GROUP_NUM,
-                                                  doris::TrackerLimiterGroup());
-        tracking_memory->store(true, std::memory_order_release);
-        exec_env->*mem_tracker = doris::MemTrackerLimiter::create_shared(
-                doris::MemTrackerLimiter::Type::GLOBAL, "Orphan");
-    }
+    // init_common_components() initializes the tracker pool. Charge PageIO and
+    // decoder allocations to this operation instead of the orphan tracker.
+    SCOPED_ATTACH_TASK(
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "show_segment_data"));
 
     doris::io::FileReaderSPtr file_reader;
     Status status = doris::io::global_local_filesystem()->open_file(file_name, &file_reader);
@@ -1536,7 +1625,7 @@ Status show_segment_data(const std::string& file_name) {
     // Print each column
     for (const auto& column_meta : column_metas) {
         RETURN_IF_ERROR(print_column_meta(column_meta, file_reader, footer.num_rows(),
-                                          FLAGS_row_start, rows_to_read, 0));
+                                          {.start = FLAGS_row_start, .count = rows_to_read}, 0));
 
         // Collect statistics
         if (column_meta.has_compressed_data_bytes()) {
@@ -1790,6 +1879,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         init_common_components();
+        // PageIO allocations check the process limit even in this standalone tool.
+        // Use the compiled defaults, without reading a running BE's configuration.
+        if (setenv("DORIS_HOME", ".", 0) != 0 || !doris::config::init(nullptr)) {
+            std::cerr << "cannot initialize Doris configuration defaults" << std::endl;
+            return 1;
+        }
+        doris::MemInfo::init();
         Status status = show_segment_data(FLAGS_file);
         if (!status.ok()) {
             std::cerr << "show_segment_data failed: " << status.to_string() << std::endl;
