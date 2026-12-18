@@ -335,19 +335,22 @@ public class SchemaChangeHandler extends AlterHandler {
                     + newColumn.getName());
         }
 
+        // The changelog index mirrors the base index schema (1-to-1 with base table),
+        // so pass isBaseIndex = true to deduplicate when multiple clauses in a single
+        // ALTER TABLE statement add the same new column to different rollups.
         if (newColumn.isKey()) {
             // key (don't support now)
             Column keyChangelogColumn = Column.generateChangelogKeyColumn(newColumn);
             ColumnPosition keyChangelogColumnPos =
                     convertToChangelogPosition(changelogSchema, columnPos, true, false);
-            checkAndAddColumn(changelogSchema, keyChangelogColumn, keyChangelogColumnPos, newColNameSet, false,
+            checkAndAddColumn(changelogSchema, keyChangelogColumn, keyChangelogColumnPos, newColNameSet, true,
                     columnUniqueIdSupplier.getAsInt());
         } else {
             // after value
             Column afterChangelogColumn = Column.generateAfterValueColumn(newColumn);
             ColumnPosition afterChangelogColumnPos =
                     convertToChangelogPosition(changelogSchema, columnPos, false, false);
-            checkAndAddColumn(changelogSchema, afterChangelogColumn, afterChangelogColumnPos, newColNameSet, false,
+            checkAndAddColumn(changelogSchema, afterChangelogColumn, afterChangelogColumnPos, newColNameSet, true,
                     columnUniqueIdSupplier.getAsInt());
 
             // before value: only exist when table needs historical value.
@@ -356,7 +359,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 ColumnPosition beforeChangelogColumnPos =
                         convertToChangelogPosition(changelogSchema, columnPos, false, true);
                 checkAndAddColumn(changelogSchema, beforeChangelogColumn, beforeChangelogColumnPos, newColNameSet,
-                        false, columnUniqueIdSupplier.getAsInt());
+                        true, columnUniqueIdSupplier.getAsInt());
             }
         }
     }
@@ -801,17 +804,20 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-        // drop column to changelog schema
+        // Drop column from changelog schema only when dropping from base table;
+        // dropping a column from a specific rollup leaves the base table column intact.
         long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
         if (changelogIndexId > 0) {
             if (!lightSchemaChange) {
                 throw new DdlException("table with changelog only support light schema change,"
                         + "drop column: " + dropColName);
             }
-            Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
+            if (targetIndexName == null) {
+                Preconditions.checkState(indexSchemaMap.containsKey(changelogIndexId));
 
-            LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
-            dropColumnFromChangelog(changelogSchema, dropColumnOp);
+                LinkedList<Column> changelogSchema = indexSchemaMap.get(changelogIndexId);
+                dropColumnFromChangelog(changelogSchema, dropColumnOp);
+            }
         }
         return lightSchemaChange;
     }
