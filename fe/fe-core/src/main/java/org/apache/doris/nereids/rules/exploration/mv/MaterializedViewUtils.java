@@ -40,10 +40,11 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Search;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -711,20 +712,32 @@ public class MaterializedViewUtils {
         rejectAnalyzerOptions(containsAnalyzerOptions(statementContext));
     }
 
-    /** Sync views stop before SEARCH binding. Validate the whole argument, not each branch. */
+    /** Sync views stop before SEARCH binding. Apply the query's checks to the selected value. */
     public static void checkSyncAnalyzerOptions(StatementContext statementContext,
-            Function<Expression, Expression> fold) {
+            Map<Slot, Expression> projections, Function<Expression, Expression> fold) {
         rejectAnalyzerOptions(statementContext.hasSearchAnalyzerOptions());
-        for (Expression options : statementContext.getSearchOptionExpressions()) {
-            Expression value = fold.apply(options);
-            if (!(value instanceof Literal)) {
-                throw new AnalysisException("SEARCH options must be a constant JSON string");
+        for (Expression argument : statementContext.getSearchOptionExpressions()) {
+            Expression options = ExpressionUtils.replace(argument, projections);
+            String json = Search.getOptionsJson(fold.apply(options));
+            try {
+                rejectAnalyzerOptions(SearchDslParser.hasAnalyzerOptions(json));
+            } catch (IllegalArgumentException e) {
+                throw new AnalysisException(e.getMessage(), e);
             }
-            // A dead branch need not be constant, but it still cannot opt into a query analyzer.
-            rejectAnalyzerOptions(hasAnalyzerOptions(value) || ExpressionUtils.getCaseWhenLikeBranchResults(options)
-                    .map(branches -> branches.stream().anyMatch(branch -> hasAnalyzerOptions(branch, fold)))
-                    .orElse(false));
+            rejectAnalyzerOptions(hasAnalyzerInBranch(options, fold));
         }
+    }
+
+    // The saved definition retains unselected branches. Only their result expressions can supply options.
+    private static boolean hasAnalyzerInBranch(Expression expression, Function<Expression, Expression> fold) {
+        Optional<List<Expression>> results = expression instanceof Coalesce
+                ? Optional.of(expression.children()) : ExpressionUtils.getCaseWhenLikeBranchResults(expression);
+        if (results.isPresent()) {
+            return results.get().stream().anyMatch(result ->
+                    hasAnalyzerOptions(fold.apply(result)) || hasAnalyzerInBranch(result, fold));
+        }
+        // Look through wrappers such as CAST or CONCAT for nested choices.
+        return expression.children().stream().anyMatch(child -> hasAnalyzerInBranch(child, fold));
     }
 
     private static void rejectAnalyzerOptions(boolean hasOptions) {

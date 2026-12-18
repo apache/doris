@@ -110,7 +110,12 @@ public class Search extends ScalarFunction
         if (children().size() < 2) {
             return null;
         }
-        Expression optionsArg = ExpressionUtils.foldConstantArgument(child(1));
+        return getOptionsJson(child(1));
+    }
+
+    /** Validate a supplied argument. Only an omitted argument can use Java null for the default options. */
+    public static String getOptionsJson(Expression options) {
+        Expression optionsArg = ExpressionUtils.foldConstantArgument(options);
         if (!(optionsArg instanceof StringLikeLiteral)) {
             throw new AnalysisException("SEARCH options must be a constant JSON string");
         }
