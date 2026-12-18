@@ -123,6 +123,8 @@ public:
         std::optional<uint32_t> expected_direct_mapping_range = std::nullopt;
         bool expect_packed_string32 {false};
         bool expect_short_circuit {false};
+        std::optional<uint32_t> expected_eos_buckets = std::nullopt;
+        bool last_block_at_eos {false};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -246,6 +248,11 @@ public:
 
         std::cout << "probe debug string: " << probe_operator->debug_string(0) << std::endl;
 
+        Block final_block;
+        if (join_params.last_block_at_eos) {
+            final_block = std::move(build_blocks.back());
+            build_blocks.pop_back();
+        }
         for (auto& build_block : build_blocks) {
             st = sink_operator->sink(_helper.runtime_state.get(), &build_block, false);
             ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
@@ -263,7 +270,18 @@ public:
             ASSERT_FALSE(st.ok());
         }
 
-        st = sink_operator->sink(_helper.runtime_state.get(), &empty_block, true);
+        if (join_params.expected_eos_buckets) {
+            // These single-slot INNER JOINs need only the directory and row links at EOS.
+            auto* state = _helper.runtime_state.get();
+            DataSinkOperatorXBase& sink = *sink_operator;
+            const auto rows =
+                    std::max<size_t>(1, sink_local_state->_build_side_mutable_block.rows()) +
+                    final_block.rows();
+            const auto expected = sink.get_reserve_mem_size(state, false, &final_block) +
+                                  (rows + *join_params.expected_eos_buckets + 2) * sizeof(uint32_t);
+            EXPECT_EQ(sink.get_reserve_mem_size(state, true, &final_block), expected);
+        }
+        st = sink_operator->sink(_helper.runtime_state.get(), &final_block, true);
         ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
         auto& method =
@@ -450,7 +468,16 @@ TEST_F(HashJoinProbeOperatorTest, DirectMappingIncludesRealZero) {
     check_column_value<Int32>(*output.get_by_position(1).column, 0, 0);
 }
 
-TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsOneExtraBucket) {
+TEST_F(HashJoinProbeOperatorTest, DirectMappingBudgetLimits) {
+    EXPECT_EQ(hash_join_direct_bucket_limit(8), 8);
+    EXPECT_EQ(hash_join_direct_bucket_limit(16), 18);
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 20), (1U << 20) * 5 / 4 - 2);
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 21), (1U << 21) + (1U << 18));
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 23), 1U << 23);
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 31), 1U << 23);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingCountsBothSentinelsForSmallTables) {
     std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>({0, 7})};
     std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({7, 1})};
     Block output;
@@ -458,6 +485,122 @@ TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsOneExtraBucket) {
                                      {false}, {false}, build, probe, output));
     ASSERT_EQ(output.rows(), 1);
     check_column_value<Int32>(*output.get_by_position(1).column, 0, 7);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsRepeatedRightSemiProbes) {
+    // A 2,049-slot direct range used to miss the 2,048-bucket budget by one.
+    std::vector<int32_t> keys(1000, 10);
+    keys.back() = 2057;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(1000, 10))};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::RIGHT_SEMI_JOIN, .expected_direct_mapping_range = 2049},
+            {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 999);
+    check_column_value<Int32>(*output.get_by_position(0).column, 998, 10);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsOutOfRangeLeftOuterProbes) {
+    // 3073 hashes to the same ordinary bucket as 10, but is outside [10, 2057].
+    std::vector<int32_t> keys(1000, 10);
+    keys.back() = 2057;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(1000, 3073))};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::LEFT_OUTER_JOIN, .expected_direct_mapping_range = 2049},
+            {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1000);
+    EXPECT_TRUE(output.get_by_position(1).column->is_null_at(999));
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingReservesCompactBroadcastDirectory) {
+    // 7,168 rows including the mock row are on an ordinary bucket-growth boundary.
+    std::vector<Block> build = {
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(7167, 10))};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({12})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.is_broadcast_join = true,
+                                      .expected_direct_mapping_range = 2,
+                                      .expected_eos_buckets = 2},
+                                     {TPrimitiveType::INT}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingFirstBlockAtEos) {
+    // The incoming block has no mock row. Keep its first value and skip the hidden zero.
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({100, 0, 103}, {0, 1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({100})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 5,
+                                      .expected_eos_buckets = 5,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 100);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingIncludesFinalBlockAtMargin) {
+    // H=16: the direct range plus the two sentinel heads can use 20 entries.
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>({10, 10, 10, 10, 10, 10}),
+                                ColumnHelper::create_block<DataTypeInt32>({26})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({26})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 18,
+                                      .expected_eos_buckets = 18,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 26);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsFinalBlockAboveMargin) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({10, 10, 10, 10, 10},
+                                                               {0, 0, 0, 0, 0}),
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 27}, {1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({27})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 0,
+                                      .expected_eos_buckets = 16,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 27);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingAllowsOneMiBExtra) {
+    // H = 2^21. The absolute limit binds before the 25% margin.
+    constexpr uint32_t range = (1U << 21) + (1U << 18);
+    std::vector<int32_t> keys(1U << 20, 0);
+    keys.back() = range - 2;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({keys.back()})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({.expected_direct_mapping_range = range, .expected_eos_buckets = range},
+                     {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, keys.back());
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsOneHeadBeyondOneMiB) {
+    std::vector<int32_t> keys(1U << 20, 0);
+    keys.back() = (1U << 21) + (1U << 18) - 1;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({keys.back()})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({.expected_direct_mapping_range = 0, .expected_eos_buckets = 1U << 21},
+                     {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, keys.back());
 }
 
 TEST_F(HashJoinProbeOperatorTest, PackedStringIgnoresHiddenLongKeys) {

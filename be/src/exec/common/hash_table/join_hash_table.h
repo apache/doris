@@ -36,6 +36,16 @@ inline uint32_t hash_join_table_calc_bucket_size(size_t num_rows) {
                               static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1);
 }
 
+// Keep ranges that already fit. For larger ones, count both sentinel heads against
+// the 25% margin and spend at most 1 MiB more than the ordinary directory.
+inline constexpr uint32_t hash_join_direct_bucket_limit(uint32_t ordinary) {
+    constexpr uint32_t MAX_MAPPING_RANGE = 1U << 23;
+    constexpr uint32_t MAX_EXTRA_BUCKETS = (1U << 20) / sizeof(uint32_t);
+    const auto margin = ordinary / 4;
+    const auto extra = margin > 2 ? std::min(margin - 2, MAX_EXTRA_BUCKETS) : 0;
+    return std::min(ordinary + extra, MAX_MAPPING_RANGE);
+}
+
 template <typename Key, typename Hash, bool DirectMapping>
 class JoinHashTable {
 public:

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "common/thread_safety_annotations.h"
 #include "exec/operator/join_build_sink_operator.h"
 #include "exec/operator/operator.h"
@@ -24,6 +26,13 @@
 
 namespace doris {
 class HashJoinBuildSinkOperatorX;
+
+// Hold only the range, never pointers into the input block that sink() will merge.
+// Once selected, both layouts have a nonzero bucket count. Only direct needs an initializer.
+struct DirectMappingPlan {
+    uint32_t buckets = 0;
+    std::function<void(JoinDataVariants&)> init_direct;
+};
 
 class HashJoinBuildSinkLocalState MOCK_REMOVE(final)
         : public JoinBuildSinkLocalState<HashJoinSharedState, HashJoinBuildSinkLocalState> {
@@ -53,6 +62,8 @@ public:
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
 
 protected:
+    size_t _reserve_mem_size(RuntimeState* state, bool eos, const Block* block);
+    uint32_t _reserve_bucket_count(const Block* input, size_t rows);
     Status _hash_table_init(const ColumnRawPtrs& raw_ptrs, const uint8_t* null_map,
                             bool short_circuit);
     void _set_build_side_has_external_nullmap(Block& block, const std::vector<int>& res_col_ids);
@@ -77,6 +88,7 @@ protected:
     size_t _build_side_rows = 0;
     int _task_idx;
 
+    DirectMappingPlan _direct_mapping_plan;
     MutableBlock _build_side_mutable_block;
     std::shared_ptr<RuntimeFilterProducerHelper> _runtime_filter_producer_helper;
 
@@ -124,6 +136,8 @@ public:
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
+    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override;
+    uint32_t max_build_buckets(size_t rows) const;
 
     [[nodiscard]] size_t get_memory_usage(RuntimeState* state) const;
 
@@ -180,6 +194,10 @@ public:
 private:
     friend class HashJoinBuildSinkLocalState;
 
+    using DirectMappingSelector = DirectMappingPlan (*)(const IColumn* prefix,
+                                                        const uint8_t* null_map,
+                                                        const IColumn* incoming, size_t rows);
+    DirectMappingSelector _select_direct_mapping = nullptr;
     const TJoinDistributionType::type _join_distribution;
     // build expr
     VExprContextSPtrs _build_expr_ctxs;

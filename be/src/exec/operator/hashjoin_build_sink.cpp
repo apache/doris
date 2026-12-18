@@ -30,12 +30,68 @@
 #include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
+#include "exprs/vslot_ref.h"
 #include "util/pretty_printer.h"
 #include "util/simd/bits.h"
 #include "util/uid_util.h"
 
 namespace doris {
 namespace {
+template <typename T>
+DirectMappingPlan select_direct_mapping(const IColumn* prefix, const uint8_t* null_map,
+                                        const IColumn* incoming, size_t rows) {
+    const auto ordinary = hash_join_table_calc_bucket_size(rows);
+    if (rows <= 1) {
+        return {ordinary, {}}; // Only the mock row.
+    }
+    T min_key = std::numeric_limits<T>::max();
+    T max_key = std::numeric_limits<T>::min();
+    auto scan = [&](const IColumn* column, size_t start, const uint8_t* mask) {
+        // Reservation sees nullable columns; the build already extracted the mask.
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+            if (nullable->has_null(start, column->size())) {
+                mask = nullable->get_null_map_data().data();
+            }
+            column = &nullable->get_nested_column();
+        }
+        const auto* keys = reinterpret_cast<const T*>(column->get_raw_data().data);
+        const auto end = column->size();
+        if (mask) {
+            for (size_t i = start; i < end; ++i) {
+                if (!mask[i]) {
+                    min_key = std::min(min_key, keys[i]);
+                    max_key = std::max(max_key, keys[i]);
+                }
+            }
+        } else {
+            for (size_t i = start; i < end; ++i) {
+                min_key = std::min(min_key, keys[i]);
+                max_key = std::max(max_key, keys[i]);
+            }
+        }
+    };
+    if (prefix) {
+        scan(prefix, 1, null_map); // Only the accumulated block has a mock row.
+    }
+    if (incoming) {
+        scan(incoming, 0, nullptr);
+    }
+    if (max_key < min_key) {
+        // All real keys are NULL. A probe for zero still hits a separate empty bucket.
+        min_key = max_key = 0;
+    }
+    const auto limit = hash_join_direct_bucket_limit(ordinary);
+    // Check before adding two to a potentially full-width key difference.
+    if (max_key - min_key > limit - 2) {
+        return {ordinary, {}};
+    }
+    return {static_cast<uint32_t>(max_key - min_key) + 2,
+            [max_key, min_key](JoinDataVariants& variant) {
+                variant.method_variant.emplace<DirectPrimaryTypeHashTableContext<T>>(max_key,
+                                                                                     min_key);
+            }};
+}
+
 bool hash_table_built(const HashJoinSharedState* shared_state) {
     DORIS_CHECK(shared_state != nullptr);
     DORIS_CHECK(!shared_state->hash_table_variant_vector.empty());
@@ -144,6 +200,38 @@ Status HashJoinBuildSinkLocalState::terminate(RuntimeState* state) {
 }
 
 size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) {
+    return _reserve_mem_size(state, eos, nullptr);
+}
+
+uint32_t HashJoinBuildSinkLocalState::_reserve_bucket_count(const Block* input, size_t rows) {
+    auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
+    // A paused task retries the same EOS block. Reuse the decision for retries and build.
+    if (_direct_mapping_plan.buckets != 0) {
+        return _direct_mapping_plan.buckets;
+    }
+    if (!p._select_direct_mapping || p._short_circuit_for_null_in_build_side || !input) {
+        return p.max_build_buckets(rows);
+    }
+    const IColumn* incoming = nullptr;
+    if (input->rows() != 0) {
+        // Never evaluate expressions during reservation. A slot already has its final values.
+        const auto& root = _build_expr_ctxs.front()->root();
+        if (!root->is_slot_ref()) {
+            return p.max_build_buckets(rows);
+        }
+        const int id = assert_cast<const VSlotRef*>(root.get())->column_id();
+        incoming = unpack_if_const(input->get_by_position(id).column).first.get();
+    }
+    const IColumn* prefix = nullptr;
+    if (_build_side_mutable_block.rows() != 0) {
+        prefix = _build_side_mutable_block.get_column_by_position(_build_col_ids.front()).get();
+    }
+    _direct_mapping_plan = p._select_direct_mapping(prefix, nullptr, incoming, rows);
+    return _direct_mapping_plan.buckets;
+}
+
+size_t HashJoinBuildSinkLocalState::_reserve_mem_size(RuntimeState* state, bool eos,
+                                                      const Block* input) {
     if (!_should_build_hash_table) {
         return 0;
     }
@@ -167,24 +255,22 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
     }
 
     if (eos) {
-        // The first batch also creates the mock row. Both layouts reserve two extra
-        // bucket heads for NULL and non-matching probe keys.
-        const size_t rows = std::max<size_t>(build_block_rows, 1) + state->batch_size();
-        const auto bucket_size = hash_join_table_calc_bucket_size(rows);
-
+        auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
+        // First sink() prepends a mock row, even when the first block is also the last.
+        const size_t rows = std::max<size_t>(build_block_rows, 1) +
+                            (input ? input->rows() : state->batch_size());
+        const auto bucket_size = _reserve_bucket_count(input, rows);
         size_to_reserve += (bucket_size + 2) * sizeof(uint32_t); // JoinHashTable::first
         size_to_reserve += rows * sizeof(uint32_t);              // JoinHashTable::next
 
-        auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
         if (p._join_op == TJoinOp::FULL_OUTER_JOIN || p._join_op == TJoinOp::RIGHT_OUTER_JOIN ||
             p._join_op == TJoinOp::RIGHT_ANTI_JOIN || p._join_op == TJoinOp::RIGHT_SEMI_JOIN) {
             size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited
         }
         size_to_reserve += _evaluate_mem_usage;
 
-        ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
-
-        if (build_block_rows > 0) {
+        if (build_block_rows > 0 && !p._select_direct_mapping) {
+            ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
             auto block = _build_side_mutable_block.to_block();
             std::vector<uint16_t> converted_columns;
             Defer defer([&]() {
@@ -737,15 +823,20 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_pt
         }
     }
 
+    if (select_by_value && p._select_direct_mapping) {
+        if (_direct_mapping_plan.buckets == 0) {
+            _direct_mapping_plan =
+                    p._select_direct_mapping(raw_ptrs[0], null_map, nullptr, raw_ptrs[0]->size());
+        }
+        if (_direct_mapping_plan.init_direct) {
+            for (auto& variant_ptr : variant_ptrs) {
+                _direct_mapping_plan.init_direct(*variant_ptr);
+            }
+            return Status::OK();
+        }
+    }
     for (auto& variant_ptr : variant_ptrs) {
         RETURN_IF_ERROR(init_hash_method<JoinDataVariants>(variant_ptr.get(), data_types, true));
-    }
-    if (select_by_value) {
-        std::visit(
-                [&](auto&& arg) {
-                    try_convert_to_direct_mapping(&arg, raw_ptrs, null_map, variant_ptrs);
-                },
-                variant_ptrs[0]->method_variant);
     }
     return Status::OK();
 }
@@ -819,6 +910,31 @@ Status HashJoinBuildSinkOperatorX::init(const TPlanNode& tnode, RuntimeState* st
         } else {
             // on normal conditions, because null!=null, it can be expressed directly with nullmap.
             _serialize_null_into_key.emplace_back(false);
+        }
+    }
+
+    if (_build_expr_ctxs.size() == 1) {
+        auto type = HashKeyType::EMPTY;
+        RETURN_IF_CATCH_EXCEPTION(
+                type = get_hash_key_type({_build_expr_ctxs.front()->root()->data_type()}));
+        switch (type) {
+        case HashKeyType::int8_key:
+            _select_direct_mapping = select_direct_mapping<UInt8>;
+            break;
+        case HashKeyType::int16_key:
+            _select_direct_mapping = select_direct_mapping<UInt16>;
+            break;
+        case HashKeyType::int32_key:
+            _select_direct_mapping = select_direct_mapping<UInt32>;
+            break;
+        case HashKeyType::int64_key:
+            _select_direct_mapping = select_direct_mapping<UInt64>;
+            break;
+        case HashKeyType::int128_key:
+            _select_direct_mapping = select_direct_mapping<UInt128>;
+            break;
+        default:
+            break;
         }
     }
 
@@ -982,6 +1098,17 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
     }
 
     return Status::OK();
+}
+
+uint32_t HashJoinBuildSinkOperatorX::max_build_buckets(size_t rows) const {
+    const auto ordinary = hash_join_table_calc_bucket_size(rows);
+    return _select_direct_mapping ? std::max(ordinary, hash_join_direct_bucket_limit(ordinary))
+                                  : ordinary;
+}
+
+size_t HashJoinBuildSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                        const Block* block) {
+    return get_local_state(state)._reserve_mem_size(state, eos, block);
 }
 
 size_t HashJoinBuildSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos) {

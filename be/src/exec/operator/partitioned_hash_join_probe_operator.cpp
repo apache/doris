@@ -929,7 +929,8 @@ size_t PartitionedHashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* sta
         const size_t rows = std::max<size_t>(state->batch_size(),
                                              local_state._recovered_build_block->rows() + 1);
 
-        const size_t bucket_size = hash_join_table_calc_bucket_size(rows);
+        // The recovered keys have not been evaluated by the inner sink yet.
+        const size_t bucket_size = _inner_sink_operator->max_build_buckets(rows);
         size_to_reserve += (bucket_size + 2) * sizeof(uint32_t); // JoinHashTable::first
         size_to_reserve += rows * sizeof(uint32_t);              // JoinHashTable::next
 
