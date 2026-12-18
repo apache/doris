@@ -458,14 +458,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (savedCatalog != null && !savedCatalog.equals(context.getCatalogName())) {
             return null;
         }
-        List<String> levels = Arrays.asList(version.defaultNamespace().levels());
-        int dbLevels = levels.size() - (catalogProps.getExternalCatalogName().isPresent() ? 1 : 0);
-        if (dbLevels <= 0) {
-            return "";
-        }
-        // A literal dot, whitespace or a different catalog root must not redirect the lookup.
-        String database = String.join(".", levels.subList(0, dbLevels));
-        return levels.equals(catalogOps.viewNamespace(database)) ? database : "";
+        return catalogOps.viewDatabaseName(version.defaultNamespace());
     }
 
     private static SQLViewRepresentation selectViewSql(ViewVersion version, String preferredDialect) {
