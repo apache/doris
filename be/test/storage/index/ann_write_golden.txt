@@ -33,3 +33,10 @@ snii/hnsw@libc++-arm64 ann.faiss 90042 03812176ba2400e9
 # added at Faiss 6201de44acf
 v2/hnsw@faiss-1.16.1 ann.faiss 90042 00bffa996b2af61e
 snii/hnsw@faiss-1.16.1 ann.faiss 90042 00bffa996b2af61e
+# added at SQ8 coarse quantizer
+v2/ivf@sq8-coarse ann.faiss 20783 1bbbefbc8d97e119
+v2/ivf_on_disk@sq8-coarse ann.ivfdata 20480 a55002fc0e1384b5
+v2/ivf_on_disk@sq8-coarse ann.faiss 398 b2b1f6beb563d832
+snii/ivf@sq8-coarse ann.faiss 20783 1bbbefbc8d97e119
+snii/ivf_on_disk@sq8-coarse ann.ivfdata 20480 a55002fc0e1384b5
+snii/ivf_on_disk@sq8-coarse ann.faiss 398 b2b1f6beb563d832

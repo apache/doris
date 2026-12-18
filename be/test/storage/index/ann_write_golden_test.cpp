@@ -260,14 +260,15 @@ std::string golden_name(const Format& format, const AnnCase& ann_case) {
     std::string name = std::string(format.name) + "/" + ann_case.name;
     if (std::string_view(ann_case.name) == "hnsw") {
         name += "@faiss-1.16.1";
+    } else {
+        name += "@sq8-coarse";
     }
     return name;
 }
 
-// Keep the frozen 1.11 HNSW lines alongside the 1.16.1 fixture.
+// Keep the frozen digests for earlier Faiss and coarse quantizer layouts.
 bool owned_by_this_build(const std::string& name) {
-    return !std::string_view(name).substr(0, name.find('@')).ends_with("/hnsw") ||
-           name.ends_with("@faiss-1.16.1");
+    return name.ends_with("@faiss-1.16.1") || name.ends_with("@sq8-coarse");
 }
 
 } // namespace
@@ -289,6 +290,7 @@ private:
 
 DORIS_TEST_SUITE_CONFIG(AnnWriteGolden) {
     config::omp_threads_limit = 1;
+    config::ann_index_ivf_hierarchical_quantizer_threshold = 256;
 }
 
 TEST_F(AnnWriteGolden, MatchesTheFrozenDigests) {

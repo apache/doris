@@ -43,7 +43,6 @@
 #include "common/status.h"
 #include "core/types.h"
 #include "faiss/Index.h"
-#include "faiss/IndexFlat.h"
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
 #include "faiss/IndexIVF.h"
@@ -66,6 +65,47 @@
 namespace doris::segment_v2 {
 
 namespace {
+
+constexpr size_t kCentroidsPerParent = 16;
+
+std::unique_ptr<faiss::Index> make_ivf_quantizer(int dim, size_t nlist, faiss::MetricType metric) {
+    auto quantizer = std::make_unique<faiss::IndexScalarQuantizer>(
+            dim, faiss::ScalarQuantizer::QT_8bit, metric);
+    if (nlist <= static_cast<size_t>(config::ann_index_ivf_hierarchical_quantizer_threshold)) {
+        return quantizer;
+    }
+
+    const size_t parent_count =
+            std::max(size_t {2}, (nlist + kCentroidsPerParent / 2) / kCentroidsPerParent);
+    auto hierarchy = std::make_unique<faiss::IndexIVFScalarQuantizer>(
+            quantizer.get(), dim, parent_count, faiss::ScalarQuantizer::QT_8bit, metric,
+            /*by_residual=*/false);
+    hierarchy->own_fields = true;
+    quantizer.release();
+    hierarchy->quantizer_trains_alone = 2;
+    // The leaf IDs must stay aligned with the outer IVF lists and support residual reconstruction.
+    hierarchy->make_direct_map();
+    hierarchy->nprobe = parent_count;
+    return hierarchy;
+}
+
+void set_ivf_quantizer_search_params(const faiss::Index& index,
+                                     faiss::SearchParametersIVF& index_params,
+                                     faiss::SearchParametersIVF& quantizer_params) {
+    const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(&index);
+    if (ivf == nullptr) {
+        return;
+    }
+    const auto* hierarchy = dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(ivf->quantizer);
+    if (hierarchy != nullptr) {
+        // Probe parent groups in score order and scan whole groups. For example, selecting
+        // 8 outer lists allows at least 32 leaf scores, so one small group cannot end the search.
+        quantizer_params.nprobe = hierarchy->nlist;
+        quantizer_params.max_codes = std::max(kCentroidsPerParent, 4 * index_params.nprobe);
+        quantizer_params.ensure_topk_full = true;
+        index_params.quantizer_params = &quantizer_params;
+    }
+}
 
 std::mutex g_omp_thread_mutex;
 std::condition_variable g_omp_thread_cv;
@@ -658,13 +698,11 @@ void FaissVectorIndex::build(const FaissBuildParameter& params) {
         } else {
             set_type(AnnIndexType::IVF_ON_DISK);
         }
-        std::unique_ptr<faiss::Index> ivf_index;
-        if (params.metric_type == FaissBuildParameter::MetricType::L2) {
-            _quantizer = std::make_unique<faiss::IndexFlat>(params.dim, faiss::METRIC_L2);
-        } else {
-            _quantizer =
-                    std::make_unique<faiss::IndexFlat>(params.dim, faiss::METRIC_INNER_PRODUCT);
-        }
+        std::unique_ptr<faiss::IndexIVF> ivf_index;
+        const auto metric = params.metric_type == FaissBuildParameter::MetricType::L2
+                                    ? faiss::METRIC_L2
+                                    : faiss::METRIC_INNER_PRODUCT;
+        _quantizer = make_ivf_quantizer(params.dim, params.ivf_nlist, metric);
 
         if (params.quantizer == FaissBuildParameter::Quantizer::FLAT) {
             if (params.metric_type == FaissBuildParameter::MetricType::L2) {
@@ -711,6 +749,8 @@ void FaissVectorIndex::build(const FaissBuildParameter& params) {
                                    static_cast<int>(params.quantizer));
         }
 
+        // Train K-means with a flat assigner, then train SQ8 on the final centroids.
+        ivf_index->quantizer_trains_alone = 2;
         _index = std::move(ivf_index);
     } else {
         throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT, "Unsupported index type: {}",
@@ -783,6 +823,7 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
     DCHECK(params.roaring != nullptr)
             << "Roaring should not be null for topN search, please set roaring in params";
 
+    faiss::SearchParametersIVF quantizer_params;
     std::unique_ptr<faiss::SearchParameters> search_param;
     std::unique_ptr<faiss::IDSelector> id_sel = nullptr;
     // Costs of roaring to faiss selector is very high especially when the cardinality is very high.
@@ -813,6 +854,7 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         }
         faiss::SearchParametersIVF* param = new faiss::SearchParametersIVF();
         param->nprobe = effective_ivf_nprobe(*ivf_params);
+        set_ivf_quantizer_search_params(*_index, *param, quantizer_params);
         param->sel = id_sel.get();
         search_param.reset(param);
     } else {
@@ -950,6 +992,7 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
     DCHECK(query_vec != nullptr);
     DCHECK(params.roaring != nullptr)
             << "Roaring should not be null for range search, please set roaring in params";
+    faiss::SearchParametersIVF quantizer_params;
     std::unique_ptr<faiss::SearchParameters> search_param;
     const HNSWSearchParameters* hnsw_params = dynamic_cast<const HNSWSearchParameters*>(&params);
     const IVFSearchParameters* ivf_params = dynamic_cast<const IVFSearchParameters*>(&params);
@@ -969,6 +1012,7 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
             // Engine prepare: set search parameters and bind selector
             SCOPED_RAW_TIMER(&result.engine_prepare_ns);
             param->nprobe = effective_ivf_nprobe(*ivf_params);
+            set_ivf_quantizer_search_params(*_index, *param, quantizer_params);
         }
         search_param.reset(param);
     } else {

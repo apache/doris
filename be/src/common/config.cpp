@@ -2194,6 +2194,10 @@ DEFINE_Validator(ann_index_build_min_segment_rows,
 DEFINE_mInt32(ann_index_ivf_max_nlist, "65536");
 DEFINE_Validator(ann_index_ivf_max_nlist,
                  [](const int32_t value) -> bool { return value > 0 && value <= 65536; });
+// Build two-level coarse quantizers for new IVF indexes above this list count.
+DEFINE_mInt32(ann_index_ivf_hierarchical_quantizer_threshold, "256");
+DEFINE_Validator(ann_index_ivf_hierarchical_quantizer_threshold,
+                 [](int32_t value) { return value > 0; });
 // Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
 // vector and retain their physical rowids. Once such data is written, keep this enabled for
 // subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
