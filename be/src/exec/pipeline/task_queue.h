@@ -80,9 +80,9 @@ public:
 
     void close();
 
-    PipelineTaskSPtr try_take(bool is_steal, int* queue_level);
+    PipelineTaskSPtr try_take(bool is_steal);
 
-    PipelineTaskSPtr take(int* queue_level, uint32_t timeout_ms = 0);
+    PipelineTaskSPtr take(uint32_t timeout_ms = 0);
 
     Status push(PipelineTaskSPtr task);
 
@@ -91,7 +91,7 @@ public:
     }
 
 private:
-    PipelineTaskSPtr _try_take_unprotected(bool is_steal, int* queue_level);
+    PipelineTaskSPtr _try_take_unprotected(bool is_steal);
     void _push_to_sub_queue(const PipelineTaskSPtr& task);
     static constexpr auto LEVEL_QUEUE_TIME_FACTOR = 2;
     static constexpr size_t SUB_QUEUE_LEVEL = 6;
@@ -121,11 +121,11 @@ public:
 
 #ifndef BE_TEST
     ~MultiCoreTaskQueue();
-    // Return the level with the task. A second dequeue can precede the first worker's accounting.
-    PipelineTaskSPtr take(int core_id, int* queue_level);
+    // Get the task by core id.
+    PipelineTaskSPtr take(int core_id);
 #else
     virtual ~MultiCoreTaskQueue();
-    virtual PipelineTaskSPtr take(int core_id, int* queue_level);
+    virtual PipelineTaskSPtr take(int core_id);
 #endif
     void close();
 
@@ -134,12 +134,12 @@ public:
 
     Status push_back(PipelineTaskSPtr task, int core_id);
 
-    void update_statistics(PipelineTask* task, int core_id, int queue_level, int64_t time_spent);
+    void update_statistics(PipelineTask* task, int64_t time_spent);
 
     int cores() const { return _core_size; }
 
 private:
-    PipelineTaskSPtr _steal_take(int core_id, int* queue_level);
+    PipelineTaskSPtr _steal_take(int core_id);
 
     std::vector<PriorityTaskQueue> _prio_task_queues;
     std::atomic<uint32_t> _next_core = 0;

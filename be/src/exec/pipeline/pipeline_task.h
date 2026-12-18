@@ -146,6 +146,22 @@ public:
     }
     uint64_t get_runtime_ns() const { return _runtime.load(std::memory_order_relaxed); }
 
+    void update_queue_level(int level) { _queue_level.store(level, std::memory_order_relaxed); }
+    int get_queue_level() const { return _queue_level.load(std::memory_order_relaxed); }
+
+    struct Dispatch {
+        int worker_id;
+        int queue_level;
+    };
+
+    // Only the worker holding the running flag records and charges a dispatch.
+    // RevokableTask forwards set_thread_id() to its owner but has its own runtime.
+    void begin_dispatch(int worker_id) {
+        _dispatch = {worker_id, get_queue_level()};
+        set_thread_id(worker_id);
+    }
+    Dispatch current_dispatch() const { return _dispatch; }
+
     bool is_penalized() const { return _penalized.load(std::memory_order_acquire); }
     void set_penalized(bool penalized) { _penalized.store(penalized, std::memory_order_release); }
 
@@ -232,6 +248,9 @@ private:
 
     // An early enqueue may use the runtime from the previous slice to choose a level.
     std::atomic<uint64_t> _runtime {0};
+    // A thief can dequeue the next slice at level 1 while level 0 is still executing.
+    std::atomic<int> _queue_level {0};
+    Dispatch _dispatch {-1, 0};
     // The next push consumes this flag. A revocation has its own flag even though
     // it shares the running state with the underlying task.
     std::atomic<bool> _penalized {false};

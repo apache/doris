@@ -77,7 +77,7 @@ void PriorityTaskQueue::close() {
     }
 }
 
-PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal, int* queue_level) {
+PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal) {
     if (_total_task_size == 0 || _closed) {
         return nullptr;
     }
@@ -112,7 +112,7 @@ PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal, int* qu
 
     auto task = _sub_queues[level].try_take(is_steal);
     if (task) {
-        *queue_level = level;
+        task->update_queue_level(level);
         _total_task_size--;
         DorisMetrics::instance()->pipeline_task_queue_size->increment(-1);
     }
@@ -128,15 +128,15 @@ int PriorityTaskQueue::_compute_level(uint64_t runtime) {
     return SUB_QUEUE_LEVEL - 1;
 }
 
-PipelineTaskSPtr PriorityTaskQueue::try_take(bool is_steal, int* queue_level) {
+PipelineTaskSPtr PriorityTaskQueue::try_take(bool is_steal) {
     // TODO other efficient lock? e.g. if get lock fail, return null_ptr
     std::unique_lock<std::mutex> lock(_work_size_mutex);
-    return _try_take_unprotected(is_steal, queue_level);
+    return _try_take_unprotected(is_steal);
 }
 
-PipelineTaskSPtr PriorityTaskQueue::take(int* queue_level, uint32_t timeout_ms) {
+PipelineTaskSPtr PriorityTaskQueue::take(uint32_t timeout_ms) {
     std::unique_lock<std::mutex> lock(_work_size_mutex);
-    auto task = _try_take_unprotected(false, queue_level);
+    auto task = _try_take_unprotected(false);
     if (task || _closed) {
         return task;
     }
@@ -153,7 +153,7 @@ PipelineTaskSPtr PriorityTaskQueue::take(int* queue_level, uint32_t timeout_ms) 
     } else {
         _wait_task.wait(lock);
     }
-    return _try_take_unprotected(false, queue_level);
+    return _try_take_unprotected(false);
 }
 
 void PriorityTaskQueue::_push_to_sub_queue(const PipelineTaskSPtr& task) {
@@ -204,21 +204,21 @@ void MultiCoreTaskQueue::close() {
                           [](auto& prio_task_queue) { prio_task_queue.close(); });
 }
 
-PipelineTaskSPtr MultiCoreTaskQueue::take(int core_id, int* queue_level) {
+PipelineTaskSPtr MultiCoreTaskQueue::take(int core_id) {
     PipelineTaskSPtr task = nullptr;
     while (!_closed) {
         DCHECK(_prio_task_queues.size() > core_id)
                 << " list size: " << _prio_task_queues.size() << " core_id: " << core_id
                 << " _core_size: " << _core_size << " _next_core: " << _next_core.load();
-        task = _prio_task_queues[core_id].try_take(false, queue_level);
+        task = _prio_task_queues[core_id].try_take(false);
         if (task) {
             break;
         }
-        task = _steal_take(core_id, queue_level);
+        task = _steal_take(core_id);
         if (task) {
             break;
         }
-        task = _prio_task_queues[core_id].take(queue_level, WAIT_CORE_TASK_TIMEOUT_MS);
+        task = _prio_task_queues[core_id].take(WAIT_CORE_TASK_TIMEOUT_MS);
         if (task) {
             break;
         }
@@ -229,7 +229,7 @@ PipelineTaskSPtr MultiCoreTaskQueue::take(int core_id, int* queue_level) {
     return task;
 }
 
-PipelineTaskSPtr MultiCoreTaskQueue::_steal_take(int core_id, int* queue_level) {
+PipelineTaskSPtr MultiCoreTaskQueue::_steal_take(int core_id) {
     DCHECK(core_id < _core_size);
     int next_id = core_id;
     for (int i = 1; i < _core_size; ++i) {
@@ -238,7 +238,7 @@ PipelineTaskSPtr MultiCoreTaskQueue::_steal_take(int core_id, int* queue_level) 
             next_id = 0;
         }
         DCHECK(next_id < _core_size);
-        auto task = _prio_task_queues[next_id].try_take(true, queue_level);
+        auto task = _prio_task_queues[next_id].try_take(true);
         if (task) {
             return task;
         }
@@ -259,8 +259,10 @@ Status MultiCoreTaskQueue::push_back(PipelineTaskSPtr task, int core_id) {
     return _prio_task_queues[core_id].push(task);
 }
 
-void MultiCoreTaskQueue::update_statistics(PipelineTask* task, int core_id, int queue_level,
-                                           int64_t time_spent) {
+void MultiCoreTaskQueue::update_statistics(PipelineTask* task, int64_t time_spent) {
+    const auto [core_id, queue_level] = task->current_dispatch();
+    DCHECK_GE(core_id, 0);
+    DCHECK_LT(core_id, _core_size);
     task->inc_runtime_ns(time_spent);
     _prio_task_queues[core_id].inc_sub_queue_runtime(queue_level, time_spent);
 }

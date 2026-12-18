@@ -96,8 +96,7 @@ void close_task(PipelineTask* task, Status exec_status, PipelineFragmentContext*
 
 void TaskScheduler::_do_work(int index) {
     while (!_need_to_stop) {
-        int queue_level = -1;
-        auto task = _task_queue.take(index, &queue_level);
+        auto task = _task_queue.take(index);
         if (!task) {
             continue;
         }
@@ -122,7 +121,7 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        task->set_thread_id(index);
+        task->begin_dispatch(index);
 
         bool done = false;
         auto status = Status::OK();
@@ -130,7 +129,7 @@ void TaskScheduler::_do_work(int index) {
         Defer task_running_defer {[&]() {
             // A wake-up may already have queued this task for another worker. Charge this
             // dispatch before releasing the running flag on either exit path.
-            _task_queue.update_statistics(task.get(), index, queue_level, exec_ns);
+            _task_queue.update_statistics(task.get(), exec_ns);
             // If fragment is finished, fragment context will be de-constructed with all tasks in it.
             if (done || !status.ok()) {
                 auto id = task->pipeline_id();

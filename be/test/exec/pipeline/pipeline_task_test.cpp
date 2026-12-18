@@ -937,16 +937,15 @@ TEST(SubTaskQueueTest, RetryBecomesRunnableWithoutAnotherPush) {
     EXPECT_GE(deadline, before + std::chrono::milliseconds(1));
     EXPECT_LE(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
 
-    int level = -1;
     PipelineTaskSPtr next;
     // Allow spurious wake-ups and bound the wait even if promotion is broken.
     do {
-        next = queue.take(&level, MultiCoreTaskQueue::WAIT_CORE_TASK_TIMEOUT_MS);
+        next = queue.take(MultiCoreTaskQueue::WAIT_CORE_TASK_TIMEOUT_MS);
     } while (!next && std::chrono::steady_clock::now() < deadline + std::chrono::seconds(1));
     ASSERT_EQ(next, task);
     next->pop_out_runnable_queue();
     EXPECT_GE(std::chrono::steady_clock::now(), deadline);
-    EXPECT_EQ(level, 0);
+    EXPECT_EQ(next->get_queue_level(), 0);
 }
 
 TEST(SubTaskQueueTest, RetryBatchUsesCurrentRuntimeAndKeepsQueueAccounting) {
@@ -960,21 +959,20 @@ TEST(SubTaskQueueTest, RetryBatchUsesCurrentRuntimeAndKeepsQueueAccounting) {
     ASSERT_TRUE(queue.push(second).ok());
     ASSERT_EQ(queue._penalty_queue.size(), 2);
     EXPECT_EQ(queue._penalty_deadline, std::chrono::steady_clock::time_point::max());
-    int level = -1;
-    EXPECT_EQ(queue.try_take(false, &level), nullptr);
-    EXPECT_EQ(queue.try_take(true, &level), nullptr);
+    EXPECT_EQ(queue.try_take(false), nullptr);
+    EXPECT_EQ(queue.try_take(true), nullptr);
 
     // The original worker finishes charging its time slice before a thief retries.
     first->inc_runtime_ns(2'000'000'000);
     queue._penalty_deadline = std::chrono::steady_clock::time_point::min();
-    ASSERT_EQ(queue.try_take(true, &level), second);
+    ASSERT_EQ(queue.try_take(true), second);
     second->pop_out_runnable_queue();
-    EXPECT_EQ(level, 0);
+    EXPECT_EQ(second->get_queue_level(), 0);
     EXPECT_TRUE(queue._penalty_queue.empty());
     EXPECT_EQ(queue._total_task_size.load(), 1);
-    ASSERT_EQ(queue.try_take(false, &level), first);
+    ASSERT_EQ(queue.try_take(false), first);
     first->pop_out_runnable_queue();
-    EXPECT_EQ(level, 1);
+    EXPECT_EQ(first->get_queue_level(), 1);
     EXPECT_EQ(first->_schedule_time, 1);
     EXPECT_EQ(second->_schedule_time, 1);
     EXPECT_EQ(queue._total_task_size.load(), 0);
@@ -999,14 +997,35 @@ TEST_F(PipelineTaskTest, TEST_ENQUEUE_DURING_RUNTIME_ACCOUNTING) {
     // Leave the affinity and runtime reads unordered with respect to the worker's writes
     // so TSan can detect a regression even if the two threads run back to back.
     std::thread wake_up([&]() { EXPECT_TRUE(queue.push_back(task).ok()); });
-    task->set_thread_id(1);
-    queue.update_statistics(task.get(), 1, 0, 42);
+    task->begin_dispatch(1);
+    queue.update_statistics(task.get(), 42);
     task->set_running(false);
     wake_up.join();
 
     EXPECT_EQ(task->get_thread_id(2), 1);
     EXPECT_EQ(task->get_runtime_ns(), 42);
     queue.close();
+}
+
+TEST(SubTaskQueueTest, RevocationChargesItsOwnDispatch) {
+    MultiCoreTaskQueue queue(2);
+    auto owner = std::make_shared<SchedulerAccountingTask>();
+    auto revoke = std::make_shared<RevokableTask>(owner, nullptr);
+    ASSERT_TRUE(queue.push_back(revoke, 0).ok());
+    auto task = queue._steal_take(1);
+    ASSERT_EQ(task, revoke);
+    task->pop_out_runnable_queue();
+    ASSERT_FALSE(task->set_running(true));
+    task->begin_dispatch(1);
+    queue.update_statistics(task.get(), 42);
+    task->set_running(false);
+
+    // Affinity belongs to the owner, but the stolen work ran on worker 1.
+    EXPECT_EQ(owner->get_thread_id(2), 1);
+    EXPECT_EQ(owner->get_runtime_ns(), 0);
+    EXPECT_EQ(revoke->get_runtime_ns(), 42);
+    EXPECT_EQ(queue._prio_task_queues[1]._sub_queues[0]._runtime.load(), 42);
+    EXPECT_EQ(queue._prio_task_queues[0]._sub_queues[0]._runtime.load(), 0);
 }
 
 TEST_F(PipelineTaskTest, TEST_SCHEDULER_ACCOUNTS_FOR_STOLEN_TASK_BEFORE_RELEASE) {
@@ -1045,11 +1064,10 @@ TEST_F(PipelineTaskTest, TEST_SCHEDULER_ACCOUNTS_FOR_STOLEN_TASK_BEFORE_RELEASE)
         EXPECT_EQ(task->get_thread_id(2), 1);
         ASSERT_TRUE(scheduler.submit(task).ok());
         // Worker 0 steals the next slice before worker 1 has finished the current one.
-        int next_level = -1;
-        auto next = queue._steal_take(0, &next_level);
+        auto next = queue._steal_take(0);
         ASSERT_EQ(next, task);
         next->pop_out_runnable_queue();
-        EXPECT_EQ(next_level, 1);
+        EXPECT_EQ(next->get_queue_level(), 1);
         EXPECT_TRUE(next->set_running(true));
     };
     scheduler._do_work(1);
