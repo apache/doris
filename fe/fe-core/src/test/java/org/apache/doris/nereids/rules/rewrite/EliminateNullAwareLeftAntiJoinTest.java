@@ -83,6 +83,7 @@ class EliminateNullAwareLeftAntiJoinTest extends TestWithFeService implements Me
         LogicalJoin<?, ?> rewritten = rewrite(join);
         Assertions.assertEquals(JoinType.LEFT_ANTI_JOIN, rewritten.getJoinType());
         Assertions.assertEquals(join.getOutput(), rewritten.getOutput());
+        Assertions.assertTrue(rewritten.getOutput().get(0).nullable());
     }
 
     @Test
