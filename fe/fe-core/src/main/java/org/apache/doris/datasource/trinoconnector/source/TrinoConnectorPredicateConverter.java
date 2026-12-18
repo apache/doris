@@ -73,7 +73,12 @@ public class TrinoConnectorPredicateConverter {
     public TupleDomain<ColumnHandle> convertExprToTrinoTupleDomain(Expr predicate) throws AnalysisException {
         if (predicate instanceof CompoundPredicate) {
             return compoundPredicateConverter((CompoundPredicate) predicate);
-        } else if (predicate instanceof InPredicate) {
+        }
+        // A cast can change both comparison results and nullability, including TRY_CAST.
+        if (predicate.contains(expr -> expr instanceof CastExpr)) {
+            throw new AnalysisException("Do not push down Trino predicates containing CAST.");
+        }
+        if (predicate instanceof InPredicate) {
             return inPredicateConverter((InPredicate) predicate);
         } else if (predicate instanceof BinaryPredicate) {
             return binaryPredicateConverter((BinaryPredicate) predicate);
@@ -93,12 +98,12 @@ public class TrinoConnectorPredicateConverter {
                 try {
                     left = convertExprToTrinoTupleDomain(compoundPredicate.getChild(0));
                 } catch (AnalysisException e) {
-                    LOG.warn("left predicate of compund predicate failed, exception: " + e.getMessage());
+                    LOG.debug("Left Trino AND predicate is not eligible for pushdown: {}", e.getMessage());
                 }
                 try {
                     right = convertExprToTrinoTupleDomain(compoundPredicate.getChild(1));
                 } catch (AnalysisException e) {
-                    LOG.warn("right predicate of compound predicate failed, exception: " + e.getMessage());
+                    LOG.debug("Right Trino AND predicate is not eligible for pushdown: {}", e.getMessage());
                 }
                 if (left != null && right != null) {
                     return left.intersect(right);
@@ -154,8 +159,6 @@ public class TrinoConnectorPredicateConverter {
             throw new AnalysisException("slotRef is null in binaryPredicateConverter.");
         }
         LiteralExpr literalExpr = convertExprToLiteral(predicate.getChild(1));
-        // literalExpr == null means predicate.getChild(1) is not a LiteralExpr or CastExpr
-        // such as 'where A.a < A.b'，predicate.getChild(1) is SlotRef
         if (literalExpr == null) {
             throw new AnalysisException("literalExpr of BinaryPredicate's child is null in binaryPredicateConverter.");
         }
@@ -278,7 +281,11 @@ public class TrinoConnectorPredicateConverter {
             case "CharType":
             case "VarbinaryType":
             case "VarcharType":
-                return Slices.utf8Slice((String) literalExpr.getRealValue());
+                if (!literalExpr.getType().isStringType()) {
+                    throw new AnalysisException("Do not convert non-string literal to Trino string domain: ["
+                            + literalExpr + "].");
+                }
+                return Slices.utf8Slice(literalExpr.getStringValue());
             case "DateType":
                 return ((DateLiteral) literalExpr).daynr() - new DateLiteral(EPOCH_DATE).daynr();
             case "ShortTimestampType": {
@@ -324,26 +331,16 @@ public class TrinoConnectorPredicateConverter {
     }
 
     private SlotRef convertExprToSlotRef(Expr expr) {
-        SlotRef slotRef = null;
         if (expr instanceof SlotRef) {
-            slotRef = (SlotRef) expr;
-        } else if (expr instanceof CastExpr) {
-            if (expr.getChild(0) instanceof SlotRef) {
-                slotRef = (SlotRef) expr.getChild(0);
-            }
+            return (SlotRef) expr;
         }
-        return slotRef;
+        return null;
     }
 
     private LiteralExpr convertExprToLiteral(Expr expr) {
-        LiteralExpr literalExpr = null;
         if (expr instanceof LiteralExpr) {
-            literalExpr = (LiteralExpr) expr;
-        } else if (expr instanceof CastExpr) {
-            if (expr.getChild(0) instanceof LiteralExpr) {
-                literalExpr = (LiteralExpr) expr.getChild(0);
-            }
+            return (LiteralExpr) expr;
         }
-        return literalExpr;
+        return null;
     }
 }
