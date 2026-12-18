@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -68,8 +69,8 @@ void check_nullable_limit(const ColumnNullable& col, bool reverse, int hint,
             EXPECT_EQ(0, col.compare_at(actual[i], expected[i], col, hint));
         }
         // Int32 partial_sort bypasses HybridSorter for prefixes up to rows / 8.
-        if (limit == 4 && expect_partial_sort) {
-            EXPECT_EQ(0, sorter.block_cnt);
+        if (limit == 4) {
+            EXPECT_EQ(expect_partial_sort ? 0 : 1, sorter.block_cnt);
         }
     }
 }
@@ -122,6 +123,43 @@ TEST(ColumnNullableTest, ReverseOrderedLimitKeepsFullSorter) {
     EXPECT_EQ(1, sorter.block_cnt);
     for (size_t i = 0; i < 4; ++i) {
         EXPECT_EQ(63 - i, perm[i]);
+    }
+}
+
+TEST(ColumnNullableTest, LeadingOutlierKeepsFullSorter) {
+    // After the leading zero, every new row would replace the heap root.
+    auto values = ColumnInt32::create();
+    values->insert_value(0);
+    for (int i = 255; i > 0; --i) {
+        values->insert_value(i);
+    }
+    auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(256, 0));
+    check_nullable_limit(*col, false, 1, /*expect_partial_sort=*/false);
+}
+
+TEST(ColumnNullableTest, OrderedRunsKeepFullSorter) {
+    // Five descending runs whose ranges increase from one run to the next.
+    auto values = ColumnInt32::create();
+    for (int start = 0; start < 320; start += 64) {
+        for (int i = 63; i >= 0; --i) {
+            values->insert_value(start + i);
+        }
+    }
+    auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(320, 0));
+    check_nullable_limit(*col, false, 1, /*expect_partial_sort=*/false);
+}
+
+TEST(ColumnNullableTest, RandomKeysUsePartialSort) {
+    // Also exercise the case where only the last two windows are mixed.
+    for (int ordered_rows : {0, 128}) {
+        SCOPED_TRACE(ordered_rows);
+        auto values = ColumnInt32::create();
+        std::mt19937 rng(71987);
+        for (int i = 0; i < 256; ++i) {
+            values->insert_value(i < ordered_rows ? i : static_cast<Int32>(rng() % 1024));
+        }
+        auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(256, 0));
+        check_nullable_limit(*col, false, 1, /*expect_partial_sort=*/true);
     }
 }
 

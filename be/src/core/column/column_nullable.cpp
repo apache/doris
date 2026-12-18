@@ -549,29 +549,41 @@ void ColumnNullable::compare_internal(size_t rhs_row_id, const IColumn& rhs, int
 }
 
 namespace {
-// On monotone input the full sorter can run in linear time, while partial_sort may
-// replace the heap root for every row. Sampling only chooses the algorithm, never the result.
+// A single outlier before a descending run can make partial_sort repair its heap
+// on every row. Check adjacent keys within each window so jumps between ordered
+// runs do not obscure the order that the full sorter can exploit.
 bool has_ordered_sample(const ColumnNullable& column, int null_direction_hint) {
-    constexpr size_t MAX_SAMPLES = 16;
+    constexpr size_t NUM_WINDOWS = 4;
+    constexpr size_t MAX_WINDOW_ROWS = 16;
     const auto& values = column.get_nested_column();
     const auto& null_map = column.get_null_map_data();
-    const size_t step = null_map.size() / MAX_SAMPLES + 1;
-    size_t prev = null_map.size();
-    bool increasing = false;
-    bool decreasing = false;
-    for (size_t i = 0; i < null_map.size(); i += step) {
-        if (null_map[i]) {
-            continue;
-        }
-        if (prev != null_map.size()) {
-            const int cmp = values.compare_at(prev, i, values, null_direction_hint);
-            increasing |= cmp < 0;
-            decreasing |= cmp > 0;
+    const size_t stride = (null_map.size() + NUM_WINDOWS - 1) / NUM_WINDOWS;
+    const size_t width = std::min(stride, MAX_WINDOW_ROWS);
+
+    size_t mixed_windows = 0;
+    for (size_t start = 0; start < null_map.size(); start += stride) {
+        const size_t end = std::min(start + width, null_map.size());
+        size_t prev = end;
+        bool increasing = false;
+        bool decreasing = false;
+        for (size_t i = start; i < end; ++i) {
+            if (null_map[i]) {
+                continue;
+            }
+            if (prev != end) {
+                const int cmp = values.compare_at(prev, i, values, null_direction_hint);
+                increasing |= cmp < 0;
+                decreasing |= cmp > 0;
+            }
+            prev = i;
             if (increasing && decreasing) {
-                return false;
+                // One window may straddle a run boundary. Require a second mixed window.
+                if (++mixed_windows == 2) {
+                    return false;
+                }
+                break;
             }
         }
-        prev = i;
     }
     return true;
 }
