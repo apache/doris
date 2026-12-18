@@ -555,12 +555,22 @@ TEST_F(CacheTest, UpdateChargeIfResidentAppliesTrackerDeltaOnlyToMatchingValue) 
     EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking + 50);
     EXPECT_EQ(TrackedMemory(value_mem_tracker), 150);
 
-    // A zero delta still grows the charge.
+    // The PK publisher can arrive first with a larger total and no metadata delta.
     cache.update_charge_if_resident(key, key_hash, matching, 500, 0, false);
     EXPECT_EQ(cache.get_usage(), 500 + kHandleSize);
     EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking + 50);
-    mem_tracker.reset();
-    value_mem_tracker.reset();
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 150);
+
+    // An older V3 total must still contribute its metadata bytes to both trackers.
+    cache.update_charge_if_resident(key, key_hash, matching, 450, 25, false);
+    EXPECT_EQ(cache.get_usage(), 500 + kHandleSize);
+    EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking + 75);
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 175);
+
+    cache.erase(key, key_hash);
+    EXPECT_EQ(cache.get_usage(), 0);
+    EXPECT_EQ(TrackedMemory(mem_tracker), 0);
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 0);
 }
 
 TEST_F(CacheTest, UpdateChargeIfResidentDetachesWhenChargeOutgrowsCapacity) {

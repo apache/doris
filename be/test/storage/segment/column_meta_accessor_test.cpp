@@ -27,12 +27,15 @@
 #include "common/consts.h"
 #include "core/field.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/memory/cache_manager.h"
 #include "storage/iterators.h"
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/external_col_meta_util.h"
 #include "storage/segment/segment.h"
+#include "storage/segment/segment_loader.h"
 #include "storage/segment/vertical_segment_writer.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
 
 using namespace doris;
@@ -709,17 +712,12 @@ TEST(ColumnMetaAccessorTest, FooterSizeWithManyColumnsExternalVsInline) {
     EXPECT_LT(external_footer_size, inline_footer_size / 10);
 }
 
-// Verify that requesting the first column iterator increases meta_mem_usage() by the
-// allocated capacity of one V3 external-meta offset table, measured in bytes.
-TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentMetaUsage) {
+// The first column iterator loads the external metadata table after cache insertion.
+TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentCache) {
     constexpr int kNumColumns = 64;
     constexpr int kNumRowsPerColumn = 32;
 
-    {
-        auto fs = io::global_local_filesystem();
-        static_cast<void>(fs->delete_directory(kTestDir));
-        ASSERT_TRUE(fs->create_directory(kTestDir).ok());
-    }
+    const test::ScopedTempDirectory segment_dir("external_meta_cache_charge");
 
     std::vector<TabletColumnPtr> columns;
     columns.reserve(kNumColumns);
@@ -747,21 +745,33 @@ TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentMetaUsage) {
     std::string external_segment_path;
     build_segment(opts, external_schema,
                   /*segment_id=*/0, external_schema, kNumRowsPerColumn, generator,
-                  &external_segment, std::string(kTestDir), &external_segment_path);
+                  &external_segment, segment_dir.path().string(), &external_segment_path);
     ASSERT_NE(external_segment, nullptr);
 
-    // Segment::open (run inside build_segment) estimates meta_mem_usage without the table.
-    int64_t before = external_segment->meta_mem_usage();
+    // Construct with a dummy backing cache to avoid replacing the global cache's metrics.
+    // BE_TEST temporarily replaces the policy registration even for a dummy cache.
+    SegmentCache cache(0, 0);
+    CacheManager::instance()->register_cache(SegmentLoader::instance()->_segment_cache.get());
+    cache._cache = std::shared_ptr<Cache>(new ShardedLRUCache("external_meta_cache_charge", 1 << 20,
+                                                              LRUCacheType::SIZE, 1, 0, true));
 
-    // Request an iterator to initialize the column metadata and update meta_mem_usage().
+    const SegmentCache::CacheKey key(external_segment->rowset_id(), external_segment->id());
+    const auto baseline_metadata = external_segment->meta_mem_usage();
+    {
+        SegmentCacheHandle handle;
+        cache.insert(key, *new SegmentCache::CacheValue(external_segment), &handle);
+    }
+    ASSERT_EQ(cache.get_element_count(), 1);
+    const auto baseline_usage = cache.get_usage();
+    const auto baseline_tracked = cache.mem_consumption();
+    ASSERT_EQ(cache.value_mem_consumption(), baseline_metadata);
+
     OlapReaderStatistics stats;
     StorageReadOptions read_options(stats);
     ColumnIteratorUPtr iter;
     Status st =
             external_segment->new_column_iterator(external_schema->column(0), &iter, &read_options);
     ASSERT_TRUE(st.ok()) << st.to_json();
-
-    int64_t after = external_segment->meta_mem_usage();
 
     // Independently derive the expected resident bytes from the on-disk footer.
     auto fs = io::global_local_filesystem();
@@ -774,8 +784,19 @@ TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentMetaUsage) {
     ASSERT_TRUE(ExternalColMetaUtil::parse_external_meta_pointers(external_footer, &ptrs).ok());
     ASSERT_GT(ptrs.entries.size(), 0);
 
-    EXPECT_EQ(after - before, static_cast<int64_t>(ptrs.bytes_used()));
-    EXPECT_GT(ptrs.bytes_used(), 0);
+    const auto table_bytes = static_cast<int64_t>(ptrs.bytes_used());
+    ASSERT_GT(table_bytes, 0);
+
+    EXPECT_EQ(external_segment->meta_mem_usage(), baseline_metadata + table_bytes);
+    EXPECT_EQ(cache.get_usage(), baseline_usage + table_bytes);
+    EXPECT_EQ(cache.mem_consumption(), baseline_tracked + table_bytes);
+    EXPECT_EQ(cache.value_mem_consumption(), baseline_metadata + table_bytes);
+
+    cache.erase(key);
+    EXPECT_EQ(cache.get_element_count(), 0);
+    EXPECT_EQ(cache.get_usage(), 0);
+    EXPECT_EQ(cache.mem_consumption(), 0);
+    EXPECT_EQ(cache.value_mem_consumption(), 0);
 }
 
 TEST(ColumnMetaAccessorTest, RowStoreColumnDoesNotUseDictEncoding) {
