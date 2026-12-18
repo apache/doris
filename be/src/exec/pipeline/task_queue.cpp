@@ -134,7 +134,7 @@ PipelineTaskSPtr PriorityTaskQueue::take(int* queue_level, uint32_t timeout_ms) 
 }
 
 Status PriorityTaskQueue::push(PipelineTaskSPtr task) {
-    auto level = _compute_level(task->get_runtime_ns());
+    auto level = _compute_level(task->get_scheduling_runtime_ns());
     std::unique_lock<std::mutex> lock(_work_size_mutex);
     if (_closed) {
         return Status::InternalError("WorkTaskQueue closed");

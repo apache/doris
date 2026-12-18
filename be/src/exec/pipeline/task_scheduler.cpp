@@ -103,14 +103,14 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        // The task is already running, maybe block in now dependency wake up by other thread
-        // but the block thread still hold the task, so put it back to the queue, until the hold
-        // thread set task->set_running(false)
-        // set_running return the old value
+        // A wake-up can requeue a task before its worker releases it. Failed attempts
+        // consume no execution time, so a busy task could keep winning at level 0.
         if (task->set_running(true)) {
+            task->add_penalty(100 * NANOS_PER_MILLIS);
             static_cast<void>(_task_queue.push_back(task, index));
             continue;
         }
+        task->reset_penalty();
 
         if (task->is_finalized()) {
             task->set_running(false);

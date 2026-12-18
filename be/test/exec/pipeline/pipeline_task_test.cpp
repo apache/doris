@@ -35,6 +35,7 @@
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/revokable_task.h"
 #include "exec/pipeline/task_queue.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/spill/spill_file.h"
@@ -861,6 +862,65 @@ public:
 private:
     RuntimeProfile::Counter _core_changes {TUnit::UNIT};
 };
+
+TEST_F(PipelineTaskTest, TEST_BUSY_REVOCATION_YIELDS_TO_READY_TASK) {
+    // Stop after each acquisition attempt so a broken retry policy fails without spinning.
+    struct SingleAttemptTask final : SchedulerAccountingTask {
+        explicit SingleAttemptTask(TaskScheduler& scheduler) : _scheduler(scheduler) {}
+
+        bool set_running(bool running) override {
+            _scheduler._need_to_stop = true;
+            return PipelineTask::set_running(running);
+        }
+
+        Status execute(bool* /*done*/) override {
+            executed = true;
+            return Status::OK();
+        }
+
+        TaskScheduler& _scheduler;
+        bool executed = false;
+    };
+
+    TaskScheduler scheduler(1, "retry_penalty", nullptr);
+    auto run_once = [&]() {
+        scheduler._need_to_stop = false;
+        scheduler._do_work(0);
+    };
+    auto owner = std::make_shared<SingleAttemptTask>(scheduler);
+    ASSERT_FALSE(owner->set_running(true));
+    auto revoke = std::make_shared<RevokableTask>(owner, nullptr);
+    auto peer = std::make_shared<SingleAttemptTask>(scheduler);
+    peer->_fragment_context = _context;
+    // Only the sum of elapsed time and the outstanding penalty puts this peer at level 1.
+    peer->inc_runtime_ns(950'000'000);
+    peer->add_penalty(100'000'000);
+    auto& queue = scheduler._task_queue._prio_task_queues[0];
+    queue.inc_sub_queue_runtime(1, 1'000'000);
+    ASSERT_TRUE(scheduler.submit(peer).ok());
+    ASSERT_TRUE(scheduler.submit(revoke).ok());
+
+    // Level 0 includes 1s. The eleventh retry puts the wrapper behind the level-1 peer.
+    for (uint64_t i = 1; i <= 11; ++i) {
+        run_once();
+        ASSERT_EQ(revoke->get_scheduling_runtime_ns(), i * 100'000'000);
+        ASSERT_FALSE(peer->executed);
+    }
+    EXPECT_EQ(revoke->get_runtime_ns(), 0);
+    EXPECT_EQ(owner->get_scheduling_runtime_ns(), 0);
+    EXPECT_DOUBLE_EQ(queue._sub_queues[0].get_vruntime(), 0);
+    run_once();
+    ASSERT_TRUE(peer->executed);
+    EXPECT_EQ(peer->get_scheduling_runtime_ns(), peer->get_runtime_ns());
+    EXPECT_TRUE(owner->is_running());
+
+    // Even a finalized task clears the penalty as soon as it acquires the running flag.
+    owner->_exec_state = PipelineTask::State::FINALIZED;
+    owner->set_running(false);
+    run_once();
+    EXPECT_EQ(revoke->get_scheduling_runtime_ns(), 0);
+    EXPECT_FALSE(owner->is_running());
+}
 
 TEST_F(PipelineTaskTest, TEST_ENQUEUE_DURING_RUNTIME_ACCOUNTING) {
     MultiCoreTaskQueue queue(2);
