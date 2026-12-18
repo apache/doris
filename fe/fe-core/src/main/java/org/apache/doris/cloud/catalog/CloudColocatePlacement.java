@@ -17,48 +17,20 @@
 
 package org.apache.doris.cloud.catalog;
 
-import com.google.common.base.Preconditions;
-import com.google.common.hash.Hashing;
-
-import java.util.Arrays;
-
 public class CloudColocatePlacement {
-    @FunctionalInterface
-    interface ScoreFunction {
-        long score(long grpId, long idx, long beId);
-    }
-
     private CloudColocatePlacement() {
     }
 
     public static long score(long grpId, long idx, long beId) {
-        return Hashing.murmur3_128().newHasher()
-                .putLong(grpId)
-                .putLong(idx)
-                .putLong(beId)
-                .hash()
-                .asLong();
+        return CloudRendezvousHash.score(grpId, idx, beId);
     }
 
     public static long pickBackendId(long grpId, long idx, long[] candidateBeIds) {
-        return pickBackendId(grpId, idx, candidateBeIds, CloudColocatePlacement::score);
+        return CloudRendezvousHash.pickBackendId(grpId, idx, candidateBeIds);
     }
 
-    static long pickBackendId(long grpId, long idx, long[] candidateBeIds, ScoreFunction scoreFunction) {
-        Preconditions.checkArgument(candidateBeIds.length > 0);
-        long[] sortedBeIds = Arrays.copyOf(candidateBeIds, candidateBeIds.length);
-        Arrays.sort(sortedBeIds);
-
-        long pickedBeId = sortedBeIds[0];
-        long maxScore = scoreFunction.score(grpId, idx, pickedBeId);
-        for (int i = 1; i < sortedBeIds.length; i++) {
-            long beId = sortedBeIds[i];
-            long score = scoreFunction.score(grpId, idx, beId);
-            if (score > maxScore || (score == maxScore && beId < pickedBeId)) {
-                maxScore = score;
-                pickedBeId = beId;
-            }
-        }
-        return pickedBeId;
+    static long pickBackendId(long grpId, long idx, long[] candidateBeIds,
+            CloudRendezvousHash.ScoreFunction scoreFunction) {
+        return CloudRendezvousHash.pickBackendId(grpId, idx, candidateBeIds, scoreFunction);
     }
 }
