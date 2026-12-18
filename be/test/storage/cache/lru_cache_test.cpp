@@ -626,34 +626,62 @@ TEST_F(CacheTest, UpdateChargeIfResidentDoesNotEvictGrowingEntry) {
     }
 }
 
-TEST_F(CacheTest, UpdateChargeIfResidentMissMatchesLookupMiss) {
-    // A missing key must not be created or charged: update_charge_if_resident only mirrors the
-    // admission-record refresh that a lookup miss performs.
-    const size_t key_hash = 3;
-    CacheKey key("miss");
+TEST_F(CacheTest, UpdateChargeIfResidentRefreshesLruKAdmission) {
+    LRUCache cache(LRUCacheType::SIZE, true);
+    cache.set_capacity(1024);
+    CacheKey resident("fill"), first("keyA"), second("keyB"), newcomer("keyC");
+    cache.release(cache.insert(resident, 1, new CacheValue(EncodeValue(1)), 800));
 
-    auto state_after = [&](bool use_lookup) {
-        LRUCache cache(LRUCacheType::SIZE, true);
-        cache.set_capacity(1024);
-        CacheKey resident("fill");
-        cache.release(cache.insert(resident, 1, new CacheValue(EncodeValue(1)), 800));
-        auto* rejected = cache.insert(key, key_hash, new CacheValue(EncodeValue(2)), 800);
-        EXPECT_EQ(cache.lookup(key, key_hash), nullptr);
-        cache.release(rejected);
-        if (use_lookup) {
-            EXPECT_EQ(cache.lookup(key, key_hash), nullptr);
-        } else {
-            auto matches = [](const void*) { return true; };
-            cache.update_charge_if_resident(key, key_hash, matches, 4096, 128, true);
-        }
-        return std::make_pair(cache.get_usage(), cache.get_element_count());
+    // The resident makes all three candidates miss admission on their first insert.
+    // The history has room for two of their weights. Observe admission only after
+    // the newcomer arrives so ordinary lookups cannot refresh a candidate.
+    cache.release(cache.insert(first, 2, new CacheValue(EncodeValue(2)), 350));
+    cache.release(cache.insert(second, 3, new CacheValue(EncodeValue(3)), 350));
+    ASSERT_EQ(cache.get_usage(), 800 + kHandleSize);
+    ASSERT_EQ(cache.get_element_count(), 1);
+    auto matches = [](const void*) { return true; };
+    cache.update_charge_if_resident(first, 2, matches, 4096, 128, true);
+    EXPECT_EQ(cache.get_usage(), 800 + kHandleSize);
+    EXPECT_EQ(cache.get_element_count(), 1);
+
+    cache.release(cache.insert(newcomer, 4, new CacheValue(EncodeValue(4)), 350));
+    cache.release(cache.insert(first, 2, new CacheValue(EncodeValue(2)), 350));
+    auto* admitted = cache.lookup(first, 2);
+    EXPECT_NE(admitted, nullptr);
+    cache.release(admitted);
+    EXPECT_EQ(cache.get_usage(), 350 + kHandleSize);
+    auto* evicted = cache.lookup(resident, 1);
+    EXPECT_EQ(evicted, nullptr);
+    cache.release(evicted);
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentTouchesReplacementWithoutChargingIt) {
+    LRUCache cache(LRUCacheType::SIZE, false);
+    cache.set_capacity(1024);
+    cache.set_element_count_capacity(2);
+    CacheKey replaced("keyA"), other("keyB"), newcomer("keyC");
+    cache.release(cache.insert(replaced, 1, new CacheValue(EncodeValue(1)), 100));
+    auto* replacement = new CacheValue(EncodeValue(2));
+    cache.release(cache.insert(replaced, 1, replacement, 100));
+    cache.release(cache.insert(other, 2, new CacheValue(EncodeValue(3)), 100));
+    ASSERT_EQ(cache.get_element_count(), 2);
+
+    // Completion for the old value refreshes the current key without changing its weight.
+    auto matches_old_value = [](const void* entry) {
+        return DecodeValue(static_cast<const CacheValue*>(entry)->value) == 1;
     };
+    cache.update_charge_if_resident(replaced, 1, matches_old_value, 900, 0, true);
+    EXPECT_EQ(cache.get_usage(), 2 * (100 + kHandleSize));
+    cache.release(cache.insert(newcomer, 3, new CacheValue(EncodeValue(4)), 100));
 
-    // A miss never inserts the rejected entry, so usage stays at the resident entry in both paths.
-    EXPECT_EQ(state_after(true), state_after(false));
-    const auto [usage, elements] = state_after(false);
-    EXPECT_EQ(usage, 800 + kHandleSize);
-    EXPECT_EQ(elements, 1);
+    auto* victim = cache.lookup(other, 2);
+    EXPECT_EQ(victim, nullptr);
+    cache.release(victim);
+    auto* retained = cache.lookup(replaced, 1);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(reinterpret_cast<LRUHandle*>(retained)->value, replacement);
+    cache.release(retained);
+    EXPECT_EQ(cache.get_usage(), 2 * (100 + kHandleSize));
 }
 
 TEST_F(CacheTest, Usage) {
