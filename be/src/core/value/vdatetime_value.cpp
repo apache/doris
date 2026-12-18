@@ -33,6 +33,7 @@
 #include <chrono> // IWYU pragma: keep
 // IWYU pragma: no_include <bits/std_abs.h>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "common/compiler_util.h"
@@ -1799,8 +1800,7 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
     const char* val = value;
     const char* val_end = value + value_len;
 
-    bool already_set_time_part = false; // skip time part in the end's setting.
-
+    std::optional<DateV2Value<DateTimeV2ValueType>> composite_time;
     uint32_t part_used = 0;
     constexpr int YEAR_PART = 1U << 0;
     constexpr int MONTH_PART = 1U << 1;
@@ -1810,7 +1810,7 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
     constexpr int YEARDAY_PART = 1U << 4;
     constexpr int WEEK_NUM_PART = 1U << 5;
     constexpr int SPECIAL_DATE_PART = WEEKDAY_PART | YEARDAY_PART | WEEK_NUM_PART;
-    [[maybe_unused]] constexpr int DATE_PART = NORMAL_DATE_PART | SPECIAL_DATE_PART;
+    constexpr int DATE_PART = NORMAL_DATE_PART | SPECIAL_DATE_PART;
     constexpr int HOUR_PART = 1U << 6;
     constexpr int MINUTE_PART = 1U << 7;
     constexpr int SECOND_PART = 1U << 8;
@@ -1829,6 +1829,7 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
     bool hour_system_12 = false;
 
     auto [year, month, day, hour, minute, second, microsecond] = std::tuple {0, 0, 0, 0, 0, 0, 0};
+
     while (ptr < end && val < val_end) {
         // Skip space character
         while (val < val_end && check_space(*val)) {
@@ -1839,7 +1840,8 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
             const char* tmp = nullptr;
             int64_t int_value = 0;
             ptr++;
-            switch (*ptr++) {
+            const char specifier = *ptr++;
+            switch (specifier) {
                 // Year
             case 'y':
                 // Year, numeric (two digits)
@@ -2058,35 +2060,17 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
                 val = tmp;
                 part_used |= WEEK_NUM_PART;
                 break;
-            case 'r': {
-                if constexpr (is_datetime) {
-                    DateV2Value<DateTimeV2ValueType> tmp_val;
-                    if (!tmp_val.from_date_format_str("%I:%i:%S %p", 11, val, val_end - val,
-                                                      &tmp)) {
-                        return false;
-                    }
-                    this->date_v2_value_.hour_ = tmp_val.hour();
-                    this->date_v2_value_.minute_ = tmp_val.minute();
-                    this->date_v2_value_.second_ = tmp_val.second();
-                    val = tmp;
-                    part_used |= TIME_PART;
-                    already_set_time_part = true;
-                    break;
-                } else {
-                    return false;
-                }
-            }
+            case 'r':
             case 'T': {
                 if constexpr (is_datetime) {
-                    DateV2Value<DateTimeV2ValueType> tmp_val;
-                    if (!tmp_val.from_date_format_str("%H:%i:%S", 8, val, val_end - val, &tmp)) {
+                    const std::string_view time_format =
+                            specifier == 'r' ? "%I:%i:%S %p" : "%H:%i:%S";
+                    auto& time = composite_time.emplace();
+                    if (!time.from_date_format_str(time_format.data(), time_format.size(), val,
+                                                   val_end - val, &tmp)) {
                         return false;
                     }
-                    this->date_v2_value_.hour_ = tmp_val.hour();
-                    this->date_v2_value_.minute_ = tmp_val.minute();
-                    this->date_v2_value_.second_ = tmp_val.second();
                     part_used |= TIME_PART;
-                    already_set_time_part = true;
                     val = tmp;
                     break;
                 } else {
@@ -2165,67 +2149,64 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
         }
         hour = (hour % 12) + half_day;
     }
+    // %T and %r take precedence over individual clock fields, but never supply %f.
+    if (composite_time) {
+        hour = composite_time->hour();
+        minute = composite_time->minute();
+        second = composite_time->second();
+    }
     if (sub_val_end) {
         *sub_val_end = val;
     }
 
-    // Compute timestamp type
-    if (part_used & FRAC_PART) {
-        if constexpr (!is_datetime) {
-            return false;
-        }
-    } else if (part_used & TIME_PART) {
-        if constexpr (!is_datetime) {
+    if constexpr (!is_datetime) {
+        if (part_used & TIME_PART) {
             return false;
         }
     }
 
-    // Year day
-    if (yearday > 0) {
-        uint64_t days = doris::calc_daynr(year, 1, 1) + yearday - 1;
-        if (!get_date_from_daynr(days)) {
-            return false;
+    const bool has_week_date = week_num >= 0 && weekday > 0;
+    if (yearday > 0 || has_week_date) {
+        // get_date_from_daynr preserves the clock. Supply the validated time, including
+        // %f, before conversion so we never read stale bits from the output column.
+        DateV2Value<T> result;
+        if constexpr (is_datetime) {
+            if (!result.check_range_and_set_time(0, 0, 0, hour, minute, second, microsecond,
+                                                 /*only_time_part=*/true)) {
+                return false;
+            }
         }
-    }
-    // weekday
-    if (week_num >= 0 && weekday > 0) {
-        // Check
-        if ((strict_week_number &&
-             (strict_week_number_year < 0 || strict_week_number_year_type != sunday_first)) ||
-            (!strict_week_number && strict_week_number_year >= 0)) {
-            return false;
+        // When both are present, validate the ordinal date first. The week date wins.
+        if (yearday > 0) {
+            uint64_t days = doris::calc_daynr(year, 1, 1) + yearday - 1;
+            if (!result.get_date_from_daynr(days)) {
+                return false;
+            }
         }
-        uint64_t days =
-                doris::calc_daynr(strict_week_number ? strict_week_number_year : year, 1, 1);
+        if (has_week_date) {
+            if ((strict_week_number &&
+                 (strict_week_number_year < 0 || strict_week_number_year_type != sunday_first)) ||
+                (!strict_week_number && strict_week_number_year >= 0)) {
+                return false;
+            }
+            uint64_t days =
+                    doris::calc_daynr(strict_week_number ? strict_week_number_year : year, 1, 1);
 
-        uint8_t weekday_b = doris::calc_weekday(days, sunday_first);
+            uint8_t weekday_b = doris::calc_weekday(days, sunday_first);
 
-        if (sunday_first) {
-            days += ((weekday_b == 0) ? 0 : 7) - weekday_b + (week_num - 1) * 7 + weekday % 7;
-        } else {
-            days += ((weekday_b <= 3) ? 0 : 7) - weekday_b + (week_num - 1) * 7 + weekday - 1;
+            if (sunday_first) {
+                days += ((weekday_b == 0) ? 0 : 7) - weekday_b + (week_num - 1) * 7 + weekday % 7;
+            } else {
+                days += ((weekday_b <= 3) ? 0 : 7) - weekday_b + (week_num - 1) * 7 + weekday - 1;
+            }
+            if (!result.get_date_from_daynr(days)) {
+                return false;
+            }
         }
-        if (!get_date_from_daynr(days)) {
-            return false;
-        }
-    }
-    // 1. already_set_date_part means _year, _month, _day be set, so we only set time part
-    // 2. already_set_time_part means _hour, _minute, _second, _microsecond be set,
-    //    so we only need to set date part
-    // 3. if both are true, means all part of date_time be set, no need check_range_and_set_time
-    bool already_set_date_part = yearday > 0 || (week_num >= 0 && weekday > 0);
-    if (already_set_date_part && already_set_time_part) {
+        *this = result;
         return true;
     }
-    if (already_set_date_part) {
-        if constexpr (is_datetime) {
-            return check_range_and_set_time(date_v2_value_.year_, date_v2_value_.month_,
-                                            date_v2_value_.day_, hour, minute, second, microsecond);
-        } else {
-            return check_range_and_set_time(date_v2_value_.year_, date_v2_value_.month_,
-                                            date_v2_value_.day_, 0, 0, 0, 0);
-        }
-    }
+
     // complete default month/day
     if (!(part_used & ~NORMAL_DATE_PART)) { // Ymd part only
         if (!(part_used & DAY_PART)) {
@@ -2238,17 +2219,8 @@ bool DateV2Value<T>::from_date_format_str(const char* format, int format_len, co
 
     // When called as a sub-parser (e.g. %T -> "%H:%i:%S"), only time parts are parsed,
     // year/month/day remain 0. Skip date validation in that case to avoid false rejection.
-    bool only_time_part = sub_val_end && !(part_used & (NORMAL_DATE_PART | SPECIAL_DATE_PART));
+    const bool only_time_part = sub_val_end && !(part_used & DATE_PART);
 
-    if (already_set_time_part) {
-        if constexpr (is_datetime) {
-            return check_range_and_set_time(year, month, day, date_v2_value_.hour_,
-                                            date_v2_value_.minute_, date_v2_value_.second_,
-                                            microsecond, only_time_part);
-        } else {
-            return check_range_and_set_time(year, month, day, 0, 0, 0, 0, only_time_part);
-        }
-    }
     if constexpr (is_datetime) {
         return check_range_and_set_time(year, month, day, hour, minute, second, microsecond,
                                         only_time_part);
