@@ -28,8 +28,17 @@ For example, with Spark 3.2.x (Scala 2.12) and
 `org.apache.doris:spark-doris-connector-spark-3.2:26.1.0`, set
 `doris.read.mode=arrow` and `doris.read.arrow-flight-sql.port=8070`.
 Replace `8070` with the FE's configured `arrow_flight_sql_port`. If you omit
-the port and discovery fails, this version falls back to Thrift. Verify that
-the job uses Flight SQL before upgrading Doris.
+the port and discovery fails, this version falls back to Thrift.
+
+Spark executors submit queries to the FE and fetch rows from the BE
+endpoints listed in `FlightInfo`. Make sure they can reach each BE's
+`arrow_flight_sql_port` (default `8050`) or the
+[configured Flight SQL proxy](https://doris.apache.org/docs/dev/connection-integration/arrow-flight-sql/#multiple-bes-sharing-the-same-external-access-ip).
+
+Before upgrading the first BE to Doris 5.0, read a table and check the
+connector logs to verify that the job uses Flight SQL without falling back
+to Thrift. During a rolling upgrade, upgraded BEs reject legacy
+`open_scanner` calls with `UNKNOWN_METHOD`.
 
 This series of sample codes mainly shows how to use spark and spark doris connector to read data from doris table.
 here give some code examples using java and scala language.
