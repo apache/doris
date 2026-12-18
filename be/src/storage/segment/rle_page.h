@@ -27,8 +27,9 @@
 #include "storage/segment/page_decoder.h" // for PageDecoder
 #include "storage/types.h"                // for TypeTraits
 #include "util/coding.h"                  // for encode_fixed32_le/decode_fixed32_le
-#include "util/rle_encoding.h"            // for RleEncoder/RleDecoder
-#include "util/slice.h"                   // for OwnedSlice
+#include "util/defer_op.h"
+#include "util/rle_encoding.h" // for RleEncoder/RleDecoder
+#include "util/slice.h"        // for OwnedSlice
 
 namespace doris {
 namespace segment_v2 {
@@ -221,27 +222,37 @@ public:
         }
 
         auto& data = assert_cast<Column&>(*dst).get_data();
+        // A later skip, Get or allocation can fail after earlier rows were appended.
+        const size_t original_size = data.size();
+        bool committed = false;
+        Defer rollback([&] {
+            if (!committed) {
+                data.resize_assume_reserved(original_size);
+            }
+        });
+
         auto decoder = _rle_decoder;
         size_t index = _cur_index;
         size_t read_count = 0;
         RETURN_IF_CATCH_EXCEPTION({
-            data.reserve(data.size() + *n);
             for (; read_count < *n; ++read_count) {
                 const ordinal_t ord = rowids[read_count] - page_first_ordinal;
                 if (UNLIKELY(ord >= _num_elements)) {
                     break;
                 }
-                if (!_seek(decoder, index, ord) || !decoder.Get(data.end() + read_count))
-                        [[unlikely]] {
+                CppType value;
+                if (!_seek(decoder, index, ord) || !decoder.Get(&value)) [[unlikely]] {
                     return Status::Corruption("Truncated RLE page at position {}", ord);
                 }
+                // Short reads from multiple segments share one column. Keep its normal growth policy.
+                data.push_back(value);
                 index = ord + 1;
             }
         });
-        data.resize_assume_reserved(data.size() + read_count);
         _rle_decoder = decoder;
         _cur_index = index;
         *n = read_count;
+        committed = true;
         return Status::OK();
     }
 

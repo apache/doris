@@ -1574,20 +1574,21 @@ TEST_F(ColumnReaderTest, StructLazyMapReadAllowsDifferentChildOrdinals) {
     }
 }
 
-TEST_F(ColumnReaderTest, NullableBooleanRowIdsReserveBeforeSplittingRuns) {
+TEST_F(ColumnReaderTest, NullableBooleanRowIdsKeepCapacityAcrossRuns) {
     constexpr size_t num_rows = 2048;
     constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
-    // Observe capacity before the first one-value read, not just the final allocation.
+    // The first one-value append should already leave room for the remaining runs.
     class CheckingDecoder final : public RlePageDecoder<type> {
     public:
         using RlePageDecoder::RlePageDecoder;
 
         Status read_by_rowids(const rowid_t* ids, ordinal_t first, size_t* n,
                               MutableColumnPtr& dst) override {
-            const auto& data = assert_cast<const ColumnUInt8&>(*dst).get_data();
             EXPECT_EQ(1U, *n);
+            RETURN_IF_ERROR(RlePageDecoder::read_by_rowids(ids, first, n, dst));
+            const auto& data = assert_cast<const ColumnUInt8&>(*dst).get_data();
             EXPECT_GE(data.capacity(), size_t {num_rows});
-            return RlePageDecoder::read_by_rowids(ids, first, n, dst);
+            return Status::OK();
         }
     };
 
@@ -1618,6 +1619,59 @@ TEST_F(ColumnReaderTest, NullableBooleanRowIdsReserveBeforeSplittingRuns) {
     for (size_t i = 0; i < num_rows; ++i) {
         EXPECT_EQ(i % 2, result.get_null_map_data()[i]);
         EXPECT_EQ(1 - i % 2, values[i]);
+    }
+}
+
+TEST_F(ColumnReaderTest, BooleanRowIdsAcrossSegments) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    constexpr size_t rows_per_segment = 32;
+    constexpr size_t num_segments = 64;
+    std::array<rowid_t, rows_per_segment> rowids {};
+    for (rowid_t i = 0; i < rows_per_segment; ++i) {
+        rowids[i] = i;
+    }
+
+    // A partial update opens a new iterator per segment and appends into the same value column.
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        MutableColumnPtr dst = ColumnUInt8::create();
+        if (nullable) {
+            dst = ColumnNullable::create(std::move(dst), ColumnUInt8::create());
+        }
+        const auto& column =
+                nullable ? assert_cast<const ColumnNullable&>(*dst).get_nested_column() : *dst;
+        const auto& values = assert_cast<const ColumnUInt8&>(column).get_data();
+        // The nullable page alternates TRUE and NULL, starting with TRUE.
+        const uint8_t bitmap[] = {9, 0xAA, 0xAA, 0xAA, 0xAA};
+        const uint8_t count = nullable ? 16 : 32;
+        const uint8_t bytes[] = {count, 0, 0, 0, static_cast<uint8_t>(count * 2), 1};
+        size_t growths = 0;
+        for (size_t segment = 0; segment < num_segments; ++segment) {
+            TrackingFileColumnIterator iterator(
+                    create_test_reader(nullable, rows_per_segment, type));
+            auto* page = iterator.get_current_page();
+            page->num_rows = rows_per_segment;
+            page->has_null = nullable;
+            if (nullable) {
+                page->null_decoder = RleDecoder<bool>(bitmap, sizeof(bitmap), 1);
+            }
+            page->data_decoder = std::make_unique<RlePageDecoder<type>>(Slice(bytes, sizeof(bytes)),
+                                                                        PageDecoderOptions {});
+            ASSERT_TRUE(page->data_decoder->init().ok());
+            const auto capacity = values.capacity();
+            ASSERT_TRUE(
+                    iterator.FileColumnIterator::read_by_rowids(rowids.data(), rowids.size(), dst)
+                            .ok());
+            growths += values.capacity() != capacity;
+        }
+        EXPECT_EQ(1U, growths);
+        ASSERT_EQ(num_segments * rows_per_segment, dst->size());
+        ASSERT_EQ(dst->size(), values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            const bool is_null = nullable && i % 2 != 0;
+            EXPECT_EQ(is_null, dst->is_null_at(i));
+            EXPECT_EQ(!is_null, values[i]);
+        }
     }
 }
 

@@ -3249,12 +3249,6 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
         return Status::OK();
     }
 
-    // Alternating NULLs can split one BOOLEAN request into single-value RLE reads.
-    // Reserve the complete output before splitting it into runs.
-    if (_reader->is_nullable() && _reader->get_meta_type() == FieldType::OLAP_FIELD_TYPE_BOOL) {
-        RETURN_IF_CATCH_EXCEPTION(dst->reserve(dst->size() + count));
-    }
-
     size_t remaining = count;
     size_t total_read_count = 0;
     size_t nrows_to_read = 0;
