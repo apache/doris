@@ -53,9 +53,15 @@ class TVFTableSinkTest {
 
     @ParameterizedTest
     @CsvSource({
+            "hdfs://nn:8020, data/out_, hdfs://nn:8020",
+            "jfs://volume, data/out_, jfs://volume",
             "jfs://volume, /data/out_, jfs://volume",
             "jfs://volume/, /data/out_, jfs://volume/",
+            "viewfs:///, data/out_, viewfs:///",
             "viewfs:///, /data/out_, viewfs:///",
+            "oss://bucket, data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com, data/report #1_%, "
+                    + "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
             "oss://bucket, /data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
             "oss://bucket, oss://bucket/data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
             "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com, /data/my report_, "
@@ -82,6 +88,19 @@ class TVFTableSinkTest {
         String prefix = expectedRoot.endsWith("/") ? expectedRoot : expectedRoot + "/";
         String fileName = path.substring(path.lastIndexOf('/') + 1);
         Assertions.assertEquals(prefix + "data/" + fileName, thrift.getFilePath());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "'', Property 'uri' is required.",
+            "file:/data/out_, Unsupported schema: file",
+            "file:///data/out_, Unsupported schema: file"
+    })
+    void defaultFsDoesNotOverrideInvalidPaths(String path, String expectedError) {
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs",
+                Map.of("fs.defaultFS", "jfs://volume", "file_path", path, "format", "csv"), List.of());
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, sink::bindDataSink);
+        Assertions.assertTrue(error.getMessage().contains(expectedError), error::getMessage);
     }
 
     @Test
