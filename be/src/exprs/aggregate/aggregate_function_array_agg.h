@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "common/compiler_util.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/column/column_array.h"
@@ -26,10 +27,12 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/primitive_type.h"
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_collect_reserve_helper.h"
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -53,7 +56,17 @@ struct AggregateFunctionArrayAggData {
                 assert_cast<ColumnNullable&>(*column_data).get_nested_column_ptr().get());
     }
 
+    NO_INLINE void reserve_for_first_row() {
+        null_map->reserve(1);
+        nested_column->get_data().reserve(1);
+    }
+
     void add(const IColumn& column, size_t row_num) {
+        // Reserve both the nullable value and null-map leaves before a small group's first row.
+        if (UNLIKELY(null_map->capacity() == 0)) {
+            reserve_for_first_row();
+        }
+        DCHECK_GT(nested_column->get_data().capacity(), 0);
         const auto& col = assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(column);
         const auto& vec =
                 assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(col.get_nested_column())
@@ -64,16 +77,36 @@ struct AggregateFunctionArrayAggData {
     }
 
     void deserialize_and_merge(const IColumn& column, size_t row_num) {
-        const auto& to_arr = assert_cast<const ColumnArray&>(column);
-        const auto& to_nested_col = to_arr.get_data();
-        const auto* col_null = assert_cast<const ColumnNullable*>(&to_nested_col);
-        const auto& vec = assert_cast<const ColVecType&>(col_null->get_nested_column()).get_data();
-        auto start = to_arr.get_offsets()[row_num - 1];
-        auto end = start + to_arr.get_offsets()[row_num] - to_arr.get_offsets()[row_num - 1];
-        for (auto i = start; i < end; ++i) {
-            null_map->push_back(col_null->get_null_map_data()[i]);
-            nested_column->get_data().push_back(vec[i]);
+        const auto& to_arr = assert_cast<const ColumnArray&, TypeCheckOnRelease::DISABLE>(column);
+        const auto& offsets = to_arr.get_offsets();
+        const auto start = offsets[static_cast<ssize_t>(row_num) - 1];
+        const auto length = offsets[row_num] - start;
+        if (length == 0) {
+            return;
         }
+        const auto& col_null =
+                assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(to_arr.get_data());
+        const auto& src_null = col_null.get_null_map_data();
+        const auto& src_vec = assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(
+                                      col_null.get_nested_column())
+                                      .get_data();
+        DCHECK_LE(start + length, src_null.size());
+        DCHECK_EQ(src_null.size(), src_vec.size());
+        if (length == 1) {
+            if (UNLIKELY(null_map->capacity() == 0)) {
+                reserve_for_first_row();
+            }
+            DCHECK_GT(nested_column->get_data().capacity(), 0);
+            null_map->push_back(src_null[start]);
+            nested_column->get_data().push_back(src_vec[start]);
+            return;
+        }
+        null_map->reserve(null_map->size() + length);
+        null_map->insert_assume_reserved(src_null.begin() + start,
+                                         src_null.begin() + start + length);
+        auto& dst_vec = nested_column->get_data();
+        dst_vec.reserve(dst_vec.size() + length);
+        dst_vec.insert_assume_reserved(src_vec.begin() + start, src_vec.begin() + start + length);
     }
 
     void reset() {
@@ -127,7 +160,10 @@ struct AggregateFunctionArrayAggData {
     }
 
     void merge(const Self& rhs) {
-        column_data->insert_range_from(*rhs.column_data, 0, rhs.column_data->size());
+        const size_t rows = rhs.null_map->size();
+        if (rows != 0) {
+            column_data->insert_range_from(*rhs.column_data, 0, rows);
+        }
     }
 };
 
@@ -150,7 +186,26 @@ struct AggregateFunctionArrayAggData<T> {
                 assert_cast<ColumnNullable&>(*column_data).get_nested_column_ptr().get());
     }
 
+    void reserve_offsets_for_first_append(size_t rows) {
+        // Empty strings need offsets but no chars. Reserving offsets before insert_range_from
+        // also prevents ColumnString::insert_range_from -> offsets.assign from rounding the row
+        // count up before accounting for padding when offsets is empty.
+        auto& offsets = nested_column->get_offsets();
+        if (rows != 0 && offsets.empty()) {
+            offsets.reserve(rows);
+        }
+    }
+
+    NO_INLINE void reserve_for_first_row() {
+        null_map->reserve(1);
+        nested_column->get_offsets().reserve(1);
+    }
+
     void add(const IColumn& column, size_t row_num) {
+        if (UNLIKELY(null_map->capacity() == 0)) {
+            reserve_for_first_row();
+        }
+        DCHECK_GT(nested_column->get_offsets().capacity(), 0);
         const auto& col = assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(column);
         const auto& vec = assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(
                 col.get_nested_column());
@@ -160,16 +215,31 @@ struct AggregateFunctionArrayAggData<T> {
     }
 
     void deserialize_and_merge(const IColumn& column, size_t row_num) {
-        auto& to_arr = assert_cast<const ColumnArray&>(column);
-        auto& to_nested_col = to_arr.get_data();
-        auto col_null = assert_cast<const ColumnNullable*>(&to_nested_col);
-        const auto& vec = assert_cast<const ColVecType&>(col_null->get_nested_column());
-        auto start = to_arr.get_offsets()[row_num - 1];
-        auto end = start + to_arr.get_offsets()[row_num] - to_arr.get_offsets()[row_num - 1];
-        for (auto i = start; i < end; ++i) {
-            null_map->push_back(col_null->get_null_map_data()[i]);
-            nested_column->insert_from(vec, i);
+        const auto& to_arr = assert_cast<const ColumnArray&, TypeCheckOnRelease::DISABLE>(column);
+        const auto& offsets = to_arr.get_offsets();
+        const auto start = offsets[static_cast<ssize_t>(row_num) - 1];
+        const auto length = offsets[row_num] - start;
+        if (length == 0) {
+            return;
         }
+        const auto& col_null =
+                assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(to_arr.get_data());
+        const auto& src_null = col_null.get_null_map_data();
+        DCHECK_LE(start + length, src_null.size());
+        if (length == 1) {
+            if (UNLIKELY(null_map->capacity() == 0)) {
+                reserve_for_first_row();
+            }
+            DCHECK_GT(nested_column->get_offsets().capacity(), 0);
+            null_map->push_back(src_null[start]);
+            nested_column->insert_from(col_null.get_nested_column(), start);
+            return;
+        }
+        null_map->reserve(null_map->size() + length);
+        null_map->insert_assume_reserved(src_null.begin() + start,
+                                         src_null.begin() + start + length);
+        reserve_offsets_for_first_append(length);
+        nested_column->insert_range_from(col_null.get_nested_column(), start, length);
     }
 
     void reset() {
@@ -207,7 +277,7 @@ struct AggregateFunctionArrayAggData<T> {
         size_t size = 0;
         buf.read_binary(size);
         null_map->resize(size);
-        nested_column->reserve(size);
+        nested_column->get_offsets().reserve(size);
         for (size_t i = 0; i < size; i++) {
             buf.read_binary(null_map->data()[i]);
         }
@@ -220,7 +290,12 @@ struct AggregateFunctionArrayAggData<T> {
     }
 
     void merge(const Self& rhs) {
-        column_data->insert_range_from(*rhs.column_data, 0, rhs.column_data->size());
+        const size_t rows = rhs.null_map->size();
+        if (rows == 0) {
+            return;
+        }
+        reserve_offsets_for_first_append(rows);
+        column_data->insert_range_from(*rhs.column_data, 0, rows);
     }
 };
 
@@ -238,15 +313,18 @@ struct AggregateFunctionArrayAggData<T> {
         column_data = column_type->create_column();
     }
 
-    void add(const IColumn& column, size_t row_num) { column_data->insert_from(column, row_num); }
+    void add(const IColumn& column, size_t row_num) {
+        reserve_generic_collect_column_for_first_append<T, true>(*column_data, 1);
+        column_data->insert_from(column, row_num);
+    }
 
     void deserialize_and_merge(const IColumn& column, size_t row_num) {
-        const auto& to_arr = assert_cast<const ColumnArray&>(column);
+        const auto& to_arr = assert_cast<const ColumnArray&, TypeCheckOnRelease::DISABLE>(column);
         const auto& to_nested_col = to_arr.get_data();
-        auto start = to_arr.get_offsets()[row_num - 1];
-        auto end = start + to_arr.get_offsets()[row_num] - to_arr.get_offsets()[row_num - 1];
-        for (auto i = start; i < end; ++i) {
-            column_data->insert_from(to_nested_col, i);
+        const auto start = to_arr.get_offsets()[static_cast<ssize_t>(row_num) - 1];
+        const auto length = to_arr.get_offsets()[row_num] - start;
+        if (length != 0) {
+            column_data->insert_range_from(to_nested_col, start, length);
         }
     }
 
@@ -271,7 +349,10 @@ struct AggregateFunctionArrayAggData<T> {
     }
 
     void merge(const Self& rhs) {
-        throw Exception(ErrorCode::NOT_IMPLEMENTED_ERROR, "array_agg not support merge");
+        const size_t rows = rhs.column_data->size();
+        if (rows != 0) {
+            column_data->insert_range_from(*rhs.column_data, 0, rows);
+        }
     }
 };
 
