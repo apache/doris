@@ -46,6 +46,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalView;
@@ -66,6 +67,7 @@ import org.apache.doris.nereids.analyzer.Unbound;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.hint.LeadingHint;
@@ -112,12 +114,16 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOdbcScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPreAggOnHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSchemaScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTestScan;
@@ -149,6 +155,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -1064,9 +1071,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
         try {
             if (view.legacyDefinition() != null) {
                 return parseAndAnalyzeExternalView(table, currentCatalog,
-                        table.getDatabase().getFullName(), selection.sql(), context);
+                        table.getDatabase().getFullName(), view.legacyDefinition(), context);
             }
-            Plan body = parseAndAnalyzeView(table, selection.sql(), context, true);
+            Plan body = parseAndAnalyzeView(table, selection.sql(), context, true).second;
             List<Column> columns = ConnectorColumnConverter.convertColumns(view.columns());
             return new LogicalView<>(new ExternalView(table, selection.sql(), columns),
                     projectDeclaredColumns(viewName, columns, body));
@@ -1077,8 +1084,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
     }
 
     /**
-     * Analyzes a view of a catalog without view metadata from its stored definition, in the catalog and database
-     * that hold it. Met inside an external view expansion, it joins the expansion path under the identity the table
+     * Analyzes a view of a catalog without view metadata from its stored definition.
+     * Met inside an external view expansion, it joins the expansion path under the identity the table
      * collection gives it ({@link CollectRelation#parseAndCollectFromConnectorView}), so that a cycle through such
      * views fails as a cycle instead of recursing. Read on its own, it keeps the original path, which has no cycle
      * check and reads no view metadata for an identity.
@@ -1087,15 +1094,16 @@ public class BindRelation extends OneAnalysisRuleFactory {
         String catalog = table.getCatalog().getName();
         String database = table.getDatabase().getFullName();
         StatementContext statement = context.getStatementContext();
+        ConnectorViewMetadata view = table.getViewMetadata(true);
         if (!statement.inExternalViewExpansion()) {
-            return parseAndAnalyzeExternalView(table, catalog, database, table.getViewText(), context);
+            return parseAndAnalyzeExternalView(table, catalog, database, view.legacyDefinition(), context);
         }
-        String identity = connectorViewIdentity(table, table.getViewMetadata());
+        String identity = connectorViewIdentity(table, view);
         if (!statement.enterExternalView(identity)) {
             throw new AnalysisException("Circular external view reference: " + qualifiedConnectorViewName(table));
         }
         try {
-            return parseAndAnalyzeExternalView(table, catalog, database, table.getViewText(), context);
+            return parseAndAnalyzeExternalView(table, catalog, database, view.legacyDefinition(), context);
         } finally {
             statement.leaveExternalView(identity);
         }
@@ -1107,6 +1115,11 @@ public class BindRelation extends OneAnalysisRuleFactory {
      * it; any other difference fails, so that the view returns what it declares.
      */
     static Plan projectDeclaredColumns(String viewName, List<Column> columns, Plan body) {
+        return projectDeclaredColumns(viewName, columns, body, true);
+    }
+
+    private static Plan projectDeclaredColumns(String viewName, List<Column> columns, Plan body,
+            boolean dialectMode) {
         List<Slot> slots = body.getOutput();
         if (slots.size() != columns.size()) {
             throw new AnalysisException("View " + viewName + " returns " + slots.size()
@@ -1116,13 +1129,20 @@ public class BindRelation extends OneAnalysisRuleFactory {
         for (int i = 0; i < columns.size(); i++) {
             Column column = columns.get(i);
             Slot slot = slots.get(i);
-            DataType declared = DataType.fromCatalogType(column.getType());
-            if (!ExternalViewTypes.widens(slot.getDataType(), declared)) {
-                throw new AnalysisException("View " + viewName + ": column " + column.getName() + " returns "
-                        + slot.getDataType().toSql() + ", which does not widen to its declared type "
-                        + declared.toSql());
+            Expression value = slot;
+            if (dialectMode) {
+                DataType declared = DataType.fromCatalogType(column.getType());
+                if (!ExternalViewTypes.widens(slot.getDataType(), declared)) {
+                    throw new AnalysisException("View " + viewName + ": column " + column.getName() + " returns "
+                            + slot.getDataType().toSql() + ", which does not widen to its declared type "
+                            + declared.toSql());
+                }
+                value = TypeCoercionUtils.castIfNotSameTypeStrict(slot, declared);
             }
-            projects.add(new Alias(TypeCoercionUtils.castIfNotSameTypeStrict(slot, declared), column.getName()));
+            // Stored views already bind case-insensitively, but existing column grants use the exact spelling.
+            String name = !dialectMode && column.getName().equalsIgnoreCase(slot.getName())
+                    ? slot.getName() : column.getName();
+            projects.add(new Alias(value, name));
         }
         return new LogicalProject<>(projects, body);
     }
@@ -1186,25 +1206,106 @@ public class BindRelation extends OneAnalysisRuleFactory {
 
     private Plan parseAndAnalyzeExternalView(
             ExternalTable table, String externalCatalog, String externalDb,
-            String ddlSql, CascadesContext cascadesContext) {
+            ConnectorViewDefinition definition, CascadesContext cascadesContext) {
+        String ddlSql = definition.getSql();
         ConnectContext ctx = cascadesContext.getConnectContext();
         NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
         String convertedSql = SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable());
-        // The names in this view resolve in its own catalog and database, also when it is read from the body of a
-        // view whose names resolve in a saved namespace.
+        // Only bare table names use the saved database. Functions still resolve in the owning database.
         StatementContext statement = cascadesContext.getStatementContext();
-        Function<List<String>, List<String>> previousQualifier = statement.exchangeExternalViewQualifier(null);
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeStoredViewQualifier(
+                table, definition);
         // change catalog and db to external catalog and db,
         // so that we can parse and analyze the view sql in external context.
         try {
             ctx.changeDefaultCatalog(externalCatalog);
             ctx.setDatabase(externalDb);
-            return new LogicalView<>(new ExternalView(table, ddlSql),
-                    parseAndAnalyzeView(table, convertedSql, cascadesContext, false));
+            Pair<Plan, Plan> plans = parseAndAnalyzeView(table, convertedSql, cascadesContext, false);
+            Plan body = plans.second;
+            if (definition.getColumns().isEmpty()) {
+                return new LogicalView<>(new ExternalView(table, ddlSql), body);
+            }
+            List<Column> columns = ConnectorColumnConverter.convertColumns(definition.getColumns());
+            // The projection would hide an unbounded sort from EliminateSortUnderSubqueryOrView.
+            if (body instanceof LogicalSort<?> sort) {
+                body = sort.child();
+            }
+            Plan projected = projectDeclaredColumns(table.getNameWithFullQualifiers(), columns, body, false);
+            Set<String> replaced = replacedColumnNames(plans.first, body, projected.getOutput());
+            return new LogicalView<>(new ExternalView(table, ddlSql, columns, replaced), projected);
         } finally {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
             statement.exchangeExternalViewQualifier(previousQualifier);
+        }
+    }
+
+    // A plain SELECT * from one view preserves positions even when a mask creates new slots.
+    // An explicit select list or derived table defines its own names.
+    private static List<Slot> forwardedViewColumns(Plan parsed, Plan body) {
+        while (parsed instanceof LogicalLimit<?> || parsed instanceof LogicalSort<?>
+                || parsed instanceof LogicalSelectHint<?> || parsed instanceof LogicalPreAggOnHint<?>) {
+            parsed = parsed.child(0);
+        }
+        if (!(parsed instanceof LogicalProject<?> project) || project.getProjects().size() != 1
+                || !(project.getProjects().get(0) instanceof UnboundStar star)
+                || !star.getExceptedSlots().isEmpty() || !star.getReplacedAlias().isEmpty()) {
+            return List.of();
+        }
+        Plan source = project.child();
+        if (source instanceof LogicalFilter<?> filter) {
+            source = filter.child();
+        }
+        if (source instanceof LogicalSubQueryAlias<?> alias && alias.getColumnAliases().isEmpty()) {
+            source = alias.child();
+        }
+        if (!(source instanceof LogicalCheckPolicy<?> check && check.child() instanceof UnboundRelation)) {
+            return List.of();
+        }
+        // A subquery in WHERE can add an Apply whose right side is unrelated to the wildcard.
+        Plan input = body;
+        while (!(input instanceof LogicalView) && input.arity() > 0) {
+            input = input.child(0);
+        }
+        if (input instanceof LogicalView<?> view && view.getView() instanceof ExternalView external
+                && !external.getReplacedColumnNames().isEmpty()
+                && view.getOutput().size() == body.getOutput().size()) {
+            // A star that omitted hidden columns would not preserve all positions.
+            return view.child().child(0).getOutput();
+        }
+        return List.of();
+    }
+
+    private static Set<String> replacedColumnNames(Plan parsed, Plan body, List<Slot> outputs) {
+        List<Slot> slots = body.getOutput();
+        checkColumnPositions(slots, outputs);
+        checkColumnPositions(forwardedViewColumns(parsed, body), outputs);
+
+        Set<String> declaredNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        Set<String> replaced = new HashSet<>();
+        for (int i = 0; i < slots.size(); i++) {
+            String label = slots.get(i).getName();
+            String name = outputs.get(i).getName();
+            if (!declaredNames.add(name)) {
+                throw new AnalysisException("Duplicate view column '" + name + "'");
+            }
+            if (!label.equalsIgnoreCase(name)) {
+                replaced.add(label);
+            }
+        }
+        return replaced;
+    }
+
+    // Moving a name to another position would move its grants and row filters too.
+    private static void checkColumnPositions(List<Slot> inputs, List<Slot> outputs) {
+        Set<String> sourceNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        inputs.forEach(slot -> sourceNames.add(slot.getName()));
+        for (int i = 0; i < inputs.size(); i++) {
+            String name = outputs.get(i).getName();
+            if (!inputs.get(i).getName().equalsIgnoreCase(name) && sourceNames.contains(name)) {
+                throw new AnalysisException("View column '" + name + "' changes position. "
+                        + "Align the stored SQL aliases with the declared view columns");
+            }
         }
     }
 
@@ -1219,7 +1320,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             StatementContext statement = parentContext.getStatementContext();
             Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(null);
             try {
-                analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext, false);
+                analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext, false).second;
             } finally {
                 statement.exchangeExternalViewQualifier(previous);
             }
@@ -1232,10 +1333,10 @@ public class BindRelation extends OneAnalysisRuleFactory {
     }
 
     /**
-     * Parses and analyzes a view body. {@code viewMetadataSql} is true for the SQL of a view read through view
+     * Returns the parsed and analyzed bodies. {@code viewMetadataSql} is true for the SQL of a view read through view
      * metadata, which is parsed by {@link #parseConnectorViewSql} and must be a query.
      */
-    private Plan parseAndAnalyzeView(TableIf view, String ddlSql, CascadesContext parentContext,
+    private Pair<Plan, Plan> parseAndAnalyzeView(TableIf view, String ddlSql, CascadesContext parentContext,
             boolean viewMetadataSql) {
         parentContext.getStatementContext().addViewDdlSql(ddlSql);
         Optional<SqlCacheContext> sqlCacheContextOpt = parentContext.getStatementContext().getSqlCacheContext();
@@ -1271,7 +1372,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         });
         parentContext.addPlanProcesses(viewContext.getPlanProcesses());
         // we should remove all group expression of the plan which in other memo, so the groupId would not conflict
-        return viewContext.getRewritePlan();
+        return Pair.of(parsedViewPlan, viewContext.getRewritePlan());
     }
 
     private List<Long> getPartitionIds(TableIf t, UnboundRelation unboundRelation, List<String> qualifier) {

@@ -18,7 +18,11 @@
 #include "format_v2/parquet/reader/native/common.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #include "core/types.h"
 #include "util/simd/bits.h"
@@ -330,6 +334,117 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
         }
     }
     return Status::OK();
+}
+
+#if defined(__x86_64__)
+// The output prefix can overlap the input, so load each group before compressing it.
+__attribute__((target("avx512f"), noinline)) static size_t compact_dictionary_ids_avx512(
+        uint32_t* ids, const ColumnSelectVector::DataReadType* data_map, size_t count) {
+    size_t read = 0;
+    size_t kept = 0;
+    for (; count - read >= 16; read += 16) {
+        const auto flags = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data_map + read));
+        const auto keep = static_cast<uint16_t>(
+                _mm_movemask_epi8(_mm_cmpeq_epi8(flags, _mm_setzero_si128())));
+        if (keep != 0) {
+            const auto group = _mm512_loadu_si512(ids + read);
+            _mm512_mask_compressstoreu_epi32(ids + kept, keep, group);
+            kept += std::popcount(keep);
+        }
+    }
+    for (; read < count; ++read) {
+        ids[kept] = ids[read];
+        kept += data_map[read] == ColumnSelectVector::CONTENT;
+    }
+    return kept;
+}
+#endif
+
+size_t ColumnSelectVector::compact_non_null_indices(std::span<uint32_t> indices) {
+    DCHECK(_has_filter);
+    DCHECK_EQ(_num_nulls, 0);
+    DCHECK_EQ(_read_index, 0);
+    DCHECK_EQ(indices.size(), _num_values);
+    _read_index = _num_values;
+    if (_num_filtered == 0) {
+        return _num_values;
+    }
+#if defined(__x86_64__)
+    static_assert(CONTENT == 0);
+    if (indices.size() >= 16 && __builtin_cpu_supports("avx512f")) {
+        const size_t kept =
+                compact_dictionary_ids_avx512(indices.data(), _data_map.data(), indices.size());
+        DCHECK_EQ(kept, _num_values - _num_filtered);
+        return kept;
+    }
+#endif
+    size_t kept = 0;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        indices[kept] = indices[i];
+        kept += _data_map[i] == CONTENT;
+    }
+    DCHECK_EQ(kept, _num_values - _num_filtered);
+    return kept;
+}
+
+ParquetSelection ColumnSelectVector::consume_filtered_non_null_selection() {
+    ParquetSelection selection;
+    consume_filtered_non_null_selection(selection);
+    return selection;
+}
+
+void ColumnSelectVector::consume_filtered_non_null_selection(ParquetSelection& selection) {
+    DCHECK(_has_filter);
+    DCHECK_EQ(_num_nulls, 0);
+    DCHECK_EQ(_read_index, 0);
+    selection.total_values = _num_values;
+    selection.selected_values = _num_values - _num_filtered;
+    selection.ranges.clear();
+    _read_index = _num_values;
+    if (selection.selected_values == 0) {
+        return;
+    }
+    if (_num_filtered == 0) {
+        selection.ranges.push_back({.first = 0, .count = _num_values});
+        return;
+    }
+
+    const auto append = [&selection](size_t first, size_t count) {
+        if (!selection.ranges.empty() &&
+            selection.ranges.back().first + selection.ranges.back().count == first) {
+            selection.ranges.back().count += count;
+        } else {
+            selection.ranges.push_back({.first = first, .count = count});
+        }
+    };
+    size_t row = 0;
+#ifdef __AVX2__
+    // With no definition-level NULLs, the mask positions already are decoder offsets.
+    for (; _num_values - row >= 32; row += 32) {
+        const auto data =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(_data_map.data() + row));
+        uint32_t keep = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(data, _mm256_setzero_si256())));
+        while (keep != 0) {
+            const auto first = std::countr_zero(keep);
+            const auto count = std::countr_one(keep >> first);
+            append(row + first, count);
+            const auto end = first + count;
+            keep = end == 32 ? 0 : (keep >> end) << end;
+        }
+    }
+#endif
+    while (row < _num_values) {
+        if (_data_map[row] != CONTENT) {
+            ++row;
+            continue;
+        }
+        const size_t first = row++;
+        while (row < _num_values && _data_map[row] == CONTENT) {
+            ++row;
+        }
+        append(first, row - first);
+    }
 }
 
 void ColumnSelectVector::reset(bool has_filter) {

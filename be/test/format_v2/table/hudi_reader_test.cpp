@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -42,6 +43,7 @@
 #include "core/field.h"
 #include "format/format_common.h"
 #include "format_v2/column_data.h"
+#include "format_v2/column_mapper.h"
 #include "format_v2/parquet/parquet_reader.h"
 #include "gen_cpp/ExternalTableSchema_types.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -281,10 +283,38 @@ TEST(HudiReaderTest, UuidLeafSelectionUsesHistoryIdsOrLogicalNames) {
                 make_file_column(
                         7, mode == TableColumnMappingMode::BY_NAME ? "RENAMED" : "old_name", text),
                 make_file_column(8, "plain", text)};
-        ASSERT_TRUE(hudi::HudiReader::annotate_uuid_leaves(target, &file, mode));
-        EXPECT_EQ(remove_nullable(file.children[0].type)->get_primitive_type(), TYPE_UUID);
-        EXPECT_EQ(remove_nullable(file.children[1].type)->get_primitive_type(), TYPE_STRING);
+        for (auto& child : file.children) {
+            child.alternate_representation = FileValueRepresentation::UUID;
+        }
+        std::vector<ColumnDefinition> files {file};
+        ASSERT_TRUE(TableColumnMapper::bind_output_types(FileValueRepresentation::UUID, {target},
+                                                         &files, {.mode = mode})
+                            .ok());
+        EXPECT_EQ(remove_nullable(files[0].children[0].type)->get_primitive_type(), TYPE_UUID);
+        EXPECT_EQ(remove_nullable(files[0].children[1].type)->get_primitive_type(), TYPE_STRING);
+        EXPECT_EQ(files[0].children[1].read_representation, FileValueRepresentation::ANNOTATED);
     }
+}
+
+TEST(HudiReaderTest, UuidBindingLeavesTextAndMismatchedContainersForConversion) {
+    const auto text = std::make_shared<DataTypeString>();
+    const auto uuid = std::make_shared<DataTypeUUID>();
+    auto target = make_table_column(
+            1, "payload", std::make_shared<DataTypeStruct>(DataTypes {uuid}, Strings {"key"}));
+    target.children = {make_table_column(2, "key", uuid)};
+    auto file = make_file_column(1, "payload", std::make_shared<DataTypeMap>(text, text));
+    file.children = {make_file_column(2, "key", text), make_file_column(3, "value", text)};
+    file.children[0].alternate_representation = FileValueRepresentation::UUID;
+    std::vector<ColumnDefinition> files {file, make_file_column(4, "legacy", text)};
+    ASSERT_TRUE(TableColumnMapper::bind_output_types(FileValueRepresentation::UUID,
+                                                     {target, make_table_column(4, "legacy", uuid)},
+                                                     &files,
+                                                     {.mode = TableColumnMappingMode::BY_NAME})
+                        .ok());
+    FileScanRequest request;
+    TableColumnMapper::collect_output_bindings(files, &request);
+    EXPECT_TRUE(request.output_bindings.empty());
+    EXPECT_EQ(files[1].type->get_primitive_type(), TYPE_STRING);
 }
 
 TEST(HudiReaderTest, UnannotatedFixedUuidDecodesPlainDictionaryAndNulls) {

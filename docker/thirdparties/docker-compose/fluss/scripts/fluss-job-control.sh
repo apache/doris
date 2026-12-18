@@ -16,13 +16,18 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Only the single-cell tableau result is authoritative. SQL Client also echoes the query.
+has_count_marker() {
+    grep -Eq "^[[:space:]]*[|][[:space:]]*$1[[:space:]]*[|][[:space:]]*$" "$2"
+}
+
 # Lists every non-terminal job without confusing "no jobs" with a failed Flink command. Flink's
 # running selector excludes CREATED/INITIALIZING jobs; -s adds those scheduled states so a detached
 # submission that timed out after remote acceptance cannot escape retry cleanup and start later.
 # The caller supplies the shared-deadline helpers from run-init-sql.sh.
 list_running_job_ids() {
-    local command_timeout output status
-    command_timeout="$(bounded_command_timeout "${INIT_DEADLINE_EPOCH}")" || return 1
+    local deadline="$1" command_timeout output status
+    command_timeout="$(bounded_command_timeout "${deadline}")" || return 1
     if output="$(timeout "${command_timeout}" "${FLINK_BIN}" list -r -s 2>&1)"; then
         printf '%s\n' "${output}" | grep -oE '[[:xdigit:]]{32}' || true
         return 0
@@ -40,10 +45,10 @@ list_running_job_ids() {
 cancel_all_jobs() {
     local ids id command_timeout output status running deadline
     deadline="$(stage_deadline "${TIERING_CANCEL_WAIT_SECONDS}")"
-    ids="$(list_running_job_ids)" || return 1
+    ids="$(list_running_job_ids "${deadline}")" || return 1
     for id in ${ids}; do
         echo "Cancelling flink job ${id}"
-        command_timeout="$(bounded_command_timeout "${INIT_DEADLINE_EPOCH}")" || return 1
+        command_timeout="$(bounded_command_timeout "${deadline}")" || return 1
         if output="$(timeout "${command_timeout}" "${FLINK_BIN}" cancel "${id}" 2>&1)"; then
             :
         else
@@ -55,7 +60,7 @@ cancel_all_jobs() {
     done
 
     while :; do
-        running="$(list_running_job_ids)" || return 1
+        running="$(list_running_job_ids "${deadline}")" || return 1
         if [[ -z "${running}" ]]; then
             echo "No non-terminal Flink jobs remain"
             return 0

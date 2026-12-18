@@ -308,6 +308,10 @@ DEFINE_mInt32(dns_cache_max_consecutive_failures, "30");
 // DNS cache: after eviction, block re-resolve attempts for this many seconds.
 // Set <= 0 to disable the negative cache (legacy behavior).
 DEFINE_mInt32(dns_cache_negative_ttl_seconds, "60");
+// DNS cache: seconds between two background lookups of every cached hostname.
+DEFINE_mInt32(dns_cache_refresh_interval_seconds, "60");
+DEFINE_Validator(dns_cache_refresh_interval_seconds,
+                 [](const int config) -> bool { return config > 0; });
 
 DEFINE_String(sys_log_dir, "");
 DEFINE_String(user_function_dir, "${DORIS_HOME}/lib/udf");
@@ -448,7 +452,9 @@ DEFINE_mBool(disable_storage_row_cache, "true");
 // Parquet page cache: threshold ratio for caching decompressed vs compressed pages
 // If uncompressed_size / compressed_size <= threshold, cache decompressed;
 // otherwise cache compressed if enable_parquet_cache_compressed_pages = true
-DEFINE_Double(parquet_page_cache_decompress_threshold, "1.5");
+// Keep reusable decompressed pages across scans. StoragePageCache charges the full
+// decompressed payload against its existing byte budget.
+DEFINE_Double(parquet_page_cache_decompress_threshold, "32.0");
 // Parquet page cache: whether to enable caching compressed pages (when ratio exceeds threshold)
 DEFINE_Bool(enable_parquet_cache_compressed_pages, "false");
 // whether to disable pk page cache feature in storage

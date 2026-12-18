@@ -429,8 +429,7 @@ public:
     TestFunctionExpr(std::string function_name, DataTypePtr data_type,
                      TExprNodeType::type node_type = TExprNodeType::FUNCTION_CALL,
                      TExprOpcode::type opcode = TExprOpcode::INVALID_OPCODE)
-            : VExpr(std::move(data_type), false), _expr_name(std::move(function_name)) {
-        set_node_type(node_type);
+            : VExpr(std::move(data_type), node_type), _expr_name(std::move(function_name)) {
         _opcode = opcode;
         TFunctionName fn_name;
         fn_name.__set_function_name(_expr_name);
@@ -458,8 +457,7 @@ private:
 class ExecutableStructElementExpr final : public VExpr {
 public:
     explicit ExecutableStructElementExpr(DataTypePtr child_type)
-            : VExpr(std::move(child_type), false) {
-        set_node_type(TExprNodeType::FUNCTION_CALL);
+            : VExpr(std::move(child_type), TExprNodeType::FUNCTION_CALL) {
         TFunctionName fn_name;
         fn_name.__set_function_name(_expr_name);
         _fn.__set_name(fn_name);
@@ -627,10 +625,8 @@ protected:
 class Int64ChildGreaterThanExpr final : public VExpr {
 public:
     explicit Int64ChildGreaterThanExpr(int64_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(value) {
-        // A synthetic predicate must not inherit VExpr's default SLOT_REF discriminator.
-        set_node_type(TExprNodeType::FUNCTION_CALL);
-    }
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _value(value) {}
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override {
@@ -664,8 +660,7 @@ private:
 class Int64BinaryPredicateExpr final : public VExpr {
 public:
     explicit Int64BinaryPredicateExpr(TExprOpcode::type opcode)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false) {
-        set_node_type(TExprNodeType::BINARY_PRED);
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED) {
         _opcode = opcode;
     }
 

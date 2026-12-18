@@ -1111,10 +1111,21 @@ struct TPartitionsMetadataParams {
   3: optional string table
 }
 
+// Portable data and schema versions for a partition_values() metadata fetch.
+// The fingerprint distinguishes tables which reuse both IDs after replacement.
+struct TPartitionValuesSnapshot {
+  1: optional i64 snapshot_id
+  2: optional i64 schema_id
+  3: optional string fingerprint
+}
+
 struct TPartitionValuesMetadataParams {
   1: optional string catalog
   2: optional string database
   3: optional string table
+  // In BE scan slot order, aligned with columns_name in the metadata request.
+  4: optional list<Types.TTypeDesc> projected_types
+  5: optional TPartitionValuesSnapshot snapshot
 }
 
 struct TJobsMetadataParams {
@@ -1955,6 +1966,14 @@ struct TTableFunctionNode {
     1: optional list<Exprs.TExpr> fnCallExprList
     2: optional list<Types.TSlotId> outputSlotIds
     3: optional list<Exprs.TExpr> expand_conjuncts
+    // TPlanNode.row_tuples describes the expanded row before projection. All
+    // generator results follow the child columns, even when outputSlotIds is empty.
+    //   Unset   Keep the full child layout. Use outputSlotIds to decide which
+    //           child values to copy and fill unused columns with defaults.
+    //   []      Output only generator results.
+    //   [a, b]  Copy child slot IDs a and b to output positions 0 and 1.
+    //           The destination slots have their own IDs in row_tuples.
+    4: optional list<Types.TSlotId> child_slot_ids
 }
 
 // This contains all of the information computed by the plan as part of the resource
