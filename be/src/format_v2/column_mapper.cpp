@@ -2624,21 +2624,38 @@ Status TableColumnMapper::_build_hidden_filter_mappings(
     return Status::OK();
 }
 
-Status TableColumnMapper::bind_binary_outputs(const std::vector<ColumnDefinition>& table_columns,
-                                              std::vector<ColumnDefinition>* file_columns,
-                                              const TableColumnMapperOptions& options) {
+static bool contains_uuid_leaf(const ColumnDefinition& column) {
+    return remove_nullable(column.type)->get_primitive_type() == TYPE_UUID ||
+           std::ranges::any_of(column.children, contains_uuid_leaf);
+}
+
+Status TableColumnMapper::bind_output_types(FileValueRepresentation representation,
+                                            const std::vector<ColumnDefinition>& table_columns,
+                                            std::vector<ColumnDefinition>* file_columns,
+                                            const TableColumnMapperOptions& options) {
     TableColumnMapper matcher(options);
     const auto bind = [&](auto&& self, const ColumnDefinition& table, ColumnDefinition* file,
                           bool* changed) -> Status {
         const auto primitive = remove_nullable(file->type)->get_primitive_type();
-        if (remove_nullable(table.type)->get_primitive_type() == TYPE_VARBINARY &&
-            (primitive == TYPE_GEOMETRY || primitive == TYPE_GEOGRAPHY)) {
-            // A declared BINARY field may contain WKB that a typed spatial decoder rejects.
-            // Bind raw bytes before both predicate localization and physical reader opening.
+        const auto requested = remove_nullable(table.type)->get_primitive_type();
+        // Raw WKB may be invalid for a spatial decoder. Conversely, only a reader can
+        // tell whether a binary value has a physical encoding suitable for UUIDs.
+        const bool as_binary = representation == FileValueRepresentation::BINARY &&
+                               requested == TYPE_VARBINARY &&
+                               (primitive == TYPE_GEOMETRY || primitive == TYPE_GEOGRAPHY);
+        const bool as_uuid = representation == FileValueRepresentation::UUID &&
+                             requested == TYPE_UUID &&
+                             file->alternate_representation == representation;
+        if (as_binary || as_uuid) {
             file->type = file->type->is_nullable() ? make_nullable(remove_nullable(table.type))
                                                    : remove_nullable(table.type);
-            file->read_representation = FileValueRepresentation::BINARY;
+            file->read_representation = representation;
             *changed = true;
+            return Status::OK();
+        }
+        // A STRUCT child and a MAP key can share a name without representing the same
+        // field. Keep incompatible containers on the ordinary conversion path.
+        if (representation == FileValueRepresentation::UUID && requested != primitive) {
             return Status::OK();
         }
         auto [children, synthesized] = prepare_table_children_for_mapping(table, file->type);
@@ -2661,6 +2678,10 @@ Status TableColumnMapper::bind_binary_outputs(const std::vector<ColumnDefinition
         return Status::OK();
     };
     for (const auto& table : table_columns) {
+        // Avoid a second file-schema lookup for ordinary Hudi columns.
+        if (representation == FileValueRepresentation::UUID && !contains_uuid_leaf(table)) {
+            continue;
+        }
         const auto* field = matcher._find_file_field(table, *file_columns);
         if (field != nullptr) {
             bool changed = false;
@@ -3287,7 +3308,7 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
             RETURN_IF_ERROR(rebuild_projected_file_children_and_type(
                     mapping->file_type, mapping->original_file_children, mapping->child_mappings,
                     &mapping->projected_file_children, &mapping->file_type,
-                    _options.enable_nullability_only_projection));
+                    _nested_projection == NestedProjection::CHILDREN_OR_NULL_MAP));
             DCHECK(mapping->table_type != nullptr);
             mapping->is_trivial = mapping_can_use_file_column_directly(*mapping);
             mapping->filter_conversion = projected_filter_conversion(*mapping);

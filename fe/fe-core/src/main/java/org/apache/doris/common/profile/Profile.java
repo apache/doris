@@ -123,13 +123,12 @@ public class Profile {
     // profileStoragePath will only be assigned when:
     // 1. profile is stored to storage
     // 2. or profile is loaded from storage
-    private String profileStoragePath = "";
-    private volatile String storageProfileCompletionState;
-    private volatile boolean executionProfilesReleased;
-    // Serializes the storage and display updates of the completion state. Not the Profile monitor:
-    // ProfileManager renders under its read lock, while updateSummary() holds the monitor and then
-    // takes the manager's write lock.
-    private final Object completionStateLock = new Object();
+    private volatile String profileStoragePath = "";
+    // Keep rendering, retry cleanup and memory release mutually exclusive. Call ProfileManager
+    // only outside this lock. Its index operations must never wait for an individual profile.
+    private final Object profileLock = new Object();
+    private String storageProfileCompletionState;
+    private boolean executionProfilesReleased;
     // isQueryFinished means the coordinator or stmt executor is finished.
     // does not mean the profile report has finished, since the report is async.
     // finish of collection of profile is marked by isCompleted of ExecutionProfiles.
@@ -139,7 +138,7 @@ public class Profile {
     // if not, we will store the profile to storage, and release the memory,
     // further report will be ignored.
     // why MAX_VALUE? So that we can use PriorityQueue to sort profile by finish time decreasing order.
-    private long queryFinishTimestamp = Long.MAX_VALUE;
+    private volatile long queryFinishTimestamp = Long.MAX_VALUE;
     private Map<Integer, String> planNodeMap = Maps.newHashMap();
     private int profileLevel = MergedProfileLevel;
     protected long autoProfileDurationMs = -1;
@@ -294,13 +293,15 @@ public class Profile {
         return this.executionProfiles;
     }
 
-    public synchronized void clearExecutionProfiles() {
+    public void clearExecutionProfiles() {
         ProfileManager.getInstance().removeProfile(this);
-        this.executionProfiles.clear();
-        summaryProfile.clearExecutionDetails();
-        // Clear failed-attempt rows before reusing the plan.
-        rowsProducedMap.clear();
-        resetActualRowCounts(physicalPlan);
+        synchronized (profileLock) {
+            this.executionProfiles.clear();
+            summaryProfile.clearExecutionDetails();
+            // Clear failed-attempt rows before reusing the plan.
+            rowsProducedMap.clear();
+            resetActualRowCounts(physicalPlan);
+        }
     }
 
     private void resetActualRowCounts(Plan plan) {
@@ -313,65 +314,78 @@ public class Profile {
         }
     }
 
-    public synchronized void clearPlan() {
-        summaryProfile.clearPlanDetails();
-        physicalPlan = null;
-        columnStats = "";
-        planNodeMap = Maps.newHashMap();
-        rowsProducedMap.clear();
+    public void clearPlan() {
+        synchronized (profileLock) {
+            summaryProfile.clearPlanDetails();
+            physicalPlan = null;
+            columnStats = "";
+            planNodeMap = Maps.newHashMap();
+            rowsProducedMap.clear();
+        }
     }
 
-    // This API will also add the profile to ProfileManager, so that we could get the profile from ProfileManager.
-    // isFinished ONLY means the coordinator or stmt executor is finished.
-    public synchronized void updateSummary(Map<String, String> summaryInfo, boolean isFinished,
-            Planner planner) {
+    // isFinished only means the coordinator or statement executor has finished.
+    public void updateSummary(Map<String, String> summaryInfo, boolean isFinished, Planner planner) {
         try {
-            if (this.isQueryFinished) {
-                return;
-            }
-
-            if (planner != null && planner instanceof NereidsPlanner) {
-                NereidsPlanner nereidsPlanner = ((NereidsPlanner) planner);
-                setPhysicalPlan(nereidsPlanner.getPhysicalPlan());
-                columnStats = collectColumnStats(nereidsPlanner.getPhysicalRelations());
-                if (profileLevel >= 3) {
-                    FragmentIdMapping<DistributedPlan> distributedPlans = nereidsPlanner.getDistributedPlans();
-                    if (distributedPlans != null) {
-                        summaryInfo.put(SummaryProfile.DISTRIBUTED_PLAN,
-                                DistributedPlan.toString(Lists.newArrayList(distributedPlans.values()))
-                                    .replace("\n", "\n     ")
-                        );
-                    }
-                }
-            }
-
-            summaryProfile.update(summaryInfo);
-
-            if (isFinished) {
-                this.markQueryFinished();
-                long durationMs = this.queryFinishTimestamp - summaryProfile.getQueryBeginTime();
-                // Duration ls less than autoProfileDuration, remove it from memory.
-                long durationThreshold = executionProfiles.isEmpty()
-                                    ? autoProfileDurationMs : executionProfiles.size() * autoProfileDurationMs;
-                if (this.queryFinishTimestamp != Long.MAX_VALUE && durationMs < durationThreshold) {
-                    ProfileManager.getInstance().removeProfile(this);
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Removed profile {} because it's costs {} is less than {}", this.getId(),
-                                durationMs, autoProfileDurationMs * this.executionProfiles.size());
-                    }
+            boolean keep;
+            synchronized (profileLock) {
+                if (isQueryFinished) {
                     return;
                 }
-                summaryProfile.queryFinished();
+                keep = updateSummaryLocked(summaryInfo, isFinished, planner);
             }
-
-            // Nereids native insert not set planner, so it is null
-            if (planner != null) {
-                this.planNodeMap = planner.getExplainStringMap();
+            if (keep) {
+                ProfileManager.getInstance().pushProfile(this);
+            } else {
+                ProfileManager.getInstance().removeProfile(this);
             }
-            ProfileManager.getInstance().pushProfile(this);
         } catch (Throwable t) {
             LOG.warn("update profile {} failed", getId(), t);
             throw t;
+        }
+    }
+
+    // Return whether the updated profile belongs in the manager.
+    private boolean updateSummaryLocked(Map<String, String> summaryInfo, boolean isFinished, Planner planner) {
+        if (planner instanceof NereidsPlanner) {
+            NereidsPlanner nereidsPlanner = ((NereidsPlanner) planner);
+            setPhysicalPlan(nereidsPlanner.getPhysicalPlan());
+            columnStats = collectColumnStats(nereidsPlanner.getPhysicalRelations());
+            if (profileLevel >= 3) {
+                FragmentIdMapping<DistributedPlan> distributedPlans = nereidsPlanner.getDistributedPlans();
+                if (distributedPlans != null) {
+                    summaryInfo.put(SummaryProfile.DISTRIBUTED_PLAN,
+                            DistributedPlan.toString(Lists.newArrayList(distributedPlans.values()))
+                                .replace("\n", "\n     ")
+                    );
+                }
+            }
+        }
+
+        summaryProfile.update(summaryInfo);
+
+        if (isFinished) {
+            this.markQueryFinished();
+            long durationMs = this.queryFinishTimestamp - summaryProfile.getQueryBeginTime();
+            long durationThreshold = executionProfiles.isEmpty()
+                    ? autoProfileDurationMs : executionProfiles.size() * autoProfileDurationMs;
+            if (queryFinishTimestamp != Long.MAX_VALUE && durationMs < durationThreshold) {
+                LOG.debug("Discard profile {} because duration {} is below {}", getId(), durationMs, durationThreshold);
+                return false;
+            }
+            summaryProfile.queryFinished();
+        }
+
+        // Native inserts may have no planner.
+        if (planner != null) {
+            this.planNodeMap = planner.getExplainStringMap();
+        }
+        return true;
+    }
+
+    Map<String, String> snapshotSummary() {
+        synchronized (profileLock) {
+            return summaryProfile.getAsInfoStings();
         }
     }
 
@@ -387,16 +401,19 @@ public class Profile {
             builder = new SafeStringBuilder(maxProfileSize);
             LOG.info("DebugPoint:Profile.profileSizeLimit, MAX_PROFILE_SIZE = {}", maxProfileSize);
         }
-        // add summary to builder
-        updateProfileCompletionStateForDisplay();
-        summaryProfile.prettyPrint(builder);
-        if (!builder.isTruncated()) {
-            getChangedSessionVars(builder);
+        boolean stored;
+        synchronized (profileLock) {
+            summaryProfile.setProfileCompletionState(getProfileCompletionStateLocked());
+            summaryProfile.prettyPrint(builder);
+            stored = profileHasBeenStored();
+            if (!stored && !builder.isTruncated()) {
+                getChangedSessionVars(builder);
+                if (!builder.isTruncated()) {
+                    getExecutionProfileContent(builder);
+                }
+            }
         }
-        if (!builder.isTruncated()) {
-            getExecutionProfileContent(builder);
-        }
-        if (!builder.isTruncated()) {
+        if (stored && !builder.isTruncated()) {
             getOnStorageProfile(builder);
         }
 
@@ -416,9 +433,11 @@ public class Profile {
     }
 
     public String getProfileBrief() {
-        RuntimeProfile rootProfile = composeRootProfile();
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        return gson.toJson(rootProfile.toBrief());
+        synchronized (profileLock) {
+            RuntimeProfile rootProfile = composeRootProfile();
+            Gson gson = new GsonBuilder().setPrettyPrinting().create();
+            return gson.toJson(rootProfile.toBrief());
+        }
     }
 
     public void publishHboPlanStatistics(String queryId, List<TPlanNodeRuntimeStatsItem> curPlanNodeRuntimeStats) {
@@ -590,17 +609,25 @@ public class Profile {
     }
 
     public void releaseMemory() {
-        // The manager also releases reports after a failed spill. An empty list then means
-        // lost reports, not successful collection; retain that distinction across retries.
-        executionProfilesReleased = true;
-        this.executionProfiles.clear();
-        this.changedSessionVarCache = "";
-        this.physicalPlan = null;
-        this.rowsProducedMap = null;
-        this.columnStats = "";
+        synchronized (profileLock) {
+            // The manager also releases reports after a failed spill. An empty list then means
+            // lost reports, not successful collection; retain that distinction across retries.
+            executionProfilesReleased = true;
+            this.executionProfiles.clear();
+            this.changedSessionVarCache = "";
+            this.physicalPlan = null;
+            this.rowsProducedMap = null;
+            this.columnStats = "";
+        }
     }
 
     public boolean shouldStoreToStorage() {
+        synchronized (profileLock) {
+            return shouldStoreToStorageLocked();
+        }
+    }
+
+    private boolean shouldStoreToStorageLocked() {
         if (profileHasBeenStored()) {
             return false;
         }
@@ -658,9 +685,14 @@ public class Profile {
     // Query completion precedes asynchronous BE reports; persisted profiles must retain
     // their terminal state even after the in-memory reports have been released.
     public String getProfileCompletionState() {
-        String storageState = storageProfileCompletionState;
-        if (storageState != null) {
-            return storageState;
+        synchronized (profileLock) {
+            return getProfileCompletionStateLocked();
+        }
+    }
+
+    private String getProfileCompletionStateLocked() {
+        if (storageProfileCompletionState != null) {
+            return storageProfileCompletionState;
         }
         if (profileHasBeenStored()) {
             String storedState = summaryProfile.getSummary().getInfoString(SummaryProfile.PROFILE_COMPLETION_STATE);
@@ -670,53 +702,22 @@ public class Profile {
             return SummaryProfile.PROFILE_COMPLETION_STATE_UNKNOWN;
         }
 
-        if (executionProfilesReleased) {
-            return SummaryProfile.PROFILE_COMPLETION_STATE_INCOMPLETE;
-        }
-
-        if (!isQueryFinished) {
-            return SummaryProfile.PROFILE_COMPLETION_STATE_RUNNING;
-        }
-
-        for (int i = 0; i < executionProfiles.size(); i++) {
-            ExecutionProfile executionProfile = executionProfiles.get(i);
-            if (!executionProfile.isCompleted()) {
-                return SummaryProfile.PROFILE_COMPLETION_STATE_COLLECTING;
-            }
-        }
-        return SummaryProfile.PROFILE_COMPLETION_STATE_COMPLETE;
+        return computeCompletionState(SummaryProfile.PROFILE_COMPLETION_STATE_COLLECTING);
     }
 
-    private String getProfileCompletionStateForStorage() {
+    private String computeCompletionState(String missingReportState) {
         if (executionProfilesReleased) {
             return SummaryProfile.PROFILE_COMPLETION_STATE_INCOMPLETE;
         }
         if (!isQueryFinished) {
             return SummaryProfile.PROFILE_COMPLETION_STATE_RUNNING;
         }
-
-        for (int i = 0; i < executionProfiles.size(); i++) {
-            ExecutionProfile executionProfile = executionProfiles.get(i);
+        for (ExecutionProfile executionProfile : executionProfiles) {
             if (!executionProfile.isCompleted()) {
-                return SummaryProfile.PROFILE_COMPLETION_STATE_INCOMPLETE;
+                return missingReportState;
             }
         }
         return SummaryProfile.PROFILE_COMPLETION_STATE_COMPLETE;
-    }
-
-    private void updateProfileCompletionStateForStorage() {
-        synchronized (completionStateLock) {
-            // Freeze the terminal state before serialization. Concurrent rendering must not
-            // replace INCOMPLETE with COLLECTING while the storage path is still unpublished.
-            storageProfileCompletionState = getProfileCompletionStateForStorage();
-            summaryProfile.setProfileCompletionState(storageProfileCompletionState);
-        }
-    }
-
-    private void updateProfileCompletionStateForDisplay() {
-        synchronized (completionStateLock) {
-            summaryProfile.setProfileCompletionState(getProfileCompletionState());
-        }
     }
 
     // Profile IO threads races with Coordinator threads.
@@ -767,13 +768,19 @@ public class Profile {
             ByteArrayOutputStream memoryStream = new ByteArrayOutputStream();
             DataOutputStream memoryDataStream = new DataOutputStream(memoryStream);
 
-            // Write summary profile and execution profile content to memory
-            updateProfileCompletionStateForStorage();
+            // Freeze the terminal state before serialization, but allow rendering during IO.
+            synchronized (profileLock) {
+                storageProfileCompletionState =
+                        computeCompletionState(SummaryProfile.PROFILE_COMPLETION_STATE_INCOMPLETE);
+                summaryProfile.setProfileCompletionState(storageProfileCompletionState);
+            }
             this.summaryProfile.write(memoryDataStream);
 
             SafeStringBuilder builder = new SafeStringBuilder();
-            getChangedSessionVars(builder);
-            getExecutionProfileContent(builder);
+            synchronized (profileLock) {
+                getChangedSessionVars(builder);
+                getExecutionProfileContent(builder);
+            }
             byte[] executionProfileBytes = builder.toString().getBytes(StandardCharsets.UTF_8);
             memoryDataStream.writeInt(executionProfileBytes.length);
             memoryDataStream.write(executionProfileBytes);
@@ -786,10 +793,14 @@ public class Profile {
             zipOut.closeEntry();
 
             this.profileSize = profileFile.length();
-            this.profileStoragePath = profileFilePath;
+            synchronized (profileLock) {
+                this.profileStoragePath = profileFilePath;
+            }
 
         } catch (Exception e) {
-            storageProfileCompletionState = null;
+            synchronized (profileLock) {
+                storageProfileCompletionState = null;
+            }
             LOG.error("write {} summary profile failed", getId(), e);
             return;
         } finally {
@@ -1017,8 +1028,10 @@ public class Profile {
     }
 
     public String toString() {
-        SafeStringBuilder stringBuilder = new SafeStringBuilder();
-        getExecutionProfileContent(stringBuilder);
-        return stringBuilder.toString();
+        synchronized (profileLock) {
+            SafeStringBuilder stringBuilder = new SafeStringBuilder();
+            getExecutionProfileContent(stringBuilder);
+            return stringBuilder.toString();
+        }
     }
 }

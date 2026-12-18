@@ -1618,6 +1618,10 @@ public class StmtExecutor {
      */
     public void setCancelDelegate(Consumer<Status> cancelDelegate) {
         this.cancelDelegate = cancelDelegate;
+        Status pendingReason = pendingCoordinatorCancelReason.get();
+        if (pendingReason != null && cancelDelegate != null) {
+            cancelDelegate.accept(pendingReason);
+        }
     }
 
     public void clearCancelDelegate() {

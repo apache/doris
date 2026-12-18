@@ -222,6 +222,7 @@ public final class HiveCatalogProperties {
                 "table", "partition_names", "partition", "column_stats", "file", "file_summary", "partition_view");
         CacheSpec.checkWeightProperties(raw, submittedProperties, "iceberg",
                 "table", "partition", "manifest", "partition_view");
+        CacheSpec.checkWeightProperties(raw, submittedProperties, "paimon", "partition_view");
         // Restores the legacy HMSExternalCatalog.checkProperties fail-fast for the two meta-cache TTL
         // knobs: after the hms cutover an "hms" catalog is created via the SPI provider (not
         // HMSExternalCatalog), so the old per-property validation no longer ran and an invalid ttl (e.g.

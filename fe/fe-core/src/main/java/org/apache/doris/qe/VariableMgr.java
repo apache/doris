@@ -596,6 +596,14 @@ public class VariableMgr {
         return ctx;
     }
 
+    public static String getCanonicalVarName(String name) {
+        VarContext ctx = getVarContext(name);
+        if (ctx != null) {
+            return ctx.getField().getAnnotation(VarAttrDef.VarAttr.class).name().toLowerCase();
+        }
+        return name.toLowerCase();
+    }
+
     /**
      * The variable SHOW VARIABLES lists under exactly this name, or null when it lists none: the
      * name is unknown, spelled otherwise (SET takes a name in any case and an experimental

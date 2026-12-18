@@ -52,6 +52,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_number.h"
@@ -60,6 +61,7 @@
 #include "core/string_ref.h"
 #include "core/typeid_cast.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
 #include "exprs/vexpr.h"
@@ -763,6 +765,24 @@ void SegmentIterator::_prepare_scan_read_ahead() {
     }
 }
 
+namespace {
+// Out-of-order hits can bridge earlier fragments (e.g. [0, 2), [4, 6), [2, 4)).
+// Sort once and compact in place rather than copying into a second interval container.
+void compact_unordered_row_ranges(DorisVector<RowRange>& seek_ranges) {
+    std::ranges::sort(seek_ranges, {}, &RowRange::from);
+    size_t last = 0;
+    for (size_t i = 1; i < seek_ranges.size(); ++i) {
+        RowRange merged;
+        if (RowRange::range_union(seek_ranges[last], seek_ranges[i], &merged)) {
+            seek_ranges[last] = merged;
+        } else {
+            seek_ranges[++last] = seek_ranges[i];
+        }
+    }
+    seek_ranges.resize(last + 1);
+}
+} // namespace
+
 Status SegmentIterator::_get_row_ranges_by_keys() {
     SCOPED_RAW_TIMER(&_opts.stats->generate_row_ranges_by_keys_ns);
     DorisMetrics::instance()->segment_row_total->increment(num_rows());
@@ -781,8 +801,9 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         return Status::OK();
     }
 
-    RowRanges result_ranges;
-    for (auto& key_range : _opts.key_ranges) {
+    DorisVector<RowRange> seek_ranges;
+    bool ordered = true;
+    for (const auto& key_range : _opts.key_ranges) {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
         RETURN_IF_ERROR(_prepare_seek(key_range));
@@ -797,11 +818,37 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
             RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
                                             upper_rowid, &lower_rowid));
         }
-        auto row_range = RowRanges::create_single(lower_rowid, upper_rowid);
-        RowRanges::ranges_union(result_ranges, row_range, &result_ranges);
+        DCHECK_LE(lower_rowid, upper_rowid);
+        // A seek that lands between existing keys contributes no rows.
+        if (lower_rowid >= upper_rowid) {
+            continue;
+        }
+        const RowRange range(lower_rowid, upper_rowid);
+        if (!seek_ranges.empty()) {
+            auto& last = seek_ranges.back();
+            // Coalesce adjacent/overlapping hits inline (e.g. [0, 1), [1, 2), ... -> [0, 2))
+            // so ordered contiguous seeks retain O(1) intervals instead of buffering every hit.
+            // A hit starting before the tail may overlap earlier fragments, so defer sorting below.
+            ordered &= last.from() <= range.from();
+            RowRange merged;
+            if (RowRange::range_union(last, range, &merged)) {
+                last = merged;
+                continue;
+            }
+        }
+        seek_ranges.push_back(range);
+    }
+    TEST_SYNC_POINT_CALLBACK("SegmentIterator::key_seek_ranges", seek_ranges.size(),
+                             seek_ranges.capacity());
+    if (!ordered) {
+        compact_unordered_row_ranges(seek_ranges);
+    }
+    roaring::Roaring seek_bitmap;
+    for (const auto& range : seek_ranges) {
+        seek_bitmap.addRange(range.from(), range.to());
     }
     size_t pre_size = _row_bitmap.cardinality();
-    _row_bitmap &= RowRanges::ranges_to_roaring(result_ranges);
+    _row_bitmap &= seek_bitmap;
     _opts.stats->rows_key_range_filtered += (pre_size - _row_bitmap.cardinality());
 
     return Status::OK();

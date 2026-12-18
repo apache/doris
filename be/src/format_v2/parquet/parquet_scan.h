@@ -54,6 +54,7 @@ struct FileScanRequest;
 namespace doris::format::parquet {
 
 struct ParquetFileContext;
+struct ParquetLocalReadAhead;
 struct ParquetColumnSchema;
 struct ParquetPageCacheRange;
 struct ParquetScanRange;
@@ -255,11 +256,11 @@ public:
         _enable_strict_mode = enable_strict_mode;
     }
     void set_runtime_state(RuntimeState* runtime_state) { _runtime_state = runtime_state; }
-    void set_scan_request(std::shared_ptr<format::FileScanRequest> request);
-    void queue_scan_request(std::shared_ptr<format::FileScanRequest> request);
-    void set_adaptive_context(std::shared_ptr<ParquetAdaptiveContext> adaptive_context) {
-        _adaptive_context = std::move(adaptive_context);
-    }
+    // Bind the initial predicates and their shared statistics together when opening a file.
+    void set_scan_request(std::shared_ptr<format::FileScanRequest> request,
+                          std::shared_ptr<ParquetAdaptiveContext> adaptive_context = nullptr);
+    // Only the newest request is needed when multiple filters arrive in one row group.
+    void set_pending_scan_request(std::shared_ptr<format::FileScanRequest> request);
     // Release row-group readers before the owning RuntimeProfile is reported. Native readers
     // publish their accumulated page/decode statistics from their destructor.
     void close() { reset_current_row_group(); }
@@ -287,8 +288,8 @@ private:
             const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
             const format::FileScanRequest& request);
     void activate_pending_scan_request_at_row_group_boundary();
-    void _restore_adaptive_state(const format::FileScanRequest& request);
-    void _publish_adaptive_state(const format::FileScanRequest& request);
+    void _restore_adaptive_state();
+    void _publish_adaptive_state();
     void flush_current_reader_profiles();
     bool finish_current_reader_batch_profiles();
     const detail::PredicateConjunctSchedule& predicate_conjunct_schedule(
@@ -314,7 +315,8 @@ private:
             const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
             const format::FileScanRequest& request,
             const std::vector<format::LocalColumnIndex>& physical_predicate_columns,
-            int row_group_idx, const tparquet::RowGroup& row_group_metadata);
+            int row_group_idx, const tparquet::RowGroup& row_group_metadata,
+            ParquetLocalReadAhead* local_read_ahead);
 
     Status prefetch_current_row_group_columns(
             ParquetFileContext& file_context,
@@ -417,6 +419,8 @@ private:
     double _predicate_survival_ratio = -1;
     int64_t _empty_predicate_batch_rows = 0;
     std::shared_ptr<ParquetAdaptiveContext> _adaptive_context;
+    // Bound at activation. A pending filter must not receive samples from the active row group.
+    std::optional<uint64_t> _active_predicate_digest;
     std::shared_ptr<ConditionCacheContext> _condition_cache_ctx;
     int64_t _condition_cache_filtered_rows = 0;
     int64_t _predicate_filtered_rows = 0;

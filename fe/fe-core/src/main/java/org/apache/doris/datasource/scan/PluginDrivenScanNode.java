@@ -3011,7 +3011,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // recovers from the drop by its own means (iceberg's pinned-schema dict rebuild) keeps the
         // unchanged silent-skip path; synthetic slots absent from the pinned schema are still skipped.
         Set<String> pinnedNames = Collections.emptySet();
-        if (pinnedSchema != null && metadata.supportsColumnHandleSnapshotPin(connectorSession)) {
+        if (pinnedSchema != null && metadata.supportsColumnHandleSnapshotPin(connectorSession, currentHandle)) {
             pinnedNames = pinnedSchema.getSchema().stream()
                     .map(Column::getName).collect(Collectors.toSet());
         }
@@ -3112,7 +3112,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         List<Expr> pushableConjuncts = new ArrayList<>();
         filteredToOriginalIndex = new ArrayList<>();
-        boolean supportsCast = metadata().supportsCastPredicatePushdown(connectorSession);
+        boolean supportsCast = metadata().supportsCastPredicatePushdown(connectorSession, currentHandle);
         for (int i = 0; i < conjuncts.size(); i++) {
             Expr conjunct = conjuncts.get(i);
             // The neutral converter strips CASTs. Instant casts can depend on the Doris session

@@ -30,7 +30,8 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
             k2 INT,
             k3 INT,
             v1 INT,
-            v2 STRING
+            v2 STRING,
+            jv VARIANT NULL
         )
         UNIQUE KEY(k1, k2, k3)
         DISTRIBUTED BY HASH(k1) BUCKETS 1
@@ -49,11 +50,11 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
              WITH PROPERTIES (\"function_column.sequence_type\" = \"int\")"""
 
     sql """
-        INSERT INTO test_mow_publish_conflict_with_changelog(k1, k2, k3, v1, v2, __DORIS_SEQUENCE_COL__)
+        INSERT INTO test_mow_publish_conflict_with_changelog(k1, k2, k3, v1, v2, jv, __DORIS_SEQUENCE_COL__)
         VALUES
-            (1, 1, 1, 10, '10', 1),
-            (2, 2, 2, 20, '20', 1),
-            (3, 3, 3, 30, '30', 1)
+            (1, 1, 1, 10, '10', parse_to_variant('{"k": 1, "d": {"v": "10"}}'), 1),
+            (2, 2, 2, 20, '20', parse_to_variant('{"k": 2, "d": {"v": "20"}}'), 1),
+            (3, 3, 3, 30, '30', parse_to_variant('{"k": 3, "d": {"v": "30"}}'), 1)
     """
     sql "sync"
 
@@ -98,15 +99,16 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
     String txnId1
     streamLoad {
         table "test_mow_publish_conflict_with_changelog"
-        set 'column_separator', ','
+        set 'column_separator', '|'
         set 'format', 'csv'
         set 'strict_mode', 'false'
         set 'two_phase_commit', 'true'
         set 'partial_columns', 'true'
-        set 'columns', 'k1,k2,k3,v2,seq'
+        // jv changes too, so the conflicting partial update below must fill it from this load, not the old row
+        set 'columns', 'k1,k2,k3,v2,jv,seq'
         set 'function_column.sequence_col', 'seq'
 
-        String content = "2,2,2,200,2\n3,3,3,300,2\n"
+        String content = '2|2|2|200|{"k": 2, "d": {"v": "200"}}|2\n3|3|3|300|{"k": 3, "d": {"v": "300"}}|2\n'
         inputStream new ByteArrayInputStream(content.getBytes())
         time 60000
 
@@ -172,8 +174,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (1, 2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
@@ -187,8 +191,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (1, 2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
@@ -273,8 +279,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
@@ -288,8 +296,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
