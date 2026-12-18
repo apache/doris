@@ -94,7 +94,7 @@ PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(
                 _penalty_queue.pop();
             }
         } else if (_total_task_size == _penalty_queue.size()) {
-            // No runnable level yet. Let the worker steal or sleep until the deadline.
+            // No runnable level yet. Let the worker steal or wait before retrying.
             return nullptr;
         }
     }
@@ -143,15 +143,12 @@ PipelineTaskSPtr PriorityTaskQueue::take(uint32_t timeout_ms) {
     if (task || _closed) {
         return task;
     }
-    // A queue containing only retries must wake even if no new task arrives.
-    const auto timeout = std::chrono::milliseconds(timeout_ms);
+    auto timeout = std::chrono::milliseconds(timeout_ms);
     if (!_penalty_queue.empty()) {
-        auto deadline = _penalty_deadline;
-        if (timeout_ms > 0) {
-            deadline = std::min(deadline, std::chrono::steady_clock::now() + timeout);
-        }
-        _wait_task.wait_until(lock, deadline);
-    } else if (timeout_ms > 0) {
+        // Zero normally means wait indefinitely. Retries must wake even without a new push.
+        timeout = timeout_ms == 0 ? PENALTY_INTERVAL : std::min(timeout, PENALTY_INTERVAL);
+    }
+    if (timeout.count() > 0) {
         _wait_task.wait_for(lock, timeout);
     } else {
         _wait_task.wait(lock);
