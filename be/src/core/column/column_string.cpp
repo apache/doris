@@ -523,11 +523,8 @@ struct ColumnStr<T>::less {
     const ColumnStr<T>& parent;
     explicit less(const ColumnStr<T>& parent_) : parent(parent_) {}
     bool operator()(size_t lhs, size_t rhs) const {
-        int res = memcmp_small_allow_overflow15(
-                parent.chars.data() + parent.offset_at(lhs), parent.size_at(lhs),
-                parent.chars.data() + parent.offset_at(rhs), parent.size_at(rhs));
-
-        return positive ? (res < 0) : (res > 0);
+        const int cmp = parent.compare_at(lhs, rhs, parent, -1);
+        return positive ? cmp < 0 : cmp > 0;
     }
 };
 
