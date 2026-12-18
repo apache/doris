@@ -41,7 +41,7 @@ jobs:
       thirdparty_changes: ${{ steps.filter.outputs.thirdparty_changes }}
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
         with:
           persist-credentials: false
           submodules: recursive
@@ -62,7 +62,8 @@ jobs:
     steps:
       - name: Checkout easimon/maximize-build-space
         run: |
-          git clone -b v7 https://github.com/easimon/maximize-build-space
+          git clone https://github.com/easimon/maximize-build-space
+          git -C maximize-build-space checkout 67afc2d7662c9d296547435e7605cc57a1df46f3 # v7
 
       - name: Maximize build space
         uses: ./maximize-build-space
@@ -76,7 +77,7 @@ jobs:
             remove-docker-images: 'true'
 
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
 
       - name: Download
         run: |
@@ -141,7 +142,7 @@ jobs:
     runs-on: macos-13
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
 
       - name: Download
         run: |
