@@ -42,6 +42,7 @@ import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache.FileCacheValue;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache.HiveFileStatus;
+import org.apache.doris.datasource.hive.HiveFileIterator;
 import org.apache.doris.datasource.hive.HivePartition;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.planner.PlanNodeId;
@@ -375,6 +376,10 @@ class HivePartitionStreamingTest {
                         }
                         return files;
                     });
+            Mockito.when(cache.openFiles(Mockito.any(HivePartition.class), Mockito.anyBoolean(),
+                    Mockito.isNull(), Mockito.same(table), Mockito.any())).thenAnswer(call ->
+                    HiveFileIterator.of(cache.getFilesByPartitions(Collections.singletonList(call.getArgument(0)),
+                            call.getArgument(1), false, call.getArgument(2), table).get(0)));
             ExternalMetaCacheMgr manager = Mockito.mock(ExternalMetaCacheMgr.class);
             Mockito.when(env.getExtMetaCacheMgr()).thenReturn(manager);
             Mockito.when(manager.hive(Mockito.anyLong())).thenReturn(cache);
