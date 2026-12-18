@@ -63,6 +63,7 @@
 #include "runtime/result_queue_mgr.h"
 #include "runtime/runtime_profile.h"
 #include "service/http/http_client.h"
+#include "storage/data_dir_info.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/rowset/beta_rowset.h"

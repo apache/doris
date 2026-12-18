@@ -127,7 +127,7 @@ Status require_fixed_version(const TFileRangeDesc& range, std::string_view what)
 } // namespace
 
 Status LanceTableReader::init(TableReadOptions&& options) {
-    RETURN_IF_ERROR(TableReader::init(std::move(options)));
+    RETURN_IF_ERROR(TableReaderRuntime::init(std::move(options)));
     DORIS_CHECK(_runtime_state != nullptr);
     DORIS_CHECK(_scanner_profile != nullptr);
     DORIS_CHECK(_scan_params != nullptr);
@@ -210,10 +210,7 @@ Status LanceTableReader::prepare_split(const SplitReadOptions& options) {
     _eof = false;
     _runtime_filter_cache = options.cache;
 
-    RETURN_IF_ERROR(TableReader::prepare_split(options));
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
+    RETURN_IF_ERROR(TableReaderRuntime::prepare_split(options));
     // COUNT(*)/COUNT(1) with no filter is served from Lance metadata. The base class already set
     // _remaining_table_level_count from the split's table_level_row_count, so skip opening any
     // dataset scanner; get_block() synthesizes the counted rows.
@@ -400,15 +397,19 @@ Status LanceTableReader::read_by_row_ids(const TFileRangeDesc& range,
 Status LanceTableReader::abort_split() {
     _close_scanner();
     _eof = true;
-    return TableReader::abort_split();
+    return TableReaderRuntime::abort_split();
 }
 
 Status LanceTableReader::close() {
-    _close_scanner();
-    _close_dataset();
-    _opened_dataset_key.reset();
-    _eof = true;
-    return TableReader::close();
+    {
+        SCOPED_TIMER(_profile.total_timer);
+        SCOPED_TIMER(_profile.close_timer);
+        _close_scanner();
+        _close_dataset();
+        _opened_dataset_key.reset();
+        _eof = true;
+    }
+    return TableReaderRuntime::close();
 }
 
 Status LanceTableReader::_resolve_search_kind() {

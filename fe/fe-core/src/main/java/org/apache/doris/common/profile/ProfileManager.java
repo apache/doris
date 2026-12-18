@@ -90,10 +90,11 @@ public class ProfileManager extends MasterDaemon {
     public static class ProfileElement {
         public ProfileElement(Profile profile) {
             this.profile = profile;
+            this.infoStrings = profile.snapshotSummary();
         }
 
         final Profile profile;
-        public Map<String, String> infoStrings = Maps.newHashMap();
+        public final Map<String, String> infoStrings;
         public String errMsg = "";
 
         public StatsErrorEstimator statsErrorEstimator;
@@ -134,6 +135,8 @@ public class ProfileManager extends MasterDaemon {
     final AtomicReference<ProfileLoadStatus> profileLoadStatus =
             new AtomicReference<>(ProfileLoadStatus.UNLOADED);
 
+    // Protect the two indexes. Never acquire a Profile lock while holding this lock or vice versa.
+    // Take a reference or a snapshot first, then render, inspect completion or release memory.
     private ReentrantReadWriteLock lock;
     private ReadLock readLock;
     private WriteLock writeLock;
@@ -175,15 +178,6 @@ public class ProfileManager extends MasterDaemon {
             iothreads, 100, "profile-io-thread-pool", true);
     }
 
-    private ProfileElement createElement(Profile profile) {
-        ProfileElement element = new ProfileElement(profile);
-        element.infoStrings.putAll(profile.getSummaryProfile().getAsInfoStings());
-        // Not init builder anymore, we will not maintain it since 2.1.0, because the structure
-        // assume that the execution profiles structure is already known before execution. But in
-        // PipelineX Engine, it will be changed during execution.
-        return element;
-    }
-
     public void addExecutionProfile(ExecutionProfile executionProfile) {
         if (executionProfile == null) {
             return;
@@ -217,18 +211,18 @@ public class ProfileManager extends MasterDaemon {
             return;
         }
 
+        ProfileElement element = new ProfileElement(profile);
+        // Queries use query IDs; Broker Load uses job IDs.
+        String profileId = element.infoStrings.get(SummaryProfile.PROFILE_ID);
+        if (Strings.isNullOrEmpty(profileId)) {
+            LOG.warn("the key or value of Map is null, "
+                    + "may be forget to insert 'QUERY_ID' or 'JOB_ID' column into infoStrings");
+        }
+
         writeLock.lock();
         try {
-            if (!profileIdToProfileMap.containsKey(profile.getId())) {
+            if (!profileIdToProfileMap.containsKey(profileId)) {
                 deleteOutdatedProfilesFromMemory(1);
-            }
-
-            ProfileElement element = createElement(profile);
-            // Queries use query IDs; Broker Load uses job IDs.
-            String profileId = profile.getId();
-            if (Strings.isNullOrEmpty(profileId)) {
-                LOG.warn("the key or value of Map is null, "
-                        + "may be forget to insert 'QUERY_ID' or 'JOB_ID' column into infoStrings");
             }
 
             // Replace the previous entry for this profile.
@@ -251,14 +245,9 @@ public class ProfileManager extends MasterDaemon {
 
     public List<List<String>> getQueryInfoByColumnNameList(List<String> columnNameList) {
         List<List<String>> result = Lists.newArrayList();
-        readLock.lock();
-        try {
-            PriorityQueue<ProfileElement> profileQueue = getProfileOrderByQueryFinishTimeDesc();
-            while (!profileQueue.isEmpty()) {
-                result.add(getProfileRow(profileQueue.poll(), columnNameList));
-            }
-        } finally {
-            readLock.unlock();
+        PriorityQueue<ProfileElement> profileQueue = getProfileOrderByQueryFinishTimeDesc();
+        while (!profileQueue.isEmpty()) {
+            result.add(getProfileRow(profileQueue.poll(), columnNameList));
         }
         return result;
     }
@@ -467,34 +456,22 @@ public class ProfileManager extends MasterDaemon {
             LOG.info("Get real-time exec status finished, id {}", profileId);
         }
 
-        readLock.lock();
-        try {
-            ProfileElement element = profileIdToProfileMap.get(profileId);
-            if (element == null) {
-                return null;
-            }
-
-            return element.getProfileContent();
-        } finally {
-            readLock.unlock();
-        }
+        ProfileElement element = findProfileElementObject(profileId);
+        return element == null ? null : element.getProfileContent();
     }
 
     public String getProfileBrief(String profileId) {
-        readLock.lock();
-        try {
-            ProfileElement element = profileIdToProfileMap.get(profileId);
-            if (element == null) {
-                return null;
-            }
-            return element.getProfileBrief();
-        } finally {
-            readLock.unlock();
-        }
+        ProfileElement element = findProfileElementObject(profileId);
+        return element == null ? null : element.getProfileBrief();
     }
 
     public ProfileElement findProfileElementObject(String profileId) {
-        return profileIdToProfileMap.get(profileId);
+        readLock.lock();
+        try {
+            return profileIdToProfileMap.get(profileId);
+        } finally {
+            readLock.unlock();
+        }
     }
 
     /**
@@ -693,14 +670,14 @@ public class ProfileManager extends MasterDaemon {
     }
 
     protected List<ProfileElement> getProfilesNeedStore() {
-        List<ProfileElement> profilesToBeStored = Lists.newArrayList();
-
-        profileIdToProfileMap.forEach((profileId, profileElement) -> {
-            if (profileElement.profile.shouldStoreToStorage()) {
-                profilesToBeStored.add(profileElement);
-            }
-        });
-
+        List<ProfileElement> profilesToBeStored;
+        readLock.lock();
+        try {
+            profilesToBeStored = new ArrayList<>(profileIdToProfileMap.values());
+        } finally {
+            readLock.unlock();
+        }
+        profilesToBeStored.removeIf(element -> !element.profile.shouldStoreToStorage());
         return profilesToBeStored;
     }
 
@@ -715,14 +692,7 @@ public class ProfileManager extends MasterDaemon {
             }
 
             createProfileStorageDirIfNecessary();
-            List<ProfileElement> profilesToBeStored = Lists.newArrayList();
-
-            readLock.lock();
-            try {
-                profilesToBeStored = getProfilesNeedStore();
-            } finally {
-                readLock.unlock();
-            }
+            List<ProfileElement> profilesToBeStored = getProfilesNeedStore();
 
             // Store profile to storage in parallel
             List<Future<?>> profileWriteFutures = Lists.newArrayList();
@@ -742,19 +712,19 @@ public class ProfileManager extends MasterDaemon {
                 }
             }
 
-            // After profile is stored to storage, the executoin profile must be ejected from memory
-            // or the memory will be exhausted
-
+            // Unregister the executions before releaseMemory clears the per-profile list.
             writeLock.lock();
             try {
                 for (ProfileElement profileElement : profilesToBeStored) {
                     for (ExecutionProfile executionProfile : profileElement.profile.getExecutionProfiles()) {
                         this.queryIdToExecutionProfiles.remove(executionProfile.getQueryId());
                     }
-                    profileElement.profile.releaseMemory();
                 }
             } finally {
                 writeLock.unlock();
+            }
+            for (ProfileElement profileElement : profilesToBeStored) {
+                profileElement.profile.releaseMemory();
             }
         } catch (Exception e) {
             LOG.error("Failed to remove query profile", e);
@@ -1101,37 +1071,30 @@ public class ProfileManager extends MasterDaemon {
         }
         boolean canViewAll = ctx.getEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN);
         List<List<String>> result = Lists.newArrayList();
-        readLock.lock();
-
-        try {
-            if (!Strings.isNullOrEmpty(profilePath) && !"/".equals(profilePath)) {
-                // Legacy fragment and instance paths are scoped to their top-level profile.
-                String path = profilePath.startsWith("/") ? profilePath.substring(1) : profilePath;
-                int separator = path.indexOf('/');
-                String profileId = separator < 0 ? path : path.substring(0, separator);
-                ProfileElement element = profileId.isEmpty() ? null : profileIdToProfileMap.get(profileId);
-                if (offset == 0 && isVisibleProfile(element, profileType, user, canViewAll)) {
-                    result.add(getProfileRow(element, SummaryProfile.SUMMARY_CAPTIONS));
-                }
-                return result;
+        if (!Strings.isNullOrEmpty(profilePath) && !"/".equals(profilePath)) {
+            // Legacy fragment and instance paths are scoped to their top-level profile.
+            String path = profilePath.startsWith("/") ? profilePath.substring(1) : profilePath;
+            int separator = path.indexOf('/');
+            String profileId = separator < 0 ? path : path.substring(0, separator);
+            ProfileElement element = profileId.isEmpty() ? null : findProfileElementObject(profileId);
+            if (offset == 0 && isVisibleProfile(element, profileType, user, canViewAll)) {
+                result.add(getProfileRow(element, SummaryProfile.SUMMARY_CAPTIONS));
             }
-            PriorityQueue<ProfileElement> profileQueue = getProfileOrderByQueryFinishTimeDesc();
-            while (!profileQueue.isEmpty() && limit > 0) {
-                ProfileElement profileElement = profileQueue.poll();
-                if (!isVisibleProfile(profileElement, profileType, user, canViewAll)) {
-                    continue;
-                }
-                if (offset > 0) {
-                    offset--;
-                    continue;
-                }
-                result.add(getProfileRow(profileElement, SummaryProfile.SUMMARY_CAPTIONS));
-                limit--;
-            }
-        } finally {
-            readLock.unlock();
+            return result;
         }
-
+        PriorityQueue<ProfileElement> profileQueue = getProfileOrderByQueryFinishTimeDesc();
+        while (!profileQueue.isEmpty() && limit > 0) {
+            ProfileElement profileElement = profileQueue.poll();
+            if (!isVisibleProfile(profileElement, profileType, user, canViewAll)) {
+                continue;
+            }
+            if (offset > 0) {
+                offset--;
+                continue;
+            }
+            result.add(getProfileRow(profileElement, SummaryProfile.SUMMARY_CAPTIONS));
+            limit--;
+        }
         return result;
     }
 

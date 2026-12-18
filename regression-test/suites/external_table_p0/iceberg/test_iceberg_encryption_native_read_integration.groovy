@@ -16,6 +16,7 @@
 // under the License.
 
 import groovy.json.JsonSlurper
+import java.util.concurrent.Callable
 
 suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergEncryptionNativeRead"))) {
@@ -43,6 +44,11 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
     fixture("/kms/fault/clear", "POST")
     assertTrue(fixture("/reset", "POST").created)
     assertTrue(fixture("/native-deletes/reset", "POST").created)
+    assertTrue(fixture("/encrypted-avro/reset", "POST").created)
+    def avro = fixture("/encrypted-avro/verify", "GET")
+    assertEquals(16, avro.tables)
+    assertEquals([1, 3, 4, 6, 8], avro.rows)
+    assertTrue(avro.independentFileKeys)
     def reference = fixture("/verify", "GET")
     assertEquals(reference.snapshots, reference.sparkSnapshots)
     assertTrue(reference.encryptedManifests)
@@ -95,12 +101,16 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                      "enable_count_push_down_for_external_table", "enable_parquet_file_page_cache",
                      "enable_parquet_filter_by_min_max", "enable_parquet_filter_by_bloom_filter", "enable_profile",
                      "ignore_iceberg_dangling_delete", "enable_sql_cache", "enable_hive_sql_cache"]
-    def previous = sql "SELECT ${variables.collect { '@@' + it }.join(', ')}"
+    def sessionSettings = { (sql "SELECT ${variables.collect { '@@' + it }.join(', ')}")[0] }
+    def applySettings = { values ->
+        for (int index = 0; index < variables.size(); index++) {
+            sql "SET ${variables[index]}=${values[index]}"
+        }
+    }
+    def previous = sessionSettings()
     def catalogs = []
     withIcebergEncryptionCleanup(fixture, {
-        for (int index = 0; index < variables.size(); index++) {
-            sql "SET ${variables[index]}=${previous[0][index]}"
-        }
+        applySettings(previous)
         catalogs.each { sql "DROP CATALOG IF EXISTS ${it}" }
     }) {
         sql "SET enable_file_scanner_v2=true"
@@ -166,10 +176,26 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     }
                 }
             }
-            for (String batch : ["false", "true"]) {
-                sql "SET enable_external_table_batch_mode=${batch}"
-                for (String pushdown : ["false", "true"]) {
+            def modes = [[false, false], [false, true], [true, false], [true, true]]
+            def reads = modes.collect { batch, pushdown ->
+                return {
+                    sql "SET enable_external_table_batch_mode=${batch}"
                     sql "SET enable_count_push_down_for_external_table=${pushdown}"
+                    for (int avroVersion : [3, 4]) {
+                        for (int avroMode = 0; avroMode < 8; avroMode++) {
+                            String avroTable = "${catalog}.iceberg_encryption_avro_db.avro_deletes_${avroMode}_v${avroVersion}"
+                            check_sqls_result_equal "SELECT id,payload FROM ${avroTable} ORDER BY id",
+                                    "SELECT 1,'row-1' UNION ALL SELECT 3,'row-3' UNION ALL SELECT 4,'row-4' UNION ALL SELECT 6,'row-6' UNION ALL SELECT 8,'row-8'"
+                            // id is an equality-delete key even when only payload is projected.
+                            check_sqls_result_equal "SELECT payload FROM ${avroTable} ORDER BY payload",
+                                    "SELECT 'row-1' UNION ALL SELECT 'row-3' UNION ALL SELECT 'row-4' UNION ALL SELECT 'row-6' UNION ALL SELECT 'row-8'"
+                            check_sqls_result_equal "SELECT COUNT(*) FROM ${avroTable}", "SELECT 5"
+                            check_sqls_result_equal "SELECT id FROM ${avroTable} ORDER BY id LIMIT 3",
+                                    "SELECT 1 UNION ALL SELECT 3 UNION ALL SELECT 4"
+                            check_sqls_result_equal "SELECT pos FROM ${avroTable}\$position_deletes ORDER BY pos",
+                                    "SELECT 1 UNION ALL SELECT 4"
+                        }
+                    }
                     for (String prune : ["false", "true"]) {
                         sql "SET enable_parquet_filter_by_min_max=${prune}"
                         sql "SET enable_parquet_filter_by_bloom_filter=${prune}"
@@ -245,6 +271,25 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     }
                 }
             }
+            // Seed every matrix tag on the suite thread so workers only compare results and never write golden output.
+            if (catalog == catalogs.first()) {
+                reads.remove(0).call()
+            }
+            def settings = sessionSettings()
+            def tasks = reads.collect { read ->
+                return {
+                    withIcebergEncryptionConnection("root", "", fixtureJdbcUrl) {
+                        applySettings(settings)
+                        read.call()
+                    }
+                } as Callable
+            }
+            // Drain all readers before changing KMS state, even if one of the checks failed.
+            context.actionExecutors.invokeAll(tasks).each { it.get() }
+
+            // Keep the final matrix mode for the history and metadata checks on the suite connection.
+            sql "SET enable_external_table_batch_mode=true"
+            sql "SET enable_count_push_down_for_external_table=true"
             for (def vector : vectors.tables) {
                 String table = "${catalog}.iceberg_encryption_dv_db.${vector.name}"
                 for (def snapshot : vector.history) {

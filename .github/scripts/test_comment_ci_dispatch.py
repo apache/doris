@@ -65,6 +65,20 @@ else:
             self.stderr = process.stderr
             return process.returncode, remaining, summary
 
+    def test_pr_and_push_run_dispatch_regressions_when_their_inputs_change(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        checks = (workflows / "reviewer-assignment-check.yml").read_text()
+        pr_paths, other = checks.split("  push:", 1)
+        push_paths, jobs = other.split("  workflow_dispatch:", 1)
+        for path in ("workflows/comment-to-trigger-teamcity.yml", "workflows/submit-thirdparty-teamcity.yml",
+                     "scripts/test_comment_ci_dispatch.py", "scripts/test_thirdparty_dispatch.py",
+                     "scripts/test_review_skip_workflow.py"):
+            with self.subTest(path=path):
+                self.assertIn(f"'.github/{path}'", pr_paths)
+                self.assertIn(f"'.github/{path}'", push_paths)
+        for module in ("test_comment_ci_dispatch", "test_thirdparty_dispatch", "test_review_skip_workflow"):
+            self.assertIn(module, jobs)
+
     def test_success_reports_build_ids(self):
         receipt = {"head": "a"*40, "build_ids": {"p0": [401], "compile": [402]}, "skip": []}
         code, remaining, summary = self.run_step([[200, receipt]])

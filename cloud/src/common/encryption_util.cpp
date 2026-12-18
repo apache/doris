@@ -663,13 +663,21 @@ std::map<int64_t, std::string> global_encryption_key_info_map; // key_id->encryp
 static int get_current_root_keys(TxnKv* txn_kv, std::map<int64_t, std::string>* keys) {
     std::unique_ptr<KmsClient> kms_client;
     if (config::enable_kms) {
-        if (config::kms_info_encryption_key.empty() || config::kms_info_encryption_method.empty() ||
-            config::kms_ak.empty() || config::kms_sk.empty()) {
-            LOG_WARNING("incorrect kms conf")
-                    .tag("encryption_key", config::kms_info_encryption_key)
-                    .tag("encryption_method", config::kms_info_encryption_method)
-                    .tag("ak", config::kms_ak)
-                    .tag("sk", config::kms_sk);
+        // Log only the names of the empty confs: the values include the key that decrypts kms_sk.
+        std::string empty_confs;
+        for (const auto& [name, value] :
+             {std::pair<std::string_view, const std::string&> {"kms_info_encryption_key",
+                                                               config::kms_info_encryption_key},
+              {"kms_info_encryption_method", config::kms_info_encryption_method},
+              {"kms_ak", config::kms_ak},
+              {"kms_sk", config::kms_sk}}) {
+            if (value.empty()) {
+                if (!empty_confs.empty()) empty_confs += ',';
+                empty_confs += name;
+            }
+        }
+        if (!empty_confs.empty()) {
+            LOG_WARNING("incorrect kms conf").tag("empty_confs", empty_confs);
             return -1;
         }
         std::string decoded_encryption_key(config::kms_info_encryption_key.length(), '0');

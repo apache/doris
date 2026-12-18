@@ -22,6 +22,7 @@
 #include <memory>
 #include <utility>
 
+#include "common/cast_set.h"
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/metrics/doris_metrics.h"
@@ -131,7 +132,12 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
         SCOPED_TIMER(&(stats->search_costs_ns));
         DCHECK(_vector_index != nullptr);
         const float* query_vec = param->query_value;
-        const int limit = static_cast<int>(param->limit);
+        // A segment cannot return more than its candidate rows. Clamp before narrowing:
+        // LIMIT 4294967297 over three candidates must search for three, not wrap to one.
+        // SegmentIterator normally falls back when k covers all candidates; keep this
+        // boundary safe for callers that query the reader directly as well.
+        const int limit =
+                cast_set<int>(std::min<uint64_t>(param->limit, param->roaring->cardinality()));
         IndexSearchResult index_search_result;
 
         {
@@ -184,6 +190,7 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
                     ivf_search_params.rows_of_segment = param->rows_of_segment;
                     ivf_search_params.io_ctx = io_ctx;
                     ivf_search_params.nprobe = param->_user_params.ivf_nprobe;
+                    ivf_search_params.nprobe_ratio = param->_user_params.ivf_nprobe_ratio;
                     RETURN_IF_ERROR(_vector_index->ann_topn_search(
                             query_vec, limit, ivf_search_params, index_search_result));
                     // Accumulate detailed engine timings
@@ -285,6 +292,7 @@ Status AnnIndexReader::range_search(const AnnRangeSearchParams& params,
                            _index_type == AnnIndexType::IVF_ON_DISK) {
                     auto ivf_param = std::make_unique<segment_v2::IVFSearchParameters>();
                     ivf_param->nprobe = custom_params.ivf_nprobe;
+                    ivf_param->nprobe_ratio = custom_params.ivf_nprobe_ratio;
                     search_param = std::move(ivf_param);
                 } else {
                     throw Exception(Status::NotSupported("Unsupported index type: {}",

@@ -53,6 +53,7 @@
 #include "storage/olap_define.h"
 #include "storage/tablet/tablet_column_object_pool.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 #include "storage/tablet_info.h"
 #include "storage/types.h"
 #include "storage/utils.h"
@@ -345,7 +346,7 @@ std::string TabletColumn::get_string_by_aggregation_type(FieldAggregationMethod 
     }
 }
 
-uint32_t TabletColumn::get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length) {
+uint32_t get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length) {
     switch (type) {
     case TPrimitiveType::TINYINT:
     case TPrimitiveType::BOOLEAN:

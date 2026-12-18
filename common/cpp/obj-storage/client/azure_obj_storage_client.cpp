@@ -588,6 +588,7 @@ ObjStorageResponse AzureObjStorageClient::delete_objects(const ObjStoragePath& o
             return resp;
         }
     }
+    client_bvar::s3_deleted_objects_total << objs.size();
     return ObjStorageResponse::OK();
 }
 

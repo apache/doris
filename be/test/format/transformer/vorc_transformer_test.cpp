@@ -491,6 +491,37 @@ TEST_F(VOrcTransformerTest, NativeUuidBinaryFileRoundTrip) {
     }
 }
 
+TEST_F(VOrcTransformerTest, PreservesQuotedOrcNamesInFileSchema) {
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto nested = std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"x>y"});
+    auto element = std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"unit:price"});
+    auto value = std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"order:total"});
+    auto array_type = std::make_shared<DataTypeArray>(element);
+    auto map_type = std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), value);
+    auto expressions = MockSlotRef::create_mock_contexts(
+            DataTypes {int_type, nested, array_type, map_type, int_type});
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(_fs->create_file(_file_path, &file_writer).ok());
+    RuntimeState state;
+    state.set_timezone("UTC");
+    VOrcTransformer transformer(
+            &state, file_writer.get(), expressions,
+            "struct<`x<y`:int,s:struct<`x>y`:int>,a:array<struct<`unit:price`:int>>,"
+            "m:map<string,struct<`order:total`:int>>,`item``id`:int>",
+            {"x<y", "s", "a", "m", "item`id"}, false, TFileCompressType::PLAIN, nullptr, _fs);
+    ASSERT_TRUE(transformer.open().ok());
+    ASSERT_TRUE(transformer.close().ok());
+    auto reader = orc::createReader(orc::readLocalFile(_file_path), orc::ReaderOptions());
+    const auto& schema = reader->getType();
+    EXPECT_EQ(schema.getFieldName(0), "x<y");
+    EXPECT_EQ(schema.getFieldName(1), "s");
+    EXPECT_EQ(schema.getSubtype(1)->getFieldName(0), "x>y");
+    // Distinct names catch both a skipped container and a shift in the remaining field names.
+    EXPECT_EQ(schema.getSubtype(2)->getSubtype(0)->getFieldName(0), "unit:price");
+    EXPECT_EQ(schema.getSubtype(3)->getSubtype(1)->getFieldName(0), "order:total");
+    EXPECT_EQ(schema.getFieldName(4), "item`id");
+}
+
 TEST_F(VOrcTransformerTest, RejectsTextSchemaForNativeUuid) {
     auto array_type =
             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeUUID>()));

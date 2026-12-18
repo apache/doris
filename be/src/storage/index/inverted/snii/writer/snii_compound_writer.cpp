@@ -516,8 +516,8 @@ Status SniiCompoundWriter::write_bootstrap() {
     return append(sink.buffer());
 }
 
-// Writes one index's norms / null bitmap / bsbf directly after its [posting][dict] pair.
-// Bytes are released as soon as they are on disk rather than being held until finish(),
+// Writes one index's norms / null bitmap / gram summary / bsbf directly after its [posting][dict]
+// pair. Bytes are released as soon as they are on disk rather than being held until finish(),
 // which also lowers import peak memory -- a content column's bsbf runs to MBs.
 Status SniiCompoundWriter::write_index_aux_sections(LogicalIndexWriter& writer,
                                                     Placement& placement) {
@@ -532,6 +532,17 @@ Status SniiCompoundWriter::write_index_aux_sections(LogicalIndexWriter& writer,
         RETURN_IF_ERROR(append(writer.null_bitmap_bytes()));
         placement.null_len = out_->bytes_written() - placement.null_off;
         writer.release_null_bitmap_bytes();
+    }
+    // The summary goes before the bsbf so that a rewrite by a BE that predates the summary
+    // still copies it: such a BE copies [0, end of the last section it knows), keeps the core
+    // metadata naming the summary, and writes its new index right after. A summary needs keys,
+    // and every index with keys has a bsbf.
+    if (writer.has_dict_gram_summary()) {
+        DORIS_CHECK(writer.has_bsbf());
+        placement.gram_summary_off = out_->bytes_written();
+        RETURN_IF_ERROR(append(writer.dict_gram_summary_bytes()));
+        placement.gram_summary_len = out_->bytes_written() - placement.gram_summary_off;
+        writer.release_dict_gram_summary_bytes();
     }
     if (writer.has_bsbf()) {
         placement.bsbf_off = out_->bytes_written();
@@ -605,6 +616,7 @@ Status SniiCompoundWriter::write_tail() {
         }
         refs.null_bitmap = {.offset = p.null_off, .length = p.null_len};
         refs.bsbf = {.offset = p.bsbf_off, .length = p.bsbf_len};
+        refs.dict_gram_summary = {.offset = p.gram_summary_off, .length = p.gram_summary_len};
 
         SerializedMetadataGroup group;
         RETURN_IF_ERROR(w.finish_metadata(refs, p.dict_off, &group));

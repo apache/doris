@@ -53,7 +53,7 @@ Usage: $0 <options>
      --stop             stop the specified components
      --reserve-ports    unsupported; configure host port reservations separately
      --no-load-data     do not load data into the components
-     --load-parallel <num>  set the parallel number to load data, default is the 50% of CPU cores
+     --load-parallel <num>  positive number of data-loading workers (default half the CPU count, minimum 1)
      --hive-mode <mode>     hive startup mode: fast, refresh, rebuild
      --hive-modules <list>  comma separated hive modules to refresh
 
@@ -69,13 +69,14 @@ HELP=0
 STOP=0
 NEED_RESERVE_PORTS=0
 export NEED_LOAD_DATA=1
-export LOAD_PARALLEL=$(( $(getconf _NPROCESSORS_ONLN) / 2 ))
+cpu_count=$(getconf _NPROCESSORS_ONLN)
+export LOAD_PARALLEL=$(( cpu_count > 1 ? cpu_count / 2 : 1 ))
 export START_PROGRESS_INTERVAL="${START_PROGRESS_INTERVAL:-60}"
 export HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL:-4}"
 export START_CLEANUP_ON_FAILURE="${START_CLEANUP_ON_FAILURE:-1}"
 export HIVE_MODE="${HIVE_MODE:-refresh}"
 export HIVE_MODULES="${HIVE_MODULES:-all}"
-HIVE_SHARED_ID="doris-shared"
+HIVE_SHARED_ID="${HIVE_SHARED_ID:-doris-shared}"
 : "${HIVE_BASELINE_VERSION:?HIVE_BASELINE_VERSION must be set in custom_settings.env}"
 : "${HIVE_BASELINE_TARBALL_CACHE:?HIVE_BASELINE_TARBALL_CACHE must be set in custom_settings.env}"
 
@@ -170,6 +171,12 @@ fi
 
 if [[ "${CONTAINER_UID}"x == "doris--"x ]]; then
     echo "Must set CONTAINER_UID to a unique name in custom_settings.env"
+    exit 1
+fi
+
+# A snapshot miss can reach the extraction pool after a volume reset.
+if [[ $STOP -ne 1 && ! $LOAD_PARALLEL =~ ^[1-9][0-9]*$ ]]; then
+    echo "Invalid --load-parallel '$LOAD_PARALLEL' (expected a positive integer)" >&2
     exit 1
 fi
 
@@ -325,11 +332,15 @@ hive_requires_mysql_component() {
     [[ "${jfs_meta}" == *"@(127.0.0.1:3316)/"* || "${jfs_meta}" == *"@(localhost:3316)/"* ]]
 }
 
-if [[ "${RUN_HIVE2}" -eq 1 ]] && hive_requires_mysql_component "hive2"; then
-    RUN_MYSQL=1
-fi
-if [[ "${RUN_HIVE3}" -eq 1 ]] && hive_requires_mysql_component "hive3"; then
-    RUN_MYSQL=1
+# The four Hive volumes use HDFS and PostgreSQL. JuiceFS belongs to the
+# consumer, and implicitly starting MySQL would reset its shared data.
+if [[ ${HIVE_PREBAKE_BUILD:-0} != 1 ]]; then
+    if [[ "${RUN_HIVE2}" -eq 1 ]] && hive_requires_mysql_component "hive2"; then
+        RUN_MYSQL=1
+    fi
+    if [[ "${RUN_HIVE3}" -eq 1 ]] && hive_requires_mysql_component "hive3"; then
+        RUN_MYSQL=1
+    fi
 fi
 
 reserve_ports() {
@@ -366,46 +377,9 @@ trap 'record_launcher_failure "$?" launcher' EXIT
 
 JUICEFS_LOCAL_BIN="${JUICEFS_RUNTIME_ROOT}/bin/juicefs"
 
-find_juicefs_hadoop_jar() {
-    local -a jar_globs=(
-        "${JUICEFS_RUNTIME_ROOT}/lib/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/thirdparty/installed/juicefs_libs/juicefs-hadoop-[0-9]*.jar"
-        # Where this build deploys it: BE reads plugins/jni_fs both from bin/start_be.sh (system
-        # class path, native libhdfs) and from PluginRuntime (every Java plugin's classpath).
-        "${DORIS_ROOT}/output/be/plugins/jni_fs/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/output/fe/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        # BE used to deploy juicefs under lib/juicefs/ and, before that, under
-        # lib/java_extensions/. Clusters already deployed on CI machines still have those layouts
-        # and are not rebuilt by this repo, so the old globs stay alongside the new one - first
-        # match wins and a miss costs nothing.
-        "${DORIS_ROOT}/output/be/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/output/be/lib/java_extensions/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/../../../clusterEnv/*/Cluster*/be/plugins/jni_fs/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/../../../clusterEnv/*/Cluster*/fe/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/../../../clusterEnv/*/Cluster*/be/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/../../../clusterEnv/*/Cluster*/be/lib/java_extensions/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "/mnt/ssd01/pipline/OpenSourceDoris/clusterEnv/*/Cluster*/be/plugins/jni_fs/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "/mnt/ssd01/pipline/OpenSourceDoris/clusterEnv/*/Cluster*/fe/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "/mnt/ssd01/pipline/OpenSourceDoris/clusterEnv/*/Cluster*/be/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "/mnt/ssd01/pipline/OpenSourceDoris/clusterEnv/*/Cluster*/be/lib/java_extensions/juicefs/juicefs-hadoop-[0-9]*.jar"
-    )
-    juicefs_find_hadoop_jar_by_globs "${jar_globs[@]}"
-}
-
-detect_juicefs_version() {
-    local juicefs_jar
-    juicefs_jar=$(find_juicefs_hadoop_jar || true)
-    juicefs_detect_hadoop_version "${juicefs_jar}" "${JUICEFS_DEFAULT_VERSION}"
-}
-
-download_juicefs_hadoop_jar() {
-    local juicefs_version="$1"
-    local cache_dir="${JUICEFS_RUNTIME_ROOT}/lib"
-    juicefs_download_hadoop_jar_to_cache "${juicefs_version}" "${cache_dir}"
-}
-
 install_juicefs_cli() {
-    local juicefs_version="$1"
+    . "${ROOT}/docker-compose/hive/scripts/fixture-lib.sh"
+    local juicefs_version="$HIVE_JUICEFS_VERSION"
     local cache_dir="${JUICEFS_RUNTIME_ROOT}/bin"
     local archive_name
     local -a download_urls=()
@@ -415,15 +389,22 @@ install_juicefs_cli() {
     archive_name=$(juicefs_cli_archive_name "${juicefs_version}")
     mkdir -p "${cache_dir}"
     tmp_dir=$(mktemp -d "${cache_dir}/tmp.XXXXXX")
+    if [[ -n "${HIVE_FIXTURE_URL_PREFIX:-}" ]]; then
+        JUICEFS_DEFAULT_THIRDPARTY_REPOSITORY_URL="${HIVE_FIXTURE_URL_PREFIX%/}/regression/datalake/thirdparty/juicefs"
+    fi
     mapfile -t download_urls < <(juicefs_cli_archive_download_urls "${juicefs_version}")
 
-    if ! juicefs_download_file "${tmp_dir}/${archive_name}" "JuiceFS CLI ${juicefs_version}" "${download_urls[@]}"; then
+    if ! hive_download_verified "${tmp_dir}/${archive_name}" \
+        eb67a7be5d174b420cb3734d441971b3a462ab522b78ad2a6ed993e7deddcd44 "${download_urls[@]}"; then
         rm -rf "${tmp_dir}"
         echo "ERROR: failed to download JuiceFS CLI ${juicefs_version}" >&2
         return 1
     fi
 
-    tar -xzf "${tmp_dir}/${archive_name}" -C "${tmp_dir}"
+    if ! tar -xzf "${tmp_dir}/${archive_name}" -C "${tmp_dir}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
     extracted_bin=$(find "${tmp_dir}" -maxdepth 2 -type f -name juicefs | head -n 1)
     if [[ -z "${extracted_bin}" ]]; then
         rm -rf "${tmp_dir}"
@@ -431,13 +412,14 @@ install_juicefs_cli() {
         return 1
     fi
 
-    install -m 0755 "${extracted_bin}" "${JUICEFS_LOCAL_BIN}"
+    if ! chmod 0755 "${extracted_bin}" || ! mv -f "${extracted_bin}" "${JUICEFS_LOCAL_BIN}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
     rm -rf "${tmp_dir}"
 }
 
 resolve_juicefs_cli() {
-    local juicefs_version
-
     if command -v juicefs >/dev/null 2>&1; then
         command -v juicefs
         return 0
@@ -448,8 +430,7 @@ resolve_juicefs_cli() {
         return 0
     fi
 
-    juicefs_version=$(detect_juicefs_version)
-    install_juicefs_cli "${juicefs_version}" || return 1
+    install_juicefs_cli || return 1
     echo "${JUICEFS_LOCAL_BIN}"
 }
 
@@ -492,8 +473,8 @@ ensure_juicefs_meta_database() {
         fi
 
         pg_candidates=(
-            "hive3-metastore-postgresql"
-            "hive2-metastore-postgresql"
+            "${CONTAINER_UID}hive3-metastore-postgresql"
+            "${CONTAINER_UID}hive2-metastore-postgresql"
             "${CONTAINER_UID}postgres"
             "postgres"
         )
@@ -531,31 +512,6 @@ run_juicefs_cli() {
         return 1
     fi
     "${juicefs_cli}" "$@"
-}
-
-ensure_juicefs_hadoop_jar_for_hive() {
-    local auxlib_dir="${ROOT}/docker-compose/hive/scripts/auxlib"
-    local source_jar
-    local juicefs_version
-
-    source_jar=$(find_juicefs_hadoop_jar || true)
-    if [[ -z "${source_jar}" ]]; then
-        juicefs_version=$(detect_juicefs_version)
-        source_jar=$(download_juicefs_hadoop_jar "${juicefs_version}" || true)
-    fi
-
-    if [[ -z "${source_jar}" ]]; then
-        echo "WARN: skip syncing juicefs-hadoop jar for hive, not found and download failed."
-        return 0
-    fi
-
-    mkdir -p "${auxlib_dir}"
-    if [[ "${source_jar}" == "${auxlib_dir}/$(basename "${source_jar}")" ]]; then
-        echo "JuiceFS Hadoop jar already exists in hive auxlib: $(basename "${source_jar}")"
-        return 0
-    fi
-    cp -f "${source_jar}" "${auxlib_dir}/"
-    echo "Synced JuiceFS Hadoop jar to hive auxlib: $(basename "${source_jar}")"
 }
 
 prepare_juicefs_meta_for_hive() {
@@ -609,27 +565,23 @@ prepare_juicefs_meta_for_hive() {
     JFS_META_FORMATTED=1
 }
 
-render_uid_template() {
-    local template_file="$1"
-    local output_file="$2"
-    local replacement="${CONTAINER_UID//\\/\\\\}"
-
-    replacement="${replacement//&/\\&}"
-    replacement="${replacement//|/\\|}"
-
-    sed "s|doris--|${replacement}|g" "${template_file}" >"${output_file}"
+compose_cmd() {
+    compose_for_project "$1" "$2" "" "${@:3}"
 }
 
-compose_cmd() {
-    local compose_file="$1"
-    local env_file="$2"
-    shift 2
+compose_for_project() {
+    local compose_file="$1" env_file="$2" project_name="$3"
+    shift 3
+    local -a args=(compose)
+    if [[ -n "$project_name" ]]; then args+=(-p "$project_name"); fi
+    args+=(-f "$compose_file")
+    if [[ -n "$env_file" ]]; then args+=(--env-file "$env_file"); fi
 
-    if [[ -n "${env_file}" ]]; then
-        docker_cli compose -f "${compose_file}" --env-file "${env_file}" "$@"
-    else
-        docker_cli compose -f "${compose_file}" "$@"
+    # Only stacks we actually try to bring up belong to this launch.
+    if [[ "$1" == up ]]; then
+        register_stack_metadata "$compose_file" "$env_file" "$project_name" || return 1
     fi
+    docker_cli "${args[@]}" "$@"
 }
 
 compose_down_stack() {
@@ -658,26 +610,31 @@ reset_data_dirs() {
 
 declare -A START_PIDS=()
 declare -A START_LOGS=()
-declare -A START_COMPOSE_FILES=()
-declare -A START_ENV_FILES=()
 declare -A START_DONE=()
 START_ORDER=()
 
+# Worker-local arrays cannot communicate with the parent. Publish only the
+# three Compose selectors, never the environment or command line.
 register_stack_metadata() {
-    local component="$1"
-    local compose_file="$2"
-    local env_file="${3:-}"
+    local record="$STACK_DIR/$stack_component"
+    printf '%s\0' "$1" "$2" "$3" >"$record.tmp" && mv -f "$record.tmp" "$record"
+}
 
-    START_COMPOSE_FILES["${component}"]="${compose_file}"
-    START_ENV_FILES["${component}"]="${env_file}"
+read_stack_metadata() {
+    local record="$STACK_DIR/$1"
+    [[ -f "$record" ]] || return 1
+    {
+        IFS= read -r -d '' compose_file &&
+            IFS= read -r -d '' env_file &&
+            IFS= read -r -d '' project_name
+    } <"$record"
 }
 
 start_rendered_compose_stack() {
-    local component="$1"
-    local template_file="$2"
-    local compose_file="$3"
-    local env_file="$4"
-    shift 4
+    local template_file="$1"
+    local compose_file="$2"
+    local env_file="$3"
+    shift 3
 
     local stage="up"
     local -a up_args=()
@@ -699,7 +656,6 @@ start_rendered_compose_stack() {
     done
 
     render_uid_template "${template_file}" "${compose_file}"
-    register_stack_metadata "${component}" "${compose_file}" "${env_file}"
     compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
 
     if [[ "${STOP}" -eq 1 ]]; then
@@ -729,32 +685,19 @@ register_job() {
 }
 
 cleanup_started_stacks() {
-    local component
-    local compose_file
-    local env_file
-    local i
-
+    local component compose_file env_file project_name i
     [[ "${START_CLEANUP_ON_FAILURE}" -eq 1 ]] || return 0
 
     for ((i = ${#START_ORDER[@]} - 1; i >= 0; --i)); do
         component="${START_ORDER[$i]}"
-        if [[ "${component}" == "mongodb" ]]; then
-            # Metadata registered by the background worker is not visible in this parent shell.
-            # Use the known MongoDB paths so another component's failure cannot leak these services.
-            if [[ -x "${ROOT}/docker-compose/mongodb/.ci-venv/bin/python" ]]; then
-                "${ROOT}/docker-compose/mongodb/.ci-venv/bin/python" \
-                    "${ROOT}/docker-compose/mongodb/ci_fixture.py" \
-                    --state-dir "${MONGODB_CI_STATE_DIR:-${ROOT}/docker-compose/mongodb/.ci-state}" --remove || true
-            fi
-            compose_down_stack "${ROOT}/docker-compose/mongodb/mongodb.yaml" \
-                "${ROOT}/docker-compose/mongodb/mongodb.env" --remove-orphans >/dev/null 2>&1 || true
-            continue
+        read_stack_metadata "$component" || continue
+        echo "Cleaning component '$component' after startup failure" >&2
+        if [[ "$component" == mongodb && -x "$ROOT/docker-compose/mongodb/.ci-venv/bin/python" ]]; then
+            "$ROOT/docker-compose/mongodb/.ci-venv/bin/python" \
+                "$ROOT/docker-compose/mongodb/ci_fixture.py" \
+                --state-dir "${MONGODB_CI_STATE_DIR:-$ROOT/docker-compose/mongodb/.ci-state}" --remove || true
         fi
-        compose_file="${START_COMPOSE_FILES["${component}"]:-}"
-        env_file="${START_ENV_FILES["${component}"]:-}"
-        [[ -n "${compose_file}" ]] || continue
-        echo "Cleaning component '${component}' after startup failure" >&2
-        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans >/dev/null 2>&1 || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" down --remove-orphans >/dev/null 2>&1 || true
     done
 }
 
@@ -777,9 +720,20 @@ handle_start_failure() {
 
     record_start_failure "${component}" "${status}"
     dump_start_failure "${component}" "${status}"
-    kill_running_jobs
-    wait_remaining_jobs_quietly
-    cleanup_started_stacks
+}
+
+finish_launcher() {
+    local status=$?
+    [[ $BASHPID == "$$" ]] || return
+    trap - EXIT
+    trap '' INT TERM
+    if (( status != 0 )); then
+        record_launcher_failure "$status" launcher
+        kill_running_jobs
+        wait_remaining_jobs_quietly
+        cleanup_started_stacks
+    fi
+    rm -rf -- "$STACK_DIR"
 }
 
 collect_one_finished_job() {
@@ -809,13 +763,17 @@ collect_one_finished_job() {
 }
 
 launch_component() {
-    local component="$1"
+    local stack_component="$1"
     local log_file="$2"
     shift 2
 
-    echo "Launching ${component}, log => ${log_file}"
-    "$@" >"${log_file}" 2>&1 &
-    register_job "${component}" "$!" "${log_file}"
+    echo "Launching $stack_component, log => $log_file"
+    # Each worker owns a process group. Include foreground CLI children in
+    # cancellation and let the worker reap them before the parent runs down.
+    set -m
+    (set +m; trap 'exit 143' TERM; "$@") >"$log_file" 2>&1 &
+    register_job "$stack_component" "$!" "$log_file"
+    set +m
 }
 
 kill_running_jobs() {
@@ -826,7 +784,7 @@ kill_running_jobs() {
         [[ "${START_DONE["${component}"]:-0}" -eq 0 ]] || continue
         pid="${START_PIDS["${component}"]:-}"
         [[ -n "${pid}" ]] || continue
-        kill "${pid}" >/dev/null 2>&1 || true
+        kill -TERM -- "-${pid}" >/dev/null 2>&1 || true
     done
 }
 
@@ -858,19 +816,18 @@ dump_start_failure() {
     local component="$1"
     local status="$2"
     local log_file="${START_LOGS["${component}"]}"
-    local compose_file="${START_COMPOSE_FILES["${component}"]:-}"
-    local env_file="${START_ENV_FILES["${component}"]:-}"
+    local compose_file env_file project_name
 
     echo "ERROR: docker component '${component}' failed with exit code ${status}" >&2
     echo "ERROR: start log file: ${log_file}" >&2
     echo "===== ${component} start log (tail -200) =====" >&2
     tail -n 200 "${log_file}" >&2 || true
 
-    if [[ -n "${compose_file}" ]]; then
+    if read_stack_metadata "$component"; then
         echo "===== ${component} docker compose ps =====" >&2
-        compose_cmd "${compose_file}" "${env_file}" ps >&2 || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" ps >&2 || true
         echo "===== ${component} docker compose logs (tail -200) =====" >&2
-        compose_cmd "${compose_file}" "${env_file}" logs --no-color --tail 200 >&2 || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" logs --no-color --tail 200 >&2 || true
     fi
 
     echo "===== unhealthy containers =====" >&2
@@ -881,24 +838,23 @@ print_started_summary() {
     local component
     local compose_file
     local env_file
+    local project_name
     local compose_ids
     local container_id
 
     echo "===== started components summary ====="
     for component in "${START_ORDER[@]}"; do
-        compose_file="${START_COMPOSE_FILES["${component}"]:-}"
-        env_file="${START_ENV_FILES["${component}"]:-}"
-
         echo "component: ${component}"
         echo "  log: ${START_LOGS["${component}"]}"
+        read_stack_metadata "$component" || continue
         echo "  compose: ${compose_file}"
         if [[ -n "${env_file}" ]]; then
             echo "  env: ${env_file}"
         fi
         echo "  compose ps:"
-        compose_cmd "${compose_file}" "${env_file}" ps 2>/dev/null || true
+        compose_for_project "$compose_file" "$env_file" "$project_name" ps 2>/dev/null || true
 
-        compose_ids="$(compose_cmd "${compose_file}" "${env_file}" ps -q 2>/dev/null || true)"
+        compose_ids="$(compose_for_project "$compose_file" "$env_file" "$project_name" ps -q 2>/dev/null || true)"
         if [[ -n "${compose_ids}" ]]; then
             echo "  containers:"
             while read -r container_id; do
@@ -911,6 +867,7 @@ print_started_summary() {
 }
 
 wait_for_started_jobs() {
+    local until_component="${1:-}"
     local component
     local remaining_count
     local collect_status
@@ -919,7 +876,7 @@ wait_for_started_jobs() {
 
     last_progress_ts="$(date +%s)"
 
-    while true; do
+    while [[ -z "$until_component" || ${START_DONE[$until_component]} -eq 0 ]]; do
         remaining_count=0
         for component in "${START_ORDER[@]}"; do
             if [[ "${START_DONE["${component}"]:-0}" -eq 0 ]]; then
@@ -950,7 +907,6 @@ wait_for_started_jobs() {
 start_es() {
     # elasticsearch
     render_uid_template "${ROOT}/docker-compose/elasticsearch/es.yaml.tpl" "${ROOT}/docker-compose/elasticsearch/es.yaml"
-    register_stack_metadata "es" "${ROOT}/docker-compose/elasticsearch/es.yaml" "${ROOT}/docker-compose/elasticsearch/es.env"
     compose_down_stack "${ROOT}/docker-compose/elasticsearch/es.yaml" "${ROOT}/docker-compose/elasticsearch/es.env" --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         local version
@@ -968,7 +924,7 @@ start_es() {
 
 start_mysql() {
     # mysql 5.7
-    start_rendered_compose_stack "mysql" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/mysql/mysql-5.7.yaml.tpl" \
         "${ROOT}/docker-compose/mysql/mysql-5.7.yaml" \
         "${ROOT}/docker-compose/mysql/mysql-5.7.env" \
@@ -985,7 +941,7 @@ start_mongodb() {
     export MONGODB_PORT="${MONGODB_PORT:-27017}"
     envsubst '${MONGODB_PORT}' <"${ROOT}/docker-compose/mongodb/mongodb.env.tpl" \
         >"${ROOT}/docker-compose/mongodb/mongodb.env"
-    start_rendered_compose_stack "mongodb" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/mongodb/mongodb.yaml.tpl" \
         "${ROOT}/docker-compose/mongodb/mongodb.yaml" \
         "${ROOT}/docker-compose/mongodb/mongodb.env" \
@@ -1020,7 +976,7 @@ start_mongodb() {
 
 start_pg() {
     # pg 14
-    start_rendered_compose_stack "pg" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/postgresql/postgresql-14.yaml.tpl" \
         "${ROOT}/docker-compose/postgresql/postgresql-14.yaml" \
         "${ROOT}/docker-compose/postgresql/postgresql-14.env" \
@@ -1030,7 +986,7 @@ start_pg() {
 
 start_oracle() {
     # oracle
-    start_rendered_compose_stack "oracle" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/oracle/oracle-11.yaml.tpl" \
         "${ROOT}/docker-compose/oracle/oracle-11.yaml" \
         "${ROOT}/docker-compose/oracle/oracle-11.env" \
@@ -1040,7 +996,7 @@ start_oracle() {
 
 start_db2() {
     # db2
-    start_rendered_compose_stack "db2" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/db2/db2.yaml.tpl" \
         "${ROOT}/docker-compose/db2/db2.yaml" \
         "${ROOT}/docker-compose/db2/db2.env" \
@@ -1050,7 +1006,7 @@ start_db2() {
 
 start_oceanbase() {
     # oceanbase
-    start_rendered_compose_stack "oceanbase" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/oceanbase/oceanbase.yaml.tpl" \
         "${ROOT}/docker-compose/oceanbase/oceanbase.yaml" \
         "${ROOT}/docker-compose/oceanbase/oceanbase.env" \
@@ -1060,7 +1016,7 @@ start_oceanbase() {
 
 start_sqlserver() {
     # sqlserver
-    start_rendered_compose_stack "sqlserver" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/sqlserver/sqlserver.yaml.tpl" \
         "${ROOT}/docker-compose/sqlserver/sqlserver.yaml" \
         "${ROOT}/docker-compose/sqlserver/sqlserver.env" \
@@ -1070,7 +1026,7 @@ start_sqlserver() {
 
 start_clickhouse() {
     # clickhouse
-    start_rendered_compose_stack "clickhouse" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/clickhouse/clickhouse.yaml.tpl" \
         "${ROOT}/docker-compose/clickhouse/clickhouse.yaml" \
         "${ROOT}/docker-compose/clickhouse/clickhouse.env" \
@@ -1083,7 +1039,6 @@ start_kafka() {
     KAFKA_CONTAINER_ID="${CONTAINER_UID}kafka"
     render_uid_template "${ROOT}/docker-compose/kafka/kafka.yaml.tpl" "${ROOT}/docker-compose/kafka/kafka.yaml"
     sed -i "s/localhost/${IP_HOST}/g" "${ROOT}/docker-compose/kafka/kafka.yaml"
-    register_stack_metadata "kafka" "${ROOT}/docker-compose/kafka/kafka.yaml" "${ROOT}/docker-compose/kafka/kafka.env"
     compose_down_stack "${ROOT}/docker-compose/kafka/kafka.yaml" "${ROOT}/docker-compose/kafka/kafka.env" --remove-orphans
 
     create_kafka_topics() {
@@ -1122,12 +1077,21 @@ start_kafka() {
     fi
 }
 
-start_hive2() {
-    start_hive_stack "hive2"
+prepare_hive_data() {
+    local groups=()
+    if (( RUN_HIVE2 )); then groups+=("$(hive_bootstrap_groups_for hive2)"); fi
+    if (( RUN_HIVE3 )); then groups+=("$(hive_bootstrap_groups_for hive3)"); fi
+    HIVE_BOOTSTRAP_GROUPS="$(bootstrap_merge_groups "${groups[@]}")" \
+        bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-data.sh"
 }
 
-start_hive3() {
-    start_hive_stack "hive3"
+launch_hive_jobs() {
+    if (( RUN_HIVE2 )); then
+        launch_component hive2 "${LOG_ROOT}/start_hive2.log" start_hive_stack hive2
+    fi
+    if (( RUN_HIVE3 )); then
+        launch_component hive3 "${LOG_ROOT}/start_hive3.log" start_hive_stack hive3
+    fi
 }
 
 hive_volume_prefix_for() {
@@ -1148,130 +1112,66 @@ ensure_hive_volumes() {
     local suffix
     for suffix in "${HIVE_VOLUME_SUFFIXES[@]}"; do
         if ! docker_cli volume inspect "${prefix}-${suffix}" >/dev/null 2>&1; then
-            docker_cli volume create "${prefix}-${suffix}" >/dev/null
+            docker_cli volume create "${prefix}-${suffix}" >/dev/null || return 1
         fi
     done
 }
 
 reset_hive_volumes() {
     local prefix="$1"
-    local suffix
+    local suffix volumes
+    volumes="$(docker_cli volume ls --format '{{.Name}}')" || return 1
     for suffix in "${HIVE_VOLUME_SUFFIXES[@]}"; do
-        docker_cli volume rm -f "${prefix}-${suffix}" >/dev/null 2>&1 || true
+        if grep -Fxq -- "${prefix}-${suffix}" <<<"${volumes}"; then
+            docker_cli volume rm "${prefix}-${suffix}" >/dev/null || return 1
+        fi
     done
-}
-
-hive_volume_is_populated() {
-    local prefix="$1"
-    docker_cli run --rm \
-        -v "${prefix}-namenode:/vol:ro" \
-        alpine test -f /vol/current/VERSION 2>/dev/null
 }
 
 maybe_restore_baseline_to_volumes() {
     local prefix="$1"
     local hive_version="${2:-hive3}"
-    local baseline_cache="${HIVE_BASELINE_TARBALL_CACHE}"
-    local cache_file="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
-    local extracted_dir="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}"
-    local extracted_ready_file="${extracted_dir}/.extract.ready"
-    local remote_path="hive_baseline/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
-    local download_url=""
-    local tmp_cache_file=""
-    local tmp_extract_dir=""
+    local extracted_dir="${HIVE_BASELINE_TARBALL_CACHE}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}"
+    local mounts=() suffix status start
+    for suffix in "${HIVE_VOLUME_SUFFIXES[@]}"; do
+        mounts+=(-v "${prefix}-${suffix}:/restore/${suffix}")
+    done
 
     HIVE_BASELINE_RESTORE_RESULT="missing"
-
-    if [[ -n "${s3BucketName:-}" && -n "${s3Endpoint:-}" ]]; then
-        download_url="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/${remote_path}"
+    # Refresh always creates new volumes. Fast must never overwrite a partial
+    # user stack, even if its NameNode VERSION file is absent.
+    if [[ "$HIVE_MODE" == fast ]]; then
+        if docker_cli run --rm --network none "${mounts[@]}" alpine sh -ec '
+            if [ -s /restore/namenode/current/VERSION ] && [ -s /restore/datanode/current/VERSION ] &&
+               [ -s /restore/pgdata/PG_VERSION ]; then exit 0; fi
+            for dir in /restore/*; do
+                [ -z "$(ls -A "$dir")" ] || { echo "Incomplete Hive volumes, refusing fast restore" >&2; exit 2; }
+            done
+            exit 3'; then
+            HIVE_BASELINE_RESTORE_RESULT="existing"
+            echo "[baseline] volumes already populated, skip restore"
+            return 0
+        else
+            status=$?
+            [[ $status == 3 ]] || return "$status"
+        fi
     fi
 
-    # Nothing to do if the named volumes already hold a populated baseline.
-    if hive_volume_is_populated "${prefix}"; then
-        echo "[baseline] volumes already populated, skip restore"
-        HIVE_BASELINE_RESTORE_RESULT="existing"
+    if ! bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-baseline.sh" "$hive_version"; then
+        echo "[baseline] missing or invalid $hive_version baseline" >&2
         return 0
     fi
 
-    # Ensure a local tarball is available: prefer an intact cache, otherwise
-    # download to a temporary file and atomically replace the cache. This avoids
-    # persisting truncated tarballs when curl is interrupted on CI hosts.
-    if [[ -f "${cache_file}" ]]; then
-        if tar -tzf "${cache_file}" >/dev/null 2>&1; then
-            echo "[baseline] using cached tarball: ${cache_file}"
-        else
-            echo "[baseline] cached tarball is corrupt, removing: ${cache_file}"
-            rm -f "${cache_file}"
-        fi
+    start=$(date +%s)
+    if ! docker_cli run --rm --network none -v "${extracted_dir}:/baseline:ro" "${mounts[@]}" \
+        alpine sh -ec 'set -o pipefail; cd /baseline; tar cf - namenode datanode pgdata state | tar xf - -C /restore'; then
+        echo "[baseline] restore failed, discarding partially restored volumes" >&2
+        reset_hive_volumes "$prefix" || return 1
+        ensure_hive_volumes "$prefix" || return 1
+        return 0
     fi
-
-    if [[ ! -f "${cache_file}" ]]; then
-        if [[ -z "${download_url}" ]]; then
-            echo "[baseline] no baseline tarball available, will do full init"
-            return 0
-        fi
-        mkdir -p "${baseline_cache}"
-        tmp_cache_file="$(mktemp "${cache_file}.tmp.XXXXXX")"
-        echo "[baseline] downloading baseline from ${download_url}"
-        if ! curl -fSL -o "${tmp_cache_file}" "${download_url}"; then
-            rm -f "${tmp_cache_file}"
-            return 1
-        fi
-        if ! tar -tzf "${tmp_cache_file}" >/dev/null 2>&1; then
-            echo "[baseline] downloaded tarball is corrupt: ${download_url}" >&2
-            rm -f "${tmp_cache_file}"
-            return 1
-        fi
-        mv -f "${tmp_cache_file}" "${cache_file}"
-    fi
-
-    # Cache the extracted baseline tree on disk so repeated refresh runs can
-    # restore directly from files instead of paying the tar.gz decompression
-    # cost every time.
-    if [[ -f "${extracted_ready_file}" ]] \
-        && [[ -d "${extracted_dir}/namenode" ]] \
-        && [[ -d "${extracted_dir}/datanode" ]] \
-        && [[ -d "${extracted_dir}/pgdata" ]] \
-        && [[ -d "${extracted_dir}/state" ]]; then
-        echo "[baseline] using cached extracted baseline: ${extracted_dir}"
-    else
-        if [[ -d "${extracted_dir}" ]]; then
-            echo "[baseline] extracted baseline cache is incomplete, removing: ${extracted_dir}"
-            rm -rf "${extracted_dir}"
-        fi
-        mkdir -p "${baseline_cache}"
-        tmp_extract_dir="$(mktemp -d "${extracted_dir}.tmp.XXXXXX")"
-        echo "[baseline] extracting baseline tarball to cache dir: ${extracted_dir}"
-        if ! tar -xzf "${cache_file}" -C "${tmp_extract_dir}"; then
-            rm -rf "${tmp_extract_dir}"
-            return 1
-        fi
-        if [[ ! -d "${tmp_extract_dir}/namenode" ]] \
-            || [[ ! -d "${tmp_extract_dir}/datanode" ]] \
-            || [[ ! -d "${tmp_extract_dir}/pgdata" ]] \
-            || [[ ! -d "${tmp_extract_dir}/state" ]]; then
-            echo "[baseline] extracted baseline cache is incomplete: ${cache_file}" >&2
-            rm -rf "${tmp_extract_dir}"
-            return 1
-        fi
-        touch "${tmp_extract_dir}/.extract.ready"
-        mv "${tmp_extract_dir}" "${extracted_dir}"
-    fi
-
-    # Restore into all 4 volumes in a single alpine container so data streams
-    # directly from the extracted cache tree into the volume mounts.
-    echo "[baseline] restoring volumes from extracted baseline cache..."
-    local _t0
-    _t0=$(date +%s)
-    docker_cli run --rm \
-        -v "${extracted_dir}:/baseline:ro" \
-        -v "${prefix}-namenode:/restore/namenode" \
-        -v "${prefix}-datanode:/restore/datanode" \
-        -v "${prefix}-pgdata:/restore/pgdata" \
-        -v "${prefix}-state:/restore/state" \
-        alpine sh -c 'cd /baseline && tar cf - namenode datanode pgdata state | tar xf - -C /restore'
     HIVE_BASELINE_RESTORE_RESULT="restored"
-    echo "[baseline] restore done took=$(( $(date +%s) - _t0 ))s"
+    echo "[baseline] restore done took=$(( $(date +%s) - start ))s"
 }
 
 hive_compose_file_for() {
@@ -1299,11 +1199,6 @@ hive_settings_env_for() {
     echo "${ROOT}/docker-compose/hive/hive-${hive_version#hive}x_settings.env"
 }
 
-hive_metastore_container_for() {
-    local hive_version="$1"
-    echo "${hive_version}-metastore"
-}
-
 ensure_hosts_alias() {
     local alias_name="$1"
     local alias_ip="$2"
@@ -1329,6 +1224,15 @@ render_hive_compose() {
     env_file="$(hive_env_file_for "${hive_version}")"
     env_tpl="$(hive_env_template_for "${hive_version}")"
 
+    # HMS validates storage itself; keep its Paimon bucket route on the configured Spark/MinIO port.
+    local paimon_minio_port
+    paimon_minio_port="${MINIO_API_PORT:-$(
+        . "${ROOT}/docker-compose/iceberg/iceberg.env"
+        printf '%s' "${MINIO_API_PORT}"
+    )}"
+    export JFS_BUCKET_DIR="${JFS_BUCKET_DIR:-/tmp/jfs-bucket}"
+    export PAIMON_HMS_MINIO_ENDPOINT="http://${IP_HOST}:${paimon_minio_port}"
+
     envsubst <"${compose_tpl}" >"${compose_file}"
     envsubst <"${ROOT}/docker-compose/hive/hadoop-hive.env.tpl" >"${env_file}"
     envsubst <"${env_tpl}" >>"${env_file}"
@@ -1336,19 +1240,17 @@ render_hive_compose() {
 
 hive_compose_cmd() {
     local hive_version="$1"
-    docker_cli compose -p "${CONTAINER_UID}${hive_version}" -f "$(hive_compose_file_for "${hive_version}")" --env-file "$(hive_env_file_for "${hive_version}")" "${@:2}"
+    compose_for_project "$(hive_compose_file_for "$hive_version")" "$(hive_env_file_for "$hive_version")" \
+        "${CONTAINER_UID}${hive_version}" "${@:2}"
 }
 
 exec_hive_script() {
     local hive_version="$1"
     local script_name="$2"
-    local metastore_container
 
-    metastore_container="$(hive_metastore_container_for "${hive_version}")"
-    # -i: forward SIGINT/SIGTERM into container so Ctrl+C kills the in-container script
-    #     instead of leaving an orphan that keeps mutating state.
     # stdbuf -oL -eL: line-buffer output so progress reaches the host log in real time.
-    docker_cli exec -i \
+    hive_compose_cmd "${hive_version}" exec -T \
+        -e HIVE_PREBAKE_BUILD="${HIVE_PREBAKE_BUILD:-0}" \
         -e HIVE_BOOTSTRAP_GROUPS="${HIVE_BOOTSTRAP_GROUPS}" \
         -e LOAD_PARALLEL="${LOAD_PARALLEL}" \
         -e HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL}" \
@@ -1358,7 +1260,7 @@ exec_hive_script() {
         -e HS_PORT="${HS_PORT}" \
         -e DORIS_HS2_URL="jdbc:hive2://localhost:${HS_PORT}/default" \
         -e HIVE_DEBUG="${HIVE_DEBUG:-0}" \
-        "${metastore_container}" \
+        hive-metastore \
         stdbuf -oL -eL bash --noprofile --norc "/mnt/scripts/${script_name}"
 }
 
@@ -1371,11 +1273,11 @@ maybe_refresh_hive_data() {
         return 0
     fi
 
-    if [[ "${HIVE_MODE}" == "rebuild" || "${baseline_restore_result}" == "missing" ]]; then
+    if [[ "${baseline_restore_result}" == "missing" ]]; then
         local _t_baseline
         _t_baseline=$(date +%s)
         echo "[$(date '+%H:%M:%S')] [${hive_version}] init-hive-baseline begin"
-        exec_hive_script "${hive_version}" init-hive-baseline.sh
+        exec_hive_script "${hive_version}" init-hive-baseline.sh || return $?
         echo "[$(date '+%H:%M:%S')] [${hive_version}] init-hive-baseline done took=$(( $(date +%s) - _t_baseline ))s"
     fi
 
@@ -1383,9 +1285,66 @@ maybe_refresh_hive_data() {
         local _t_modules
         _t_modules=$(date +%s)
         echo "[$(date '+%H:%M:%S')] [${hive_version}] refresh-hive-modules begin (mode=${HIVE_MODE} modules=${HIVE_MODULES})"
-        exec_hive_script "${hive_version}" refresh-hive-modules.sh
+        exec_hive_script "${hive_version}" refresh-hive-modules.sh || return $?
         echo "[$(date '+%H:%M:%S')] [${hive_version}] refresh-hive-modules done took=$(( $(date +%s) - _t_modules ))s"
     fi
+}
+
+hive_prebake_enabled() {
+    [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 && $STOP == 0 && $NEED_LOAD_DATA == 1 &&
+       $HIVE_MODULES == all && ( $HIVE_MODE == refresh || $HIVE_MODE == rebuild ) ]]
+}
+
+fresh_hive_volumes() {
+    local version=$1 prefix=$2
+    hive_compose_cmd "$version" down || return 70
+    reset_hive_volumes "$prefix" || return 70
+    ensure_hive_volumes "$prefix" || return 70
+}
+
+# Keep the entire verification inside the attempt. A failed business query
+# invalidates the same four volumes as a failed archive or Compose startup.
+start_checked_hive() {
+    local version=$1 source=$2
+    time_prebake_step up_s hive_compose_cmd "$version" up --build --remove-orphans -d --wait || return $?
+    if [[ $source != snapshot ]]; then
+        maybe_refresh_hive_data "$version" "$source" || return $?
+    fi
+    time_prebake_step verify_s bash "$ROOT/docker-compose/hive/scripts/verify-fixture.sh" "$version" --mode restore
+}
+
+try_hive_snapshot() {
+    local version=$1 candidate=$2
+    time_prebake_step restore_s bash "$ROOT/docker-compose/hive/prebake.sh" restore "$version" "$candidate" || return $?
+    start_checked_hive "$version" snapshot
+}
+
+start_prebaked_hive() {
+    local version=$1 prefix=$2 status candidate
+    case "$version" in
+        hive2) candidate=${HIVE2_PREBAKE_CANDIDATE:-} ;;
+        hive3) candidate=${HIVE3_PREBAKE_CANDIDATE:-} ;;
+    esac
+    fresh_hive_volumes "$version" "$prefix" || return 70
+    if try_hive_snapshot "$version" "$candidate"; then
+        summary_result=hit
+        summary_reason=ok
+        echo "Hive prebake hit component=$version"
+        prebake_summary
+        return 0
+    else
+        status=$?
+    fi
+    if (( status == 70 || status >= 128 )); then return "$status"; fi
+    summary_result=fallback
+    summary_reason="snapshot_$status"
+    echo "[$version] snapshot failed (exit $status), resetting all four volumes"
+    fresh_hive_volumes "$version" "$prefix" || return 70
+    bash "$ROOT/docker-compose/hive/scripts/prepare-hive-data.sh" || return $?
+    # The legacy baseline has no source hashes for the static HDFS trees.
+    # Both full-load modes must copy the current inputs after a snapshot miss.
+    start_checked_hive "$version" missing || return $?
+    prebake_summary
 }
 
 start_hive_stack() {
@@ -1405,6 +1364,8 @@ start_hive_stack() {
     . "$(hive_settings_env_for "${hive_version}")"
     volume_prefix="$(hive_volume_prefix_for "${hive_version}")"
     export HIVE_VOLUME_PREFIX="${volume_prefix}"
+    # Compose down needs a valid mount path, but must never download fixtures.
+    export HIVE_RUNTIME_DIR="./cache"
     log_hive_volumes "${hive_version}" "${volume_prefix}"
 
     if [[ "${STOP}" -eq 1 ]]; then
@@ -1417,12 +1378,23 @@ start_hive_stack() {
     # backing host IP to change across restarts. Stopping needs no DNS setup.
     require_rootless_host_network
     ensure_hosts_alias "${HIVE_HOST_ALIAS}" "${IP_HOST}"
+    start_prebake_summary "$hive_version"
+    HIVE_RUNTIME_DIR=$(bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version")
+
+    if [[ -f "$ROOT/docker-compose/hive/prebake.py" ]]; then
+        summary_fp=$(python3 "$ROOT/docker-compose/hive/prebake.py" fingerprint "$hive_version" 2>/dev/null) || summary_fp=""
+    fi
+    if hive_prebake_enabled; then
+        render_hive_compose "$hive_version"
+        start_prebaked_hive "$hive_version" "$volume_prefix"
+        return
+    fi
 
     # refresh/rebuild: tear down the stack and clear volumes first.
     # fast: keep existing volumes and only restore the baseline when they are empty.
     if [[ "${HIVE_MODE}" == "rebuild" || "${HIVE_MODE}" == "refresh" ]]; then
         render_hive_compose "${hive_version}"
-        hive_compose_cmd "${hive_version}" down || true
+        hive_compose_cmd "${hive_version}" down
         reset_hive_volumes "${volume_prefix}"
     fi
 
@@ -1443,7 +1415,7 @@ start_hive_stack() {
     else
         local _t_up
         _t_up=$(date +%s)
-        hive_compose_cmd "${hive_version}" up --build --remove-orphans -d --wait
+        time_prebake_step up_s hive_compose_cmd "${hive_version}" up --build --remove-orphans -d --wait
         echo "[$(date '+%H:%M:%S')] [${hive_version}] compose up done took=$(( $(date +%s) - _t_up ))s"
     fi
 
@@ -1451,41 +1423,138 @@ start_hive_stack() {
     _t_data=$(date +%s)
     maybe_refresh_hive_data "${hive_version}" "${baseline_restore_result}"
     echo "[$(date '+%H:%M:%S')] [${hive_version}] data refresh done took=$(( $(date +%s) - _t_data ))s"
+    prebake_summary
+}
+
+reset_iceberg_stack() {
+    local dir="$1"
+    compose_down_stack "$dir/iceberg.yaml" "$dir/iceberg.env" --volumes --remove-orphans || return 1
+    if [[ -d "$dir/data" ]]; then
+        reset_data_dirs "$dir/data" || return 1
+        rmdir "$dir/data" || return 1
+    fi
+}
+
+# Each component runs in its own background shell. Only these fixed fields,
+# counters and a validated hash prefix may reach the summary.
+prebake_summary() {
+    [[ $summary_fp =~ ^[0-9a-f]{64}$ ]] || summary_fp=none
+    echo "PREBAKE_SUMMARY component=$summary_component result=$summary_result fp=${summary_fp:0:12} restore_s=$restore_s up_s=$up_s verify_s=$verify_s total_s=$((SECONDS - summary_start)) reason=$summary_reason"
+}
+
+start_prebake_summary() {
+    summary_component=$1
+    summary_fp=""
+    summary_start=$SECONDS
+    summary_result=cold
+    summary_reason=disabled
+    restore_s=0
+    up_s=0
+    verify_s=0
+}
+
+# Preserve the command's status even when timing a failed restore or verification.
+time_prebake_step() {
+    local counter=$1 start=$SECONDS rc=0
+    shift
+    "$@" || rc=$?
+    printf -v "$counter" '%d' "$(( ${!counter} + SECONDS - start ))"
+    return "$rc"
+}
+
+start_restored_iceberg() {
+    local dir="$1"
+    summary_reason=restore
+    time_prebake_step restore_s bash "$dir/prebake.sh" restore "${ICEBERG_PREBAKE_CANDIDATE:-}" || return $?
+    export ICEBERG_PREBAKE_RESTORED=1
+    summary_reason=runtime
+    bash "$dir/prepare-jars.sh" || return $?
+    bash "$dir/prepare-paimon-jars.sh" || return $?
+    summary_reason=up
+    time_prebake_step up_s compose_up_stack "$dir/iceberg.yaml" "$dir/iceberg.env" -d --wait || return $?
+    summary_reason=verify
+    time_prebake_step verify_s bash "$dir/scripts/verify-fixture.sh" --mode full
 }
 
 start_iceberg() {
     local iceberg_dir="${ROOT}/docker-compose/iceberg"
     local compose_file="${iceberg_dir}/iceberg.yaml"
     local env_file="${iceberg_dir}/iceberg.env"
+    local clean_reset="${ICEBERG_CLEAN_RESET:-0}"
+    local prebake="${THIRD_PARTY_PREBAKE_ENABLED:-0}" status
+    export ICEBERG_PREBAKE_RESTORED=0
+    if [[ "$HOST_OS" == Linux ]] && command -v flock >/dev/null; then
+        lock_iceberg_dir "$iceberg_dir" || return 1
+    fi
 
     if [[ "${HOST_OS}" == "Darwin" ]]; then
-        export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14}"
+        export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059}"
     fi
     render_uid_template "${compose_file}.tpl" "${compose_file}"
     render_uid_template "${iceberg_dir}/entrypoint.sh.tpl" "${iceberg_dir}/scripts/entrypoint.sh"
-    register_stack_metadata "iceberg" "${compose_file}" "${env_file}"
 
     if [[ "${STOP}" -eq 1 ]]; then
         compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
         return
     fi
 
-    if [[ ! -d "${iceberg_dir}/data" ]]; then
-        (
-            archive_dir="$(mktemp -d "${iceberg_dir}/.fixture.XXXXXX")"
-            trap 'rm -rf "${archive_dir}"' EXIT
-            curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
-                "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip" \
-                -o "${archive_dir}/fixture.zip"
-            unzip -q "${archive_dir}/fixture.zip" -d "${archive_dir}"
-            mv "${archive_dir}/iceberg_data" "${iceberg_dir}/data"
-        )
+    # Compose and reset both use ./data. Only standalone prepare-data.sh
+    # supports extraction elsewhere. Normalize an explicit default for restore.
+    if [[ -n "${ICEBERG_DATA_DIR:-}" && "${ICEBERG_DATA_DIR%/}" != "$iceberg_dir/data" ]]; then
+        echo "ERROR: ICEBERG_DATA_DIR must match the launcher's $iceberg_dir/data" >&2
+        return 1
+    fi
+    unset ICEBERG_DATA_DIR
+    start_prebake_summary iceberg
+    if [[ -f "$iceberg_dir/prebake.py" ]]; then
+        summary_fp=$(python3 "$iceberg_dir/prebake.py" fingerprint 2>/dev/null) || summary_fp=""
+    fi
+    if [[ "$prebake" == 1 && "$clean_reset" == 0 ]]; then summary_reason=preserve; fi
+    if [[ "${clean_reset}" != "0" && "${clean_reset}" != "1" ]]; then
+        echo "ERROR: Invalid ICEBERG_CLEAN_RESET='${clean_reset}' (expected 0 or 1)" >&2
+        return 1
     fi
 
-    bash "${iceberg_dir}/prepare-jars.sh"
-    bash "${iceberg_dir}/prepare-paimon-jars.sh"
-    compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
-    compose_up_stack "${compose_file}" "${env_file}" -d --wait
+    if [[ "$prebake" != 0 && "$prebake" != 1 ]]; then
+        echo "ERROR: Invalid THIRD_PARTY_PREBAKE_ENABLED (expected 0 or 1)" >&2
+        return 1
+    fi
+    if [[ "$clean_reset" == 1 ]]; then
+        reset_iceberg_stack "$iceberg_dir" || return 1
+        if [[ "$prebake" == 1 ]]; then
+            if start_restored_iceberg "$iceberg_dir"; then
+                summary_result=hit
+                summary_reason=ok
+                echo "Iceberg prebake hit"
+                prebake_summary
+                return 0
+            else
+                status=$?
+            fi
+            # Never continue from a failed cleanup or an interrupted restore.
+            if [[ $status == 70 || $status -ge 128 ]]; then
+                echo "Iceberg restore cleanup failed or interrupted (exit $status)" >&2
+                return "$status"
+            fi
+            summary_result=fallback
+            summary_reason="${summary_reason}_$status"
+            export ICEBERG_PREBAKE_RESTORED=0
+            reset_iceberg_stack "$iceberg_dir" || return 1
+            echo "Iceberg prebake failed (exit $status), falling back to clean build" >&2
+        fi
+    fi
+
+    bash "${iceberg_dir}/prepare-data.sh" || return 1
+    bash "${iceberg_dir}/prepare-jars.sh" || return 1
+    bash "${iceberg_dir}/prepare-paimon-jars.sh" || return 1
+    if [[ "${clean_reset}" != "1" ]]; then
+        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans || return 1
+    fi
+    time_prebake_step up_s compose_up_stack "${compose_file}" "${env_file}" -d --wait || return 1
+    if [[ "$prebake" == 1 && "$clean_reset" == 1 ]]; then
+        time_prebake_step verify_s bash "$iceberg_dir/scripts/verify-fixture.sh" --mode full || return 1
+    fi
+    prebake_summary
 }
 
 start_hudi() {
@@ -1501,7 +1570,6 @@ start_hudi() {
     set +a
     envsubst <"${HUDI_DIR}"/hudi.yaml.tpl >"${HUDI_DIR}"/hudi.yaml
     chmod +x "${HUDI_DIR}"/scripts/init.sh
-    register_stack_metadata "hudi" "${HUDI_DIR}/hudi.yaml" "${HUDI_DIR}/hudi.env"
     compose_down_stack "${HUDI_DIR}/hudi.yaml" "${HUDI_DIR}/hudi.env" --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         compose_up_stack "${HUDI_DIR}/hudi.yaml" "${HUDI_DIR}/hudi.env" -d --wait
@@ -1510,7 +1578,7 @@ start_hudi() {
 
 start_mariadb() {
     # mariadb
-    start_rendered_compose_stack "mariadb" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/mariadb/mariadb-10.yaml.tpl" \
         "${ROOT}/docker-compose/mariadb/mariadb-10.yaml" \
         "${ROOT}/docker-compose/mariadb/mariadb-10.env" \
@@ -1518,31 +1586,81 @@ start_mariadb() {
         "${ROOT}/docker-compose/mariadb/data"
 }
 
+reset_fluss_storage() {
+    # Scope deletion to this checkout. Never interpret the logical Fluss path
+    # as a host directory. An image restore requires an empty destination.
+    mkdir -p "$1/data" || return 70
+    rootless_fixture_cmd "$1/data" sh -ec '
+        cd /fixture
+        rm -rf state remote paimon minio-control zookeeper-control receipt.json
+        if [ "$1" = cold ]; then
+            mkdir -p state/zk-data state/zk-datalog state/tablet state/minio remote paimon
+            chown 1000:1000 state/zk-data state/zk-datalog
+            chown 9999:9999 state/tablet remote paimon
+        fi
+    ' sh "$2" || return 70
+}
+
+try_fluss_snapshot() {
+    local dir=$1
+    summary_reason=fingerprint
+    summary_fp=$(python3 -B "$dir/prebake.py" fingerprint) || return $?
+    reset_fluss_storage "$dir" empty || return 70
+    summary_reason=restore
+    time_prebake_step restore_s bash "$dir/prebake.sh" restore "${FLUSS_PREBAKE_CANDIDATE:-}" || return $?
+    summary_reason=up
+    time_prebake_step up_s compose_up_stack "$dir/fluss.yaml" "$dir/fluss.env" \
+        -d --wait --wait-timeout 120 "${CONTAINER_UID}fluss-zookeeper" "${CONTAINER_UID}fluss-minio" \
+        "${CONTAINER_UID}fluss-coordinator" "${CONTAINER_UID}fluss-tablet-server" || return $?
+    summary_reason=verify
+    time_prebake_step verify_s bash "$dir/scripts/verify-fixture.sh" --mode restore
+}
+
 start_fluss() {
     local fluss_dir="${ROOT}/docker-compose/fluss"
-    local fluss_host_ip
+    local fluss_host_ip=""
+
+    if [[ $HOST_OS == Linux ]] && command -v flock >/dev/null; then
+        # An export passes the already locked directory to its cold launcher.
+        if [[ ! /proc/self/fd/8 -ef $fluss_dir ]]; then exec 8<"$fluss_dir"; fi
+        flock -n 8 || { echo "Fluss fixture is busy" >&2; return 70; }
+    fi
 
     if [[ "${STOP}" -ne 1 ]]; then
         . "${fluss_dir}/fluss-network.sh"
         fluss_host_ip="$(resolve_fluss_host_ip)" || return
+        if [[ ! $fluss_host_ip =~ ^[][A-Za-z0-9_.:%-]+$ ]]; then
+            echo "Invalid FLUSS_HOST_IP" >&2
+            return 1
+        fi
         export FLUSS_HOST_IP="${fluss_host_ip}"
     fi
 
-    # The compose file bind mounts remote.data.dir and the paimon warehouse at
-    # the same absolute paths it uses inside the containers, so Doris (running on
-    # the host) can read the kv snapshots and remote log segments the servers
-    # write, and the lake files the tiering service writes.
+    # External mounts its runtime tree at /doris in the container running BE.
+    # Native developers normally read the files at their checkout path.
+    local portable=/doris/docker/thirdparties/docker-compose/fluss/data/remote
+    local remote_default="$fluss_dir/data/remote"
+    if [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 ]]; then
+        remote_default=$portable
+    fi
+    export FLUSS_REMOTE_DATA_DIR="${FLUSS_REMOTE_DATA_DIR:-$remote_default}"
     export FLUSS_COMPOSE_DIR="${fluss_dir}"
-    CONTAINER_UID="${CONTAINER_UID}" envsubst \
-        <"${fluss_dir}/fluss.env.tpl" >"${fluss_dir}/fluss.env"
+    export FLUSS_ARTIFACT_CACHE="${FLUSS_ARTIFACT_CACHE:-$fluss_dir/cache}"
+    if [[ $FLUSS_ARTIFACT_CACHE != /* ]]; then
+        FLUSS_ARTIFACT_CACHE="$PWD/$FLUSS_ARTIFACT_CACHE"
+    fi
+    # envsubst leaves the template's shell default expression intact. Record the
+    # address chosen for this launch so an independent verifier sees the same NIC.
+    CONTAINER_UID="${CONTAINER_UID}" envsubst <"$fluss_dir/fluss.env.tpl" |
+        awk -v host="$fluss_host_ip" 'host != "" && /^FLUSS_HOST_IP=/ { $0 = "FLUSS_HOST_IP=\"" host "\"" } 1' \
+        >"$fluss_dir/fluss.env"
     set -a
     # shellcheck source=/dev/null
     . "${fluss_dir}/fluss.env"
     set +a
 
     render_uid_template "${fluss_dir}/fluss.yaml.tpl" "${fluss_dir}/fluss.yaml"
-    register_stack_metadata "fluss" "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env"
-    compose_down_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" --remove-orphans
+    compose_down_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" --volumes --remove-orphans
 
     if [[ "${STOP}" -eq 1 ]]; then
         return 0
@@ -1552,15 +1670,36 @@ start_fluss() {
     # it to reach the object-store warehouse: fetched once into cache/ and bind
     # mounted into both server containers (fluss.env.tpl says why; the images
     # themselves are pulled by compose).
+    start_prebake_summary fluss
+    local jar_start=$SECONDS
     bash "${fluss_dir}/fetch-paimon-s3.sh"
+    echo "FLUSS_TIMING jar_prepare_s=$((SECONDS - jar_start))"
 
-    reset_data_dirs "${FLUSS_REMOTE_DATA_DIR}" "${FLUSS_PAIMON_WAREHOUSE_DIR}"
-    # The fluss and flink images run as uid 9999, mapped to a subordinate
-    # host UID in rootless Docker. Let both images write the fixture paths.
-    chmod 777 "${FLUSS_REMOTE_DATA_DIR}" "${FLUSS_PAIMON_WAREHOUSE_DIR}"
-    chmod +x "${fluss_dir}/scripts/run-init-sql.sh"
+    if [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 && $FLUSS_REMOTE_DATA_DIR == "$portable" ]]; then
+        local status
+        if try_fluss_snapshot "$fluss_dir"; then
+            summary_result=hit
+            summary_reason=ok
+            prebake_summary
+            return 0
+        else
+            status=$?
+        fi
+        if (( status == 70 || status >= 128 )); then return "$status"; fi
+        summary_result=fallback
+        summary_reason="${summary_reason}_$status"
+        echo "Fluss snapshot failed ($summary_reason), rebuilding once from empty storage"
+        compose_down_stack "$fluss_dir/fluss.yaml" "$fluss_dir/fluss.env" --volumes --remove-orphans || return 70
+    elif [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 ]]; then
+        summary_reason=path
+    fi
 
-    compose_up_stack "${fluss_dir}/fluss.yaml" "${fluss_dir}/fluss.env" -d --wait
+    reset_fluss_storage "$fluss_dir" cold
+    FLUSS_SERVICES_START_EPOCH="$(date +%s)" \
+        time_prebake_step up_s compose_up_stack "$fluss_dir/fluss.yaml" "$fluss_dir/fluss.env" -d --wait
+    compose_cmd "$fluss_dir/fluss.yaml" "$fluss_dir/fluss.env" logs --no-color --no-log-prefix \
+        "${CONTAINER_UID}fluss-sql-client" | awk '/^FLUSS_TIMING /'
+    prebake_summary
 }
 
 dump_kerberos_container_state() {
@@ -1715,7 +1854,6 @@ start_kerberos() {
             envsubst <"${KERBEROS_DIR}/conf/${config}.tpl" >"${KERBEROS_DIR}/conf/kerberos${i}/${config}"
         done
     done
-    register_stack_metadata "kerberos" "${KERBEROS_DIR}/kerberos.yaml" ""
     compose_cmd "${KERBEROS_DIR}/kerberos.yaml" "" down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         require_rootless_host_network
@@ -1755,7 +1893,7 @@ start_kerberos() {
 
 start_minio() {
     echo "RUN_MINIO"
-    start_rendered_compose_stack "minio" \
+    start_rendered_compose_stack \
         "${ROOT}/docker-compose/minio/minio-RELEASE.2024-11-07.yaml.tpl" \
         "${ROOT}/docker-compose/minio/minio-RELEASE.2024-11-07.yaml" \
         "${ROOT}/docker-compose/minio/minio-RELEASE.2024-11-07.env" \
@@ -1774,7 +1912,6 @@ start_polaris() {
         # Fallback: let docker compose handle variable substitution from current shell env
         cp "${POLARIS_DIR}/docker-compose.yaml.tpl" "${POLARIS_DIR}/docker-compose.yaml"
     fi
-    register_stack_metadata "polaris" "${POLARIS_DIR}/docker-compose.yaml" ""
     compose_cmd "${POLARIS_DIR}/docker-compose.yaml" "" down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         compose_cmd "${POLARIS_DIR}/docker-compose.yaml" "" up -d --wait --remove-orphans
@@ -1839,7 +1976,6 @@ start_ranger() {
     export CONTAINER_UID=${CONTAINER_UID}
     . "${ROOT}/docker-compose/ranger/ranger_settings.env"
     envsubst <"${ROOT}"/docker-compose/ranger/ranger.yaml.tpl >"${ROOT}"/docker-compose/ranger/ranger.yaml
-    register_stack_metadata "ranger" "${ROOT}/docker-compose/ranger/ranger.yaml" "${ROOT}/docker-compose/ranger/ranger_settings.env"
     compose_down_stack "${ROOT}/docker-compose/ranger/ranger.yaml" "${ROOT}/docker-compose/ranger/ranger_settings.env" --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         # Inside the start branch: this function also handles `--stop`, and under `set -e` an
@@ -1871,7 +2007,6 @@ start_iceberg_rest() {
             >"${ICEBERG_REST_DIR}/docker-compose.rootless.yaml"
         mv "${ICEBERG_REST_DIR}/docker-compose.rootless.yaml" "${ICEBERG_REST_DIR}/docker-compose.yaml"
     fi
-    register_stack_metadata "iceberg-rest" "${ICEBERG_REST_DIR}/docker-compose.yaml" ""
     compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         # Start the REST catalogs and their built-in HDFS.
@@ -1882,36 +2017,10 @@ start_iceberg_rest() {
 echo "starting dockers in parallel"
 
 reserve_ports
-
-# Ensure hive data is downloaded before starting hive2/hive3, but only once
-need_prepare_hive_data=0
-if [[ "${STOP}" -ne 1 && "$NEED_LOAD_DATA" -eq 1 ]]; then
-    if [[ "${RUN_HIVE2}" -eq 1 ]] || [[ "${RUN_HIVE3}" -eq 1 ]]; then
-        if [[ "${HIVE_MODE}" == "refresh" || "${HIVE_MODE}" == "rebuild" ]]; then
-            need_prepare_hive_data=1
-        fi
-    fi
-fi
-
-if [[ $need_prepare_hive_data -eq 1 ]]; then
-    prepare_hive_bootstrap_groups=()
-    if [[ "${RUN_HIVE2}" -eq 1 ]]; then
-        prepare_hive_bootstrap_groups+=("$(hive_bootstrap_groups_for "hive2")")
-    fi
-    if [[ "${RUN_HIVE3}" -eq 1 ]]; then
-        prepare_hive_bootstrap_groups+=("$(hive_bootstrap_groups_for "hive3")")
-    fi
-    export HIVE_BOOTSTRAP_GROUPS="$(bootstrap_merge_groups "${prepare_hive_bootstrap_groups[@]}")"
-    echo "prepare hive2/hive3 data"
-    echo "Prepare hive selected bootstrap files: ${HIVE_BOOTSTRAP_GROUPS}"
-    bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-data.sh"
-fi
-
-if [[ "${STOP}" -ne 1 ]]; then
-    if [[ "${RUN_HIVE2}" -eq 1 ]] || [[ "${RUN_HIVE3}" -eq 1 ]]; then
-        ensure_juicefs_hadoop_jar_for_hive
-    fi
-fi
+STACK_DIR=$(mktemp -d "$LOG_ROOT/.stacks.XXXXXXXX")
+trap finish_launcher EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ "${RUN_ES}" -eq 1 ]]; then
     launch_component "es" "${LOG_ROOT}/start_es.log" start_es
@@ -1953,14 +2062,6 @@ if [[ "${RUN_KAFKA}" -eq 1 ]]; then
     launch_component "kafka" "${LOG_ROOT}/start_kafka.log" start_kafka
 fi
 
-if [[ "${RUN_HIVE2}" -eq 1 ]]; then
-    launch_component "hive2" "${LOG_ROOT}/start_hive2.log" start_hive2
-fi
-
-if [[ "${RUN_HIVE3}" -eq 1 ]]; then
-    launch_component "hive3" "${LOG_ROOT}/start_hive3.log" start_hive3
-fi
-
 if [[ "${RUN_ICEBERG}" -eq 1 ]]; then
     launch_component "iceberg" "${LOG_ROOT}/start_iceberg.log" start_iceberg
 fi
@@ -1996,13 +2097,27 @@ fi
 if [[ "${RUN_RANGER}" -eq 1 ]]; then
     launch_component "ranger" "${LOG_ROOT}/start_ranger.log" start_ranger
 fi
+if (( RUN_HIVE2 || RUN_HIVE3 )); then
+    if hive_prebake_enabled; then
+        # A worker requests its own source data only on a miss. The data lock
+        # serializes extraction and the invocation ID deduplicates shared inputs.
+        export HIVE_PREPARE_RUN_ID="$$-$RANDOM-$(date +%s)"
+    elif (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]]; then
+        # Prepare the union once while unrelated components start. Start the
+        # Hive jobs only after extraction succeeds, so neither reads partial data.
+        launch_component hive-prepare "${LOG_ROOT}/start_hive_prepare.log" prepare_hive_data
+        wait_for_started_jobs hive-prepare || exit 1
+    fi
+    launch_hive_jobs
+fi
+
 echo "waiting all dockers starting done"
 
 if ! wait_for_started_jobs; then
     exit 1
 fi
 
-if [[ "${STOP}" -ne 1 ]]; then
+if [[ "${STOP}" -ne 1 && ${HIVE_PREBAKE_BUILD:-0} != 1 ]]; then
     if [[ "${RUN_HIVE2}" -eq 1 ]]; then
         . "${ROOT}"/docker-compose/hive/hive-2x_settings.env
         prepare_juicefs_meta_for_hive "${JFS_CLUSTER_META}" "cluster"

@@ -95,8 +95,14 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 46 adds retained metadata estimates after API 45 search filters and vector requests.
-        Assertions.assertEquals("46.0", version.getProperty("api.version"));
+        // Major 51 adds portable partition snapshot fingerprints and restoration.
+        Assertions.assertEquals("51.0", version.getProperty("api.version"));
+    }
+
+    @Test
+    public void connectorViewDefinitionKeepsBothPublicConstructors() throws NoSuchMethodException {
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class);
+        ConnectorViewDefinition.class.getConstructor(String.class, String.class, List.class, String.class);
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -123,10 +129,19 @@ public class ConnectorPluginSurfaceTest {
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,
             Connector.class,
+            SiblingConnector.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.Builder.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
+            ConnectorViewOps.class,
+            ConnectorViewDefinition.class,
+            ConnectorViewMetadata.class,
+            ConnectorViewMetadata.Representation.class,
+            ConnectorViewMetadata.Version.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
+            ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
@@ -152,6 +167,7 @@ public class ConnectorPluginSurfaceTest {
             Arrays.asList(ConnectorCapability.class, ConnectorTaskScheduler.Stage.class,
                     ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
                     ConnectorSearchFilter.Placement.class,
+                    ConnectorViewMetadata.Kind.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);

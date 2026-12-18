@@ -18,16 +18,23 @@
 package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.BinaryPredicate;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.UuidLiteral;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.hms.HmsClient;
+import org.apache.doris.connector.hudi.HudiCatalogProperties;
+import org.apache.doris.connector.hudi.HudiConnectorMetadata;
+import org.apache.doris.connector.hudi.HudiTableHandle;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -351,6 +358,79 @@ public class PluginDrivenScanNodePartitionPruningTest {
         }
     }
 
+    @Test
+    public void uuidCastKeepsMatchingHudiPartitionAndIndependentPruning() throws AnalysisException {
+        try (PredicateFixture fixture = new PredicateFixture()) {
+            String matching = "code=00112233445566778899AABBCCDDEEFF/bucket=keep";
+            HmsClient hms = Mockito.mock(HmsClient.class);
+            Mockito.when(hms.listPartitionNames("db", "t", -1)).thenReturn(
+                    List.of(matching, "code=00112233445566778899AABBCCDDEEFF/bucket=drop"));
+            HudiCatalogProperties props = HudiCatalogProperties.of(Map.of(
+                    HudiCatalogProperties.HIVE_METASTORE_URIS, "thrift://localhost:9083",
+                    HudiCatalogProperties.USE_HIVE_SYNC_PARTITION, "true"));
+            HudiConnectorMetadata hudiMetadata = new HudiConnectorMetadata(hms, props, null);
+            HudiTableHandle hudi = new HudiTableHandle.Builder("db", "t", "file:/warehouse/t", "COPY_ON_WRITE")
+                    .partitionKeyNames(List.of("code", "bucket")).build();
+            Deencapsulation.setField(fixture.node, "currentHandle", hudi);
+            Mockito.when(fixture.metadata.applyFilter(Mockito.any(), Mockito.eq(hudi), Mockito.any()))
+                    .thenAnswer(call -> hudiMetadata.applyFilter(
+                            call.getArgument(0), call.getArgument(1), call.getArgument(2)));
+
+            Expr uuid = legacyUuidCastPredicate();
+            Expr bucket = new BinaryPredicate(BinaryPredicate.Operator.EQ,
+                    stringSlot("bucket"), new StringLiteral("keep"));
+            List<Expr> conjuncts = List.of(uuid, bucket);
+            fixture.setSelectionAndConjuncts(SelectedPartitions.NOT_PRUNED, conjuncts);
+
+            fixture.node.convertPredicate();
+
+            HudiTableHandle filtered = Deencapsulation.getField(fixture.node, "currentHandle");
+            Assertions.assertEquals(List.of(matching), filtered.getPrunedPartitionPaths());
+            Assertions.assertEquals(conjuncts, fixture.node.getConjuncts());
+        }
+    }
+
+    @Test
+    public void uuidCastAloneDoesNotCallConnectorMetadata() throws AnalysisException {
+        try (PredicateFixture fixture = new PredicateFixture()) {
+            List<Expr> conjuncts = List.of(legacyUuidCastPredicate());
+            fixture.setSelectionAndConjuncts(SelectedPartitions.NOT_PRUNED, conjuncts);
+
+            fixture.node.convertPredicate();
+
+            Mockito.verifyNoInteractions(fixture.metadata);
+            Assertions.assertEquals(conjuncts, fixture.node.getConjuncts());
+        }
+    }
+
+    @Test
+    public void fullyConsumedMetadataFilterKeepsUuidCastResidual() throws AnalysisException {
+        try (PredicateFixture fixture = new PredicateFixture()) {
+            ConnectorTableHandle filtered = Mockito.mock(ConnectorTableHandle.class);
+            Mockito.when(fixture.metadata.applyFilter(Mockito.any(), Mockito.any(), Mockito.any()))
+                    .thenReturn(Optional.of(new FilterApplicationResult<>(filtered, null, false)));
+            List<Expr> conjuncts = List.of(legacyUuidCastPredicate(), legacyEqual(2));
+            fixture.setSelectionAndConjuncts(SelectedPartitions.NOT_PRUNED, conjuncts);
+
+            fixture.node.convertPredicate();
+
+            Assertions.assertSame(filtered, Deencapsulation.getField(fixture.node, "currentHandle"));
+            Assertions.assertEquals(conjuncts, fixture.node.getConjuncts());
+        }
+    }
+
+    private static Expr legacyUuidCastPredicate() throws AnalysisException {
+        return new BinaryPredicate(BinaryPredicate.Operator.EQ,
+                new CastExpr(Type.UUID, stringSlot("code"), false),
+                new UuidLiteral("00112233-4455-6677-8899-aabbccddeeff"));
+    }
+
+    private static SlotRef stringSlot(String name) {
+        SlotRef slot = new SlotRef(null, name);
+        slot.setType(Type.STRING);
+        return slot;
+    }
+
     private static Expr legacyIn(int... values) throws AnalysisException {
         List<Expr> literals = new ArrayList<>();
         for (int value : values) {
@@ -416,6 +496,7 @@ public class PluginDrivenScanNodePartitionPruningTest {
             Deencapsulation.setField(node, "desc", desc);
             Deencapsulation.setField(node, "connector", connector);
             Deencapsulation.setField(node, "cachedMetadata", metadata);
+            Deencapsulation.setField(node, "metadataRead", Optional.empty());
             Deencapsulation.setField(node, "connectorSession", Mockito.mock(ConnectorSession.class));
             Deencapsulation.setField(node, "currentHandle", initialHandle);
         }
