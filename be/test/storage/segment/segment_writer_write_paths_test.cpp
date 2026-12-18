@@ -1124,11 +1124,8 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {
                         } else if (uid == 6) {
                             ASSERT_GE(meta.children_columns_size(), 2);
                             // STRUCT<CHAR(4), INT>
-                            EXPECT_EQ(meta.children_columns(0).encoding(),
-                                      i == 1 ? ADAPTIVE_DENSE_NULLS : DICT_ENCODING);
-                            if (i == 1) {
-                                EXPECT_EQ(meta.children_columns(0).value_encoding(), DICT_ENCODING);
-                            }
+                            EXPECT_EQ(meta.children_columns(0).encoding(), DICT_ENCODING);
+                            EXPECT_FALSE(meta.children_columns(0).has_value_encoding());
                             EXPECT_EQ(meta.children_columns(1).encoding(),
                                       i == 1 ? ADAPTIVE_DENSE_NULLS : base_int_enc);
                             if (i == 1) {
@@ -1137,11 +1134,8 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {
                         } else if (uid == 7) {
                             ASSERT_GE(meta.children_columns_size(), 1);
                             // ARRAY<CHAR(4)>
-                            EXPECT_EQ(meta.children_columns(0).encoding(),
-                                      i == 1 ? ADAPTIVE_DENSE_NULLS : DICT_ENCODING);
-                            if (i == 1) {
-                                EXPECT_EQ(meta.children_columns(0).value_encoding(), DICT_ENCODING);
-                            }
+                            EXPECT_EQ(meta.children_columns(0).encoding(), DICT_ENCODING);
+                            EXPECT_FALSE(meta.children_columns(0).has_value_encoding());
                         }
                         if (uid >= 4 && uid < 8) {
                             continue;
@@ -1178,9 +1172,10 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptInExcludesOtherValues
     schema->append_column(create_child(6, FieldType::OLAP_FIELD_TYPE_BITMAP, 16));
     schema->append_column(create_child(7, FieldType::OLAP_FIELD_TYPE_HLL, 16));
     schema->append_column(create_child(8, FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE, 16));
+    schema->append_column(create_child(9, FieldType::OLAP_FIELD_TYPE_CHAR, 4));
     auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
-    ASSERT_TRUE(holder->writer->init({0, 1, 2, 3, 4, 5, 6, 7, 8}, true).ok());
-    ASSERT_EQ(holder->writer->_footer.columns_size(), 9);
+    ASSERT_TRUE(holder->writer->init({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, true).ok());
+    ASSERT_EQ(holder->writer->_footer.columns_size(), 10);
     EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
     EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
     EXPECT_EQ(holder->writer->_footer.columns(2).encoding(), BIT_SHUFFLE);
@@ -1193,6 +1188,8 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptInExcludesOtherValues
     EXPECT_EQ(holder->writer->_footer.columns(6).encoding(), PLAIN_ENCODING);
     EXPECT_EQ(holder->writer->_footer.columns(7).encoding(), PLAIN_ENCODING);
     EXPECT_EQ(holder->writer->_footer.columns(8).encoding(), PLAIN_ENCODING);
+    EXPECT_EQ(holder->writer->_footer.columns(9).encoding(), DICT_ENCODING);
+    EXPECT_FALSE(holder->writer->_footer.columns(9).has_value_encoding());
 }
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapConfigSnapshotConsistentAcrossGroups) {

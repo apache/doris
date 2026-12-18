@@ -1375,9 +1375,9 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
             }
         };
         if (use_dict_dst) {
-            if (type == FieldType::OLAP_FIELD_TYPE_CHAR) {
-                // EQ/NE compare codes, not materialized strings. These CHAR cases fit in DICT.
-                const auto& nullable = assert_cast<const ColumnNullable&>(**seq_out);
+            const auto& nullable = assert_cast<const ColumnNullable&>(**seq_out);
+            // Overflow into PLAIN replaces the dictionary column with a string column.
+            if (nullable.get_nested_column().is_column_dictionary()) {
                 const auto& dict = assert_cast<const ColumnDictI32&>(nullable.get_nested_column());
                 ASSERT_EQ(dict.size(), total_rows);
                 // Materialization alone cannot detect two codes decoding to the same word.
@@ -1736,7 +1736,7 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
                                       2048, 65536, true, true));
     }
 
-    // 6. CHAR(8): DICT_ENCODING, PLAIN_ENCODING, PLAIN_ENCODING_V2, PLAIN_ENCODING_V3.
+    // 6. CHAR(8): only PLAIN encodings are eligible for adaptive writes.
     //    Includes oversized garbage strings in NULL slots to verify NULL payloads are never read.
     {
         auto vals = ColumnString::create();
@@ -1752,14 +1752,13 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
             nulls->insert_value(flags[i]);
         }
         auto src = ColumnNullable::create(std::move(vals), std::move(nulls));
-        for (auto enc : {DICT_ENCODING, PLAIN_ENCODING, PLAIN_ENCODING_V2, PLAIN_ENCODING_V3}) {
+        for (auto enc : {PLAIN_ENCODING, PLAIN_ENCODING_V2, PLAIN_ENCODING_V3}) {
             SCOPED_TRACE(fmt::format("CHAR enc={}", EncodingTypePB_Name(enc)));
             ASSERT_NO_FATAL_FAILURE(verify_generic_column(
                     FieldType::OLAP_FIELD_TYPE_CHAR, 8, 0, 0, enc,
                     enc == PLAIN_ENCODING_V3 ? TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3
                                              : TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2,
-                    *src, 512, 65536, true, true, /*test_only_read_offsets=*/true,
-                    /*test_dict_column_dst=*/enc == DICT_ENCODING));
+                    *src, 512, 65536, true, true, /*test_only_read_offsets=*/true));
         }
     }
 
@@ -1841,7 +1840,7 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
     }
 }
 
-TEST(DenseNullMapTest, CharDictionarySharesEmptyCodeAcrossBatches) {
+TEST(DenseNullMapTest, VarcharDictionarySharesEmptyCodeAcrossBatches) {
     for (bool nulls_first : {false, true}) {
         auto vals = ColumnString::create();
         auto nulls = ColumnUInt8::create();
@@ -1857,8 +1856,8 @@ TEST(DenseNullMapTest, CharDictionarySharesEmptyCodeAcrossBatches) {
                          TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3}) {
             SCOPED_TRACE(fmt::format("nulls_first={} format={}", nulls_first, int(fmt)));
             ASSERT_NO_FATAL_FAILURE(verify_generic_column(
-                    FieldType::OLAP_FIELD_TYPE_CHAR, 4, 0, 0, DICT_ENCODING, fmt, *src, 4096, 65536,
-                    true, true, /*test_only_read_offsets=*/false,
+                    FieldType::OLAP_FIELD_TYPE_VARCHAR, 4, 0, 0, DICT_ENCODING, fmt, *src, 4096,
+                    65536, true, true, /*test_only_read_offsets=*/false,
                     /*test_dict_column_dst=*/true));
         }
     }
@@ -2162,10 +2161,9 @@ TEST(DenseNullMapTest, AdaptiveCompactReentryDoesNotOverReserve) {
     }
 }
 
-TEST(DenseNullMapTest, CharPlainFallbackReusesPreparedCells) {
-    // Force CHAR(255) to overflow dictionary encoding quickly on 4 KiB pages (~16 non-NULL
-    // padded values per plain page), then verify both alternating-NULL and all-valid 4096-row
-    // batches split across >100 dense pages in a single append() with exact round-trip.
+TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
+    // CHAR(255) fits ~16 non-NULL padded values per 4 KiB plain page. Both alternating-NULL
+    // and all-valid batches split across >100 dense pages in a single append().
     constexpr int32_t kCharLen = 255;
     constexpr size_t kRows = 4096;
     for (bool alternating_nulls : {true, false}) {
@@ -2194,7 +2192,7 @@ TEST(DenseNullMapTest, CharPlainFallbackReusesPreparedCells) {
         col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_CHAR));
         col.meta.set_length(kCharLen);
         col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-        col.meta.set_value_encoding(DICT_ENCODING);
+        col.meta.set_value_encoding(PLAIN_ENCODING);
         col.meta.set_compression(LZ4F);
         col.meta.set_is_nullable(true);
 
@@ -2205,7 +2203,6 @@ TEST(DenseNullMapTest, CharPlainFallbackReusesPreparedCells) {
         ColumnWriterOptions wopts;
         wopts.meta = &col.meta;
         wopts.data_page_size = 4096;
-        wopts.dict_page_size = 512;
         wopts.need_zone_map = true;
         TabletColumn schema_col(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                                 FieldType::OLAP_FIELD_TYPE_CHAR, true);
@@ -2537,7 +2534,7 @@ TEST(DenseNullMapPerfTest, CompareExtendedTypes) {
     };
     run_case("varchar_dict_v2", FieldType::OLAP_FIELD_TYPE_VARCHAR, 32, DICT_ENCODING,
              TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2, dict_input);
-    run_case("char_dict_v2", FieldType::OLAP_FIELD_TYPE_CHAR, 32, DICT_ENCODING,
+    run_case("char_plain_v2", FieldType::OLAP_FIELD_TYPE_CHAR, 32, PLAIN_ENCODING,
              TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2, dict_input);
 }
 } // namespace doris::segment_v2::dense_nullmap_test

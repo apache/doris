@@ -138,14 +138,15 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             FROM numbers("number" = "8193")
         """
 
-        // Keep NULL first so a separate zero-length dictionary word would shadow the
-        // padded empty CHAR. Empty ARRAY/MAP inputs also exercise zero-row child streams.
+        // Keep NULL first. In separate dictionaries, neither the literal empty string nor
+        // the leading-NUL value should be shadowed by a dictionary word for the NULL row.
         for (def format in ["V2", "V3"]) {
             sql "DROP TABLE IF EXISTS test_dense_nullmap_char_${format}"
             sql """
                 CREATE TABLE test_dense_nullmap_char_${format} (
                     id INT NOT NULL,
                     c CHAR(4) NULL,
+                    c_nul CHAR(4) NULL,
                     arr ARRAY<INT> NULL,
                     mp MAP<INT, INT> NULL
                 ) DUPLICATE KEY(id)
@@ -154,7 +155,13 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             """
             sql """
                 INSERT INTO test_dense_nullmap_char_${format}
-                VALUES (1, NULL, [], map()), (2, '', [], map()), (3, 'a', [], map())
+                SELECT number + 1,
+                       CASE WHEN number = 0 THEN NULL WHEN number = 1 THEN '' ELSE 'a' END,
+                       CASE WHEN number = 0 THEN NULL
+                            WHEN number = 1 THEN UNHEX(CONCAT('005', CAST(number + 7 AS STRING)))
+                            ELSE 'a' END,
+                       [], map()
+                FROM numbers("number" = "3")
             """
         }
     }
@@ -205,7 +212,7 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
             "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
             "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
-            "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
+            "DICT_ENCODING", // CHAR keeps compact NULLs
             "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
             "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
             "UNKNOWN", // ARRAY outer meta uses DEFAULT_ENCODING
@@ -220,7 +227,7 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             "ADAPTIVE_DENSE_NULLS(RLE)"
         ], System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
         inspectTable("test_dense_nullmap_char_V3", [
-            "PLAIN", "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
+            "PLAIN", "DICT_ENCODING", "DICT_ENCODING",
             "UNKNOWN", "ADAPTIVE_DENSE_NULLS(PLAIN)", "BIT_SHUFFLE", "PLAIN",
             "UNKNOWN", "ADAPTIVE_DENSE_NULLS(PLAIN)", "ADAPTIVE_DENSE_NULLS(PLAIN)",
             "BIT_SHUFFLE", "PLAIN"
@@ -240,6 +247,14 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         "qt_char_gt_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c > '' ORDER BY id"
         "qt_char_le_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c <= '' ORDER BY id"
         "qt_char_a_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c = 'a' ORDER BY id"
+        "qt_char_nul_eq_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c_nul = '' ORDER BY id
+        """
+        "qt_char_nul_ne_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c_nul <> '' ORDER BY id
+        """
     }
 
     qt_totals """

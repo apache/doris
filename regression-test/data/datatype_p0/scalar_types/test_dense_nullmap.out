@@ -14,6 +14,12 @@
 -- !char_a_V2 --
 3
 
+-- !char_nul_eq_V2 --
+2
+
+-- !char_nul_ne_V2 --
+3
+
 -- !char_eq_V3 --
 2
 
@@ -27,6 +33,12 @@
 2
 
 -- !char_a_V3 --
+3
+
+-- !char_nul_eq_V3 --
+2
+
+-- !char_nul_ne_V3 --
 3
 
 -- !totals --

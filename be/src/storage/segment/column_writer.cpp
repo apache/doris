@@ -636,8 +636,7 @@ Status ScalarColumnWriter::init() {
     EncodingTypePB value_encoding = _opts.meta->encoding();
     if (adaptive_dense) {
         if (!is_nullable() || !_opts.meta->has_value_encoding() ||
-            !is_supported_adaptive_dense_field_type(_storage_type) ||
-            !is_supported_adaptive_dense_value_encoding(_opts.meta->value_encoding())) {
+            !can_write_adaptive_dense_nulls(_storage_type, _opts.meta->value_encoding())) {
             return Status::InvalidArgument(
                     "Invalid ADAPTIVE_DENSE_NULLS config for column_id={}, type={}, nullable={}, "
                     "value_encoding={}",
@@ -655,9 +654,6 @@ Status ScalarColumnWriter::init() {
     opts.dict_page_size = _opts.dict_page_size;
     if (adaptive_dense) {
         opts.dense_page_row_limit = kMaxDensePageRows;
-        if (_storage_type == FieldType::OLAP_FIELD_TYPE_CHAR) {
-            opts.dense_char_width = cast_set<uint32_t>(get_column()->length());
-        }
     }
     // V3 segments store the dictionary word page (and the dict-overflow fallback plain page)
     // with the V3 binary plain layout; pre-V3 segments keep V1.

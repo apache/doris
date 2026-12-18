@@ -47,8 +47,6 @@ struct PageBuilderOptions {
 
     // Allocation hint only: compact pages in an adaptive column can exceed this row count.
     uint32_t dense_page_row_limit = 0;
-    // Only dense CHAR dictionaries need to map a zero-length NULL slot to a padded word.
-    uint32_t dense_char_width = 0;
 };
 
 struct PageDecoderOptions {

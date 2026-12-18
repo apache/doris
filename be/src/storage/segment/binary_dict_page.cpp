@@ -102,36 +102,24 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
             } else if (auto iter = _dictionary.find(*src); iter != _dictionary.end()) {
                 value_code = iter->second;
             } else {
-                Slice dict_item = *src;
-                if (!src->empty()) {
+                Slice dict_item(src->data, src->size);
+                if (src->size > 0) {
                     char* item_mem = _arena.alloc(src->size);
                     if (item_mem == nullptr) {
                         return Status::MemoryAllocFailed("memory allocate failed, size:{}",
                                                          src->size);
                     }
                     dict_item.relocate(item_mem);
-                } else if (_options.dense_char_width != 0) {
-                    // Only the first dense CHAR NULL gets here. The decoder strips padding,
-                    // so share the padded '' word even when it was inserted before NULL.
-                    // Leave src empty for raw byte accounting and plain fallback.
-                    char* padding = _arena.alloc(_options.dense_char_width);
-                    memset(padding, 0, _options.dense_char_width);
-                    dict_item = Slice(padding, _options.dense_char_width);
-                    iter = _dictionary.find(dict_item);
                 }
-                if (iter != _dictionary.end()) {
-                    value_code = iter->second;
-                } else {
-                    value_code = cast_set<uint32_t>(_dictionary.size());
-                    size_t add_count = 1;
-                    RETURN_IF_ERROR(_dict_builder->add(reinterpret_cast<const uint8_t*>(&dict_item),
-                                                       &add_count));
-                    if (add_count == 0) {
-                        // current dict page is full, stop processing remaining inputs
-                        break;
-                    }
-                    _dictionary.emplace(dict_item, value_code);
+                value_code = cast_set<uint32_t>(_dictionary.size());
+                size_t add_count = 1;
+                RETURN_IF_ERROR(_dict_builder->add(reinterpret_cast<const uint8_t*>(&dict_item),
+                                                   &add_count));
+                if (add_count == 0) {
+                    // current dict page is full, stop processing remaining inputs
+                    break;
                 }
+                _dictionary.emplace(dict_item, value_code);
                 if (src->empty()) {
                     _has_empty = true;
                     _empty_code = value_code;
