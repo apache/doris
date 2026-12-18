@@ -35,6 +35,7 @@
 #include "storage/segment/binary_plain_page_v3.h"
 #include "storage/segment/bitshuffle_page.h"
 #include "storage/segment/encoding_info.h"
+#include "storage/segment/page_gather_scratch.h"
 #include "util/coding.h"
 #include "util/slice.h" // for Slice
 
@@ -332,6 +333,9 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
     }
 
     auto total = *n;
+    PageGatherScratch<int32_t> scratch;
+    auto* buffer = scratch.prepare(rowids, total, page_first_ordinal,
+                                   _bit_shuffle_ptr->_num_elements, _buffer);
 
     if (_options.only_read_offsets) {
         // OFFSET_ONLY mode: resolve dict codes to get real string lengths
@@ -341,19 +345,17 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
         dst = dst->convert_to_predicate_column_if_dictionary();
         const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
         size_t read_count = 0;
-        _buffer.resize(total);
         for (size_t i = 0; i < total; ++i) {
             ordinal_t ord = rowids[i] - page_first_ordinal;
             if (ord >= _bit_shuffle_ptr->_num_elements) [[unlikely]] {
                 break;
             }
             int32_t codeword = data_array[ord];
-            _buffer[read_count] = static_cast<int32_t>(_dict_word_info[codeword].size);
+            buffer[read_count] = static_cast<int32_t>(_dict_word_info[codeword].size);
             read_count++;
         }
         if (read_count > 0) {
-            dst->insert_offsets_from_lengths(reinterpret_cast<const uint32_t*>(_buffer.data()),
-                                             read_count);
+            dst->insert_offsets_from_lengths(reinterpret_cast<const uint32_t*>(buffer), read_count);
         }
         *n = read_count;
         return Status::OK();
@@ -361,18 +363,17 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
 
     const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
     size_t read_count = 0;
-    _buffer.resize(total);
     for (size_t i = 0; i < total; ++i) {
         ordinal_t ord = rowids[i] - page_first_ordinal;
         if (ord >= _bit_shuffle_ptr->_num_elements) [[unlikely]] {
             break;
         }
 
-        _buffer[read_count++] = data_array[ord];
+        buffer[read_count++] = data_array[ord];
     }
 
     if (LIKELY(read_count > 0)) {
-        dst->insert_many_dict_data(_buffer.data(), 0, _dict_word_info, read_count, _num_dict_items);
+        dst->insert_many_dict_data(buffer, 0, _dict_word_info, read_count, _num_dict_items);
     }
     *n = read_count;
     return Status::OK();

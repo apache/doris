@@ -18,10 +18,12 @@
 #pragma once
 
 #include "common/cast_set.h"
+#include "core/custom_allocator.h"
 #include "storage/olap_common.h"
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
+#include "storage/segment/page_gather_scratch.h"
 #include "storage/storage_layout.h"
 #include "storage/types.h"
 #include "util/coding.h"
@@ -222,19 +224,20 @@ public:
 
         auto total = *n;
         auto read_count = 0;
-        _buffer.resize(total);
+        PageGatherScratch<BufferType> scratch;
+        auto* buffer = scratch.prepare(rowids, total, page_first_ordinal, _num_elems, _buffer);
         for (size_t i = 0; i < total; ++i) {
             ordinal_t ord = rowids[i] - page_first_ordinal;
             if (UNLIKELY(ord >= _num_elems)) {
                 break;
             }
 
-            _buffer[read_count++] =
+            buffer[read_count++] =
                     unaligned_load<CppType>(&_data[PLAIN_PAGE_HEADER_SIZE + ord * SIZE_OF_TYPE]);
         }
 
         if (LIKELY(read_count > 0)) {
-            StorageLayout<Type>::storage_to_column(reinterpret_cast<const uint8_t*>(_buffer.data()),
+            StorageLayout<Type>::storage_to_column(reinterpret_cast<const uint8_t*>(buffer),
                                                    read_count, *dst);
         }
 
@@ -261,7 +264,8 @@ private:
     typedef typename TypeTraits<Type>::CppType CppType;
     static constexpr size_t SIZE_OF_TYPE = TypeTraits<Type>::size;
 
-    std::vector<std::conditional_t<std::is_same_v<CppType, bool>, uint8_t, CppType>> _buffer;
+    using BufferType = std::conditional_t<std::is_same_v<CppType, bool>, uint8_t, CppType>;
+    DorisVector<BufferType> _buffer;
 };
 
 } // namespace segment_v2

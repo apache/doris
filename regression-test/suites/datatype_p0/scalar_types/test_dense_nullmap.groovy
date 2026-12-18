@@ -160,7 +160,9 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
                        CASE WHEN number = 0 THEN NULL
                             WHEN number = 1 THEN UNHEX(CONCAT('005', CAST(number + 7 AS STRING)))
                             ELSE 'a' END,
-                       [], map()
+                       CASE WHEN number = 0 THEN [] WHEN number = 1 THEN [11,22,33] ELSE [42] END,
+                       CASE WHEN number = 0 THEN map() WHEN number = 1 THEN map(51,61,52,62)
+                            ELSE map(53,63) END
                 FROM numbers("number" = "3")
             """
         }
@@ -172,16 +174,45 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         }
     } else if (phase == "write") {
         createAndLoad()
+        // Physical page inspection only: no need for these fixtures on a shared cluster.
+        sql "set enable_agg_state=true"
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_agg"
+        sql """
+            CREATE TABLE test_dense_nullmap_agg (
+                id INT NOT NULL, st AGG_STATE<avg(INT NOT NULL)> GENERIC, v INT SUM NULL
+            ) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
+        """
+        sql "INSERT INTO test_dense_nullmap_agg SELECT 1, avg_state(CAST(1 AS INT)), 2"
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_pages"
+        sql """
+            CREATE TABLE test_dense_nullmap_pages (
+                id INT NOT NULL, empty_items ARRAY<VARCHAR(8)>,
+                v VARIANT<properties("variant_max_subcolumns_count" = "3")>
+            ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
+        """
+        sql """INSERT INTO test_dense_nullmap_pages
+               VALUES (1, [], parse_to_variant('{"a":1,"b":2,"c":3,"d":4}'))"""
     }
 
     if (phase != null) {
         // SQL results alone cannot distinguish a dense segment from a legacy one.
-        def inspectTable = { String tableName, List<String> expectedEncodings, String manifestPath ->
+        def manifest = new File(System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
+        def be = new File(System.getProperty("DORIS_HOME"), "output/be")
+        def tool = new File(be, "lib/meta_tool")
+        def dump = { File segment, List options, int expectedExit = 0 ->
+            def args = [tool.absolutePath, "--operation=show_segment_data", "--logtostderr",
+                        "--file=" + segment.absolutePath] + options
+            def process = new ProcessBuilder(args).redirectErrorStream(true).start()
+            def output = process.inputStream.text
+            assertEquals(expectedExit, process.waitFor(), output)
+            return output
+        }
+        def segmentFiles = { String tableName ->
             def tablets = sql_return_maparray("SHOW TABLETS FROM ${tableName}")
             assertEquals(1, tablets.size())
             def tablet = tablets[0].TabletId
-            def be = new File(System.getProperty("DORIS_HOME"), "output/be")
-            def tool = new File(be, "lib/meta_tool")
             def segments = []
             new File(be, "storage/data").eachDir { shard ->
                 def dir = new File(shard, tablet.toString())
@@ -190,19 +221,18 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
                 }
             }
             assertFalse(segments.isEmpty())
-            if (manifestPath != null) {
-                new File(manifestPath).append(segments.collect { it.canonicalPath }.sort().join("\n") + "\n")
-            }
+            manifest.append(segments.collect { it.canonicalPath }.sort().join("\n") + "\n")
+            return segments
+        }
+        def inspectTable = { String tableName, List<String> expectedEncodings ->
+            def segments = segmentFiles(tableName)
             segments.each { segment ->
-                def process = new ProcessBuilder(tool.absolutePath, "--operation=show_segment_data",
-                        "--logtostderr", "--rows=0", "--file=" + segment.absolutePath)
-                        .redirectErrorStream(true).start()
-                def output = process.inputStream.text
-                assertEquals(0, process.waitFor(), output)
+                def output = dump(segment, ["--rows=0"])
                 def encodings = output.findAll(/encoding=([A-Z0-9_()]+)/) { match, name -> name }
                 logger.info("${phase} ${tableName}: ${segment} ${encodings}")
                 assertEquals(expectedEncodings, encodings)
             }
+            return segments
         }
         inspectTable("test_dense_nullmap", [
             "BIT_SHUFFLE",
@@ -219,19 +249,64 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)", // ARRAY item INT
             "BIT_SHUFFLE", // ARRAY length UNSIGNED_BIGINT
             "BIT_SHUFFLE" // ARRAY outer nullmap TINYINT
-        ], System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
+        ])
         inspectTable("test_dense_nullmap_v3", [
             "PLAIN",
             "ADAPTIVE_DENSE_NULLS(PLAIN)",
             "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
             "ADAPTIVE_DENSE_NULLS(RLE)"
-        ], System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
-        inspectTable("test_dense_nullmap_char_V3", [
-            "PLAIN", "DICT_ENCODING", "DICT_ENCODING",
-            "UNKNOWN", "ADAPTIVE_DENSE_NULLS(PLAIN)", "BIT_SHUFFLE", "PLAIN",
-            "UNKNOWN", "ADAPTIVE_DENSE_NULLS(PLAIN)", "ADAPTIVE_DENSE_NULLS(PLAIN)",
-            "BIT_SHUFFLE", "PLAIN"
-        ], System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
+        ])
+        for (def format in ["V2", "V3"]) {
+            def plain = format == "V2" ? "BIT_SHUFFLE" : "PLAIN"
+            def dense = "ADAPTIVE_DENSE_NULLS(" + plain + ")"
+            def files = inspectTable("test_dense_nullmap_char_${format}", [
+                plain, "DICT_ENCODING", "DICT_ENCODING",
+                "UNKNOWN", dense, "BIT_SHUFFLE", plain,
+                "UNKNOWN", dense, dense, "BIT_SHUFFLE", plain
+            ])
+            // Only ARRAY elements and MAP keys/values use two-digit integers in this fixture.
+            assertEquals(1, files.size())
+            def elements = { List options ->
+                dump(files[0], options).findAll(/(?m)^ +\[\d+\] (\d\d)$/) { line, value -> value.toInteger() }
+            }
+            assertEquals([11, 22, 33, 42, 51, 52, 53, 61, 62, 63], elements(["--rows=-1"]))
+            assertEquals([], elements(["--rows=1"]))
+            assertEquals([11, 22, 33, 51, 52, 61, 62], elements(["--row_start=1", "--rows=1"]))
+            assertEquals([42, 53, 63], elements(["--row_start=2", "--rows=1"]))
+        }
+        inspectTable("test_dense_nullmap_agg", ["PLAIN", "PLAIN_ENCODING_V3", "ADAPTIVE_DENSE_NULLS(PLAIN)"])
+
+        def scan = ["--rows=0", "--scan_segment_pages=true"]
+        def files = segmentFiles("test_dense_nullmap_pages")
+        assertEquals(1, files.size())
+        def report = dump(files[0], scan)
+        assertTrue(report.contains("__DORIS_VARIANT_SPARSE__"), report)
+        // The empty element dictionary has no ordinal index. The VARIANT root has
+        // both an ordinal index and physical children. Neither dictionary may be skipped.
+        def dictionaries = report.findAll(/Dictionary Page: offset=(\d+), size=(\d+)/) {
+            line, offset, size -> [offset.toLong(), size.toLong()]
+        }
+        assertTrue(dictionaries.size() >= 2, report)
+        def root = report.substring(report.indexOf("type=VARIANT"), report.indexOf("__DORIS_VARIANT_SPARSE__"))
+        assertTrue(root.contains("summary pages=1 valid=1"), root)
+        assertTrue(root.contains("dict offset=" + dictionaries[1][0]), root)
+        dictionaries.take(2).each { page ->
+            def copy = File.createTempFile("dense_nullmap_crc", ".dat", manifest.parentFile)
+            try {
+                copy.bytes = files[0].bytes
+                new RandomAccessFile(copy, "rw").withCloseable { file ->
+                    def last = page[0] + page[1] - 1
+                    file.seek(last)
+                    def crc = file.readUnsignedByte()
+                    file.seek(last)
+                    file.writeByte(crc ^ 1)
+                }
+                def failure = dump(copy, scan, 1)
+                assertTrue(failure.contains("dict_bad=true"), failure)
+            } finally {
+                copy.delete()
+            }
+        }
     }
 
     for (def format in ["V2", "V3"]) {
