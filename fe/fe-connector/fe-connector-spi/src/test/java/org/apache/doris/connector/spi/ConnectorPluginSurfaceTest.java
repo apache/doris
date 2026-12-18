@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 51 adds portable partition snapshot fingerprints and restoration.
-        Assertions.assertEquals("51.0", version.getProperty("api.version"));
+        // Major 52 adds query-wide BLOB resource binding.
+        Assertions.assertEquals("52.0", version.getProperty("api.version"));
     }
 
     @Test

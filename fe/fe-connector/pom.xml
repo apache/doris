@@ -55,8 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <!-- Add portable partition snapshot fingerprints and restoration. -->
-        <connector.plugin.api.version>51.0</connector.plugin.api.version>
+        <!-- Add query-wide BLOB resource binding to the current connector SPI. -->
+        <connector.plugin.api.version>52.0</connector.plugin.api.version>
     </properties>
 
     <modules>

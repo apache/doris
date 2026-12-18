@@ -55,6 +55,7 @@ enum CompressionTypePB : int;
 }
 namespace io {
 class ObjStorageFileSystem;
+struct IOContext;
 } // namespace io
 class RuntimeFilter;
 
@@ -253,6 +254,7 @@ public:
     const std::string& lc_time_names() const { return _lc_time_names; }
     void set_lc_time_names(const std::string& lc_time_names) { _lc_time_names = lc_time_names; }
     const TUniqueId& query_id() const { return _query_id; }
+    void init_file_read_io_context(io::IOContext* io_ctx) const;
     const TUniqueId& fragment_instance_id() const { return _fragment_instance_id; }
     // should only be called in pipeline engine
     int32_t fragment_id() const { return _fragment_id; }
