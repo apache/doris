@@ -422,6 +422,7 @@ struct TCompactionReq {
     1: optional Types.TTabletId tablet_id
     2: optional Types.TSchemaHash schema_hash
     3: optional string type
+    4: optional i32 max_segments_per_rowset = 0
 }
 
 struct TStorageMediumMigrateReq {

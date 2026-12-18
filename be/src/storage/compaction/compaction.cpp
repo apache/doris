@@ -645,22 +645,33 @@ void Compaction::set_delete_predicate_for_output_rowset() {
     }
 }
 
-int64_t Compaction::get_avg_segment_rows() {
-    // take care of empty rowset
-    // input_rowsets_size is total disk_size of input_rowset, this size is the
-    // final size after codec and compress, so expect dest segment file size
-    // in disk is config::vertical_compaction_max_segment_size
-    const auto& meta = _tablet->tablet_meta();
-    if (meta->compaction_policy() == CUMULATIVE_TIME_SERIES_POLICY) {
-        int64_t compaction_goal_size_mbytes = meta->time_series_compaction_goal_size_mbytes();
-        // The output segment rows should be less than total input rows
-        return std::min((compaction_goal_size_mbytes * 1024 * 1024 * 2) /
-                                (_input_rowsets_data_size / (_input_row_num + 1) + 1),
-                        _input_row_num + 1);
+bool Compaction::needs_full_compaction() const {
+    // The initial [0-1] rowset is empty. A single data rowset can still need a rewrite.
+    if (_input_rowsets.size() > 2 ||
+        (_input_rowsets.size() == 2 && _input_rowsets.front()->end_version() != 1)) {
+        return true;
     }
-    return std::min(config::vertical_compaction_max_segment_size /
-                            (_input_rowsets_data_size / (_input_row_num + 1) + 1),
-                    _input_row_num + 1);
+    const bool has_ttl = _tablet->tablet_schema()->has_ttl_col();
+    return std::ranges::any_of(_input_rowsets, [this, has_ttl](const auto& rowset) {
+        return (has_ttl && rowset->num_rows() > 0) ||
+               (_max_segments_per_rowset > 0 && rowset->num_segments() > _max_segments_per_rowset);
+    });
+}
+
+int64_t Compaction::get_avg_segment_rows() {
+    // Estimate the row budget from compressed input size, including empty rowsets.
+    const auto& meta = _tablet->tablet_meta();
+    int64_t segment_size = config::vertical_compaction_max_segment_size;
+    if (meta->compaction_policy() == CUMULATIVE_TIME_SERIES_POLICY) {
+        segment_size = meta->time_series_compaction_goal_size_mbytes() * 1024 * 1024 * 2;
+    }
+    int64_t rows = std::min(segment_size / (_input_rowsets_data_size / (_input_row_num + 1) + 1),
+                            _input_row_num + 1);
+    if (_max_segments_per_rowset > 0 && _input_row_num > 0) {
+        const int64_t min_rows = 1 + (_input_row_num - 1) / _max_segments_per_rowset;
+        rows = std::min<int64_t>(INT32_MAX, std::max(rows, min_rows));
+    }
+    return rows;
 }
 
 CompactionMixin::CompactionMixin(StorageEngine& engine, TabletSharedPtr tablet,
@@ -742,7 +753,7 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
 
     _output_rowset = _output_rs_writer->manual_build(rowset_meta);
 
-    // 2. check variant column path stats
+    // Check variant column path stats
     RETURN_IF_ERROR(variant_util::VariantCompactionUtil::check_path_stats(_input_rowsets,
                                                                           _output_rowset, _tablet));
     return Status::OK();
@@ -2321,7 +2332,17 @@ Status Compaction::check_correctness() {
                 _tablet->tablet_id(), _input_row_num, _stats.merged_rows, _stats.filtered_rows,
                 _output_rowset->num_rows());
     }
-    // 2. check variant column path stats
+    // 2. Check the actual segment count before publishing the rowset. Vertical compaction
+    // targets the requested count via get_avg_segment_rows(), but the per-segment row cap
+    // or the primary key index memory limit on cluster key tables can force extra splits.
+    // Non-vertical compaction skips that estimate and splits on writer size and row limits.
+    if (_max_segments_per_rowset > 0 && _output_rowset->num_segments() > _max_segments_per_rowset) {
+        return Status::Error<TOO_MANY_SEGMENTS>(
+                "Full compaction exceeded segment limit: tablet_id={}, max_segments_per_rowset={}, "
+                "actual={}",
+                _tablet->tablet_id(), _max_segments_per_rowset, _output_rowset->num_segments());
+    }
+    // 3. check variant column path stats
     RETURN_IF_ERROR(variant_util::VariantCompactionUtil::check_path_stats(_input_rowsets,
                                                                           _output_rowset, _tablet));
     return Status::OK();

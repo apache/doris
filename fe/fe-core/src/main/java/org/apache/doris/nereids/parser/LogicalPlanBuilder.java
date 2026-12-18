@@ -696,6 +696,7 @@ import org.apache.doris.nereids.trees.plans.commands.CancelWarmUpJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.CleanAllProfileCommand;
 import org.apache.doris.nereids.trees.plans.commands.CleanQueryStatsCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
+import org.apache.doris.nereids.trees.plans.commands.CompactionType;
 import org.apache.doris.nereids.trees.plans.commands.Constraint;
 import org.apache.doris.nereids.trees.plans.commands.CopyIntoCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateAuthenticationIntegrationCommand;
@@ -2192,22 +2193,30 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public AdminCompactTableCommand visitAdminCompactTable(AdminCompactTableContext ctx) {
         TableRefInfo tableRefInfo = visitBaseTableRefContext(ctx.baseTableRef());
-        return new AdminCompactTableCommand(tableRefInfo, parseCompactionType(ctx.compactionTypeClause()));
+        return new AdminCompactTableCommand(tableRefInfo, parseCompactionProperties(ctx.propertyClause()));
     }
 
     @Override
     public AdminCompactTabletCommand visitAdminCompactTablet(AdminCompactTabletContext ctx) {
         return new AdminCompactTabletCommand(Long.parseLong(ctx.tabletId.getText()),
-                parseCompactionType(ctx.compactionTypeClause()));
+                parseCompactionProperties(ctx.propertyClause()));
     }
 
-    private String parseCompactionType(DorisParser.CompactionTypeClauseContext ctx) {
-        PropertyItemContext property = ctx.propertyItem();
-        String key = parsePropertyKey(property.key);
-        if (!PropertyAnalyzer.PROPERTIES_TYPE.equalsIgnoreCase(key)) {
-            throw new ParseException("Unknown compaction property '" + key + "'. Expected 'type'", ctx);
+    private Map<String, String> parseCompactionProperties(PropertyClauseContext ctx) {
+        Map<String, String> properties = new HashMap<>();
+        for (PropertyItemContext item : ctx.fileProperties.properties) {
+            String key = parsePropertyKey(item.key).toLowerCase(Locale.ROOT);
+            if (!CompactionType.PROPERTY_NAMES.contains(key)) {
+                throw new ParseException("Unknown compaction property '" + key + "'", ctx);
+            }
+            if (properties.putIfAbsent(key, parsePropertyValue(item.value)) != null) {
+                throw new ParseException("Duplicate compaction property '" + key + "'", ctx);
+            }
         }
-        return parsePropertyValue(property.value);
+        if (!properties.containsKey(PropertyAnalyzer.PROPERTIES_TYPE)) {
+            throw new ParseException("Missing compaction property 'type'", ctx);
+        }
+        return properties;
     }
 
     @Override

@@ -1853,7 +1853,8 @@ void Tablet::report_error(const Status& st) {
 
 Status Tablet::prepare_compaction_and_calculate_permits(
         CompactionType compaction_type, const TabletSharedPtr& tablet,
-        std::shared_ptr<CompactionMixin>& compaction, int64_t& permits) {
+        std::shared_ptr<CompactionMixin>& compaction, int64_t& permits,
+        int32_t max_segments_per_rowset) {
     if (compaction_type == CompactionType::CUMULATIVE_COMPACTION) {
         MonotonicStopWatch watch;
         watch.start();
@@ -1925,6 +1926,7 @@ Status Tablet::prepare_compaction_and_calculate_permits(
         DCHECK(compaction_type == CompactionType::FULL_COMPACTION);
 
         compaction = std::make_shared<FullCompaction>(tablet->_engine, tablet);
+        compaction->set_max_segments_per_rowset(max_segments_per_rowset);
         Status res = compaction->prepare_compact();
         if (!res.ok()) {
             tablet->set_last_full_compaction_failure_time(UnixMillis());

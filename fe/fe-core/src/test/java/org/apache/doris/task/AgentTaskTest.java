@@ -100,6 +100,17 @@ public class AgentTaskTest {
     private AgentTask cancelDeleteTask;
     private AgentTask storageMediaMigrationTask;
 
+    @Test
+    public void testCompactionSegmentLimit() {
+        CompactionTask ordinary = new CompactionTask(backendId1, dbId, tableId, partitionId, indexId1,
+                tabletId1, schemaHash1, "full", null);
+        Assertions.assertFalse(ordinary.toThrift().isSetMaxSegmentsPerRowset());
+
+        CompactionTask limited = new CompactionTask(backendId1, dbId, tableId, partitionId, indexId1,
+                tabletId1, schemaHash1, "full", 3);
+        Assertions.assertEquals(3, limited.toThrift().getMaxSegmentsPerRowset());
+    }
+
     @BeforeEach
     public void setUp() throws AnalysisException {
         MetricRepo.init();

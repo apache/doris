@@ -34,17 +34,19 @@ import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 
+import java.util.Map;
+
 /**
  * Command for triggering compaction on one tablet.
  */
 public class AdminCompactTabletCommand extends Command implements ForwardWithSync {
     private final long tabletId;
-    private final String compactionType;
+    private final Map<String, String> properties;
 
-    public AdminCompactTabletCommand(long tabletId, String compactionType) {
+    public AdminCompactTabletCommand(long tabletId, Map<String, String> properties) {
         super(PlanType.ADMIN_COMPACT_TABLET_COMMAND);
         this.tabletId = tabletId;
-        this.compactionType = compactionType;
+        this.properties = properties;
     }
 
     public long getTabletId() {
@@ -54,8 +56,9 @@ public class AdminCompactTabletCommand extends Command implements ForwardWithSyn
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         validateTablet(ctx);
-        String type = CompactionType.normalize(compactionType);
-        ctx.getEnv().compactTablet(tabletId, type);
+        String type = CompactionType.normalize(properties.get("type"));
+        ctx.getEnv().compactTablet(tabletId, type,
+                CompactionType.maxSegmentsPerRowset(type, properties));
     }
 
     private void validateTablet(ConnectContext ctx) throws UserException {

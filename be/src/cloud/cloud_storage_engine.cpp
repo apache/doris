@@ -979,7 +979,7 @@ Status CloudStorageEngine::_request_tablet_global_compaction_lock(
 }
 
 Status CloudStorageEngine::_submit_base_compaction_task(const CloudTabletSPtr& tablet,
-                                                        int trigger_method) {
+                                                        TriggerMethod trigger_method) {
     using namespace std::chrono;
     {
         std::lock_guard lock(_compaction_mtx);
@@ -1013,7 +1013,7 @@ Status CloudStorageEngine::_submit_base_compaction_task(const CloudTabletSPtr& t
         info.partition_id = tablet->partition_id();
         info.compaction_type = CompactionProfileType::BASE;
         info.status = CompactionTaskStatus::PENDING;
-        info.trigger_method = static_cast<TriggerMethod>(trigger_method);
+        info.trigger_method = trigger_method;
         info.scheduled_time_ms =
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         info.backend_id = BackendOptions::get_backend_id();
@@ -1080,7 +1080,7 @@ Status CloudStorageEngine::_submit_base_compaction_task(const CloudTabletSPtr& t
 }
 
 Status CloudStorageEngine::_submit_cumulative_compaction_task(const CloudTabletSPtr& tablet,
-                                                              int trigger_method,
+                                                              TriggerMethod trigger_method,
                                                               CompactionType compaction_type) {
     DCHECK(compaction_type == CompactionType::CUMULATIVE_COMPACTION ||
            compaction_type == CompactionType::CHANGELOG_COMPACTION);
@@ -1129,7 +1129,7 @@ Status CloudStorageEngine::_submit_cumulative_compaction_task(const CloudTabletS
         info.partition_id = tablet->partition_id();
         info.compaction_type = CompactionProfileType::CUMULATIVE;
         info.status = CompactionTaskStatus::PENDING;
-        info.trigger_method = static_cast<TriggerMethod>(trigger_method);
+        info.trigger_method = trigger_method;
         info.scheduled_time_ms =
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         info.backend_id = BackendOptions::get_backend_id();
@@ -1310,13 +1310,14 @@ Status CloudStorageEngine::_submit_cumulative_compaction_task(const CloudTabletS
 }
 
 Status CloudStorageEngine::_submit_changelog_compaction_task(const CloudTabletSPtr& tablet,
-                                                             int trigger_method) {
+                                                             TriggerMethod trigger_method) {
     return _submit_cumulative_compaction_task(tablet, trigger_method,
                                               CompactionType::CHANGELOG_COMPACTION);
 }
 
 Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& tablet,
-                                                        int trigger_method) {
+                                                        TriggerMethod trigger_method,
+                                                        int32_t max_segments_per_rowset) {
     using namespace std::chrono;
     {
         std::lock_guard lock(_compaction_mtx);
@@ -1328,8 +1329,8 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
                     tablet->tablet_id());
         }
     }
-    //auto compaction = std::make_shared<CloudFullCompaction>(tablet);
     auto compaction = std::make_shared<CloudFullCompaction>(*this, tablet);
+    compaction->set_max_segments_per_rowset(max_segments_per_rowset);
     auto st = compaction->prepare_compact();
     if (!st.ok()) {
         long now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -1349,7 +1350,7 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
         info.partition_id = tablet->partition_id();
         info.compaction_type = CompactionProfileType::FULL;
         info.status = CompactionTaskStatus::PENDING;
-        info.trigger_method = static_cast<TriggerMethod>(trigger_method);
+        info.trigger_method = trigger_method;
         info.scheduled_time_ms =
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         info.backend_id = BackendOptions::get_backend_id();
@@ -1409,7 +1410,8 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
 
 Status CloudStorageEngine::submit_compaction_task(const CloudTabletSPtr& tablet,
                                                   CompactionType compaction_type,
-                                                  int trigger_method) {
+                                                  TriggerMethod trigger_method,
+                                                  int32_t max_segments_per_rowset) {
     DCHECK(compaction_type == CompactionType::CUMULATIVE_COMPACTION ||
            compaction_type == CompactionType::BASE_COMPACTION ||
            compaction_type == CompactionType::CHANGELOG_COMPACTION ||
@@ -1425,7 +1427,8 @@ Status CloudStorageEngine::submit_compaction_task(const CloudTabletSPtr& tablet,
         RETURN_IF_ERROR(_submit_changelog_compaction_task(tablet, trigger_method));
         return Status::OK();
     case CompactionType::FULL_COMPACTION:
-        RETURN_IF_ERROR(_submit_full_compaction_task(tablet, trigger_method));
+        RETURN_IF_ERROR(
+                _submit_full_compaction_task(tablet, trigger_method, max_segments_per_rowset));
         return Status::OK();
     default:
         return Status::InternalError("unknown compaction type!");
