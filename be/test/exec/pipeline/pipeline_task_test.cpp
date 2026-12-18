@@ -934,8 +934,8 @@ TEST(SubTaskQueueTest, RetryBecomesRunnableWithoutAnotherPush) {
     const auto before = std::chrono::steady_clock::now();
     ASSERT_TRUE(queue.push(task).ok());
     const auto deadline = queue._penalty_deadline;
-    EXPECT_GE(deadline, before + std::chrono::milliseconds(5));
-    EXPECT_LE(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+    EXPECT_GE(deadline, before + std::chrono::milliseconds(1));
+    EXPECT_LE(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
 
     int level = -1;
     PipelineTaskSPtr next;

@@ -97,7 +97,7 @@ private:
     static constexpr size_t SUB_QUEUE_LEVEL = 6;
     SubTaskQueue _sub_queues[SUB_QUEUE_LEVEL];
     // Failed acquisitions wait outside the runnable levels until the batch is due.
-    static constexpr std::chrono::milliseconds PENALTY_INTERVAL {5};
+    static constexpr std::chrono::milliseconds PENALTY_INTERVAL {1};
     std::queue<PipelineTaskSPtr> _penalty_queue;
     std::chrono::steady_clock::time_point _penalty_deadline;
     // 1s, 3s, 10s, 60s, 300s
