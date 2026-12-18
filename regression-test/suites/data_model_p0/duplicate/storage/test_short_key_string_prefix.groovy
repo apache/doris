@@ -30,6 +30,26 @@ suite("test_short_key_string_prefix", "p0") {
         ('中文',11,'中文%','abc'),('éclair',12,'é%','abc'),('ÿone',13,'ÿ%','abc'),
         ('abc12345',14,'abc%','abc'),('abc ',15,'abc%','abc'),
         ('abc1',16,'abc%','abc'),('abc1',16,'abc%','abc')"""
+    // These must be visible in the FE plan, before the scan operator sees the predicates.
+    explain {
+        sql "SELECT k FROM short_key_prefix_values WHERE k LIKE 'abc%'"
+        contains ">= 'abc'"
+        contains "< 'abd'"
+        notContains "like 'abc%'"
+    }
+    explain {
+        sql "SELECT k FROM short_key_prefix_values WHERE starts_with(k, 'abc')"
+        contains ">= 'abc'"
+        contains "< 'abd'"
+        notContains "starts_with("
+    }
+    explain {
+        sql "SELECT k FROM short_key_prefix_values WHERE k LIKE 'abc%tail'"
+        contains ">= 'abc'"
+        contains "< 'abd'"
+        contains "like 'abc%tail'"
+    }
+
     for (boolean pushdown : [false, true]) {
         sql "SET enable_function_pushdown = ${pushdown}"
         "order_qt_like_${pushdown}"("SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE 'abc%'")
@@ -307,7 +327,7 @@ suite("test_short_key_string_prefix", "p0") {
     }
 
     // CHAR(64) multi-block seek with a 44-byte prefix crossing block boundaries (full 64-byte
-    // CHAR index width; 36-byte truncated CHAR seeks are covered in SegmentIteratorShortKeyPrefixTest).
+    // CHAR index width).
     sql "DROP TABLE IF EXISTS short_key_prefix_char_blocks"
     sql """CREATE TABLE short_key_prefix_char_blocks(k CHAR(64),id INT)
         DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
@@ -328,9 +348,8 @@ suite("test_short_key_string_prefix", "p0") {
         FROM short_key_prefix_char_blocks WHERE k LIKE concat(repeat('a',40),'1111%')"""
     checkProfileCounters(charCross44Token, ['RowsKeyRangeFiltered'], [])
 
-    // Deferred-dispatch exact-prefix elimination: exact VARCHAR LIKE 'abc%' / starts_with
-    // absorbed into lexical short-key ranges are dropped (unlocking direct-read & LIMIT read-cap),
-    // while non-exact, non-leading, mixed-IN, CHAR, and MoW predicates are re-dispatched/preserved.
+    // FE replaces exact VARCHAR prefixes with comparisons, allowing LIMIT to cap raw reads.
+    // Non-exact, non-leading, CHAR, and MoW predicates keep the original filter.
     sql "SET enable_function_pushdown = true"
     try {
         String eraseLikeToken = "prefix_erase_like_${UUID.randomUUID()}"
@@ -367,16 +386,15 @@ suite("test_short_key_string_prefix", "p0") {
         qt_coexist_like_and_suffix """SELECT COUNT(*) FROM short_key_prefix_pages
             WHERE k LIKE 'abc%' AND k LIKE '%tail'"""
 
-        // Mixed fixed IN ('abc1', 'abd') + exact LIKE 'abc%': not every fixed point satisfies
-        // the prefix, so deferred LIKE must be re-dispatched as LikeColumnPredicate.
+        // Ordinary comparison bounds intersect the fixed IN set before BE constructs scan keys.
+        // Only abc1 survives and there is no residual LIKE.
         String mixedInToken = "prefix_mixed_in_${UUID.randomUUID()}"
         order_qt_mixed_in_pushdown_true """/* ${mixedInToken} */ SELECT id,hex(k)
             FROM short_key_prefix_values WHERE k IN ('abc1','abd') AND k LIKE 'abc%'"""
         def mixedInProfile = checkProfileCounters(mixedInToken, ['RowsKeyRangeFiltered'], [])
-        assertTrue(mixedInProfile.contains('LikeColumnPredicate'))
+        assertFalse(mixedInProfile.contains('LikeColumnPredicate'))
 
-        // Compound key (tenant, k): leading tenant=2 allows k LIKE 'abc%' to be absorbed and
-        // dropped; missing tenant or range tenant>1 re-dispatches k LIKE 'abc%' as LikeColumnPredicate.
+        // The second key can be used with tenant=2. A missing tenant or a range keeps LIKE.
         String compoundExactToken = "prefix_compound_exact_${UUID.randomUUID()}"
         qt_compound_exact_erase """/* ${compoundExactToken} */ SELECT COUNT(*)
             FROM short_key_prefix_compound WHERE tenant=2 AND k LIKE 'abc%'"""
@@ -490,10 +508,15 @@ suite("test_short_key_string_prefix", "p0") {
     }
 
     // Session variable switch: disabling enable_short_key_string_prefix_pruning disables both
-    // short-key prefix pruning and exact predicate elimination (e.g. for legacy ZORDER data).
+    // short-key prefix pruning and exact predicate elimination.
     sql "SET enable_function_pushdown = true"
     sql "SET enable_short_key_string_prefix_pruning = false"
     try {
+        explain {
+            sql "SELECT k FROM short_key_prefix_values WHERE k LIKE 'abc%'"
+            contains "like 'abc%'"
+            notContains ">= 'abc'"
+        }
         String disabledLikeToken = "prefix_disabled_like_${UUID.randomUUID()}"
         qt_disabled_like_count """/* ${disabledLikeToken} */ SELECT COUNT(*)
             FROM short_key_prefix_pages WHERE k LIKE 'abc%'"""

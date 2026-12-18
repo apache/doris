@@ -286,11 +286,6 @@ public:
                _query_options.enable_segment_limit_pushdown;
     }
 
-    bool enable_short_key_string_prefix_pruning() const {
-        return !_query_options.__isset.enable_short_key_string_prefix_pruning ||
-               _query_options.enable_short_key_string_prefix_pruning;
-    }
-
     bool mysql_row_binary_format() const {
         return _query_options.__isset.mysql_row_binary_format &&
                _query_options.mysql_row_binary_format;

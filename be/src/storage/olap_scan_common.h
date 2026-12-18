@@ -289,13 +289,6 @@ public:
     ///                           (can be erased from residual predicates).
     /// @param eos         [out]: true if the range is provably empty (no rows to scan).
     /// @param should_break[out]: true if the range cannot be encoded and we should stop.
-    // Apply the fixed-value Cartesian-product budget check: when extending the current
-    // scan keys by `range`'s fixed set would exceed `max_scan_key_num`, degrade convertible
-    // fixed sets to a scope range (clearing *exact_value) or set *should_break.
-    template <PrimitiveType primitive_type>
-    void apply_fixed_value_budget(ColumnValueRange<primitive_type>& range, int32_t max_scan_key_num,
-                                  bool* exact_value, bool* should_break) const;
-
     template <PrimitiveType primitive_type>
     Status extend_scan_key(ColumnValueRange<primitive_type>& range, int32_t max_scan_key_num,
                            bool* exact_value, bool* eos, bool* should_break);
@@ -875,22 +868,6 @@ void ColumnValueRange<primitive_type>::intersection(ColumnValueRange<primitive_t
 /// @param eos              [out]   Set to true if the range is provably empty.
 /// @param should_break     [out]   Set to true if extending must stop (un-convertible overflow).
 template <PrimitiveType primitive_type>
-void OlapScanKeys::apply_fixed_value_budget(ColumnValueRange<primitive_type>& range,
-                                            int32_t max_scan_key_num, bool* exact_value,
-                                            bool* should_break) const {
-    const size_t scan_keys_size = _begin_scan_keys.empty() ? 1 : _begin_scan_keys.size();
-    if (range.is_fixed_value_range() &&
-        range.get_fixed_value_size() > max_scan_key_num / scan_keys_size) {
-        if (range.is_range_value_convertible()) {
-            range.convert_to_range_value();
-            *exact_value = false;
-        } else {
-            *should_break = true;
-        }
-    }
-}
-
-template <PrimitiveType primitive_type>
 Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
                                      int32_t max_scan_key_num, bool* exact_value, bool* eos,
                                      bool* should_break) {
@@ -916,12 +893,18 @@ Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
     //    - If convertible: degrade fixed values {v1,v2,...} to scope [min(v), max(v)],
     //      set *exact_value = false (keep predicate as residual filter).
     //    - If not convertible (BOOLEAN etc.): stop extending (*should_break = true).
-    const bool was_fixed_value_range = range.is_fixed_value_range();
-    apply_fixed_value_budget(range, max_scan_key_num, exact_value, should_break);
-    if (*should_break) {
-        return Status::OK();
-    }
-    if (!was_fixed_value_range) {
+    auto scan_keys_size = _begin_scan_keys.empty() ? 1 : _begin_scan_keys.size();
+    if (range.is_fixed_value_range()) {
+        if (range.get_fixed_value_size() > max_scan_key_num / scan_keys_size) {
+            if (range.is_range_value_convertible()) {
+                range.convert_to_range_value();
+                *exact_value = false;
+            } else {
+                *should_break = true;
+                return Status::OK();
+            }
+        }
+    } else {
         // 4. Range-splitting optimization: if this is the FIRST key column and it's a scope
         //    range on a splittable integer type, try to split [low, high] into multiple
         //    sub-ranges for parallel / pipelined scanning.

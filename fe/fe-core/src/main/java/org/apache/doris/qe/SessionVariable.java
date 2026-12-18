@@ -2357,9 +2357,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableSegmentLimitPushdown = true;
 
     @VarAttrDef.VarAttr(name = ENABLE_SHORT_KEY_STRING_PREFIX_PRUNING, fuzzy = true, needForward = true,
-            description = "Enable short-key range pruning and exact VARCHAR predicate elimination "
-                    + "for constant LIKE and starts_with prefix predicates. "
-                    + "Set to false for legacy ZORDER tables.")
+            description = "Rewrite constant LIKE and starts_with prefixes on OLAP sort keys into scan ranges.")
     public boolean enableShortKeyStringPrefixPruning = true;
 
     @VarAttrDef.VarAttr(name = ENABLE_LOCAL_EXCHANGE, needForward = true, fuzzy = false, flag = VarAttrDef.INVISIBLE,
@@ -6067,7 +6065,6 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setEnableFunctionPushdown(enableFunctionPushdown);
         tResult.setEnableSegmentLimitPushdown(enableSegmentLimitPushdown);
-        tResult.setEnableShortKeyStringPrefixPruning(enableShortKeyStringPrefixPruning);
         tResult.setCheckOverflowForDecimal(checkOverflowForDecimal);
         tResult.setFragmentTransmissionCompressionCodec(fragmentTransmissionCompressionCodec.trim().toLowerCase());
         tResult.setEnableLocalExchange(enableLocalExchange);
