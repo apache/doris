@@ -90,8 +90,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.YearOfWeek;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsDiff;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsSub;
-import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
@@ -100,7 +98,6 @@ import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.statistics.model.Statistics;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.log4j.LogManager;
@@ -131,6 +128,15 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
             ColumnStatistic columnStatistic = expression.accept(INSTANCE, stats);
             if (columnStatistic == null) {
                 return ColumnStatistic.createUnknownByDataType(expression.getDataType());
+            }
+            // Most expression estimators reuse their input statistics. Their hot keys still
+            // describe the input values, unless the estimator converts them to the output type.
+            if (columnStatistic.getHotValues() != null
+                    && !(expression instanceof SlotReference || expression instanceof Literal
+                            || expression instanceof Alias || expression instanceof NonNullable
+                            || (expression instanceof Cast && expression.child(0).getDataType().isStringLikeType()
+                                    && expression.getDataType().isDateLikeType()))) {
+                return new ColumnStatisticBuilder(columnStatistic).setHotValues(null).build();
             }
             return columnStatistic;
         } catch (Exception e) {
@@ -209,8 +215,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         if (stats != null) {
             return stats;
         }
-        ColumnStatistic childColStats = cast.child().accept(this, context);
-        Preconditions.checkNotNull(childColStats, "childColStats is null");
+        ColumnStatistic childColStats = estimate(cast.child(), context);
         return castMinMax(childColStats, cast.getDataType());
     }
 
@@ -219,46 +224,16 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         if (colStats.minExpr instanceof StringLiteral
                 && colStats.maxExpr instanceof StringLiteral
                 && targetType.isDateLikeType()) {
-            boolean convertSuccess = true;
-            ColumnStatisticBuilder builder = new ColumnStatisticBuilder(colStats);
-            if (colStats.minExpr != null) {
-                try {
-                    String strMin = colStats.minExpr.getStringValue();
-                    DateLiteral dateMinLiteral = new DateLiteral(strMin);
-                    long min = dateMinLiteral.getValue();
-                    builder.setMinValue(min);
-                    builder.setMinExpr(dateMinLiteral.toLegacyLiteral());
-                } catch (AnalysisException e) {
-                    convertSuccess = false;
-                }
-            }
-            if (convertSuccess && colStats.maxExpr != null) {
-                try {
-                    String strMax = colStats.maxExpr.getStringValue();
-                    DateLiteral dateMaxLiteral = new DateLiteral(strMax);
-                    long max = dateMaxLiteral.getValue();
-                    builder.setMaxValue(max);
-                    builder.setMaxExpr(dateMaxLiteral.toLegacyLiteral());
-                } catch (AnalysisException e) {
-                    convertSuccess = false;
-                }
-            }
-            if (convertSuccess && colStats.getHotValues() != null) {
-                try {
-                    Map<Literal, Float> newHotValues = new HashMap<>();
-                    for (Literal oneHot : colStats.hotValues.keySet()) {
-                        DateTimeLiteral oneHotDate = new DateTimeLiteral(oneHot.getStringValue());
-                        newHotValues.put(oneHotDate,
-                                colStats.hotValues.get(oneHot));
-                    }
-                    builder.setHotValues(newHotValues.isEmpty() ? null : newHotValues);
-                } catch (Exception e) {
-                    convertSuccess = false;
-                }
-            }
-
-            if (convertSuccess) {
-                return builder.build();
+            try {
+                Literal min = (Literal) Literal.of(colStats.minExpr.getStringValue()).checkedCastTo(targetType);
+                Literal max = (Literal) Literal.of(colStats.maxExpr.getStringValue()).checkedCastTo(targetType);
+                return new ColumnStatisticBuilder(colStats)
+                        .setMinValue(min.getDouble()).setMinExpr(min.toLegacyLiteral())
+                        .setMaxValue(max.getDouble()).setMaxExpr(max.toLegacyLiteral())
+                        .setHotValues(castDateHotValues(colStats.getHotValues(), targetType))
+                        .build();
+            } catch (AnalysisException e) {
+                // An invalid date bound makes the converted range unknown.
             }
         }
         // cast numeric to numeric
@@ -274,6 +249,24 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                 .setMaxExpr(null).setMaxValue(Double.POSITIVE_INFINITY)
                 .setHotValues(null);
         return builder.build();
+    }
+
+    private Map<Literal, Float> castDateHotValues(Map<Literal, Float> hotValues, DataType targetType) {
+        if (hotValues == null || hotValues.isEmpty()) {
+            return null;
+        }
+        Map<Literal, Float> converted = new HashMap<>();
+        try {
+            for (Map.Entry<Literal, Float> entry : hotValues.entrySet()) {
+                Literal key = (Literal) entry.getKey().checkedCastTo(targetType);
+                // Different spellings of the same date contribute to a single output value.
+                converted.merge(key, entry.getValue(), Float::sum);
+            }
+        } catch (AnalysisException e) {
+            // A partial map cannot reliably distinguish cold values from failed conversions.
+            return null;
+        }
+        return converted;
     }
 
     @Override
@@ -307,7 +300,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visitNonNullable(NonNullable nonNullable, Statistics context) {
-        ColumnStatistic childColStats = nonNullable.child().accept(this, context);
+        ColumnStatistic childColStats = estimate(nonNullable.child(), context);
         ColumnStatisticBuilder builder = new ColumnStatisticBuilder(childColStats);
         return builder.setNumNulls(0).build();
     }
@@ -497,7 +490,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visitAlias(Alias alias, Statistics context) {
-        return alias.child().accept(this, context);
+        return estimate(alias.child(), context);
     }
 
     @Override
