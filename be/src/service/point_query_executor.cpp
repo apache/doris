@@ -205,9 +205,18 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     // Otherwise, e.g. tuple [k, v, delete_sign] with row-store columns [v, z, w], k is
     // read by neither storage path even though the two collections have the same size.
     for (size_t i = 0; i < tuple_desc()->slots().size(); ++i) {
-        int uid = tuple_desc()->slots()[i]->col_unique_id();
+        const auto* slot = tuple_desc()->slots()[i];
+        int uid = slot->col_unique_id();
         if (has_full_row_store() || _include_col_uids.contains(uid)) {
-            _row_store_slot_indices.push_back(i);
+            // A prepared lookup can read the same pre-ALTER row repeatedly. Parse string
+            // defaults once, before sharing this context, using the column scan's CHAR rules.
+            std::unique_ptr<Field> string_default;
+            const auto& value = slot->col_default_value();
+            if (value.has_value() && is_string_type(slot->col_type())) {
+                string_default = std::make_unique<Field>();
+                RETURN_IF_ERROR(_data_type_serdes[i]->from_fe_string(*value, *string_default));
+            }
+            _row_store_slots.push_back({i, std::move(string_default)});
         } else if (!_missing_col_uids.contains(uid)) {
             _unmaterialized_slot_indices.push_back(i);
         }
@@ -220,31 +229,26 @@ Status Reusable::append_row_store(const Slice& row, MutableColumns& columns) con
     const size_t old_size = columns.front()->size();
     const auto filled = DORIS_TRY(JsonbSerializeUtil::append_present_columns(
             _data_type_serdes, row.data, row.size, _col_uid_to_idx, columns, _include_col_uids));
-    if (filled == _row_store_slot_indices.size()) {
+    if (filled == _row_store_slots.size()) {
         return Status::OK();
     }
 
     // A light schema change can leave a UID absent from older rows. A stored NULL
     // already advanced the column and must never be replaced by a schema default.
     const auto& slots = tuple_desc()->slots();
-    for (size_t pos : _row_store_slot_indices) {
+    for (const auto& [pos, string_default] : _row_store_slots) {
         auto& column = *columns[pos];
         if (column.size() != old_size) {
             DCHECK_EQ(column.size(), old_size + 1);
             continue;
         }
-        const auto& value = slots[pos]->col_default_value();
-        if (!value.has_value()) {
-            column.insert_default();
-        } else if (is_string_type(slots[pos]->col_type())) {
-            // As in a column scan, '' and '"abc"' are literal string defaults.
-            // Keep this read policy separate from partial updates during rolling upgrades.
-            Field field;
-            RETURN_IF_ERROR(_data_type_serdes[pos]->from_fe_string(*value, field));
-            column.insert(field);
-        } else {
+        if (string_default) {
+            column.insert(*string_default);
+        } else if (const auto& value = slots[pos]->col_default_value(); value.has_value()) {
             StringRef text(*value);
             RETURN_IF_ERROR(_data_type_serdes[pos]->default_from_string(text, column));
+        } else {
+            column.insert_default();
         }
     }
     return Status::OK();

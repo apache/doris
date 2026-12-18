@@ -333,8 +333,11 @@ TEST(ReusableTest, RowStoreUsesLiteralDefaultsOnlyForMissingUids) {
         }
         tuple.add_slot(slot);
     };
+    // Both rows lack UID 3. Use a value longer than the inline string buffer so the
+    // second append also checks that the first result did not consume the cached string.
+    constexpr char quoted_default[] = R"("persistent string value")";
     add_string(2, "empty_s", "");
-    add_string(3, "quoted_s", R"("abc")");
+    add_string(3, "quoted_s", quoted_default);
     add_string(4, "marker_s", R"(\N)");
     add_string(5, "no_default", nullptr);
     tuple.build(&descriptors);
@@ -354,7 +357,7 @@ TEST(ReusableTest, RowStoreUsesLiteralDefaultsOnlyForMissingUids) {
                         .ok());
     EXPECT_FALSE(columns[0]->is_null_at(0));
     EXPECT_EQ("", columns[0]->get_data_at(0).to_string());
-    EXPECT_EQ(R"("abc")", columns[1]->get_data_at(0).to_string());
+    EXPECT_EQ(quoted_default, columns[1]->get_data_at(0).to_string());
     EXPECT_EQ(R"(\N)", columns[2]->get_data_at(0).to_string());
     EXPECT_TRUE(columns[3]->is_null_at(0));
 
@@ -369,7 +372,7 @@ TEST(ReusableTest, RowStoreUsesLiteralDefaultsOnlyForMissingUids) {
                                           columns)
                         .ok());
     EXPECT_TRUE(columns[0]->is_null_at(1));
-    EXPECT_EQ(R"("abc")", columns[1]->get_data_at(1).to_string());
+    EXPECT_EQ(quoted_default, columns[1]->get_data_at(1).to_string());
 }
 
 // Point queries only run on merge-on-write unique key tables, whose tablet schema always has the

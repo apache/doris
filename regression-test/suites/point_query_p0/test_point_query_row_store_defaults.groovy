@@ -66,10 +66,13 @@ suite("test_point_query_row_store_defaults", "p0") {
     order_qt_before_load(lookup + "1")
     order_qt_single_column "SELECT hex(quoted_s) FROM point_query_row_store_defaults WHERE id = 1"
 
+    // Row 2 stores the defaults at insert time. Row 3 must return 'stored' even though
+    // the default for quoted_s is '"abc"'. Row 4 stores SQL NULLs. Only row 1, written
+    // before ADD COLUMN, needs the reader to supply values for the missing column IDs.
     sql "INSERT INTO point_query_row_store_defaults (id, n) VALUES (2, 7)"
     sql """
         INSERT INTO point_query_row_store_defaults VALUES
-            (3, 7, '', '"abc"', 'null', NULL, 73, '"c"', '"s"', []),
+            (3, 7, '', 'stored', 'null', NULL, 73, '"c"', '"s"', []),
             (4, 7, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
     """
     order_qt_old_row(lookup + "1")
