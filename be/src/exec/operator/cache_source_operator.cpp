@@ -25,6 +25,8 @@
 #include "core/block/block.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/dependency.h"
+#include "runtime/thread_context.h"
+#include "util/defer_op.h"
 
 namespace doris {
 class RuntimeState;
@@ -260,6 +262,16 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
                 local_state.custom_profile()->add_info_string(
                         "InsertCache", std::to_string(local_state._need_insert_cache));
                 if (local_state._need_insert_cache) {
+                    // Cache write-back is optional once the result block is ready. Avoid
+                    // stalling on GC waits or consuming the thread's wait_gc allowance.
+                    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+                    const bool wait_gc = memory.wait_gc();
+                    memory.disable_wait_gc();
+                    Defer restore_wait_gc {[&] {
+                        if (wait_gc) {
+                            memory.enable_wait_gc();
+                        }
+                    }};
                     auto st = local_state._global_cache->insert(
                             local_state._cache_key, local_state._version,
                             local_state._local_cache_blocks, local_state._slot_orders,

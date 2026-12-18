@@ -35,6 +35,7 @@
 #include "exec/operator/cache_source_operator.h"
 #include "exec/operator/repeat_operator.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
@@ -43,6 +44,7 @@
 #include "testutil/mock/mock_slot_ref.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
+#include "util/mem_info.h"
 namespace doris {
 
 class QueryCacheMockChildOperator : public OperatorXBase {
@@ -1254,6 +1256,102 @@ TEST_F(QueryCacheOperatorTest, test_quantile_write_back_oom_preserves_query_outp
 
     EXPECT_TRUE(st.ok()) << st.to_string();
     EXPECT_TRUE(eos);
+    ASSERT_EQ(output.rows(), 1);
+    const auto& out_col =
+            assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+    EXPECT_EQ(4095, out_col.get_element(0).get_value_by_percentile(1.0));
+    EXPECT_FALSE(source_local_state->_need_insert_cache);
+    EXPECT_TRUE(source_local_state->_local_cache_blocks.empty());
+
+    doris::QueryCacheHandle handle;
+    EXPECT_FALSE(query_cache->lookup(cache_key, version, &handle));
+    EXPECT_EQ(baseline, cache_tracker->consumption());
+}
+
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, test_quantile_write_back_process_oom_preserves_wait_gc) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::thread_wait_gc_max_milliseconds = 200;
+}
+
+static Block make_processed_quantile_block(const DataTypePtr& quantile_type, int count) {
+    auto column = ColumnQuantileState::create();
+    auto& q = column->get_data().emplace_back();
+    for (int i = 0; i < count; ++i) {
+        q.add_value(i);
+    }
+    // Use a processed digest so write-back allocates the compact cached copy directly.
+    EXPECT_GT(q.get_serialized_size(), 0);
+    Block input;
+    input.insert({std::move(column), quantile_type, "q"});
+    return input;
+}
+
+static Status run_get_block_under_process_oom(CacheSourceOperatorX* source, RuntimeState* state,
+                                              Block* output, bool* eos, bool* wait_gc_after) {
+    const int64_t saved_mem_limit = MemInfo::mem_limit();
+    const int64_t saved_soft_limit = MemInfo::soft_mem_limit();
+    Status st;
+    std::thread reader([&] {
+        ScopedInitThreadContext init_ctx;
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        memory.enable_wait_gc();
+        Defer restore_limits {[&] {
+            MemInfo::set_mem_limit_for_test(saved_mem_limit);
+            MemInfo::set_soft_mem_limit_for_test(saved_soft_limit);
+        }};
+        // Enough process headroom for small block staging, too small for the cached digest copy.
+        const int64_t tight_limit = GlobalMemoryArbitrator::process_memory_usage() + 4096;
+        MemInfo::set_mem_limit_for_test(tight_limit);
+        MemInfo::set_soft_mem_limit_for_test(tight_limit);
+
+        st = source->get_block(state, output, eos);
+        *wait_gc_after = memory.wait_gc();
+    });
+    reader.join();
+    return st;
+}
+
+TEST_F(QueryCacheOperatorTest, test_quantile_write_back_process_oom_preserves_wait_gc) {
+    sink = std::make_unique<CacheSinkOperatorX>();
+    source = std::make_unique<CacheSourceOperatorX>();
+    auto quantile_type = std::make_shared<DataTypeQuantileState>();
+    auto* row_desc = new MockRowDescriptor {{quantile_type}, &pool};
+    child_op->set_mock_row_desc(std::unique_ptr<MockRowDescriptor>(row_desc));
+    EXPECT_TRUE(source->set_child(child_op));
+
+    TQueryCacheParam cache_param;
+    cache_param.node_id = 0;
+    cache_param.digest = "quantile_process_oom_wait_gc";
+    cache_param.output_slot_mapping[0] = 0;
+    cache_param.tablet_to_range.insert({42, "test"});
+    cache_param.force_refresh_query_cache = false;
+    cache_param.entry_max_bytes = 1024 * 1024;
+    cache_param.entry_max_rows = 1000;
+
+    std::string cache_key;
+    int64_t version = 0;
+    ASSERT_TRUE(QueryCache::build_cache_key(scan_ranges, cache_param, &cache_key, &version).ok());
+
+    source->_cache_param = cache_param;
+    source->_query_cache_runtime = std::make_shared<QueryCacheRuntime>(cache_param, query_cache);
+    source->_row_descriptor = *row_desc;
+    create_local_state();
+    ASSERT_TRUE(source_local_state->_need_insert_cache);
+
+    Block input = make_processed_quantile_block(quantile_type, 4096);
+    ASSERT_TRUE(sink->sink(state.get(), &input, true).ok());
+
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+    Block output;
+    bool eos = false;
+    bool wait_gc_after = false;
+    Status st = run_get_block_under_process_oom(source.get(), state.get(), &output, &eos,
+                                                &wait_gc_after);
+
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(wait_gc_after);
     ASSERT_EQ(output.rows(), 1);
     const auto& out_col =
             assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);

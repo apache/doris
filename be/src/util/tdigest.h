@@ -247,6 +247,9 @@ public:
 
     Index max_processed() const { return _max_processed; }
 
+    // A non-empty processed digest keeps at least one centroid and two cumulative weights.
+    static constexpr size_t min_processed_bytes() { return sizeof(Centroid) + 2 * sizeof(Weight); }
+
     // A snapshot copies the elements of each vector, excluding spare capacity.
     size_t compact_bytes() const {
         return total_size() * sizeof(Centroid) + _cumulative.size() * sizeof(Weight);

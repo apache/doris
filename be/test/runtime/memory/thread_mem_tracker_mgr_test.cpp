@@ -20,6 +20,7 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include "core/allocator.h"
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
@@ -541,6 +542,68 @@ TEST_F(ThreadMemTrackerMgrTest, ReserveMemoryFailed) {
         EXPECT_EQ(wg->wg_refresh_interval_memory_growth(), 0);
         EXPECT_EQ(doris::GlobalMemoryArbitrator::process_reserved_memory(), 0);
     }
+}
+
+TEST_F(ThreadMemTrackerMgrTest, NestedLimiterSwitchMovesConsumerStackWithoutCopying) {
+    auto outer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Outer");
+    auto inner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Inner");
+    auto consumer = std::make_shared<MemTracker>("UT-Consumer");
+    std::unique_ptr<ThreadContext> thread_context = std::make_unique<ThreadContext>();
+    auto rc = ResourceContext::create_shared();
+    rc->memory_context()->set_mem_tracker(outer);
+    thread_context->attach_task(rc);
+
+    auto* mgr = thread_context->thread_mem_tracker_mgr.get();
+    ASSERT_TRUE(mgr->push_consumer_tracker(consumer.get()));
+    const auto* orig_data = mgr->_consumer_tracker_stack.data();
+    ASSERT_NE(orig_data, nullptr);
+
+    mgr->attach_limiter_tracker(inner);
+    EXPECT_TRUE(mgr->_consumer_tracker_stack.empty());
+    ASSERT_FALSE(mgr->_last_attach_snapshots_stack.empty());
+    EXPECT_EQ(mgr->_last_attach_snapshots_stack.back().consumer_tracker_stack.data(), orig_data);
+    mgr->detach_limiter_tracker();
+
+    ASSERT_EQ(mgr->_consumer_tracker_stack.size(), 1);
+    EXPECT_EQ(mgr->_consumer_tracker_stack[0], consumer.get());
+    EXPECT_EQ(mgr->_consumer_tracker_stack.data(), orig_data);
+
+    mgr->pop_consumer_tracker();
+    thread_context->detach_task();
+}
+
+TEST_F(ThreadMemTrackerMgrTest, TaskLimitCheckExcludesActiveReservation) {
+    constexpr int64_t kLimit = 128 * 1024;
+    constexpr int64_t kReserve = 112 * 1024;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD,
+                                                    "UT-TaskLimitReservation", kLimit);
+    auto rc = ResourceContext::create_shared();
+    rc->memory_context()->set_mem_tracker(tracker);
+
+    std::thread worker([&] {
+        SCOPED_ATTACH_TASK(rc);
+        auto* mgr = thread_context()->thread_mem_tracker_mgr.get();
+        ASSERT_TRUE(mgr->try_reserve(kReserve).ok());
+        // Simulate QueryTaskController::disable_reserve_memory() re-enabling check_limit
+        // while this thread still holds an already-reserved token.
+        tracker->set_enable_check_limit(true);
+
+        Allocator<false> alloc;
+        std::string err;
+        // Full coverage: 64 KiB <= 112 KiB reservation, even though consumption + 64 KiB > 128 KiB.
+        EXPECT_FALSE(alloc.memory_tracker_exceed(64 * 1024, &err)) << err;
+        // Partial coverage: 120 KiB needs 8 KiB net new memory, consumption (112 KiB) + 8 KiB <= 128 KiB.
+        err.clear();
+        EXPECT_FALSE(alloc.memory_tracker_exceed(120 * 1024, &err)) << err;
+        // True over-limit: 140 KiB needs 28 KiB net new memory, 112 KiB + 28 KiB > 128 KiB.
+        err.clear();
+        EXPECT_TRUE(alloc.memory_tracker_exceed(140 * 1024, &err));
+
+        mgr->shrink_reserved();
+    });
+    worker.join();
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
 }
 
 } // end namespace doris

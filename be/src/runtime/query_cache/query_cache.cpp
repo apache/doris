@@ -73,6 +73,7 @@ int64_t QueryCacheHandle::get_cache_total_rows() {
 Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
                           const std::vector<int>& slot_orders, int64_t cache_size,
                           int64_t delta_count, int64_t entry_max_bytes) {
+    DorisMetrics::instance()->query_cache_write_back_total->increment(1);
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
     // A disabled BE uses a dummy LRU. Staging blocks for it can fail a query
     // at EOS even though it cannot retain the result.
@@ -115,7 +116,6 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
 
     QueryCacheHandle handle(this, LRUCachePolicy::insert(key, cache_value_ptr.release(), charge,
                                                          cache_size, CachePriority::NORMAL));
-    DorisMetrics::instance()->query_cache_write_back_total->increment(1);
     return Status::OK();
 }
 

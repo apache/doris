@@ -1129,6 +1129,15 @@ TEST_F(PercentileApproxMemoryTrackingTest, NullableCombineAndAggStateFinalizeTra
 
 TEST_F(PercentileApproxMemoryTrackingTest, FinalizeAndArrayOutputLazyCompressFailureCleansUp) {
     SCOPED_INIT_THREAD_CONTEXT();
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    const bool wait_gc = memory.wait_gc();
+    Defer restore_wait_gc {[&] {
+        if (wait_gc) {
+            memory.enable_wait_gc();
+        } else {
+            memory.disable_wait_gc();
+        }
+    }};
     // Flush tracker consumption at 1 KiB granularity so finalize peak measurement and
     // check_limit() observe deserialize() and lazy _process() allocations immediately.
     test::set_config(config::mem_tracker_consume_min_size_bytes, 1024);
