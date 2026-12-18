@@ -1197,6 +1197,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         StatementContext statement = cascadesContext.getStatementContext();
         Function<List<String>, List<String>> previousQualifier = statement.exchangeStoredViewQualifier(
                 table, definition);
+        // CheckPrivileges treats the legacy ExternalView as a boundary for its definition.
+        boolean previousBoundary = statement.exchangeViewPrivilegeBoundary(true);
         // change catalog and db to external catalog and db,
         // so that we can parse and analyze the view sql in external context.
         try {
@@ -1208,6 +1210,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
             statement.exchangeExternalViewQualifier(previousQualifier);
+            statement.exchangeViewPrivilegeBoundary(previousBoundary);
         }
     }
 
@@ -1221,11 +1224,11 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 viewInfo.second)) {
             StatementContext statement = parentContext.getStatementContext();
             Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(null);
-            boolean wasExpandingDorisView = statement.exchangeExpandingDorisView(true);
+            boolean previousBoundary = statement.exchangeViewPrivilegeBoundary(true);
             try {
                 analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext, false);
             } finally {
-                statement.exchangeExpandingDorisView(wasExpandingDorisView);
+                statement.exchangeViewPrivilegeBoundary(previousBoundary);
                 statement.exchangeExternalViewQualifier(previous);
             }
             if (!SessionVarGuardRewriter.checkSessionVariablesMatch(currentSessionVars, viewInfo.second)) {

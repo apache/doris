@@ -42,6 +42,9 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.DescribeCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.proto.InternalService.PFetchTableSchemaResult;
 import org.apache.doris.proto.Types.PScalarType;
 import org.apache.doris.proto.Types.PStructField;
@@ -108,7 +111,7 @@ public class ExternalFileTableValuedFunctionTest {
     }
 
     @Test
-    public void testDorisViewExpansionUsesViewPrivileges() throws Exception {
+    public void testResourceUsageFollowsViewPrivilegeBoundary() throws Exception {
         Map<String, String> properties = Map.of("resource", "view_source");
         Env env = Mockito.mock(Env.class);
         ResourceMgr resourceMgr = Mockito.mock(ResourceMgr.class);
@@ -116,6 +119,7 @@ public class ExternalFileTableValuedFunctionTest {
         AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
         StatementContext statement = new StatementContext(0);
+        statement.enterExternalView("invoker_view");
         Mockito.when(ctx.getStatementContext()).thenReturn(statement);
         Mockito.when(env.getAccessManager()).thenReturn(access);
         Mockito.when(env.getResourceMgr()).thenReturn(resourceMgr);
@@ -126,11 +130,11 @@ public class ExternalFileTableValuedFunctionTest {
                 MockedStatic<ConnectContext> contextMock = Mockito.mockStatic(ConnectContext.class)) {
             envMock.when(Env::getCurrentEnv).thenReturn(env);
             contextMock.when(ConnectContext::get).thenReturn(ctx);
-            boolean previous = statement.exchangeExpandingDorisView(true);
+            boolean previous = statement.exchangeViewPrivilegeBoundary(true);
             try {
                 new ListingTvf(null).parseCommonProperties(properties);
             } finally {
-                statement.exchangeExpandingDorisView(previous);
+                statement.exchangeViewPrivilegeBoundary(previous);
             }
             Mockito.verifyNoInteractions(access);
             Mockito.verify(resource).getCopiedProperties();
@@ -138,6 +142,33 @@ public class ExternalFileTableValuedFunctionTest {
             Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
                     () -> new ListingTvf(null).parseCommonProperties(properties));
             Mockito.verifyNoMoreInteractions(resource);
+        }
+    }
+
+    @Test
+    public void testDescribeResourceAuthorizationIsDeferredUntilExecution() {
+        Env env = Mockito.mock(Env.class);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        ResourceMgr resourceMgr = Mockito.mock(ResourceMgr.class);
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setEnableSqlCache(false);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        Mockito.when(env.getResourceMgr()).thenReturn(resourceMgr);
+
+        try (MockedStatic<Env> envMock = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> contextMock = Mockito.mockStatic(ConnectContext.class)) {
+            envMock.when(Env::getCurrentEnv).thenReturn(env);
+            contextMock.when(ConnectContext::get).thenReturn(ctx);
+            List<Pair<LogicalPlan, StatementContext>> statements = new NereidsParser()
+                    .parseMultiple("SELECT 1; DESC FUNCTION S3(\"resource\" = \"external_source\")");
+            Assertions.assertEquals(2, statements.size());
+            DescribeCommand describe = Assertions.assertInstanceOf(DescribeCommand.class, statements.get(1).first);
+            Mockito.verifyNoInteractions(access, resourceMgr);
+
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> describe.doRun(ctx, null));
+            Mockito.verify(access).checkResourcePriv(ctx, "external_source", PrivPredicate.USAGE);
+            Mockito.verifyNoInteractions(resourceMgr);
         }
     }
 

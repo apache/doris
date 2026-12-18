@@ -111,22 +111,26 @@ public class ShowViewCommand extends ShowCommand {
     }
 
     private List<TableNameInfo> getTableNames(ConnectContext ctx, String sql) {
-        LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(sql);
         StatementContext statementContext = new StatementContext(ctx,
                 new OriginStatement(sql, 0));
         StatementContext previousContext = ctx.getStatementContext();
-        boolean wasExpandingDorisView = statementContext.exchangeExpandingDorisView(true);
+        boolean previousBoundary = statementContext.exchangeViewPrivilegeBoundary(true);
         ctx.setStatementContext(statementContext);
         try {
+            LogicalPlan unboundView = new NereidsParser().parseSingle(sql);
             NereidsPlanner planner = new NereidsPlanner(statementContext);
-            planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
+            planner.planWithLock(unboundView, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
             LogicalPlan logicalPlan = (LogicalPlan) planner.getCascadesContext().getRewritePlan();
 
             return PlanUtils.getLogicalScanFromRootPlan(logicalPlan).stream()
                     .map(plan -> new TableNameInfo(plan.getTable().getFullQualifiers())).collect(Collectors.toList());
         } finally {
-            statementContext.exchangeExpandingDorisView(wasExpandingDorisView);
-            ctx.setStatementContext(previousContext);
+            try {
+                statementContext.closeConnectorStatementScope();
+            } finally {
+                statementContext.exchangeViewPrivilegeBoundary(previousBoundary);
+                ctx.setStatementContext(previousContext);
+            }
         }
     }
 

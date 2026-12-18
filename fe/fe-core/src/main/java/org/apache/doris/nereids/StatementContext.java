@@ -335,7 +335,7 @@ public class StatementContext implements Closeable {
     private final Map<List<String>, TableIf> insertTargetTables = Maps.newHashMap();
     // save view's def and sql mode to avoid them change before lock
     private final Map<List<String>, Pair<String, Map<String, String>>> viewInfos = Maps.newHashMap();
-    private boolean expandingDorisView;
+    private boolean inViewPrivilegeBoundary;
     private volatile Map<ExternalViewLookup, ConnectorViewMetadata> externalViews = new ConcurrentHashMap<>();
     // Per planning attempt, what the table collection decided before the read locks, so that binding expands the same
     // view bodies: each catalog's SUPPORTS_VIEW_METADATA answer, and whether each external relation is a view.
@@ -655,13 +655,14 @@ public class StatementContext implements Closeable {
         }
     }
 
-    public boolean isExpandingDorisView() {
-        return expandingDorisView;
+    /** Whether an enclosing persisted view is the authorization boundary for its definition. */
+    public boolean isInViewPrivilegeBoundary() {
+        return inViewPrivilegeBoundary;
     }
 
-    public boolean exchangeExpandingDorisView(boolean expanding) {
-        boolean previous = expandingDorisView;
-        expandingDorisView = expanding;
+    public boolean exchangeViewPrivilegeBoundary(boolean insideBoundary) {
+        boolean previous = inViewPrivilegeBoundary;
+        inViewPrivilegeBoundary = insideBoundary;
         return previous;
     }
 

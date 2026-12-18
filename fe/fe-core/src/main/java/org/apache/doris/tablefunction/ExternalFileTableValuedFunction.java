@@ -310,9 +310,8 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
             String name = properties.get("resource");
             ConnectContext ctx = ConnectContext.get();
             StatementContext statement = ctx == null ? null : ctx.getStatementContext();
-            // Direct TVFs can access storage during construction. Persisted Doris views instead use
-            // the planner's SELECT check on the view.
-            if (statement == null || !statement.isExpandingDorisView()) {
+            // Use the planner's view-level authorization inside a persisted view privilege boundary.
+            if (statement == null || !statement.isInViewPrivilegeBoundary()) {
                 checkResourceUsage(ctx, name);
             }
             Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(name);

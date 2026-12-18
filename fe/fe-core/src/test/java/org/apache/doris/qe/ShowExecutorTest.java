@@ -46,6 +46,7 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundOneRowRelation;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.DescribeCommand;
@@ -54,6 +55,7 @@ import org.apache.doris.nereids.trees.plans.commands.ShowDatabasesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStorageEnginesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowViewCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.help.HelpModule;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageType;
@@ -65,7 +67,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -366,12 +368,12 @@ public class ShowExecutorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testShowViewScopesStoredViewAnalysis(boolean failAnalysis) throws Exception {
+    @CsvSource({"false, false", "true, false", "false, true"})
+    void testShowViewScopesStoredViewAnalysis(boolean failAnalysis, boolean failCleanup) throws Exception {
         ctx.setEnv(env);
-        StatementContext previous = failAnalysis ? null : new StatementContext();
+        StatementContext previous = failAnalysis ? null : new StatementContext(100);
         ctx.setStatementContext(previous);
-        String viewSql = "SELECT 1";
+        String viewSql = "SELECT 1 AS literal_col";
         View view = Mockito.mock(View.class);
         Mockito.when(view.getInlineViewDef()).thenReturn(viewSql);
         Database database = catalog.getDbNullable("testDb");
@@ -379,6 +381,11 @@ public class ShowExecutorTest {
         CascadesContext cascades = Mockito.mock(CascadesContext.class);
         Mockito.doReturn(new NereidsParser().parseSingle(viewSql)).when(cascades).getRewritePlan();
         IllegalStateException failure = new IllegalStateException("Test analysis failure");
+        AssertionError cleanupFailure = new AssertionError("Test cleanup failure");
+        AutoCloseable connectorResource = Mockito.mock(AutoCloseable.class);
+        if (failCleanup) {
+            Mockito.doThrow(cleanupFailure).when(connectorResource).close();
+        }
 
         try (MockedConstruction<NereidsPlanner> ignored = Mockito.mockConstruction(NereidsPlanner.class,
                 (planner, construction) -> {
@@ -387,7 +394,14 @@ public class ShowExecutorTest {
                     Mockito.when(planner.planWithLock(Mockito.any(), Mockito.any(), Mockito.any()))
                             .thenAnswer(invocation -> {
                                 Assertions.assertSame(statement, ConnectContext.get().getStatementContext());
-                                Assertions.assertTrue(statement.isExpandingDorisView());
+                                Assertions.assertTrue(statement.isInViewPrivilegeBoundary());
+                                LogicalPlan parsed = invocation.getArgument(0);
+                                UnboundOneRowRelation literal = parsed.<UnboundOneRowRelation>collectFirst(
+                                        UnboundOneRowRelation.class::isInstance).orElseThrow();
+                                Assertions.assertTrue(literal.getProjects().get(0).getExprId().asInt()
+                                        < statement.getNextExprId().asInt());
+                                statement.getOrCreateConnectorStatementScope()
+                                        .computeIfAbsent("view-resource", () -> connectorResource);
                                 if (failAnalysis) {
                                     throw failure;
                                 }
@@ -398,10 +412,14 @@ public class ShowExecutorTest {
             if (failAnalysis) {
                 Assertions.assertSame(failure,
                         Assertions.assertThrows(IllegalStateException.class, () -> command.doRun(ctx, null)));
+            } else if (failCleanup) {
+                Assertions.assertSame(cleanupFailure,
+                        Assertions.assertThrows(AssertionError.class, () -> command.doRun(ctx, null)));
             } else {
                 Assertions.assertFalse(command.doRun(ctx, null).next());
             }
             Assertions.assertSame(previous, ctx.getStatementContext());
+            Mockito.verify(connectorResource).close();
         }
     }
 
