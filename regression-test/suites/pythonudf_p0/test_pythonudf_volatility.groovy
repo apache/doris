@@ -126,6 +126,21 @@ def evaluate(x):
     """
     Assert.assertEquals([[2, 3, 4, 5]], result)
 
+    // The outer-side correlated aggregation must honor the declared UDF volatility.
+    test {
+        sql """SELECT t.v FROM (SELECT py_vol_volatile(k) AS v FROM py_vol_tbl) t
+            WHERE EXISTS (SELECT count(*) FROM py_vol_tbl i WHERE i.k = t.v HAVING count(*) = 0)"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
+    order_qt_immutable_correlated_key """
+        SELECT t.v FROM (SELECT py_vol_immutable(k) AS v FROM py_vol_tbl) t
+        WHERE EXISTS (SELECT count(*) FROM py_vol_tbl i WHERE i.k = t.v HAVING count(*) = 0)
+    """
+    order_qt_stable_correlated_key """
+        SELECT t.v FROM (SELECT py_vol_stable(k) AS v FROM py_vol_tbl) t
+        WHERE EXISTS (SELECT count(*) FROM py_vol_tbl i WHERE i.k = t.v HAVING count(*) = 0)
+    """
+
     def showCreateResult = sql """ SHOW CREATE FUNCTION py_vol_immutable(INT); """
     assertTrue(showCreateResult.size() == 1)
     def replaySql = showCreateResult[0][1].toString()

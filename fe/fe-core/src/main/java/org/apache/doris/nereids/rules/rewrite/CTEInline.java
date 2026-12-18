@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
@@ -53,10 +54,12 @@ import java.util.Set;
 public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implements CustomRewriter {
     // all cte used by recursive cte's recursive child should be inline
     private Set<CTEId> mustInlineCTEs;
+    private Set<CTEId> forceMaterializeCTEs;
 
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
         mustInlineCTEs = jobContext.getCascadesContext().getStatementContext().getMustInlineCTEs();
+        forceMaterializeCTEs = jobContext.getCascadesContext().getStatementContext().getForceMaterializeCTEs();
         if (!mustInlineCTEs.isEmpty()) {
             collectRecursiveCteDependencies(plan);
         }
@@ -109,6 +112,9 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
                 return false;
             });
             if (mustInlineCTEs.contains(cteAnchor.getCteId())) {
+                if (forceMaterializeCTEs.contains(cteAnchor.getCteId())) {
+                    throw new AnalysisException("Unsupported dependent correlated aggregate in recursive CTE");
+                }
                 // should inline
                 Plan root = cteAnchor.right().accept(this, (LogicalCTEProducer<?>) cteAnchor.left());
                 // process child
@@ -116,9 +122,10 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
             } else {
                 ConnectContext connectContext = ConnectContext.get();
                 LogicalCTEProducer<?> cteProducer = (LogicalCTEProducer<?>) cteAnchor.left();
-                if (connectContext.getSessionVariable().enableCTEMaterialize
-                        && (consumers.size() > connectContext.getSessionVariable().inlineCTEReferencedThreshold
-                                || containsNondeterministicFunction(cteProducer))) {
+                if (forceMaterializeCTEs.contains(cteAnchor.getCteId())
+                        || (connectContext.getSessionVariable().enableCTEMaterialize
+                            && (consumers.size() > connectContext.getSessionVariable().inlineCTEReferencedThreshold
+                                    || containsNondeterministicFunction(cteProducer)))) {
                     // not inline
                     Plan right = cteAnchor.right().accept(this, null);
                     return cteAnchor.withChildren(cteAnchor.left(), right);

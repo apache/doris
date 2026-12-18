@@ -249,6 +249,7 @@ public class RequestPropertyDeriver extends PlanVisitor<Void, PlanContext> {
         if (hint.distributeType == DistributeType.BROADCAST_RIGHT && JoinUtils.couldBroadcast(hashJoin)) {
             addBroadcastJoinRequestProperty();
             hint.setStatus(Hint.HintStatus.SUCCESS);
+            hint.reportTheRewritesToTheHintWhichWasCopied();
             return null;
         }
         if (hint.distributeType == DistributeType.SHUFFLE_RIGHT && JoinUtils.couldShuffle(hashJoin)) {
@@ -258,6 +259,7 @@ public class RequestPropertyDeriver extends PlanVisitor<Void, PlanContext> {
                 addRequestForShuffleJoin(hashJoin);
             }
             hint.setStatus(Hint.HintStatus.SUCCESS);
+            hint.reportTheRewritesToTheHintWhichWasCopied();
             return null;
         }
         // for shuffle join
