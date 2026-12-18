@@ -22,9 +22,13 @@
 #include <gtest/gtest-test-part.h>
 #include <stdlib.h>
 
+#include <memory>
 #include <string>
 
+#include "common/config.h"
 #include "gtest/gtest_pred_impl.h"
+#include "util/decompressor.h"
+#include "util/defer_op.h"
 #include "util/faststring.h"
 
 namespace doris {
@@ -146,6 +150,61 @@ TEST_F(BlockCompressionTest, multi) {
     test_multi_slices(segment_v2::CompressionTypePB::LZ4F);
     test_multi_slices(segment_v2::CompressionTypePB::LZ4HC);
     test_multi_slices(segment_v2::CompressionTypePB::ZSTD);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest expands each assertion.
+TEST_F(BlockCompressionTest, HadoopBlockDecompressesMultipleChunks) {
+    const auto old_lz4_size = config::lz4_compression_block_size;
+    const auto old_snappy_size = config::snappy_compression_block_size;
+    Defer restore_config {[&] {
+        config::lz4_compression_block_size = old_lz4_size;
+        config::snappy_compression_block_size = old_snappy_size;
+    }};
+    config::lz4_compression_block_size = 1024;
+    config::snappy_compression_block_size = 1024;
+
+    const std::string original = generate_str(4096);
+    for (auto type : {TFileCompressType::LZ4BLOCK, TFileCompressType::SNAPPYBLOCK}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        BlockCompressionCodec* codec = nullptr;
+        ASSERT_TRUE(get_block_compression_codec(type, &codec).ok());
+        faststring compressed;
+        ASSERT_TRUE(codec->compress(original, &compressed).ok());
+
+        std::unique_ptr<Decompressor> decoder;
+        ASSERT_TRUE(Decompressor::create_decompressor(type, &decoder).ok());
+        std::string output(original.size(), '\0');
+        auto* dst = reinterpret_cast<uint8_t*>(output.data());
+        const auto input_size = static_cast<uint32_t>(compressed.size());
+        const auto output_size = static_cast<uint32_t>(output.size());
+        size_t consumed = 0;
+        size_t produced = 0;
+        size_t more_input = 0;
+        size_t more_output = 0;
+        bool stream_end = false;
+
+        // A valid frame that does not fit is retried from its beginning.
+        ASSERT_TRUE(decoder->decompress(compressed.data(), input_size, &consumed, dst,
+                                        output_size - 1, &produced, &stream_end, &more_input,
+                                        &more_output)
+                            .ok());
+        EXPECT_EQ(consumed, 0);
+        EXPECT_EQ(produced, 0);
+        EXPECT_EQ(more_input, 0);
+        EXPECT_EQ(more_output, 1);
+        EXPECT_FALSE(stream_end);
+
+        more_output = 0;
+        ASSERT_TRUE(decoder->decompress(compressed.data(), input_size, &consumed, dst, output_size,
+                                        &produced, &stream_end, &more_input, &more_output)
+                            .ok());
+        EXPECT_EQ(consumed, compressed.size());
+        EXPECT_EQ(produced, original.size());
+        EXPECT_EQ(more_input, 0);
+        EXPECT_EQ(more_output, 0);
+        EXPECT_TRUE(stream_end);
+        EXPECT_EQ(output, original);
+    }
 }
 
 } // namespace doris
