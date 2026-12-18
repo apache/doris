@@ -38,6 +38,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/data_type_serde/olap_string.h"
 #include "core/field.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
 #include "exprs/vexpr.h"
@@ -205,18 +206,9 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     // Otherwise, e.g. tuple [k, v, delete_sign] with row-store columns [v, z, w], k is
     // read by neither storage path even though the two collections have the same size.
     for (size_t i = 0; i < tuple_desc()->slots().size(); ++i) {
-        const auto* slot = tuple_desc()->slots()[i];
-        int uid = slot->col_unique_id();
+        int uid = tuple_desc()->slots()[i]->col_unique_id();
         if (has_full_row_store() || _include_col_uids.contains(uid)) {
-            // A prepared lookup can read the same pre-ALTER row repeatedly. Parse string
-            // defaults once, before sharing this context, using the column scan's CHAR rules.
-            std::unique_ptr<Field> string_default;
-            const auto& value = slot->col_default_value();
-            if (value.has_value() && is_string_type(slot->col_type())) {
-                string_default = std::make_unique<Field>();
-                RETURN_IF_ERROR(_data_type_serdes[i]->from_fe_string(*value, *string_default));
-            }
-            _row_store_slots.push_back({i, std::move(string_default)});
+            _row_store_slot_indices.push_back(i);
         } else if (!_missing_col_uids.contains(uid)) {
             _unmaterialized_slot_indices.push_back(i);
         }
@@ -229,26 +221,31 @@ Status Reusable::append_row_store(const Slice& row, MutableColumns& columns) con
     const size_t old_size = columns.front()->size();
     const auto filled = DORIS_TRY(JsonbSerializeUtil::append_present_columns(
             _data_type_serdes, row.data, row.size, _col_uid_to_idx, columns, _include_col_uids));
-    if (filled == _row_store_slots.size()) {
+    if (filled == _row_store_slot_indices.size()) {
         return Status::OK();
     }
 
     // A light schema change can leave a UID absent from older rows. A stored NULL
     // already advanced the column and must never be replaced by a schema default.
     const auto& slots = tuple_desc()->slots();
-    for (const auto& [pos, string_default] : _row_store_slots) {
+    for (size_t pos : _row_store_slot_indices) {
         auto& column = *columns[pos];
         if (column.size() != old_size) {
             DCHECK_EQ(column.size(), old_size + 1);
             continue;
         }
-        if (string_default) {
-            column.insert(*string_default);
-        } else if (const auto& value = slots[pos]->col_default_value(); value.has_value()) {
+        const auto* slot = slots[pos];
+        const auto& value = slot->col_default_value();
+        if (!value.has_value()) {
+            column.insert_default();
+        } else if (const auto type = slot->col_type(); is_string_type(type)) {
+            // Copy the literal directly from the descriptor into the result. For example,
+            // DEFAULT '"abc"' includes both quotes, even when the column is nullable.
+            const auto text = normalize_olap_string(type, *value);
+            column.insert_data(text.data, text.size);
+        } else {
             StringRef text(*value);
             RETURN_IF_ERROR(_data_type_serdes[pos]->default_from_string(text, column));
-        } else {
-            column.insert_default();
         }
     }
     return Status::OK();

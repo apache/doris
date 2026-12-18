@@ -22,6 +22,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <optional>
+#include <string>
 #include <unordered_set>
 
 #include "cloud/cloud_storage_engine.h"
@@ -324,22 +326,29 @@ TEST(ReusableTest, RowStoreUsesLiteralDefaultsOnlyForMissingUids) {
 
     TDescriptorTableBuilder descriptors;
     TTupleDescriptorBuilder tuple;
-    auto add_string = [&](int uid, const char* name, const char* value) {
-        auto slot =
-                TSlotDescriptorBuilder().string_type(30).column_name(name).nullable(true).build();
+    auto add_string = [&](int uid, const char* name, const std::optional<std::string>& value,
+                          PrimitiveType type = TYPE_VARCHAR) {
+        auto slot = TSlotDescriptorBuilder().type(type).column_name(name).nullable(true).build();
+        slot.slotType.types[0].scalar_type.__set_len(30);
         slot.__set_col_unique_id(uid);
-        if (value != nullptr) {
-            slot.__set_col_default_value(value);
+        if (value.has_value()) {
+            slot.__set_col_default_value(*value);
         }
         tuple.add_slot(slot);
     };
     // Both rows lack UID 3. Use a value longer than the inline string buffer so the
-    // second append also checks that the first result did not consume the cached string.
+    // second append also checks that the first result did not consume the slot's bytes.
     constexpr char quoted_default[] = R"("persistent string value")";
     add_string(2, "empty_s", "");
     add_string(3, "quoted_s", quoted_default);
     add_string(4, "marker_s", R"(\N)");
-    add_string(5, "no_default", nullptr);
+    add_string(5, "no_default", std::nullopt);
+    // Give both slots the same three bytes. A byte after the NUL distinguishes cutting
+    // CHAR at the first NUL from trimming only trailing padding. VARCHAR must keep all
+    // three bytes, so passing the default as a NUL-terminated C string would lose data.
+    const std::string embedded_nul("a\0b", 3);
+    add_string(6, "char_s", embedded_nul, TYPE_CHAR);
+    add_string(7, "varchar_s", embedded_nul);
     tuple.build(&descriptors);
     Reusable reusable;
     ASSERT_TRUE(
@@ -355,11 +364,15 @@ TEST(ReusableTest, RowStoreUsesLiteralDefaultsOnlyForMissingUids) {
                                                 old_row.getOutput()->getSize()),
                                           columns)
                         .ok());
+    // UID 2 has a zero-length literal. Passing nullptr to insert_data would mark it
+    // as SQL NULL, which is only correct for the absent default (UID 5) here.
     EXPECT_FALSE(columns[0]->is_null_at(0));
     EXPECT_EQ("", columns[0]->get_data_at(0).to_string());
     EXPECT_EQ(quoted_default, columns[1]->get_data_at(0).to_string());
     EXPECT_EQ(R"(\N)", columns[2]->get_data_at(0).to_string());
     EXPECT_TRUE(columns[3]->is_null_at(0));
+    EXPECT_EQ("a", columns[4]->get_data_at(0).to_string());
+    EXPECT_EQ(embedded_nul, columns[5]->get_data_at(0).to_string());
 
     // A row written between two schema changes can contain NULL for some of the new columns.
     JsonbWriter newer_row;

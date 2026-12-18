@@ -56,7 +56,6 @@
 
 namespace doris {
 
-class Field;
 class PTabletKeyLookupRequest;
 class PTabletKeyLookupResponse;
 class RuntimeState;
@@ -125,11 +124,7 @@ private:
     int64_t _create_timestamp = 0;
     DataTypeSerDeSPtrs _data_type_serdes;
     std::unordered_map<uint32_t, uint32_t> _col_uid_to_idx;
-    struct RowStoreSlot {
-        size_t index;
-        std::unique_ptr<const Field> string_default;
-    };
-    std::vector<RowStoreSlot> _row_store_slots;
+    std::vector<size_t> _row_store_slot_indices;
     // picked rowstore(column group) column unique id
     int32_t _row_store_column_ids = -1;
     // some column is missing in rowstore(column group), we need to fill them with column store values
