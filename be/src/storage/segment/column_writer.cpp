@@ -653,6 +653,12 @@ Status ScalarColumnWriter::init() {
     PageBuilderOptions opts;
     opts.data_page_size = _opts.data_page_size;
     opts.dict_page_size = _opts.dict_page_size;
+    if (adaptive_dense) {
+        opts.dense_page_row_limit = kMaxDensePageRows;
+        if (_storage_type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+            opts.dense_char_width = cast_set<uint32_t>(get_column()->length());
+        }
+    }
     // V3 segments store the dictionary word page (and the dict-overflow fallback plain page)
     // with the V3 binary plain layout; pre-V3 segments keep V1.
     opts.dict_binary_plain_encoding =

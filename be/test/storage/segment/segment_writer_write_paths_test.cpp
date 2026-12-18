@@ -1196,10 +1196,7 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptInExcludesOtherValues
 }
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapConfigSnapshotConsistentAcrossGroups) {
-    Defer restore([] {
-        auto st = config::set_config("enable_experimental_dense_nullmap", "false");
-        EXPECT_TRUE(st.ok()) << st;
-    });
+    test::expect_config_change(config::enable_experimental_dense_nullmap);
     auto schema = create_schema(DUP_KEYS, false);
     schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
 

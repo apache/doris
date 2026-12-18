@@ -1245,7 +1245,7 @@ Status print_column_data_values(const doris::segment_v2::ColumnMetaPB& column_me
         return status;
     }
 
-    if (FLAGS_scan_segment_pages) {
+    if (FLAGS_scan_segment_pages && !column_reader->is_empty()) {
         RETURN_IF_ERROR(
                 print_column_page_checksums(column_reader, column_meta, file_reader, indent_level));
     }
@@ -1429,9 +1429,14 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         }
         std::cout << indent << "Sub-columns: " << column_meta.children_columns_size() << std::endl;
         for (int i = 0; i < column_meta.children_columns_size(); ++i) {
-            RETURN_IF_ERROR(print_column_meta(column_meta.children_columns(i), file_reader,
-                                              num_segment_rows, row_start, rows_to_read,
-                                              indent_level + 1));
+            // Each physical stream has its own ordinal space. In particular, empty arrays
+            // and maps can have no element rows (and therefore no ordinal index).
+            const auto& child = column_meta.children_columns(i);
+            const uint64_t child_rows = child.has_num_rows() ? child.num_rows() : num_segment_rows;
+            const uint64_t child_start = std::min(row_start, child_rows);
+            const uint64_t child_count = std::min(rows_to_read, child_rows - child_start);
+            RETURN_IF_ERROR(print_column_meta(child, file_reader, child_rows, child_start,
+                                              child_count, indent_level + 1));
         }
         return Status::OK();
     }
