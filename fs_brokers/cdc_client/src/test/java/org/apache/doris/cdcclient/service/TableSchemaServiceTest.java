@@ -673,7 +673,7 @@ class TableSchemaServiceTest {
                                         .scale(historyScale)
                                         .create());
                 assertEquals(metadata.getNativeType(), history.getNativeType());
-                assertEquals(metadata.getArrayDimensions(), history.getArrayDimensions());
+                history.setArrayDimensions(metadata.getArrayDimensions());
                 assertEquals(metadata.getPrecision(), history.getPrecision());
                 assertEquals(metadata.getScale(), history.getScale());
                 assertEquals(mapper.map(metadata, false), mapper.map(history, false));

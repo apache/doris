@@ -20,10 +20,14 @@ package org.apache.doris.cdcclient.source.deserialize;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
 import java.time.ZoneId;
+import java.util.Arrays;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import io.debezium.data.VariableScaleDecimal;
 import io.debezium.time.MicroTime;
 import io.debezium.time.MicroTimestamp;
 import io.debezium.time.NanoTime;
@@ -53,17 +57,15 @@ class DebeziumJsonDeserializerTest {
 
     @Test
     void variableScaleDecimalPreservesFiniteValueAndArrayPosition() throws Exception {
-        org.apache.kafka.connect.data.Schema schema = io.debezium.data.VariableScaleDecimal.schema();
-        java.math.BigDecimal value = new java.math.BigDecimal("123456789012345678901234567890123456789.123456789");
-        org.apache.kafka.connect.data.Struct logical = io.debezium.data.VariableScaleDecimal.fromLogical(
-                schema, new io.debezium.data.SpecialValueDecimal(value));
-        java.lang.reflect.Method method = DebeziumJsonDeserializer.class.getDeclaredMethod(
-                "convertInternal", org.apache.kafka.connect.data.Schema.class, Object.class);
+        Schema schema = VariableScaleDecimal.schema();
+        Schema array = SchemaBuilder.array(schema).build();
+        Method method = DebeziumJsonDeserializer.class.getDeclaredMethod("convertInternal", Schema.class, Object.class);
         method.setAccessible(true);
-        assertEquals(value, method.invoke(new DebeziumJsonDeserializer(), schema, logical));
-        org.apache.kafka.connect.data.Schema array = org.apache.kafka.connect.data.SchemaBuilder.array(schema).build();
-        assertEquals(java.util.Arrays.asList(value, null), method.invoke(new DebeziumJsonDeserializer(),
-                array, java.util.Arrays.asList(logical, null)));
+        for (String text : List.of("123456789012345678901234567890123456789.123456789", "0.0000001", "-0.0000001")) {
+            var logical = VariableScaleDecimal.fromLogical(schema, new BigDecimal(text));
+            assertEquals(text, method.invoke(deserializer, schema, logical));
+            assertEquals(Arrays.asList(text, null), method.invoke(deserializer, array, Arrays.asList(logical, null)));
+        }
     }
 
     @Test

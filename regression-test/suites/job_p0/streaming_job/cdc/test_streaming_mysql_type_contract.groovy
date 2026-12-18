@@ -42,7 +42,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 p38 DECIMAL(38,6), p39 DECIMAL(39,6), u37 DECIMAL(37,6) UNSIGNED,
                 u38 DECIMAL(38,6) UNSIGNED, time_default DATETIME,
                 c85 CHAR(85) CHARACTER SET utf8mb4, c86 CHAR(86) CHARACTER SET utf8mb4,
-                v21844 VARCHAR(21844), v21845 VARCHAR(21845)) DEFAULT CHARSET=latin1"""
+                v21844 VARCHAR(21844), v21845 VARCHAR(21845), flag TINYINT(1)) DEFAULT CHARSET=latin1"""
         // JDBC '_' patterns must not mix columns from this other table into the schema.
         sql "CREATE TABLE test_cdc_db.cdcXtypeXcontractXmysql (alien INT PRIMARY KEY)"
         sql """INSERT INTO test_cdc_db.cdc_type_contract_mysql(id,doc,amount,event_time,unsigned_value) VALUES
@@ -53,14 +53,14 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 u37=9999999999999999999999999999999.999999,
                 u38=99999999999999999999999999999999.999999,
                 time_default='2026-01-02 03:04:05',c85=REPEAT('中',85),c86=REPEAT('文',86),
-                v21844=REPEAT('x',21844),v21845=REPEAT('y',21845) WHERE id=1"""
+                v21844=REPEAT('x',21844),v21845=REPEAT('y',21845),flag=1 WHERE id=1"""
     }
     def waitFor = { Closure predicate ->
         Awaitility.await().atMost(300, SECONDS).pollInterval(2, SECONDS).until(predicate)
     }
     try {
         sql """CREATE JOB mysql_type_contract_job PROPERTIES ("max_interval"="5") ON STREAMING
-                FROM MYSQL ("jdbc_url"="${jdbcUrl}", "user"="root", "password"="123456",
+                FROM MYSQL ("jdbc_url"="${jdbcUrl}/?tinyInt1isBit=true", "user"="root", "password"="123456",
                     "database"="test_cdc_db", "include_tables"=" cdc_type_contract_mysql ", "offset"="initial")
                 TO DATABASE ${currentDb} ("table.create.properties.replication_num"="1")"""
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_mysql")[0][0] == 1 }
@@ -69,7 +69,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 ORDER BY ordinal_position"""
         // Compare decimals as text because the regression framework uses numeric tolerance.
         qt_snapshot_values """SELECT id, json_extract_int(doc,'\$.v'), CAST(amount AS STRING),
-                CAST(event_time AS STRING), unsigned_value
+                CAST(event_time AS STRING), unsigned_value, flag
                 FROM cdc_type_contract_mysql ORDER BY id"""
 
         qt_snapshot_boundaries """SELECT
@@ -95,7 +95,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_mysql_tvf'
                 ORDER BY ordinal_position"""
         qt_tvf_values """SELECT id, json_extract_int(doc,'\$.v'), CAST(amount AS STRING),
-                CAST(event_time AS STRING), unsigned_value
+                CAST(event_time AS STRING), unsigned_value, flag
                 FROM cdc_type_contract_mysql_tvf ORDER BY id"""
         waitFor {
             def offset = (sql """SELECT currentOffset FROM jobs("type"="insert")
@@ -120,14 +120,15 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                     ADD COLUMN added_doc JSON, ADD COLUMN added_amount DECIMAL(20,6),
                     ADD COLUMN added_event_time DATETIME(6), ADD COLUMN added_unsigned_value BIGINT UNSIGNED,
                     ADD COLUMN added_p38 DECIMAL(38,6), ADD COLUMN added_p39 DECIMAL(39,6),
-                    ADD COLUMN added_time_default DATETIME"""
+                    ADD COLUMN added_time_default DATETIME,
+                    ADD COLUMN added_flag TINYINT(1), ADD COLUMN added_tiny_u TINYINT(1) UNSIGNED"""
             sql """INSERT INTO test_cdc_db.cdc_type_contract_mysql
                     (id,doc,amount,event_time,unsigned_value,added_doc,added_amount,added_event_time,added_unsigned_value,
-                     added_p38,added_p39,added_time_default) VALUES
+                     added_p38,added_p39,added_time_default,added_flag,added_tiny_u) VALUES
                     (2,'{"v":2}',-2.500000,'2026-02-03 04:05:06.654321',18446744073709551614,
                      '{"v":2}',-2.500000,'2026-02-03 04:05:06.654321',18446744073709551614,
                      -99999999999999999999999999999999.999999,
-                     -999999999999999999999999999999999.999999,'2026-02-03 04:05:06')"""
+                     -999999999999999999999999999999999.999999,'2026-02-03 04:05:06',0,255)"""
         }
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_mysql WHERE id=2")[0][0] == 1 }
         qt_added_types """SELECT column_name, lower(column_type) FROM information_schema.columns
@@ -136,7 +137,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
         qt_incremental_values """SELECT id, json_extract_int(doc,'\$.v'), CAST(amount AS STRING),
                 CAST(event_time AS STRING), unsigned_value,
                 json_extract_int(added_doc,'\$.v'), CAST(added_amount AS STRING),
-                CAST(added_event_time AS STRING), added_unsigned_value
+                CAST(added_event_time AS STRING), added_unsigned_value, added_flag, added_tiny_u
                 FROM cdc_type_contract_mysql WHERE id IN (1,2) ORDER BY id"""
         qt_incremental_boundaries """SELECT
                 added_p38=CAST('-99999999999999999999999999999999.999999' AS DECIMAL(38,6)),

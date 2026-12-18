@@ -88,6 +88,31 @@ class MySqlSchemaChangeDeserializeTest {
     }
 
     @ParameterizedTest
+    @CsvSource({
+        "false, TINYINT(1), TINYINT",
+        "true, TINYINT(1), BOOLEAN",
+        "true, TINYINT(4), TINYINT",
+        "true, TINYINT(1) UNSIGNED, SMALLINT",
+        "true, TINYINT(1) ZEROFILL, SMALLINT",
+        "true, INT1(1), BOOLEAN"
+    })
+    void addedTinyIntUsesJdbcOption(boolean enabled, String definition, String expected) throws Exception {
+        Table baseline = table("id");
+        Table fresh = baseline.edit().addColumn(Column.editor().name("flag").type("TINYINT")
+                .jdbcType(Types.TINYINT).length(1).create()).create();
+        MySqlDebeziumJsonDeserializer deserializer = new MySqlDebeziumJsonDeserializer();
+        deserializer.init(Map.of(DataSourceConfigKeys.DATABASE, "db1", DataSourceConfigKeys.JDBC_URL,
+                "jdbc:mysql://localhost/db1?tinyInt1isBit=" + enabled));
+        deserializer.setTableSchemas(Collections.singletonMap(TABLE, tableChange(baseline)));
+
+        DeserializeResult result = deserializer.deserialize(CONTEXT,
+                schemaChangeRecord("ALTER TABLE t1 ADD COLUMN flag " + definition, fresh));
+
+        assertNull(result.getUnsupportedReason());
+        assertEquals(expected, result.getSchemaChanges().get(0).getColumn().getDorisType());
+    }
+
+    @ParameterizedTest
     @CsvSource({"DATETIME,0", "TIMESTAMP,0", "DATETIME(0),0", "TIMESTAMP(0),0",
         "DATETIME(6),6", "TIMESTAMP(6),6"})
     void addedTemporalColumnPreservesExplicitOrDefaultPrecision(String definition, int precision) throws Exception {

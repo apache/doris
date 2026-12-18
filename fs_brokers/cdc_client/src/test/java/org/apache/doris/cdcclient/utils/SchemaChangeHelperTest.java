@@ -39,11 +39,10 @@ class SchemaChangeHelperTest {
     @Test
     void jsonArrayAddColumnsKeepSourceTypes() {
         for (String type : new String[] {"_json", "_jsonb"}) {
-            var request =
-                    SchemaChangeHelper.addColumn(
-                            DataSource.POSTGRES,
-                            "target_table",
-                            Column.editor().name("documents").type(type).create());
+            var column = SchemaChangeHelper.sourceColumn(DataSource.POSTGRES,
+                    Column.editor().name("documents").type(type).create());
+            column.setArrayDimensions(1);
+            var request = SchemaChangeHelper.addColumn(CdcTypeMapper.POSTGRES, "target_table", column);
             assertEquals("ARRAY<STRING>", request.getColumn().getDorisType());
             assertEquals(type, request.getColumn().getSourceType());
         }
@@ -52,19 +51,12 @@ class SchemaChangeHelperTest {
     @Test
     void sharedColumnsRoundTripWithoutSql() throws Exception {
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-        var request =
-                SchemaChangeHelper.addColumn(
-                        org.apache.doris.cdcclient.source.factory.DataSource.POSTGRES,
-                        "target.table",
-                        Column.editor()
-                                .name("amount")
-                                .type("numeric")
-                                .length(20)
-                                .scale(6)
-                                .comment("source comment")
-                                .optional(false)
-                                .create());
+        Column column = Column.editor().name("amount").type("numeric").length(20).scale(6)
+                .comment("source comment").optional(false).create();
+        var request = SchemaChangeHelper.addColumn(CdcTypeMapper.POSTGRES, "target.table",
+                SchemaChangeHelper.sourceColumn(DataSource.POSTGRES, column));
         var json = mapper.readTree(mapper.writeValueAsString(request));
+        assertEquals("numeric", json.path("column").path("sourceType").asText());
         assertEquals("DECIMAL(20,6)", json.path("column").path("dorisType").asText());
         assertEquals(true, json.path("column").path("nullable").asBoolean());
         assertEquals("source comment", json.path("column").path("comment").asText());

@@ -250,8 +250,9 @@ class SourceTypeContractITCase {
                 Statement statement = connection.createStatement()) {
             statement.execute("CREATE SCHEMA " + schema);
             statement.execute("SET search_path TO " + schema);
-            statement.execute("CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC)");
-            statement.execute("INSERT INTO t VALUES (1,1.234567890123)");
+            statement.execute("CREATE TABLE t (id INT, k NUMERIC, n NUMERIC, tiny NUMERIC,"
+                    + " PRIMARY KEY (id,k))");
+            statement.execute("INSERT INTO t VALUES (1,1.20,1.234567890123,0.00000010)");
             evidence.set("before", metadata(connection, null, schema, "t"));
             try (MockDorisServer mock = new MockDorisServer();
                     CdcClientWriteHarness harness = pgHarness(jobId, schema, "t", mock)) {
@@ -261,14 +262,26 @@ class SourceTypeContractITCase {
                 harness.enterBinlog(splits);
                 statement.execute(
                         "INSERT INTO t VALUES"
-                                + " (2,123456789012345678901234567890123456789.123456789)");
+                                + " (2,2.30,123456789012345678901234567890123456789.123456789,-0.00000010)");
                 var rows = harness.continueBinlog(1, Duration.ofSeconds(60));
                 evidence.set("incrementalRows", MAPPER.valueToTree(rows));
                 save("pg_numeric", evidence);
-                assertThat(MAPPER.readTree(harness.loadedRecords().get(0)).get("n").asText())
-                        .isEqualTo("1.234567890123");
-                assertThat(MAPPER.readTree(rows.get(0)).get("n").asText())
+                JsonNode snapshot = MAPPER.readTree(harness.loadedRecords().get(0));
+                JsonNode incremental = MAPPER.readTree(rows.get(0));
+                assertThat(snapshot.get("n").textValue()).isEqualTo("1.234567890123");
+                assertThat(incremental.get("n").textValue())
                         .isEqualTo("123456789012345678901234567890123456789.123456789");
+                assertThat(snapshot.get("tiny").textValue()).isEqualTo("0.0000001");
+                assertThat(incremental.get("tiny").textValue()).isEqualTo("-0.0000001");
+                assertThat(snapshot.get("k").textValue()).isEqualTo("1.2");
+                assertThat(incremental.get("k").textValue()).isEqualTo("2.3");
+                statement.execute("UPDATE t SET n = 1.200 WHERE id = 1");
+                statement.execute("DELETE FROM t WHERE id = 1");
+                var changes = harness.continueBinlog(2, Duration.ofSeconds(60));
+                assertThat(changes).hasSize(2);
+                for (String change : changes) {
+                    assertThat(MAPPER.readTree(change).get("k").textValue()).isEqualTo("1.2");
+                }
             }
         } finally {
             save("pg_numeric", evidence);
@@ -886,11 +899,15 @@ class SourceTypeContractITCase {
                     options.put(key, config.getJdbcProperties().getProperty(key));
                 }
                 evidence.put("readerTreatTinyInt1AsBoolean", config.isTreatTinyInt1AsBoolean());
-                statement.execute("INSERT INTO t SELECT id+100,b,tiny FROM t WHERE id<100");
+                statement.execute("ALTER TABLE t ADD COLUMN added_tiny TINYINT(1)");
+                statement.execute("INSERT INTO t SELECT id+100,b,tiny,tiny FROM t WHERE id<100");
                 List<String> incremental = harness.continueBinlog(3, Duration.ofSeconds(45));
                 evidence.set("incrementalRows", MAPPER.valueToTree(incremental));
                 evidence.put("requestedTinyInt1isBit", enabled);
+                evidence.set("ddls", MAPPER.valueToTree(harness.executedDdls()));
                 save(name, evidence);
+                assertThat(harness.executedDdls()).singleElement().asString()
+                        .endsWith("ADD COLUMN `added_tiny` " + (enabled ? "BOOLEAN" : "TINYINT"));
                 configChecks
                         .assertThat(options.path("tinyInt1isBit").asText())
                         .as("effective JDBC tinyInt1isBit")
@@ -944,6 +961,9 @@ class SourceTypeContractITCase {
                         .containsExactlyInAnyOrder("r:b", "r:tiny", "c:b", "c:tiny");
                 Map<Integer, JsonNode> initial = indexRows(snapshot);
                 Map<Integer, JsonNode> subsequent = indexRows(incremental);
+                for (JsonNode row : subsequent.values()) {
+                    assertThat(row.get("added_tiny")).isEqualTo(row.get("tiny"));
+                }
                 for (String column : List.of("b", "tiny")) {
                     for (int id = 1; id <= 3; id++) {
                         assertThat(subsequent.get(id + 100).get(column).getNodeType())

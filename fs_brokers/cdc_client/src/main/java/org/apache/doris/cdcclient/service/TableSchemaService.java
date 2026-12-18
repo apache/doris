@@ -289,6 +289,25 @@ public class TableSchemaService {
         return columns;
     }
 
+    public static void resolvePostgresArrayDimensions(
+            Map<String, String> config, String schema, String table, List<CdcSourceColumn> added)
+            throws SQLException {
+        // pgoutput reports the same type (e.g. _int4) for every declared array dimension.
+        List<CdcSourceColumn> arrays =
+                added.stream()
+                        .filter(column -> StringUtils.startsWith(column.getNativeType(), "_"))
+                        .collect(Collectors.toList());
+        if (arrays.isEmpty()) {
+            return;
+        }
+        try (Connection connection = openConnection(DataSource.POSTGRES, config)) {
+            for (CdcSourceColumn column : arrays) {
+                column.setArrayDimensions(
+                        readPostgresArrayDimensions(connection, schema, table, column.getName()));
+            }
+        }
+    }
+
     private static int readPostgresArrayDimensions(
             Connection connection, String schema, String table, String column) throws SQLException {
         // JDBC exposes element precision/scale, but not the declared array dimensions.

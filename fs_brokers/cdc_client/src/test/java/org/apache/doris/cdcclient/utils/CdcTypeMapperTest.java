@@ -223,13 +223,12 @@ class CdcTypeMapperTest {
     void mysqlAliasesUseCanonicalMapping(String alias, String expected) {
         for (DataSource source : new DataSource[] {DataSource.MYSQL, DataSource.OCEANBASE}) {
             Column column = Column.editor().name("added").type(alias).length(10).create();
+            CdcTypeMapper mapper = CdcTypeMapper.forSource(source);
+            CdcSourceColumn metadata = SchemaChangeHelper.sourceColumn(source, column);
+            assertEquals(expected, mapper.map(metadata, false));
             assertEquals(
                     expected,
-                    CdcTypeMapper.forSource(source)
-                            .map(SchemaChangeHelper.sourceColumn(source, column), false));
-            assertEquals(
-                    expected,
-                    SchemaChangeHelper.addColumn(source, "target_table", column)
+                    SchemaChangeHelper.addColumn(mapper, "target_table", metadata)
                             .getColumn()
                             .getDorisType());
         }
@@ -270,9 +269,10 @@ class CdcTypeMapperTest {
         parser.parse("ALTER TABLE t1 ADD COLUMN added " + definition, tables);
 
         Column column = parser.getAndClearParsedChanges().get(0).getColumn();
+        CdcSourceColumn metadata = SchemaChangeHelper.sourceColumn(DataSource.MYSQL, column);
         assertEquals(
                 expected,
-                SchemaChangeHelper.addColumn(DataSource.MYSQL, "target_table", column)
+                SchemaChangeHelper.addColumn(CdcTypeMapper.MYSQL, "target_table", metadata)
                         .getColumn()
                         .getDorisType());
     }

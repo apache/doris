@@ -37,7 +37,7 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
         sql "DROP TABLE IF EXISTS cdc_test.cdc_type_contract_pg"
         sql """CREATE TABLE cdc_test.cdc_type_contract_pg (id INT PRIMARY KEY, identifier UUID,
                 doc JSONB, amount NUMERIC(20,6) NOT NULL, unbounded NUMERIC NOT NULL, numbers NUMERIC[], event_time TIMESTAMP(6),
-                p38 NUMERIC(38,6), p39 NUMERIC(39,6), time_default TIMESTAMP, json_items JSONB[])"""
+                p38 NUMERIC(38,6), p39 NUMERIC(39,6), time_default TIMESTAMP, json_items JSONB[], small_numeric NUMERIC)"""
         sql """INSERT INTO cdc_test.cdc_type_contract_pg(id,identifier,doc,amount,unbounded,numbers,event_time) VALUES
                 (1,'11111111-2222-3333-4444-555555555555','{"v":1}',1.234567,
                  12345678901234567890.123456789,ARRAY[1.25,NULL,NULL,-2.5]::numeric[],'2026-01-02 03:04:05.123456'),
@@ -47,7 +47,7 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
         sql """UPDATE cdc_test.cdc_type_contract_pg SET
                 p38=99999999999999999999999999999999.999999,
                 p39=999999999999999999999999999999999.999999,
-                time_default='2026-01-02 03:04:05.123456',
+                time_default='2026-01-02 03:04:05.123456', small_numeric=0.0000001,
                 json_items=ARRAY['{"v":1}'::jsonb,'null'::jsonb,NULL] WHERE id=1"""
         sql "UPDATE cdc_test.cdc_type_contract_pg SET json_items=ARRAY[]::jsonb[] WHERE id=2"
         sql "UPDATE cdc_test.cdc_type_contract_pg SET json_items=ARRAY[NULL]::jsonb[] WHERE id=4"
@@ -73,7 +73,8 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
                   AND column_name IN ('amount','unbounded') ORDER BY column_name"""
         qt_snapshot_boundaries """SELECT
                 p38=CAST('99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
-                p39='999999999999999999999999999999999.999999',CAST(time_default AS STRING)
+                p39='999999999999999999999999999999999.999999',CAST(time_default AS STRING),
+                small_numeric='0.0000001'
                 FROM cdc_type_contract_pg WHERE id=1"""
         qt_snapshot_array_boundaries """SELECT id,size(json_items),
                 json_items[1] IS NULL,json_items[2]='null',
@@ -117,10 +118,10 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
             sql """INSERT INTO cdc_test.cdc_type_contract_pg
                     (id,identifier,doc,amount,unbounded,numbers,event_time,
                      added_identifier,added_doc,added_amount,added_unbounded,added_numbers,added_event_time,
-                     p38,p39,time_default,json_items,added_p38,added_p39,added_time_default)
+                     p38,p39,time_default,json_items,added_p38,added_p39,added_time_default,small_numeric)
                     SELECT id+4,identifier,doc,amount,unbounded,numbers,event_time,
                            identifier,doc,amount,unbounded,numbers,event_time,
-                           -p38,-p39,time_default,json_items,-p38,-p39,time_default
+                           -p38,-p39,time_default,json_items,-p38,-p39,time_default,-0.00000010
                     FROM cdc_test.cdc_type_contract_pg WHERE id<=4"""
         }
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_pg WHERE id BETWEEN 5 AND 8")[0][0] == 4 }
@@ -133,7 +134,8 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
                 CAST(added_event_time AS STRING) FROM cdc_type_contract_pg WHERE id BETWEEN 5 AND 8 ORDER BY id"""
         qt_incremental_boundaries """SELECT
                 added_p38=CAST('-99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
-                added_p39='-999999999999999999999999999999999.999999',CAST(added_time_default AS STRING)
+                added_p39='-999999999999999999999999999999999.999999',CAST(added_time_default AS STRING),
+                small_numeric='-0.0000001'
                 FROM cdc_type_contract_pg WHERE id=5"""
         qt_incremental_array_boundaries """SELECT id,size(json_items),
                 json_items[1] IS NULL,json_items[2]='null',
@@ -147,6 +149,21 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
         qt_after_special_values """SELECT id,`unbounded`,numbers[1],numbers[2] IS NULL,
                 added_unbounded,added_numbers[1],added_numbers[2] IS NULL
                 FROM cdc_type_contract_pg WHERE id=9"""
+
+        // Trigger a Relation without relying on a multidimensional value reaching the decoder.
+        connect("postgres", "123456", jdbcUrl) {
+            sql "ALTER TABLE cdc_test.cdc_type_contract_pg ADD COLUMN added_matrix INT[][]"
+            sql "INSERT INTO cdc_test.cdc_type_contract_pg(id, amount, unbounded) VALUES (12, 12, 12)"
+        }
+        waitFor {
+            def state = (sql """SELECT Status, ErrorMsg FROM jobs("type"="insert")
+                    WHERE Name='pg_type_contract_job'""")[0]
+            state[0] == "PAUSED" && state[1].contains("[SCHEMA_CHANGE_UNSUPPORTED]")
+                    && state[1].contains("added_matrix")
+        }
+        qt_no_matrix """SELECT COUNT(*) FROM information_schema.columns
+                WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_pg'
+                    AND column_name='added_matrix'"""
     } finally {
         sql "DROP JOB IF EXISTS WHERE jobname='pg_type_contract_tvf_job'"
         sql "DROP JOB IF EXISTS WHERE jobname='pg_type_contract_job'"

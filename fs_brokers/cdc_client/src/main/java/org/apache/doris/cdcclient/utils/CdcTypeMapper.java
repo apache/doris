@@ -26,8 +26,8 @@ public interface CdcTypeMapper {
     int MAX_CHAR_LENGTH = 255;
     int MAX_VARCHAR_LENGTH = 65533;
 
-    CdcTypeMapper MYSQL = new MySqlTypeMapper(false);
-    CdcTypeMapper OCEANBASE = new MySqlTypeMapper(true);
+    CdcTypeMapper MYSQL = new MySqlTypeMapper(DataSource.MYSQL, false);
+    CdcTypeMapper OCEANBASE = new MySqlTypeMapper(DataSource.OCEANBASE, false);
     CdcTypeMapper POSTGRES = new PostgresTypeMapper();
 
     static CdcTypeMapper forSource(DataSource source) {

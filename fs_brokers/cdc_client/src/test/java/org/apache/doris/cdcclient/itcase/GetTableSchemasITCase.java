@@ -19,6 +19,7 @@ package org.apache.doris.cdcclient.itcase;
 
 import org.apache.doris.cdcclient.common.Env;
 import org.apache.doris.cdcclient.service.TableSchemaService;
+import org.apache.doris.cdcclient.source.schema.CdcSourceColumn;
 import org.apache.doris.job.cdc.CdcTableSchema;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.GetTableSchemasRequest;
@@ -34,6 +35,7 @@ import org.testcontainers.utility.DockerImageName;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
@@ -133,6 +135,23 @@ class GetTableSchemasITCase {
                         .map(CdcTableSchema::getTableName).sorted().collect(Collectors.toList()));
                 assertNull(Env.getCurrentEnv().getReaderIfPresent(request.getJobId()));
             }
+        }
+    }
+
+    @Test
+    void postgresArrayLookupRejectsDroppedColumn() throws Exception {
+        String schema = "array_change_" + IDS.incrementAndGet();
+        var config = postgresRequest(schema, "t").getConfig();
+        var column = CdcSourceColumn.builder().name("items").nativeType("_int4").build();
+        try (Connection connection = postgresConnection(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA " + schema);
+            statement.execute("CREATE TABLE " + schema + ".t (id INT PRIMARY KEY, items INT[])");
+            statement.execute("ALTER TABLE " + schema + ".t DROP COLUMN items");
+            SQLException error = assertThrows(SQLException.class,
+                    () -> TableSchemaService.resolvePostgresArrayDimensions(config, schema, "t", List.of(column)));
+            assertEquals("Source column disappeared while reading array dimensions: " + schema + ".t.items",
+                    error.getMessage());
+            assertNull(column.getArrayDimensions());
         }
     }
 

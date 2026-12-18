@@ -33,6 +33,8 @@ import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.util.StreamingJobUtils;
+import org.apache.doris.nereids.trees.expressions.Properties;
+import org.apache.doris.nereids.trees.expressions.functions.table.CdcStream;
 import org.apache.doris.qe.ConnectContext;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -75,6 +77,21 @@ public class CdcStreamTableValuedFunctionTest {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> new CdcStreamTableValuedFunction(properties));
         Assertions.assertEquals("table is required", error.getDetailMessage());
+    }
+
+    @Test
+    public void testCdcStreamErrorOmitsCredentials() {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.PASSWORD, "db_secret");
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://host/db?socketFactory=url_secret");
+        CdcStream stream = new CdcStream(new Properties(properties));
+        Throwable error = Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                stream::getCatalogFunction);
+        Assertions.assertTrue(error.getMessage().contains("socketFactory"));
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            Assertions.assertFalse(cause.getMessage().contains("jdbc:"));
+            Assertions.assertFalse(cause.getMessage().contains("secret"));
+        }
     }
 
     @Test
@@ -205,6 +222,23 @@ public class CdcStreamTableValuedFunctionTest {
         Assertions.assertTrue(exception.getMessage().contains("server_id range size 2"));
 
         properties.put(DataSourceConfigKeys.SNAPSHOT_PARALLELISM, "2");
+        CdcStreamTableValuedFunction.validateProperties(properties);
+    }
+
+    @Test
+    public void testPostgresRequiresDatabaseEvenWhenPresentInJdbcUrl() throws Exception {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.TYPE, "postgres");
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://localhost:5432/test_db");
+        properties.put(DataSourceConfigKeys.SCHEMA, "public");
+        properties.remove(DataSourceConfigKeys.DATABASE);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> CdcStreamTableValuedFunction.validateProperties(properties));
+        Assertions.assertEquals("database is required for PostgreSQL", error.getDetailMessage());
+        properties.put(DataSourceConfigKeys.DATABASE, "");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> CdcStreamTableValuedFunction.validateProperties(properties));
+        properties.put(DataSourceConfigKeys.DATABASE, "other_db");
         CdcStreamTableValuedFunction.validateProperties(properties);
     }
 

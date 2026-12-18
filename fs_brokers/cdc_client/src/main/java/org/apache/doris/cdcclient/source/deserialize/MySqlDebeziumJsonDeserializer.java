@@ -21,7 +21,9 @@ import org.apache.doris.cdcclient.common.Constants;
 import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.cdcclient.source.parse.mysql.CustomMySqlAntlrDdlParser;
 import org.apache.doris.cdcclient.source.parse.mysql.MySqlSchemaChange;
+import org.apache.doris.cdcclient.source.schema.CdcSourceColumn;
 import org.apache.doris.cdcclient.utils.CdcTypeMapper.UnsupportedTypeException;
+import org.apache.doris.cdcclient.utils.MySqlTypeMapper;
 import org.apache.doris.cdcclient.utils.SchemaChangeHelper;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.AlterTableRequest;
@@ -39,6 +41,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
+import com.mysql.cj.conf.ConnectionUrl;
+import com.mysql.cj.conf.PropertyKey;
 import io.debezium.document.Array;
 import io.debezium.relational.Column;
 import io.debezium.relational.TableId;
@@ -60,12 +64,20 @@ public class MySqlDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
     private static final FlinkJsonTableChangeSerializer TABLE_CHANGE_SERIALIZER =
             new FlinkJsonTableChangeSerializer();
 
-    private String targetDb;
+    private MySqlTypeMapper typeMapper;
 
     @Override
     public void init(Map<String, String> props) {
         super.init(props);
-        this.targetDb = props.get(DataSourceConfigKeys.DATABASE);
+        // DDL preserves TINYINT(1), while Connector/J can report it as BIT during discovery.
+        String url = props.get(DataSourceConfigKeys.JDBC_URL);
+        boolean tinyInt1isBit =
+                url != null
+                        && Boolean.parseBoolean(
+                                ConnectionUrl.getConnectionUrlInstance(url, null)
+                                        .getOriginalProperties()
+                                        .get(PropertyKey.tinyInt1isBit.getKeyName()));
+        typeMapper = new MySqlTypeMapper(DataSource.MYSQL, tinyInt1isBit);
     }
 
     @Override
@@ -240,9 +252,10 @@ public class MySqlDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
                     continue;
                 }
                 try {
+                    CdcSourceColumn column =
+                            SchemaChangeHelper.sourceColumn(DataSource.MYSQL, change.getColumn());
                     schemaChanges.add(
-                            SchemaChangeHelper.addColumn(
-                                    DataSource.MYSQL, targetTable, change.getColumn()));
+                            SchemaChangeHelper.addColumn(typeMapper, targetTable, column));
                 } catch (UnsupportedTypeException e) {
                     return unsupportedSchemaChange(db, record, ddl, e.getMessage(), freshSchemas);
                 }

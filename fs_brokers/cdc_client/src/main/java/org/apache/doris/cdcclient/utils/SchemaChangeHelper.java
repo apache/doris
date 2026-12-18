@@ -22,40 +22,33 @@ import org.apache.doris.cdcclient.source.schema.CdcSourceColumn;
 import org.apache.doris.job.cdc.CdcColumn;
 import org.apache.doris.job.cdc.request.AlterTableRequest;
 
-import org.apache.commons.lang3.StringUtils;
-
 import io.debezium.relational.Column;
 
 public final class SchemaChangeHelper {
     private SchemaChangeHelper() {}
 
-    public static AlterTableRequest addColumn(DataSource source, String table, Column column) {
-        CdcSourceColumn metadata = sourceColumn(source, column);
-        String type = CdcTypeMapper.forSource(source).map(metadata, false);
+    public static AlterTableRequest addColumn(
+            CdcTypeMapper mapper, String table, CdcSourceColumn column) {
+        String type = mapper.map(column, false);
         // Existing target rows are not backfilled with source defaults, so ADD stays nullable.
         return AlterTableRequest.addColumn(
                 table,
-                new CdcColumn(column.name(), column.typeName(), type, true, column.comment()));
+                new CdcColumn(
+                        column.getName(), column.getNativeType(), type, true, column.getComment()));
     }
 
     public static CdcSourceColumn sourceColumn(DataSource source, Column column) {
         String type = column.typeName();
-        Integer arrayDimensions = null;
         Integer scale = column.scale().orElse(null);
-        if (source == DataSource.POSTGRES) {
-            if (StringUtils.startsWith(type, "_")) {
-                arrayDimensions =
-                        Math.max(1, StringUtils.countMatches(column.typeExpression(), '['));
-            }
-            if (scale != null
-                    && ("numeric".equalsIgnoreCase(type) || "_numeric".equalsIgnoreCase(type))) {
-                scale = PostgresNumericUtils.normalizeScale(scale);
-            }
+        if (source == DataSource.POSTGRES
+                && scale != null
+                && ("numeric".equalsIgnoreCase(type) || "_numeric".equalsIgnoreCase(type))) {
+            scale = PostgresNumericUtils.normalizeScale(scale);
         }
         return CdcSourceColumn.builder()
                 .name(column.name())
+                .comment(column.comment())
                 .nativeType(type)
-                .arrayDimensions(arrayDimensions)
                 .length(column.length() < 0 ? null : column.length())
                 .precision(column.length() < 0 ? null : column.length())
                 .scale(scale)

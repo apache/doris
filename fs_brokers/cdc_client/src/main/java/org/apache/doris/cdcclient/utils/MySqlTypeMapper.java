@@ -18,8 +18,10 @@
 package org.apache.doris.cdcclient.utils;
 
 import org.apache.doris.cdcclient.common.DorisType;
+import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.cdcclient.source.schema.CdcSourceColumn;
 
+import java.io.Serializable;
 import java.util.Locale;
 
 import static org.apache.doris.cdcclient.utils.CdcTypeMapper.charToDorisType;
@@ -28,11 +30,15 @@ import static org.apache.doris.cdcclient.utils.CdcTypeMapper.unsupported;
 import static org.apache.doris.cdcclient.utils.CdcTypeMapper.value;
 import static org.apache.doris.cdcclient.utils.CdcTypeMapper.varcharToDorisType;
 
-public final class MySqlTypeMapper implements CdcTypeMapper {
-    private final boolean oceanBase;
+public final class MySqlTypeMapper implements CdcTypeMapper, Serializable {
+    private static final long serialVersionUID = 1L;
 
-    MySqlTypeMapper(boolean oceanBase) {
-        this.oceanBase = oceanBase;
+    private final boolean oceanBase;
+    private final boolean tinyInt1isBit;
+
+    public MySqlTypeMapper(DataSource source, boolean tinyInt1isBit) {
+        this.oceanBase = source == DataSource.OCEANBASE;
+        this.tinyInt1isBit = tinyInt1isBit;
     }
 
     @Override
@@ -57,7 +63,10 @@ public final class MySqlTypeMapper implements CdcTypeMapper {
                 return DorisType.BOOLEAN;
             case "TINYINT":
             case "INT1":
-                return unsigned ? DorisType.SMALLINT : DorisType.TINYINT;
+                if (unsigned) {
+                    return DorisType.SMALLINT;
+                }
+                return tinyInt1isBit && length == 1 ? DorisType.BOOLEAN : DorisType.TINYINT;
             case "SMALLINT":
             case "INT2":
             case "YEAR":

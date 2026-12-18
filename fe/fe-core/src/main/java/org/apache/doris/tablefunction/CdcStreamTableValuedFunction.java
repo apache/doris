@@ -183,6 +183,9 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
                 }
                 break;
             case POSTGRES:
+                if (StringUtils.isEmpty(properties.get(DataSourceConfigKeys.DATABASE))) {
+                    throw new AnalysisException("database is required for PostgreSQL");
+                }
                 if (StringUtils.isEmpty(properties.get(DataSourceConfigKeys.SCHEMA))) {
                     throw new AnalysisException("schema is required for PostgreSQL");
                 }

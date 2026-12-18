@@ -30,6 +30,19 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
         // --- Validation error tests (no JDBC connection needed) ---
 
         test {
+            sql """select * from cdc_stream(
+                "type" = "mysql", "database" = "db", "table" = "t", "offset" = "initial",
+                "jdbc_url" = "jdbc:mysql://localhost/db?socketFactory=url_secret",
+                "user" = "user", "password" = "db_secret")"""
+            check { result, exception, startTime, endTime ->
+                assertTrue(exception.message.contains("JDBC URL property is not allowed for streaming sources: socketFactory"))
+                assertFalse(exception.message.contains("jdbc:mysql:"))
+                assertFalse(exception.message.contains("db_secret"))
+                assertFalse(exception.message.contains("url_secret"))
+            }
+        }
+
+        test {
             sql """select * from cdc_stream("type" = "mysql")"""
             exception "jdbc_url is required"
         }

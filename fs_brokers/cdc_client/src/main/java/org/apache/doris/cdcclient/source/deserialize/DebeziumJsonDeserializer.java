@@ -410,7 +410,7 @@ public class DebeziumJsonDeserializer
         } else {
             if (VariableScaleDecimal.LOGICAL_NAME.equals(schema.name())) {
                 SpecialValueDecimal decimal = VariableScaleDecimal.toLogical((Struct) dbzObj);
-                bigDecimal = decimal.getDecimalValue().orElse(null);
+                return decimal.getDecimalValue().map(BigDecimal::toPlainString).orElse(null);
             } else {
                 // fallback to string
                 bigDecimal = new BigDecimal(dbzObj.toString());
