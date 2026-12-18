@@ -439,6 +439,14 @@ public class LogicalOlapScan extends LogicalCatalogRelation
         return hasPartitionPredicate;
     }
 
+    @Override
+    public void computeProvenConjuncts(DataTrait.Builder builder) {
+        if (getPartitionPrunablePredicates().isPresent() && isBaseTableScan()) {
+            builder.setProvenConjuncts(getPartitionPrunablePredicates().get().getPrunableConjunctsForScan(this));
+        }
+    }
+
+    @Override
     public Optional<PartitionPrunablePredicate> getPartitionPrunablePredicates() {
         return partitionPrunablePredicates;
     }
@@ -453,7 +461,9 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             Optional<PartitionPrunablePredicate> partitionPrunablePredicates) {
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapScan(relationId, (Table) table, qualifier,
-                groupExpression, Optional.of(getLogicalProperties()),
+                groupExpression,
+                isBaseTableScan()
+                        ? Optional.empty() : Optional.of(getLogicalProperties()),
                 selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
                 selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
                 hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
@@ -557,7 +567,9 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             boolean hasPartitionPredicate) {
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapScan(relationId, (Table) table, qualifier,
-                Optional.empty(), Optional.of(getLogicalProperties()),
+                Optional.empty(),
+                partitionPrunablePredicates.isPresent() && isBaseTableScan()
+                        ? Optional.empty() : Optional.of(getLogicalProperties()),
                 selectedPartitionIds, true, hasPartitionPredicate, selectedTabletIds,
                 selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
                 hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,

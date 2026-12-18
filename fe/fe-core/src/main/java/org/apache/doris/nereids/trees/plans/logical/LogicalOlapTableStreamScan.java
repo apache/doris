@@ -326,7 +326,9 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
                                                                boolean hasPartitionPredicate) {
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
-                        groupExpression, Optional.of(getLogicalProperties()),
+                        groupExpression,
+                        partitionPrunablePredicates.isPresent() && isBaseTableScan()
+                                ? Optional.empty() : Optional.of(getLogicalProperties()),
                         selectedPartitionIds, true, hasPartitionPredicate, selectedTabletIds,
                         selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
                         hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
@@ -359,7 +361,9 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
             Optional<PartitionPrunablePredicate> partitionPrunablePredicates) {
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
-                        groupExpression, Optional.of(getLogicalProperties()),
+                        groupExpression,
+                        isBaseTableScan()
+                                ? Optional.empty() : Optional.of(getLogicalProperties()),
                         selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
                         selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
                         hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,

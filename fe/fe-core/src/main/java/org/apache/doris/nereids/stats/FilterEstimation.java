@@ -63,11 +63,13 @@ import org.apache.commons.math3.util.Precision;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Calculate selectivity of expression that produces boolean value.
@@ -94,6 +96,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
      * This method will update the stats according to the selectivity.
      */
     public Statistics estimate(Expression expression, Statistics inputStats) {
+        return estimate(expression, inputStats, false);
+    }
+
+    Statistics estimate(Expression expression, Statistics inputStats, boolean partitionPredicateRemoved) {
         Statistics outputStats = expression.accept(this, new EstimationContext(inputStats));
         if (outputStats.getRowCount() == 0 && inputStats.getDeltaRowCount() > 0) {
             StatisticsBuilder deltaStats = new StatisticsBuilder();
@@ -116,7 +122,11 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                             }
                         }
                     }
-
+                }
+            } else if (partitionPredicateRemoved && expression instanceof ComparisonPredicate) {
+                // The single remaining comparison already rejected every row using the old bounds.
+                for (Slot slot : expression.getInputSlots()) {
+                    builder.putColumnStatistics(slot, ColumnStatistic.UNKNOWN);
                 }
             }
             outputStats = builder.build();
@@ -757,8 +767,8 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         }
     }
 
-    private Map<Literal, Float> computeHotValuesForInPredicates(ColumnStatistic colStats,
-                                                                List<Literal> options) {
+    private static Map<Literal, Float> computeHotValuesForInPredicates(ColumnStatistic colStats,
+            List<Literal> options) {
         if (colStats.getHotValues() != null) {
             Map<Literal, Float> hotValues = colStats.getHotValues();
             Map<Literal, Float> matchedHotValues = new HashMap<>();
@@ -781,9 +791,40 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         return null;
     }
 
-    private ColumnStatistic updateInPredicateColumnStatistics(InPredicate inPredicate, EstimationContext context,
-            ColumnStatistic compareExprStats) {
-        List<Expression> options = inPredicate.getOptions();
+    /** Restrict the key domain without applying a second selectivity to the selected rows. */
+    static void applyProvenInPredicate(InPredicate predicate, Statistics statistics) {
+        Expression key = predicate.getCompareExpr();
+        if (!(key instanceof SlotReference) || !predicate.optionsAreLiterals()) {
+            return;
+        }
+        ColumnStatistic current = statistics.findColumnStatistics(key);
+        if (current == null || current.isUnKnown) {
+            return;
+        }
+        List<Expression> options = predicate.getOptions().stream()
+                .filter(option -> !option.isNullLiteral()).distinct().collect(Collectors.toList());
+        if (options.isEmpty()) {
+            return;
+        }
+        // Table-wide frequencies do not describe the distribution inside the selected partitions.
+        ColumnStatistic source = new ColumnStatisticBuilder(current).setHotValues(null).build();
+        ColumnStatistic refined = updateInPredicateColumnStatistics(options, statistics, source);
+        double ndv = Math.min(current.ndv, refined.ndv);
+        ColumnStatisticBuilder result = new ColumnStatisticBuilder(refined);
+        if (ndv == 0 && statistics.getRowCount() > 0) {
+            // Stale bounds may exclude every option, even though the partition contains matching rows.
+            Comparator<Expression> order = Comparator.comparingDouble(option -> ((Literal) option).getDouble());
+            Literal min = (Literal) options.stream().min(order).get();
+            Literal max = (Literal) options.stream().max(order).get();
+            result.setMinValue(min.getDouble()).setMinExpr(min.toLegacyLiteral())
+                    .setMaxValue(max.getDouble()).setMaxExpr(max.toLegacyLiteral());
+            ndv = Math.min(Math.max(1, current.ndv), options.size());
+        }
+        statistics.addColumnStats(key, result.setNdv(Math.min(ndv, statistics.getRowCount())).build());
+    }
+
+    private static ColumnStatistic updateInPredicateColumnStatistics(List<Expression> options,
+            Statistics statistics, ColumnStatistic compareExprStats) {
         ColumnStatisticBuilder compareExprStatsBuilder = new ColumnStatisticBuilder(compareExprStats);
 
         if (!compareExprStats.isMinMaxInvalid()) {
@@ -812,7 +853,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             int nonLiteralOptionCount = 0;
             List<Literal> literalOptions = new ArrayList<>();
             for (Expression option : options) {
-                ColumnStatistic optionStats = ExpressionEstimation.estimate(option, context.statistics);
+                ColumnStatistic optionStats = ExpressionEstimation.estimate(option, statistics);
                 if (option instanceof Literal) {
                     // remove the options which is out of compareExpr.range
                     Preconditions.checkState(Math.abs(optionStats.maxValue - optionStats.minValue) < 1e-06,
@@ -880,7 +921,8 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         }
 
         List<Expression> options = inPredicate.getOptions();
-        ColumnStatistic newCompareExprStats = updateInPredicateColumnStatistics(inPredicate, context, compareExprStats);
+        ColumnStatistic newCompareExprStats = updateInPredicateColumnStatistics(
+                options, context.statistics, compareExprStats);
         double selectivity;
         if (!newCompareExprStats.isMinMaxInvalid()) {
             if (newCompareExprStats.getHotValues() == null) {
