@@ -70,6 +70,7 @@ import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
 import org.apache.doris.proto.Data;
@@ -330,10 +331,20 @@ public abstract class ConnectProcessor {
         long parseSqlFinishTime = System.currentTimeMillis();
 
         boolean usingOrigSingleStmt = origSingleStmtList != null && origSingleStmtList.size() == stmts.size();
+        String batchHash = ctx.getSqlHash();
         for (int i = 0; i < stmts.size(); ++i) {
+            StatementBase parsedStmt = stmts.get(i);
             String auditStmt = usingOrigSingleStmt ? origSingleStmtList.get(i) : convertedStmt;
-            if (stmts.size() > 1 && usingOrigSingleStmt) {
-                ctx.setSqlHash(DigestUtils.md5Hex(auditStmt));
+            boolean singleSql = usingOrigSingleStmt;
+            if (parsedStmt instanceof LogicalPlanAdapter adapter
+                    && adapter.getLogicalPlan() instanceof SetOptionsCommand) {
+                // Use the SET selected by the successful parse, including after a conversion retry.
+                auditStmt = adapter.getStatementContext().getOriginStatement().originStmt;
+                singleSql = true;
+            }
+            if (stmts.size() > 1) {
+                // A non-SET statement using the batch fallback must not inherit a preceding SET's hash.
+                ctx.setSqlHash(singleSql ? DigestUtils.md5Hex(auditStmt) : batchHash);
             }
             try {
                 ctx.getState().reset();
@@ -348,8 +359,7 @@ public abstract class ConnectProcessor {
                 // packet in dispatch().
                 resolveWorkloadGroupName();
 
-                StatementBase parsedStmt = stmts.get(i);
-                parsedStmt.setOrigStmt(new OriginStatement(auditStmt, usingOrigSingleStmt ? 0 : i));
+                parsedStmt.setOrigStmt(new OriginStatement(auditStmt, singleSql ? 0 : i));
                 parsedStmt.setUserInfo(ctx.getCurrentUserIdentity());
                 executor = new StmtExecutor(ctx, parsedStmt);
                 executor.getProfile().getSummaryProfile().setParseSqlStartTime(parseSqlStartTime);
@@ -638,6 +648,7 @@ public abstract class ConnectProcessor {
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
+            executor.setForwardedSetSqlHash(request.getSqlHash());
             // Set default catalog only if the catalog exists.
             if (request.isSetDefaultCatalog()) {
                 CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalog(request.getDefaultCatalog());

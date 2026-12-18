@@ -30,6 +30,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.plugin.DialectConverterPlugin;
@@ -300,14 +301,27 @@ public class NereidsParser {
      */
     public List<Pair<LogicalPlan, StatementContext>> parseMultiple(String sql,
                                                                    @Nullable LogicalPlanBuilder logicalPlanBuilder) {
-        List<Pair<LogicalPlan, StatementContext>> result = parse(sql, logicalPlanBuilder, DorisParser::multiStatements);
-        // ensure each StatementContext has complete OriginStatement information
-        for (int i = 0; i < result.size(); i++) {
-            Pair<LogicalPlan, StatementContext> pair = result.get(i);
-            StatementContext statementContext = pair.second;
-            if (statementContext.getOriginStatement() == null) {
-                statementContext.setOriginStatement(new OriginStatement(sql, i));
+        CommonTokenStream tokenStream = parseLeanTokens(sql);
+        DorisParser.MultiStatementsContext tree =
+                (DorisParser.MultiStatementsContext) toAst(tokenStream, DorisParser::multiStatements);
+        List<Pair<LogicalPlan, StatementContext>> result = visit(tree, tokenStream, logicalPlanBuilder);
+        int index = 0;
+        for (int i = 0; i < tree.getChildCount(); i++) {
+            if (!(tree.getChild(i) instanceof DorisParser.StatementContext)) {
+                continue;
             }
+            Pair<LogicalPlan, StatementContext> pair = result.get(index);
+            if (result.size() > 1 && pair.first instanceof SetOptionsCommand) {
+                // SET rules need the exact source, including comments and spaces between top-level delimiters.
+                // Use this parse's boundaries even when the lightweight splitter reports the same count.
+                int start = i == 0 ? 0 : ((TerminalNode) tree.getChild(i - 1)).getSymbol().getStopIndex() + 1;
+                int end = ((TerminalNode) tree.getChild(i + 1)).getSymbol().getStartIndex();
+                String statement = tree.start.getInputStream().getText(Interval.of(start, end - 1));
+                pair.second.setOriginStatement(new OriginStatement(statement, 0));
+            } else if (pair.second.getOriginStatement() == null) {
+                pair.second.setOriginStatement(new OriginStatement(sql, index));
+            }
+            index++;
         }
         return result;
     }
@@ -356,7 +370,11 @@ public class NereidsParser {
     private <T> T parse(String sql, @Nullable LogicalPlanBuilder logicalPlanBuilder,
                         Function<DorisParser, ParserRuleContext> parseFunction) {
         CommonTokenStream tokenStream = parseLeanTokens(sql);
-        ParserRuleContext tree = toAst(tokenStream, parseFunction);
+        return visit(toAst(tokenStream, parseFunction), tokenStream, logicalPlanBuilder);
+    }
+
+    private <T> T visit(ParserRuleContext tree, CommonTokenStream tokenStream,
+            @Nullable LogicalPlanBuilder logicalPlanBuilder) {
         LogicalPlanBuilder realLogicalPlanBuilder = logicalPlanBuilder == null
                     ? new LogicalPlanBuilder(getHintMap(tokenStream, DorisParser::selectHint))
                     : logicalPlanBuilder;

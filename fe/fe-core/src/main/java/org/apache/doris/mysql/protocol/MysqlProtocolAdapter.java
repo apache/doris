@@ -34,6 +34,7 @@ import org.apache.doris.mysql.MysqlSslContext;
 import org.apache.doris.mysql.ProxyMysqlChannel;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.ConnectProcessor;
@@ -251,6 +252,12 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
         // belongs to finalizeCommand, not to both this intermediate statement and the command.
         checkCancelledResult(ctx, executor);
         if (stmtIndex != stmtCount - 1) {
+            // A rejected forwarded SET leaves the local state OK. Only finishCommand may send its ERR.
+            if (executor != null && executor.hasForwardedToMaster()
+                    && executor.getParsedStmt() instanceof LogicalPlanAdapter adapter
+                    && adapter.getLogicalPlan() instanceof SetOptionsCommand && executor.getProxyStatusCode() != 0) {
+                return false;
+            }
             ctx.getState().serverStatus |= MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS;
             if (ctx.getState().getStateType() != MysqlStateType.ERR && channel.clientMultiStatements()) {
                 sendResponse(ctx, executor);

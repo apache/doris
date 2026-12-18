@@ -55,6 +55,7 @@ public class SetOptionsCommand extends Command implements Forward, NeedAuditEncr
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        executor.checkBlockRules();
         for (SetVarOp varOp : setVarOpList) {
             varOp.validate(ctx);
             varOp.run(ctx);

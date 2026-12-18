@@ -75,6 +75,7 @@ public class FEOpExecutor {
 
     protected boolean shouldNotRetry;
     protected boolean moreStmtExists = false;
+    private String sqlHash;
 
     public FEOpExecutor(TNetworkAddress feAddress, OriginStatement originStmt, ConnectContext ctx, boolean isQuery) {
         this.feAddr = feAddress;
@@ -187,6 +188,7 @@ public class FEOpExecutor {
         params.setConnectingFeLocalResourceGroup(Config.local_resource_group);
         params.setSql(originStmt.originStmt);
         params.setStmtIdx(originStmt.idx);
+        params.setSqlHash(sqlHash);
         params.setUser(ctx.getQualifiedUser());
         params.setDefaultCatalog(ctx.getDefaultCatalog());
         params.setDefaultDatabase(ctx.getDatabase());
@@ -256,6 +258,10 @@ public class FEOpExecutor {
             return "";
         }
         return result.getErrMessage();
+    }
+
+    public void setSqlHash(String sqlHash) {
+        this.sqlHash = sqlHash;
     }
 
     public void setMoreStmtExists(boolean moreStmtExists) {

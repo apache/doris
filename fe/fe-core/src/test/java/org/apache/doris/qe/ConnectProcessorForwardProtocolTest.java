@@ -46,6 +46,20 @@ public class ConnectProcessorForwardProtocolTest {
     }
 
     @Test
+    public void testOldMasterEofStillSendsIntermediateResponse() throws Exception {
+        TestContext context = new TestContext();
+        context.channel.setClientMultiStatements();
+        StmtExecutor executor = forwardedExecutor();
+        // A nonzero legacy status code alone does not identify a rejected SET.
+        Mockito.when(executor.getProxyStatusCode()).thenReturn(1105);
+        ByteBuffer packet = ByteBuffer.wrap(new byte[] {(byte) 0xFE, 0, 0, 2, 0, 3, 0, 0});
+        Mockito.when(executor.getOutputPacket()).thenReturn(packet);
+
+        Assertions.assertTrue(context.getProtocolAdapter().finishStatement(context, executor, 0, 2));
+        Assertions.assertEquals(packet, context.channel.packet);
+    }
+
+    @Test
     public void testOldMasterDmlPreservesCompleteOk() throws Exception {
         TestContext context = new TestContext();
         StmtExecutor executor = forwardedExecutor();
