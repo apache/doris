@@ -17,11 +17,19 @@
 
 #include "util/brpc_client_cache.h"
 
+#include <arpa/inet.h>
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <utility>
 
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/exec_env.h"
+#include "util/dns_cache.h"
 
 namespace doris {
 
@@ -45,6 +53,86 @@ TEST_F(BrpcClientCacheTest, normal) {
     address.port = 123;
     auto stub3 = cache.get_client(address);
     EXPECT_EQ(stub1, stub3);
+}
+
+// A recreated Pod keeps its hostname and comes back under a new IP. The first call that cannot
+// reach the IP a hostname resolved to queues a lookup of that hostname, whichever caller made it
+// and whatever it does with the stub afterwards, so the next get_client() can dial the new IP.
+class BrpcClientCacheDnsRefreshTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _previous_dns = std::exchange(ExecEnv::GetInstance()->_dns_cache, &_dns);
+        // A port that is bound but not listening refuses every connect.
+        _refusing_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(_refusing_fd, 0);
+        sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(0, ::bind(_refusing_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
+        socklen_t addr_len = sizeof(addr);
+        ASSERT_EQ(0, ::getsockname(_refusing_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len));
+        _port = ntohs(addr.sin_port);
+    }
+
+    void TearDown() override {
+        // SetUp may have stopped before the socket was opened.
+        if (_refusing_fd >= 0) {
+            ::close(_refusing_fd);
+        }
+        ExecEnv::GetInstance()->_dns_cache = _previous_dns;
+    }
+
+    std::string _ip = "127.0.0.1";
+    DNSCache _dns {[this](const std::string&, std::string& out, bool) {
+        out = _ip;
+        return Status::OK();
+    }};
+    DNSCache* _previous_dns = nullptr;
+    int _refusing_fd = -1;
+    int _port = 0;
+    BrpcClientCache<PBackendService_Stub> _cache;
+    PHandShakeRequest _request;
+    PHandShakeResponse _response;
+};
+
+TEST_F(BrpcClientCacheDnsRefreshTest, IpLiteralHasNothingToLookUp) {
+    auto stub = _cache.get_client("127.0.0.1", _port);
+    ASSERT_NE(nullptr, stub);
+    brpc::Controller cntl;
+    stub->hand_shake(&cntl, &_request, &_response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    EXPECT_EQ(0U, _dns.pending_refresh_size_for_test());
+}
+
+// A synchronous call, such as the handshake after a failed tablet writer open.
+TEST_F(BrpcClientCacheDnsRefreshTest, FailedSyncCallQueuesLookup) {
+    auto stub = _cache.get_client("be-0.be.test", _port);
+    ASSERT_NE(nullptr, stub);
+    brpc::Controller cntl;
+    stub->hand_shake(&cntl, &_request, &_response, nullptr);
+    ASSERT_TRUE(cntl.Failed());
+    EXPECT_EQ(1U, _dns.pending_refresh_size_for_test())
+            << cntl.ErrorCode() << " " << cntl.ErrorText();
+
+    // The lookup sees the new IP, and the next get_client() replaces the stub.
+    _ip = "127.0.0.2";
+    _dns.refresh_pending_for_test();
+    EXPECT_NE(stub, _cache.get_client("be-0.be.test", _port));
+    std::string resolved;
+    ASSERT_TRUE(_dns.get("be-0.be.test", &resolved).ok());
+    EXPECT_EQ("127.0.0.2", resolved);
+}
+
+// An asynchronous call, such as an exchange or a remote schema fetch.
+TEST_F(BrpcClientCacheDnsRefreshTest, FailedAsyncCallQueuesLookup) {
+    auto stub = _cache.get_client("be-1.be.test", _port);
+    ASSERT_NE(nullptr, stub);
+    brpc::Controller cntl;
+    stub->hand_shake(&cntl, &_request, &_response, brpc::DoNothing());
+    brpc::Join(cntl.call_id());
+    ASSERT_TRUE(cntl.Failed());
+    EXPECT_EQ(1U, _dns.pending_refresh_size_for_test())
+            << cntl.ErrorCode() << " " << cntl.ErrorText();
 }
 
 TEST_F(BrpcClientCacheTest, invalid) {
