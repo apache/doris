@@ -502,7 +502,8 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
         non_sparse->set_none_null_size(123);
     }
 
-    std::string file_path = make_test_file_path("variant_ext_meta_limiter.bin");
+    const test::ScopedTempDirectory segment_dir("variant_ext_meta_limiter");
+    const auto file_path = (segment_dir.path() / "variant_ext_meta_limiter.bin").string();
     io::FileWriterPtr fw;
     auto fs = io::global_local_filesystem();
     Status st = fs->create_file(file_path, &fw);
@@ -593,6 +594,10 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     std::shared_ptr<ColumnReader> cached;
     ASSERT_TRUE(cache.get_column_reader(root_uid, &cached, &reader_stats, &io_ctx).ok());
     auto failed = std::static_pointer_cast<VariantColumnReader>(cached);
+    const auto& shared_ptrs = accessor.external_meta_pointers();
+    ASSERT_NE(shared_ptrs, nullptr);
+    ASSERT_NE(failed->_ext_meta_reader, nullptr);
+    EXPECT_EQ(failed->_ext_meta_reader->meta_ptrs_for_test().get(), shared_ptrs.get());
 
     reset_recording("#load_external_meta_once");
     const PathInData key_path("key0");
@@ -608,6 +613,8 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     ASSERT_TRUE(cache.get_column_reader(root_uid, &cached, &reader_stats, &io_ctx).ok());
     auto replacement = std::static_pointer_cast<VariantColumnReader>(cached);
     ASSERT_NE(failed, replacement);
+    ASSERT_NE(replacement->_ext_meta_reader, nullptr);
+    EXPECT_EQ(replacement->_ext_meta_reader->meta_ptrs_for_test().get(), shared_ptrs.get());
     ASSERT_TRUE(replacement->healthy_status().ok());
     st = replacement->load_external_meta_once(&reader_stats, &io_ctx);
     ASSERT_TRUE(st.ok()) << st.to_json();
