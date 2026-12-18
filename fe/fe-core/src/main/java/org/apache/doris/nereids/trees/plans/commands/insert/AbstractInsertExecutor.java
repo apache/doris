@@ -67,9 +67,10 @@ public abstract class AbstractInsertExecutor {
     protected static final long INVALID_TXN_ID = -1L;
     private static final Logger LOG = LogManager.getLogger(AbstractInsertExecutor.class);
 
-    protected long jobId;
+    protected final long jobId;
     protected final ConnectContext ctx;
     protected final Coordinator coordinator;
+    // Only an accepted plan that registers with LoadManager owns a job.
     protected InsertLoadJob insertLoadJob;
     protected String labelName;
     protected final DatabaseIf database;
@@ -81,7 +82,7 @@ public abstract class AbstractInsertExecutor {
     protected String errMsg = "";
     protected Optional<InsertCommandContext> insertCtx;
     protected final boolean emptyInsert;
-    protected final boolean loadJobRegistered;
+    protected final boolean shouldRegisterLoadJob;
     protected long txnId = INVALID_TXN_ID;
     protected List<TableStreamUpdateInfo> streamUpdateInfos = Collections.emptyList();
 
@@ -128,18 +129,28 @@ public abstract class AbstractInsertExecutor {
             boolean needRegister) {
         this.ctx = ctx;
         this.database = Objects.requireNonNull(database, "database should not be null");
-        this.insertLoadJob = new InsertLoadJob(database.getId(), labelName, jobId);
-        if (needRegister) {
-            ctx.getEnv().getLoadManager().addLoadJob(insertLoadJob);
-        }
+        this.jobId = jobId;
+        this.shouldRegisterLoadJob = needRegister;
         this.coordinator = EnvFactory.getInstance().createCoordinator(
-                ctx, planner, ctx.getStatsErrorEstimator(), insertLoadJob.getId());
+                ctx, planner, ctx.getStatsErrorEstimator(), jobId);
         this.labelName = labelName;
         this.table = table;
         this.insertCtx = insertCtx;
         this.emptyInsert = emptyInsert;
-        this.jobId = jobId;
-        this.loadJobRegistered = needRegister;
+    }
+
+    void registerLoadJobIfNeeded(int fileNum, long totalFileSize) {
+        if (shouldRegisterLoadJob) {
+            insertLoadJob = new InsertLoadJob(database.getId(), labelName, jobId);
+            insertLoadJob.setLoadFileInfo(fileNum, totalFileSize);
+            ctx.getEnv().getLoadManager().addLoadJob(insertLoadJob);
+        }
+    }
+
+    void initLoadJobProgressIfNeeded() {
+        if (insertLoadJob != null) {
+            coordinator.asLoadProcessor().initJobProgress();
+        }
     }
 
     public void registerListener(InsertExecutorListener listener) {
@@ -206,7 +217,7 @@ public abstract class AbstractInsertExecutor {
 
     /**
      * Called instead of executeSingleInsert when the insert needs no transaction, i.e. the planner proved the
-     * source empty. Must close any bookkeeping opened in the constructor, such as a registered load job.
+     * source empty. Must close any bookkeeping opened during planning, such as a registered load job.
      */
     public void onSkipExecution() {
     }

@@ -39,7 +39,6 @@ import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.dictionary.Dictionary;
-import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.load.loadv2.LoadStatistic;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -335,7 +334,7 @@ public class InsertIntoTableCommand extends Command
             BuildInsertExecutorResult buildResult;
             try {
                 // use originLogicalQuery to build logicalQuery again.
-                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf, needBeginTransaction);
+                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
             } catch (InsertTargetSchemaChangedException exception) {
                 LOG.warn("insert plan failed {} times. query id is {}. {}",
                         retryTimes, DebugUtil.printId(ctx.queryId()), exception.getMessage());
@@ -388,6 +387,11 @@ public class InsertIntoTableCommand extends Command
                 }
             }
 
+            // Collect file counts outside the table lock, before publishing the job or starting a transaction.
+            if (insertExecutor.shouldRegisterLoadJob) {
+                collectLoadFileInfo(buildResult);
+            }
+
             // lock after plan and check does table's schema changed to ensure we lock table order by id.
             TableIf newestTargetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
             try {
@@ -408,6 +412,8 @@ public class InsertIntoTableCommand extends Command
                                 newestTargetTableIf.getFullSchema());
                         continue;
                     }
+                    // Only the accepted execution plan owns a load job. Empty inserts finish it in onSkipExecution().
+                    insertExecutor.registerLoadJobIfNeeded(buildResult.fileNum, buildResult.totalFileSize);
                     if (insertExecutor.requiresTransaction()) {
                         if (isCancelled.get()) {
                             LOG.info("insert is cancelled before beginTransaction, queryId: {}",
@@ -426,6 +432,8 @@ public class InsertIntoTableCommand extends Command
                     // IllegalMonitorStateException and mask the original error before onFail runs).
                     newestTargetTableIf.readUnlock();
                 }
+                // Enumerate fragment instances and scan ranges outside the target table lock.
+                insertExecutor.initLoadJobProgressIfNeeded();
             } catch (Throwable e) {
                 // the abortTxn in onFail need to acquire table write lock; the read lock is
                 // already released by the finally above
@@ -456,7 +464,7 @@ public class InsertIntoTableCommand extends Command
     }
 
     private BuildInsertExecutorResult initPlanOnce(ConnectContext ctx,
-            StmtExecutor stmtExecutor, TableIf targetTableIf, boolean needRegisterLoadJob) throws Throwable {
+            StmtExecutor stmtExecutor, TableIf targetTableIf) throws Throwable {
         InsertUtils.pinConnectorWriteSchema(
                 ctx.getStatementContext(), targetTableIf, originLogicalQuery, branchName);
         InsertUtils.checkNormalizedWriteGeneration(ctx.getStatementContext(), targetTableIf, insertCtx);
@@ -487,8 +495,7 @@ public class InsertIntoTableCommand extends Command
         }
         LogicalPlanAdapter logicalPlanAdapter
                 = new LogicalPlanAdapter(logicalQuery.get(), ctx.getStatementContext());
-        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, normalizedTargetSchema,
-                needRegisterLoadJob);
+        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, normalizedTargetSchema);
     }
 
     static void checkCloudTableStreamPartitionLimit(List<TableStreamUpdateInfo> infos) {
@@ -523,12 +530,6 @@ public class InsertIntoTableCommand extends Command
     // DistributePlan have been generated, we can create InsertExecutor
     ExecutorFactory selectInsertExecutorFactory(
             NereidsPlanner planner, ConnectContext ctx, StmtExecutor stmtExecutor, TableIf targetTableIf) {
-        return selectInsertExecutorFactory(planner, ctx, stmtExecutor, targetTableIf, true);
-    }
-
-    ExecutorFactory selectInsertExecutorFactory(
-            NereidsPlanner planner, ConnectContext ctx, StmtExecutor stmtExecutor, TableIf targetTableIf,
-            boolean needRegisterLoadJob) {
         try {
             stmtExecutor.setPlanner(planner);
             stmtExecutor.checkBlockRules();
@@ -625,8 +626,7 @@ public class InsertIntoTableCommand extends Command
                                 dataSink,
                                 physicalSink,
                                 () -> new OlapInsertExecutor(
-                                        ctx, olapTable, label, planner, insertCtx, emptyInsert, jobId,
-                                        needRegisterLoadJob && jobId != -1)
+                                        ctx, olapTable, label, planner, insertCtx, emptyInsert, jobId, jobId != -1)
                         );
                     }
                 }
@@ -691,7 +691,7 @@ public class InsertIntoTableCommand extends Command
     private BuildInsertExecutorResult planInsertExecutor(
             ConnectContext ctx, StmtExecutor stmtExecutor,
             LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf,
-            List<Column> normalizedTargetSchema, boolean needRegisterLoadJob) throws Throwable {
+            List<Column> normalizedTargetSchema) throws Throwable {
         LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
         List<String> targetQualifier = InsertUtils.getTargetTableQualified(originLogicalQuery, ctx);
 
@@ -728,7 +728,7 @@ public class InsertIntoTableCommand extends Command
 
                 // step 2
                 executorFactoryRef.set(
-                        selectInsertExecutorFactory(this, ctx, stmtExecutor, targetTableIf, needRegisterLoadJob)
+                        selectInsertExecutorFactory(this, ctx, stmtExecutor, targetTableIf)
                 );
                 // step 3
                 super.doDistribute(explainLevel);
@@ -744,21 +744,11 @@ public class InsertIntoTableCommand extends Command
         }
 
         // step 4
-        BuildInsertExecutorResult build = executorFactoryRef.get().build();
-
-        // apply insert plan Statistic
-        if (needRegisterLoadJob) {
-            applyInsertPlanStatistic(planner);
-        }
-        return build;
+        return executorFactoryRef.get().build();
     }
 
-    private void applyInsertPlanStatistic(FastInsertIntoValuesPlanner planner) {
-        LoadJob loadJob = Env.getCurrentEnv().getLoadManager().getLoadJob(getJobId());
-        if (loadJob == null) {
-            return;
-        }
-        for (PlanFragment fragment : planner.getFragments()) {
+    private void collectLoadFileInfo(BuildInsertExecutorResult buildResult) {
+        for (PlanFragment fragment : buildResult.planner.getFragments()) {
             // The FE local-shuffle planner may wrap the fragment root with one or more
             // LocalExchangeNodes (e.g. a PASSTHROUGH fan-out above a serial FileScanNode).
             // Peel those off before checking the actual operator, otherwise streaming /
@@ -772,11 +762,10 @@ public class InsertIntoTableCommand extends Command
             if (root instanceof FileScanNode) {
                 FileScanNode fileScanNode = (FileScanNode) root;
                 // Prefer distinct file count; fall back to split count for batch-mode scans.
-                int fileNum = fileScanNode.getSelectedFileNum() >= 0
+                buildResult.fileNum += fileScanNode.getSelectedFileNum() >= 0
                         ? fileScanNode.getSelectedFileNum()
                         : (int) fileScanNode.getSelectedSplitNum();
-                Env.getCurrentEnv().getLoadManager().getLoadJob(getJobId())
-                        .addLoadFileInfo(fileNum, fileScanNode.getTotalFileSize());
+                buildResult.totalFileSize += fileScanNode.getTotalFileSize();
             }
         }
     }
@@ -969,6 +958,8 @@ public class InsertIntoTableCommand extends Command
         private final AbstractInsertExecutor executor;
         private final DataSink dataSink;
         private final PhysicalSink<?> physicalSink;
+        private int fileNum;
+        private long totalFileSize;
 
         public BuildInsertExecutorResult(NereidsPlanner planner, AbstractInsertExecutor executor, DataSink dataSink,
                 PhysicalSink<?> physicalSink) {

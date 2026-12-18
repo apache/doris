@@ -28,7 +28,6 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.manager.StreamingTaskManager;
@@ -42,13 +41,13 @@ import org.apache.doris.load.loadv2.LoadManager;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.StmtExecutor;
-import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
@@ -71,6 +70,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 
 public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeService {
     private static final String DB_NAME = "streaming_load_job_reg_db";
@@ -115,6 +118,13 @@ public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeServic
         LoadManager loadManager = Env.getCurrentEnv().getLoadManager();
         clearDbLoadJobs(loadManager, dbId);
 
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(DB_NAME);
+        OlapTable targetTable = (OlapTable) db.getTableOrDdlException(TARGET_TABLE);
+        List<Column> originalSchema = targetTable.getFullSchema();
+        List<Column> changedSchema = originalSchema.stream().map(Column::new).collect(Collectors.toList());
+        changedSchema.get(1).setDefaultValueInfo(new Column("k2", originalSchema.get(1).getType(),
+                false, null, "9", ""));
+
         long jobId = Env.getCurrentEnv().getNextId();
         Map<String, String> tvfProps = cdcTvfProperties();
         JdbcTvfSourceOffsetProvider provider = new JdbcTvfSourceOffsetProvider();
@@ -129,15 +139,41 @@ public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeServic
                 Mockito.any(), Mockito.anyList(), Mockito.anyLong(), Mockito.anyList(),
                 Mockito.anyLong(), Mockito.any(), Mockito.anyList());
 
-        EnvFactory realEnvFactory = EnvFactory.getInstance();
-        EnvFactory delegatingEnvFactory = Mockito.mock(
-                EnvFactory.class, AdditionalAnswers.delegatesTo(realEnvFactory));
-        Mockito.doAnswer(invocation -> createNonEmptyCoordinator()).when(delegatingEnvFactory)
-                .createCoordinator(Mockito.any(), Mockito.any(Planner.class), Mockito.any(), Mockito.anyLong());
-
         ConnectContext savedCtx = ConnectContext.get();
         Set<String> expectedLabels = new HashSet<>();
         Set<Long> expectedTaskIds = new HashSet<>();
+        AtomicBoolean inRunPhase = new AtomicBoolean(false);
+        AtomicBoolean forceSchemaRetry = new AtomicBoolean(false);
+        AtomicInteger runPlanAttempts = new AtomicInteger(0);
+        AtomicLong activeTaskId = new AtomicLong(-1L);
+
+        EnvFactory realEnvFactory = EnvFactory.getInstance();
+        EnvFactory delegatingEnvFactory = Mockito.mock(
+                EnvFactory.class, AdditionalAnswers.delegatesTo(realEnvFactory));
+        Mockito.doAnswer(invocation -> {
+            Coordinator realCoordinator = realEnvFactory.createCoordinator(
+                    (ConnectContext) invocation.getArgument(0),
+                    (Planner) invocation.getArgument(1),
+                    (StatsErrorEstimator) invocation.getArgument(2),
+                    (Long) invocation.getArgument(3));
+            if (inRunPhase.get()) {
+                int attempt = runPlanAttempts.incrementAndGet();
+                if (forceSchemaRetry.get() && attempt == 1) {
+                    // Mutate target schema after planning snapshots it so initPlan retries before registering.
+                    targetTable.writeLock();
+                    try {
+                        targetTable.setNewFullSchema(changedSchema);
+                    } finally {
+                        targetTable.writeUnlock();
+                    }
+                } else if (forceSchemaRetry.get() && attempt == 2) {
+                    Assertions.assertNull(loadManager.getLoadJob(activeTaskId.get()));
+                    assertDbLoadIndexState(loadManager, expectedTaskIds, expectedLabels);
+                }
+            }
+            return spyNonEmptyCoordinator(realCoordinator);
+        }).when(delegatingEnvFactory)
+                .createCoordinator(Mockito.any(), Mockito.any(Planner.class), Mockito.any(), Mockito.anyLong());
 
         try (MockedStatic<StreamingJobUtils> jobUtilsMock =
                         Mockito.mockStatic(StreamingJobUtils.class, Mockito.CALLS_REAL_METHODS);
@@ -150,18 +186,28 @@ public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeServic
 
             for (int batch = 1; batch <= 2; batch++) {
                 long taskId = Env.getCurrentEnv().getNextId();
+                activeTaskId.set(taskId);
+                runPlanAttempts.set(0);
+                forceSchemaRetry.set(batch == 2);
                 StreamingInsertTask task = new StreamingInsertTask(
                         jobId, taskId, CDC_SQL, provider, DB_NAME, jobProperties, tvfProps, UserIdentity.ROOT, null);
                 taskManager.addRunningTask(task);
                 try {
+                    inRunPhase.set(false);
                     task.before();
 
                     Assertions.assertEquals(taskId, task.getTaskCommand().getJobId());
                     Assertions.assertNull(loadManager.getLoadJob(taskId));
                     assertDbLoadIndexState(loadManager, expectedTaskIds, expectedLabels);
 
-                    task.run();
+                    inRunPhase.set(true);
+                    try {
+                        task.run();
+                    } finally {
+                        inRunPhase.set(false);
+                    }
 
+                    Assertions.assertEquals(batch == 2 ? 2 : 1, runPlanAttempts.get());
                     expectedTaskIds.add(taskId);
                     expectedLabels.add(jobId + "_" + taskId);
                     assertDbLoadIndexState(loadManager, expectedTaskIds, expectedLabels);
@@ -183,6 +229,12 @@ public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeServic
                 }
             }
         } finally {
+            targetTable.writeLock();
+            try {
+                targetTable.setNewFullSchema(originalSchema);
+            } finally {
+                targetTable.writeUnlock();
+            }
             restoreContext(savedCtx);
             clearDbLoadJobs(loadManager, dbId);
         }
@@ -272,6 +324,7 @@ public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeServic
         Set<Long> dbJobIds = new HashSet<>();
         for (LoadJob job : idToLoadJob.values()) {
             if (job.getDbId() == dbId) {
+                Assertions.assertEquals(JobState.FINISHED, job.getState());
                 dbJobIds.add(job.getId());
             }
         }
@@ -281,7 +334,12 @@ public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeServic
                 Deencapsulation.getField(loadManager, "dbIdToLabelToLoadJobs");
         Map<String, List<LoadJob>> labelMap = dbIdToLabelToLoadJobs.getOrDefault(dbId, Collections.emptyMap());
         Assertions.assertEquals(expectedLabels, labelMap.keySet());
-        int totalLabelEntries = labelMap.values().stream().mapToInt(List::size).sum();
+        int totalLabelEntries = 0;
+        for (List<LoadJob> jobs : labelMap.values()) {
+            Assertions.assertEquals(1, jobs.size());
+            Assertions.assertEquals(JobState.FINISHED, jobs.get(0).getState());
+            totalLabelEntries += jobs.size();
+        }
         Assertions.assertEquals(expectedLabels.size(), totalLabelEntries);
     }
 
@@ -312,15 +370,14 @@ public class StreamingInsertTaskLoadJobRegistrationTest extends TestWithFeServic
         return client;
     }
 
-    private static Coordinator createNonEmptyCoordinator() throws Exception {
-        Coordinator coordinator = Mockito.mock(Coordinator.class);
-        Mockito.when(coordinator.join(Mockito.anyInt())).thenReturn(true);
-        Mockito.when(coordinator.isDone()).thenReturn(true);
-        Mockito.when(coordinator.getExecStatus()).thenReturn(new Status(TStatusCode.OK, ""));
-        Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
-        Mockito.when(coordinator.getCommitInfos()).thenReturn(Lists.newArrayList());
-        Mockito.when(coordinator.getExecutionProfile()).thenReturn(Mockito.mock(ExecutionProfile.class));
-        Mockito.when(coordinator.getLoadCounters()).thenReturn(ImmutableMap.of("dpp.norm.ALL", "5"));
+    private static Coordinator spyNonEmptyCoordinator(Coordinator realCoordinator) throws Exception {
+        Coordinator coordinator = Mockito.spy(realCoordinator);
+        Mockito.doNothing().when(coordinator).exec();
+        Mockito.doReturn(true).when(coordinator).join(Mockito.anyInt());
+        Mockito.doReturn(true).when(coordinator).isDone();
+        Mockito.doReturn(new Status(TStatusCode.OK, "")).when(coordinator).getExecStatus();
+        Mockito.doReturn(Lists.newArrayList()).when(coordinator).getCommitInfos();
+        Mockito.doReturn(ImmutableMap.of("dpp.norm.ALL", "5")).when(coordinator).getLoadCounters();
         return coordinator;
     }
 
