@@ -569,30 +569,30 @@ TEST_F(RowIdFetchSchedulingTest, LocalFetchProgressesWhileRemoteWorkerIsBusy) {
     EXPECT_TRUE(fetched.wait_for(std::chrono::seconds(5)));
 }
 
-TEST_F(RowIdFetchSchedulingTest, AllRequestedFilesMustBeLocal) {
+TEST_F(RowIdFetchSchedulingTest, AllNonemptyRelationsMustBeInternal) {
     InlineScanScheduler local;
     InlineScanScheduler remote;
     auto select = [&] {
         return RowIdStorageReader::select_scan_scheduler(_request, &local, &remote);
     };
     EXPECT_EQ(&remote, select());
-    add_row(_block_desc, _internal_file_id);
-    EXPECT_EQ(&remote, select()); // Missing rowset.
-    pin_rowset(1, true);
-    add_row(_block_desc, _internal_file_id);
+    add_row(_block_desc, pin_rowset(1, true));
+    add_row(_block_desc, pin_rowset(2, false));
+    EXPECT_EQ(&local, select()); // OLAP scans use the same pool for hot and cold rowsets.
     auto* second = _request.add_request_block_descs();
     second->set_row_location_version(static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID));
     EXPECT_EQ(&local, select()); // Empty relation.
     second->Clear();
-    add_row(second, pin_rowset(2, true));
-    EXPECT_EQ(&local, select());
     add_row(second, pin_rowset(3, false));
-    EXPECT_EQ(&remote, select()); // Same relation can span hot and cold rowsets.
+    EXPECT_EQ(&local, select());
     second->Clear();
     auto external = _id_file_map->get_file_mapping_id(
             std::make_shared<FileMapping>(1, TFileRangeDesc(), false));
     add_row(second, external);
     EXPECT_EQ(&remote, select()); // Internal and external relations in a join.
+    _block_desc->Clear();
+    EXPECT_EQ(&remote, select()); // External scan only.
+    add_row(_block_desc, _internal_file_id);
     second->Clear();
     add_row(second, std::numeric_limits<uint32_t>::max());
     EXPECT_EQ(&remote, select());
@@ -600,19 +600,28 @@ TEST_F(RowIdFetchSchedulingTest, AllRequestedFilesMustBeLocal) {
     second->add_row_id(0);
     EXPECT_EQ(&remote, select()); // Incomplete row location.
     second->Clear();
+    add_row(second, _internal_file_id);
+    second->set_row_location_version(static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID));
+    EXPECT_EQ(&remote, select()); // A nonempty descriptor must have an OLAP row ID.
+    second->Clear();
     EXPECT_EQ(&local, select());
     _id_manager.remove_id_file_map(_request.query_id());
     EXPECT_EQ(&remote, select());
 }
 
-DORIS_TEST_CONFIG(RowIdFetchSchedulingTest, CloudFetchUsesRemoteScheduler) {
+DORIS_TEST_CONFIG(RowIdFetchSchedulingTest, CloudInternalFetchUsesOlapScheduler) {
     config::deploy_mode = "cloud";
 }
 
-TEST_F(RowIdFetchSchedulingTest, CloudFetchUsesRemoteScheduler) {
+TEST_F(RowIdFetchSchedulingTest, CloudInternalFetchUsesOlapScheduler) {
     InlineScanScheduler local;
     InlineScanScheduler remote;
-    add_row(_block_desc, pin_rowset(1, true));
+    add_row(_block_desc, pin_rowset(1, false));
+    EXPECT_EQ(&local, RowIdStorageReader::select_scan_scheduler(_request, &local, &remote));
+
+    auto external = _id_file_map->get_file_mapping_id(
+            std::make_shared<FileMapping>(1, TFileRangeDesc(), false));
+    add_row(_request.add_request_block_descs(), external);
     EXPECT_EQ(&remote, RowIdStorageReader::select_scan_scheduler(_request, &local, &remote));
 }
 

@@ -86,7 +86,7 @@ public:
     static const std::string TopNLazyMaterializationSecondPhaseRowsRead;
     static const std::string TopNLazyMaterializationSecondPhaseSegmentsRead;
 
-    // Keep local row fetches off the workload group's remote file scan queue.
+    // Use the workload group's OLAP scan pool for internal-only fetches, including in cloud mode.
     static ScannerScheduler* select_scan_scheduler(const PMultiGetRequestV2& request,
                                                    ScannerScheduler* local,
                                                    ScannerScheduler* remote);
