@@ -400,6 +400,12 @@ DECLARE_mInt32(dns_cache_max_consecutive_failures);
 // Set <= 0 to disable the negative cache.
 DECLARE_mInt32(dns_cache_negative_ttl_seconds);
 
+// DNS cache: seconds between two background lookups of every cached hostname. A hostname
+// whose connections start failing is also looked up again right away (at most once per
+// second), so this only bounds how long an IP that nobody has failed to reach yet can stay
+// stale. A new value takes effect after the current interval ends.
+DECLARE_mInt32(dns_cache_refresh_interval_seconds);
+
 // deprecated, use env var LOG_DIR in be.conf
 DECLARE_String(sys_log_dir);
 // for udf
@@ -1397,9 +1403,14 @@ DECLARE_mInt64(file_cache_background_block_lru_update_queue_max_size);
 DECLARE_mBool(enable_file_cache_async_touch_on_get_or_set);
 DECLARE_mBool(enable_reader_dryrun_when_download_file_cache);
 DECLARE_mInt64(file_cache_background_monitor_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_gc_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_info_update_interval_ms);
-DECLARE_mInt64(file_cache_background_tablet_id_flush_interval_ms);
+// How long a tablet's file cache TTL policy may go without being confirmed from its meta before
+// it is fetched again. Loaded tablets confirm it on every meta sync.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_interval_s);
+// The most tablet policies fetched per second.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_batch);
+// The queue sweep moves blocks between the TTL queue and their class queue when their tablet's
+// TTL changed or ran out. Each cache path scans at most this many blocks per one-second round.
+DECLARE_mInt64(file_cache_queue_sweep_batch_blocks);
 DECLARE_Int32(file_cache_downloader_thread_num_min);
 DECLARE_Int32(file_cache_downloader_thread_num_max);
 // used to persist lru information before be reboot and load the info back

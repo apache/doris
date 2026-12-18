@@ -1160,7 +1160,10 @@ struct AvroContainerReader::Impl {
                                 size_t(std::numeric_limits<int64_t>::max()) / 2 / sizeof(Value));
                         require(static_cast<uint64_t>(count) <= maximum - values.size(),
                                 "Avro collection count overflows");
-                        const auto size = values.size() + count;
+                        // count is positive here. size_t keeps the sum one type: on macOS, where
+                        // int64_t is long long, size_t + int64_t is unsigned long long, and
+                        // std::max(size, capacity) below cannot deduce one type.
+                        const size_t size = values.size() + static_cast<size_t>(count);
                         // Thousands of one-item blocks must not copy and admit the entire prefix
                         // on each append. Retain only the capacity delta; the temporary old-buffer
                         // lease covers overlap during reallocation and expires when it is freed.

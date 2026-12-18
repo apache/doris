@@ -94,6 +94,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 #include "util/client_cache.h"
 #include "util/defer_op.h"
 #include "util/json/path_in_data.h"
@@ -343,7 +344,7 @@ void get_column_by_type(const DataTypePtr& data_type, const std::string& name, T
         TabletColumn child;
         get_column_by_type(assert_cast<const DataTypeArray*>(data_type.get())->get_nested_type(),
                            "", child, {});
-        column.set_length(TabletColumn::get_field_length_by_type(TPrimitiveType::ARRAY, 0));
+        column.set_length(get_field_length_by_type(TPrimitiveType::ARRAY, 0));
         column.add_sub_column(child);
         return;
     }
@@ -985,8 +986,10 @@ Status verify_column_path_stats(
 
 Status VariantCompactionUtil::check_path_stats(const std::vector<RowsetSharedPtr>& intputs,
                                                RowsetSharedPtr output, BaseTabletSPtr tablet) {
+    // only check path stats for dup_keys since the rows may be merged in other models; a changelog
+    // tablet is dup_keys, but its compaction drops the rows its delete bitmap marks
     if (output->tablet_schema()->num_variant_columns() == 0 ||
-        tablet->keys_type() != KeysType::DUP_KEYS) {
+        tablet->keys_type() != KeysType::DUP_KEYS || tablet->is_changelog_tablet()) {
         return Status::OK();
     }
     for (const auto& rowset : intputs) {

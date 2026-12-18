@@ -209,8 +209,8 @@ class IcebergParquetColumnKeysTest {
             // Parquet-only tasks do not require Avro support, but admission is an explicit source input.
             try (org.apache.doris.connector.spi.scan.ConnectorSplitSource source =
                     (org.apache.doris.connector.spi.scan.ConnectorSplitSource) constructor.newInstance(provider,
-                            org.apache.iceberg.io.CloseableIterable.withNoopClose(List.of(task)), table, schema,
-                            3, false, List.of(), java.time.ZoneOffset.UTC,
+                            org.apache.iceberg.io.CloseableIterable.withNoopClose(List.of(task)), table,
+                            table.currentSnapshot(), schema, 3, false, List.of(), java.time.ZoneOffset.UTC,
                             java.util.function.UnaryOperator.identity(), 64L << 20, -1L, null,
                             new IcebergTableHandle("db", "table"), control.newInstance(false), false, scan, false)) {
                 if (limitKeys) {

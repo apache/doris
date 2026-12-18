@@ -18,6 +18,11 @@
 package org.apache.doris.connector.hudi;
 
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -28,6 +33,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -59,6 +65,50 @@ public class HudiForceJniTest {
                 Assertions.assertEquals(!forceJni && parquet, params.isContainsNativeParquet(),
                         inputFormat + ", force_jni_scanner=" + forceJni);
             }
+        }
+    }
+
+    @Test
+    public void uuidProjectionsPlanWithEmptyBackendCapabilities() {
+        HudiTableHandle table = new HudiTableHandle.Builder("db", "t", "s3://bucket/t", "COPY_ON_WRITE").build();
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (ConnectorType type : Arrays.asList(uuid, ConnectorType.arrayOf(uuid))) {
+            List<ConnectorColumnHandle> columns = Collections.singletonList(
+                    new HudiColumnHandle("value", type.getTypeName(), false, 0));
+            for (boolean forceJni : Arrays.asList(false, true)) {
+                ConnectorSession session = sessionWithProps(
+                        Collections.singletonMap("force_jni_scanner", Boolean.toString(forceJni)));
+                RecordingScanProvider provider = new RecordingScanProvider();
+                provider.planScan(session, ConnectorScanRequest.builder(table, columns).build());
+                Assertions.assertEquals(1, provider.planned);
+                Assertions.assertFalse(provider.getScanNodeProperties(session, table, columns, Optional.empty())
+                        .containsKey(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+            }
+        }
+    }
+
+    private static final class RecordingScanProvider extends HudiScanPlanProvider {
+        private int planned;
+
+        private RecordingScanProvider() {
+            super(Collections.emptyMap(), null);
+        }
+
+        @Override
+        HudiStatementTable resolveHudiTable(ConnectorSession session, HudiTableHandle table) {
+            return null;
+        }
+
+        @Override
+        Optional<String> schemaEvolutionDict(HudiStatementTable table, HudiTableHandle handle,
+                List<ConnectorColumnHandle> columns) {
+            return Optional.empty();
+        }
+
+        @Override
+        List<ConnectorScanRange> doPlanScan(ConnectorSession session, ConnectorScanRequest request) {
+            planned++;
+            return Collections.emptyList();
         }
     }
 

@@ -58,6 +58,18 @@ public class IcebergSchemaBuilderTest {
     // ---------- buildSchema: scalar type mapping (parity with DorisTypeToIcebergType.atomic) ----------
 
     @Test
+    public void rejectsExplicitPartitionDefinitions() {
+        for (ConnectorPartitionSpec.Style style : new ConnectorPartitionSpec.Style[] {
+                ConnectorPartitionSpec.Style.LIST, ConnectorPartitionSpec.Style.RANGE}) {
+            ConnectorPartitionSpec spec = new ConnectorPartitionSpec(style, Collections.singletonList(
+                    new ConnectorPartitionField("id", "identity", Collections.emptyList())), true);
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> IcebergSchemaBuilder.buildPartitionSpec(spec, partSchema()));
+            Assertions.assertTrue(failure.getMessage().contains("explicit partition definitions"));
+        }
+    }
+
+    @Test
     public void testScalarTypeMapping() {
         Schema schema = IcebergSchemaBuilder.buildSchema(Arrays.asList(
                 col("b", ConnectorType.of("BOOLEAN"), true),
@@ -121,6 +133,47 @@ public class IcebergSchemaBuilderTest {
                 () -> IcebergSchemaBuilder.buildSchema(Collections.singletonList(
                         col("t", ConnectorType.of("TINYINT"), true))));
         Assertions.assertTrue(ex.getMessage().contains("TINYINT"));
+    }
+
+    @Test
+    public void testVarbinaryMapsToBinaryAtTopLevelAndNested() {
+        ConnectorType vb = ConnectorType.of("VARBINARY");
+        Schema schema = IcebergSchemaBuilder.buildSchema(Arrays.asList(
+                col("b", vb, true),
+                col("arr", ConnectorType.arrayOf(vb), true),
+                col("m", ConnectorType.mapOf(ConnectorType.of("STRING"), vb), true),
+                col("st", ConnectorType.structOf(Collections.singletonList("x"), Collections.singletonList(vb)),
+                        true)));
+
+        Assertions.assertEquals(Types.BinaryType.get(), schema.findField("b").type());
+        Assertions.assertEquals(Types.BinaryType.get(), schema.findField("arr").type().asListType().elementType());
+        Assertions.assertEquals(Types.BinaryType.get(), schema.findField("m").type().asMapType().valueType());
+        Assertions.assertEquals(Types.BinaryType.get(),
+                schema.findField("st").type().asStructType().fields().get(0).type());
+        Assertions.assertTrue(IcebergTypeMapping.isReadAs(Types.BinaryType.get(), vb));
+    }
+
+    @Test
+    public void testBoundedVarbinaryMapsToBinaryNotFixed() {
+        // FIXED(16) would reject every value shorter than 16 bytes
+        ConnectorType vb16 = ConnectorType.of("VARBINARY", 16, 0);
+        Schema schema = IcebergSchemaBuilder.buildSchema(Arrays.asList(
+                col("b", vb16, true), col("arr", ConnectorType.arrayOf(vb16), true),
+                col("m", ConnectorType.mapOf(vb16, ConnectorType.of("INT")), true)));
+
+        Assertions.assertEquals(Types.BinaryType.get(), schema.findField("b").type());
+        Assertions.assertEquals(Types.BinaryType.get(), schema.findField("arr").type().asListType().elementType());
+        Assertions.assertEquals(Types.BinaryType.get(), schema.findField("m").type().asMapType().keyType());
+        // BINARY has no length, so the bound does not read back
+        Assertions.assertFalse(IcebergTypeMapping.isReadAs(Types.BinaryType.get(), vb16));
+    }
+
+    @Test
+    public void testAddColumnStillRejectsVarbinary() {
+        ConnectorType vb = ConnectorType.of("VARBINARY");
+        Assertions.assertThrows(DorisConnectorException.class, () -> IcebergSchemaBuilder.buildColumnType(vb));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> IcebergSchemaBuilder.buildColumnType(ConnectorType.arrayOf(vb)));
     }
 
     // ---------- buildSchema: complex types + nested id allocation ----------
@@ -240,6 +293,17 @@ public class IcebergSchemaBuilderTest {
                                 Collections.emptyList()))),
                 schema);
         Assertions.assertEquals(1, result.fields().size());
+        Assertions.assertEquals("identity", result.fields().get(0).transform().toString());
+    }
+
+    @Test
+    public void testRangeWithoutExplicitBoundsKeepsIdentityField() {
+        PartitionSpec result = IcebergSchemaBuilder.buildPartitionSpec(
+                new ConnectorPartitionSpec(ConnectorPartitionSpec.Style.RANGE,
+                        Collections.singletonList(new ConnectorPartitionField("name", "identity",
+                                Collections.emptyList()))), partSchema());
+        Assertions.assertEquals(1, result.fields().size());
+        Assertions.assertEquals("name", result.fields().get(0).name());
         Assertions.assertEquals("identity", result.fields().get(0).transform().toString());
     }
 

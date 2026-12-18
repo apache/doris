@@ -544,7 +544,9 @@ FORWARD_CLOSURE_BUDGETS = {
     "core/column/column.h": 66,
     "exprs/function/function.h": 106,
     # This dependency hub includes the shared read SPI and SNII gram metadata.
-    "exec/pipeline/dependency.h": 248,
+    # +1: exprs/vexpr.h now includes core/data_type/primitive_type_thrift.h, the
+    # thrift half split out of primitive_type.h (no new code reaches the hub).
+    "exec/pipeline/dependency.h": 249,
     "pch/pch.h": 8,
 }
 

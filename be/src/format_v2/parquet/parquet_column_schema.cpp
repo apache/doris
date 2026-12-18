@@ -25,6 +25,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "format_v2/file_reader.h"
@@ -388,14 +389,21 @@ Status apply_output_bindings(const std::vector<format::FileColumnReadBinding>& b
             return Status::OK();
         }
         const auto primitive = remove_nullable(field->type)->get_primitive_type();
-        if (binding.representation != format::FileValueRepresentation::BINARY ||
-            (primitive != TYPE_GEOMETRY && primitive != TYPE_GEOGRAPHY &&
-             primitive != TYPE_VARBINARY)) {
+        DataTypePtr output;
+        if (binding.representation == format::FileValueRepresentation::UUID &&
+            field->can_decode_uuid()) {
+            output = std::make_shared<DataTypeUUID>();
+            // Physical bounds are binary, not the canonical UUID text seen by predicates.
+            field->type_descriptor.is_uuid = true;
+        } else if (binding.representation == format::FileValueRepresentation::BINARY &&
+                   (primitive == TYPE_GEOMETRY || primitive == TYPE_GEOGRAPHY ||
+                    primitive == TYPE_VARBINARY)) {
+            output = std::make_shared<DataTypeVarbinary>();
+        } else {
             return Status::InvalidArgument(
                     "Unsupported physical output representation for column {}", id);
         }
-        auto binary = std::make_shared<DataTypeVarbinary>();
-        field->type = field->type->is_nullable() ? make_nullable(binary) : binary;
+        field->type = field->type->is_nullable() ? make_nullable(output) : output;
         field->type_descriptor.doris_type = field->type;
         return Status::OK();
     };
@@ -406,6 +414,19 @@ Status apply_output_bindings(const std::vector<format::FileColumnReadBinding>& b
         RETURN_IF_ERROR(bind(bind, binding, 0, fields));
     }
     return Status::OK();
+}
+
+bool ParquetColumnSchema::can_decode_uuid() const {
+    // Hudi can store UUIDs as unannotated FIXED(16). A decimal or text annotation
+    // takes precedence even when the physical width matches.
+    const auto& descriptor = type_descriptor;
+    if (!type || descriptor.physical_type != tparquet::Type::FIXED_LEN_BYTE_ARRAY ||
+        descriptor.fixed_length != 16 || descriptor.is_decimal || descriptor.is_string_annotation ||
+        !descriptor.unsupported_reason.empty()) {
+        return false;
+    }
+    const auto primitive = remove_nullable(type)->get_primitive_type();
+    return primitive == TYPE_STRING || primitive == TYPE_VARBINARY;
 }
 
 Status apply_variant_schema_overrides(
