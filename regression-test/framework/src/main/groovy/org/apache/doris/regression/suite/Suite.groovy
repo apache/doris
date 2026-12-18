@@ -162,6 +162,27 @@ class Suite implements GroovyInterceptable {
         return "'" + value.replace("'", "'\"'\"'") + "'"
     }
 
+    String getJdk17JavaExecutable() {
+        if (Runtime.version().feature() == 17) {
+            return new File(System.getProperty("java.home"), "bin/java").absolutePath
+        }
+        List<File> homes = []
+        String configuredHome = System.getenv("JDK_17")
+        if (configuredHome) {
+            homes.add(new File(configuredHome))
+        }
+        homes.addAll(new File("/usr/lib/jvm").listFiles()?.toList()?.sort { it.name } ?: [])
+        for (File home : homes) {
+            File java = new File(home, "bin/java")
+            File release = new File(home, "release")
+            if (java.canExecute() && release.isFile()
+                    && release.readLines().any { it ==~ /JAVA_VERSION="17(?:[.+-][^"]*)?"/ }) {
+                return java.absolutePath
+            }
+        }
+        throw new IllegalStateException("Set JDK_17 to a JDK 17 installation for the Spark connector fixtures.")
+    }
+
     List<String> getDorisConnectorTlsArgs() {
         if (!Boolean.parseBoolean(getConf("enableTLS", "false"))) {
             return Collections.emptyList()
