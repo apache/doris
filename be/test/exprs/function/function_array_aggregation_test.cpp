@@ -16,10 +16,7 @@
 // under the License.
 
 #include <cstddef>
-#include <cstdint>
-#include <cstring>
 #include <limits>
-#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,36 +28,10 @@
 #include "exprs/aggregate/aggregate_function_product.h"
 #include "exprs/function/function_test_util.h"
 #include "testutil/any_type.h"
+#include "testutil/poisoned_storage.h"
 
 namespace doris {
 using namespace ut_type;
-
-namespace function_array_aggregation_test {
-
-template <typename T>
-class PoisonedStorage {
-public:
-    template <typename... Args>
-    explicit PoisonedStorage(uint8_t pattern, Args&&... args) {
-        std::memset(_storage, pattern, sizeof(_storage));
-        _ptr = ::new (static_cast<void*>(_storage)) T(std::forward<Args>(args)...);
-    }
-
-    ~PoisonedStorage() { _ptr->~T(); }
-
-    PoisonedStorage(const PoisonedStorage&) = delete;
-    PoisonedStorage& operator=(const PoisonedStorage&) = delete;
-
-    T* get() { return _ptr; }
-    T& operator*() { return *_ptr; }
-    T* operator->() { return _ptr; }
-
-private:
-    alignas(T) unsigned char _storage[sizeof(T)];
-    T* _ptr = nullptr;
-};
-
-} // namespace function_array_aggregation_test
 template <typename T>
 struct AnyValue {
     T value {};
@@ -426,8 +397,8 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
     Arena arena;
 
     {
-        function_array_aggregation_test::PoisonedStorage<AggregateFunctionProduct<
-                TYPE_INT, TYPE_INT, AggregateFunctionProductData<TYPE_INT>>>
+        PoisonedStorage<AggregateFunctionProduct<TYPE_INT, TYPE_INT,
+                                                 AggregateFunctionProductData<TYPE_INT>>>
                 fn_storage(0xAA, DataTypes {std::make_shared<DataTypeInt32>()});
         auto& fn = *fn_storage;
         EXPECT_EQ(fn.test_scale(), 0u);
@@ -457,12 +428,12 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
     }
 
     {
-        function_array_aggregation_test::PoisonedStorage<AggregateFunctionProduct<
-                TYPE_DECIMAL128I, TYPE_DECIMAL128I, AggregateFunctionProductData<TYPE_DECIMAL128I>>>
+        PoisonedStorage<AggregateFunctionProduct<TYPE_DECIMAL128I, TYPE_DECIMAL128I,
+                                                 AggregateFunctionProductData<TYPE_DECIMAL128I>>>
                 dec_fn_storage(0xAA, DataTypes {std::make_shared<DataTypeDecimal128>(10, 2)});
         auto& dec_fn = *dec_fn_storage;
         EXPECT_EQ(dec_fn.test_scale(), 2u);
-        EXPECT_EQ(dec_fn.test_multiplier().value, 100);
+        ASSERT_EQ(dec_fn.test_multiplier().value, 100);
         AggregateFunctionGuard dec_state1(&dec_fn);
         AggregateFunctionGuard dec_state2(&dec_fn);
         dec_fn.reset(dec_state1.data());

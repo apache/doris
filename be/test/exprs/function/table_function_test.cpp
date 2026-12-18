@@ -20,12 +20,8 @@
 #include <gmock/gmock-spec-builders.h>
 #include <gtest/gtest-matchers.h>
 
-#include <cstdint>
-#include <cstring>
 #include <memory>
-#include <new>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "core/column/column_map.h"
@@ -50,38 +46,12 @@
 #include "runtime/runtime_state.h"
 #include "testutil/any_type.h"
 #include "testutil/desc_tbl_builder.h"
+#include "testutil/poisoned_storage.h"
 #include "util/jsonb_parser_simd.h"
 #include "util/jsonb_utils.h"
 #include "util/jsonb_writer.h"
 
 namespace doris {
-
-namespace table_function_test {
-
-template <typename T>
-class PoisonedStorage {
-public:
-    template <typename... Args>
-    explicit PoisonedStorage(uint8_t pattern, Args&&... args) {
-        std::memset(_storage, pattern, sizeof(_storage));
-        _ptr = ::new (static_cast<void*>(_storage)) T(std::forward<Args>(args)...);
-    }
-
-    ~PoisonedStorage() { _ptr->~T(); }
-
-    PoisonedStorage(const PoisonedStorage&) = delete;
-    PoisonedStorage& operator=(const PoisonedStorage&) = delete;
-
-    T* get() { return _ptr; }
-    T& operator*() { return *_ptr; }
-    T* operator->() { return _ptr; }
-
-private:
-    alignas(T) unsigned char _storage[sizeof(T)];
-    T* _ptr = nullptr;
-};
-
-} // namespace table_function_test
 
 using ::testing::_;
 using ::testing::DoAll;
@@ -1602,7 +1572,7 @@ TEST_F(TableFunctionTest, vexplode_bitmap_cardinality_exceeds_int_max) {
 
 TEST_F(TableFunctionTest, vexplode_outer_first_row_null) {
     init_expr_context(1);
-    table_function_test::PoisonedStorage<VExplodeTableFunction> explode_outer_storage(0xAA);
+    PoisonedStorage<VExplodeTableFunction> explode_outer_storage(0xAA);
     auto& explode_outer = *explode_outer_storage;
     EXPECT_EQ(explode_outer.test_array_offset(), 0u);
     explode_outer.set_outer();
@@ -1615,12 +1585,15 @@ TEST_F(TableFunctionTest, vexplode_outer_first_row_null) {
     auto elem_col = elem_type->create_column();
     elem_col->insert(Field::create_field<TYPE_INT>(10));
     elem_col->insert(Field::create_field<TYPE_INT>(20));
+    elem_col->insert(Field::create_field<TYPE_INT>(30));
     auto offsets_col = ColumnOffset64::create();
     offsets_col->insert_value(0);
     offsets_col->insert_value(2);
+    offsets_col->insert_value(3);
     auto arr_nested = ColumnArray::create(std::move(elem_col), std::move(offsets_col));
     auto arr_null_map = ColumnUInt8::create();
     arr_null_map->insert_value(1);
+    arr_null_map->insert_value(0);
     arr_null_map->insert_value(0);
     auto input_col = ColumnNullable::create(std::move(arr_nested), std::move(arr_null_map));
 
@@ -1664,13 +1637,23 @@ TEST_F(TableFunctionTest, vexplode_outer_first_row_null) {
     EXPECT_EQ(out_data[1], 10);
     EXPECT_EQ(out_data[2], 20);
 
+    explode_outer.process_row(2);
+    EXPECT_FALSE(explode_outer.current_empty());
+    ASSERT_EQ(explode_outer.test_array_offset(), 2u);
+    int step2 = explode_outer.get_value(out_col, 10);
+    EXPECT_EQ(step2, 1);
+    EXPECT_TRUE(explode_outer.eos());
+    ASSERT_EQ(out_col->size(), 4u);
+    EXPECT_FALSE(out_col->is_null_at(3));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(out_nullable.get_nested_column()).get_data()[3], 30);
+
     explode_outer.process_close();
     EXPECT_EQ(explode_outer.test_array_offset(), 0u);
 }
 
 TEST_F(TableFunctionTest, vexplode_map_outer_first_row_null) {
     init_expr_context(1);
-    table_function_test::PoisonedStorage<VExplodeMapTableFunction> explode_map_outer_storage(0xAA);
+    PoisonedStorage<VExplodeMapTableFunction> explode_map_outer_storage(0xAA);
     auto& explode_map_outer = *explode_map_outer_storage;
     EXPECT_EQ(explode_map_outer.test_collection_offset(), 0u);
     explode_map_outer.set_outer();
@@ -1684,16 +1667,20 @@ TEST_F(TableFunctionTest, vexplode_map_outer_first_row_null) {
     auto key_col = key_type->create_column();
     key_col->insert(Field::create_field<TYPE_STRING>("k1"));
     key_col->insert(Field::create_field<TYPE_STRING>("k2"));
+    key_col->insert(Field::create_field<TYPE_STRING>("k3"));
     auto val_col = val_type->create_column();
     val_col->insert(Field::create_field<TYPE_INT>(10));
     val_col->insert(Field::create_field<TYPE_INT>(20));
+    val_col->insert(Field::create_field<TYPE_INT>(30));
     auto offsets_col = ColumnOffset64::create();
     offsets_col->insert_value(0);
     offsets_col->insert_value(2);
+    offsets_col->insert_value(3);
     auto map_nested =
             ColumnMap::create(std::move(key_col), std::move(val_col), std::move(offsets_col));
     auto map_null_map = ColumnUInt8::create();
     map_null_map->insert_value(1);
+    map_null_map->insert_value(0);
     map_null_map->insert_value(0);
     auto input_col = ColumnNullable::create(std::move(map_nested), std::move(map_null_map));
 
@@ -1760,6 +1747,25 @@ TEST_F(TableFunctionTest, vexplode_map_outer_first_row_null) {
         const auto& v_data = assert_cast<const ColumnInt32&>(v_col.get_nested_column()).get_data();
         EXPECT_EQ(v_data[1], 10);
         EXPECT_EQ(v_data[2], 20);
+    }
+
+    explode_map_outer.process_row(2);
+    EXPECT_FALSE(explode_map_outer.current_empty());
+    ASSERT_EQ(explode_map_outer.test_collection_offset(), 2u);
+
+    int step2 = explode_map_outer.get_value(out_col, 10);
+    EXPECT_EQ(step2, 1);
+    EXPECT_TRUE(explode_map_outer.eos());
+    ASSERT_EQ(out_col->size(), 4u);
+    {
+        const auto& nullable_out = assert_cast<const ColumnNullable&>(*out_col);
+        const auto& struct_out = assert_cast<const ColumnStruct&>(nullable_out.get_nested_column());
+        const auto& k_col = assert_cast<const ColumnNullable&>(struct_out.get_column(0));
+        const auto& v_col = assert_cast<const ColumnNullable&>(struct_out.get_column(1));
+        EXPECT_FALSE(nullable_out.is_null_at(3));
+        EXPECT_EQ(k_col.get_nested_column().get_data_at(3).to_string(), "k3");
+        const auto& v_data = assert_cast<const ColumnInt32&>(v_col.get_nested_column()).get_data();
+        EXPECT_EQ(v_data[3], 30);
     }
 
     explode_map_outer.process_close();
