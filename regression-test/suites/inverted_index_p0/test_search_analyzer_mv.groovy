@@ -95,6 +95,13 @@ suite("test_search_analyzer_mv", "p0") {
                    WHERE SEARCH('body:app', IF(id = 1, '{}', '{"mode":"standard"}'))"""
             exception "SEARCH options must be a constant JSON string"
         }
+        for (String predicate in ["SEARCH('body:app', IF(TRUE, 'null', body))", "mv_analyzer_search('null')"]) {
+            test {
+                sql """CREATE MATERIALIZED VIEW mv_analyzer_sync AS
+                       SELECT id AS doc_id FROM mv_analyzer_docs WHERE ${predicate}"""
+                exception "SEARCH options must be a JSON object"
+            }
+        }
         // With data, slot binding sees the options after the equal branches fold away.
         def viaAlias = "SELECT id FROM mv_analyzer_docs WHERE mv_analyzer_search"
         def foldedOptions = "CONCAT(IF(id = 1, ${options}, ${options}), '')"

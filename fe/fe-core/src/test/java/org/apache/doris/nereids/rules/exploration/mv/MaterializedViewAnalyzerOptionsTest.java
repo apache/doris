@@ -132,6 +132,57 @@ class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
     }
 
     @Test
+    void syncSearchRejectsSqlNullOptions() {
+        assertInvalidOptions("CAST(NULL AS STRING)", "constant JSON string");
+        assertInvalidOptions("IF(TRUE, CAST(NULL AS STRING), body)", "constant JSON string");
+    }
+
+    @Test
+    void syncSearchRequiresAnOptionsObject() {
+        assertInvalidOptions("'null'", "SEARCH options must be a JSON object");
+        assertInvalidOptions("IF(TRUE, 'null', body)", "SEARCH options must be a JSON object");
+        assertInvalidOptions("'{invalid'", "Invalid search options JSON");
+    }
+
+    private void assertInvalidOptions(String options, String message) {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> validateSync("SEARCH('body:app', " + options + ")"), options);
+        Assertions.assertTrue(error.getMessage().contains(message), error.getMessage());
+    }
+
+    @Test
+    void syncSearchSimplifiesTheSelectedValue() throws Exception {
+        validateSync("SEARCH('body:app', IF(id <=> id, '{}', body))");
+        validateSync("SEARCH('body:app', CASE WHEN id <=> id THEN '{}' ELSE body END)");
+        validateSync("SEARCH('body:app', IF(TRUE, '{}', 'not json'))");
+        validateSync("SEARCH('body:app', '')");
+    }
+
+    @Test
+    void syncSearchChecksWrappedChoicesButNotConditions() throws Exception {
+        String optIn = "'{\"search_analyzer\":\"standard\"}'";
+        validateSync("SEARCH('body:app', IF(TRUE, '{}', COALESCE('{}', body)))");
+        validateSync("SEARCH('body:app', IF(" + optIn + " IS NOT NULL, '{}', body))");
+        assertSyncAnalyzerRejected("SEARCH('body:app', IF(TRUE, '{}', COALESCE(" + optIn + ", body)))");
+        assertSyncAnalyzerRejected("SEARCH('body:app', IF(TRUE, '{}', COALESCE(body, " + optIn + ")))");
+        assertSyncAnalyzerRejected("SEARCH('body:app', IF(TRUE, '{}', CONCAT(IF(id = 1, " + optIn + ", '{}'), '')))");
+    }
+
+    @Test
+    void syncSearchFollowsProjectedOptionsThroughAliases() throws Exception {
+        createFunction("CREATE ALIAS FUNCTION mv_search_projected(STRING) WITH PARAMETER(opts) "
+                + "AS SEARCH('body:app', opts)");
+        String source = "(SELECT id, c AS d FROM (SELECT id, b AS c FROM "
+                + "(SELECT id, a AS b FROM (SELECT id, %s AS a FROM docs) t1) t2) t3) t4";
+        String legacy = String.format(source, "'{}'");
+        String optIn = String.format(source, "'{\"index_analyzers\":{\"body\":\"standard\"}}'");
+        for (String call : new String[] {"SEARCH('body:app', ", "mv_search_projected("}) {
+            validateSync(legacy, call + "d)");
+            assertSyncAnalyzerRejected(optIn, call + "IF(TRUE, '{}', d))");
+        }
+    }
+
+    @Test
     void syncSearchChecksExpandedAliasBody() throws Exception {
         createFunction("CREATE ALIAS FUNCTION mv_search_body(STRING) WITH PARAMETER(q) "
                 + "AS SEARCH(q, '{\"search_analyzer\":\"standard\"}')");

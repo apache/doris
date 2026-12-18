@@ -47,6 +47,7 @@ import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
 import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
@@ -205,17 +206,22 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
      * @throws Exception auth denied
      */
     public void validate(ConnectContext ctx) throws Exception {
-        CascadesContext context = analyzeDefinition(ctx);
-        MaterializedViewUtils.checkSyncAnalyzerOptions(ctx.getStatementContext(),
+        PlanValidator validator = new PlanValidator();
+        CascadesContext context = analyzeDefinition(ctx, validator);
+        // Use the same bottom-up projection substitutions that produced the stored filter.
+        MaterializedViewUtils.checkSyncAnalyzerOptions(ctx.getStatementContext(), validator.context.exprReplaceMap,
                 options -> foldSearchOptions(options, context));
     }
 
     /** Reconstruct the stored columns and filter during replay without applying new creation restrictions. */
     public CascadesContext analyzeDefinition(ConnectContext ctx) throws Exception {
+        return analyzeDefinition(ctx, new PlanValidator());
+    }
+
+    private CascadesContext analyzeDefinition(ConnectContext ctx, PlanValidator planValidator) throws Exception {
         Pair<LogicalPlan, CascadesContext> result = analyzeLogicalPlan(logicalPlan, ctx);
         CheckPrivileges checkPrivileges = new CheckPrivileges();
         checkPrivileges.rewriteRoot(result.first, result.second.getCurrentJobContext());
-        PlanValidator planValidator = new PlanValidator();
         planValidator.validate(result.first, result.second);
         mvColumnItemList = planValidator.context.selectItems;
         whereClauseItem = planValidator.context.filterItem;
@@ -240,7 +246,11 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
         boolean skipFold = session.isDebugSkipFoldConstant();
         try {
             session.setDebugSkipFoldConstant(false);
-            return FoldConstantRule.evaluate(options, new ExpressionRewriteContext(context));
+            // Ordinary queries simplify conditions such as id <=> id before binding SEARCH.
+            ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(context);
+            Expression simplified = ExpressionNormalizationAndOptimization.NO_MIN_MAX_RANGE_INSTANCE
+                    .rewrite(options, rewriteContext);
+            return FoldConstantRule.evaluate(simplified, rewriteContext);
         } finally {
             session.setDebugSkipFoldConstant(skipFold);
         }
