@@ -247,6 +247,11 @@ public:
 
     Index max_processed() const { return _max_processed; }
 
+    // A snapshot copies the elements of each vector, excluding spare capacity.
+    size_t compact_bytes() const {
+        return total_size() * sizeof(Centroid) + _cumulative.size() * sizeof(Weight);
+    }
+
     size_t allocated_bytes() const {
         return (_processed.capacity() + _unprocessed.capacity()) * sizeof(Centroid) +
                _cumulative.capacity() * sizeof(Weight);

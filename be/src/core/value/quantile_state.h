@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -59,10 +60,11 @@ public:
     // The destination block must own its columns, including nested columns.
     static void own_batch_digests(MutableBlock& block, size_t first_row);
 
-    // Pin a private snapshot per distinct holder across all blocks of a cache entry.
-    // Stop once the retained capacity (absent from Block::allocated_bytes()) exceeds
-    // budget. The caller must discard the entry when the returned size exceeds budget.
-    static size_t own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget);
+    // Each distinct digest in an entry has one immutable snapshot. On failure to
+    // fit the budget, discard the unpublished blocks. The counter follows readers
+    // that keep a snapshot alive after eviction.
+    static bool own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
+                                  std::shared_ptr<std::atomic<size_t>>& digest_bytes);
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;

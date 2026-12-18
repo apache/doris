@@ -32,6 +32,11 @@ public:
         }
     }
 
+    // Called once, outside the shard lock, just before a pruned value is deleted.
+    // Values with shared payloads can release their references and report the
+    // bytes still held by readers. The full charge always leaves the LRU.
+    virtual size_t release_for_prune() { return 0; }
+
     void set_tracking_bytes(size_t tracking_bytes,
                             const std::shared_ptr<MemTrackerLimiter>& mem_tracker,
                             size_t value_tracking_bytes,

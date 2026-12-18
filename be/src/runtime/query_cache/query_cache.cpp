@@ -17,6 +17,7 @@
 
 #include "runtime/query_cache/query_cache.h"
 
+#include <atomic>
 #include <limits>
 
 #include "cloud/config.h"
@@ -73,7 +74,9 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
                           const std::vector<int>& slot_orders, int64_t cache_size,
                           int64_t delta_count, int64_t entry_max_bytes) {
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
-    if (cache_size > entry_max_bytes) {
+    // A disabled BE uses a dummy LRU. Staging blocks for it can fail a query
+    // at EOS even though it cannot retain the result.
+    if (cache_size > entry_max_bytes || get_capacity() == 0) {
         return Status::OK();
     }
     CacheResult cache_result;
@@ -88,15 +91,18 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
     // Its buffers are already accounted by the cache allocator. Only the original
     // estimate belongs in the LRU's manual value tracking.
     const auto budget = static_cast<size_t>(entry_max_bytes - cache_size);
-    size_t digest_bytes;
-    RETURN_IF_CATCH_EXCEPTION(digest_bytes =
-                                      QuantileState::own_cache_digests(cache_result, budget));
-    if (digest_bytes > budget) {
+    std::shared_ptr<std::atomic<size_t>> digest_bytes;
+    bool fits;
+    RETURN_IF_CATCH_EXCEPTION(
+            fits = QuantileState::own_cache_digests(cache_result, budget, digest_bytes));
+    if (!fits) {
         return Status::OK();
     }
-    const auto charge = cache_size + static_cast<int64_t>(digest_bytes);
+    const auto retained = digest_bytes ? digest_bytes->load(std::memory_order_relaxed) : 0;
+    const auto charge = cache_size + static_cast<int64_t>(retained);
     auto cache_value_ptr = std::make_unique<QueryCache::CacheValue>(
             version, std::move(cache_result), slot_orders, delta_count, charge);
+    cache_value_ptr->digest_bytes = std::move(digest_bytes);
 
     QueryCacheHandle handle(this, LRUCachePolicy::insert(key, cache_value_ptr.release(), charge,
                                                          cache_size, CachePriority::NORMAL));

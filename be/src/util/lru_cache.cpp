@@ -191,6 +191,21 @@ LRUCache::~LRUCache() {
     prune();
 }
 
+static PrunedInfo free_pruned_entries(LRUHandle* head) {
+    PrunedInfo info;
+    while (head != nullptr) {
+        auto* value = static_cast<LRUCacheValueBase*>(head->value);
+        const auto retained = value == nullptr ? 0 : value->release_for_prune();
+        DCHECK_LE(retained, head->total_size);
+        ++info.pruned_count;
+        info.pruned_size += head->total_size - retained;
+        auto* next = head->next;
+        head->free();
+        head = next;
+    }
+    return info;
+}
+
 PrunedInfo LRUCache::set_capacity(size_t capacity) {
     LRUHandle* last_ref_list = nullptr;
     {
@@ -203,16 +218,7 @@ PrunedInfo LRUCache::set_capacity(size_t capacity) {
         _evict_from_lru(0, &last_ref_list);
     }
 
-    int64_t pruned_count = 0;
-    int64_t pruned_size = 0;
-    while (last_ref_list != nullptr) {
-        ++pruned_count;
-        pruned_size += last_ref_list->total_size;
-        LRUHandle* next = last_ref_list->next;
-        last_ref_list->free();
-        last_ref_list = next;
-    }
-    return {pruned_count, pruned_size};
+    return free_pruned_entries(last_ref_list);
 }
 
 uint64_t LRUCache::get_lookup_count() {
@@ -633,16 +639,7 @@ PrunedInfo LRUCache::prune() {
             to_remove_head = old;
         }
     }
-    int64_t pruned_count = 0;
-    int64_t pruned_size = 0;
-    while (to_remove_head != nullptr) {
-        ++pruned_count;
-        pruned_size += to_remove_head->total_size;
-        LRUHandle* next = to_remove_head->next;
-        to_remove_head->free();
-        to_remove_head = next;
-    }
-    return {pruned_count, pruned_size};
+    return free_pruned_entries(to_remove_head);
 }
 
 PrunedInfo LRUCache::prune_if(CachePrunePredicate pred, bool lazy_mode) {
@@ -675,16 +672,7 @@ PrunedInfo LRUCache::prune_if(CachePrunePredicate pred, bool lazy_mode) {
             p = next;
         }
     }
-    int64_t pruned_count = 0;
-    int64_t pruned_size = 0;
-    while (to_remove_head != nullptr) {
-        ++pruned_count;
-        pruned_size += to_remove_head->total_size;
-        LRUHandle* next = to_remove_head->next;
-        to_remove_head->free();
-        to_remove_head = next;
-    }
-    return {pruned_count, pruned_size};
+    return free_pruned_entries(to_remove_head);
 }
 
 void LRUCache::for_each_entry(const std::function<void(const LRUHandle*)>& visitor) {
