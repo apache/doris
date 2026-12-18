@@ -37,6 +37,7 @@ import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.JobType;
+import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.common.TaskType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.load.FailMsg;
@@ -45,11 +46,13 @@ import org.apache.doris.load.loadv2.LoadStatistic;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.mysql.privilege.Privilege;
 import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ShowResultSetMetaData;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TCell;
 import org.apache.doris.thrift.TRow;
@@ -85,7 +88,8 @@ import java.util.stream.Collectors;
 @EqualsAndHashCode(callSuper = true)
 @Data
 @Log4j2
-public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> implements GsonPostProcessable {
+public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> implements GsonPostProcessable,
+        NeedAuditEncryption {
 
     public static final ImmutableList<Column> SCHEMA = ImmutableList.<Column>builder()
             .add(new Column("Id", ScalarType.createStringType()))
@@ -140,6 +144,13 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
     @Deprecated
     @SerializedName("tis")
     ConcurrentLinkedQueue<Long> historyTaskIdList = new ConcurrentLinkedQueue<>();
+    // Only immediate S3 jobs set this. Table INSERT jobs and old images keep the worker default.
+    @SerializedName("s3SqlMode")
+    private Long s3SqlMode;
+    @SerializedName("s3Catalog")
+    private String s3Catalog;
+    @SerializedName("s3ExecutionClaimed")
+    private volatile boolean s3ExecutionClaimed;
     @SerializedName("did")
     private final long dbId;
     @SerializedName("ln")
@@ -273,6 +284,13 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
         List<InsertTask> newTasks = new ArrayList<>();
         if (plans.isEmpty()) {
             InsertTask task = new InsertTask(labelName, getCurrentDbName(), getExecuteSql(), getCreateUser());
+            if (s3SqlMode != null) {
+                task.setS3SqlMode(s3SqlMode);
+                task.setS3Catalog(s3Catalog);
+                // commonCreateTasks holds the creation lock until recordTasks journals this claim.
+                // A retry with a new query id would append a second set of objects.
+                s3ExecutionClaimed = true;
+            }
             newTasks.add(task);
         } else {
             // use for load stmt
@@ -291,6 +309,10 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
 
     public void recordTasks(List<InsertTask> tasks) {
         if (Config.max_persistence_task_count < 1) {
+            // Disabling task history must not disable the durable S3 execution claim.
+            if (s3ExecutionClaimed) {
+                logUpdateOperation();
+            }
             return;
         }
         insertTaskQueue.addAll(tasks);
@@ -303,9 +325,24 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
         Env.getCurrentEnv().getEditLog().logUpdateJob(this);
     }
 
-    @Override
-    public void cancelTaskById(long taskId) throws JobException {
-        super.cancelTaskById(taskId);
+    /** Called on leader startup after replay, before the scheduler can dispatch work. */
+    public void recoverInterruptedS3Job() {
+        if (!s3ExecutionClaimed || getJobStatus() != JobStatus.RUNNING) {
+            return;
+        }
+        // S3 writes cannot commit atomically with the FE journal. Even a pending task
+        // in the last snapshot may already have written all its files.
+        String message = "S3 job interrupted by leader change. Check the output before resubmitting.";
+        setJobStatus(JobStatus.STOPPED);
+        setFinishTimeMs(System.currentTimeMillis());
+        failMsg = new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, message);
+        getFailedTaskCount().incrementAndGet();
+        for (InsertTask task : insertTaskQueue) {
+            task.setStatus(TaskStatus.FAILED);
+            task.setErrMsg(message);
+            task.setFinishTimeMs(getFinishTimeMs());
+        }
+        logUpdateOperation();
     }
 
     @Override
@@ -323,7 +360,27 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
 
     @Override
     public boolean isReadyForScheduling(Map<Object, Object> taskContext) {
-        return CollectionUtils.isEmpty(getRunningTasks());
+        // commonCreateTasks repeats this check under the same lock used to stop or pause the job.
+        return (s3SqlMode == null || getJobStatus() == JobStatus.RUNNING)
+                && !s3ExecutionClaimed && CollectionUtils.isEmpty(getRunningTasks());
+    }
+
+    @Override
+    public void updateJobStatus(JobStatus newStatus) throws JobException {
+        // FINISHED is delivered with the task monitor held. Stop takes that monitor to cancel the task.
+        if (s3SqlMode == null || newStatus == JobStatus.FINISHED) {
+            super.updateJobStatus(newStatus);
+            return;
+        }
+        getCreateTaskLock().lock();
+        try {
+            if (newStatus == JobStatus.RUNNING && getJobStatus() == JobStatus.PAUSED && s3ExecutionClaimed) {
+                throw new JobException("Cannot resume a claimed S3 job. Check the output before resubmitting.");
+            }
+            super.updateJobStatus(newStatus);
+        } finally {
+            getCreateTaskLock().unlock();
+        }
     }
 
     @Override
@@ -551,6 +608,35 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
     }
 
     @Override
+    public boolean needAuditEncryption() {
+        return true;
+    }
+
+    private String getDisplaySql() {
+        if (StringUtils.isEmpty(getExecuteSql())) {
+            return getExecuteSql();
+        }
+        if (StringUtils.isEmpty(getEncryptedSql())) {
+            try {
+                setEncryptedSql(s3SqlMode == null ? geneEncryptionSQL(getExecuteSql())
+                        : SqlModeHelper.withSqlMode(s3SqlMode, () -> geneEncryptionSQL(getExecuteSql())));
+            } catch (Exception e) {
+                // Never fall back to credentials from the persisted SQL if masking fails.
+                log.warn("Failed to mask INSERT JOB SQL, job id: {}", getJobId());
+                return "<redacted>";
+            }
+        }
+        return getEncryptedSql();
+    }
+
+    @Override
+    public List<String> getCommonShowInfo() {
+        List<String> info = super.getCommonShowInfo();
+        info.set(6, getDisplaySql());
+        return info;
+    }
+
+    @Override
     public TRow getTvfInfo() {
         TRow trow = new TRow();
         trow.addToColumnValue(new TCell().setStringVal(String.valueOf(getJobId())));
@@ -559,7 +645,7 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
         trow.addToColumnValue(new TCell().setStringVal(getJobConfig().getExecuteType().name()));
         trow.addToColumnValue(new TCell().setStringVal(getJobConfig().convertRecurringStrategyToString()));
         trow.addToColumnValue(new TCell().setStringVal(getJobStatus().name()));
-        trow.addToColumnValue(new TCell().setStringVal(getExecuteSql()));
+        trow.addToColumnValue(new TCell().setStringVal(getDisplaySql()));
         trow.addToColumnValue(new TCell().setStringVal(TimeUtils.longToTimeString(getCreateTimeMs())));
         trow.addToColumnValue(new TCell().setStringVal(String.valueOf(getSucceedTaskCount().get())));
         trow.addToColumnValue(new TCell().setStringVal(String.valueOf(getFailedTaskCount().get())));

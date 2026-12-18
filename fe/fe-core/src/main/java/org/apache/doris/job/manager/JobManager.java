@@ -103,6 +103,11 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
     }
 
     public void start() {
+        for (T job : jobMap.values()) {
+            if (job instanceof InsertJob) {
+                ((InsertJob) job).recoverInterruptedS3Job();
+            }
+        }
         jobScheduler = new JobScheduler<T, C>(jobMap);
         jobScheduler.start();
         streamingTaskScheduler = new StreamingTaskScheduler();
