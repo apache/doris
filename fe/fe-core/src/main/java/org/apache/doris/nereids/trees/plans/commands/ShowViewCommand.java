@@ -114,15 +114,20 @@ public class ShowViewCommand extends ShowCommand {
         LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(sql);
         StatementContext statementContext = new StatementContext(ctx,
                 new OriginStatement(sql, 0));
-        NereidsPlanner planner = new NereidsPlanner(statementContext);
-        if (ctx.getStatementContext() == null) {
-            ctx.setStatementContext(statementContext);
-        }
-        planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
-        LogicalPlan logicalPlan = (LogicalPlan) planner.getCascadesContext().getRewritePlan();
+        StatementContext previousContext = ctx.getStatementContext();
+        boolean wasExpandingDorisView = statementContext.exchangeExpandingDorisView(true);
+        ctx.setStatementContext(statementContext);
+        try {
+            NereidsPlanner planner = new NereidsPlanner(statementContext);
+            planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
+            LogicalPlan logicalPlan = (LogicalPlan) planner.getCascadesContext().getRewritePlan();
 
-        return PlanUtils.getLogicalScanFromRootPlan(logicalPlan).stream()
-                .map(plan -> new TableNameInfo(plan.getTable().getFullQualifiers())).collect(Collectors.toList());
+            return PlanUtils.getLogicalScanFromRootPlan(logicalPlan).stream()
+                    .map(plan -> new TableNameInfo(plan.getTable().getFullQualifiers())).collect(Collectors.toList());
+        } finally {
+            statementContext.exchangeExpandingDorisView(wasExpandingDorisView);
+            ctx.setStatementContext(previousContext);
+        }
     }
 
     @Override

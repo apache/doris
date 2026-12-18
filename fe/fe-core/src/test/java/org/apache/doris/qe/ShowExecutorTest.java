@@ -30,6 +30,7 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
@@ -42,6 +43,10 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.systable.NativeSysTable;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.DescribeCommand;
 import org.apache.doris.nereids.trees.plans.commands.HelpCommand;
@@ -59,6 +64,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -355,6 +363,46 @@ public class ShowExecutorTest {
         }
 
         Assertions.assertFalse(resultSet.next());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testShowViewScopesStoredViewAnalysis(boolean failAnalysis) throws Exception {
+        ctx.setEnv(env);
+        StatementContext previous = failAnalysis ? null : new StatementContext();
+        ctx.setStatementContext(previous);
+        String viewSql = "SELECT 1";
+        View view = Mockito.mock(View.class);
+        Mockito.when(view.getInlineViewDef()).thenReturn(viewSql);
+        Database database = catalog.getDbNullable("testDb");
+        Mockito.doReturn(Lists.newArrayList(view)).when(database).getViewsOnIdOrder();
+        CascadesContext cascades = Mockito.mock(CascadesContext.class);
+        Mockito.doReturn(new NereidsParser().parseSingle(viewSql)).when(cascades).getRewritePlan();
+        IllegalStateException failure = new IllegalStateException("Test analysis failure");
+
+        try (MockedConstruction<NereidsPlanner> ignored = Mockito.mockConstruction(NereidsPlanner.class,
+                (planner, construction) -> {
+                    StatementContext statement = (StatementContext) construction.arguments().get(0);
+                    Mockito.when(planner.getCascadesContext()).thenReturn(cascades);
+                    Mockito.when(planner.planWithLock(Mockito.any(), Mockito.any(), Mockito.any()))
+                            .thenAnswer(invocation -> {
+                                Assertions.assertSame(statement, ConnectContext.get().getStatementContext());
+                                Assertions.assertTrue(statement.isExpandingDorisView());
+                                if (failAnalysis) {
+                                    throw failure;
+                                }
+                                return invocation.getArgument(0);
+                            });
+                })) {
+            ShowViewCommand command = new ShowViewCommand("testDb", new TableNameInfo(internalCtl, "testDb", "testTbl"));
+            if (failAnalysis) {
+                Assertions.assertSame(failure,
+                        Assertions.assertThrows(IllegalStateException.class, () -> command.doRun(ctx, null)));
+            } else {
+                Assertions.assertFalse(command.doRun(ctx, null).next());
+            }
+            Assertions.assertSame(previous, ctx.getStatementContext());
+        }
     }
 
     @Test
