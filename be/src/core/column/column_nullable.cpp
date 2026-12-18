@@ -580,10 +580,10 @@ bool has_ordered_sample(const ColumnNullable& column, int null_direction_hint) {
 void ColumnNullable::get_permutation(bool reverse, size_t limit, int null_direction_hint,
                                      HybridSorter& sorter, Permutation& res) const {
     const bool nulls_last = (null_direction_hint > 0) != reverse;
-    // Only probe fixed-width keys. In particular, strings and collections sort in full
-    // regardless of the nested limit, so scanning their null map would be wasted work.
+    // Moving NULLs can only increase the requested nested limit. Skip sampling and
+    // counting if even the original limit requires a full sort (e.g. VARBINARY).
     size_t nested_limit = 0;
-    if (limit != 0 && limit < size() && !is_variable_length() &&
+    if (limit != 0 && get_nested_column().can_use_partial_sort(limit) &&
         !has_ordered_sample(*this, null_direction_hint)) {
         const auto& null_map = get_null_map_data();
         const size_t non_nulls = simd::count_zero_num(

@@ -24,13 +24,16 @@
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable_test.h"
+#include "core/column/column_varbinary.h"
 #include "core/column/column_vector.h"
+#include "core/column/common_column_test.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -47,7 +50,7 @@ namespace {
 void check_nullable_limit(const ColumnNullable& col, bool reverse, int hint,
                           bool expect_partial_sort) {
     IColumn::Permutation expected;
-    col.get_permutation_default(reverse, 0, hint, expected);
+    CommonColumnTest::stable_get_column_permutation(col, !reverse, 0, hint, expected);
     for (size_t limit : {1, 4, 5, 8, 60, 64, 65}) {
         SCOPED_TRACE(testing::Message()
                      << "reverse=" << reverse << " hint=" << hint << " limit=" << limit);
@@ -55,6 +58,12 @@ void check_nullable_limit(const ColumnNullable& col, bool reverse, int hint,
         IColumn::Permutation actual;
         col.get_permutation(reverse, limit, hint, sorter, actual);
         ASSERT_EQ(col.size(), actual.size());
+        std::vector<bool> seen(col.size());
+        for (auto row : actual) {
+            ASSERT_LT(row, col.size());
+            ASSERT_FALSE(seen[row]);
+            seen[row] = true;
+        }
         for (size_t i = 0; i < std::min(limit, col.size()); ++i) {
             EXPECT_EQ(0, col.compare_at(actual[i], expected[i], col, hint));
         }
@@ -65,6 +74,22 @@ void check_nullable_limit(const ColumnNullable& col, bool reverse, int hint,
     }
 }
 } // namespace
+
+TEST(ColumnNullableTest, NestedPartialSortEligibility) {
+    auto ints = ColumnInt32::create(64, 0);
+    EXPECT_FALSE(ints->can_use_partial_sort(0));
+    EXPECT_TRUE(ints->can_use_partial_sort(8));
+    EXPECT_FALSE(ints->can_use_partial_sort(9));
+
+    auto decimals = ColumnDecimal64::create(64, 2);
+    EXPECT_TRUE(decimals->can_use_partial_sort(7));
+    EXPECT_FALSE(decimals->can_use_partial_sort(8));
+    decimals->resize(65);
+    EXPECT_TRUE(decimals->can_use_partial_sort(8));
+
+    auto binary = ColumnVarbinary::create(64);
+    EXPECT_FALSE(binary->can_use_partial_sort(1));
+}
 
 TEST(ColumnNullableTest, PermutationWithLimit) {
     constexpr size_t rows = 64;
