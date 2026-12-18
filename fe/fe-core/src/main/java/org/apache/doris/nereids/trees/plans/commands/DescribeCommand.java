@@ -98,8 +98,6 @@ public class DescribeCommand extends ShowCommand {
     private record TvfDefinition(String name, String alias, Map<String, String> params) {
     }
 
-    private List<List<String>> rows = new LinkedList<List<String>>();
-
     public DescribeCommand(TableNameInfo dbTableName, boolean isAllTables, PartitionNamesInfo partitionNames) {
         super(PlanType.DESCRIBE);
         this.dbTableName = dbTableName;
@@ -198,6 +196,7 @@ public class DescribeCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        List<List<String>> rows = new LinkedList<>();
         TableValuedFunctionRefInfo tvfRef = null;
         if (dbTableName != null) {
             dbTableName.analyze(ctx.getNameSpaceContext());

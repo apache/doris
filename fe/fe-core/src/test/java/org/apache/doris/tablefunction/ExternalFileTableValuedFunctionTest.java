@@ -50,6 +50,7 @@ import org.apache.doris.proto.Types.PScalarType;
 import org.apache.doris.proto.Types.PStructField;
 import org.apache.doris.proto.Types.PTypeNode;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.thrift.TBrokerFileStatus;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TPrimitiveType;
@@ -59,6 +60,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -169,6 +171,23 @@ public class ExternalFileTableValuedFunctionTest {
                     () -> describe.doRun(ctx, null));
             Mockito.verify(access).checkResourcePriv(ctx, "external_source", PrivPredicate.USAGE);
             Mockito.verifyNoInteractions(resourceMgr);
+        }
+    }
+
+    @Test
+    public void testRepeatedDescribeReturnsOnlyTheCurrentSchema() throws Exception {
+        DescribeCommand describe = new DescribeCommand(S3TableValuedFunction.NAME, null, Map.of());
+        ConnectContext ctx = new ConnectContext();
+        try (MockedConstruction<S3TableValuedFunction> ignored = Mockito.mockConstruction(S3TableValuedFunction.class,
+                (tvf, construction) -> {
+                    Mockito.when(tvf.getTableName()).thenReturn(S3TableValuedFunction.NAME);
+                    Mockito.when(tvf.getTableColumns()).thenReturn(List.of(
+                            new Column("col_" + construction.getCount(), PrimitiveType.INT)));
+                })) {
+            ShowResultSet first = describe.doRun(ctx, null);
+            ShowResultSet second = describe.doRun(ctx, null);
+            Assertions.assertEquals(List.of("col_1"), Lists.transform(first.getResultRows(), row -> row.get(0)));
+            Assertions.assertEquals(List.of("col_2"), Lists.transform(second.getResultRows(), row -> row.get(0)));
         }
     }
 

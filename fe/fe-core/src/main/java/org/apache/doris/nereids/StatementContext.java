@@ -281,6 +281,7 @@ public class StatementContext implements Closeable {
     // prepared-statement context drops it per execution via resetConnectorStatementScope() (see
     // ExecuteCommand) so one execution's cached tables never leak into the next.
     private ConnectorStatementScopeImpl connectorStatementScope;
+    private final ConnectorStatementScope borrowedConnectorStatementScope;
     // Connector exports are shared per SessionVariable instance until invalidation or an execution reset,
     // avoiding repeated reflection while observing hints parsed after a view metadata session was created.
     private Map<String, String> connectorSessionProperties;
@@ -491,6 +492,12 @@ public class StatementContext implements Closeable {
         this(connectContext, originStatement, 0);
     }
 
+    /** Uses an enclosing connector scope for read-only analysis while the enclosing owner manages its lifetime. */
+    public StatementContext(ConnectContext connectContext, OriginStatement originStatement,
+            ConnectorStatementScope borrowedConnectorStatementScope) {
+        this(connectContext, originStatement, 0, false, borrowedConnectorStatementScope);
+    }
+
     /**
      * StatementContext
      */
@@ -500,9 +507,15 @@ public class StatementContext implements Closeable {
 
     private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
             boolean showQuery) {
+        this(connectContext, originStatement, initialId, showQuery, null);
+    }
+
+    private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
+            boolean showQuery, ConnectorStatementScope borrowedConnectorStatementScope) {
         this.connectContext = connectContext;
         this.originStatement = originStatement;
         this.showQuery = showQuery;
+        this.borrowedConnectorStatementScope = borrowedConnectorStatementScope;
         exprIdGenerator = ExprId.createGenerator(initialId);
         if (!showQuery && connectContext != null && connectContext.getSessionVariable() != null) {
             if (CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
@@ -1411,6 +1424,9 @@ public class StatementContext implements Closeable {
      * share it across the statement's read + write resolvers.
      */
     public synchronized ConnectorStatementScope getOrCreateConnectorStatementScope() {
+        if (borrowedConnectorStatementScope != null) {
+            return borrowedConnectorStatementScope;
+        }
         if (this.connectorStatementScope == null) {
             this.connectorStatementScope = new ConnectorStatementScopeImpl();
         }
@@ -1425,8 +1441,9 @@ public class StatementContext implements Closeable {
      * load, so a split producer that outlives the statement stops.
      */
     public synchronized ConnectorStatementScope getConnectorStatementScopeForNewSession() {
-        getOrCreateConnectorStatementScope();
-        return connectorStatementScope.isClosed() ? ConnectorStatementScope.NONE : connectorStatementScope;
+        ConnectorStatementScope scope = getOrCreateConnectorStatementScope();
+        return scope instanceof ConnectorStatementScopeImpl impl && impl.isClosed() ? ConnectorStatementScope.NONE
+                : scope;
     }
 
     /**
