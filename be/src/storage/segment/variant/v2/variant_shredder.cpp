@@ -544,9 +544,15 @@ struct VariantShredder::Impl {
                 }
             }
             const std::string& path = builder->path().get_path();
+            const auto bucket = variant_util::variant_binary_shard_of({path.data(), path.size()},
+                                                                      options.doc_bucket_count);
+            if (options.doc_compaction_bucket && bucket != *options.doc_compaction_bucket) {
+                return Status::InvalidArgument(
+                        "Variant doc compact input for bucket {} contains data for bucket {}",
+                        *options.doc_compaction_bucket, bucket);
+            }
             plan.push_back({.builder = builder,
-                            .bucket = variant_util::variant_binary_shard_of(
-                                    {path.data(), path.size()}, options.doc_bucket_count),
+                            .bucket = options.doc_compaction_bucket ? 0 : bucket,
                             .path = &path,
                             .candidate_index = index});
         }
@@ -565,23 +571,25 @@ struct VariantShredder::Impl {
     Status publish_doc(const DorisVector<DocPlan>& plan, VariantShreddedColumns* result) const {
         DorisVector<MutableColumnPtr> owners;
         DorisVector<ColumnMap*> maps;
-        owners.reserve(options.doc_bucket_count);
-        maps.reserve(options.doc_bucket_count);
-        for (uint32_t bucket = 0; bucket < options.doc_bucket_count; ++bucket) {
+        const uint32_t count_to_write =
+                options.doc_compaction_bucket ? 1 : options.doc_bucket_count;
+        owners.reserve(count_to_write);
+        maps.reserve(count_to_write);
+        for (uint32_t bucket = 0; bucket < count_to_write; ++bucket) {
             MutableColumnPtr map = variant_util::create_variant_binary_column();
             maps.push_back(assert_cast<ColumnMap*>(map.get()));
             owners.emplace_back(std::move(map));
         }
         RETURN_IF_ERROR(append_binary_rows(plan, maps));
 
-        DorisVector<VariantStatistics> statistics(options.doc_bucket_count);
+        DorisVector<VariantStatistics> statistics(count_to_write);
         for (const DocPlan& entry : plan) {
             const uint32_t count = entry.builder->non_null_rows();
             statistics[entry.bucket].doc_value_column_non_null_size[*entry.path] = count;
             result->statistics.doc_value_column_non_null_size[*entry.path] += count;
         }
-        result->binary_buckets.reserve(options.doc_bucket_count);
-        for (uint32_t bucket = 0; bucket < options.doc_bucket_count; ++bucket) {
+        result->binary_buckets.reserve(count_to_write);
+        for (uint32_t bucket = 0; bucket < count_to_write; ++bucket) {
             result->binary_buckets.push_back({.column = std::move(owners[bucket]),
                                               .statistics = std::move(statistics[bucket])});
         }

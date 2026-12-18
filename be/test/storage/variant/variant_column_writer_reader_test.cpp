@@ -1081,6 +1081,33 @@ TEST(VariantPathBuilderTest, ShredderReusesCanonicalPathsAcrossAppends) {
     EXPECT_EQ(selected.type->to_string(*selected.column, 1), "2");
 }
 
+TEST(VariantShredderTest, DocCompactionEmitsOnlyTheRequestedBucket) {
+    ColumnPtr source;
+    DataTypePtr source_type;
+    ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, {R"({"k":42})", "{}"}, 1,
+                                             false, {}, &source, &source_type)
+                        .ok());
+    const auto& values = assert_cast<const ColumnVariantV2&>(*source);
+    segment_v2::VariantShredderOptions options;
+    options.physical_layout = segment_v2::VariantShredderPhysicalLayout::DOC;
+    options.doc_bucket_count = 128;
+    auto bucket = variant_util::variant_binary_shard_of({"k", 1}, options.doc_bucket_count);
+    options.doc_compaction_bucket = bucket;
+    segment_v2::VariantShredder matching(options);
+    ASSERT_TRUE(matching.append(values.read_view(), 0, values.size()).ok());
+    segment_v2::VariantShreddedColumns output;
+    ASSERT_TRUE(matching.finish(&output).ok());
+    ASSERT_EQ(output.binary_buckets.size(), 1);
+    const auto& result = output.binary_buckets.front();
+    EXPECT_EQ(result.column->size(), 2);
+    EXPECT_EQ(result.statistics.doc_value_column_non_null_size.at("k"), 1);
+    options.doc_compaction_bucket = (bucket + 1) % options.doc_bucket_count;
+    segment_v2::VariantShredder wrong(options);
+    ASSERT_TRUE(wrong.append(values.read_view(), 0, values.size()).ok());
+    segment_v2::VariantShreddedColumns rejected;
+    EXPECT_TRUE(wrong.finish(&rejected).is<ErrorCode::INVALID_ARGUMENT>());
+}
+
 TEST(VariantShredderTest, SparseRowsUseByteOrderWithoutChangingStatisticsSelection) {
     ColumnPtr source;
     DataTypePtr source_type;
@@ -5676,10 +5703,7 @@ TEST_P(VariantSpecializedWriterCompatibilityTest, doc_compact_writer_round_trip)
 
     TabletColumn parent_column = _tablet_schema->column(0);
     TabletColumn extracted_doc_bucket =
-            variant_util::create_doc_value_column(parent_column, kBucket);
-    // This matches VariantCompactionUtil::get_extended_compaction_schema behavior:
-    // extracted doc bucket columns are represented as VARIANT to trigger VariantDocCompactWriter.
-    extracted_doc_bucket.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+            variant_util::create_doc_value_compaction_column(parent_column, kBucket);
     extracted_doc_bucket.set_is_nullable(false);
     _tablet_schema->append_column(extracted_doc_bucket);
 
@@ -5912,8 +5936,7 @@ TEST_F(VariantColumnWriterReaderTest, test_doc_compact_sparse_write_array_gap) {
 
     TabletColumn parent_column = _tablet_schema->column(0);
     TabletColumn extracted_doc_bucket =
-            variant_util::create_doc_value_column(parent_column, kBucket);
-    extracted_doc_bucket.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+            variant_util::create_doc_value_compaction_column(parent_column, kBucket);
     extracted_doc_bucket.set_is_nullable(false);
     _tablet_schema->append_column(extracted_doc_bucket);
 

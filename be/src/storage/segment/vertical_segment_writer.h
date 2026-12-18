@@ -75,6 +75,8 @@ struct VerticalSegmentWriterOptions {
 
     RowsetWriterContext* rowset_ctx = nullptr;
     DataWriteType write_type = DataWriteType::TYPE_DEFAULT;
+    // Segment compaction rewrites a load before it commits, unlike rowset compaction.
+    bool defer_load_indexes = false;
 };
 
 // A segment is written one column group at a time:
@@ -179,6 +181,11 @@ private:
     void _abandon_index_staging();
     void _init_column_meta(ColumnMetaPB* meta, uint32_t column_id, const TabletColumn& column,
                            const ColumnWriterOptions& opts);
+    static Status _init_zone_map_and_bloom_filter(const TabletColumn& column,
+                                                  const TabletSchemaSPtr& tablet_schema,
+                                                  ColumnWriterOptions& opts);
+    void _init_inverted_indexes(const TabletColumn& column, const TabletSchemaSPtr& tablet_schema,
+                                ColumnWriterOptions& opts);
     // pos is the column's place in the open group, which is what the column
     // writers are indexed by; cid is its schema column id, which only the
     // footer meta records.

@@ -371,11 +371,9 @@ BetaRowsetWriter::~BetaRowsetWriter() {
     if (_calc_delete_bitmap_token != nullptr) {
         _calc_delete_bitmap_token->cancel();
     }
-    /* Note that segcompaction is async and in parallel with load job. So we should handle carefully
-     * when the job is cancelled. Although it is meaningless to continue segcompaction when the job
-     * is cancelled, the objects involved in the job should be preserved during segcompaction to
-     * avoid crashs for memory issues. */
-    WARN_IF_ERROR(_wait_flying_segcompaction(), "segment compaction failed");
+    // Abort queued work before releasing the writer. A running worker still owns a raw
+    // pointer to this writer and must finish before the derived state is destroyed.
+    WARN_IF_ERROR(_finish_segcompaction(true), "segment compaction failed");
 }
 
 void BaseBetaRowsetWriter::cancel_calc_delete_bitmap(const Status& st) {
@@ -436,7 +434,7 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
     if (_context.is_transient_rowset_writer ||
         !_context.tablet->enable_unique_key_merge_on_write() ||
         (_context.partial_update_info && _context.partial_update_info->is_partial_update())) {
-        return Status::OK();
+        return _on_segment_ready(segment_id);
     }
     std::vector<RowsetSharedPtr> specified_rowsets;
     {
@@ -449,6 +447,8 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
     // This avoids blocking memtable flush thread while waiting for file upload to complete
     // The process includes: file_writer->close(), _build_tmp, load_segments, and calc_delete_bitmap
     const auto submit_time_us = MonotonicMicros();
+    TEST_SYNC_POINT_CALLBACK("BaseBetaRowsetWriter::_generate_delete_bitmap:before_submit", this,
+                             &segment_id);
     return _calc_delete_bitmap_token->submit_func([this, segment_id,
                                                    specified_rowsets = std::move(specified_rowsets),
                                                    submit_time_us]() -> Status {
@@ -477,7 +477,7 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
         OlapStopWatch watch;
         // Step 2: Build tmp rowset (needs file_writer to be closed)
         TEST_SYNC_POINT_CALLBACK("BaseBetaRowsetWriter::_generate_delete_bitmap:before_build_tmp",
-                                 this);
+                                 this, &segment_id);
         RowsetSharedPtr rowset_ptr;
         st = _build_tmp(rowset_ptr);
         if (!st.ok()) {
@@ -518,8 +518,11 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
                   << _context.mow_context->delete_bitmap->cardinality()
                   << ", queue_time_us: " << queue_time_us
                   << ", cost: " << watch.get_elapse_time_us() << "(us), total rows: " << total_rows;
-        TEST_SYNC_POINT_CALLBACK("BaseBetaRowsetWriter::_generate_delete_bitmap:finished", this);
-        return Status::OK();
+        TEST_SYNC_POINT_CALLBACK("BaseBetaRowsetWriter::_generate_delete_bitmap:finished", this,
+                                 &segment_id);
+        // No callback may use the source file/ID after publication: a different completion
+        // can immediately select this segment for compaction or plain rename.
+        return _on_segment_ready(segment_id);
     });
 }
 
@@ -575,8 +578,9 @@ Status BetaRowsetWriter::_load_noncompacted_segment(segment_v2::SegmentSharedPtr
 Status BetaRowsetWriter::_find_longest_consecutive_small_segment(
         SegCompactionCandidatesSharedPtr& segments) {
     segments = std::make_shared<SegCompactionCandidates>();
-    // skip last (maybe active) segment
-    int32_t last_segment = _num_segment - 1;
+    // Exclude the active tail only once. With 10 flushes and 9 ready bitmaps,
+    // all segments [0, 9) can be read. A gap at 4 limits the prefix to [0, 4).
+    const int32_t last_segment = std::min(_num_segment - 1, _num_ready_segments.load());
     size_t task_bytes = 0;
     uint32_t task_rows = 0;
     int32_t segid;
@@ -672,10 +676,16 @@ void BetaRowsetWriter::_clear_statistics_for_deleting_segments_unsafe(uint32_t b
 }
 
 Status BetaRowsetWriter::_rename_compacted_segment_plain(uint32_t seg_id) {
+    DCHECK_LT(seg_id, cast_set<uint32_t>(_num_ready_segments.load()));
     if (seg_id == _num_segcompacted) {
         ++_num_segcompacted;
         return Status::OK();
     }
+
+    // The selector can rename a large or isolated segment before build() closes its indexes.
+    // Finish under the collection lock while the original paths still exist, before invalidating
+    // both cache keys. Later closes are no-ops, including for writers without indexes.
+    RETURN_IF_ERROR(_idx_files.finish_close(cast_set<int>(seg_id)));
 
     auto src_seg_path =
             local_segment_path(_context.tablet_path, _context.rowset_id.to_string(), seg_id);
@@ -736,6 +746,26 @@ Status BetaRowsetWriter::_remove_segment_footer_cache(uint32_t seg_pos,
     return Status::OK();
 }
 
+std::vector<std::pair<int64_t, std::string>> BetaRowsetWriter::_segcompaction_index_ids(
+        int64_t seg_id) {
+    if (_context.tablet_schema->num_variant_columns() > 0) {
+        // VARIANT indexes are generated per physical subcolumn. The parent index's
+        // empty suffix does not name a V1 file and cannot invalidate subcolumn caches.
+        if (seg_id >= 0) {
+            return _idx_files.get_index_ids(cast_set<int>(seg_id));
+        }
+        const auto& writer = _segcompaction_worker->get_inverted_index_file_writer();
+        return writer ? writer->get_index_ids() : std::vector<std::pair<int64_t, std::string>> {};
+    }
+    std::vector<std::pair<int64_t, std::string>> indexes;
+    for (const auto& column : _context.tablet_schema->columns()) {
+        for (const auto* index : _context.tablet_schema->inverted_indexs(*column)) {
+            indexes.emplace_back(index->index_id(), index->get_index_suffix());
+        }
+    }
+    return indexes;
+}
+
 Status BetaRowsetWriter::_rename_compacted_indices(int64_t begin, int64_t end, uint64_t seg_id) {
     int ret;
 
@@ -765,42 +795,40 @@ Status BetaRowsetWriter::_rename_compacted_indices(int64_t begin, int64_t end, u
         }
     }
     // rename remaining inverted index files
-    for (auto column : _context.tablet_schema->columns()) {
-        auto index_infos = _context.tablet_schema->inverted_indexs(*column);
-        for (const auto& index_info : index_infos) {
-            auto index_id = index_info->index_id();
-            if (_context.tablet_schema->get_inverted_index_storage_format() ==
-                InvertedIndexStorageFormatPB::V1) {
-                auto src_idx_path = InvertedIndexDescriptor::get_index_file_path_v1(
-                        src_index_path_prefix, index_id, index_info->get_index_suffix());
-                auto dst_idx_path = InvertedIndexDescriptor::get_index_file_path_v1(
-                        dst_index_path_prefix, index_id, index_info->get_index_suffix());
-                VLOG_DEBUG << "segcompaction skip this index. rename " << src_idx_path << " to "
-                           << dst_idx_path;
-                ret = rename(src_idx_path.c_str(), dst_idx_path.c_str());
-                if (ret) {
-                    return Status::Error<INVERTED_INDEX_RENAME_FILE_FAILED>(
-                            "failed to rename {} to {}. ret:{}, errno:{}", src_idx_path,
-                            dst_idx_path, ret, errno);
-                }
+    for (const auto& [index_id, index_suffix] :
+         _segcompaction_index_ids(begin < 0 ? static_cast<int64_t>(seg_id) : -1)) {
+        if (_context.tablet_schema->get_inverted_index_storage_format() ==
+            InvertedIndexStorageFormatPB::V1) {
+            auto src_idx_path = InvertedIndexDescriptor::get_index_file_path_v1(
+                    src_index_path_prefix, index_id, index_suffix);
+            auto dst_idx_path = InvertedIndexDescriptor::get_index_file_path_v1(
+                    dst_index_path_prefix, index_id, index_suffix);
+            VLOG_DEBUG << "segcompaction skip this index. rename " << src_idx_path << " to "
+                       << dst_idx_path;
+            ret = rename(src_idx_path.c_str(), dst_idx_path.c_str());
+            if (ret) {
+                return Status::Error<INVERTED_INDEX_RENAME_FILE_FAILED>(
+                        "failed to rename {} to {}. ret:{}, errno:{}", src_idx_path, dst_idx_path,
+                        ret, errno);
             }
-            // Erase the origin index file cache
-            auto src_idx_cache_key = InvertedIndexDescriptor::get_index_file_cache_key(
-                    src_index_path_prefix, index_id, index_info->get_index_suffix());
-            auto dst_idx_cache_key = InvertedIndexDescriptor::get_index_file_cache_key(
-                    dst_index_path_prefix, index_id, index_info->get_index_suffix());
-            RETURN_IF_ERROR(InvertedIndexSearcherCache::instance()->erase(src_idx_cache_key));
-            RETURN_IF_ERROR(InvertedIndexSearcherCache::instance()->erase(dst_idx_cache_key));
         }
+        // Erase the origin index file cache
+        auto src_idx_cache_key = InvertedIndexDescriptor::get_index_file_cache_key(
+                src_index_path_prefix, index_id, index_suffix);
+        auto dst_idx_cache_key = InvertedIndexDescriptor::get_index_file_cache_key(
+                dst_index_path_prefix, index_id, index_suffix);
+        RETURN_IF_ERROR(InvertedIndexSearcherCache::instance()->erase(src_idx_cache_key));
+        RETURN_IF_ERROR(InvertedIndexSearcherCache::instance()->erase(dst_idx_cache_key));
     }
     return Status::OK();
 }
 
 Status BetaRowsetWriter::_segcompaction_if_necessary() {
     Status status = Status::OK();
-    // if not doing segcompaction, just check segment number
+    // Vertical compaction picks one row per key for all value groups. With a sequence map,
+    // v can win in one segment and w in another, so the mapping-aware reader needs both rows.
     if (!config::enable_segcompaction || !_context.enable_segcompaction ||
-        _context.tablet_schema->num_variant_columns() > 0) {
+        _context.tablet_schema->has_seq_map()) {
         return _check_segment_number_limit(_num_segment);
     }
     // leave _is_doing_segcompaction as the last condition
@@ -815,7 +843,11 @@ Status BetaRowsetWriter::_segcompaction_if_necessary() {
     } else {
         status = _check_segment_number_limit(_num_segcompacted);
     }
-    if (status.ok() && (_num_segment - _segcompacted_point) >= config::segcompaction_batch_size) {
+    // Flushed statistics are visible before bitmap submission. Only the completed prefix
+    // protects both the merged candidates and the large/isolated segments renamed by selection.
+    const auto batch_size = config::segcompaction_batch_size;
+    if (status.ok() && _num_segment - _segcompacted_point >= batch_size &&
+        _num_ready_segments - _segcompacted_point + 1 >= batch_size) {
         SegCompactionCandidatesSharedPtr segments;
         status = _find_longest_consecutive_small_segment(segments);
         if (LIKELY(status.ok()) && (!segments->empty())) {
@@ -939,6 +971,15 @@ Status BaseBetaRowsetWriter::flush_single_block(const Block* block, int32_t segm
     return _segment_creator.flush_single_block(block, segment_id);
 }
 
+Status BetaRowsetWriter::_finish_segcompaction(bool allow_cancel) {
+    if (allow_cancel && _segcompaction_worker->cancel()) {
+        std::lock_guard lk(_is_doing_segcompaction_lock);
+        _is_doing_segcompaction = false;
+        _segcompacting_cond.notify_all();
+    }
+    return _wait_flying_segcompaction();
+}
+
 Status BetaRowsetWriter::_wait_flying_segcompaction() {
     std::unique_lock<std::mutex> l(_is_doing_segcompaction_lock);
     uint64_t begin_wait = GetCurrentTimeMicros();
@@ -987,13 +1028,20 @@ Status BetaRowsetWriter::_close_file_writers() {
     // if _segment_start_id is not zero, that means it's a transient rowset writer for
     // MoW partial update, don't need to do segment compaction.
     if (_segment_start_id == 0) {
-        if (_segcompaction_worker->cancel()) {
-            std::lock_guard lk(_is_doing_segcompaction_lock);
-            _is_doing_segcompaction = false;
-            _segcompacting_cond.notify_all();
-        } else {
-            RETURN_NOT_OK_STATUS_WITH_WARN(_wait_flying_segcompaction(),
-                                           "segcompaction failed when build new rowset");
+        // Use the same bound as build(). A queued merge may be the only way to fit the
+        // remaining segments under the limit, so let it run in that case.
+        const auto fits = [this] {
+            return _num_segment - _segcompacted_point + 1 + _num_segcompacted <=
+                   config::max_segment_num_per_rowset;
+        };
+        const bool allow_cancel = fits();
+        RETURN_IF_ERROR(_finish_segcompaction(allow_cancel));
+        // The last bitmap callback can observe a busy selector that already checked an
+        // incomplete prefix. Once both have drained, give the complete prefix one chance
+        // to fit the rowset. A retryable worker failure must not cause an unbounded retry.
+        if (!allow_cancel && !fits()) {
+            RETURN_IF_ERROR(_segcompaction_if_necessary());
+            RETURN_IF_ERROR(_wait_flying_segcompaction());
         }
         RETURN_NOT_OK_STATUS_WITH_WARN(_segcompaction_rename_last_segments(),
                                        "rename last segments failed when build new rowset");
@@ -1025,6 +1073,15 @@ Status BetaRowsetWriter::_close_file_writers() {
 Status BetaRowsetWriter::build(RowsetSharedPtr& rowset) {
     if (_calc_delete_bitmap_token != nullptr) {
         RETURN_IF_ERROR(_calc_delete_bitmap_token->wait());
+        std::lock_guard lock(_segment_set_mutex);
+        // ThreadPool shutdown discards queued callbacks without invoking their status wrapper.
+        // A drained token alone therefore does not prove that every flushed bitmap was produced.
+        if (!_segment_set.isSubset(_ready_segment_set)) {
+            return Status::Error<SERVICE_UNAVAILABLE>(
+                    "load bitmap tasks were discarded before completion, tablet_id:{}, "
+                    "rowset_id:{}",
+                    _context.tablet_id, _context.rowset_id.to_string());
+        }
     }
     RETURN_IF_ERROR(_close_file_writers());
     const auto total_segment_num = _num_segment - _segcompacted_point + 1 + _num_segcompacted;
@@ -1255,7 +1312,8 @@ Status BaseBetaRowsetWriter::create_index_file_writer(uint32_t segment_id,
 }
 
 Status BetaRowsetWriter::create_segment_writer_for_segcompaction(
-        std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, int64_t begin, int64_t end) {
+        std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, int64_t begin, int64_t end,
+        RowsetWriterContext& compaction_context) {
     DCHECK(begin >= 0 && end >= 0);
     std::string path = BetaRowset::local_segment_path_segcompacted(_context.tablet_path,
                                                                    _context.rowset_id, begin, end);
@@ -1282,15 +1340,16 @@ Status BetaRowsetWriter::create_segment_writer_for_segcompaction(
 
     segment_v2::VerticalSegmentWriterOptions writer_options;
     writer_options.enable_unique_key_merge_on_write = _context.enable_unique_key_merge_on_write;
-    writer_options.rowset_ctx = &_context;
-    writer_options.write_type = _context.write_type;
+    writer_options.rowset_ctx = &compaction_context;
     writer_options.write_type = DataWriteType::TYPE_COMPACTION;
+    writer_options.defer_load_indexes = _context.write_type == DataWriteType::TYPE_DIRECT &&
+                                        _context.tablet_schema->skip_write_index_on_load();
     writer_options.max_rows_per_segment = _context.max_rows_per_segment;
 
     RETURN_IF_CATCH_EXCEPTION({
         *writer = std::make_unique<segment_v2::VerticalSegmentWriter>(
-                file_writer.get(), _num_segcompacted, _context.tablet_schema, _context.tablet,
-                _context.data_dir, writer_options, index_file_writer.get());
+                file_writer.get(), _num_segcompacted, compaction_context.tablet_schema,
+                _context.tablet, _context.data_dir, writer_options, index_file_writer.get());
     });
     if (auto& seg_writer = _segcompaction_worker->get_file_writer();
         seg_writer != nullptr && seg_writer->state() != io::FileWriter::State::CLOSED) {
@@ -1365,14 +1424,27 @@ Status BaseBetaRowsetWriter::add_segment(uint32_t segment_id, const SegmentStati
     }
 
     if (_context.mow_context != nullptr) {
-        RETURN_IF_ERROR(_generate_delete_bitmap(segment_id));
+        // A new tail can make an already-ready prefix eligible even if this bitmap
+        // takes a long time to run. Its completion will also retry selection.
+        RETURN_IF_ERROR(_segcompaction_if_necessary());
+        return _generate_delete_bitmap(segment_id);
     }
-    return Status::OK();
+    return _on_segment_ready(segment_id);
 }
 
-Status BetaRowsetWriter::add_segment(uint32_t segment_id, const SegmentStatistics& segstat) {
-    RETURN_IF_ERROR(BaseBetaRowsetWriter::add_segment(segment_id, segstat));
-    return _segcompaction_if_necessary();
+Status BetaRowsetWriter::_on_segment_ready(uint32_t segment_id) {
+    {
+        std::lock_guard lock(_segment_set_mutex);
+        _ready_segment_set.add(segment_id - _segment_start_id);
+        while (_ready_segment_set.contains(_num_ready_segments)) {
+            ++_num_ready_segments;
+        }
+    }
+    // Selection may do IO, but holds neither the statistics nor either file-collection lock.
+    // Running here also schedules the last batch when bitmap work outlasts the last flush.
+    auto st = _segcompaction_if_necessary();
+    TEST_SYNC_POINT_CALLBACK("BetaRowsetWriter::_on_segment_ready:finished", this, &segment_id);
+    return st;
 }
 
 Status BetaRowsetWriter::flush_segment_writer_for_segcompaction(

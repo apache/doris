@@ -223,14 +223,10 @@ TEST_F(VariantStatsCalculatorTest, CalculateVariantStatsWithSubColumn) {
 }
 
 TEST_F(VariantStatsCalculatorTest, CalculateVariantStatsWithSparseColumn) {
-    // Setup footer with sparse column
-    add_footer_column_with_path(-1, "sparse_col");
-    add_footer_column_with_path(1, "sparse_col.__DORIS_VARIANT_SPARSE__", 1);
-
-    // Create variant sparse column
-    TabletColumn parent_column = create_variant_column(1, "variant_col", -1, "sparse_col");
-    TabletColumn sparse_column = create_variant_column(2, "variant_col.__DORIS_VARIANT_SPARSE__", 1,
-                                                       "sparse_col.__DORIS_VARIANT_SPARSE__");
+    TabletColumn parent_column = create_variant_column(1, "sparse_col");
+    TabletColumn sparse_column = variant_util::create_sparse_column(parent_column);
+    add_footer_column_with_path(-1, parent_column.name());
+    add_footer_column_with_path(1, sparse_column.path_info_ptr()->get_path(), 1);
     _tablet_schema->append_column(parent_column);
     _tablet_schema->append_column(sparse_column);
 
@@ -328,13 +324,12 @@ TEST_F(VariantStatsCalculatorTest, CalculateVariantStatsWithMultipleColumns) {
 
     // Setup footer with multiple columns
     add_footer_column_with_path(1, "sub1", 1);
-    add_footer_column_with_path(1, "sub2.__DORIS_VARIANT_SPARSE__", 2);
+    TabletColumn sparse = variant_util::create_sparse_column(parent_column);
+    add_footer_column_with_path(1, sparse.path_info_ptr()->get_path(), 2);
     add_footer_column_with_path(2, "another_sub", 3);
 
     // Create multiple variant columns
     TabletColumn sub1 = create_variant_column(2, "variant.sub1", 1, "sub1");
-    TabletColumn sparse = create_variant_column(3, "variant.__DORIS_VARIANT_SPARSE__", 1,
-                                                "sub2.__DORIS_VARIANT_SPARSE__");
     TabletColumn sub2 = create_variant_column(4, "variant2.another_sub", 2, "another_sub");
 
     _tablet_schema->append_column(sub1);

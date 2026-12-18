@@ -252,9 +252,12 @@ bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
 }
 
 bool VariantColumnReader::_is_exceeded_sparse_column_limit_unlocked() const {
-    const bool exceeded_sparse_column_limit = !_statistics->sparse_column_non_null_size.empty() &&
-                                              _statistics->sparse_column_non_null_size.size() >=
-                                                      _variant_sparse_column_statistics_size;
+    // A zero statistics limit leaves paths empty even when the physical MAP contains entries.
+    // Such paths still need sparse lookup rather than a default (missing) value.
+    const auto& paths = _statistics->sparse_column_non_null_size;
+    const bool exceeded_sparse_column_limit =
+            _has_sparse_values &&
+            (paths.empty() || paths.size() >= _variant_sparse_column_statistics_size);
     DBUG_EXECUTE_IF("exceeded_sparse_column_limit_must_be_false", {
         if (exceeded_sparse_column_limit) {
             throw doris::Exception(
@@ -469,6 +472,44 @@ static DataTypePtr create_variant_storage_type(const TabletColumn& target_col) {
     return DataTypeFactory::instance().create_data_type(storage_col);
 }
 
+Status VariantColumnReader::_try_build_binary_compaction_plan(ReadPlan* plan,
+                                                              const TabletColumn& target_col,
+                                                              const PathInData& relative_path) {
+    // A dense logical leaf can have exactly the same path as its physical bucket.
+    // Resolve compaction columns by role before consulting the logical path tree.
+    const auto& rel = relative_path.get_path();
+    const bool is_map = target_col.type() == FieldType::OLAP_FIELD_TYPE_MAP;
+    if (is_map) {
+        const auto bucket = variant_util::parse_binary_bucket(rel, SPARSE_COLUMN_PATH);
+        const bool single = rel == SPARSE_COLUMN_PATH &&
+                            _binary_column_reader->get_type() == BinaryColumnType::SINGLE_SPARSE;
+        if (single || bucket) {
+            CHECK(single || _binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE);
+            plan->kind = ReadKind::SPARSE_MERGE;
+            plan->type = DataTypeFactory::instance().create_data_type(target_col);
+            plan->relative_path = relative_path;
+            plan->binary_column_reader = _binary_column_reader->select_reader(bucket.value_or(0));
+            if (!plan->binary_column_reader) {
+                return Status::NotFound("bucket sparse column reader not found: {}", rel);
+            }
+            plan->binary_cache_key = rel;
+            plan->bucket_index = bucket;
+            return Status::OK();
+        }
+    }
+    // A physical read requests the stored MAP. A rewrite requests a VARIANT snapshot.
+    if (is_map || (target_col.is_variant_type() && target_col.variant_enable_doc_mode())) {
+        if (auto bucket = variant_util::parse_binary_bucket(rel, DOC_VALUE_COLUMN_PATH)) {
+            CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_DOC_VALUE);
+            plan->kind = ReadKind::DOC_COMPACT;
+            plan->type = DataTypeFactory::instance().create_data_type(target_col);
+            plan->binary_column_reader = _binary_column_reader->select_reader(*bucket);
+            return Status::OK();
+        }
+    }
+    return Status::OK();
+}
+
 Status VariantColumnReader::_build_read_plan_flat_leaves(
         ReadPlan* plan, const TabletColumn& target_col, const StorageReadOptions* opts,
         ColumnReaderCache* column_reader_cache, PathToBinaryColumnCache* binary_column_cache_ptr) {
@@ -481,9 +522,13 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
 
     const int32_t col_uid = variant_root_uid(target_col);
     auto relative_path = target_col.path_info_ptr()->copy_pop_front();
-    const auto* node = (!relative_path.empty() && target_col.has_path_info())
-                               ? _subcolumns_meta_info->find_leaf(relative_path)
-                               : nullptr;
+    RETURN_IF_ERROR(_try_build_binary_compaction_plan(plan, target_col, relative_path));
+    if (plan->kind == ReadKind::SPARSE_MERGE || plan->kind == ReadKind::DOC_COMPACT) {
+        return Status::OK();
+    }
+
+    const auto* node =
+            relative_path.empty() ? nullptr : _subcolumns_meta_info->find_leaf(relative_path);
 
     if (!relative_path.empty() && _can_use_nested_group_read_path() &&
         _try_fill_nested_group_plan(plan, target_col, opts, col_uid, relative_path)) {
@@ -492,50 +537,6 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
 
     // compaction need to read flat leaves nodes data to prevent from amplification
     if (!node) {
-        // Handle sparse column reads in flat-leaf compaction.
-        const std::string rel = relative_path.get_path();
-        // Case 1: single sparse column path
-        if (rel == SPARSE_COLUMN_PATH &&
-            _binary_column_reader->get_type() == BinaryColumnType::SINGLE_SPARSE) {
-            plan->kind = ReadKind::SPARSE_MERGE;
-            plan->type = DataTypeFactory::instance().create_data_type(target_col);
-            plan->relative_path = relative_path;
-            plan->binary_column_reader = _binary_column_reader->select_reader(0);
-            plan->binary_cache_key = SPARSE_COLUMN_PATH;
-            plan->bucket_index.reset();
-            return Status::OK();
-        }
-        // Case 2: bucketized sparse column path: __DORIS_VARIANT_SPARSE__.b{i}
-        if (rel.rfind(std::string(SPARSE_COLUMN_PATH) + ".b", 0) == 0) {
-            CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE);
-            // parse bucket index
-            uint32_t bucket_index = static_cast<uint32_t>(
-                    atoi(rel.substr(std::string(SPARSE_COLUMN_PATH).size() + 2).c_str()));
-            const auto& reader = _binary_column_reader->select_reader(bucket_index);
-            if (!reader) {
-                return Status::NotFound("bucket sparse column reader not found: {}", rel);
-            }
-            plan->kind = ReadKind::SPARSE_MERGE;
-            plan->type = DataTypeFactory::instance().create_data_type(target_col);
-            plan->relative_path = relative_path;
-            plan->binary_column_reader = _binary_column_reader->select_reader(bucket_index);
-            plan->binary_cache_key =
-                    std::string(SPARSE_COLUMN_PATH) + ".b" + std::to_string(bucket_index);
-            plan->bucket_index = bucket_index;
-            return Status::OK();
-        }
-
-        // case 3: doc snapshot column
-        if (rel.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
-            CHECK(_binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_DOC_VALUE);
-            size_t bucket = rel.rfind('b');
-            uint32_t bucket_value = static_cast<uint32_t>(std::stoul(rel.substr(bucket + 1)));
-            plan->kind = ReadKind::DOC_COMPACT;
-            plan->type = DataTypeFactory::instance().create_data_type(target_col);
-            plan->binary_column_reader = _binary_column_reader->select_reader(bucket_value);
-            return Status::OK();
-        }
-
         if (target_col.is_nested_subcolumn()) {
             plan->kind = ReadKind::DEFAULT_NESTED;
             plan->type = DataTypeFactory::instance().create_data_type(target_col);
@@ -556,7 +557,8 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
         // even if the sparse column size is reached limit
         bool existed_in_sparse_column =
                 _statistics->existed_in_sparse_column(relative_path.get_path());
-        bool exceeded_sparse_column_limit = is_exceeded_sparse_column_limit();
+        // The planner already holds _subcolumns_meta_mutex; do not lock it recursively.
+        bool exceeded_sparse_column_limit = _is_exceeded_sparse_column_limit_unlocked();
         if (existed_in_sparse_column || exceeded_sparse_column_limit) {
             // Sparse column exists or reached sparse size limit, read sparse column
             auto [reader, cache_key] =
@@ -1262,7 +1264,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
     // helper to handle sparse meta (single or bucket) from a ColumnMetaPB
     auto handle_sparse_meta = [&](const ColumnMetaPB& col, bool* handled) -> Status {
         *handled = false;
-        if (!col.has_column_path_info()) {
+        // Typed leaves may have a reserved-looking name; only MAP columns store sparse data.
+        if (!col.has_column_path_info() ||
+            col.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP)) {
             return Status::OK();
         }
         PathInData path;
@@ -1275,6 +1279,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         // case 1: single sparse column
         std::string rel_str = relative.get_path();
         if (rel_str == SPARSE_COLUMN_PATH) {
+            _has_sparse_values |= col.children_columns(0).num_rows() > 0;
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Always load sparse stats from the sparse column's own meta.
@@ -1299,6 +1304,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         // case 2: bucketized sparse column
         std::string bucket_prefix = std::string(SPARSE_COLUMN_PATH) + ".b";
         if (rel_str.starts_with(bucket_prefix)) {
+            _has_sparse_values |= col.children_columns(0).num_rows() > 0;
             uint32_t idx =
                     static_cast<uint32_t>(atoi(rel_str.substr(bucket_prefix.size()).c_str()));
             DCHECK(col.has_variant_statistics()) << col.DebugString();

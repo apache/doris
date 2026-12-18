@@ -147,15 +147,9 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
     }
 }
 
-Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
-                                                    const TabletSchemaSPtr& tablet_schema) {
-    const TabletColumn& column = tablet_schema->column(cid);
-    ColumnWriterOptions opts;
-    opts.meta = _footer.add_columns();
-    opts.storage_format = tablet_schema->storage_format();
-
-    _init_column_meta(opts.meta, cid, column, opts);
-
+Status VerticalSegmentWriter::_init_zone_map_and_bloom_filter(const TabletColumn& column,
+                                                              const TabletSchemaSPtr& tablet_schema,
+                                                              ColumnWriterOptions& opts) {
     // now we create zone map for key columns in AGG_KEYS or all column in UNIQUE_KEYS or DUP_KEYS
     // except for columns whose type don't support zone map.
     opts.need_zone_map = column.is_key() || tablet_schema->keys_type() != KeysType::AGG_KEYS;
@@ -163,7 +157,7 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
     if (opts.need_bloom_filter) {
         opts.bf_options.fpp = tablet_schema->get_bloom_filter_fpp(column);
     }
-    auto* tablet_index = tablet_schema->get_ngram_bf_index(column.unique_id());
+    const auto* tablet_index = tablet_schema->get_ngram_bf_index(column.unique_id());
     if (tablet_index) {
         opts.need_bloom_filter = true;
         opts.is_ngram_bf_index = true;
@@ -182,15 +176,39 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
         opts.gram_bf_size = cast_set<uint16_t>(gram_bf_size);
     }
 
+#define DISABLE_INDEX_IF_FIELD_TYPE(TYPE)                     \
+    if (column.type() == FieldType::OLAP_FIELD_TYPE_##TYPE) { \
+        opts.need_zone_map = false;                           \
+        opts.need_bloom_filter = false;                       \
+    }
+
+    DISABLE_INDEX_IF_FIELD_TYPE(STRUCT)
+    DISABLE_INDEX_IF_FIELD_TYPE(ARRAY)
+    DISABLE_INDEX_IF_FIELD_TYPE(JSONB)
+    DISABLE_INDEX_IF_FIELD_TYPE(AGG_STATE)
+    DISABLE_INDEX_IF_FIELD_TYPE(MAP)
+    DISABLE_INDEX_IF_FIELD_TYPE(BITMAP)
+    DISABLE_INDEX_IF_FIELD_TYPE(HLL)
+    DISABLE_INDEX_IF_FIELD_TYPE(QUANTILE_STATE)
+    DISABLE_INDEX_IF_FIELD_TYPE(VARIANT)
+
+#undef DISABLE_INDEX_IF_FIELD_TYPE
+
+    return Status::OK();
+}
+
+void VerticalSegmentWriter::_init_inverted_indexes(const TabletColumn& column,
+                                                   const TabletSchemaSPtr& tablet_schema,
+                                                   ColumnWriterOptions& opts) {
     bool skip_inverted_index = false;
     if (_opts.rowset_ctx != nullptr) {
         // skip write inverted index for index compaction column
         skip_inverted_index =
                 _opts.rowset_ctx->columns_to_do_index_compaction.contains(column.unique_id());
     }
-    // skip write inverted index on load if skip_write_index_on_load is true
-    if (_opts.write_type == DataWriteType::TYPE_DIRECT &&
-        tablet_schema->skip_write_index_on_load()) {
+    // A segment rewrite must keep the direct flush's index deferral on restored tables.
+    if (_opts.defer_load_indexes || (_opts.write_type == DataWriteType::TYPE_DIRECT &&
+                                     tablet_schema->skip_write_index_on_load())) {
         skip_inverted_index = true;
     }
     // Root VARIANT has only values indexes. RESTORE or RECOVER can carry their metadata
@@ -227,6 +245,19 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
             DCHECK(_index_file_writer != nullptr);
         }
     }
+}
+
+Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
+                                                    const TabletSchemaSPtr& tablet_schema) {
+    const TabletColumn& column = tablet_schema->column(cid);
+    ColumnWriterOptions opts;
+    opts.meta = _footer.add_columns();
+    opts.storage_format = tablet_schema->storage_format();
+
+    _init_column_meta(opts.meta, cid, column, opts);
+
+    RETURN_IF_ERROR(_init_zone_map_and_bloom_filter(column, tablet_schema, opts));
+    _init_inverted_indexes(column, tablet_schema, opts);
     opts.index_file_writer = _index_file_writer;
 
     if (const auto& index = tablet_schema->ann_index(column); index != nullptr) {
@@ -234,24 +265,6 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
         opts.need_ann_index = true;
         DCHECK(_index_file_writer != nullptr);
     }
-
-#define DISABLE_INDEX_IF_FIELD_TYPE(TYPE)                     \
-    if (column.type() == FieldType::OLAP_FIELD_TYPE_##TYPE) { \
-        opts.need_zone_map = false;                           \
-        opts.need_bloom_filter = false;                       \
-    }
-
-    DISABLE_INDEX_IF_FIELD_TYPE(STRUCT)
-    DISABLE_INDEX_IF_FIELD_TYPE(ARRAY)
-    DISABLE_INDEX_IF_FIELD_TYPE(JSONB)
-    DISABLE_INDEX_IF_FIELD_TYPE(AGG_STATE)
-    DISABLE_INDEX_IF_FIELD_TYPE(MAP)
-    DISABLE_INDEX_IF_FIELD_TYPE(BITMAP)
-    DISABLE_INDEX_IF_FIELD_TYPE(HLL)
-    DISABLE_INDEX_IF_FIELD_TYPE(QUANTILE_STATE)
-    DISABLE_INDEX_IF_FIELD_TYPE(VARIANT)
-
-#undef DISABLE_INDEX_IF_FIELD_TYPE
 
     int64_t storage_page_size = _tablet_schema->storage_page_size();
     // storage_page_size must be between 4KB and 10MB.
