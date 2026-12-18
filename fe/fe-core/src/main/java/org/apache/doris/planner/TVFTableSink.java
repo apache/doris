@@ -44,6 +44,7 @@ import org.apache.commons.lang3.StringUtils;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * TVFTableSink is used for INSERT INTO tvf_name(properties) SELECT ...
@@ -57,6 +58,7 @@ public class TVFTableSink extends DataSink {
     // (the "file_name_padding" property). _file_idx on the BE is a 32-bit int, so 10 digits
     // covers its full range.
     private static final int MAX_FILE_NAME_PADDING = 10;
+    private static final Pattern URI_SCHEME = Pattern.compile("[a-zA-Z][a-zA-Z0-9+.-]*:");
 
     private final PlanNodeId exchNodeId;
     private final String tvfName;
@@ -226,9 +228,12 @@ public class TVFTableSink extends DataSink {
         return adapter;
     }
 
-    /** Resolve absolute paths against the bound provider before both cleanup and writing. */
+    /** Resolve unqualified paths against the bound provider before both cleanup and writing. */
     public static String normalizeSinkPath(StorageAdapter adapter, String filePath) {
-        if (filePath.startsWith("/") && adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
+        // Both data/out_ and /data/out_ are relative to the filesystem root. Check only the
+        // scheme so literal filename characters survive and explicit schemes still reach validation.
+        if (adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE
+                && StringUtils.isNotBlank(filePath) && !URI_SCHEME.matcher(filePath).lookingAt()) {
             String defaultFs = adapter.getBackendConfigProperties().get("fs.defaultFS");
             if (StringUtils.isNotBlank(defaultFs)) {
                 filePath = Location.of(defaultFs).resolve(filePath).uri();
