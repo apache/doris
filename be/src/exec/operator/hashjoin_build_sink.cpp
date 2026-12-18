@@ -637,7 +637,12 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
     const auto* null_map = null_map_val ? &null_map_val->get_data() : nullptr;
     const bool has_null_key = null_map && simd::contain_one(null_map->data() + 1, rows - 1);
     _shared_state->_has_null_in_build_side = has_null_key;
-    RETURN_IF_ERROR(_hash_table_init(raw_ptrs, has_null_key ? null_map->data() : nullptr));
+    const bool short_circuit = p._short_circuit_for_null_in_build_side && has_null_key;
+    RETURN_IF_ERROR(
+            _hash_table_init(raw_ptrs, has_null_key ? null_map->data() : nullptr, short_circuit));
+    if (short_circuit) {
+        return Status::OK();
+    }
 
     Status st = std::visit(
             Overload {[&](std::monostate& arg, auto join_op) -> Status {
@@ -649,9 +654,7 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
                           ProcessHashTableBuild<HashTableCtxType> hash_table_build_process(
                                   rows, raw_ptrs, this, state->batch_size(), state);
                           auto st = hash_table_build_process.template run<JoinOpType::value>(
-                                  arg, null_map, has_null_key,
-                                  p._short_circuit_for_null_in_build_side,
-                                  p._have_other_join_conjunct);
+                                  arg, null_map, has_null_key, p._have_other_join_conjunct);
                           COUNTER_SET(_memory_used_counter,
                                       _build_blocks_memory_usage->value() +
                                               (int64_t)(arg.hash_table->get_byte_size() +
@@ -681,7 +684,7 @@ void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
 }
 
 Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_ptrs,
-                                                     const uint8_t* null_map) {
+                                                     const uint8_t* null_map, bool short_circuit) {
     auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
     std::vector<DataTypePtr> data_types;
     for (size_t i = 0; i < _build_expr_ctxs.size(); ++i) {
@@ -709,7 +712,10 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_pt
                 _shared_state->hash_table_variant_vector[p._use_shared_hash_table ? _task_idx : 0]);
     }
 
-    if (data_types.size() == 1 && is_string_type(data_types[0]->get_primitive_type())) {
+    // A build NULL decides non-mark NOT IN. Broadcast peers still need matching
+    // variants, but there is no need to scan keys for a packed width or direct range.
+    const bool select_by_value = !short_circuit && data_types.size() == 1;
+    if (select_by_value && is_string_type(data_types[0]->get_primitive_type())) {
         const size_t max_length =
                 with_join_string_column(*raw_ptrs[0], [null_map](const auto& column) {
                     return packed_string_join::max_build_key_length(column.get_chars().data(),
@@ -734,11 +740,13 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_pt
     for (auto& variant_ptr : variant_ptrs) {
         RETURN_IF_ERROR(init_hash_method<JoinDataVariants>(variant_ptr.get(), data_types, true));
     }
-    std::visit(
-            [&](auto&& arg) {
-                try_convert_to_direct_mapping(&arg, raw_ptrs, null_map, variant_ptrs);
-            },
-            variant_ptrs[0]->method_variant);
+    if (select_by_value) {
+        std::visit(
+                [&](auto&& arg) {
+                    try_convert_to_direct_mapping(&arg, raw_ptrs, null_map, variant_ptrs);
+                },
+                variant_ptrs[0]->method_variant);
+    }
     return Status::OK();
 }
 

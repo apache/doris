@@ -122,6 +122,7 @@ public:
         bool has_other_join_conjuncts {false};
         std::optional<uint32_t> expected_direct_mapping_range = std::nullopt;
         bool expect_packed_string32 {false};
+        bool expect_short_circuit {false};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -269,6 +270,15 @@ public:
                 sink_local_state->_shared_state->hash_table_variant_vector.front()->method_variant;
         if (join_params.expect_packed_string32) {
             EXPECT_TRUE(std::holds_alternative<PackedStringJoinContext<UInt32>>(method));
+        }
+        if (join_params.expect_short_circuit) {
+            EXPECT_TRUE(sink_local_state->_shared_state->short_circuit_for_probe);
+            if (key_types.front() == TPrimitiveType::STRING) {
+                EXPECT_TRUE(std::holds_alternative<MethodOneString>(method));
+            } else {
+                ASSERT_EQ(key_types.front(), TPrimitiveType::INT);
+                EXPECT_TRUE(std::holds_alternative<PrimaryTypeHashTableContext<UInt32>>(method));
+            }
         }
         if (join_params.expected_direct_mapping_range) {
             std::visit(
@@ -1050,6 +1060,60 @@ TEST_F(HashJoinProbeOperatorTest, RightSemiJoinMarkJoin) {
             *sorted_block.get_by_position(4).column,
             {Field::create_field<TYPE_BOOLEAN>(0), Field(), Field::create_field<TYPE_BOOLEAN>(1),
              Field::create_field<TYPE_BOOLEAN>(1), Field::create_field<TYPE_BOOLEAN>(0)});
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInSkipsPackedStringSelection) {
+    // The first real row is NULL, even though its nested value is too long to pack.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"abcdefghijklmnopq", "CN", "US"}, {1, 0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .is_broadcast_join = true,
+                                      .expect_short_circuit = true},
+                                     {TPrimitiveType::STRING}, {false}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInSkipsDirectMappingSelection) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 10, 11}, {1, 0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({10, 12})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN, .expect_short_circuit = true},
+            {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInMarkKeepsPackedStrings) {
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"abcdefghijklmnopq", "CN", "US"}, {1, 0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .is_mark_join = true,
+                                      .expect_packed_string32 = true},
+                                     {TPrimitiveType::STRING}, {false}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 2);
+    auto sorted = sort_block_by_columns(output, {0});
+    check_column_values(*sorted.get_by_position(1).column,
+                        {Field::create_field<TYPE_BOOLEAN>(0), Field()});
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInWithoutNullKeepsPackedStrings) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeString>({"CN", "US"}, {0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN, .expect_packed_string32 = true},
+            {TPrimitiveType::STRING}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(0).column,
+                        {Field::create_field<TYPE_STRING>("UK")});
 }
 
 TEST_F(HashJoinProbeOperatorTest, NullAwareLeftAntiJoin) {
