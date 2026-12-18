@@ -600,29 +600,50 @@ TEST_F(CacheTest, UpdateChargeIfResidentDoesNotEvictGrowingEntry) {
         });
         cache.set_cache_value_check_timestamp(check_timestamp);
         CacheKey idle("idle"), growing("grow");
-        cache.release(cache.insert(idle, 1, new CacheValue(EncodeValue(1)), 100));
-        cache.release(cache.insert(growing, 2, new CacheValue(EncodeValue(2)), 100));
-        auto matches = [](const void*) { return true; };
+        // The growing entry is oldest by insertion order and by timestamp.
+        cache.release(cache.insert(growing, 2, new CacheValue(EncodeValue(1)), 100));
+        cache.release(cache.insert(idle, 1, new CacheValue(EncodeValue(2)), 100));
+        ASSERT_EQ(cache.get_element_count(), 2);
 
-        // Crossing the byte capacity evicts the idle entry instead of the growing one.
+        auto matches = [](const void*) { return true; };
         cache.update_charge_if_resident(growing, 2, matches, 900, 0, false);
         EXPECT_EQ(cache.get_usage(), 900 + kHandleSize);
-        EXPECT_EQ(cache.lookup(idle, 1), nullptr);
+        auto* idle_handle = cache.lookup(idle, 1);
+        EXPECT_EQ(idle_handle, nullptr);
+        cache.release(idle_handle);
         auto* growing_handle = cache.lookup(growing, 2);
-        ASSERT_NE(growing_handle, nullptr);
+        EXPECT_NE(growing_handle, nullptr);
         cache.release(growing_handle);
+    }
+}
 
-        // Reinserting the idle entry exceeds capacity and evicts the growing entry. The later
-        // update for the evicted key leaves the reinserted entry in the cache.
-        auto* idle_handle = cache.insert(idle, 1, new CacheValue(EncodeValue(1)), 100);
-        cache.update_charge_if_resident(growing, 2, matches, 512, 0, false);
-        EXPECT_LE(cache.get_usage(), 1024);
+TEST_F(CacheTest, UpdateChargeIfResidentDropsGrowingEntryWhenOtherEntryIsPinned) {
+    for (bool check_timestamp : {false, true}) {
+        LRUCache cache(LRUCacheType::SIZE, false);
+        cache.set_capacity(1024);
+        cache.set_cache_value_time_extractor([](const void* value) -> int64_t {
+            return DecodeValue(static_cast<const CacheValue*>(value)->value);
+        });
+        cache.set_cache_value_check_timestamp(check_timestamp);
+        CacheKey pinned("hold"), growing("grow");
+        auto* pinned_handle = cache.insert(pinned, 1, new CacheValue(EncodeValue(1)), 100);
+        cache.release(cache.insert(growing, 2, new CacheValue(EncodeValue(2)), 100));
+        EXPECT_EQ(cache.get_element_count(), 2);
+        EXPECT_EQ(cache.get_usage(), 2 * (100 + kHandleSize));
+
+        // Each entry can fit on its own. With the other entry held, growth must evict
+        // the growing entry itself to restore the shard's byte budget.
+        auto matches = [](const void*) { return true; };
+        cache.update_charge_if_resident(growing, 2, matches, 900, 0, false);
+        EXPECT_EQ(cache.get_usage(), 100 + kHandleSize);
         EXPECT_EQ(cache.get_element_count(), 1);
-        EXPECT_EQ(cache.lookup(growing, 2), nullptr);
-        cache.release(idle_handle);
-        idle_handle = cache.lookup(idle, 1);
-        ASSERT_NE(idle_handle, nullptr);
-        cache.release(idle_handle);
+        auto* growing_handle = cache.lookup(growing, 2);
+        EXPECT_EQ(growing_handle, nullptr);
+        cache.release(growing_handle);
+        cache.release(pinned_handle);
+        auto* retained = cache.lookup(pinned, 1);
+        EXPECT_NE(retained, nullptr);
+        cache.release(retained);
     }
 }
 
