@@ -86,6 +86,16 @@ constexpr bool is_supported_adaptive_dense_field_type(FieldType type) {
     }
 }
 
+constexpr bool can_write_adaptive_dense_nulls(FieldType type, EncodingTypePB encoding) {
+    // CHAR decoding stops at the first NUL. A dense NULL placeholder and a real
+    // CHAR(4) value 00 58 00 00 can both decode to '' with different dictionary
+    // codes, so a single-code predicate may miss the real row. Keep these writes
+    // compact without restricting reads of existing adaptive segments.
+    return !(type == FieldType::OLAP_FIELD_TYPE_CHAR && encoding == DICT_ENCODING) &&
+           is_supported_adaptive_dense_field_type(type) &&
+           is_supported_adaptive_dense_value_encoding(encoding);
+}
+
 // Slice-stored types among the supported adaptive dense scalar types.
 // Unlike field_is_slice_type(), this includes JSONB because StorageLayout<JSONB>
 // stores Slice descriptors just like VARCHAR/STRING.

@@ -159,8 +159,7 @@ namespace {
 // ARRAY/MAP/STRUCT) into ADAPTIVE_DENSE_NULLS while preserving their resolved value encoding
 // in ColumnMetaPB.value_encoding.
 void enable_adaptive_dense_nulls(ColumnMetaPB* meta, const TabletColumn& column) {
-    if (column.is_nullable() && is_supported_adaptive_dense_field_type(column.type()) &&
-        is_supported_adaptive_dense_value_encoding(meta->encoding())) {
+    if (column.is_nullable() && can_write_adaptive_dense_nulls(column.type(), meta->encoding())) {
         meta->set_value_encoding(meta->encoding());
         meta->set_encoding(ADAPTIVE_DENSE_NULLS);
         return;
