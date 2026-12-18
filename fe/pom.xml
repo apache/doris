@@ -432,7 +432,6 @@ under the License.
         <aliyun-java-auth.version>0.4.2</aliyun-java-auth.version>
         <ofs-sdk-definition.version>1.0.5</ofs-sdk-definition.version>
         <commons-daemon.version>1.6.1</commons-daemon.version>
-        <jsch.version>2.28.8</jsch.version>
         <jjwt.version>0.13.0</jjwt.version>
         <opentelemetry-semconv.version>1.45.0</opentelemetry-semconv.version>
         <kotlin.version>2.4.21</kotlin.version>
@@ -671,11 +670,6 @@ under the License.
                 <groupId>commons-daemon</groupId>
                 <artifactId>commons-daemon</artifactId>
                 <version>${commons-daemon.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.github.mwiede</groupId>
-                <artifactId>jsch</artifactId>
-                <version>${jsch.version}</version>
             </dependency>
             <dependency>
                 <groupId>io.jsonwebtoken</groupId>
@@ -1669,11 +1663,6 @@ under the License.
                 <artifactId>hadoop-common</artifactId>
                 <version>${hadoop.version}</version>
                 <exclusions>
-                    <!-- The libhdfs runtime supplies the maintained JSch implementation. -->
-                    <exclusion>
-                        <groupId>com.jcraft</groupId>
-                        <artifactId>jsch</artifactId>
-                    </exclusion>
                     <exclusion>
                         <groupId>jdk.tools</groupId>
                         <artifactId>jdk.tools</artifactId>
