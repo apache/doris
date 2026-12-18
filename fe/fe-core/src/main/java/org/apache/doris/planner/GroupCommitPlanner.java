@@ -91,6 +91,7 @@ public class GroupCommitPlanner {
 
     private Database db;
     private OlapTable table;
+    private String groupCommitMode;
     public int baseSchemaVersion;
     private int targetColumnSize;
     private TUniqueId loadId;
@@ -102,6 +103,7 @@ public class GroupCommitPlanner {
             throws UserException, TException {
         this.db = db;
         this.table = table;
+        this.groupCommitMode = groupCommit;
         this.baseSchemaVersion = table.getBaseSchemaVersion();
         if (Env.getCurrentEnv().getGroupCommitManager().isBlock(this.table.getId())) {
             String msg = "insert table " + this.table.getId() + SCHEMA_CHANGE;
@@ -202,12 +204,21 @@ public class GroupCommitPlanner {
         return data;
     }
 
+    public OlapTable getTable() {
+        return table;
+    }
+
+    public String getGroupCommitMode() {
+        return groupCommitMode;
+    }
+
     // prepare command
     public static void executeGroupCommitInsert(ConnectContext ctx, PreparedStatementContext preparedStmtCtx,
             StatementContext statementContext) throws Exception {
         PrepareCommand prepareCommand = preparedStmtCtx.command;
         InsertIntoTableCommand command = (InsertIntoTableCommand) (prepareCommand.getLogicalPlan());
         OlapTable table = (OlapTable) command.getTable(ctx);
+        String groupCommitMode = ctx.getSessionVariable().getGroupCommit(table);
         for (int retry = 0; retry < MAX_RETRY; retry++) {
             if (Env.getCurrentEnv().getGroupCommitManager().isBlock(table.getId())) {
                 String msg = "insert table " + table.getId() + SCHEMA_CHANGE;
@@ -218,7 +229,8 @@ public class GroupCommitPlanner {
             GroupCommitPlanner groupCommitPlanner;
             if (preparedStmtCtx.groupCommitPlanner.isPresent()
                     && table.getId() == preparedStmtCtx.groupCommitPlanner.get().table.getId()
-                    && table.getBaseSchemaVersion() == preparedStmtCtx.groupCommitPlanner.get().baseSchemaVersion) {
+                    && table.getBaseSchemaVersion() == preparedStmtCtx.groupCommitPlanner.get().baseSchemaVersion
+                    && groupCommitMode.equalsIgnoreCase(preparedStmtCtx.groupCommitPlanner.get().groupCommitMode)) {
                 groupCommitPlanner = preparedStmtCtx.groupCommitPlanner.get();
                 reuse = true;
             } else {
@@ -228,7 +240,7 @@ public class GroupCommitPlanner {
                 groupCommitPlanner = EnvFactory.getInstance()
                         .createGroupCommitPlanner((Database) table.getDatabase(), table,
                                 targetColumnNames, ctx.queryId(),
-                                ConnectContext.get().getSessionVariable().getGroupCommit());
+                                groupCommitMode);
                 // TODO use planner column size
                 groupCommitPlanner.targetColumnSize = targetColumnNames == null ? table.getBaseSchema().size() :
                         targetColumnNames.size();

@@ -575,6 +575,47 @@ suite("insert_group_commit_into") {
         // When default is off_mode, it should NOT be shown in SHOW CREATE TABLE
         assertTrue(!createStmt4.toString().contains('group_commit_mode'), 
             "Default off_mode should NOT be shown in SHOW CREATE TABLE")
+
+        // Test INSERT INTO VALUES using table property group_commit_mode and priority over session variable
+        def sync_group_commit_insert = { insertSql, expectedRowCount ->
+            def stmt = prepareStatement """ ${insertSql} """
+            def result = stmt.executeUpdate()
+            def serverInfo = (((StatementImpl) stmt).results).getServerInfo()
+            logger.info("sync group commit insert server info: " + serverInfo)
+            assertEquals(result, expectedRowCount)
+            assertTrue(serverInfo.contains("'status':'VISIBLE'"))
+            assertTrue(serverInfo.contains("'label':'group_commit_"))
+            return serverInfo
+        }
+
+        // 1. Table async_mode + untouched default session => falls back to table async_mode
+        sql """ ALTER TABLE ${table}_mode SET ("group_commit_mode" = "async_mode"); """
+        sql """ SET group_commit = DEFAULT; """
+        group_commit_insert(""" INSERT INTO ${table}_mode VALUES (1, 'a') """, 1)
+
+        // 2. Table sync_mode + untouched default session => falls back to table sync_mode
+        sql """ ALTER TABLE ${table}_mode SET ("group_commit_mode" = "sync_mode"); """
+        sql """ SET group_commit = DEFAULT; """
+        sync_group_commit_insert(""" INSERT INTO ${table}_mode VALUES (2, 'b') """, 1)
+
+        // 3. Table async_mode + explicit session sync_mode => session overrides table
+        sql """ ALTER TABLE ${table}_mode SET ("group_commit_mode" = "async_mode"); """
+        sql """ SET group_commit = sync_mode; """
+        sync_group_commit_insert(""" INSERT INTO ${table}_mode VALUES (3, 'c') """, 1)
+
+        // 4. Table async_mode + explicit session off_mode => session overrides table
+        sql """ SET group_commit = off_mode; """
+        none_group_commit_insert(""" INSERT INTO ${table}_mode VALUES (4, 'd') """, 1)
+
+        // 5. Table off_mode + default session => normal insert
+        sql """ ALTER TABLE ${table}_mode SET ("group_commit_mode" = "off_mode"); """
+        sql """ SET group_commit = DEFAULT; """
+        none_group_commit_insert(""" INSERT INTO ${table}_mode VALUES (5, 'e') """, 1)
+
+        Awaitility.await().atMost(90, SECONDS).pollInterval(1, SECONDS).until({
+            def res = sql "select count(*) from ${table}_mode"
+            return res[0][0] == 5
+        })
         
     } finally {
     }
