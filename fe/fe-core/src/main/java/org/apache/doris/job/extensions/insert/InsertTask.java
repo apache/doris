@@ -35,6 +35,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TCell;
@@ -176,14 +177,17 @@ public class InsertTask extends AbstractTask {
             throw new JobException("Export executor has been canceled, task id: {}", getTaskId());
         }
         ctx = makeConnectContext(userIdentity, currentDb);
-        StatementContext statementContext = new StatementContext();
+        OriginStatement originStatement = StringUtils.isNotEmpty(sql) ? new OriginStatement(sql, 0) : null;
+        StatementContext statementContext = new StatementContext(ctx, originStatement);
         ctx.setStatementContext(statementContext);
-        if (StringUtils.isNotEmpty(sql)) {
+        if (originStatement != null) {
             NereidsParser parser = new NereidsParser();
             this.command = (InsertIntoTableCommand) parser.parseSingle(sql);
             this.command.setLabelName(Optional.of(getJobId() + LABEL_SPLITTER + getTaskId()));
             this.command.setJobId(getTaskId());
-            stmtExecutor = new StmtExecutor(ctx, new LogicalPlanAdapter(command, ctx.getStatementContext()));
+            LogicalPlanAdapter adapter = new LogicalPlanAdapter(command, statementContext);
+            adapter.setOrigStmt(originStatement);
+            stmtExecutor = new StmtExecutor(ctx, adapter);
         }
 
         super.before();

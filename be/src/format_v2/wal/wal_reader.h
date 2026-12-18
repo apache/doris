@@ -66,7 +66,7 @@ private:
     mutable bool _first_block_loaded = false;
     mutable bool _first_block_consumed = false;
     mutable bool _schema_inited = false;
-    bool _reader_eof = false;
+    mutable bool _reader_eof = false;
 };
 
 } // namespace doris::format::wal

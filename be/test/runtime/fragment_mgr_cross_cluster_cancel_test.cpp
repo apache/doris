@@ -39,8 +39,9 @@
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/index_policy/index_policy_mgr.h"
-#include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "runtime/runtime_query_statistics_mgr.h"
+#include "runtime/runtime_state.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "service/internal_service.h"
@@ -64,6 +65,7 @@ public:
         WorkloadGroupInfo normal_wg_info {.id = 1, .name = "normal"};
         _exec_env._workload_group_manager->get_or_create_workload_group(normal_wg_info);
 
+        _exec_env._runtime_query_statistics_mgr = &_statistics_mgr;
         _exec_env._fragment_mgr = new FragmentMgr(&_exec_env);
     }
 
@@ -73,6 +75,7 @@ public:
         }
         delete _exec_env._fragment_mgr;
         _exec_env._fragment_mgr = nullptr;
+        _exec_env._runtime_query_statistics_mgr = nullptr;
         delete _exec_env._workload_group_manager;
         _exec_env._workload_group_manager = nullptr;
         _exec_env.update_frontends({});
@@ -102,8 +105,52 @@ protected:
         return query_options;
     }
 
+    RuntimeQueryStatisticsMgr _statistics_mgr;
     ExecEnv _exec_env;
 };
+
+TEST_F(FragmentMgrCrossClusterCancelTest, RegisterOnlyAfterQueryInitializationSucceeds) {
+    TNetworkAddress fe;
+    fe.hostname = "fe-a";
+    fe.port = 9030;
+    TPipelineFragmentParams params;
+    params.query_id.__set_lo(1);
+    params.__set_coord(fe);
+    params.__set_current_connect_fe(fe);
+    params.__set_query_options(_make_min_query_options(123));
+    params.__set_desc_tbl(_make_min_desc_tbl());
+
+    // Missing builder information makes runtime filter initialization fail after WG assignment.
+    TRuntimeFilterParams filters;
+    filters.__set_rid_to_runtime_filter({{1, TRuntimeFilterDesc {}}});
+    TRuntimeFilterInfo info;
+    info.__set_runtime_filter_params(filters);
+    TPipelineFragmentParamsList parent;
+    parent.__set_runtime_filter_info(info);
+    std::shared_ptr<QueryContext> query_ctx;
+    auto* mgr = _exec_env.fragment_mgr();
+    auto status = mgr->_get_or_create_query_ctx(params, parent, QuerySource::INTERNAL_FRONTEND,
+                                                query_ctx);
+    ASSERT_FALSE(status.ok());
+    ASSERT_NE(query_ctx, nullptr);
+    ASSERT_NE(query_ctx->workload_group(), nullptr);
+    std::vector<std::shared_ptr<ResourceContext>> registered;
+    _statistics_mgr.get_tasks_resource_context(registered);
+    ASSERT_TRUE(registered.empty());
+
+    params.query_id.__set_lo(2);
+    status = mgr->_get_or_create_query_ctx(params, {}, QuerySource::INTERNAL_FRONTEND, query_ctx);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    _statistics_mgr.get_tasks_resource_context(registered);
+    ASSERT_EQ(registered.size(), 1);
+    EXPECT_EQ(registered.front(), query_ctx->resource_ctx());
+    auto* controller = registered.front()->task_controller();
+    EXPECT_EQ(controller->task_id(), params.query_id);
+    EXPECT_EQ(controller->fe_addr(), fe);
+    EXPECT_EQ(controller->query_type(), TQueryType::SELECT);
+    ASSERT_NE(registered.front()->workload_group(), nullptr);
+    EXPECT_EQ(registered.front()->workload_group()->id(), 1);
+}
 
 TEST_F(FragmentMgrCrossClusterCancelTest,
        MarkQuerySourceAsExternalFrontendWhenCoordinatorNotLocal) {

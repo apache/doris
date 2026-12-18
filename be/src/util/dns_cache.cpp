@@ -110,6 +110,30 @@ Status DNSCache::get(const std::string& hostname, std::string* ip) {
     return _update(hostname, nullptr, ip);
 }
 
+void DNSCache::refresh_async(const std::string& hostname) {
+    if (is_valid_ip(hostname)) {
+        return;
+    }
+    auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(_cv_mutex);
+        auto [it, inserted] = _last_on_demand_refresh.try_emplace(hostname, now);
+        if (!inserted) {
+            if (now - it->second < kMinOnDemandRefreshInterval) {
+                return;
+            }
+            it->second = now;
+        }
+        _pending_refresh.insert(hostname);
+    }
+    _cv.notify_all();
+}
+
+Status DNSCache::_lookup(const std::string& hostname, std::string* ip, int* gai_err) {
+    return _resolver ? _resolver(hostname, *ip, BackendOptions::is_bind_ipv6(), gai_err)
+                     : hostname_to_ip(hostname, *ip, BackendOptions::is_bind_ipv6(), gai_err);
+}
+
 // Resolve hostname to IP address, similar to Java's DNSCache.resolveHostname.
 // If resolution fails, falls back to cached IP if available.
 // Returns the resolved IP, or cached IP on failure, or empty string if no cache available.
@@ -129,10 +153,7 @@ std::string DNSCache::_resolve_hostname(const std::string& hostname, bool* is_fr
     // Try to resolve hostname
     std::string resolved_ip;
     int gai_err = 0;
-    Status status =
-            _resolver ? _resolver(hostname, resolved_ip, BackendOptions::is_bind_ipv6(), &gai_err)
-                      : hostname_to_ip(hostname, resolved_ip, BackendOptions::is_bind_ipv6(),
-                                       &gai_err);
+    Status status = _lookup(hostname, &resolved_ip, &gai_err);
 
     if (!status.ok() || resolved_ip.empty()) {
         if (is_fresh) {
@@ -358,15 +379,81 @@ void DNSCache::_refresh_once() {
     }
 }
 
+void DNSCache::_refresh_pending() {
+    std::unordered_set<std::string> hostnames;
+    {
+        std::lock_guard<std::mutex> lk(_cv_mutex);
+        hostnames.swap(_pending_refresh);
+        // A time older than the interval limits nothing: refresh_async() queues its host as if it
+        // had no time. Drop such times, or the map keeps every hostname that ever failed. Example:
+        // be-3 fails a call once, is then scaled in and removed from DNS, and the cache evicts it;
+        // without this, its time would stay for the life of the process.
+        auto now = std::chrono::steady_clock::now();
+        std::erase_if(_last_on_demand_refresh, [now](const auto& entry) {
+            return now - entry.second >= kMinOnDemandRefreshInterval;
+        });
+    }
+    for (const auto& hostname : hostnames) {
+        if (stop_refresh.load(std::memory_order_acquire)) {
+            break;
+        }
+        {
+            std::shared_lock<std::shared_mutex> lock(mutex);
+            if (!cache.contains(hostname)) {
+                // Never resolved here, or evicted after its name stopped resolving. Its next get()
+                // resolves it on the caller's thread; publishing a lookup made here as well could
+                // overwrite that newer answer with an older one, and an evicted name whose lookups
+                // hang would hold this thread. Example: a writer's handshake to an evicted host
+                // fails and queues it while a query's get() resolves the host's new IP.
+                continue;
+            }
+        }
+        std::string ip;
+        int gai_err = 0;
+        if (!_lookup(hostname, &ip, &gai_err).ok() || ip.empty()) {
+            // The name of a recreated Pod is missing for a moment. Unlike _update(), change nothing:
+            // keep the cached IP, and leave the failure count and eviction to the periodic refresh.
+            continue;
+        }
+        // Store the fresh IP the way _update() does for a successful lookup. Only this thread
+        // evicts, so the host is still cached. A get() that missed the cache before the host was
+        // added can still store its own lookup after this one, as it can after the periodic
+        // refresh: the last store wins, and if that is a stale IP, the next call that fails on it
+        // queues another lookup.
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        auto it = cache.find(hostname);
+        DORIS_CHECK(it != cache.end());
+        failure_count.erase(hostname);
+        if (it->second != ip) {
+            it->second = ip;
+            LOG(INFO) << "update hostname " << hostname << "'s ip to " << ip;
+        }
+    }
+}
+
 void DNSCache::_refresh_cache() {
+    auto next_deadline = [] {
+        // set_config can roll back the proposed interval if persistence fails.
+        std::lock_guard<std::mutex> lock(*config::get_mutable_string_config_lock());
+        return std::chrono::steady_clock::now() +
+               std::chrono::seconds(config::dns_cache_refresh_interval_seconds);
+    };
+    auto next_refresh = next_deadline();
     while (!stop_refresh) {
         {
             std::unique_lock<std::mutex> lk(_cv_mutex);
-            // Wake up either after 1 minute or when the destructor signals stop.
-            _cv.wait_for(lk, std::chrono::minutes(1), [this] { return stop_refresh.load(); });
+            // Wake up for the next periodic refresh, for a hostname queued by refresh_async(),
+            // or when the destructor signals stop.
+            _cv.wait_until(lk, next_refresh,
+                           [this] { return stop_refresh.load() || !_pending_refresh.empty(); });
         }
-        if (!stop_refresh) {
+        if (stop_refresh) {
+            break;
+        }
+        _refresh_pending();
+        if (std::chrono::steady_clock::now() >= next_refresh) {
             _refresh_once();
+            next_refresh = next_deadline();
         }
     }
 }

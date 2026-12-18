@@ -208,9 +208,6 @@ Status PaimonReader::prepare_split(const format::SplitReadOptions& options) {
     RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // Paimon commits data-file changes by adding and logically deleting files in snapshots.
     // Compaction also writes replacement files and commits them in a new snapshot instead of
     // modifying an existing Parquet/ORC file in place. Native Paimon data files are therefore
@@ -265,7 +262,7 @@ Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_r
     return Status::OK();
 }
 
-Status PaimonReader::materialize_virtual_columns(Block* table_block) {
+Status PaimonReader::fill_virtual_columns(Block* table_block) {
     DORIS_CHECK(table_block != nullptr);
     for (size_t column_idx = 0; column_idx < _data_reader.column_mapper->mappings().size();
          ++column_idx) {
@@ -400,11 +397,9 @@ Status PaimonHybridReader::prepare_split(const format::SplitReadOptions& options
     return _current_split_reader->prepare_split(native_options);
 }
 
-Status PaimonHybridReader::build_physical_splits(const FileScanSplit& source_split,
-                                                 std::vector<FileScanSplit>* splits,
-                                                 bool* was_split) {
+Result<ScanSplitPlan> PaimonHybridReader::build_physical_splits(const FileScanSplit& source_split) {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->build_physical_splits(source_split, splits, was_split);
+    return _current_split_reader->build_physical_splits(source_split);
 }
 
 Status PaimonHybridReader::refresh_conjuncts(
@@ -431,14 +426,9 @@ Status PaimonHybridReader::get_block(Block* block, bool* eos) {
     return _current_split_reader->get_block(block, eos);
 }
 
-bool PaimonHybridReader::current_split_pruned() const {
+bool PaimonHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
-}
-
-bool PaimonHybridReader::current_split_uses_metadata_count() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status PaimonHybridReader::abort_split() {

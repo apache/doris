@@ -32,27 +32,27 @@ ensure_hive_state_layout() {
 }
 
 prepare_hive_aux_lib() {
-    local aux_lib="${HIVE_SCRIPTS_ROOT}/auxlib"
-    local file=""
+    local aux_lib="/mnt/hive-auxlib"
+    local file target
 
-    for file in "${aux_lib}"/*.tar.gz; do
-        [[ -e "${file}" ]] || continue
-        tar -xzvf "${file}" -C "${aux_lib}"
+    # The Hadoop 3 GCS and OBS providers are auto-discovered even on HDFS
+    # reads. Neither can be loaded by Hive 2's Hadoop 2.7 FileSystem.
+    for file in "${aux_lib}"/*.jar; do
+        case "${file##*/}" in
+        gcs-connector-hadoop3-*.jar|hadoop-huaweicloud-3.*.jar)
+            if [[ ",${HIVE_BOOTSTRAP_GROUPS:-}," == *,hive2_only,* ]]; then
+                continue
+            fi
+            ;;
+        esac
+        cp -f "$file" /opt/hive/lib/
     done
 
-    cp -r "${aux_lib}"/* /opt/hive/lib/
-
-    shopt -s nullglob
-    local juicefs_jars=("${aux_lib}"/juicefs-hadoop-*.jar)
-    if (( ${#juicefs_jars[@]} > 0 )); then
-        local target=""
-        for target in /opt/hadoop-3.2.1/share/hadoop/common/lib /opt/hadoop/share/hadoop/common/lib; do
-            if [[ -d "${target}" ]]; then
-                cp -f "${juicefs_jars[@]}" "${target}"/
-            fi
-        done
-    fi
-    shopt -u nullglob
+    for target in /opt/hadoop-3.2.1/share/hadoop/common/lib /opt/hadoop/share/hadoop/common/lib; do
+        if [[ -d "${target}" ]]; then
+            cp -f "${aux_lib}"/juicefs-hadoop-*.jar "${target}"/
+        fi
+    done
 }
 
 start_hive_metastore_service() {
