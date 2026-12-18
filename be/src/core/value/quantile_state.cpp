@@ -18,9 +18,11 @@
 
 #include <string.h>
 
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <shared_mutex>
 #include <span>
@@ -66,7 +68,11 @@ struct QuantileState::TDigestHolder {
         // The last reference to a cached row can be dropped by another query.
         // Release the buffers before the switch goes out of scope, not in member teardown.
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        const auto bytes = cache_bytes ? digest.allocated_bytes() : 0;
         digest = TDigest(0);
+        if (cache_bytes) {
+            cache_bytes->fetch_sub(bytes, std::memory_order_relaxed);
+        }
     }
 
     bool uses_current_limiter() const {
@@ -77,6 +83,15 @@ struct QuantileState::TDigestHolder {
     auto read_processed(Read read) {
         std::shared_lock read_lock(mutex);
         if (digest.have_unprocessed()) {
+            // A cache hit can serialize the same holder that was charged to the
+            // LRU. Processing grows the index even after clearing pending samples.
+            // Keep that snapshot fixed and use the reader's allocator for scratch.
+            if (cache_bytes) {
+                TDigest copy(digest);
+                read_lock.unlock();
+                copy.compress();
+                return read(copy);
+            }
             read_lock.unlock();
             {
                 std::unique_lock write_lock(mutex);
@@ -96,6 +111,8 @@ struct QuantileState::TDigestHolder {
     const std::shared_ptr<MemTrackerLimiter> owner =
             thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     TDigest digest;
+    // Set only on immutable cache snapshots, before publication.
+    std::shared_ptr<std::atomic<size_t>> cache_bytes;
     std::shared_mutex mutex;
 };
 
@@ -126,20 +143,41 @@ static void visit_quantile_states(IColumn& column, size_t first_row, const Visit
 // same batch (including nested columns) retain one copy of the pending samples.
 struct QuantileState::DigestCopies {
     DorisMap<const TDigestHolder*, std::shared_ptr<TDigestHolder>> copies;
-    size_t bytes = 0;
+    // Only cache entries have a size limit and can retain bytes after eviction.
+    std::optional<size_t> remaining;
+    std::shared_ptr<std::atomic<size_t>> cache_bytes;
 
-    void retain(QuantileState& row) {
+    bool retain(QuantileState& row) {
         auto& holder = row._tdigest_ptr;
-        if (row._type != TDIGEST) {
-            return;
+        if (auto it = copies.find(holder.get()); it != copies.end()) {
+            holder = it->second;
+            return true;
         }
-        auto [it, inserted] = copies.try_emplace(holder.get());
-        if (inserted) {
-            std::shared_lock lock(holder->mutex);
-            it->second = std::make_shared<TDigestHolder>(holder->digest);
-            bytes += it->second->digest.allocated_bytes();
+
+        std::shared_lock lock(holder->mutex);
+        // With an exact-fit entry an alias is free, but even the map node for
+        // the next distinct digest could fail before we reject the entry.
+        if (remaining && holder->digest.compact_bytes() > *remaining) {
+            return false;
         }
-        holder = it->second;
+        auto snapshot = std::make_shared<TDigestHolder>(holder->digest);
+        lock.unlock();
+        if (remaining) {
+            // Charge the allocator's actual capacity even if the copy has spare room.
+            const auto allocated = snapshot->digest.allocated_bytes();
+            if (allocated > *remaining) {
+                return false;
+            }
+            *remaining -= allocated;
+            if (!cache_bytes) {
+                cache_bytes = std::make_shared<std::atomic<size_t>>(0);
+            }
+            snapshot->cache_bytes = cache_bytes;
+            cache_bytes->fetch_add(allocated, std::memory_order_relaxed);
+        }
+        copies.emplace(holder.get(), snapshot);
+        holder = std::move(snapshot);
+        return true;
     }
 };
 
@@ -154,24 +192,27 @@ void QuantileState::own_batch_digests(MutableBlock& block, size_t first_row) {
     }
 }
 
-size_t QuantileState::own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks,
-                                        size_t budget) {
+bool QuantileState::own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
+                                      std::shared_ptr<std::atomic<size_t>>& digest_bytes) {
     DigestCopies entry;
+    entry.remaining = budget;
+    bool fits = true;
     for (auto& block : blocks) {
         auto columns = block->mutate_columns_scoped();
         for (auto& column : columns.mutable_columns()) {
             // Even on incremental write-back, the old entry may be evicted independently.
             visit_quantile_states(*column, 0, [&](QuantileState& row) {
-                if (entry.bytes <= budget) {
-                    entry.retain(row);
+                if (fits && row._type == TDIGEST) {
+                    fits = entry.retain(row);
                 }
             });
-            if (entry.bytes > budget) {
-                return entry.bytes;
+            if (!fits) {
+                return false;
             }
         }
     }
-    return entry.bytes;
+    digest_bytes = std::move(entry.cache_bytes);
+    return true;
 }
 
 QuantileState QuantileState::copy_for_result() const {
@@ -190,7 +231,8 @@ QuantileState QuantileState::copy_for_result() const {
 
 TDigest& QuantileState::_mutable_tdigest() {
     // Even a sole remaining reference must detach before growing another task's buffers.
-    if (_tdigest_ptr.use_count() == 1 && _tdigest_ptr->uses_current_limiter()) {
+    if (_tdigest_ptr.use_count() == 1 && _tdigest_ptr->uses_current_limiter() &&
+        !_tdigest_ptr->cache_bytes) {
         return _tdigest_ptr->digest;
     }
     std::shared_ptr<TDigestHolder> detached;

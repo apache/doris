@@ -122,6 +122,17 @@ public:
         // limits (a merged entry can only be larger than the cached one).
         int64_t total_bytes;
         int64_t total_rows;
+        // Only entries with native digests need a count shared with their readers.
+        std::shared_ptr<std::atomic<size_t>> digest_bytes;
+
+        size_t release_for_prune() override {
+            if (!digest_bytes) {
+                return 0;
+            }
+            // Drop all aliases in this entry before counting surviving buffers.
+            result.clear();
+            return digest_bytes->load(std::memory_order_relaxed);
+        }
 
         CacheValue(int64_t v, CacheResult&& r, const std::vector<int>& so, int64_t dc = 0,
                    int64_t bytes = 0)
