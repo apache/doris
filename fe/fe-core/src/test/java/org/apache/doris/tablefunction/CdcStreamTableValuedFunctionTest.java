@@ -27,6 +27,8 @@ import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.util.StreamingJobUtils;
+import org.apache.doris.nereids.trees.expressions.Properties;
+import org.apache.doris.nereids.trees.expressions.functions.table.CdcStream;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.Assert;
@@ -129,6 +131,31 @@ public class CdcStreamTableValuedFunctionTest {
 
         properties.put(DataSourceConfigKeys.SNAPSHOT_PARALLELISM, "2");
         CdcStreamTableValuedFunction.validateProperties(properties);
+    }
+
+    @Test
+    public void testRejectsMariaDbInitSqlBeforeSchemaDiscovery() {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mariadb://localhost/test_db?initSql=SELECT(1)");
+        properties.put(DataSourceConfigKeys.DRIVER_CLASS, "org.mariadb.jdbc.Driver");
+
+        AnalysisException error = Assert.assertThrows(AnalysisException.class,
+                () -> new CdcStreamTableValuedFunction(properties));
+        Assert.assertTrue(error.getMessage().contains("initSql"));
+        Assert.assertFalse(error.getMessage().contains("SELECT"));
+    }
+
+    @Test
+    public void testUnsafeUrlErrorDoesNotExposeTvfProperties() {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost/test_db?initSql=SELECT(1)");
+        properties.put(DataSourceConfigKeys.PASSWORD, "hidden-test-password");
+        CdcStream tvf = new CdcStream(new Properties(properties));
+        Exception error = Assert.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                tvf::getTableColumns);
+        Assert.assertTrue(error.getMessage().contains("initSql"));
+        Assert.assertFalse(error.getMessage().contains("hidden-test-password"));
+        Assert.assertFalse(error.getMessage().contains("SELECT"));
     }
 
     @Test
