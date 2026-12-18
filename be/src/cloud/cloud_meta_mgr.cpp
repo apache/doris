@@ -2554,14 +2554,20 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
     // This allows schema change to proceed normally while still permitting hole filling for versions
     // beyond the alter_version threshold.
     const bool is_schema_change_tablet = tablet->tablet_state() == TABLET_NOTREADY;
-    // Keep the entry cutoff as a floor: schema-change cleanup can reset it to -1
-    // without holding the header lock while we are collecting holes.
-    const int64_t alter_version = tablet->alter_version();
-    if (is_schema_change_tablet && alter_version <= 1) {
+    const int64_t initial_alter_version = tablet->alter_version();
+    if (is_schema_change_tablet && initial_alter_version <= 1) {
         LOG(INFO) << "Skip version hole filling for new schema change tablet "
-                  << tablet->tablet_id() << " with alter_version " << alter_version;
+                  << tablet->tablet_id() << " with alter_version " << initial_alter_version;
         return Status::OK();
     }
+
+    // Compaction can raise the cutoff and cleanup can reset it to -1 without the header
+    // lock. Never shrink the historical range observed during this fill.
+    int64_t alter_version = initial_alter_version;
+    auto refresh_alter_version = [&] {
+        alter_version = std::max(alter_version, tablet->alter_version());
+        return alter_version;
+    };
 
     int64_t last_version = -1;
     for (const Version& version : existing_versions) {
@@ -2577,7 +2583,7 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
                         "CloudMetaMgr::fill_version_holes.before_check_alter_version", tablet, ver);
 #endif
                 // Skip hole filling for versions <= alter_version during schema change
-                if (is_schema_change_tablet && ver <= alter_version) {
+                if (is_schema_change_tablet && ver <= refresh_alter_version()) {
                     continue;
                 }
                 RowsetSharedPtr hole_rowset;
@@ -2605,7 +2611,7 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
         // there is a hole after the last existing version
         for (; last_version + 1 <= max_version; ++last_version) {
             // Skip hole filling for versions <= alter_version during schema change
-            if (is_schema_change_tablet && last_version + 1 <= alter_version) {
+            if (is_schema_change_tablet && last_version + 1 <= refresh_alter_version()) {
                 continue;
             }
             RowsetSharedPtr hole_rowset;
@@ -2616,15 +2622,12 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
         }
     }
 
-    // Compaction can publish a higher registered cutoff while either gap loop runs.
-    // Recheck once before installation, including holes staged before the update.
-    if (is_schema_change_tablet && !hole_rowsets.empty()) {
-        const int64_t latest_alter_version = tablet->alter_version();
-        if (latest_alter_version > alter_version) {
-            std::erase_if(hole_rowsets, [latest_alter_version](const auto& rs) {
-                return rs->end_version() <= latest_alter_version;
-            });
-        }
+    // A later increase can also cover holes staged before we observed it.
+    if (is_schema_change_tablet && !hole_rowsets.empty() &&
+        refresh_alter_version() > initial_alter_version) {
+        std::erase_if(hole_rowsets, [alter_version](const auto& rs) {
+            return rs->end_version() <= alter_version;
+        });
     }
     if (!hole_rowsets.empty()) {
         size_t hole_count = hole_rowsets.size();
@@ -2637,6 +2640,9 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
 Status CloudMetaMgr::create_empty_rowset_for_hole(CloudTablet* tablet, int64_t version,
                                                   RowsetMetaSharedPtr prev_rowset_meta,
                                                   RowsetSharedPtr* rowset) {
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("CloudMetaMgr::create_empty_rowset_for_hole", tablet, version);
+#endif
     // Create a RowsetMeta for the empty rowset
     auto rs_meta = std::make_shared<RowsetMeta>();
 
