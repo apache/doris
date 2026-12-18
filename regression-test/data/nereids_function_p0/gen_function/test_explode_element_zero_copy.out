@@ -55,6 +55,9 @@ b	1
 -- !split --
 10001	10001	50005000	0	10000
 
+-- !deduplicated_arrays --
+3
+
 -- !large_count_rows --
 65537
 

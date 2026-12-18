@@ -267,6 +267,24 @@ bool TableFunctionLocalState::_can_share_elements(RuntimeState* state, size_t vi
     if (visible_rows == 0 || visible_rows != elements->size()) {
         return false;
     }
+    // ARRAY_DISTINCT reserves for every input element before deduplication.
+    // For example, 1,024 arrays of 1,024 repeated nullable INTs produce only
+    // 5 KiB of values and null flags, but their padded buffers occupy 10 MiB.
+    // Even a single batch can leave that allocation in the task's reusable
+    // output while the next array is built. Copy just the live ranges instead.
+    //
+    // Allow small buffers (including several 4 KiB initial allocations) and
+    // ordinary power-of-two growth. Fall back only when at least three quarters
+    // of a larger allocation is unused. Apply this to both batch sizes.
+    constexpr size_t small_buffer_bytes = 16 * 1024;
+    constexpr size_t max_capacity_ratio = 4;
+    const auto allocated_bytes = elements->allocated_bytes();
+    const auto used_bytes = elements->byte_size();
+    if (allocated_bytes > small_buffer_bytes &&
+        used_bytes <= allocated_bytes / max_capacity_ratio) {
+        return false;
+    }
+
     if (visible_rows > cast_set<size_t>(state->batch_size())) {
         // 1,356 arrays of 1,234 nullable INTs occupy about 8 MiB, but would require
         // 206 pulls at batch_size=8160. Share the whole column only across a negotiated
@@ -274,7 +292,7 @@ bool TableFunctionLocalState::_can_share_elements(RuntimeState* state, size_t vi
         constexpr size_t max_rows = 2 * 1024 * 1024;
         constexpr size_t max_bytes = 16 * 1024 * 1024;
         if (p._large_block_output == LargeBlockInput::DISABLED || visible_rows > max_rows ||
-            elements->byte_size() > max_bytes) {
+            used_bytes > max_bytes) {
             return false;
         }
     }

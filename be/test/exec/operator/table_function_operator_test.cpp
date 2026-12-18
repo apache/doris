@@ -1476,11 +1476,14 @@ struct UnnestTest : public ::testing::Test {
         ASSERT_TRUE(op.push(runtime_state.get(), state._child_block.get(), eos).ok());
     }
 
+    enum class FirstArray { TWO_VALUES, DEDUPLICATED };
+
     // Produce one computed ARRAY per pull. With batch_size = 1, [1, 2] is the
     // smallest oversized result and [3] is the smallest nonempty next input.
     // Construct each column here so no fixture reference masks exclusive ownership.
     struct ArraySource final : OperatorX<DummyOperatorLocalState> {
-        ArraySource() : OperatorX<DummyOperatorLocalState>(nullptr, 1, -1) {}
+        explicit ArraySource(FirstArray first)
+                : OperatorX<DummyOperatorLocalState>(nullptr, 1, -1), first_array(first) {}
 
         bool is_source() const override { return true; }
 
@@ -1494,17 +1497,29 @@ struct UnnestTest : public ::testing::Test {
                 values->insert_value(3);
             } else {
                 values->insert_value(1);
-                values->insert_value(2);
+                if (first_array == FirstArray::TWO_VALUES) {
+                    values->insert_value(2);
+                }
             }
             auto offsets = ColumnOffset64::create();
             offsets->insert_value(values->size());
             auto array = create_nullable_nested_array_column(std::move(values), std::move(offsets));
+            if (!*eos && first_array == FirstArray::DEDUPLICATED) {
+                // Model ARRAY_DISTINCT after deduplicating 2,041 equal INTs to [1].
+                // Reserve only the backing storage, without building duplicate values.
+                // With 32 bytes of padding, 2,040 INTs fit in 8 KiB. One more
+                // needs 16 KiB, plus 4 KiB for the nullable elements' null map.
+                auto& elements = assert_cast<ColumnArray&>(*array).get_data();
+                elements.reserve(2041);
+                EXPECT_GT(elements.allocated_bytes(), 16 * 1024);
+            }
             block->clear();
             block->insert({make_nullable(std::move(array)),
                            _row_descriptor.tuple_descriptors()[0]->slots()[0]->type(), "tags"});
             return Status::OK();
         }
 
+        const FirstArray first_array;
         int pulls = 0;
         std::function<void(const Block&)> before_second_array;
     };
@@ -1523,11 +1538,17 @@ struct UnnestTest : public ::testing::Test {
             return Status::OK();
         }
 
-        void check_consumed_input(const Block& child_block, const Block& task_block) const {
+        void check_consumed_input(const Block& child_block, const Block& task_block,
+                                  FirstArray first) const {
             // Observe both owners before the second allocation. Looking only
             // after execute() returns would miss the peak between pulls.
             EXPECT_EQ(0, child_block.allocated_bytes());
-            if (_input == LargeBlockInput::DIRECT_COLUMN) {
+            if (first == FirstArray::DEDUPLICATED) {
+                // SUM consumed [1] in one batch. Reusing a small output buffer is
+                // fine, but the previous ARRAY_DISTINCT allocation must be gone.
+                EXPECT_EQ((std::vector<size_t> {1}), batches);
+                EXPECT_LE(task_block.allocated_bytes(), 16 * 1024);
+            } else if (_input == LargeBlockInput::DIRECT_COLUMN) {
                 EXPECT_EQ((std::vector<size_t> {2}), batches);
                 EXPECT_EQ(0, task_block.allocated_bytes());
             } else {
@@ -1568,8 +1589,9 @@ struct UnnestTest : public ::testing::Test {
         return pipeline->prepare(runtime_state.get());
     }
 
-    void run_array_pipeline(LargeBlockInput input, bool project_slot = false) {
-        auto source = std::make_shared<ArraySource>();
+    void run_array_pipeline(LargeBlockInput input, bool project_slot = false,
+                            FirstArray first = FirstArray::TWO_VALUES) {
+        auto source = std::make_shared<ArraySource>(first);
         auto sink = std::make_shared<ArraySink>(input);
         auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
         ASSERT_TRUE(prepare_array_pipeline(pipeline, source, sink, project_slot).ok());
@@ -1585,16 +1607,19 @@ struct UnnestTest : public ::testing::Test {
         // Run both pulls in one time slice, as in PipelineTaskTest.TEST_EXECUTE.
         task->_exec_time_slice = 10'000'000'000ULL;
         source->before_second_array = [&](const Block& child_block) {
-            sink->check_consumed_input(child_block, *task->_block);
+            sink->check_consumed_input(child_block, *task->_block, first);
         };
         bool done = false;
         ASSERT_TRUE(task->execute(&done).ok());
         EXPECT_TRUE(done);
         EXPECT_EQ(2, source->pulls);
-        const std::vector<size_t> expected = input == LargeBlockInput::DIRECT_COLUMN
-                                                     ? std::vector<size_t> {2, 1}
-                                                     : std::vector<size_t> {1, 1, 1};
-        EXPECT_EQ(expected, sink->batches);
+        if (first == FirstArray::DEDUPLICATED) {
+            EXPECT_EQ((std::vector<size_t> {1, 1}), sink->batches);
+        } else if (input == LargeBlockInput::DIRECT_COLUMN) {
+            EXPECT_EQ((std::vector<size_t> {2, 1}), sink->batches);
+        } else {
+            EXPECT_EQ((std::vector<size_t> {1, 1, 1}), sink->batches);
+        }
         ASSERT_TRUE(task->close(Status::OK()).ok());
         ASSERT_TRUE(task->finalize().ok());
     }
@@ -1825,6 +1850,40 @@ TEST_F(UnnestTest, large_column_is_shared_only_with_a_capable_sink) {
     EXPECT_EQ(4, state._large_zero_copy_rows->value());
 }
 
+TEST_F(UnnestTest, large_column_capacity_ratio) {
+    std::shared_ptr<TableFunctionOperatorX> op;
+    ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op));
+    op->configure_large_block_output(LargeBlockInput::DIRECT_COLUMN);
+    runtime_state->_batch_size = 1023;
+
+    // Both arrays exceed one batch and fit the direct COUNT budgets. Reserve
+    // the same 20 KiB as in the one-element SUM case. Exactly 1,024 nullable
+    // INTs use a quarter of that storage. One more should enable sharing.
+    for (size_t rows : {1024, 1025}) {
+        auto values =
+                ColumnNullable::create(ColumnInt32::create(rows, 1), ColumnUInt8::create(rows, 0));
+        values->reserve(2041);
+        ASSERT_EQ(20 * 1024, values->allocated_bytes());
+        ColumnPtr elements = std::move(values);
+        ASSERT_NO_FATAL_FAILURE(push_arrays(*op, elements, {rows}, {0}, rows == 1025));
+        Block result;
+        bool eos = false;
+        ASSERT_TRUE(op->pull(runtime_state.get(), &result, &eos).ok());
+        if (rows == 1024) {
+            // A range copy must drain the last row before the next array arrives.
+            ASSERT_EQ(1023, result.rows());
+            result.clear_column_data();
+            ASSERT_TRUE(op->pull(runtime_state.get(), &result, &eos).ok());
+            EXPECT_EQ(1, result.rows());
+            EXPECT_FALSE(eos);
+        } else {
+            EXPECT_EQ(elements.get(), result.get_by_position(0).column.get());
+            EXPECT_EQ(rows, result.rows());
+            EXPECT_TRUE(eos);
+        }
+    }
+}
+
 TEST_F(UnnestTest, large_column_row_budget) {
     std::shared_ptr<TableFunctionOperatorX> op;
     ASSERT_NO_FATAL_FAILURE(prepare_compact_explode(&op));
@@ -1916,6 +1975,12 @@ TEST_F(UnnestTest, large_column_requires_safe_projection_and_no_limit) {
 
 TEST_F(UnnestTest, release_copied_array_before_next_input) {
     run_array_pipeline(LargeBlockInput::DISABLED);
+}
+
+TEST_F(UnnestTest, release_deduplicated_elements_before_next_input) {
+    // One visible element fits exactly in a batch, so the oversized COUNT
+    // cleanup cannot help. The second pull observes the previous task block.
+    run_array_pipeline(LargeBlockInput::DISABLED, false, FirstArray::DEDUPLICATED);
 }
 
 TEST_F(UnnestTest, release_consumed_elements_before_next_input) {

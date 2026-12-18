@@ -90,6 +90,24 @@ suite("test_explode_element_zero_copy", "unnest") {
     sql "set profile_level = 2"
     def profiles = new ProfileAction(context)
     def token = UUID.randomUUID().toString().replace("-", "")
+    // Generate two one-row batches. ARRAY_DISTINCT reserves for all 2,041
+    // copies of 1 before returning [1]. This is the first nullable INT input
+    // above 16 KiB (16 KiB of values plus 4 KiB of null flags after rounding).
+    // The second array is just [2]. SUM must see both values, but only [2]
+    // should be shared. The result alone would also pass if both were shared.
+    qt_deduplicated_arrays """
+        SELECT /*+ SET_VAR(batch_size=1, parallel_pipeline_task_num=1) */ sum(x) AS dedup_${token}
+        FROM (SELECT number FROM numbers("number" = "2")) t
+        LATERAL VIEW explode(array_distinct(array_repeat(
+            cast(t.number + 1 as int), if(t.number = 0, 2041, 1)))) u AS x
+    """
+    // Match the ordinary counter exactly. LargeZeroCopyBlocks is always zero
+    // here because each array produces exactly one visible element.
+    def profile = profiles.getProfileBySql("dedup_${token}", [" ZeroCopyBlocks:"])
+    def shared = (profile =~ / ZeroCopyBlocks: (\d+)/).collect { it[1].toLong() }
+    assertFalse(shared.isEmpty(), "Missing ZeroCopyBlocks")
+    assertEquals(1L, shared.max(), "Expected sharing only for [2], got ${shared}")
+
     def checkLargeBlocks = { String marker, boolean expectSharing ->
         def text = profiles.getProfileBySql(marker, ["LargeZeroCopyBlocks:"])
         def counts = (text =~ /LargeZeroCopyBlocks: (\d+)/).collect { it[1].toLong() }
