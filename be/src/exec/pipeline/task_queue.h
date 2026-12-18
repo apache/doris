@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -91,9 +92,14 @@ public:
 
 private:
     PipelineTaskSPtr _try_take_unprotected(bool is_steal, int* queue_level);
+    void _push_to_sub_queue(const PipelineTaskSPtr& task);
     static constexpr auto LEVEL_QUEUE_TIME_FACTOR = 2;
     static constexpr size_t SUB_QUEUE_LEVEL = 6;
     SubTaskQueue _sub_queues[SUB_QUEUE_LEVEL];
+    // Failed acquisitions wait outside the runnable levels until the batch is due.
+    static constexpr std::chrono::milliseconds PENALTY_INTERVAL {5};
+    std::queue<PipelineTaskSPtr> _penalty_queue;
+    std::chrono::steady_clock::time_point _penalty_deadline;
     // 1s, 3s, 10s, 60s, 300s
     uint64_t _queue_level_limit[SUB_QUEUE_LEVEL - 1] = {1000000000, 3000000000, 10000000000,
                                                         60000000000, 300000000000};
@@ -140,6 +146,7 @@ private:
     std::atomic<bool> _closed;
 
     int _core_size;
-    static constexpr auto WAIT_CORE_TASK_TIMEOUT_MS = 100;
+    // A push only wakes the target queue. Periodically retry stealing from busy peers.
+    static constexpr auto WAIT_CORE_TASK_TIMEOUT_MS = 5;
 };
 } // namespace doris

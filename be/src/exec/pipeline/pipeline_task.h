@@ -146,13 +146,8 @@ public:
     }
     uint64_t get_runtime_ns() const { return _runtime.load(std::memory_order_relaxed); }
 
-    void add_penalty(uint64_t penalty_ns) {
-        _penalty_ns.fetch_add(penalty_ns, std::memory_order_relaxed);
-    }
-    void reset_penalty() { _penalty_ns.store(0, std::memory_order_relaxed); }
-    uint64_t get_scheduling_runtime_ns() const {
-        return get_runtime_ns() + _penalty_ns.load(std::memory_order_relaxed);
-    }
+    bool is_penalized() const { return _penalized.load(std::memory_order_acquire); }
+    void set_penalized(bool penalized) { _penalized.store(penalized, std::memory_order_release); }
 
     void put_in_runnable_queue() {
         _schedule_time++;
@@ -237,8 +232,9 @@ private:
 
     // An early enqueue may use the runtime from the previous slice to choose a level.
     std::atomic<uint64_t> _runtime {0};
-    // Only affects queue placement until this task next acquires the running flag.
-    std::atomic<uint64_t> _penalty_ns {0};
+    // The next push consumes this flag. A revocation has its own flag even though
+    // it shares the running state with the underlying task.
+    std::atomic<bool> _penalized {false};
 
     RuntimeProfile* _parent_profile = nullptr;
     std::unique_ptr<RuntimeProfile> _task_profile;

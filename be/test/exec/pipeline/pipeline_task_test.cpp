@@ -892,34 +892,103 @@ TEST_F(PipelineTaskTest, TEST_BUSY_REVOCATION_YIELDS_TO_READY_TASK) {
     auto revoke = std::make_shared<RevokableTask>(owner, nullptr);
     auto peer = std::make_shared<SingleAttemptTask>(scheduler);
     peer->_fragment_context = _context;
-    // Only the sum of elapsed time and the outstanding penalty puts this peer at level 1.
-    peer->inc_runtime_ns(950'000'000);
-    peer->add_penalty(100'000'000);
+    // Even at the last level the busy wrapper wins every comparison against
+    // the level-1 peer if failed attempts go straight back to the runnable queue.
+    constexpr uint64_t runtime = 301'000'000'000;
+    revoke->inc_runtime_ns(runtime);
+    peer->inc_runtime_ns(2'000'000'000);
     auto& queue = scheduler._task_queue._prio_task_queues[0];
     queue.inc_sub_queue_runtime(1, 1'000'000);
     ASSERT_TRUE(scheduler.submit(peer).ok());
     ASSERT_TRUE(scheduler.submit(revoke).ok());
 
-    // Level 0 includes 1s. The eleventh retry puts the wrapper behind the level-1 peer.
-    for (uint64_t i = 1; i <= 11; ++i) {
-        run_once();
-        ASSERT_EQ(revoke->get_scheduling_runtime_ns(), i * 100'000'000);
-        ASSERT_FALSE(peer->executed);
-    }
-    EXPECT_EQ(revoke->get_runtime_ns(), 0);
-    EXPECT_EQ(owner->get_scheduling_runtime_ns(), 0);
-    EXPECT_DOUBLE_EQ(queue._sub_queues[0].get_vruntime(), 0);
+    run_once();
+    ASSERT_EQ(queue._penalty_queue.size(), 1);
+    ASSERT_EQ(queue._penalty_queue.front(), revoke);
+    EXPECT_FALSE(peer->executed);
+    EXPECT_FALSE(owner->is_penalized());
+    EXPECT_EQ(revoke->get_runtime_ns(), runtime);
+    EXPECT_DOUBLE_EQ(queue._sub_queues[5].get_vruntime(), 0);
+
+    // Control the batch deadline directly so preemption cannot make the test flaky.
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::max();
     run_once();
     ASSERT_TRUE(peer->executed);
-    EXPECT_EQ(peer->get_scheduling_runtime_ns(), peer->get_runtime_ns());
     EXPECT_TRUE(owner->is_running());
 
-    // Even a finalized task clears the penalty as soon as it acquires the running flag.
+    // The owner can finish before the wrapper is eligible for another attempt.
     owner->_exec_state = PipelineTask::State::FINALIZED;
     owner->set_running(false);
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::min();
     run_once();
-    EXPECT_EQ(revoke->get_scheduling_runtime_ns(), 0);
+    EXPECT_TRUE(queue._penalty_queue.empty());
+    EXPECT_EQ(queue._total_task_size.load(), 0);
+    EXPECT_FALSE(revoke->is_penalized());
     EXPECT_FALSE(owner->is_running());
+}
+
+TEST(SubTaskQueueTest, RetryBecomesRunnableWithoutAnotherPush) {
+    PriorityTaskQueue queue;
+    auto task = std::make_shared<SchedulerAccountingTask>();
+    task->set_penalized(true);
+    const auto before = std::chrono::steady_clock::now();
+    ASSERT_TRUE(queue.push(task).ok());
+    const auto deadline = queue._penalty_deadline;
+    EXPECT_GE(deadline, before + std::chrono::milliseconds(5));
+    EXPECT_LE(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+
+    int level = -1;
+    PipelineTaskSPtr next;
+    // Allow spurious wake-ups and bound the wait even if promotion is broken.
+    do {
+        next = queue.take(&level, MultiCoreTaskQueue::WAIT_CORE_TASK_TIMEOUT_MS);
+    } while (!next && std::chrono::steady_clock::now() < deadline + std::chrono::seconds(1));
+    ASSERT_EQ(next, task);
+    next->pop_out_runnable_queue();
+    EXPECT_GE(std::chrono::steady_clock::now(), deadline);
+    EXPECT_EQ(level, 0);
+}
+
+TEST(SubTaskQueueTest, RetryBatchUsesCurrentRuntimeAndKeepsQueueAccounting) {
+    PriorityTaskQueue queue;
+    auto first = std::make_shared<SchedulerAccountingTask>();
+    auto second = std::make_shared<SchedulerAccountingTask>();
+    first->set_penalized(true);
+    ASSERT_TRUE(queue.push(first).ok());
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::max();
+    second->set_penalized(true);
+    ASSERT_TRUE(queue.push(second).ok());
+    ASSERT_EQ(queue._penalty_queue.size(), 2);
+    EXPECT_EQ(queue._penalty_deadline, std::chrono::steady_clock::time_point::max());
+    int level = -1;
+    EXPECT_EQ(queue.try_take(false, &level), nullptr);
+    EXPECT_EQ(queue.try_take(true, &level), nullptr);
+
+    // The original worker finishes charging its time slice before a thief retries.
+    first->inc_runtime_ns(2'000'000'000);
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::min();
+    ASSERT_EQ(queue.try_take(true, &level), second);
+    second->pop_out_runnable_queue();
+    EXPECT_EQ(level, 0);
+    EXPECT_TRUE(queue._penalty_queue.empty());
+    EXPECT_EQ(queue._total_task_size.load(), 1);
+    ASSERT_EQ(queue.try_take(false, &level), first);
+    first->pop_out_runnable_queue();
+    EXPECT_EQ(level, 1);
+    EXPECT_EQ(first->_schedule_time, 1);
+    EXPECT_EQ(second->_schedule_time, 1);
+    EXPECT_EQ(queue._total_task_size.load(), 0);
+
+    // A later ordinary wake-up must bypass the penalty queue.
+    ASSERT_TRUE(queue.push(first).ok());
+    EXPECT_TRUE(queue._penalty_queue.empty());
+    second->set_penalized(true);
+    ASSERT_TRUE(queue.push(second).ok());
+    std::weak_ptr<PipelineTask> delayed = second;
+    second.reset();
+    queue.close();
+    EXPECT_TRUE(delayed.expired());
+    EXPECT_EQ(queue._total_task_size.load(), 0);
 }
 
 TEST_F(PipelineTaskTest, TEST_ENQUEUE_DURING_RUNTIME_ACCOUNTING) {

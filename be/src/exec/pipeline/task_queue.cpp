@@ -18,6 +18,7 @@
 #include "exec/pipeline/task_queue.h"
 
 // IWYU pragma: no_include <bits/chrono.h>
+#include <algorithm>
 #include <chrono> // IWYU pragma: keep
 #include <memory>
 #include <string>
@@ -66,6 +67,7 @@ void PriorityTaskQueue::close() {
         for (auto& sub_queue : _sub_queues) {
             tasks_to_release.emplace_back(sub_queue.take_all());
         }
+        tasks_to_release.emplace_back().swap(_penalty_queue);
     }
     for (auto& tasks : tasks_to_release) {
         while (!tasks.empty()) {
@@ -78,6 +80,20 @@ void PriorityTaskQueue::close() {
 PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal, int* queue_level) {
     if (_total_task_size == 0 || _closed) {
         return nullptr;
+    }
+
+    if (!_penalty_queue.empty()) {
+        if (std::chrono::steady_clock::now() >= _penalty_deadline) {
+            // Entries are already counted and timed. Recompute their levels using
+            // the runtime charged by the previous worker while they were waiting.
+            while (!_penalty_queue.empty()) {
+                _push_to_sub_queue(_penalty_queue.front());
+                _penalty_queue.pop();
+            }
+        } else if (_total_task_size == _penalty_queue.size()) {
+            // No runnable level yet. Let the worker steal or sleep until the deadline.
+            return nullptr;
+        }
     }
 
     double min_vruntime = 0;
@@ -121,33 +137,52 @@ PipelineTaskSPtr PriorityTaskQueue::try_take(bool is_steal, int* queue_level) {
 PipelineTaskSPtr PriorityTaskQueue::take(int* queue_level, uint32_t timeout_ms) {
     std::unique_lock<std::mutex> lock(_work_size_mutex);
     auto task = _try_take_unprotected(false, queue_level);
-    if (task) {
+    if (task || _closed) {
         return task;
-    } else {
-        if (timeout_ms > 0) {
-            _wait_task.wait_for(lock, std::chrono::milliseconds(timeout_ms));
-        } else {
-            _wait_task.wait(lock);
-        }
-        return _try_take_unprotected(false, queue_level);
     }
+    // A queue containing only retries must wake even if no new task arrives.
+    const auto timeout = std::chrono::milliseconds(timeout_ms);
+    if (!_penalty_queue.empty()) {
+        auto deadline = _penalty_deadline;
+        if (timeout_ms > 0) {
+            deadline = std::min(deadline, std::chrono::steady_clock::now() + timeout);
+        }
+        _wait_task.wait_until(lock, deadline);
+    } else if (timeout_ms > 0) {
+        _wait_task.wait_for(lock, timeout);
+    } else {
+        _wait_task.wait(lock);
+    }
+    return _try_take_unprotected(false, queue_level);
 }
 
-Status PriorityTaskQueue::push(PipelineTaskSPtr task) {
-    auto level = _compute_level(task->get_scheduling_runtime_ns());
-    std::unique_lock<std::mutex> lock(_work_size_mutex);
-    if (_closed) {
-        return Status::InternalError("WorkTaskQueue closed");
-    }
-
+void PriorityTaskQueue::_push_to_sub_queue(const PipelineTaskSPtr& task) {
+    auto level = _compute_level(task->get_runtime_ns());
     // An idle subqueue should not gain priority while empty. adjust_runtime checks the
     // floor atomically with respect to workers charging their last time slice.
     if (_sub_queues[level].empty()) {
         _sub_queues[level].adjust_runtime(_queue_level_min_vruntime);
     }
+    _sub_queues[level].push_back(task);
+}
+
+Status PriorityTaskQueue::push(PipelineTaskSPtr task) {
+    std::unique_lock<std::mutex> lock(_work_size_mutex);
+    if (_closed) {
+        return Status::InternalError("WorkTaskQueue closed");
+    }
 
     task->put_in_runnable_queue();
-    _sub_queues[level].push_back(task);
+    if (task->is_penalized()) {
+        task->set_penalized(false);
+        // Later retries join the same batch without postponing earlier ones.
+        if (_penalty_queue.empty()) {
+            _penalty_deadline = std::chrono::steady_clock::now() + PENALTY_INTERVAL;
+        }
+        _penalty_queue.push(task);
+    } else {
+        _push_to_sub_queue(task);
+    }
     _total_task_size++;
     DorisMetrics::instance()->pipeline_task_queue_size->increment(1);
     _wait_task.notify_one();

@@ -43,7 +43,6 @@
 #include "runtime/thread_context.h"
 #include "util/thread.h"
 #include "util/threadpool.h"
-#include "util/time.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -103,14 +102,13 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        // A wake-up can requeue a task before its worker releases it. Failed attempts
-        // consume no execution time, so a busy task could keep winning at level 0.
+        // An early wake-up can race the previous worker. An immediate retry could
+        // keep winning even at the last level because it consumes no execution time.
         if (task->set_running(true)) {
-            task->add_penalty(100 * NANOS_PER_MILLIS);
+            task->set_penalized(true);
             static_cast<void>(_task_queue.push_back(task, index));
             continue;
         }
-        task->reset_penalty();
 
         if (task->is_finalized()) {
             task->set_running(false);
