@@ -34,7 +34,6 @@
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
-#include "util/faststring.h"
 #include "util/slice.h"
 
 namespace doris {
@@ -118,7 +117,6 @@ private:
     phmap::flat_hash_map<Slice, uint32_t, HashOfSlice> _dictionary;
     // TODO(zc): rethink about this arena
     Arena _arena;
-    faststring _buffer;
     uint64_t _raw_data_size = 0;
 
     bool _has_empty = false;

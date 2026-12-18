@@ -21,6 +21,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
+#include <cstring>
 #include <ostream>
 #include <utility>
 
@@ -101,24 +102,36 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
             } else if (auto iter = _dictionary.find(*src); iter != _dictionary.end()) {
                 value_code = iter->second;
             } else {
-                Slice dict_item(src->data, src->size);
-                if (src->size > 0) {
+                Slice dict_item = *src;
+                if (!src->empty()) {
                     char* item_mem = _arena.alloc(src->size);
                     if (item_mem == nullptr) {
                         return Status::MemoryAllocFailed("memory allocate failed, size:{}",
                                                          src->size);
                     }
                     dict_item.relocate(item_mem);
+                } else if (_options.dense_char_width != 0) {
+                    // Only the first dense CHAR NULL gets here. The decoder strips padding,
+                    // so share the padded '' word even when it was inserted before NULL.
+                    // Leave src empty for raw byte accounting and plain fallback.
+                    char* padding = _arena.alloc(_options.dense_char_width);
+                    memset(padding, 0, _options.dense_char_width);
+                    dict_item = Slice(padding, _options.dense_char_width);
+                    iter = _dictionary.find(dict_item);
                 }
-                value_code = cast_set<uint32_t>(_dictionary.size());
-                size_t add_count = 1;
-                RETURN_IF_ERROR(_dict_builder->add(reinterpret_cast<const uint8_t*>(&dict_item),
-                                                   &add_count));
-                if (add_count == 0) {
-                    // current dict page is full, stop processing remaining inputs
-                    break;
+                if (iter != _dictionary.end()) {
+                    value_code = iter->second;
+                } else {
+                    value_code = cast_set<uint32_t>(_dictionary.size());
+                    size_t add_count = 1;
+                    RETURN_IF_ERROR(_dict_builder->add(reinterpret_cast<const uint8_t*>(&dict_item),
+                                                       &add_count));
+                    if (add_count == 0) {
+                        // current dict page is full, stop processing remaining inputs
+                        break;
+                    }
+                    _dictionary.emplace(dict_item, value_code);
                 }
-                _dictionary.emplace(dict_item, value_code);
                 if (src->empty()) {
                     _has_empty = true;
                     _empty_code = value_code;
@@ -160,11 +173,14 @@ Status BinaryDictPageBuilder::finish(OwnedSlice* slice) {
 
     OwnedSlice data_slice;
     RETURN_IF_ERROR(_data_page_builder->finish(&data_slice));
-    // TODO(gaodayue) separate page header and content to avoid this copy
-    RETURN_IF_CATCH_EXCEPTION(
-            { _buffer.append(data_slice.slice().data, data_slice.slice().size); });
-    encode_fixed32_le(&_buffer[0], _encoding_type);
-    *slice = _buffer.build();
+    // The outer page is assembled only once, after the encoded length is known.
+    // Allocate it directly rather than retaining a full data_page_size per queued page.
+    RETURN_IF_CATCH_EXCEPTION({
+        *slice = OwnedSlice(BINARY_DICT_PAGE_HEADER_SIZE + data_slice.slice().size);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(slice->data()), _encoding_type);
+        memcpy(slice->data() + BINARY_DICT_PAGE_HEADER_SIZE, data_slice.data(),
+               data_slice.slice().size);
+    });
     return Status::OK();
 }
 
@@ -172,8 +188,6 @@ Status BinaryDictPageBuilder::reset() {
     RETURN_IF_CATCH_EXCEPTION({
         _finished = false;
         _raw_data_size = 0;
-        _buffer.reserve(_options.data_page_size + BINARY_DICT_PAGE_HEADER_SIZE);
-        _buffer.resize(BINARY_DICT_PAGE_HEADER_SIZE);
 
         if (_encoding_type == DICT_ENCODING && _dict_builder->is_page_full()) {
             const EncodingInfo* encoding_info;

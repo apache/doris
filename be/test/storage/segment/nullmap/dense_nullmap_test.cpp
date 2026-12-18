@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <random>
@@ -1206,7 +1207,8 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
                            EncodingTypePB value_encoding, TabletStorageFormatPB storage_format,
                            const ColumnNullable& source, size_t page_bytes, size_t dict_bytes,
                            bool need_zone_map, bool expect_dense_pages,
-                           bool test_only_read_offsets = false, bool test_dict_column_dst = false) {
+                           bool test_only_read_offsets = false, bool test_dict_column_dst = false,
+                           bool expect_fp_specials = false) {
     const size_t total_rows = source.size();
     const auto& src_nulls = source.get_null_map_data();
 
@@ -1306,6 +1308,11 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
         EXPECT_EQ(dzm.has_nan(), lzm.has_nan());
         EXPECT_EQ(dzm.has_positive_inf(), lzm.has_positive_inf());
         EXPECT_EQ(dzm.has_negative_inf(), lzm.has_negative_inf());
+        if (type == FieldType::OLAP_FIELD_TYPE_FLOAT || type == FieldType::OLAP_FIELD_TYPE_DOUBLE) {
+            EXPECT_EQ(dzm.has_nan(), expect_fp_specials);
+            EXPECT_EQ(dzm.has_positive_inf(), expect_fp_specials);
+            EXPECT_EQ(dzm.has_negative_inf(), expect_fp_specials);
+        }
         EXPECT_EQ(dzm.min(), lzm.min());
         EXPECT_EQ(dzm.max(), lzm.max());
     }
@@ -1368,6 +1375,22 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
             }
         };
         if (use_dict_dst) {
+            if (type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+                // EQ/NE compare codes, not materialized strings. These CHAR cases fit in DICT.
+                const auto& nullable = assert_cast<const ColumnNullable&>(**seq_out);
+                const auto& dict = assert_cast<const ColumnDictI32&>(nullable.get_nested_column());
+                ASSERT_EQ(dict.size(), total_rows);
+                // Materialization alone cannot detect two codes decoding to the same word.
+                for (int32_t code = 0; code < dict.dict_size(); ++code) {
+                    ASSERT_EQ(dict.find_code(dict.get_value(code)), code);
+                }
+                for (size_t i = 0; i < total_rows; ++i) {
+                    if (!src_nulls[i]) {
+                        const auto value = source.get_nested_column().get_data_at(i);
+                        ASSERT_EQ(dict.get_data()[i], dict.find_code(value)) << i;
+                    }
+                }
+            }
             materialize_dict(*seq_out);
             materialize_dict(*gather_out);
         }
@@ -1508,11 +1531,13 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
     //    Case B: NaN/+Inf/-Inf in valid rows -> ZoneMap flags must match legacy!
     {
         auto test_fp = [&]<typename ColT, typename FloatT>(FieldType ft, bool valid_specials) {
+            auto fp_flags = flags;
+            fp_flags[10] = fp_flags[20] = fp_flags[30] = 0;
             auto vals = ColT::create();
             auto nulls = ColumnUInt8::create();
             for (size_t i = 0; i < kRows; ++i) {
                 FloatT v = static_cast<FloatT>(static_cast<int>(i) - 100) * FloatT(0.5);
-                if (flags[i]) {
+                if (fp_flags[i]) {
                     if (i % 3 == 0) {
                         v = std::numeric_limits<FloatT>::quiet_NaN();
                     } else if (i % 3 == 1) {
@@ -1530,7 +1555,7 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
                     }
                 }
                 vals->insert_value(v);
-                nulls->insert_value(flags[i]);
+                nulls->insert_value(fp_flags[i]);
             }
             auto src = ColumnNullable::create(std::move(vals), std::move(nulls));
             for (auto enc : {BIT_SHUFFLE, PLAIN_ENCODING}) {
@@ -1538,7 +1563,9 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
                         ft, sizeof(FloatT), 0, 0, enc,
                         enc == PLAIN_ENCODING ? TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3
                                               : TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2,
-                        *src, 128 * sizeof(FloatT), 65536, true, true));
+                        *src, 128 * sizeof(FloatT), 65536, true, true,
+                        /*test_only_read_offsets=*/false, /*test_dict_column_dst=*/false,
+                        valid_specials));
             }
         };
         test_fp.template operator()<ColumnFloat32, float>(FieldType::OLAP_FIELD_TYPE_FLOAT, false);
@@ -1814,6 +1841,29 @@ TEST(DenseNullMapTest, AllScalarTypesAndEncodingsRoundTrip) {
     }
 }
 
+TEST(DenseNullMapTest, CharDictionarySharesEmptyCodeAcrossBatches) {
+    for (bool nulls_first : {false, true}) {
+        auto vals = ColumnString::create();
+        auto nulls = ColumnUInt8::create();
+        // verify_generic_column appends 113 rows per batch. Exercise both insertion orders,
+        // including a whole batch of NULLs before we see the first real empty string.
+        for (size_t i = 0; i < 226; ++i) {
+            const bool is_null = (i < 113) == nulls_first;
+            vals->insert_data("a", i % 2);
+            nulls->insert_value(is_null);
+        }
+        auto src = ColumnNullable::create(std::move(vals), std::move(nulls));
+        for (auto fmt : {TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2,
+                         TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3}) {
+            SCOPED_TRACE(fmt::format("nulls_first={} format={}", nulls_first, int(fmt)));
+            ASSERT_NO_FATAL_FAILURE(verify_generic_column(
+                    FieldType::OLAP_FIELD_TYPE_CHAR, 4, 0, 0, DICT_ENCODING, fmt, *src, 4096, 65536,
+                    true, true, /*test_only_read_offsets=*/false,
+                    /*test_dict_column_dst=*/true));
+        }
+    }
+}
+
 TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
     // RlePageBuilder<BOOL>::is_page_full() checks only compressed byte length, so an all-false
     // or alternating BOOL column would otherwise cram millions of rows into one dense page.
@@ -1892,6 +1942,18 @@ TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
         }
     }
 
+    const rowid_t ids[] = {65534, 65535, 65536, 65541};
+    dst->clear();
+    ASSERT_TRUE(it.read_by_rowids(ids, std::size(ids), dst).ok());
+    ASSERT_EQ(out_nullable.size(), std::size(ids));
+    for (size_t i = 0; i < std::size(ids); ++i) {
+        ASSERT_EQ(out_nullable.get_null_map_data()[i], expected_flags[ids[i]]) << i;
+        if (!expected_flags[ids[i]]) {
+            ASSERT_EQ(out_vals.get_data()[i], static_cast<uint8_t>(ids[i] % 7 == 0)) << i;
+        }
+    }
+    EXPECT_EQ(it.get_current_ordinal(), ids[std::size(ids) - 1] + 1);
+
     // Also test append_nulls(100000) -> page 0 caps at 65536 dense NULLs and flips to compact,
     // page 1 holds the remaining 34464 compact NULLs.
     {
@@ -1922,6 +1984,72 @@ TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
         EXPECT_EQ(nlayout.page_is_dense, (std::vector<bool> {true, false}));
         EXPECT_EQ(nlayout.page_rows,
                   (std::vector<size_t> {kMaxDensePageRows, 100000 - kMaxDensePageRows}));
+    }
+}
+
+TEST(DenseNullMapTest, RowCappedPagesDoNotRetainLargeValueBuffers) {
+    constexpr size_t kPages = 4;
+    constexpr size_t kRows = kPages * kMaxDensePageRows;
+    for (bool dict : {false, true}) {
+        SCOPED_TRACE(dict ? "DICT" : "PLAIN");
+        auto type = dict ? FieldType::OLAP_FIELD_TYPE_VARCHAR : FieldType::OLAP_FIELD_TYPE_TINYINT;
+        ColumnFile col;
+        col.meta.set_column_id(0);
+        col.meta.set_unique_id(0);
+        col.meta.set_type(static_cast<int32_t>(type));
+        col.meta.set_length(dict ? 32 : 1);
+        col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
+        col.meta.set_value_encoding(dict ? DICT_ENCODING : PLAIN_ENCODING);
+        col.meta.set_compression(NO_COMPRESSION);
+        col.meta.set_is_nullable(true);
+        io::FileWriterPtr out;
+        ASSERT_TRUE(io::global_local_filesystem()->create_file(col.dir.path() / "data", &out).ok());
+        ColumnWriterOptions opts;
+        opts.meta = &col.meta;
+        opts.data_page_size = 1024 * 1024;
+        TabletColumn schema(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, type, true);
+        schema.set_length(col.meta.length());
+        std::unique_ptr<ColumnWriter> writer;
+        ASSERT_TRUE(ColumnWriter::create(opts, &schema, out.get(), &writer).ok());
+        ASSERT_TRUE(writer->init().ok());
+        MutableColumnPtr values = dict ? MutableColumnPtr(ColumnString::create())
+                                       : MutableColumnPtr(ColumnInt8::create());
+        auto nulls = ColumnUInt8::create();
+        for (size_t i = 0; i < kRows; ++i) {
+            values->insert_data("x", 1);
+            nulls->insert_value(i % 2);
+        }
+        auto src = ColumnNullable::create(std::move(values), std::move(nulls));
+        ASSERT_TRUE(writer->append(*src, 0, kRows).ok());
+        if (!dict) {
+            // A NULL-only dense page switches to compact. The reserve hint must not
+            // force the following two row caps of valid values into separate pages.
+            ASSERT_TRUE(writer->append_nulls(kMaxDensePageRows).ok());
+            ASSERT_TRUE(writer->append(src->get_nested_column(), 0, 2 * kMaxDensePageRows).ok());
+        }
+        ASSERT_TRUE(writer->finish().ok());
+        // Inspect the queued allocations, not encoded lengths or the eventual file size.
+        const auto& pages = static_cast<const ScalarColumnWriter&>(*writer)._pages;
+        ASSERT_EQ(pages.size(), dict ? kPages : kPages + 2);
+        if (!dict) {
+            const auto& compact = pages.back()->footer.data_page_footer();
+            EXPECT_FALSE(compact.is_dense_null());
+            EXPECT_EQ(compact.num_values(), 2 * kMaxDensePageRows);
+        }
+        size_t retained = 0;
+        size_t encoded = 0;
+        for (size_t i = 0; i < kPages; ++i) {
+            const auto& page = pages[i];
+            ASSERT_TRUE(page->footer.data_page_footer().is_dense_null());
+            ASSERT_EQ(page->footer.data_page_footer().num_values(), kMaxDensePageRows);
+            ASSERT_EQ(page->data.size(), 2);
+            retained += page->data[0]._capacity;
+            encoded += page->data[0].slice().size;
+        }
+        RecordProperty(dict ? "dict_retained" : "plain_retained", std::to_string(retained));
+        EXPECT_EQ(retained, encoded);
+        ASSERT_TRUE(writer->write_data().ok());
+        ASSERT_TRUE(out->close().ok());
     }
 }
 
@@ -2389,24 +2517,27 @@ TEST(DenseNullMapPerfTest, CompareExtendedTypes) {
                  return ColumnNullable::create(std::move(vals), std::move(nulls));
              });
 
-    // V2 VARCHAR + DICT_ENCODING (128 distinct short strings)
+    // Same cardinality for VARCHAR and CHAR; CHAR pads non-NULL words before encoding.
+    auto dict_input = [](const std::vector<uint8_t>& f) {
+        std::vector<std::string> dict;
+        dict.reserve(128);
+        for (size_t k = 0; k < 128; ++k) {
+            dict.push_back(fmt::format("city_{:03d}_region", k));
+        }
+        auto vals = ColumnString::create();
+        auto nulls = ColumnUInt8::create();
+        vals->reserve(f.size());
+        nulls->reserve(f.size());
+        for (size_t i = 0; i < f.size(); ++i) {
+            const auto& s = dict[(i * 2654435761ULL) & 127];
+            vals->insert_data(s.data(), s.size());
+            nulls->insert_value(f[i]);
+        }
+        return ColumnNullable::create(std::move(vals), std::move(nulls));
+    };
     run_case("varchar_dict_v2", FieldType::OLAP_FIELD_TYPE_VARCHAR, 32, DICT_ENCODING,
-             TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2, [](const std::vector<uint8_t>& f) {
-                 std::vector<std::string> dict;
-                 dict.reserve(128);
-                 for (size_t k = 0; k < 128; ++k) {
-                     dict.push_back(fmt::format("city_{:03d}_region", k));
-                 }
-                 auto vals = ColumnString::create();
-                 auto nulls = ColumnUInt8::create();
-                 vals->reserve(f.size());
-                 nulls->reserve(f.size());
-                 for (size_t i = 0; i < f.size(); ++i) {
-                     const auto& s = dict[(i * 2654435761ULL) & 127];
-                     vals->insert_data(s.data(), s.size());
-                     nulls->insert_value(f[i]);
-                 }
-                 return ColumnNullable::create(std::move(vals), std::move(nulls));
-             });
+             TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2, dict_input);
+    run_case("char_dict_v2", FieldType::OLAP_FIELD_TYPE_CHAR, 32, DICT_ENCODING,
+             TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2, dict_input);
 }
 } // namespace doris::segment_v2::dense_nullmap_test

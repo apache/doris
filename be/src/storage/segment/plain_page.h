@@ -56,7 +56,14 @@ public:
         size_t to_add = std::min(_remain_element_capacity, *count);
         // This may need a large memory, should return error if could not allocated
         // successfully, to avoid BE OOM.
-        RETURN_IF_CATCH_EXCEPTION(_buffer.resize(old_size + to_add * SIZE_OF_TYPE));
+        const size_t new_size = old_size + to_add * SIZE_OF_TYPE;
+        RETURN_IF_CATCH_EXCEPTION({
+            // Compact pages can outgrow the dense reservation. Grow once, not per run.
+            if (new_size > _buffer.capacity()) [[unlikely]] {
+                _buffer.reserve(PLAIN_PAGE_HEADER_SIZE + _options.data_page_size);
+            }
+            _buffer.resize(new_size);
+        });
         memcpy(&_buffer[old_size], vals, to_add * SIZE_OF_TYPE);
         _count += to_add;
         _raw_data_size += to_add * SIZE_OF_TYPE;
@@ -74,7 +81,12 @@ public:
 
     Status reset() override {
         RETURN_IF_CATCH_EXCEPTION({
-            _buffer.reserve(_options.data_page_size);
+            // Keep the original allocation unless the row cap closes the page first.
+            // Include the header in that case to avoid 1.5x growth at the final slot.
+            const size_t row_bytes = _options.dense_page_row_limit * SIZE_OF_TYPE;
+            _buffer.reserve(row_bytes != 0 && row_bytes < _options.data_page_size
+                                    ? PLAIN_PAGE_HEADER_SIZE + row_bytes
+                                    : _options.data_page_size);
             _count = 0;
             _raw_data_size = 0;
             _buffer.clear();

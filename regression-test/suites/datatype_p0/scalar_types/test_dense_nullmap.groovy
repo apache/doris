@@ -137,6 +137,26 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
                         ELSE IF(number % 3 = 0, NULL, TRUE) END
             FROM numbers("number" = "8193")
         """
+
+        // Keep NULL first so a separate zero-length dictionary word would shadow the
+        // padded empty CHAR. Empty ARRAY/MAP inputs also exercise zero-row child streams.
+        for (def format in ["V2", "V3"]) {
+            sql "DROP TABLE IF EXISTS test_dense_nullmap_char_${format}"
+            sql """
+                CREATE TABLE test_dense_nullmap_char_${format} (
+                    id INT NOT NULL,
+                    c CHAR(4) NULL,
+                    arr ARRAY<INT> NULL,
+                    mp MAP<INT, INT> NULL
+                ) DUPLICATE KEY(id)
+                DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1", "storage_format" = "${format}")
+            """
+            sql """
+                INSERT INTO test_dense_nullmap_char_${format}
+                VALUES (1, NULL, [], map()), (2, '', [], map()), (3, 'a', [], map())
+            """
+        }
     }
 
     if (phase == null) {
@@ -199,6 +219,27 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
             "ADAPTIVE_DENSE_NULLS(RLE)"
         ], System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
+        inspectTable("test_dense_nullmap_char_V3", [
+            "PLAIN", "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
+            "UNKNOWN", "ADAPTIVE_DENSE_NULLS(PLAIN)", "BIT_SHUFFLE", "PLAIN",
+            "UNKNOWN", "ADAPTIVE_DENSE_NULLS(PLAIN)", "ADAPTIVE_DENSE_NULLS(PLAIN)",
+            "BIT_SHUFFLE", "PLAIN"
+        ], System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
+    }
+
+    for (def format in ["V2", "V3"]) {
+        // Keep comparisons on the CHAR slot rather than rewriting them to length(c).
+        "qt_char_eq_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c = '' ORDER BY id
+        """
+        "qt_char_ne_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c <> '' ORDER BY id
+        """
+        "qt_char_gt_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c > '' ORDER BY id"
+        "qt_char_le_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c <= '' ORDER BY id"
+        "qt_char_a_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c = 'a' ORDER BY id"
     }
 
     qt_totals """
