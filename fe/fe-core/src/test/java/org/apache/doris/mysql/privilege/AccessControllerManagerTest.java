@@ -23,6 +23,9 @@ import org.apache.doris.authorization.AccessDeniedException;
 import org.apache.doris.authorization.AccessRequirement;
 import org.apache.doris.authorization.AuthorizedResource;
 import org.apache.doris.authorization.AuthorizedSubject;
+import org.apache.doris.authorization.DataMaskSpec;
+import org.apache.doris.authorization.RowFilterMergeType;
+import org.apache.doris.authorization.RowFilterSpec;
 import org.apache.doris.authorization.spi.AuthorizationContext;
 import org.apache.doris.authorization.spi.AuthorizationPlugin;
 import org.apache.doris.authorization.spi.AuthorizationPluginFactory;
@@ -33,6 +36,7 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableMap;
@@ -44,8 +48,12 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class AccessControllerManagerTest {
@@ -531,6 +539,164 @@ public class AccessControllerManagerTest {
             public void checkPrivilege(AuthorizedSubject subject, AuthorizedResource resource,
                     AccessRequirement requirement, AccessContext context) {
                 seenClientIp.set(context.getClientIp().orElse(null));
+            }
+        };
+    }
+
+    private static final String RECORDING_SOURCE = "counts-every-question";
+
+    /**
+     * A session narrowed by SU is decided only by the built-in model, which applies the narrowing. A check of such
+     * a session that routes to a source of its own - a table, its columns, its row filters and masks at a
+     * catalog bound to that source, a global privilege at an instance-wide one - is refused without asking that
+     * source, and so is the capture of the table's data policies. A session that is not narrowed, another
+     * identity on the same thread, and the session once the narrowing is lifted are decided by that same source
+     * as before. Both legs of the narrowing are covered: the subset a metadata RPC installs and the live session
+     * on the thread. The built-in model is still asked for a narrowed session.
+     */
+    @Test
+    public void testANarrowedSessionIsRefusedAtEverySourceButTheBuiltInModel() {
+        AtomicInteger asked = new AtomicInteger();
+        AccessControllerManager manager = new AccessControllerManager(new Auth());
+        AuthorizationPlugin builtIn = Deencapsulation.getField(manager, "defaultAccessController");
+        ConcurrentHashMap<String, AuthorizationPluginFactory> factories =
+                Deencapsulation.getField(manager, "authorizationPluginFactories");
+        factories.put(RECORDING_SOURCE, countingFactory(asked));
+        ExternalCatalog catalog = mockCatalog("bound_to_a_counting_source", 60L);
+        UserIdentity person = UserIdentity.createAnalyzedUserIdentWithIp("narrowed_person", "%");
+        UserIdentity other = UserIdentity.createAnalyzedUserIdentWithIp("other_person", "%");
+        withCurrentCatalog(catalog, () -> {
+            manager.createAccessController(catalog, RECORDING_SOURCE, ImmutableMap.of(), false);
+            String ctl = catalog.getName();
+            // not narrowed: the catalog's source decides, as before
+            assertDecidedBySource(manager, ctl, person, asked);
+
+            Auth.setRpcSessionNarrowing(person, Collections.singleton("tenant_role"));
+            try {
+                assertRefusedWithoutAsking(manager, ctl, person, asked);
+                // the narrowing is the identity's: another identity on the thread is decided as before
+                assertDecidedBySource(manager, ctl, other, asked);
+            } finally {
+                Auth.clearRpcSessionNarrowing();
+            }
+            assertDecidedBySource(manager, ctl, person, asked);
+
+            ConnectContext session = new ConnectContext();
+            session.setRemoteIP("10.0.0.3");
+            session.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("switcher", "%"));
+            session.applySessionNarrowing(person, Collections.singleton("tenant_role"));
+            session.setThreadLocalInfo();
+            try {
+                assertRefusedWithoutAsking(manager, ctl, person, asked);
+                session.revertSessionNarrowing();
+                assertDecidedBySource(manager, ctl, person, asked);
+            } finally {
+                ConnectContext.remove();
+            }
+        });
+
+        // a source installed for the instance, asked about a global privilege
+        Deencapsulation.setField(manager, "defaultAccessController", countingSource(asked));
+        int before = asked.get();
+        Assertions.assertTrue(manager.checkGlobalPriv(person, PrivPredicate.SHOW));
+        Assertions.assertEquals(before + 1, asked.get());
+        AtomicInteger builtInAsked = new AtomicInteger();
+        Auth.setRpcSessionNarrowing(person, Collections.singleton("tenant_role"));
+        try {
+            Assertions.assertFalse(manager.checkGlobalPriv(person, PrivPredicate.SHOW));
+            Assertions.assertEquals(before + 1, asked.get());
+            // the built-in model applies the narrowing itself, and is asked
+            Deencapsulation.setField(manager, "defaultAccessController", new InternalAuthorizationPlugin(new Auth()) {
+                @Override
+                public void checkPrivilege(AuthorizedSubject subject, AuthorizedResource resource,
+                        AccessRequirement requirement, AccessContext context) {
+                    builtInAsked.incrementAndGet();
+                }
+            });
+            Assertions.assertTrue(manager.checkGlobalPriv(person, PrivPredicate.SHOW));
+            Assertions.assertEquals(1, builtInAsked.get());
+        } finally {
+            Auth.clearRpcSessionNarrowing();
+            Deencapsulation.setField(manager, "defaultAccessController", builtIn);
+        }
+    }
+
+    /** The table, its columns, its row filters and its masks are each put to the catalog's source once. */
+    private static void assertDecidedBySource(AccessControllerManager manager, String ctl, UserIdentity user,
+            AtomicInteger asked) {
+        int before = asked.get();
+        Assertions.assertTrue(manager.checkTblPriv(user, ctl, "db", "tbl", PrivPredicate.SELECT));
+        Assertions.assertDoesNotThrow(() -> manager.checkColumnsPriv(user, ctl, "db", "tbl",
+                ImmutableSet.of("c1"), PrivPredicate.SELECT));
+        Assertions.assertEquals(1, manager.evalRowFilterPolicies(user, ctl, "db", "tbl").size());
+        Assertions.assertEquals(1, manager.evalDataMaskPolicies(user, ctl, "db", "tbl",
+                ImmutableSet.of("c1")).size());
+        Assertions.assertEquals(before + 4, asked.get());
+    }
+
+    /** The table, its columns, its row filters, its masks and their capture are refused; the source is not asked. */
+    private static void assertRefusedWithoutAsking(AccessControllerManager manager, String ctl, UserIdentity user,
+            AtomicInteger asked) {
+        int before = asked.get();
+        Assertions.assertFalse(manager.checkTblPriv(user, ctl, "db", "tbl", PrivPredicate.SELECT));
+        AuthorizationException columns = Assertions.assertThrows(AuthorizationException.class,
+                () -> manager.checkColumnsPriv(user, ctl, "db", "tbl", ImmutableSet.of("c1"), PrivPredicate.SELECT));
+        Assertions.assertTrue(columns.getMessage().contains("narrowed by SU"), columns.getMessage());
+        RuntimeException rows = Assertions.assertThrows(RuntimeException.class,
+                () -> manager.evalRowFilterPolicies(user, ctl, "db", "tbl"));
+        Assertions.assertTrue(rows.getMessage().contains("narrowed by SU"), rows.getMessage());
+        RuntimeException masks = Assertions.assertThrows(RuntimeException.class,
+                () -> manager.evalDataMaskPolicies(user, ctl, "db", "tbl", ImmutableSet.of("c1")));
+        Assertions.assertTrue(masks.getMessage().contains("narrowed by SU"), masks.getMessage());
+        RuntimeException captured = Assertions.assertThrows(RuntimeException.class,
+                () -> manager.captureDataPolicyContext(user, ctl, "db", "tbl", ImmutableSet.of("c1"),
+                        Mockito.mock(StatementContext.class)));
+        Assertions.assertTrue(captured.getMessage().contains("narrowed by SU"), captured.getMessage());
+        Assertions.assertEquals(before, asked.get());
+    }
+
+    /** A source of the current contract that {@link #countingSource} stands for. */
+    private static AuthorizationPluginFactory countingFactory(AtomicInteger asked) {
+        return new AuthorizationPluginFactory() {
+            @Override
+            public String name() {
+                return RECORDING_SOURCE;
+            }
+
+            @Override
+            public AuthorizationPlugin create(Map<String, String> properties, AuthorizationContext context) {
+                return countingSource(asked);
+            }
+        };
+    }
+
+    /** A source that allows every check, holds one row filter and one mask, and counts every question. */
+    private static AuthorizationPlugin countingSource(AtomicInteger asked) {
+        return new AuthorizationPlugin() {
+            @Override
+            public String name() {
+                return RECORDING_SOURCE;
+            }
+
+            @Override
+            public void checkPrivilege(AuthorizedSubject subject, AuthorizedResource resource,
+                    AccessRequirement requirement, AccessContext context) {
+                asked.incrementAndGet();
+            }
+
+            @Override
+            public List<RowFilterSpec> getRowFilters(AuthorizedSubject subject, AuthorizedResource.Table table,
+                    AccessContext context) {
+                asked.incrementAndGet();
+                return Collections.singletonList(
+                        new RowFilterSpec("counted_filter", "c1 = 1", RowFilterMergeType.RESTRICTIVE));
+            }
+
+            @Override
+            public Map<String, DataMaskSpec> getDataMasks(AuthorizedSubject subject, AuthorizedResource.Table table,
+                    Set<String> columns, AccessContext context) {
+                asked.incrementAndGet();
+                return Collections.singletonMap("c1", new DataMaskSpec("counted_mask", "NULL"));
             }
         };
     }

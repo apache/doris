@@ -111,6 +111,7 @@ import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.master.MasterImpl;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanNodeAndHash;
 import org.apache.doris.nereids.trees.plans.commands.RestoreCommand;
@@ -324,6 +325,7 @@ import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.thrift.TUpdateFollowerPartitionStatsCacheRequest;
 import org.apache.doris.thrift.TUpdateFollowerStatsCacheRequest;
 import org.apache.doris.thrift.TUpdatePlanStatsCacheRequest;
+import org.apache.doris.thrift.TUserIdentity;
 import org.apache.doris.thrift.TWaitingTxnStatusRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusResult;
 import org.apache.doris.transaction.BeginTransactionException;
@@ -499,6 +501,34 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return res;
     }
 
+    /**
+     * Runs a metadata RPC handler under the calling session's SU-narrowed role subset when the
+     * request carries one, so every privilege check inside the handler resolves the same narrowed
+     * set a live SU session would (Auth.getRolesByUserWithLdap consults the thread-local). It is
+     * cleared in a finally because handler threads are pooled. A request without an override runs
+     * unchanged.
+     */
+    private static <T> T withSessionRoleOverride(TUserIdentity currentUserIdent, String user, String userIp,
+            Set<String> currentRoles, MetadataRpcHandler<T> handler) throws TException {
+        if (currentRoles == null) {
+            return handler.run();
+        }
+        UserIdentity narrowedUser = currentUserIdent != null
+                ? UserIdentity.fromThrift(currentUserIdent)
+                : UserIdentity.createAnalyzedUserIdentWithIp(user, userIp);
+        Auth.setRpcSessionNarrowing(narrowedUser, Sets.newHashSet(currentRoles));
+        try {
+            return handler.run();
+        } finally {
+            Auth.clearRpcSessionNarrowing();
+        }
+    }
+
+    @FunctionalInterface
+    private interface MetadataRpcHandler<T> {
+        T run() throws TException;
+    }
+
     @Override
     public TGetDbsResult getDbNames(TGetDbsParams params) throws TException {
         return getDbNames(params, true);
@@ -506,6 +536,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     /** Lists authorized databases with either MySQL display names or raw schema names. */
     public TGetDbsResult getDbNames(TGetDbsParams params, boolean useMysqlSchemaName) throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> getDbNamesImpl(params, useMysqlSchemaName));
+    }
+
+    private TGetDbsResult getDbNamesImpl(TGetDbsParams params, boolean useMysqlSchemaName) throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get db request: {}", params);
         }
@@ -624,6 +659,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TGetTablesResult getTableNames(TGetTablesParams params) throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> getTableNamesImpl(params));
+    }
+
+    private TGetTablesResult getTableNamesImpl(TGetTablesParams params) throws TException {
         try {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("get table name request: {}", params);
@@ -691,6 +731,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     /** Reads table metadata with either MySQL display names or raw schema names. */
     public TListTableStatusResult listTableStatus(TGetTablesParams params, boolean useMysqlSchemaName)
+            throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> listTableStatusImpl(params, useMysqlSchemaName));
+    }
+
+    private TListTableStatusResult listTableStatusImpl(TGetTablesParams params, boolean useMysqlSchemaName)
             throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get list table request: {}", params);
@@ -857,6 +903,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     public TListTableMetadataNameIdsResult listTableMetadataNameIds(TGetTablesParams params) throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> listTableMetadataNameIdsImpl(params));
+    }
+
+    private TListTableMetadataNameIdsResult listTableMetadataNameIdsImpl(TGetTablesParams params)
+            throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get list simple table request: {}", params);
         }
@@ -889,36 +941,43 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
         }
         PatternMatcher finalMatcher = matcher;
+        // the RPC narrowing withSessionRoleOverride installed is a ThreadLocal of the handler thread:
+        // carry it onto the executor thread, or the privilege check below runs un-narrowed
+        Map<UserIdentity, Set<String>> narrowing = Auth.captureRpcSessionNarrowing();
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Future<?> future = executor.submit(() -> {
-
-            CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
-            if (catalog != null) {
-                String dbName = getDbNameFromMysqlTableSchema(catalogName, params.db);
-                DatabaseIf db = catalog.getDbNullable(dbName);
-                if (db != null) {
-                    List<TableIf> tables = db.getTables();
-                    for (TableIf table : tables) {
-                        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(currentUser, catalogName, dbName,
-                                table.getName(), PrivPredicate.SHOW)) {
-                            continue;
-                        }
-                        table.readLock();
-                        try {
-                            if (finalMatcher != null && !finalMatcher.match(table.getName())) {
+            Auth.installRpcSessionNarrowing(narrowing);
+            try {
+                CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
+                if (catalog != null) {
+                    String dbName = getDbNameFromMysqlTableSchema(catalogName, params.db);
+                    DatabaseIf db = catalog.getDbNullable(dbName);
+                    if (db != null) {
+                        List<TableIf> tables = db.getTables();
+                        for (TableIf table : tables) {
+                            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(currentUser, catalogName,
+                                    dbName, table.getName(), PrivPredicate.SHOW)) {
                                 continue;
                             }
-                            TTableMetadataNameIds status = new TTableMetadataNameIds();
-                            status.setName(table.getName());
-                            status.setId(table.getId());
+                            table.readLock();
+                            try {
+                                if (finalMatcher != null && !finalMatcher.match(table.getName())) {
+                                    continue;
+                                }
+                                TTableMetadataNameIds status = new TTableMetadataNameIds();
+                                status.setName(table.getName());
+                                status.setId(table.getId());
 
-                            tablesResult.add(status);
-                        } finally {
-                            table.readUnlock();
+                                tablesResult.add(status);
+                            } finally {
+                                table.readUnlock();
+                            }
                         }
                     }
                 }
+            } finally {
+                Auth.clearRpcSessionNarrowing();
             }
         });
         try {
@@ -940,6 +999,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TListPrivilegesResult listTablePrivilegeStatus(TGetTablesParams params) throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> listTablePrivilegeStatusImpl(params));
+    }
+
+    private TListPrivilegesResult listTablePrivilegeStatusImpl(TGetTablesParams params) throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get list table privileges request: {}", params);
         }
@@ -959,6 +1023,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TListPrivilegesResult listSchemaPrivilegeStatus(TGetTablesParams params) throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> listSchemaPrivilegeStatusImpl(params));
+    }
+
+    private TListPrivilegesResult listSchemaPrivilegeStatusImpl(TGetTablesParams params) throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get list schema privileges request: {}", params);
         }
@@ -978,6 +1047,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TListPrivilegesResult listUserPrivilegeStatus(TGetTablesParams params) throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> listUserPrivilegeStatusImpl(params));
+    }
+
+    private TListPrivilegesResult listUserPrivilegeStatusImpl(TGetTablesParams params) throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get list user privileges request: {}", params);
         }
@@ -1002,6 +1076,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     /** Reads table metadata with either MySQL display names or raw schema names. */
     public TDescribeTablesResult describeTables(TDescribeTablesParams params, boolean useMysqlSchemaName)
+            throws TException {
+        return withSessionRoleOverride(params.current_user_ident, params.user, params.user_ip,
+                params.current_roles, () -> describeTablesImpl(params, useMysqlSchemaName));
+    }
+
+    private TDescribeTablesResult describeTablesImpl(TDescribeTablesParams params, boolean useMysqlSchemaName)
             throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get desc tables request: {}", params);
@@ -3463,6 +3543,28 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TFetchSchemaTableDataResult fetchSchemaTableData(TFetchSchemaTableDataRequest request) throws TException {
+        // information_schema tables and metadata table functions: the request names the caller and,
+        // for a session-narrowed (SU) session, the active role subset; MetadataGenerator's privilege
+        // checks then resolve that set instead of the caller's full role union.
+        TUserIdentity currentUserIdent = null;
+        Set<String> currentRoles = null;
+        if (request.isSetSchemaTableParams()) {
+            currentUserIdent = request.getSchemaTableParams().current_user_ident;
+            currentRoles = request.getSchemaTableParams().current_roles;
+        } else if (request.isSetMetadaTableParams()) {
+            currentUserIdent = request.getMetadaTableParams().current_user_ident;
+            currentRoles = request.getMetadaTableParams().current_roles;
+        }
+        if (currentRoles != null && currentUserIdent == null) {
+            // a narrowed request must say whom it narrows; never fall back to the full role union
+            return MetadataGenerator.errorResult("current user ident is not set for a narrowed request");
+        }
+        return withSessionRoleOverride(currentUserIdent, null, null, currentRoles,
+                () -> fetchSchemaTableDataImpl(request));
+    }
+
+    private TFetchSchemaTableDataResult fetchSchemaTableDataImpl(TFetchSchemaTableDataRequest request)
+            throws TException {
         try {
             if (!request.isSetSchemaTableName()) {
                 return MetadataGenerator.errorResult("Fetch schema table name is not set");
@@ -5788,6 +5890,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TShowProcessListResult showProcessList(TShowProcessListRequest request) throws TException {
+        // a narrowed session's ADMIN check inside listConnectionForRpc resolves the narrowed set, so a
+        // tenant-narrowed administrator sees only the sessions of the identity it runs as
+        return withSessionRoleOverride(request.current_user_ident, null, null, request.current_roles,
+                () -> showProcessListImpl(request));
+    }
+
+    private TShowProcessListResult showProcessListImpl(TShowProcessListRequest request) throws TException {
         if (!request.isSetCurrentUserIdent()) {
             throw new TException("Current user identity is not set");
         }
@@ -5808,7 +5917,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     @Override
-    public TShowUserResult showUser(TShowUserRequest request) {
+    public TShowUserResult showUser(TShowUserRequest request) throws TException {
+        return withSessionRoleOverride(request.current_user_ident, null, null, request.current_roles,
+                () -> showUserImpl(request));
+    }
+
+    private TShowUserResult showUserImpl(TShowUserRequest request) {
         UserIdentity currentUser = null;
         if (request.isSetCurrentUserIdent()) {
             currentUser = UserIdentity.fromThrift(request.current_user_ident);

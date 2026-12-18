@@ -71,7 +71,10 @@ public class EngineAuthorizationContext implements AuthorizationContext {
      *
      * <p>Without the per-user default role: it is an artefact of how the built-in model stores a user's own
      * grants, not a role anybody names in a policy, and a source that saw it would be matching on a name the
-     * administrator never wrote.
+     * administrator never wrote. A session-narrowed (SU) session's role subset, and the one a BE->FE RPC
+     * carries, replaces every role source here as it does in the engine's own checks, so a source is never
+     * told roles the session cannot exercise. A check of a narrowed session is not put to a source other
+     * than the built-in model at all: {@link AccessControllerManager} refuses it without asking.
      */
     @Override
     public Set<String> rolesOf(AuthorizedSubject subject) {
