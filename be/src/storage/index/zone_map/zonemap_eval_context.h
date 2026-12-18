@@ -79,6 +79,11 @@ public:
 
     phmap::flat_hash_map<int, SlotZoneMap> slots;
 
+    // Set by callers that only act on kNoMatch, such as a page walk or a Parquet row-group check.
+    // An OR then stops at the first branch that keeps the zone instead of going on to look for
+    // kAllMatch, which such a caller would ignore anyway.
+    bool prune_only = false;
+
     mutable ZoneMapEvalStats stats;
 };
 
