@@ -90,6 +90,18 @@ class TVFTableSinkTest {
         Assertions.assertEquals(prefix + "data/" + fileName, thrift.getFilePath());
     }
 
+    @Test
+    void preservesColonInRelativeJfsDirectory() throws AnalysisException {
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs",
+                Map.of("fs.defaultFS", "jfs://volume", "file_path", "snapshot:2026-12-18/out_", "format", "csv"),
+                List.of());
+        sink.bindDataSink();
+
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals("jfs://volume/snapshot:2026-12-18/out_", thrift.getFilePath());
+        Assertions.assertEquals("jfs://volume", thrift.getHadoopConfig().get("fs.defaultFS"));
+    }
+
     @ParameterizedTest
     @CsvSource({
             "'', Property 'uri' is required.",
