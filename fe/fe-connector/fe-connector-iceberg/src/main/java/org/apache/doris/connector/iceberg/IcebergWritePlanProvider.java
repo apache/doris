@@ -989,6 +989,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             throw new DorisConnectorException("Iceberg rewrite source schema " + tableHandle.getSchemaId()
                     + " differs from write schema " + writeSchemaId + "; retry the rewrite");
         }
+        tableHandle.validateRewriteSchema(rewriteSchemaContext.getSchema());
         TIcebergTableSink tSink = buildSink(table, tableHandle, handle, rewriteSchemaContext);
         tSink.setWriteType(TIcebergWriteType.REWRITE);
         if (IcebergWriterHelper.getFormatVersion(table) >= 3) {

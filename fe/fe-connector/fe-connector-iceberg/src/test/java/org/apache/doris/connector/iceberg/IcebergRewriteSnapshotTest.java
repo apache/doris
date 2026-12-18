@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
@@ -193,6 +194,47 @@ public class IcebergRewriteSnapshotTest {
                 () -> scans.planScan(fixture, rewriteScan));
         Assertions.assertTrue(failure.getMessage().contains("Rewrite read schema " + readSchemaId
                 + " is no longer available"), failure::getMessage);
+    }
+
+    @Test
+    public void rejectsReusedRewriteSchemaIdWithRetainedSnapshot() {
+        Fixture fixture = new Fixture(new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "a", Types.IntegerType.get()),
+                Types.NestedField.optional(3, "b", Types.IntegerType.get())));
+        Table table = fixture.currentTable();
+        table.updateSchema().renameColumn("a", "x").renameColumn("b", "y").commit();
+        Schema readSchema = table.schema();
+        fixture.ops.table = table;
+        IcebergCatalogProperties props = IcebergCatalogProperties.of(Collections.emptyMap());
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(fixture.ops, props, context);
+        IcebergTableHandle handle = new IcebergTableHandle("db", "events");
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(fixture, handle).orElseThrow();
+        IcebergTableHandle pinnedHandle = (IcebergTableHandle) metadata.applySnapshot(fixture, handle, pin);
+
+        table.updateSchema().renameColumn("x", "a").renameColumn("y", "b").commit();
+        table.expireSnapshots().cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        Assertions.assertNull(table.schemas().get(readSchema.schemaId()));
+        table.updateSchema().renameColumn("a", "y").renameColumn("b", "x").commit();
+        fixture.ops.table = fixture.currentTable();
+        Schema currentSchema = fixture.ops.table.schema();
+        Assertions.assertEquals(fixture.readSnapshot, fixture.ops.table.currentSnapshot().snapshotId());
+        Assertions.assertEquals(readSchema.schemaId(), currentSchema.schemaId());
+        Assertions.assertNotEquals(readSchema.findField("x").fieldId(), currentSchema.findField("x").fieldId());
+
+        IcebergScanPlanProvider scans = new IcebergScanPlanProvider(props, fixture.ops);
+        ConnectorScanRequest rewriteScan = ConnectorScanRequest.builder(
+                pinnedHandle.withRewriteFileScope(Collections.singleton(ORIGINAL)), Collections.emptyList()).build();
+        String expected = "Iceberg rewrite schema " + readSchema.schemaId() + " changed";
+        DorisConnectorException scanError = Assertions.assertThrows(DorisConnectorException.class,
+                () -> scans.planScan(fixture, rewriteScan));
+        Assertions.assertTrue(scanError.getMessage().contains(expected), scanError::getMessage);
+        IcebergProcedureOps procedures = new IcebergProcedureOps(Collections.emptyMap(), fixture.ops, context);
+        DorisConnectorException planError = Assertions.assertThrows(DorisConnectorException.class,
+                () -> procedures.planRewrite(fixture, pinnedHandle, "rewrite_data_files",
+                        Map.of("rewrite-all", "true"), null, Collections.emptyList()));
+        Assertions.assertTrue(planError.getMessage().contains(expected), planError::getMessage);
     }
 
     @Test

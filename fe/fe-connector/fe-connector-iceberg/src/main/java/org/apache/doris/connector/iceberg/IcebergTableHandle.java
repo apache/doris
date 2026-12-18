@@ -17,11 +17,17 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.hash.Hashing;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
+import org.apache.iceberg.Table;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Set;
 
@@ -67,6 +73,7 @@ public class IcebergTableHandle implements ConnectorTableHandle {
     private final long snapshotId;
     private final String ref;
     private final long schemaId;
+    private final String schemaFingerprint;
     private final boolean snapshotResolved;
     private final ConnectorMvccPartitionView.Style resolvedEmptyPartitionStyle;
 
@@ -105,18 +112,20 @@ public class IcebergTableHandle implements ConnectorTableHandle {
     private final boolean topnLazyMaterialize;
 
     public IcebergTableHandle(String dbName, String tableName) {
-        this(dbName, tableName, NO_PIN, null, NO_PIN, false,
+        this(dbName, tableName, NO_PIN, null, NO_PIN, null, false,
                 ConnectorMvccPartitionView.Style.UNPARTITIONED, null, null, false);
     }
 
     private IcebergTableHandle(String dbName, String tableName, long snapshotId, String ref, long schemaId,
-            boolean snapshotResolved, ConnectorMvccPartitionView.Style resolvedEmptyPartitionStyle,
+            String schemaFingerprint, boolean snapshotResolved,
+            ConnectorMvccPartitionView.Style resolvedEmptyPartitionStyle,
             String sysTableName, Set<String> rewriteFileScope, boolean topnLazyMaterialize) {
         this.dbName = dbName;
         this.tableName = tableName;
         this.snapshotId = snapshotId;
         this.ref = ref;
         this.schemaId = schemaId;
+        this.schemaFingerprint = schemaFingerprint;
         this.snapshotResolved = snapshotResolved;
         this.resolvedEmptyPartitionStyle = resolvedEmptyPartitionStyle;
         this.sysTableName = sysTableName;
@@ -139,7 +148,7 @@ public class IcebergTableHandle implements ConnectorTableHandle {
 
     static IcebergTableHandle forSystemTable(String dbName, String tableName, String sysName,
             long snapshotId, String ref, long schemaId, boolean snapshotResolved) {
-        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId,
+        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId, null,
                 snapshotResolved, ConnectorMvccPartitionView.Style.UNPARTITIONED, sysName, null, false);
     }
 
@@ -164,6 +173,28 @@ public class IcebergTableHandle implements ConnectorTableHandle {
     /** The pinned schema id, or {@code -1} (latest) when there is no pin. */
     public long getSchemaId() {
         return schemaId;
+    }
+
+    Schema requireRewriteSchema(Table table) {
+        Schema schema = schemaId < 0 ? table.schema() : table.schemas().get((int) schemaId);
+        if (schema == null) {
+            throw new DorisConnectorException("Rewrite read schema " + schemaId
+                    + " is no longer available for iceberg table " + dbName + "." + tableName);
+        }
+        validateRewriteSchema(schema);
+        return schema;
+    }
+
+    void validateRewriteSchema(Schema schema) {
+        if (schemaFingerprint != null && !schemaFingerprint.equals(fingerprint(schema))) {
+            throw new DorisConnectorException("Iceberg rewrite schema " + schemaId + " changed for table "
+                    + dbName + "." + tableName + "; retry the rewrite");
+        }
+    }
+
+    /** Iceberg may reassign a schema ID after the old schema is no longer retained. */
+    static String fingerprint(Schema schema) {
+        return Hashing.sha256().hashString(SchemaParser.toJson(schema), StandardCharsets.UTF_8).toString();
     }
 
     /** Whether query-begin snapshot resolution ran, including an explicitly empty table ({@code -1}). */
@@ -219,16 +250,16 @@ public class IcebergTableHandle implements ConnectorTableHandle {
      * {@code PaimonTableHandle.withScanOptions}/{@code withBranch} but with iceberg's typed carriers.
      */
     public IcebergTableHandle withSnapshot(long snapshotId, String ref, long schemaId) {
-        return withSnapshot(snapshotId, ref, schemaId, ConnectorMvccPartitionView.Style.UNPARTITIONED);
+        return withSnapshot(snapshotId, ref, schemaId, ConnectorMvccPartitionView.Style.UNPARTITIONED, null);
     }
 
     IcebergTableHandle withSnapshot(long snapshotId, String ref, long schemaId,
-            ConnectorMvccPartitionView.Style resolvedEmptyPartitionStyle) {
+            ConnectorMvccPartitionView.Style resolvedEmptyPartitionStyle, String schemaFingerprint) {
         // sysTableName, rewriteFileScope and topnLazyMaterialize are preserved: threading a resolved
         // time-travel pin in must not degrade a sys handle (t$snapshots) into a normal data-table handle,
         // drop a rewrite scope, or drop the lazy-materialization signal.
         // A resolved empty table still needs a marker even though useSnapshot(-1) is invalid.
-        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId, true,
+        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId, schemaFingerprint, true,
                 resolvedEmptyPartitionStyle, sysTableName, rewriteFileScope, topnLazyMaterialize);
     }
 
@@ -241,7 +272,7 @@ public class IcebergTableHandle implements ConnectorTableHandle {
      * The other carriers (snapshot/ref/schema/sys) are preserved.
      */
     public IcebergTableHandle withRewriteFileScope(Set<String> rawDataFilePaths) {
-        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId, snapshotResolved,
+        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId, schemaFingerprint, snapshotResolved,
                 resolvedEmptyPartitionStyle, sysTableName, ImmutableSet.copyOf(rawDataFilePaths),
                 topnLazyMaterialize);
     }
@@ -251,7 +282,7 @@ public class IcebergTableHandle implements ConnectorTableHandle {
      * {@link #topnLazyMaterialize}). The other carriers (snapshot/ref/schema/sys/rewriteScope) are preserved.
      */
     public IcebergTableHandle withTopnLazyMaterialize(boolean topnLazyMaterialize) {
-        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId, snapshotResolved,
+        return new IcebergTableHandle(dbName, tableName, snapshotId, ref, schemaId, schemaFingerprint, snapshotResolved,
                 resolvedEmptyPartitionStyle, sysTableName, rewriteFileScope, topnLazyMaterialize);
     }
 
@@ -272,13 +303,14 @@ public class IcebergTableHandle implements ConnectorTableHandle {
                 && Objects.equals(dbName, that.dbName)
                 && Objects.equals(tableName, that.tableName)
                 && Objects.equals(ref, that.ref)
+                && Objects.equals(schemaFingerprint, that.schemaFingerprint)
                 && Objects.equals(sysTableName, that.sysTableName)
                 && Objects.equals(rewriteFileScope, that.rewriteFileScope);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(dbName, tableName, snapshotId, ref, schemaId, snapshotResolved,
+        return Objects.hash(dbName, tableName, snapshotId, ref, schemaId, schemaFingerprint, snapshotResolved,
                 resolvedEmptyPartitionStyle, sysTableName, rewriteFileScope, topnLazyMaterialize);
     }
 

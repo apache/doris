@@ -1685,16 +1685,14 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * its shared writer can still have that schema even when the worker's reader can no longer load it.</p>
      */
     private static Schema pinnedSchema(Table table, IcebergTableHandle handle) {
+        if (handle.getRewriteFileScope() != null) {
+            return handle.requireRewriteSchema(table);
+        }
         long schemaId = handle.getSchemaId();
         if (schemaId >= 0) {
             Schema pinned = table.schemas().get((int) schemaId);
             if (pinned != null) {
                 return pinned;
-            }
-            if (handle.getRewriteFileScope() != null) {
-                throw new DorisConnectorException("Rewrite read schema " + schemaId
-                        + " is no longer available for iceberg table " + handle.getDbName()
-                        + "." + handle.getTableName());
             }
         }
         return table.schema();

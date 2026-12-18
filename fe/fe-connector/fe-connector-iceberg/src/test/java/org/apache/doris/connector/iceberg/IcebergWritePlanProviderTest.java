@@ -1332,6 +1332,39 @@ public class IcebergWritePlanProviderTest {
     }
 
     @Test
+    public void planRewriteRejectsReusedSchemaIdEvenWithFreshTargetBinding() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.newAppend().appendFile(DataFiles.builder(table.spec())
+                .withPath("s3://bucket/old.parquet").withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        table.updateSchema().renameColumn("name", "renamed").commit();
+        Schema readSchema = table.schema();
+        RecordingConnectorContext ctx = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(
+                ops, IcebergCatalogProperties.of(NON_REST_PROPS), ctx);
+        IcebergTableHandle tableHandle = new IcebergTableHandle("db1", "t2");
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, tableHandle).orElseThrow();
+        IcebergTableHandle readHandle = (IcebergTableHandle) metadata.applySnapshot(null, tableHandle, pin);
+
+        table.updateSchema().renameColumn("renamed", "name").commit();
+        table.expireSnapshots().cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        table.updateSchema().renameColumn("id", "renamed").commit();
+        Assertions.assertEquals(readHandle.getSnapshotId(), table.currentSnapshot().snapshotId());
+        Assertions.assertEquals(readHandle.getSchemaId(), table.schema().schemaId());
+        Assertions.assertNotEquals(readSchema.findField("renamed").fieldId(),
+                table.schema().findField("renamed").fieldId());
+
+        WriteHandle handle = new WriteHandle(readHandle).writeOperation(WriteOperation.REWRITE)
+                .boundTargetColumns(boundDataColumns(table))
+                .boundWriteMetadataIdentity(IcebergWritePlanProvider.writeMetadataIdentity(table));
+        DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
+                () -> planSink(table, ctx, handle));
+        Assertions.assertTrue(ex.getMessage().contains("Iceberg rewrite schema " + readHandle.getSchemaId()
+                + " changed"), ex::getMessage);
+    }
+
+    @Test
     public void planWriteRewriteFv3AppendsRowLineageSchema() {
         Table table = formatVersionThreeTable(freshCatalog());
         TIcebergTableSink sink = planSink(table, contextWithStorage(),

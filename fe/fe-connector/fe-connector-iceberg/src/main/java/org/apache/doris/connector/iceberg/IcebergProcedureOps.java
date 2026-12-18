@@ -292,11 +292,7 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
     private List<RewriteDataGroup> planRewriteGroups(Table table, IcebergTableHandle handle,
             RewriteDataFilePlanner planner) {
         Long snapshotId = handle.isSnapshotResolved() ? Long.valueOf(handle.getSnapshotId()) : null;
-        Schema schema = handle.getSchemaId() < 0 ? table.schema() : table.schemas().get((int) handle.getSchemaId());
-        if (schema == null) {
-            throw new DorisConnectorException("Rewrite read schema " + handle.getSchemaId()
-                    + " is no longer available for iceberg table " + handle.getDbName() + "." + handle.getTableName());
-        }
+        Schema schema = handle.requireRewriteSchema(table);
         return planner.planAndOrganizeTasks(table, snapshotId, schema);
     }
 

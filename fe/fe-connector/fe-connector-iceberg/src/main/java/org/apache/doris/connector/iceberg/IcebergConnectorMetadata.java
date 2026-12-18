@@ -160,6 +160,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     // typed ConnectorMvccSnapshot has snapshotId/schemaId carriers but no ref field). NOT a BE scan option.
     static final String REF_PROPERTY = "iceberg.scan.ref";
     private static final String EMPTY_PARTITION_STYLE_PROPERTY = "iceberg.empty.partition.style";
+    private static final String SCHEMA_FINGERPRINT_PROPERTY = "iceberg.schema.fingerprint";
 
     // Iceberg v3 row-lineage hidden columns. Local literal copies of the Doris-side constants — the
     // connector cannot import fe-core. Column names mirror IcebergUtils.ICEBERG_ROW_ID_COL /
@@ -3053,6 +3054,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
         }
+        if (pin.schemaFingerprint != null) {
+            snapshot.property(SCHEMA_FINGERPRINT_PROPERTY, pin.schemaFingerprint);
+        }
         return Optional.of(snapshot.build());
     }
 
@@ -3096,8 +3100,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)
                 ? ConnectorMvccPartitionView.Style.RANGE
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;
+        Schema schema = table.schema();
         return new IcebergLatestSnapshotCache.CachedSnapshot(
-                current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyPartitionStyle);
+                current == null ? -1L : current.snapshotId(), schema.schemaId(), emptyPartitionStyle,
+                current == null ? null : IcebergTableHandle.fingerprint(schema));
     }
 
     /**
@@ -3222,7 +3228,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         ConnectorMvccPartitionView.Style emptyPartitionStyle = ConnectorMvccPartitionView.Style.valueOf(
                 snapshot.getProperties().getOrDefault(EMPTY_PARTITION_STYLE_PROPERTY,
                         ConnectorMvccPartitionView.Style.UNPARTITIONED.name()));
-        return iceHandle.withSnapshot(snapshotId, ref, snapshot.getSchemaId(), emptyPartitionStyle);
+        return iceHandle.withSnapshot(snapshotId, ref, snapshot.getSchemaId(), emptyPartitionStyle,
+                snapshot.getProperties().get(SCHEMA_FINGERPRINT_PROPERTY));
     }
 
     /**
