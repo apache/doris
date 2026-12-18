@@ -59,9 +59,47 @@ public class TFastSerializer {
      * @throws TTransportException if there an error initializing the underlying transport.
      */
     public TFastSerializer(int initCapacity, TProtocolFactory protocolFactory) throws TTransportException {
-        baos = new ByteArrayOutputStream(initCapacity);
+        this(initCapacity, protocolFactory, Integer.MAX_VALUE);
+    }
+
+    public TFastSerializer(int initCapacity, TProtocolFactory protocolFactory, int maximumBytes)
+            throws TTransportException {
+        // Plain fragments retain the existing stream and avoid a new check on every protocol write.
+        baos = maximumBytes == Integer.MAX_VALUE ? new ByteArrayOutputStream(initCapacity)
+                : new BoundedOutputStream(initCapacity, maximumBytes);
         transport = new TIOStreamTransport(new TConfiguration(), baos);
         protocol = protocolFactory.getProtocol(transport);
+    }
+
+    private static final class BoundedOutputStream extends ByteArrayOutputStream {
+        private final int maximumBytes;
+
+        private BoundedOutputStream(int initialCapacity, int maximumBytes) {
+            super(Math.min(initialCapacity, maximumBytes));
+            this.maximumBytes = maximumBytes;
+        }
+
+        private void checkSize(int additional) {
+            // Shared keys still repeat on the wire. Check before ByteArrayOutputStream grows or copies
+            // so eager row-group fan-out cannot turn a small retained map into a multi-GB fragment.
+            if (additional > maximumBytes - count) {
+                throw new IllegalArgumentException("File encryption [FRAGMENT_TOO_LARGE]: "
+                        + "fragment exceeds the supported serialization budget; enable batch planning "
+                        + "where available or narrow the scan");
+            }
+        }
+
+        @Override
+        public void write(int value) {
+            checkSize(1);
+            super.write(value);
+        }
+
+        @Override
+        public void write(byte[] value, int offset, int length) {
+            checkSize(length);
+            super.write(value, offset, length);
+        }
     }
 
     /**

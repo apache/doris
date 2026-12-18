@@ -19,7 +19,7 @@
 // declared length, like the binary types of every other JDBC source; the plugin connector used to map them to
 // STRING. A remote Doris exposes VARBINARY through views and external tables, so the remote side is a view.
 suite("test_doris_jdbc_catalog_varbinary", "p0,external") {
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = context.config.jdbcUser
     String jdbcPassword = context.config.jdbcPassword
     String s3_endpoint = getS3Endpoint()

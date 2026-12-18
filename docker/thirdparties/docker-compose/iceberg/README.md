@@ -24,6 +24,99 @@ tools:
     save_docker.sh: save the current docker state
 ```
 
+## Spark SQL fixture
+
+The Spark SQL service uses Spark 4.1.4 (Scala 2.13), Paimon 2.1.1, and
+Iceberg 1.11.0. Use the Spark 4.1 connectors for both table formats. The
+Paimon 2.1.x Spark 4.0 bundle refers to a Spark 4.1 Catalyst method when
+resolving `paimon_incremental_query`, which fails on Spark 4.0.
+Iceberg 1.11.0 retains the generic writer API used by the UNKNOWN and UUID
+fixtures and supports reading newly added VARIANT columns before another write.
+
+The launcher prepares the shared JARs through `prepare-jars.sh`. It downloads from
+`MAVEN_REPOSITORY_URL` and verifies SHA-256 before writing to `cache/jars`.
+Spark SQL and the separate encryption fixture each load their matching Iceberg
+Spark runtime and AWS bundle from that cache. The REST catalog uses the cached
+PostgreSQL driver.
+
+The fixture data comes from `iceberg_data_spark40_paimon142.zip`, pinned by
+object path and SHA-256 in `fixture-archives.manifest` and prepared through
+`prepare-data.sh` using `s3BucketName` and `s3Endpoint` from
+`custom_settings.env`. `prepare-data.sh` caches the verified read-only archive
+under `cache/archives`, extracts `data/` on the first start, and preserves an
+existing `data/` directory across ordinary restarts. For repeatable CI cold
+builds that must discard mutable state from an earlier run, set
+`ICEBERG_CLEAN_RESET=1` before running `run-thirdparties-docker.sh -c iceberg`:
+the launcher tears down the stack with `--volumes` (clearing `encryption-state`),
+resets `data/`, and re-extracts a fresh `data/` tree from the cached archive
+without re-downloading it.
+
+The Paimon catalog explicitly enables path-style S3 access for the standalone
+MinIO service.
+
+The Fluss image and Hive compatibility fixtures retain their own Paimon versions.
+
+## Optional verified Iceberg snapshots
+
+On a Linux amd64 runner with rootless Docker, Bash 4+, Python 3.7+, GNU timeout
+and flock, a clean reset can restore a data image instead of extracting the ZIP
+and executing the fixture SQL. Use a dedicated checkout and Compose project.
+Export and clean reset discard the local Iceberg stack, volumes and mutable data.
+Keep the existing `CONTAINER_UID` unique. Do not share the fixed subnet or
+host ports with another stack on the same daemon.
+
+Set `THIRD_PARTY_PREBAKE_REGISTRY` to the registry host (including an optional
+port) and `THIRD_PARTY_PREBAKE_IMAGE_REPO` to its repository path. Use a trusted
+repository with immutable tags. The default is the current Docker login. To
+use a temporary file login, supply both `THIRD_PARTY_PREBAKE_USER` and
+`THIRD_PARTY_PREBAKE_PASSWORD` through the job environment. Only the registry
+commands use that login, on the same local Docker socket.
+
+From the repository root, prepare and test a candidate before promotion.
+
+```bash
+fixture=docker/thirdparties/docker-compose/iceberg
+fingerprint=$(bash "$fixture/prebake.sh" fingerprint)
+bash "$fixture/prebake.sh" export  # optionally: --tag candidate-<unique-id>
+
+# Set CANDIDATE to the full repository@sha256:... printed by export.
+THIRD_PARTY_PREBAKE_ENABLED=1 ICEBERG_CLEAN_RESET=1 \
+  ICEBERG_PREBAKE_CANDIDATE="$CANDIDATE" \
+  bash docker/thirdparties/run-thirdparties-docker.sh -c iceberg
+grep -Fx 'Iceberg prebake hit' docker/thirdparties/logs/start_iceberg.log
+bash "$fixture/prebake.sh" verify --mode full
+bash "$fixture/prebake.sh" promote "$CANDIDATE" "$fingerprint"
+```
+
+Export builds only Spark and its four dependencies. It checks actual SQL results,
+stops writers before storage, checks PG shutdown and archives only PG data,
+MinIO data and the Spark warehouse. No registry credentials, ZIP seed, JAR
+cache, KMS state or scan-planning bucket belongs in the image. Promotion
+checks the source manifest and refuses a conflicting fingerprint tag. Require
+the candidate hit above before promotion, since a successful fallback only
+proves that the cold build works.
+
+For subsequent jobs omit `ICEBERG_PREBAKE_CANDIDATE`. Both switches default
+to 0 and must be 1 to consume a snapshot. Ordinary starts preserve data and
+`--stop` only tears down containers. The launcher controls the internal
+`ICEBERG_PREBAKE_RESTORED` flag. A hit still prepares all nine verified JARs
+and starts the full stack with fresh scan-planning and encryption services.
+The standalone `prebake.sh restore [repository@sha256:digest]` expects a
+stopped stack and an absent or empty `data/`. It installs data only.
+
+Missing, incompatible or broken snapshots, registry failures and failed
+restored starts trigger one clean rebuild and full verification. Cleanup
+errors and failed rebuilds are fatal. Keep the ZIP mirror and Maven cache
+available for fallback. Disable `THIRD_PARTY_PREBAKE_ENABLED` to use the
+original launcher path.
+
+The fingerprint covers the pinned seed manifest, preparation scripts,
+Compose and entrypoint templates, warehouse initializer, Spark settings,
+all SQL and preinstalled objects, resolved PG image, target platform and
+format/builder versions. Keep those inputs clean for export. Bump the
+builder revision when changing the data preparation contract outside these
+inputs. The source commit and timestamp are for provenance only.
+
 ## Trino JDBC regressions
 
 The Iceberg stack publishes Trino on `TRINO_JDBC_PORT` (8080 by default in
@@ -169,9 +262,8 @@ server-forced planning mode is covered separately by real RESTCatalog unit tests
 ## Encrypted HMS metadata regression
 
 The stack also starts a separate Hive metastore, disposable Moto KMS and reference
-fixture for `test_iceberg_encrypted_hms_metadata`. The startup script downloads
-checksum-pinned Iceberg 1.12.0 reference jars into `encryption/jars`; it keeps the
-existing Spark/REST data fixture on its current SDK.
+fixture for `test_iceberg_encrypted_hms_metadata`. The reference service and its
+Spark subprocess load the checksum-pinned Iceberg 1.12.0 JARs from the shared cache.
 
 | Environment option | Default port | Regression option |
 | --- | --- | --- |
@@ -209,3 +301,35 @@ bash docker/thirdparties/docker-compose/iceberg/encryption/test_restart.sh \
 
 The test requires the first reset after restart to succeed and then checks the
 SDK/Spark snapshot results and KMS failure cases again. It never retries reset.
+
+## Paimon vector regressions
+
+The Spark service uses the Paimon 2.1.1 runtime described above, with
+`paimon-vector` 2.1.1 and `paimon-vector-index-java` 0.5.0. In addition to the
+shared runtime JARs, `start_iceberg` downloads these two vector artifacts through
+`prepare-paimon-jars.sh` into `cache/paimon` and verifies their pinned SHA-256
+checksums. Set `MAVEN_REPOSITORY_URL` to use a Maven mirror. The older Paimon
+jars in the fixture archive are not mounted.
+
+With this stack running and `enablePaimonTest=true`, run
+`test_paimon_pk_vector_ann` and `test_paimon_pk_vector_exact_read` under
+`external_table_p0/paimon`. The suites create and compact deterministic tables
+through Spark at runtime; no generated vector table data is checked in. The ANN
+suite builds real IVF-RQ indexes and compares them with ordinary scalar reads.
+The exact-read suite covers batches, projections, nullable vectors and empty
+results using `use_index=false`.
+
+For Paimon `vector_search`, `metric='l2'` returns squared L2 in `_distance`,
+whereas `l2_distance_approximate` returns L2. `metric='dot'` returns the negative
+inner product so smaller `_distance` is better. The Paimon `filter` argument is
+a Doris SQL scalar predicate over the table columns; it rejects subqueries,
+aggregates and window functions. Lance uses its native filter dialect.
+
+### Canonical UUID fixture
+
+Using `scripts/lance_fixture_requirements.txt`, run
+`python scripts/lance_build_uuid.py scripts/preinstalled_data/lance_uuid` to
+regenerate the committed fixtures in a clean output directory. The MinIO setup
+mirrors that directory into `warehouse/lance_uuid` before `test_lance_uuid`. The
+generator independently reopens both canonical and metadata-only Arrow inputs
+and verifies scalar/list/struct/map UUIDs, NULLs, and ordinary fixed16 controls.

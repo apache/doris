@@ -21,20 +21,36 @@
 
 #include <fmt/format.h>
 #include <glog/logging.h>
-#include <stddef.h>
+#include <pdqsort.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <ostream>
+#include <type_traits>
+#include <utility>
 
+#include "common/compare.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_numbers.h"
 #include "core/block/column_with_type_and_name.h"
+#include "core/call_on_type_index.h"
 #include "core/column/column.h"
 #include "core/column/column_array.h"
+#include "core/column/column_decimal.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/types.h"
 #include "exprs/function/function.h"
+#include "util/simd/bits.h"
 
 namespace doris {
 class FunctionContext;
@@ -73,14 +89,95 @@ public:
                                 block.get_by_position(arguments[0]).type->get_name()));
         }
 
-        auto dest_column_ptr = _execute(*src_column_array);
+        const auto& type = assert_cast<const DataTypeArray&>(
+                *remove_nullable(block.get_by_position(arguments[0]).type));
+        const auto& array = *src_column_array;
+        ColumnPtr dest_column_ptr;
+        auto sort_fixed_size = [&](auto element) {
+            using ColumnType = typename decltype(element)::ColumnType;
+            dest_column_ptr = _sort_fixed_size<ColumnType>(array);
+            return true;
+        };
+        if (!dispatch_switch_scalar(type.get_nested_type()->get_primitive_type(),
+                                    sort_fixed_size)) {
+            const auto& nullable = assert_cast<const ColumnNullable&>(array.get_data());
+            if (const auto* strings =
+                        check_and_get_column<ColumnString>(nullable.get_nested_column())) {
+                Less<ColumnString> less {*strings};
+                if (nullable.has_null()) {
+                    dest_column_ptr = _sort_permutation(
+                            array, NullableLess<ColumnString> {less, nullable.get_null_map_data()});
+                } else {
+                    dest_column_ptr = _sort_permutation(array, less);
+                }
+            } else {
+                dest_column_ptr = _sort_permutation(array, Less<IColumn> {nullable});
+            }
+        }
 
         block.replace_by_position(result, std::move(dest_column_ptr));
         return Status::OK();
     }
 
 private:
-    ColumnPtr _execute(const ColumnArray& src_column_array) const {
+    // NULLs go first in ascending order and last in descending order.
+    template <typename T>
+    static size_t _partition_nulls(T* data, UInt8* nulls, size_t left, size_t right) {
+        const size_t non_nulls =
+                simd::count_zero_num(reinterpret_cast<const int8_t*>(nulls + left), right - left);
+        const size_t split = Positive ? right - non_nulls : left + non_nulls;
+        for (; left < split && split < right; ++left) {
+            if (static_cast<bool>(nulls[left]) == Positive) {
+                continue;
+            }
+            // A misplaced element on the left guarantees a matching one on the right.
+            do {
+                --right;
+            } while (static_cast<bool>(nulls[right]) != Positive);
+            std::swap(data[left], data[right]);
+            std::swap(nulls[left], nulls[right]);
+        }
+        return split;
+    }
+
+    template <typename ColumnType>
+    static ColumnPtr _sort_fixed_size(const ColumnArray& array) {
+        auto result = array.get_data().clone_resized(array.get_data().size());
+        auto& nullable = assert_cast<ColumnNullable&>(*result);
+        auto* data = assert_cast<ColumnType&>(nullable.get_nested_column()).get_data().data();
+        auto* nulls = nullable.has_null() ? nullable.get_null_map_data().data() : nullptr;
+        size_t offset = 0;
+        for (size_t end : array.get_offsets()) {
+            size_t begin = offset;
+            offset = end;
+            if (nulls && end - begin > 1) {
+                const size_t split = _partition_nulls(data, nulls, begin, end);
+                if constexpr (Positive) {
+                    begin = split;
+                } else {
+                    end = split;
+                }
+            }
+            if (end - begin < 2) {
+                continue;
+            }
+            using T = typename ColumnType::value_type;
+            if constexpr (std::is_floating_point_v<T>) {
+                // Compare orders NaN above every non-NaN value, as in ColumnVector::compare_at.
+                pdqsort(data + begin, data + end, [](T lhs, T rhs) {
+                    return Positive ? Compare::less(lhs, rhs) : Compare::greater(lhs, rhs);
+                });
+            } else if constexpr (Positive) {
+                pdqsort(data + begin, data + end);
+            } else {
+                pdqsort(data + begin, data + end, std::greater<T>());
+            }
+        }
+        return ColumnArray::create(std::move(result), array.get_offsets_ptr());
+    }
+
+    template <typename Comparator>
+    static ColumnPtr _sort_permutation(const ColumnArray& src_column_array, Comparator less) {
         const auto& src_offsets = src_column_array.get_offsets();
         const auto& src_nested_column = src_column_array.get_data();
 
@@ -95,25 +192,35 @@ private:
             auto current_offset = src_offsets[i - 1];
             auto next_offset = src_offsets[i];
 
-            std::sort(&permutation[current_offset], &permutation[next_offset],
-                      Less(src_nested_column));
+            std::sort(&permutation[current_offset], &permutation[next_offset], less);
         }
 
         return ColumnArray::create(src_column_array.get_data().permute(permutation, 0),
                                    src_column_array.get_offsets_ptr());
     }
 
+    template <typename ColumnType>
     struct Less {
-        const IColumn& column;
-
-        explicit Less(const IColumn& column_) : column(column_) {}
+        const ColumnType& column;
 
         bool operator()(size_t lhs, size_t rhs) const {
-            if (Positive) {
-                return column.compare_at(lhs, rhs, column, -1) < 0;
-            } else {
-                return column.compare_at(lhs, rhs, column, -1) > 0;
+            const int cmp = column.compare_at(lhs, rhs, column, -1);
+            return Positive ? cmp < 0 : cmp > 0;
+        }
+    };
+
+    template <typename ColumnType>
+    struct NullableLess {
+        Less<ColumnType> less;
+        const NullMap& null_map;
+
+        bool operator()(size_t lhs, size_t rhs) const {
+            const bool lhs_null = null_map[lhs] != 0;
+            const bool rhs_null = null_map[rhs] != 0;
+            if (lhs_null != rhs_null) {
+                return Positive ? lhs_null : rhs_null;
             }
+            return !lhs_null && less(lhs, rhs);
         }
     };
 };

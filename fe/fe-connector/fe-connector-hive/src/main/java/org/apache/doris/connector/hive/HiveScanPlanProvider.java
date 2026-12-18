@@ -38,8 +38,10 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.foundation.format.FileCompression;
 import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileScanRangeParams;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -76,6 +78,8 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 
 public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
+    private static final String AVRO_STRING_COERCION_REQUIRED = "hive.avro.string_coercion_required";
+
 
     private static final Logger LOG = LogManager.getLogger(HiveScanPlanProvider.class);
 
@@ -93,6 +97,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
      * surfaced through ConnectorSession.getSessionProperties() (VariableMgr dumps all visible vars).
      */
     private static final String SESSION_READ_HIVE_JSON_IN_ONE_COLUMN = "read_hive_json_in_one_column";
+    private static final String AVRO_READER_SCHEMA = "hive.avro.schema.literal";
+    private static final String AVRO_TIMESTAMP_SKIP_CONVERSION = "hive.avro.timestamp.skip.conversion";
     static final String SCAN_REUSE_NAMESPACE = "hms.scan-reuse";
 
     private final HmsClient hmsClient;
@@ -144,7 +150,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         String memoKey = SCAN_REUSE_NAMESPACE + ":" + session.getCatalogId() + ":" + session.getQueryId();
         Map<HiveScanReuseKey, List<ConnectorScanRange>> scanReuse =
                 session.getStatementScope().computeIfAbsentForPlanning(memoKey, () -> new ConcurrentHashMap<>());
-        HiveScanReuseKey reuseKey = new HiveScanReuseKey(hiveHandle, request.getRequiredPartitions());
+        HiveScanReuseKey reuseKey = new HiveScanReuseKey(
+                hiveHandle, request.getRequiredPartitions(), coarseSplitSize(request));
         AtomicReference<List<ConnectorScanRange>> uncached = new AtomicReference<>();
         List<ConnectorScanRange> cached = scanReuse.computeIfAbsent(reuseKey, key -> {
             PlanCompleteness completeness = new PlanCompleteness();
@@ -171,21 +178,23 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         String dbName = hiveHandle.getDbName();
         String tableName = hiveHandle.getTableName();
         recordPruningProfile(hiveHandle);
+        HiveFileFormat fileFormat = HiveFileFormat.detect(
+                hiveHandle.getInputFormat(), hiveHandle.getSerializationLib(),
+                readHiveJsonInOneColumn(session), hiveHandle.isFirstColumnString());
+        validateAvroProjection(session, request);
+
 
         // Typed FE pruning can leave an unfiltered handle when its full view was preloaded before planner
         // locks. Honor those names directly: do not enumerate or reselect the full partition universe here.
         List<String> requiredPartitions = request.getRequiredPartitions();
         List<PartitionScanInfo> partitions = requiredPartitions.isEmpty()
-                ? resolvePartitions(hiveHandle)
+                ? resolvePartitions(hiveHandle, fileFormat)
                 : convertPartitions(resolveBatchPartitions(hiveHandle, requiredPartitions, request.getScanContext()),
-                        hiveHandle.getPartitionKeyNames());
+                        hiveHandle, fileFormat);
         if (partitions.isEmpty()) {
             return Collections.emptyList();
         }
 
-        HiveFileFormat fileFormat = HiveFileFormat.detect(
-                hiveHandle.getInputFormat(), hiveHandle.getSerializationLib(),
-                readHiveJsonInOneColumn(session), hiveHandle.isFirstColumnString());
         long targetSplitSize = getTargetSplitSize(session);
         boolean isLzo = isLzoInputFormat(hiveHandle.getInputFormat());
         // LZO text is NOT splittable: a .lzo stream cannot be decompressed from an arbitrary byte offset.
@@ -201,7 +210,8 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             HiveFileFormat partFormat = partition.fileFormat != null
                     ? partition.fileFormat : fileFormat;
             listAndSplitFiles(dbName, tableName, partition, partFormat,
-                    splittable, isLzo, targetSplitSize, fs, ranges, completeness, request.getScanContext());
+                    splittable, isLzo, selectFeSplitSize(targetSplitSize, partFormat, coarseSplitSize(request)),
+                    fs, ranges, completeness, request.getScanContext());
         }
 
         LOG.info("Hive scan plan: table={}.{}, partitions={}, splits={}",
@@ -272,11 +282,22 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         return fileCount;
     }
 
+    private void validateAvroProjection(ConnectorSession session, ConnectorScanRequest request) {
+        HiveTableHandle handle = (HiveTableHandle) request.getTableHandle();
+        HiveFileFormat format = HiveFileFormat.detect(handle.getInputFormat(), handle.getSerializationLib(),
+                readHiveJsonInOneColumn(session), handle.isFirstColumnString());
+        HiveAvroSchemaPolicy.validate(handle, format,
+                request.isCountStarOnly() && request.getFilter().isEmpty()
+                        ? Collections.emptyList() : request.getColumns());
+    }
+
     @Override
     public ConnectorSplitSource streamSplits(ConnectorSession session, ConnectorScanRequest request) {
         HiveTableHandle hiveHandle = (HiveTableHandle) request.getTableHandle();
         rejectTransactionalRead(hiveHandle);
-        return new HiveSplitSource(session, hiveHandle, request.getRequiredPartitions(), request.getScanContext());
+        validateAvroProjection(session, request);
+        return new HiveSplitSource(session, hiveHandle, request.getRequiredPartitions(), request.getScanContext(),
+                coarseSplitSize(request));
     }
 
     @Override
@@ -284,6 +305,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             ConnectorScanRequest request, int partitionsPerTask, int maxSources) {
         HiveTableHandle handle = (HiveTableHandle) request.getTableHandle();
         rejectTransactionalRead(handle);
+        validateAvroProjection(session, request);
         List<String> names = request.getRequiredPartitions();
         int sourceCount = Math.min(maxSources, (names.size() - 1) / partitionsPerTask + 1);
         HivePartitionBatchLoader loader = new HivePartitionBatchLoader(
@@ -309,7 +331,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                     }
                     if (source == null) {
                         source = new HiveSplitSource(session, handle, names, request.getScanContext(),
-                                partitionsPerTask);
+                                coarseSplitSize(request), partitionsPerTask);
                         source.partitionLoader = loader;
                     }
                     return source.hasNext();
@@ -378,6 +400,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         private final boolean isLzo;
         private final boolean splittable;
         private final long targetSplitSize;
+        private final long coarseSplitSize;
         private final int partitionBatchSize;
         private HivePartitionBatchLoader partitionLoader;
         private CompletableFuture<Void> blockedOnPartitions;
@@ -392,25 +415,27 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         private volatile boolean closed;
 
         HiveSplitSource(ConnectorSession session, HiveTableHandle handle, List<String> requiredPartitions,
-                ConnectorScanContext scanContext) {
-            this(session, handle, requiredPartitions, scanContext, Math.max(1,
+                ConnectorScanContext scanContext, long coarseSplitSize) {
+            this(session, handle, requiredPartitions, scanContext, coarseSplitSize, Math.max(1,
                     sessionInt(session, "split_partition_batch_size", DEFAULT_PARTITION_BATCH_SIZE)));
         }
 
         HiveSplitSource(ConnectorSession session, HiveTableHandle handle, List<String> requiredPartitions,
-                ConnectorScanContext scanContext, int partitionsPerTask) {
+                ConnectorScanContext scanContext, long coarseSplitSize, int partitionsPerTask) {
             rejectTransactionalRead(handle);
             this.handle = handle;
             this.scanContext = scanContext;
             scanContext.checkCancelled();
             this.scheduler = session.getTaskScheduler(ConnectorTaskScheduler.Stage.SPLIT);
             this.partitionNames = requiredPartitions.isEmpty() ? null : requiredPartitions;
-            this.fs = storage().getFileSystem(session);
             this.tableFormat = HiveFileFormat.detect(handle.getInputFormat(), handle.getSerializationLib(),
                     readHiveJsonInOneColumn(session), handle.isFirstColumnString());
+            HiveAvroSchemaPolicy.validate(handle, tableFormat, Collections.emptyList());
+            this.fs = storage().getFileSystem(session);
             this.isLzo = isLzoInputFormat(handle.getInputFormat());
             this.splittable = tableFormat.isSplittable() && !isLzo;
             this.targetSplitSize = getTargetSplitSize(session);
+            this.coarseSplitSize = coarseSplitSize;
             this.partitionBatchSize = partitionsPerTask;
             recordPruningProfile(handle);
         }
@@ -483,7 +508,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             }
             HiveFileFormat format = partition.fileFormat == null ? tableFormat : partition.fileFormat;
             ranges = splitFileRanges(file.getPath(), file.getLength(), file.getModificationTime(),
-                    partition, format, splittable, targetSplitSize);
+                    partition, format, splittable, selectFeSplitSize(targetSplitSize, format, coarseSplitSize));
         }
 
         private void loadNextPartitionFiles() {
@@ -494,7 +519,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         private boolean loadNextPartitions() {
             if (partitionLoader != null) {
                 partitions = convertPartitions(partitionLoader.take(partitionBatchSize),
-                        handle.getPartitionKeyNames()).iterator();
+                        handle, tableFormat).iterator();
                 return partitions.hasNext();
             }
             List<String> keys = handle.getPartitionKeyNames();
@@ -513,7 +538,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                     return false;
                 }
                 int end = Math.min(pruned.size(), nextPartition + partitionBatchSize);
-                partitions = convertPartitions(pruned.subList(nextPartition, end), keys).iterator();
+                partitions = convertPartitions(pruned.subList(nextPartition, end), handle, tableFormat).iterator();
                 nextPartition = end;
                 return true;
             }
@@ -534,11 +559,12 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                     : Optional.empty();
             if (cached.isPresent()) {
                 partitionBatchProfile.record(handle.getDbName(), handle.getTableName(), cached.get().getStats());
-                partitions = convertPartitions(cached.get().getPartitions(), keys).iterator();
+                partitions = convertPartitions(cached.get().getPartitions(), handle, tableFormat).iterator();
                 nextPartition = end;
                 return true;
             }
-            partitions = convertPartitions(resolveBatchPartitions(handle, batch, scanContext), keys).iterator();
+            partitions = convertPartitions(resolveBatchPartitions(handle, batch, scanContext),
+                    handle, tableFormat).iterator();
             nextPartition = end;
             return true;
         }
@@ -623,9 +649,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         if (partitionBatch.isEmpty()) {
             return Collections.emptyList();
         }
+        validateAvroProjection(session, request);
         List<ConnectorScanRange> ranges = new ArrayList<>();
         try (HiveSplitSource source = new HiveSplitSource(
-                session, (HiveTableHandle) request.getTableHandle(), partitionBatch, request.getScanContext())) {
+                session, (HiveTableHandle) request.getTableHandle(), partitionBatch, request.getScanContext(),
+                coarseSplitSize(request))) {
             while (source.hasNext()) {
                 ranges.add(source.next());
             }
@@ -698,6 +726,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         HiveFileFormat fileFormat = HiveFileFormat.detect(
                 hiveHandle.getInputFormat(), hiveHandle.getSerializationLib(),
                 readHiveJsonInOneColumn(session), hiveHandle.isFirstColumnString());
+        // Property discovery can precede aggregate planning. Record required coercion here and
+        // enforce it only when final scan semantics are available, retaining the carrier handle.
+        if (HiveAvroSchemaPolicy.requiresStringCoercion(hiveHandle, fileFormat, columns)) {
+            props.put(AVRO_STRING_COERCION_REQUIRED, "true");
+        }
         props.put(ScanNodePropertyKeys.FILE_FORMAT_TYPE, fileFormat.getFormatName());
 
         // Partition key column names
@@ -727,6 +760,19 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
 
+        if (fileFormat == HiveFileFormat.AVRO) {
+            String readerSchema = HiveAvroSchemaPolicy.readerSchema(hiveHandle);
+            if (readerSchema != null) {
+                // The native reader must validate resolution before predicates or SQL casts run.
+                props.put(AVRO_READER_SCHEMA, readerSchema);
+            }
+            String skipConversion = catalogProperties.getRaw().get(AVRO_TIMESTAMP_SKIP_CONVERSION);
+            if (skipConversion != null) {
+                // The Hive reader policy belongs to scan metadata, independently of a schema literal.
+                props.put(AVRO_TIMESTAMP_SKIP_CONVERSION, skipConversion);
+            }
+        }
+
         // Text format properties (delimiters / enclose / escape / null_format / is_json) for every non-columnar
         // format — TEXT (hive text serde), CSV (OpenCSV serde) and JSON. BE reads these from the hive.text.*
         // props regardless of the resolved TFileFormatType, so all three families must emit them.
@@ -752,11 +798,36 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                 .getOrDefault(SESSION_READ_HIVE_JSON_IN_ONE_COLUMN, "false"));
     }
 
+    @Override
+    public void populateScanLevelParams(TFileScanRangeParams params, Map<String, String> nodeProperties) {
+        if (Boolean.parseBoolean(nodeProperties.get(AVRO_STRING_COERCION_REQUIRED))
+                && !(Boolean.parseBoolean(nodeProperties.get(ScanNodePropertyKeys.SYNTHETIC_COUNT_STAR_ONLY))
+                && Boolean.parseBoolean(nodeProperties.get(ScanNodePropertyKeys.SYNTHETIC_ALL_CONJUNCTS_PUSHED)))) {
+            throw new DorisConnectorException("Native Hive Avro CHAR/VARCHAR coercion is unsupported");
+        }
+        String literal = nodeProperties.get(AVRO_READER_SCHEMA);
+        String skipConversion = nodeProperties.get(AVRO_TIMESTAMP_SKIP_CONVERSION);
+        // A table using its writer schema still needs an explicit timestamp reader policy.
+        if (literal != null || skipConversion != null) {
+            // Reader metadata belongs to the scan, not hdfs_conf: HDFS hashes all its connection
+            // settings, so placing a schema there would create a handler for every table schema.
+            Map<String, String> properties = new HashMap<>(params.isSetProperties()
+                    ? params.getProperties() : Collections.emptyMap());
+            if (literal != null) {
+                properties.put("avro.schema.literal", literal);
+            }
+            if (skipConversion != null) {
+                properties.put(AVRO_TIMESTAMP_SKIP_CONVERSION, skipConversion);
+            }
+            params.setProperties(properties);
+        }
+    }
+
     /**
      * Resolves the partitions to scan, using pruned partitions from the handle
      * if available, or listing all partitions from HMS.
      */
-    private List<PartitionScanInfo> resolvePartitions(HiveTableHandle handle) {
+    private List<PartitionScanInfo> resolvePartitions(HiveTableHandle handle, HiveFileFormat format) {
         List<String> partKeyNames = handle.getPartitionKeyNames();
 
         if (partKeyNames == null || partKeyNames.isEmpty()) {
@@ -769,7 +840,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         List<HmsPartitionInfo> prunedPartitions = handle.getPrunedPartitions();
         if (prunedPartitions != null) {
             recordPruningProfile(handle);
-            return convertPartitions(prunedPartitions, partKeyNames);
+            return convertPartitions(prunedPartitions, handle, format);
         }
 
         // No pruning: list all partitions from HMS
@@ -780,7 +851,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         }
         List<HmsPartitionInfo> hmsPartitions = loadPartitionsWithProfile(
                 handle.getDbName(), handle.getTableName(), partNames);
-        return convertPartitions(hmsPartitions, partKeyNames);
+        return convertPartitions(hmsPartitions, handle, format);
     }
 
     private List<HmsPartitionInfo> loadPartitionsWithProfile(
@@ -812,18 +883,29 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private List<PartitionScanInfo> convertPartitions(
-            List<HmsPartitionInfo> hmsPartitions, List<String> partKeyNames) {
+            List<HmsPartitionInfo> hmsPartitions, HiveTableHandle handle, HiveFileFormat format) {
+        List<String> partKeyNames = handle.getPartitionKeyNames();
         List<PartitionScanInfo> result = new ArrayList<>(hmsPartitions.size());
+        HiveAvroSchemaPolicy.PartitionSchemaValidator schemaValidator =
+                new HiveAvroSchemaPolicy.PartitionSchemaValidator(handle, format);
         for (HmsPartitionInfo part : hmsPartitions) {
+            // BE receives one physical reader for the whole scan. An explicit Parquet/ORC
+            // partition must never reach the Avro OCF decoder under the table's format.
+            if (format == HiveFileFormat.AVRO && part.getInputFormat() != null
+                    && HiveFileFormat.detect(part.getInputFormat(), part.getSerializationLib(), false, false)
+                    != HiveFileFormat.AVRO) {
+                throw new DorisConnectorException("Native Hive Avro reads do not support partition storage format: "
+                        + part.getInputFormat() + " for " + handle.getDbName() + "." + handle.getTableName()
+                        + " partition " + part.getValues());
+            }
+            schemaValidator.validate(part);
             Map<String, String> partValues = new LinkedHashMap<>();
             List<String> values = part.getValues();
             for (int i = 0; i < partKeyNames.size() && i < values.size(); i++) {
                 partValues.put(partKeyNames.get(i), values.get(i));
             }
-            // Per-partition file format is not carried to BE (the whole scan node reads with the single
-            // table-level format resolved in planScan/getScanNodeProperties); leave it null so planScan falls
-            // back to the table format, matching the unpartitioned case. Detecting it per partition here would
-            // also fail-loud spuriously if one partition carried an unusual serde the table itself does not.
+            // Per-partition format is not carried to BE; Avro rejects incompatible explicit
+            // descriptors above, while other formats retain their table-level dispatch.
             result.add(new PartitionScanInfo(
                     part.getLocation(), partValues, null));
         }
@@ -968,7 +1050,9 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         // columnar readers handle range boundaries independently of filename compression suffixes.
         boolean compressedText = (fileFormat == HiveFileFormat.TEXT || fileFormat == HiveFileFormat.CSV)
                 && FileCompression.fromPath(normalizedPath) != FileCompression.PLAIN;
-        long splitSize = splittable && !compressedText && targetSplitSize > 0 ? targetSplitSize : fileSize;
+        long requestedSize = splittable && !compressedText && targetSplitSize > 0 ? targetSplitSize : fileSize;
+        long splitSize = fileFormat == HiveFileFormat.AVRO
+                ? AvroFileSplitSize.bounded(fileSize, requestedSize) : requestedSize;
         return new Iterator<ConnectorScanRange>() {
             private long offset;
 
@@ -1148,6 +1232,15 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
      * pruned partition set (each partition's location and values). ACID tables are excluded
      * upstream, and session variables are statement-constant, so both stay out of the key.
      */
+    private static long coarseSplitSize(ConnectorScanRequest request) {
+        return request.isCountPushdown() ? -1 : request.getCoarseSplitSize();
+    }
+
+    static long selectFeSplitSize(long fallbackSize, HiveFileFormat format, long coarseSize) {
+        return coarseSize > 0 && (format == HiveFileFormat.PARQUET || format == HiveFileFormat.ORC)
+                ? coarseSize : fallbackSize;
+    }
+
     private static final class HiveScanReuseKey {
         private final String dbName;
         private final String tableName;
@@ -1158,8 +1251,10 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         private final List<String> partitionKeyNames;
         private final List<HmsPartitionInfo> prunedPartitions;
         private final List<String> requiredPartitions;
+        private final long coarseSplitSize;
 
-        private HiveScanReuseKey(HiveTableHandle handle, List<String> requiredPartitions) {
+        private HiveScanReuseKey(HiveTableHandle handle, List<String> requiredPartitions, long coarseSplitSize) {
+            this.coarseSplitSize = coarseSplitSize;
             // Catalog and query isolation are provided by the statement-scope memo key. The table
             // location identifies the data source of unpartitioned tables, whose prunedPartitions
             // is null.
@@ -1187,7 +1282,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                 return false;
             }
             HiveScanReuseKey that = (HiveScanReuseKey) object;
-            return firstColumnIsString == that.firstColumnIsString
+            return coarseSplitSize == that.coarseSplitSize && firstColumnIsString == that.firstColumnIsString
                     && Objects.equals(dbName, that.dbName)
                     && Objects.equals(tableName, that.tableName)
                     && Objects.equals(location, that.location)
@@ -1202,7 +1297,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
         public int hashCode() {
             return Objects.hash(dbName, tableName, location,
                     inputFormat, serializationLib, firstColumnIsString,
-                    partitionKeyNames, prunedPartitions, requiredPartitions);
+                    partitionKeyNames, prunedPartitions, requiredPartitions, coarseSplitSize);
         }
 
         @Override

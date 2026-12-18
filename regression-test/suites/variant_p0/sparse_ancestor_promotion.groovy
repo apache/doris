@@ -16,22 +16,25 @@
 // under the License.
 
 suite("sparse_ancestor_promotion", "p0") {
-    sql "SET default_variant_enable_doc_mode = false"
+    sql "SET debug_variant_enable_doc_mode = false"
     def backendIPs = [:]
     def backendHttpPorts = [:]
     getBackendIpHttpPort(backendIPs, backendHttpPorts)
     def checkFullStatus = { String tableName ->
         // Waiting for completion alone also accepts a failed compaction with intact old
         // rowsets. Record its status so unchanged query results cannot hide that failure.
-        for (def tablet : sql_return_maparray("SHOW TABLETS FROM ${tableName}")) {
+        def tablets = sql_return_maparray("SHOW TABLETS FROM ${tableName}")
+        assertFalse(tablets.isEmpty(), "No replicas found for ${tableName}")
+        for (def tablet : tablets) {
             def (code, out, err) = be_show_tablet_status(
                 backendIPs["${tablet.BackendId}"], backendHttpPorts["${tablet.BackendId}"], tablet.TabletId)
             if (code != 0) {
                 throw new Exception("Unable to read compaction status: ${err}")
             }
-            def status = parseJson(out)["last full status"].toString().replace("'", "''")
-            qt_full_status "SELECT '${status}'"
+            def status = parseJson(out)["last full status"].toString()
+            assertEquals("[OK]", status, "Tablet ${tablet.TabletId} on BE ${tablet.BackendId}")
         }
+        qt_full_status "SELECT '[OK]'"
     }
     for (def storageFormat : ["V2", "V3"]) {
         for (def shardCount : [1, 3]) {
@@ -45,7 +48,7 @@ suite("sparse_ancestor_promotion", "p0") {
                         v VARIANT<PROPERTIES(
                             "variant_max_subcolumns_count"="1",
                             "variant_enable_nested_group"="false",
-                            "variant_sparse_hash_shard_count"="${shardCount}"
+                            "variant_doc_hash_shard_count"="${shardCount}"
                         )>
                     ) ${keyModel} KEY(id)
                     DISTRIBUTED BY HASH(id) BUCKETS 1

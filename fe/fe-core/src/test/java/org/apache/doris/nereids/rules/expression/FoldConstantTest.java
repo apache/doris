@@ -1447,6 +1447,7 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
         Assertions.assertEquals("'0000-03-01'", DateTimeArithmetic.dateAdd(year0Feb28, one).toSql());
         Assertions.assertEquals("'0000-03-02'", DateTimeArithmetic.dateAdd(year0Feb28, two).toSql());
         Assertions.assertEquals("'0000-02-28'", DateTimeArithmetic.dateSub(year0Mar1, one).toSql());
+        Assertions.assertEquals("'0000-02-27'", DateTimeArithmetic.dateSub(year0Mar1, two).toSql());
         Assertions.assertEquals("'0000-03-01 12:34:56'",
                 DateTimeArithmetic.dateAdd(year0Feb28Ts, one).toSql());
         Assertions.assertEquals("'0000-02-28'", DateTimeExtractAndTransform.lastDay(year0Feb1).toSql());
@@ -1515,6 +1516,9 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
         Assertions.assertEquals("'0000-03-04'",
                 DateTimeArithmetic.weeksAdd(new DateV2Literal("0000-02-25"),
                         new IntegerLiteral(1)).toSql());
+        Assertions.assertEquals("'0000-02-25'",
+                DateTimeArithmetic.weeksSub(new DateV2Literal("0000-03-04"),
+                        new IntegerLiteral(1)).toSql());
     }
 
     // TIMESTAMPTZ day arithmetic uses the session-local civil calendar, as BE
@@ -1527,6 +1531,25 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
                 DateTimeArithmetic.dateAdd(start, new IntegerLiteral(2)).toSql());
         Assertions.assertThrows(AnalysisException.class,
                 () -> DateTimeArithmetic.dateAdd(start, new IntegerLiteral(1)));
+    }
+
+    // BE TIMESTAMPTZ months_add/months_sub and weeks_add/weeks_sub still operate on
+    // UTC DateV2Value, so year 0 clamps February 29 to February 28 and skips 0000-02-29.
+    @Test
+    void testYear0TimestampTzMonthsAndWeeks() {
+        IntegerLiteral one = new IntegerLiteral(1);
+        Assertions.assertEquals("'0000-02-28 12:34:56+00:00'",
+                DateTimeArithmetic.monthsAdd(
+                        new TimestampTzLiteral("0000-01-31 12:34:56+00:00"), one).toSql());
+        Assertions.assertEquals("'0000-02-28 12:34:56+00:00'",
+                DateTimeArithmetic.monthsSub(
+                        new TimestampTzLiteral("0000-03-31 12:34:56+00:00"), one).toSql());
+        Assertions.assertEquals("'0000-03-04 12:34:56+00:00'",
+                DateTimeArithmetic.weeksAdd(
+                        new TimestampTzLiteral("0000-02-25 12:34:56+00:00"), one).toSql());
+        Assertions.assertEquals("'0000-02-25 12:34:56+00:00'",
+                DateTimeArithmetic.weeksSub(
+                        new TimestampTzLiteral("0000-03-04 12:34:56+00:00"), one).toSql());
     }
 
     @Test

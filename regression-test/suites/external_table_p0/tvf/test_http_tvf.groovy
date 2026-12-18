@@ -161,7 +161,7 @@ suite("test_http_tvf", "p0") {
     String httpBaseUrl = "http://${httpServerHost}:${httpServer.address.port}"
     def httpUrl = { String relativePath -> "${httpBaseUrl}/${relativePath}" }
     def stableRemoteDataUrl =
-            "https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com/regression/external_table_p0/tvf/huggingface"
+            "http://${getS3BucketName()}.${getS3Endpoint()}/regression/external_table_p0/tvf/huggingface"
     logger.info("Start local HTTP server for http tvf test: ${httpBaseUrl}, root: ${dataRoot}")
 
     try {

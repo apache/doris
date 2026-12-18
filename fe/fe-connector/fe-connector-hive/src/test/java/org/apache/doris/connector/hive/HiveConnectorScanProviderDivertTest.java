@@ -83,7 +83,7 @@ public class HiveConnectorScanProviderDivertTest {
         HiveConnector connector = new HiveConnector(props(), context);
         // Pre-build the owning sibling, mirroring production: getTableHandle's divert force-builds the sibling
         // before it can produce a foreign handle, so the per-handle router only ever PEEKS an already-built one.
-        connector.getOrCreateIcebergSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
         ForeignHandle foreign = new ForeignHandle();
 
         ConnectorScanPlanProvider provider = connector.getScanPlanProvider(foreign);

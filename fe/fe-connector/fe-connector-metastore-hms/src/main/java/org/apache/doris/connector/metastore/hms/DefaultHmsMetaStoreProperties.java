@@ -30,8 +30,14 @@ import java.util.Map;
  */
 public final class DefaultHmsMetaStoreProperties extends AbstractHmsMetaStoreProperties {
 
+    private final HmsDlfMetaStoreProperties dlf;
+
     private DefaultHmsMetaStoreProperties(Map<String, String> raw, Map<String, String> storageHadoopConfig) {
         super(raw, storageHadoopConfig);
+        // DLF is a backend of the HMS gateway; registering another "dlf" provider would capture
+        // the native Iceberg/Paimon providers in ServiceLoader discovery order.
+        dlf = "dlf".equalsIgnoreCase(raw.get("hive.metastore.type"))
+                ? HmsDlfMetaStoreProperties.of(raw, storageHadoopConfig) : null;
     }
 
     public static DefaultHmsMetaStoreProperties of(Map<String, String> raw, Map<String, String> storageHadoopConfig) {
@@ -42,6 +48,29 @@ public final class DefaultHmsMetaStoreProperties extends AbstractHmsMetaStorePro
 
     @Override
     public void validate() {
-        validateConnection();
+        if (dlf != null) {
+            dlf.validate();
+            // Proxy modes also open an HMS client, but its URI may still be supplied by hive-site.xml.
+            if (!"DLF_ONLY".equals(dlf.toDlfCatalogConf().get("dlf.catalog.proxyMode"))) {
+                validateAuthentication();
+            }
+        } else {
+            validateConnection();
+        }
+    }
+
+    @Override
+    public Map<String, String> toHiveConfOverrides(String defaultClientSocketTimeoutSeconds) {
+        Map<String, String> conf = super.toHiveConfOverrides(defaultClientSocketTimeoutSeconds);
+        if (dlf != null) {
+            // The HMS map already applied storage defaults before canonical metadata authentication.
+            // Reapplying DLF's storage overlay would replace that identity or restore a blank username.
+            dlf.toDlfCatalogConf().forEach((key, value) -> {
+                if (key.startsWith("dlf.")) {
+                    conf.put(key, value);
+                }
+            });
+        }
+        return conf;
     }
 }

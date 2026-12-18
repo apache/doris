@@ -28,6 +28,8 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type_serde/parquet_decode_source.h"
+#include "exprs/vexpr_context.h"
+#include "exprs/vliteral.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/reader/column_reader.h"
@@ -35,6 +37,7 @@
 #include "format_v2/parquet/reader/native/common.h"
 #include "format_v2/parquet/reader/row_position_column_reader.h"
 #include "format_v2/parquet/selection_vector.h"
+#include "format_v2/predicate_snapshot.h"
 #include "storage/utils.h"
 
 namespace doris::format::parquet {
@@ -431,7 +434,7 @@ TEST(ParquetColumnReaderControlTest, PendingRequestActivatesOnlyAtRowGroupBounda
 
     scheduler.set_scan_request(initial);
     scheduler._has_current_row_group = true;
-    scheduler.queue_scan_request(refreshed);
+    scheduler.set_pending_scan_request(refreshed);
     scheduler.activate_pending_scan_request_at_row_group_boundary();
     EXPECT_EQ(scheduler._active_request, initial);
 
@@ -445,6 +448,80 @@ TEST(ParquetColumnReaderControlTest, PendingRequestActivatesOnlyAtRowGroupBounda
     EXPECT_EQ(scheduler._predicate_survival_ratio, -1);
     EXPECT_EQ(scheduler._predicate_batch_sequence, 0);
     EXPECT_TRUE(scheduler._predicate_runtime_stats.empty());
+}
+
+TEST(ParquetColumnReaderControlTest, PhysicalChildrenRestoreAdaptiveStateByPredicateSnapshot) {
+    auto adaptive_context = std::make_shared<ParquetAdaptiveContext>();
+    auto first_request = std::make_shared<format::FileScanRequest>();
+    first_request->predicate_snapshot = std::make_shared<PredicateSnapshot>(VExprContextSPtrs {});
+    const auto digest = first_request->predicate_snapshot->digest();
+    ASSERT_TRUE(digest.has_value());
+
+    ParquetScanScheduler first;
+    first.set_scan_request(first_request, adaptive_context);
+    first._predicate_runtime_stats.emplace(
+            3, detail::AdaptivePredicateStats {
+                       .cost_per_input_row_ns = 11, .survival_ratio = 0.25, .samples = 8});
+    first._predicate_survival_ratio = 0.25;
+    first._predicate_batch_sequence = 8;
+    first._empty_predicate_batch_rows = 4096;
+    first._publish_adaptive_state();
+
+    ParquetScanScheduler sibling;
+    sibling.set_scan_request(first_request, adaptive_context);
+    ASSERT_EQ(sibling._predicate_runtime_stats.at(3).samples, 8);
+    EXPECT_DOUBLE_EQ(sibling._predicate_survival_ratio, 0.25);
+    EXPECT_EQ(sibling._predicate_batch_sequence, 8);
+    EXPECT_EQ(sibling._empty_predicate_batch_rows, 4096);
+
+    adaptive_context->publish(
+            *digest, {.predicate_runtime_stats =
+                              {{3, detail::AdaptivePredicateStats {.cost_per_input_row_ns = 99,
+                                                                   .survival_ratio = 0.9,
+                                                                   .samples = 1}}},
+                      .predicate_survival_ratio = 0.9,
+                      .predicate_batch_sequence = 1,
+                      .empty_predicate_batch_rows = 256});
+    const auto monotonic_snapshot = adaptive_context->restore(*digest);
+    EXPECT_EQ(monotonic_snapshot.predicate_runtime_stats.at(3).samples, 8);
+    EXPECT_DOUBLE_EQ(monotonic_snapshot.predicate_survival_ratio, 0.25);
+    EXPECT_EQ(monotonic_snapshot.empty_predicate_batch_rows, 4096);
+
+    auto refreshed_request = std::make_shared<format::FileScanRequest>();
+    auto filter = VLiteral::create_shared(std::make_shared<DataTypeUInt8>(),
+                                          Field::create_field<TYPE_BOOLEAN>(true));
+    refreshed_request->predicate_snapshot = std::make_shared<PredicateSnapshot>(
+            VExprContextSPtrs {VExprContext::create_shared(filter)});
+    const auto refreshed_digest = refreshed_request->predicate_snapshot->digest();
+    ASSERT_TRUE(refreshed_digest.has_value());
+    ASSERT_NE(*refreshed_digest, *digest);
+    sibling.set_pending_scan_request(refreshed_request);
+    // A final sample before activation still belongs to the previous predicates.
+    sibling._predicate_batch_sequence = 9;
+    sibling._publish_adaptive_state();
+    EXPECT_EQ(adaptive_context->restore(*digest).predicate_batch_sequence, 9);
+    EXPECT_EQ(adaptive_context->restore(*refreshed_digest).predicate_batch_sequence, 0);
+    sibling.activate_pending_scan_request_at_row_group_boundary();
+    EXPECT_TRUE(sibling._predicate_runtime_stats.empty());
+    EXPECT_EQ(sibling._predicate_survival_ratio, -1);
+    EXPECT_EQ(sibling._predicate_batch_sequence, 0);
+    EXPECT_EQ(sibling._empty_predicate_batch_rows, 0);
+    sibling._predicate_batch_sequence = 1;
+    sibling._publish_adaptive_state();
+    EXPECT_EQ(adaptive_context->restore(*refreshed_digest).predicate_batch_sequence, 1);
+
+    // A standalone request has no scanner snapshot and must not reuse the last key.
+    sibling.set_scan_request(std::make_shared<format::FileScanRequest>(), adaptive_context);
+    sibling._predicate_batch_sequence = 2;
+    sibling._publish_adaptive_state();
+    EXPECT_EQ(adaptive_context->restore(*refreshed_digest).predicate_batch_sequence, 1);
+
+    // Without a shared context the same predicates must start with local statistics.
+    sibling.set_scan_request(first_request);
+    EXPECT_EQ(sibling._predicate_batch_sequence, 0);
+    sibling._predicate_batch_sequence = 10;
+    sibling._publish_adaptive_state();
+    EXPECT_EQ(adaptive_context->restore(*digest).predicate_batch_sequence, 9);
 }
 
 TEST(ParquetColumnReaderControlTest, PendingOutputDrainsBeforePageCrossingSample) {

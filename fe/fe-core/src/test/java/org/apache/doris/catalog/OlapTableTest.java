@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.backup.Status;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.cloud.common.util.CloudPropertyAnalyzer;
@@ -26,12 +27,15 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.FastByteArrayOutputStream;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.UnitTestUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.resource.Tag;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TStorageType;
@@ -54,10 +58,32 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class OlapTableTest {
+
+    @Test
+    public void testInvertedIndexLookupIgnoresColumnNameCase() {
+        Index values = new Index(1, "values_idx", List.of("v"), IndexType.INVERTED,
+                Map.of("variant_index_scope", "values", "parser", "english"), "");
+        Index path = new Index(2, "path_idx", List.of("v"), IndexType.INVERTED,
+                Map.of("parser", "english"), "");
+        Index string = new Index(3, "str_idx", List.of("s"), IndexType.INVERTED,
+                Map.of("parser", "english"), "");
+        OlapTable table = new OlapTable();
+        table.setIndexes(List.of(values, path, string));
+        for (String name : List.of("V", "v")) {
+            Column column = new Column(name, Type.VARIANT);
+            Assertions.assertTrue(table.hasVariantValuesIndex(column));
+            Assertions.assertSame(values, table.getVariantValuesIndex(column, "english"));
+            Assertions.assertSame(path, table.getInvertedIndex(column, List.of()));
+        }
+        for (String name : List.of("S", "s")) {
+            Assertions.assertSame(string, table.getInvertedIndex(new Column(name, Type.STRING), List.of()));
+        }
+    }
 
     @Test
     public void testVariantInvertedIndexLookupEncodesLogicalKeys() {
@@ -73,11 +99,18 @@ public class OlapTableTest {
         }
         Column column = new Column("v", new VariantType(fields));
         OlapTable table = new OlapTable();
-        table.setIndexes(indexes);
+        Index values = new Index(100, "values_idx", List.of("v"), IndexType.INVERTED,
+                Map.of("variant_index_scope", "values", "parser", "english"), "");
+        List<Index> allIndexes = new ArrayList<>(indexes);
+        allIndexes.add(0, values);
+        table.setIndexes(allIndexes);
         table.setVariantEscapeDotsInKeys(true);
+        Assertions.assertSame(values, table.getVariantValuesIndex(column, "english"));
         for (int i = 0; i < paths.size(); ++i) {
             Assertions.assertSame(indexes.get(i), table.getInvertedIndex(column, paths.get(i)));
             Assertions.assertSame(indexes.get(i), table.getInvertedIndex(column, paths.get(i), "english"));
+            Assertions.assertSame(indexes.get(i), table.getInvertedIndexByStoragePath(
+                    column, table.toVariantStoragePath(paths.get(i)), "english"));
         }
 
         table = new OlapTable();
@@ -870,5 +903,133 @@ public class OlapTableTest {
         }
         }
         // CHECKSTYLE ONca
+    }
+
+    @Test
+    public void testResetIdsForRestorePreservesSecondaryIndexIds() throws Exception {
+        boolean origResetConfig = Config.restore_reset_index_id;
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<Config> mockedConfig = Mockito.mockStatic(Config.class, Mockito.CALLS_REAL_METHODS)) {
+            mockedConfig.when(Config::isCloudMode).thenReturn(false);
+            mockedConfig.when(Config::isNotCloudMode).thenReturn(true);
+            Config.restore_reset_index_id = true;
+
+            Database db = UnitTestUtil.createDb(10L, 20L, 30L, 40L, 50L, 60L, 1L);
+            OlapTable olapTable = (OlapTable) db.getTables().get(0);
+
+            Index inv1 = new Index(7001L, "idx_icu", Lists.newArrayList("v"), IndexType.INVERTED,
+                    Map.of("analyzer", "icu"), "");
+            Index inv2 = new Index(7002L, "idx_bigram", Lists.newArrayList("v"), IndexType.INVERTED,
+                    Map.of("analyzer", "bigram"), "");
+            Index ngramBf = new Index(7003L, "idx_ngram", Lists.newArrayList("v"), IndexType.NGRAM_BF,
+                    Map.of("bf_size", "256", "gram_size", "3"), "");
+            olapTable.setIndexes(Lists.newArrayList(inv1, inv2, ngramBf));
+
+            AtomicLong idGenerator = new AtomicLong(90000L);
+            Env env = Mockito.mock(Env.class);
+            Mockito.when(env.getNextId()).thenAnswer(inv -> idGenerator.incrementAndGet());
+            ColocateTableIndex colocateTableIndex = new ColocateTableIndex();
+            mockedEnv.when(Env::getCurrentColocateIndex).thenReturn(colocateTableIndex);
+
+            SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
+            Mockito.when(systemInfo.selectBackendIdsForReplicaCreation(
+                    Mockito.any(), Mockito.anyMap(), Mockito.any(), Mockito.anyBoolean(), Mockito.anyBoolean()))
+                    .thenReturn(Pair.of(Map.of(Tag.DEFAULT_BACKEND_TAG, List.of(60L, 61L, 62L)), TStorageMedium.HDD));
+            mockedEnv.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
+
+            Status status = olapTable.resetIdsForRestore(
+                    env, db, new ReplicaAllocation((short) 3), true, false, Lists.newArrayList(), "src_db");
+            Assertions.assertTrue(status.ok(), status.getErrMsg());
+
+            // Global catalog/storage object IDs must be reallocated for the target cluster.
+            Assertions.assertNotEquals(20L, olapTable.getId());
+            Assertions.assertNotEquals(40L, olapTable.getBaseIndexId());
+            Partition restoredPart = olapTable.getPartitions().iterator().next();
+            Assertions.assertNotEquals(30L, restoredPart.getId());
+            Assertions.assertNotEquals(50L, restoredPart.getBaseIndex().getTablets().get(0).getId());
+
+            // Secondary table index IDs are table-scoped and embedded in .idx files, so they must stay unchanged.
+            Assertions.assertEquals(
+                    List.of(7001L, 7002L, 7003L),
+                    olapTable.getIndexes().stream().map(Index::getIndexId).toList());
+            Assertions.assertEquals(
+                    List.of(7001L, 7002L, 7003L),
+                    olapTable.getBaseIndexMeta().getIndexes().stream().map(Index::getIndexId).toList());
+        } finally {
+            Config.restore_reset_index_id = origResetConfig;
+        }
+    }
+
+    @Test
+    public void testHasSameStorageSchema() {
+        OlapTable local = createStorageSchemaRestoreTable();
+        Assertions.assertTrue(local.hasSameStorageSchema(createStorageSchemaRestoreTable()));
+
+        // Comments never reach the storage layer.
+        OlapTable remote = createStorageSchemaRestoreTable();
+        remote.getBaseSchema(true).get(2).setComment("another comment");
+        remote.getIndexes().get(0).setComment("another comment");
+        Assertions.assertTrue(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getBaseSchema(true).get(2).setUniqueId(5);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getBaseSchema(true).get(2).setType(ScalarType.createType(PrimitiveType.FLOAT));
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getIndexes().get(0).setIndexId(7002L);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getIndexes().get(0).setProperties(Maps.newHashMap(Map.of("parser", "unicode")));
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.setIndexes(Lists.newArrayList());
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V3);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        // Index-free tables do not write inverted or ANN index files, so differing formats remain compatible.
+        OlapTable localNoIdx = createStorageSchemaRestoreTable();
+        localNoIdx.setIndexes(Lists.newArrayList());
+        localNoIdx.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V2);
+        OlapTable remoteNoIdx = createStorageSchemaRestoreTable();
+        remoteNoIdx.setIndexes(Lists.newArrayList());
+        remoteNoIdx.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V3);
+        Assertions.assertTrue(localNoIdx.hasSameStorageSchema(remoteNoIdx));
+
+        // Tables with ANN indexes still require matching inverted index storage format.
+        OlapTable localAnn = createStorageSchemaRestoreTable();
+        localAnn.setIndexes(Lists.newArrayList(new Index(7003L, "idx_ann", Lists.newArrayList("v"), IndexType.ANN,
+                Maps.newHashMap(), "")));
+        localAnn.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V2);
+        OlapTable remoteAnn = createStorageSchemaRestoreTable();
+        remoteAnn.setIndexes(Lists.newArrayList(new Index(7003L, "idx_ann", Lists.newArrayList("v"), IndexType.ANN,
+                Maps.newHashMap(), "")));
+        remoteAnn.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V3);
+        Assertions.assertFalse(localAnn.hasSameStorageSchema(remoteAnn));
+
+        // Materialized indexes with different keys types must be rejected even when columns match.
+        remote = createStorageSchemaRestoreTable();
+        remote.getBaseIndexMeta().setKeysType(KeysType.DUP_KEYS);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+    }
+
+    private static OlapTable createStorageSchemaRestoreTable() {
+        Database db = UnitTestUtil.createDb(10L, 20L, 30L, 40L, 50L, 60L, 1L);
+        OlapTable table = (OlapTable) db.getTables().get(0);
+        List<Column> columns = table.getBaseSchema(true);
+        for (int i = 0; i < columns.size(); i++) {
+            columns.get(i).setUniqueId(i);
+        }
+        table.setIndexes(Lists.newArrayList(new Index(7001L, "idx_v", Lists.newArrayList("v"), IndexType.INVERTED,
+                Maps.newHashMap(Map.of("parser", "english")), "")));
+        return table;
     }
 }

@@ -257,11 +257,11 @@ bool RleDecoder<T>::ReadHeader() {
             literal_count_ = (indicator_value >> 1) * 8;
             DCHECK_GT(literal_count_, 0);
         } else {
+            if (UNLIKELY(!bit_reader_.GetAligned(BitUtil::Ceil(bit_width_, 8), &current_value_))) {
+                throw Exception(ErrorCode::CORRUPTION, "Truncated RLE repeated value");
+            }
             repeat_count_ = indicator_value >> 1;
             DCHECK_GT(repeat_count_, 0);
-            bool result1 = bit_reader_.GetAligned<T>(BitUtil::Ceil(bit_width_, 8),
-                                                     reinterpret_cast<T*>(&current_value_));
-            DCHECK(result1);
         }
     }
     return true;
@@ -372,13 +372,13 @@ size_t RleDecoder<T>::get_values(T* values, size_t num_values) {
             read_num += read_this_time;
         } else if (literal_count_ > 0) {
             read_this_time = std::min((size_t)literal_count_, read_this_time);
-            for (int i = 0; i < read_this_time; ++i) {
-                bool result = bit_reader_.GetValue(bit_width_, values);
-                DCHECK(result);
-                values++;
+            const size_t decoded = bit_reader_.GetValues(bit_width_, values, read_this_time);
+            values += decoded;
+            literal_count_ -= decoded;
+            read_num += decoded;
+            if (UNLIKELY(decoded != read_this_time)) {
+                return read_num;
             }
-            literal_count_ -= read_this_time;
-            read_num += read_this_time;
         } else {
             if (!ReadHeader()) {
                 return read_num;
@@ -412,8 +412,10 @@ size_t RleDecoder<T>::Skip(size_t to_skip) {
 
     size_t set_count = 0;
     while (to_skip > 0) {
-        bool result = ReadHeader();
-        DCHECK(result);
+        // Stop at EOF instead of spinning in Release builds when DCHECK is disabled.
+        if (!ReadHeader()) [[unlikely]] {
+            return set_count;
+        }
 
         if (repeat_count_ > 0) [[likely]] {
             size_t nskip = (repeat_count_ < to_skip) ? repeat_count_ : to_skip;
@@ -429,8 +431,14 @@ size_t RleDecoder<T>::Skip(size_t to_skip) {
             to_skip -= nskip;
             for (; nskip > 0; nskip--) {
                 T value = 0;
-                bool result1 = bit_reader_.GetValue(bit_width_, &value);
-                DCHECK(result1);
+                if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
+                    // Drain any trailing bits shorter than bit_width_ so later calls see EOF
+                    // instead of parsing leftover payload bytes as a new run header.
+                    literal_count_ = 0;
+                    (void)bit_reader_.Advance(static_cast<int64_t>(bit_reader_.max_bytes()) * 8 -
+                                              bit_reader_.position());
+                    return set_count;
+                }
                 if (value != 0) {
                     set_count++;
                 }

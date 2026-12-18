@@ -774,10 +774,55 @@ struct DateTimeOp {
 
     static ToType execute(const ValueType0& from, const ValueType1& delta,
                           FunctionContext* context) {
+        if constexpr (std::is_same_v<Transform, AddMinutesImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMinutesImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^62 + 5 minutes
+            // to seconds wraps to 300, so the later calendar range check cannot catch it.
+            constexpr Int64 minute_span = static_cast<Int64>(DATE_MAX_DAYNR) * 24 * 60;
+            if (delta <= -minute_span || delta >= minute_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
+        if constexpr (std::is_same_v<Transform, AddMillisecondsImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMillisecondsImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^61 + 1000 ms
+            // to microseconds wraps to one second, so the later calendar check cannot catch it.
+            constexpr Int64 millisecond_span = static_cast<Int64>(DATE_MAX_DAYNR) * 86400 * 1000;
+            if (delta <= -millisecond_span || delta >= millisecond_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
         // Date add/sub needs the session zone; diff and extract transforms take two arguments.
-        if constexpr (requires {
-                          Transform::execute(from, delta, context->state()->timezone_obj());
-                      }) {
+        if constexpr (std::is_same_v<Transform, AddYearsImpl<TYPE_TIMESTAMPTZ>> ||
+                      std::is_same_v<Transform, SubtractYearsImpl<TYPE_TIMESTAMPTZ>>) {
+            // Parsed UTC 0000-02-29 can become valid local February 28 in -08:00.
+            // Reject it before changing years can hide the invalid UTC source.
+            if (!from.is_valid_date()) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+            // Use the local date for calendar years. In +08:00, 2024-02-29 00:00
+            // is 2024-02-28 16:00 UTC. A year added in UTC gives March 1 locally.
+            // The DATETIME transform changes February 29 to February 28 when needed.
+            const auto& timezone = context->state()->timezone_obj();
+            DateV2Value<DateTimeV2ValueType> local;
+            const int preferred_offset = from.convert_utc_to_local(timezone, local);
+            using LocalTransform =
+                    std::conditional_t<std::is_same_v<Transform, AddYearsImpl<TYPE_TIMESTAMPTZ>>,
+                                       AddYearsImpl<TYPE_DATETIMEV2>,
+                                       SubtractYearsImpl<TYPE_DATETIMEV2>>;
+            const auto local_result = LocalTransform::execute(local, delta);
+            TimestampTzValue result;
+            // Keep the input offset when the target time occurs twice during a DST change.
+            // This also keeps years_add(ts, 0) equal to ts in the repeated hour.
+            result.convert_local_to_utc(timezone, local_result, preferred_offset);
+            // A valid local date can exceed the UTC range, for example year 0 in +08:00.
+            if (!result.is_valid_date()) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+            return result;
+        } else if constexpr (requires {
+                                 Transform::execute(from, delta, context->state()->timezone_obj());
+                             }) {
             return Transform::execute(from, delta, context->state()->timezone_obj());
         } else {
             return Transform::execute(from, delta);

@@ -41,6 +41,7 @@
 #include "core/value/jsonb_value.h"
 #include "core/value/vdatetime_value.h"
 #include "storage/types.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -290,9 +291,7 @@ TEST(StorageLayoutTest, AdmitsOnlyStringsWithinTheSoftLimit) {
     ASSERT_TRUE(document.from_json_string(R"({"key": "longer than the limit set below"})").ok());
     strings->insert_data(document.value(), document.size());
 
-    const auto saved_limit = config::string_type_length_soft_limit_bytes;
-    config::string_type_length_soft_limit_bytes = 8;
-    Defer restore {[&] { config::string_type_length_soft_limit_bytes = saved_limit; }};
+    test::set_config(config::string_type_length_soft_limit_bytes, 8);
 
     EXPECT_FALSE(
             admit_storage_rows(FieldType::OLAP_FIELD_TYPE_STRING, *strings, 0, 1, nullptr).ok());

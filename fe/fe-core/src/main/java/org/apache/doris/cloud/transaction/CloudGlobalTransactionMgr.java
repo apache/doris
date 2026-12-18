@@ -29,6 +29,9 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.stream.CloudOlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.catalog.CloudPartition;
@@ -42,6 +45,7 @@ import org.apache.doris.cloud.proto.Cloud.BeginSubTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.BeginSubTxnResponse;
 import org.apache.doris.cloud.proto.Cloud.BeginTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.BeginTxnResponse;
+import org.apache.doris.cloud.proto.Cloud.ChangelogStatsPB;
 import org.apache.doris.cloud.proto.Cloud.CheckTxnConflictRequest;
 import org.apache.doris.cloud.proto.Cloud.CheckTxnConflictResponse;
 import org.apache.doris.cloud.proto.Cloud.CleanTxnLabelRequest;
@@ -68,6 +72,9 @@ import org.apache.doris.cloud.proto.Cloud.RemoveDeleteBitmapUpdateLockRequest;
 import org.apache.doris.cloud.proto.Cloud.RemoveDeleteBitmapUpdateLockResponse;
 import org.apache.doris.cloud.proto.Cloud.SubTxnInfo;
 import org.apache.doris.cloud.proto.Cloud.TableStatsPB;
+import org.apache.doris.cloud.proto.Cloud.TableStreamIdentityPB;
+import org.apache.doris.cloud.proto.Cloud.TableStreamPartitionUpdatePB;
+import org.apache.doris.cloud.proto.Cloud.TableStreamUpdatePB;
 import org.apache.doris.cloud.proto.Cloud.TabletIndexPB;
 import org.apache.doris.cloud.proto.Cloud.TxnInfoPB;
 import org.apache.doris.cloud.proto.Cloud.TxnStatusPB;
@@ -557,6 +564,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         env.getAnalysisManager().updateUpdatedRows(updatedRows, dbId, reportedPartitions);
         // 2. update table and partition version
         Map<Long, List<Long>> tablePartitionMap = updateVersion(commitTxnResponse);
+        updateChangelogRowCounts(commitTxnResponse);
         // 3. notify partition first load
         env.getAnalysisManager().setNewPartitionLoaded(
                 tablePartitionMap.keySet().stream().collect(Collectors.toList()));
@@ -596,6 +604,41 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             // According to normal logic, no exceptions will be thrown,
             // but in order to avoid bugs affecting the original logic, all exceptions are caught
             LOG.warn("produceEvent failed, db {}, tables {} ", dbId, tableList, t);
+        }
+    }
+
+    void updateChangelogRowCounts(CommitTxnResponse response) {
+        // Lazy commit may return txn_info while its visibility task has not finished. Failed or
+        // incomplete responses must not make uncommitted changelog rows available to estimation.
+        if (response.getStatus().getCode() != MetaServiceCode.OK
+                || response.getTxnInfo().getStatus() != TxnStatusPB.TXN_STATUS_VISIBLE
+                || response.getIsLazyCommitIncomplete() || response.getChangelogStatsCount() == 0) {
+            return;
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(response.getTxnInfo().getDbId());
+        if (db == null) {
+            return;
+        }
+        for (ChangelogStatsPB stats : response.getChangelogStatsList()) {
+            Table table = db.getTableNullable(stats.getTableId());
+            if (!(table instanceof OlapTable)) {
+                continue;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            olapTable.writeLock();
+            try {
+                Partition partition = olapTable.getPartition(stats.getPartitionId());
+                MaterializedIndex index = partition == null ? null : partition.getIndex(stats.getIndexId());
+                // Reject the whole aggregate if its tablet list is empty or any listed tablet
+                // no longer belongs to the current changelog index.
+                if (index == null || !index.isChangelog() || stats.getTabletIdsCount() == 0
+                        || stats.getTabletIdsList().stream().anyMatch(id -> index.getTablet(id) == null)) {
+                    continue;
+                }
+                index.addChangelogRows(stats.getVersion(), stats.getUpdatedRowCount());
+            } finally {
+                olapTable.writeUnlock();
+            }
         }
     }
 
@@ -832,6 +875,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         long callbackId = 0L;
         StopWatch stopWatch = new StopWatch();
         stopWatch.start();
+        prepareStreamUpdates(builder);
         try {
             txnState = commitTxn(builder, tableList, transactionId, is2PC, tabletCommitInfos, tabletIds);
             txnOperated = true;
@@ -869,6 +913,26 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             if (commitCostTimeStatisticMap.containsKey(transactionId)) {
                 commitCostTimeStatisticMap.get(transactionId).setCommitToMsCostTimeMs(costTime);
             }
+        }
+    }
+
+    private static void prepareStreamUpdates(CommitTxnRequest.Builder builder) {
+        TableStreamManager manager = Env.getCurrentEnv().getTableStreamManager();
+        for (int i = 0; i < builder.getTableStreamUpdatesCount(); i++) {
+            TableStreamUpdatePB update = builder.getTableStreamUpdates(i);
+            Map<Long, Long> offsets = update.getPartitionUpdatesList().stream()
+                    .collect(Collectors.toMap(TableStreamPartitionUpdatePB::getPartitionId,
+                            TableStreamPartitionUpdatePB::getNextOffsetTso));
+            TableStreamIdentityPB identity = update.getIdentity();
+            OlapTableStreamUpdate next = manager.prepareStreamUpdate(
+                    identity.getStreamDbId(), identity.getStreamId(), offsets);
+            TableStreamUpdatePB.Builder serialized = update.toBuilder();
+            for (TableStreamPartitionUpdatePB.Builder partition : serialized.getPartitionUpdatesBuilderList()) {
+                PartitionStreamState state = next.getPartitionUpdates().get(partition.getPartitionId()).getNextState();
+                partition.setBaseRowCount(state.getBaseRowCount());
+                partition.setChangelogRowCount(state.getChangelogRowCount());
+            }
+            builder.setTableStreamUpdates(i, serialized);
         }
     }
 
@@ -2544,6 +2608,33 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public TransactionStatus getLabelState(long dbId, String label) throws AnalysisException {
+        GetTxnResponse getTxnResponse = getTxnByLabel(dbId, label);
+        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("getLabelState failed, dbId:{} label:{} getTxnResponse:{}", dbId, label, getTxnResponse);
+            throw new AnalysisException("getLabelState failed, errMsg:" + getTxnResponse.getStatus().getMsg());
+        }
+
+        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo()).getTransactionStatus();
+    }
+
+    // Reads the label's latest transaction. Only TXN_ID_NOT_FOUND means the label has no transaction; any other
+    // failure is an error, not an absence.
+    @Override
+    public Long getTransactionId(Long dbId, String label) throws AnalysisException {
+        GetTxnResponse getTxnResponse = getTxnByLabel(dbId, label);
+        if (getTxnResponse.getStatus().getCode() == MetaServiceCode.TXN_ID_NOT_FOUND) {
+            return null;
+        }
+        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("get transaction id by label failed, dbId:{} label:{} getTxnResponse:{}",
+                    dbId, label, getTxnResponse);
+            throw new AnalysisException("get transaction id by label " + label + " failed, errMsg:"
+                    + getTxnResponse.getStatus().getMsg());
+        }
+        return getTxnResponse.getTxnInfo().getTxnId();
+    }
+
+    private GetTxnResponse getTxnByLabel(long dbId, String label) throws AnalysisException {
         GetTxnRequest.Builder builder = GetTxnRequest.newBuilder()
                 .setRequestIp(FrontendOptions.getLocalHostAddressCached());
         builder.setDbId(dbId).setCloudUniqueId(Config.cloud_unique_id).setLabel(label);
@@ -2557,7 +2648,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 if (getTxnResponse.getStatus().getCode() != MetaServiceCode.KV_TXN_CONFLICT) {
                     break;
                 }
-                LOG.info("getLabelState KV_TXN_CONFLICT, dbId:{}, label:{}, retryTime:{}", dbId, label, retryTime);
+                LOG.info("getTxnByLabel KV_TXN_CONFLICT, dbId:{}, label:{}, retryTime:{}", dbId, label, retryTime);
                 backoff();
                 retryTime++;
                 continue;
@@ -2566,29 +2657,10 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             Preconditions.checkNotNull(getTxnResponse);
             Preconditions.checkNotNull(getTxnResponse.getStatus());
         } catch (Exception e) {
-            LOG.warn("getLabelState failed, dbId:{}, exception:", dbId, e);
-            throw new AnalysisException("getLabelState failed, errMsg:" + e.getMessage());
+            LOG.warn("getTxnByLabel failed, dbId:{}, label:{}, exception:", dbId, label, e);
+            throw new AnalysisException("get txn by label " + label + " failed, errMsg:" + e.getMessage());
         }
-
-        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.warn("getLabelState failed, dbId:{} label:{} retryTime:{} getTxnResponse:{}",
-                    dbId, label, retryTime, getTxnResponse);
-            throw new AnalysisException("getLabelState failed, errMsg:" + getTxnResponse.getStatus().getMsg());
-        }
-
-        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo()).getTransactionStatus();
-    }
-
-    @Override
-    public Long getTransactionId(Long dbId, String label)  {
-        try {
-            TransactionStatus labelState = getLabelState(dbId, label);
-            List<TransactionStatus> statusList = Lists.newArrayList(labelState);
-            return getTransactionIdByLabel(dbId, label, statusList);
-        } catch (UserException e) {
-            LOG.warn("Get transaction id by label " + label + " failed", e);
-            return null;
-        }
+        return getTxnResponse;
     }
 
     @Override
@@ -2658,14 +2730,18 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                     .getInstance().getTxnId(getTxnIdRequest);
             LOG.info("getTxnIdReponse: {}", getTxnIdResponse);
         } catch (RpcException e) {
-            LOG.info("getTransactionId exception: {}", e.getMessage());
-            throw new TransactionNotFoundException("transaction not found, label=" + label);
+            LOG.warn("getTransactionIdByLabel exception, label:{}", label, e);
+            throw new UserException("get transaction id by label " + label + " failed, errMsg:" + e.getMessage());
         }
 
-        if (getTxnIdResponse.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.info("getTransactionState exception: {}, {}", getTxnIdResponse.getStatus().getCode(),
-                    getTxnIdResponse.getStatus().getMsg());
+        if (getTxnIdResponse.getStatus().getCode() == MetaServiceCode.TXN_ID_NOT_FOUND) {
             throw new TransactionNotFoundException("transaction not found, label=" + label);
+        }
+        if (getTxnIdResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("getTransactionIdByLabel failed, label:{}, code:{}, msg:{}", label,
+                    getTxnIdResponse.getStatus().getCode(), getTxnIdResponse.getStatus().getMsg());
+            throw new UserException("get transaction id by label " + label + " failed, errMsg:"
+                    + getTxnIdResponse.getStatus().getMsg());
         }
         return getTxnIdResponse.getTxnId();
     }

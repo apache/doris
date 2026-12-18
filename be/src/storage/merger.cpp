@@ -141,6 +141,9 @@ Status Merger::vmerge_rowsets(BaseTabletSPtr tablet, ReaderType reader_type,
     reader_params.reader_type = reader_type;
     reader_params.read_changelog = tablet->is_changelog_tablet();
     reader_params.runtime_state = runtime_state;
+    if (runtime_state != nullptr) {
+        reader_params.io_ctx.query_id = &runtime_state->query_id();
+    }
     if (key_range.has_value()) {
         RETURN_IF_ERROR(set_key_range(&reader_params, cur_tablet_schema, *key_range));
     }
@@ -376,6 +379,9 @@ Status Merger::vertical_compact_one_group(
     reader_params.reader_type = reader_type;
     reader_params.read_changelog = tablet->is_changelog_tablet();
     reader_params.runtime_state = runtime_state;
+    if (runtime_state != nullptr) {
+        reader_params.io_ctx.query_id = &runtime_state->query_id();
+    }
     reader_params.enable_sparse_optimization = enable_sparse_optimization;
     if (key_range.has_value()) {
         RETURN_IF_ERROR(set_key_range(&reader_params, tablet_schema, *key_range));
@@ -583,7 +589,7 @@ int64_t estimate_batch_size(int group_index, BaseTabletSPtr tablet, int64_t way_
         return 4096 - 32;
     }
     int64_t block_mem_limit = config::compaction_memory_bytes_limit / way_cnt;
-    if (tablet->last_compaction_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+    if (tablet->last_compaction_status.status().is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
         block_mem_limit /= 4;
     }
 

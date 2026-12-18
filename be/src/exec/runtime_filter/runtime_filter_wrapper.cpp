@@ -20,17 +20,32 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/string_ref.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
+#include "exec/runtime_filter/runtime_int32_set.h"
 #include "exprs/create_predicate_function.h"
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "util/hash_util.hpp"
 
 namespace doris {
+namespace {
+
+std::shared_ptr<HybridSetBase> create_runtime_in_set(PrimitiveType type, bool null_aware) {
+    if (type == TYPE_INT) {
+        return std::make_shared<RuntimeInt32Set>(null_aware);
+    }
+    if (type == TYPE_BIGINT) {
+        return std::make_shared<RuntimeInt64Set>(null_aware);
+    }
+    return std::shared_ptr<HybridSetBase>(create_set(type, null_aware));
+}
+
+} // namespace
+
 RuntimeFilterWrapper::RuntimeFilterWrapper(const RuntimeFilterParams* params)
         : RuntimeFilterWrapper(params->column_return_type, params->filter_type, params->filter_id,
                                State::UNINITED, params->max_in_num) {
     switch (_filter_type) {
     case RuntimeFilterType::IN_FILTER: {
-        _hybrid_set.reset(create_set(_column_return_type, params->null_aware));
+        _hybrid_set = create_runtime_in_set(_column_return_type, params->null_aware);
         return;
     }
     // Only use in nested loop join not need set null aware
@@ -46,7 +61,7 @@ RuntimeFilterWrapper::RuntimeFilterWrapper(const RuntimeFilterParams* params)
         return;
     }
     case RuntimeFilterType::IN_OR_BLOOM_FILTER: {
-        _hybrid_set.reset(create_set(_column_return_type, params->null_aware));
+        _hybrid_set = create_runtime_in_set(_column_return_type, params->null_aware);
         _bloom_filter_func.reset(create_bloom_filter(_column_return_type, params->null_aware));
         _bloom_filter_func->init_params(params);
         return;
@@ -128,8 +143,7 @@ bool RuntimeFilterWrapper::build_bf_by_runtime_size() const {
 // Pre-existing size/complexity debt from the per-filter-type switch below, already over
 // threshold before this change; not addressed here to keep this diff focused.
 // NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
-Status RuntimeFilterWrapper::merge(const RuntimeFilterWrapper* other,
-                                   bool other_exclusively_owned) {
+Status RuntimeFilterWrapper::merge(const RuntimeFilterWrapper* other) {
     DORIS_CHECK(!_bucket_prune_hashes_started.load());
     if (_state == State::DISABLED) {
         return Status::OK();
@@ -193,14 +207,9 @@ Status RuntimeFilterWrapper::merge(const RuntimeFilterWrapper* other,
                     RETURN_IF_ERROR(_bloom_filter_func->init_with_fixed_length(0));
                     RETURN_IF_ERROR(_change_to_bloom_filter());
                 }
-            } else if (other_exclusively_owned) {
-                // `other` has no other reader, so its bf can be taken over directly instead of
-                // cloned before inserting the hybrid set data into it.
-                _bloom_filter_func = other->_bloom_filter_func;
-                RETURN_IF_ERROR(_change_to_bloom_filter());
             } else {
-                // case1&case2: use a copy of input bf and insert hybrid set data into it. `other`
-                // may still be used by its own consumers, so it must not be written.
+                // Use a private copy before adding this IN set; the input Bloom may still be
+                // read by its own consumers.
                 RETURN_IF_ERROR(other->_bloom_filter_func->clone(&_bloom_filter_func, true));
                 RETURN_IF_ERROR(_change_to_bloom_filter());
             }
@@ -228,7 +237,7 @@ Status RuntimeFilterWrapper::clone(std::shared_ptr<RuntimeFilterWrapper>* res) c
     cloned->_disable_always_true_logic = _disable_always_true_logic;
     cloned->_reason.update(_reason.status());
     if (_hybrid_set) {
-        cloned->_hybrid_set.reset(create_set(_column_return_type, _hybrid_set->null_aware()));
+        cloned->_hybrid_set = create_runtime_in_set(_column_return_type, _hybrid_set->null_aware());
         cloned->_hybrid_set->insert(_hybrid_set.get());
     }
     if (_minmax_func) {
@@ -237,7 +246,7 @@ Status RuntimeFilterWrapper::clone(std::shared_ptr<RuntimeFilterWrapper>* res) c
     if (_bloom_filter_func) {
         // An IN_OR_BLOOM filter which is still an IN filter never reads its bloom filter: a
         // later merge which changes the copy to a bloom filter either re-initializes the bloom
-        // filter or takes a copy of the input one first. So do not copy the unused bloom filter.
+        // filter or clones the input one first. So do not copy the unused bloom filter.
         RETURN_IF_ERROR(_bloom_filter_func->clone(
                 &cloned->_bloom_filter_func, get_real_type() == RuntimeFilterType::BLOOM_FILTER));
     }

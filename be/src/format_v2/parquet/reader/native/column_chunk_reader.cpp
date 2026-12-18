@@ -25,10 +25,18 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <type_traits>
+#include <typeinfo>
 #include <utility>
+#include <vector>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "core/column/column.h"
@@ -39,6 +47,9 @@
 #include "core/custom_allocator.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/parquet_timestamp.h"
+#include "exprs/raw_fixed_comparison.h"
+#include "exprs/runtime_filter_expr.h"
+#include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
 #include "format_v2/parquet/reader/native/decoder.h"
@@ -46,10 +57,13 @@
 #include "format_v2/parquet/reader/native/page_reader.h"
 #include "io/fs/buffered_reader.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "storage/cache/page_cache.h"
 #include "util/bit_util.h"
 #include "util/block_compression.h"
 #include "util/cpu_info.h"
+#include "util/defer_op.h"
+#include "util/simd/bits.h"
 #include "util/simd/parquet_kernels.h"
 #include "util/unaligned.h"
 
@@ -248,7 +262,10 @@ bool validate_offset_index(const tparquet::OffsetIndex& index, const ColumnChunk
     // to the owning metadata so page-to-row mapping cannot silently move by one physical page.
     const uint64_t chunk_begin = chunk_range.offset;
     const uint64_t chunk_end = chunk_begin + chunk_range.length;
-    uint64_t previous_end = chunk_begin;
+    // A gap can hide an omitted data page even when ColumnIndex has the same entry count.
+    // Decline incomplete maps before pruning: callers traverse unencrypted gaps sequentially
+    // and reject unusable authenticated maps. A dictionary prefix ends at data_page_offset.
+    auto previous_end = static_cast<uint64_t>(data_page_offset);
     int64_t previous_row = -1;
     for (const auto& location : index.page_locations) {
         if (location.first_row_index <= previous_row || location.first_row_index >= row_count ||
@@ -257,14 +274,14 @@ bool validate_offset_index(const tparquet::OffsetIndex& index, const ColumnChunk
         }
         const uint64_t begin = static_cast<uint64_t>(location.offset);
         const uint64_t size = static_cast<uint64_t>(location.compressed_page_size);
-        if (begin < chunk_begin || begin < previous_end || begin > chunk_end ||
+        if (begin < chunk_begin || begin != previous_end || begin > chunk_end ||
             size > chunk_end - begin) {
             return false;
         }
         previous_row = location.first_row_index;
         previous_end = begin + size;
     }
-    return true;
+    return previous_end == chunk_end;
 }
 
 namespace {
@@ -542,22 +559,8 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                        ColumnSelectVector& select_vector,
                                        int64_t* materialization_time) {
     auto& selection = state.selection;
-    selection.ranges.clear();
-    selection.total_values = select_vector.num_values();
-    selection.selected_values = 0;
-
-    size_t cursor = 0;
-    ColumnSelectVector::DataReadType read_type;
-    while (const size_t run_length = select_vector.get_next_run<true>(&read_type)) {
-        DORIS_CHECK(read_type == ColumnSelectVector::CONTENT ||
-                    read_type == ColumnSelectVector::FILTERED_CONTENT);
-        if (read_type == ColumnSelectVector::CONTENT) {
-            selection.ranges.push_back({.first = cursor, .count = run_length});
-            selection.selected_values += run_length;
-        }
-        cursor += run_length;
-    }
-    DORIS_CHECK_EQ(cursor, selection.total_values);
+    // Reuse the materialization buffer and the same range builder as dictionary reads.
+    select_vector.consume_filtered_non_null_selection(selection);
     if (selection.selected_values == 0) {
         return decoder.skip_values(selection.total_values);
     }
@@ -568,7 +571,7 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                 state);
 }
 
-template <typename Visitor>
+template <bool FIXED_WIDTH_ONLY = false, typename Visitor>
 bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
 #define VISIT_COLUMN(TYPE)                                   \
     if (auto* typed = check_and_get_column<TYPE>(&column)) { \
@@ -601,10 +604,12 @@ bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
     VISIT_COLUMN(ColumnDecimal128V2)
     VISIT_COLUMN(ColumnDecimal128V3)
     VISIT_COLUMN(ColumnDecimal256)
-    VISIT_COLUMN(ColumnString)
-    VISIT_COLUMN(ColumnString64)
-    VISIT_COLUMN(ColumnVarbinary)
-    VISIT_COLUMN(ColumnDictI32)
+    if constexpr (!FIXED_WIDTH_ONLY) {
+        VISIT_COLUMN(ColumnString)
+        VISIT_COLUMN(ColumnString64)
+        VISIT_COLUMN(ColumnVarbinary)
+        VISIT_COLUMN(ColumnDictI32)
+    }
 #undef VISIT_COLUMN
     return false;
 }
@@ -785,6 +790,71 @@ Status decode_prepared_nullable_values(IColumn& column, const DataTypeSerDe& ser
     return Status::OK();
 }
 
+template <typename ColumnType>
+void append_fixed_width_matches(ColumnType& column, ColumnNullable* nullable, const uint8_t* values,
+                                size_t num_values, const uint8_t* matches) {
+    using ValueType = typename ColumnType::value_type;
+    auto& output = column.get_data();
+    const size_t survivors =
+            num_values - simd::count_zero_num(reinterpret_cast<const int8_t*>(matches), num_values);
+    if (survivors == 0) {
+        return;
+    }
+    const size_t old_size = output.size();
+    const size_t output_end = old_size + survivors;
+    output.resize(output_end);
+    if (survivors == num_values) {
+        std::memcpy(output.data() + old_size, values, survivors * sizeof(ValueType));
+    } else {
+        size_t next = old_size;
+        // The counted survivors bound the output. Once the last survivor is written, skip
+        // the rejected tail so tentative stores cannot write past the sized column.
+        for (size_t row = 0; next < output_end; ++row) {
+            output[next] = unaligned_load<ValueType>(values + row * sizeof(ValueType));
+            next += matches[row] != 0;
+        }
+    }
+    if (nullable != nullptr) {
+        nullable->push_false_to_nullmap(survivors);
+    }
+}
+
+template <typename ColumnType>
+bool try_append_fixed_width_matches(IColumn& projected, const uint8_t* values, size_t num_values,
+                                    const uint8_t* matches) {
+    auto* nullable = check_and_get_column<ColumnNullable>(&projected);
+    auto* column = check_and_get_column<ColumnType>(
+            nullable == nullptr ? &projected : &nullable->get_nested_column());
+    if (column == nullptr) {
+        return false;
+    }
+    append_fixed_width_matches(*column, nullable, values, num_values, matches);
+    return true;
+}
+
+// Keep broad type dispatch out of the integer predicate loop.
+bool NO_INLINE append_other_fixed_width_matches(IColumn& projected, const uint8_t* values,
+                                                size_t num_values, size_t value_width,
+                                                const uint8_t* matches) {
+    auto* nullable = check_and_get_column<ColumnNullable>(&projected);
+    IColumn& nested = nullable == nullptr ? projected : nullable->get_nested_column();
+    bool appended = false;
+    visit_nullable_expandable_column<true>(nested, [&](auto& column) {
+        using ColumnType = std::remove_reference_t<decltype(column)>;
+        using ValueType = typename ColumnType::value_type;
+        // Tentative writes are cheap for word-sized values. Larger values use the contiguous
+        // run fallback, which copies only survivors.
+        if constexpr (std::is_trivially_copyable_v<ValueType> &&
+                      sizeof(ValueType) <= sizeof(uint64_t)) {
+            if (value_width == sizeof(ValueType)) {
+                append_fixed_width_matches(column, nullable, values, num_values, matches);
+                appended = true;
+            }
+        }
+    });
+    return appended;
+}
+
 class FixedWidthPredicateConsumer final : public ParquetFixedValueConsumer,
                                           public ParquetLogicalValueConsumer {
 public:
@@ -798,6 +868,17 @@ public:
               _projected_column(projected_column),
               _conversion_nulls(conversion_nulls) {
         DORIS_CHECK(_matches != nullptr);
+        // A selected page can deliver thousands of short spans. Bind each comparison once for
+        // this consumer so all those spans reuse its typed literal and validated column.
+        for (size_t i = 0; i < _conjuncts.size(); ++i) {
+            auto bound = bind_raw_fixed_comparison(*_conjuncts[i], _data_type, _column_id);
+            if (bound) {
+                if (_bound_comparisons.empty()) {
+                    _bound_comparisons.resize(_conjuncts.size());
+                }
+                _bound_comparisons[i] = std::move(bound);
+            }
+        }
     }
 
     Status consume(const uint8_t* values, size_t num_values, size_t value_width) override {
@@ -809,11 +890,13 @@ public:
         const size_t old_size = _matches->size();
         _matches->resize_fill(old_size + num_values, 1);
         if (_conversion_nulls != nullptr) {
-            const size_t old_null_size = _conversion_nulls->size();
-            _conversion_nulls->resize_fill(old_null_size + num_values, 0);
+            // Keep an absent conversion mask implicit. A subsequent span reporting NULLs still
+            // needs explicit zeroes for all preceding spans.
             if (conversion_nulls != nullptr) {
-                std::memcpy(_conversion_nulls->data() + old_null_size, conversion_nulls,
-                            num_values);
+                _conversion_nulls->resize_fill(old_size + num_values, 0);
+                std::memcpy(_conversion_nulls->data() + old_size, conversion_nulls, num_values);
+            } else if (!_conversion_nulls->empty()) {
+                _conversion_nulls->resize_fill(old_size + num_values, 0);
             }
         }
         if (conversion_nulls != nullptr) {
@@ -821,12 +904,29 @@ public:
                 _matches->data()[old_size + row] = conversion_nulls[row] == 0 ? 1 : 0;
             }
         }
-        for (const auto& conjunct : _conjuncts) {
-            RETURN_IF_ERROR(conjunct->execute_on_raw_fixed_values(values, num_values, value_width,
-                                                                  _data_type, _column_id,
-                                                                  _matches->data() + old_size));
+        for (size_t i = 0; i < _conjuncts.size(); ++i) {
+            auto* matches = _matches->data() + old_size;
+            if (!_bound_comparisons.empty() && _bound_comparisons[i]) {
+                RETURN_IF_ERROR(execute_raw_fixed_comparison(*_bound_comparisons[i], values,
+                                                             num_values, value_width, matches));
+            } else {
+                RETURN_IF_ERROR(_conjuncts[i]->execute_on_raw_fixed_values(
+                        values, num_values, value_width, _data_type, _column_id, matches));
+            }
         }
         if (_projected_column != nullptr) {
+            const uint8_t* matches = _matches->data() + old_size;
+            if (num_values != 0 &&
+                ((value_width == sizeof(int32_t) &&
+                  try_append_fixed_width_matches<ColumnInt32>(*_projected_column, values,
+                                                              num_values, matches)) ||
+                 (value_width == sizeof(int64_t) &&
+                  try_append_fixed_width_matches<ColumnInt64>(*_projected_column, values,
+                                                              num_values, matches)) ||
+                 append_other_fixed_width_matches(*_projected_column, values, num_values,
+                                                  value_width, matches))) {
+                return Status::OK();
+            }
             size_t row = 0;
             while (row < num_values) {
                 while (row < num_values && (*_matches)[old_size + row] == 0) {
@@ -853,6 +953,8 @@ private:
     IColumn::Filter* _matches;
     IColumn* _projected_column;
     IColumn::Filter* _conversion_nulls;
+    // The slots remain live while the match and conversion-null buffers grow.
+    DorisVector<std::optional<RawFixedComparisonOperands>> _bound_comparisons;
 };
 
 class BinaryPredicateConsumer final : public ParquetFixedValueConsumer,
@@ -934,6 +1036,26 @@ private:
 };
 
 } // namespace
+
+std::optional<RawFixedComparisonOperands> bind_raw_fixed_comparison(const VExpr& expr,
+                                                                    const DataTypePtr& data_type,
+                                                                    int column_id) {
+    const auto* comparison = &expr;
+    VExprSPtr impl;
+    if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr)) {
+        // Decoder spans contain no NULL payload; leave null-aware filters on their existing path.
+        if (filter->is_null_aware()) {
+            return std::nullopt;
+        }
+        impl = filter->get_impl();
+        comparison = impl.get();
+    }
+    // A subclass can override raw evaluation and must keep that behavior.
+    if (comparison == nullptr || typeid(*comparison) != typeid(VectorizedFnCall)) {
+        return std::nullopt;
+    }
+    return extract_raw_fixed_comparison(*comparison, data_type, column_id);
+}
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
 ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::ColumnChunkReader(
@@ -1078,11 +1200,11 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_dictionary_page(bool
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
 Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::ensure_first_data_page_parsed() {
-    if (_first_data_page_parsed) {
+    if (_first_data_page_parsed && _page_reader->has_active_offset_index()) {
         return Status::OK();
     }
-    // OffsetIndex row bounds are untrusted until page zero has been reconciled and its declared
-    // cardinality checked, so no indexed skip may observe them before this one-time parse.
+    // OffsetIndex bounds need an initial reconciliation. If the index is discarded, every later
+    // page needs its header parsed before callers use its sequential row bounds.
     return parse_page_header();
 }
 
@@ -1107,19 +1229,17 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::parse_page_header() {
     }
     int32_t page_num_values = _page_reader->is_header_v2() ? header->data_page_header_v2.num_values
                                                            : header->data_page_header.num_values;
-    if constexpr (IN_COLLECTION && OFFSET_INDEX) {
-        if (!_page_reader->is_header_v2() && _page_reader->has_active_offset_index()) {
-            // V1 nested pages do not declare their logical row count. An OffsetIndex span cannot
-            // be trusted until repetition levels are decoded, so keep the sequential cursor path.
-            _page_reader->discard_offset_index();
-            _offset_index = nullptr;
-        }
-    }
+    // A later V1 page can still use a valid OffsetIndex in a mixed-version chunk. Its first
+    // repetition level is checked when loaded, and its row count when the levels are exhausted.
     const bool active_offset_index = _page_reader->has_active_offset_index();
+    if (_skipped_unverified_indexed_page && !active_offset_index) {
+        // Lazy skips leave part of the physical prefix unknown. Once the index is discarded,
+        // neither its absolute row coordinate nor the parsed-value EOF count can be reused.
+        return Status::Corruption("Parquet OffsetIndex fallback after skipping an unverified page");
+    }
     if (page_num_values < 0 || page_num_values > _metadata.num_values ||
-        (!active_offset_index &&
-         static_cast<uint64_t>(page_num_values) >
-                 static_cast<uint64_t>(_metadata.num_values) - _chunk_parsed_values)) {
+        static_cast<uint64_t>(page_num_values) >
+                static_cast<uint64_t>(_metadata.num_values) - _chunk_parsed_values) {
         // Page counts are untrusted and feed both level decoders and scratch sizing. Bound each
         // page by the column metadata before converting to unsigned counters.
         return Status::Corruption("Parquet data page value count {} exceeds column total {}",
@@ -1153,10 +1273,9 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::parse_page_header() {
     _remaining_def_nums = page_num_values;
     _remaining_num_values = page_num_values;
 
-    // no offset will parse all header.
-    if (!active_offset_index) {
-        _chunk_parsed_values += _remaining_num_values;
-    }
+    // Count each parsed data header exactly once, including the indexed prefix. A safe fallback
+    // uses this physical value count for EOF; nested logical rows are not interchangeable with it.
+    _chunk_parsed_values += _remaining_num_values;
     _first_data_page_parsed = true;
     _state = HEADER_PARSED;
     return Status::OK();
@@ -1166,6 +1285,17 @@ template <bool IN_COLLECTION, bool OFFSET_INDEX>
 Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::next_page() {
     if constexpr (OFFSET_INDEX) {
         RETURN_IF_ERROR(ensure_first_data_page_parsed());
+        if (_page_reader->has_active_offset_index()) {
+            // Preserve header/payload-free indexed skips. An unread header or an unfinished V1
+            // row span prevents a later sequential fallback, but does not require eager I/O.
+            if (_state == INITIALIZED) {
+                _skipped_unverified_indexed_page = true;
+            } else if constexpr (IN_COLLECTION) {
+                if (!_page_reader->is_header_v2() && _remaining_rep_nums != 0) {
+                    _skipped_unverified_indexed_page = true;
+                }
+            }
+        }
     } else {
         // Load dictionary state before advancing can jump past the physical dictionary page.
         RETURN_IF_ERROR(_ensure_dictionary_page_loaded());
@@ -1182,7 +1312,18 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::next_page() {
         _decompress_release_pending = false;
         _decompress_release_threshold = std::numeric_limits<size_t>::max();
     }
+    const bool indexed = _page_reader->has_active_offset_index();
+    if (!indexed && (_page_reader->is_header_v2() || !IN_COLLECTION)) {
+        _current_row = _page_reader->end_row();
+    }
     RETURN_IF_ERROR(_page_reader->next_page());
+    if (indexed) {
+        _current_row = _page_reader->start_row();
+    } else if constexpr (IN_COLLECTION) {
+        // V1 row counts come from repetition levels, so PageReader cannot advance this coordinate
+        // from its header. Synchronize before a following V2 header derives its sequential bounds.
+        _page_reader->set_sequential_row_start(_current_row);
+    }
     _state = INITIALIZED;
     return Status::OK();
 }
@@ -1305,23 +1446,21 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
         if (_block_compress_codec != nullptr) {
             Slice compressed_data;
             RETURN_IF_ERROR(_page_reader->get_page_data(compressed_data));
-            std::vector<uint8_t> level_bytes;
+            Slice level_bytes;
             if (header->__isset.data_page_header_v2) {
                 const tparquet::DataPageHeaderV2& header_v2 = header->data_page_header_v2;
                 // uncompressed_size = rl + dl + uncompressed_data_size
                 // compressed_size = rl + dl + compressed_data_size
                 uncompressed_size -= header_v2.repetition_levels_byte_length +
                                      header_v2.definition_levels_byte_length;
-                // copy level bytes (rl + dl) so that we can cache header + levels + uncompressed payload
+                // Keep a view of the levels until the optional cache copy.
                 size_t rl = header_v2.repetition_levels_byte_length;
                 size_t dl = header_v2.definition_levels_byte_length;
                 size_t level_sz = rl + dl;
-                if (prepare_cache_payload && level_sz > 0) {
-                    level_bytes.resize(level_sz);
-                    memcpy(level_bytes.data(), compressed_data.data, level_sz);
-                }
+                const char* level_start = compressed_data.data;
                 // now remove levels from compressed_data for decompression
                 RETURN_IF_ERROR(_get_uncompressed_levels(header_v2, compressed_data));
+                level_bytes = Slice(level_start, level_sz);
             }
             bool is_v2_compressed = header->__isset.data_page_header_v2 &&
                                     (header->data_page_header_v2.is_compressed ||
@@ -1329,49 +1468,45 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
             bool page_has_compression = header->__isset.data_page_header || is_v2_compressed;
 
             if (page_has_compression) {
-                // Decompress payload for immediate decoding
-                RETURN_IF_ERROR(validate_compressed_page_size(
-                        _metadata.codec, compressed_data, static_cast<size_t>(uncompressed_size)));
-                _reserve_decompress_buf(uncompressed_size);
-                _page_data = Slice(_decompress_buf.get(), uncompressed_size);
-                _page_uses_decompress_buf = true;
-                _active_decompress_bytes = static_cast<size_t>(uncompressed_size);
-                SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
-                _chunk_statistics.decompress_cnt++;
-                RETURN_IF_ERROR(_block_compress_codec->decompress(compressed_data, &_page_data));
-                if (UNLIKELY(_page_data.size != static_cast<size_t>(uncompressed_size))) {
-                    return Status::Corruption("Parquet page decompressed to {} bytes, expected {}",
-                                              _page_data.size, uncompressed_size);
-                }
-
-                // Decide whether to cache decompressed payload or compressed payload based on threshold
-                bool cache_payload_decompressed = should_cache_decompressed(
+                const auto payload_size = static_cast<size_t>(uncompressed_size);
+                RETURN_IF_ERROR(validate_compressed_page_size(_metadata.codec, compressed_data,
+                                                              payload_size));
+                const bool cache_payload_decompressed = should_cache_decompressed(
                         header, _metadata, _page_read_ctx.data_page_v2_always_compressed);
+                // Cache insertion may return a handle for a page that was never admitted.
+                // Keep the decoder's live buffer under the query limiter in either case.
+                _reserve_decompress_buf(payload_size);
+                Slice payload(_decompress_buf.get(), payload_size);
+                _page_uses_decompress_buf = true;
+                _active_decompress_bytes = payload_size;
+                {
+                    SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
+                    ++_chunk_statistics.decompress_cnt;
+                    RETURN_IF_ERROR(_block_compress_codec->decompress(compressed_data, &payload));
+                }
+                if (UNLIKELY(payload.size != payload_size)) {
+                    return Status::Corruption("Parquet page decompressed to {} bytes, expected {}",
+                                              payload.size, payload_size);
+                }
+                _page_data = payload;
 
                 if (prepare_cache_payload) {
                     if (cache_payload_decompressed) {
-                        _insert_page_into_cache(level_bytes, _page_data);
-                        _chunk_statistics.page_cache_decompressed_write_counter += 1;
-                    } else {
-                        if (config::enable_parquet_cache_compressed_pages) {
-                            // cache the compressed payload as-is (header | levels | compressed_payload)
-                            _insert_page_into_cache(
-                                    level_bytes, Slice(compressed_data.data, compressed_data.size));
-                            _chunk_statistics.page_cache_compressed_write_counter += 1;
-                        }
+                        _try_cache_page(level_bytes, _page_data, true);
+                    } else if (config::enable_parquet_cache_compressed_pages) {
+                        _try_cache_page(level_bytes, compressed_data, false);
                     }
                 }
             } else {
                 // no compression on this page, use the data directly
                 _page_data = Slice(compressed_data.data, compressed_data.size);
                 if (prepare_cache_payload) {
-                    _insert_page_into_cache(level_bytes, _page_data);
-                    _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                    _try_cache_page(level_bytes, _page_data, true);
                 }
             }
         } else {
             // For uncompressed page, we may still need to extract v2 levels
-            std::vector<uint8_t> level_bytes;
+            Slice level_bytes;
             Slice uncompressed_data;
             RETURN_IF_ERROR(_page_reader->get_page_data(uncompressed_data));
             if (header->__isset.data_page_header_v2) {
@@ -1379,18 +1514,15 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
                 size_t rl = header_v2.repetition_levels_byte_length;
                 size_t dl = header_v2.definition_levels_byte_length;
                 size_t level_sz = rl + dl;
-                if (prepare_cache_payload && level_sz > 0) {
-                    level_bytes.resize(level_sz);
-                    memcpy(level_bytes.data(), uncompressed_data.data, level_sz);
-                }
+                const char* level_start = uncompressed_data.data;
                 RETURN_IF_ERROR(_get_uncompressed_levels(header_v2, uncompressed_data));
+                level_bytes = Slice(level_start, level_sz);
             }
             // copy page data out
             _page_data = Slice(uncompressed_data.data, uncompressed_data.size);
             // Optionally cache uncompressed data for uncompressed pages
             if (prepare_cache_payload) {
-                _insert_page_into_cache(level_bytes, _page_data);
-                _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                _try_cache_page(level_bytes, _page_data, true);
             }
         }
     }
@@ -1405,6 +1537,18 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
             RETURN_IF_ERROR(_rep_level_decoder.init(
                     &_page_data, header->data_page_header.repetition_level_encoding, _max_rep_level,
                     _remaining_rep_nums));
+        }
+    }
+    if constexpr (IN_COLLECTION && OFFSET_INDEX) {
+        if (_max_rep_level > 0 && _remaining_rep_nums > 0 &&
+            _page_reader->has_active_offset_index()) {
+            // Indexed pages must start at a row boundary, including V1 pages after indexed skips.
+            // Reject continuations before a partial selection can expose values from the wrong row.
+            if (_rep_level_decoder.get_next() != 0) {
+                return Status::Corruption(
+                        "Indexed Parquet nested page must start at a row boundary");
+            }
+            _rep_level_decoder.rewind_one();
         }
     }
     if (_max_def_level > 0) {
@@ -1581,24 +1725,21 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
             if (_page_read_ctx.enable_parquet_file_page_cache &&
                 !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr &&
                 !_page_reader->header_bytes().empty()) {
-                std::vector<uint8_t> empty_levels; // Dictionary pages don't have levels
                 if (cache_payload_decompressed) {
                     // Cache the decompressed dictionary page
                     // If dict_num == 0, `dict_slice` will be empty
-                    _insert_page_into_cache(empty_levels, dict_slice);
-                    _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                    _try_cache_page({}, dict_slice, true);
                 } else {
                     if (config::enable_parquet_cache_compressed_pages) {
                         DCHECK(!compressed_data.empty());
                         // Cache the compressed dictionary page
-                        _insert_page_into_cache(empty_levels,
-                                                Slice(compressed_data.data, compressed_data.size));
-                        _chunk_statistics.page_cache_compressed_write_counter += 1;
+                        _try_cache_page({}, Slice(compressed_data.data, compressed_data.size),
+                                        false);
                     }
                 }
             }
             // `get_page_data` not called, we should skip the page data
-            // Because `_insert_page_into_cache` will use _page_reader, we should exec `skip_page_data` after `_insert_page_into_cache`
+            // The optional cache copy needs the current page header before it is skipped.
             if (dict_num == 0) {
                 _page_reader->skip_page_data();
             }
@@ -1617,10 +1758,8 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
             if (_page_read_ctx.enable_parquet_file_page_cache &&
                 !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr &&
                 !_page_reader->header_bytes().empty()) {
-                std::vector<uint8_t> empty_levels;
                 Slice payload(dict_data.get(), uncompressed_size);
-                _insert_page_into_cache(empty_levels, payload);
-                _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                _try_cache_page({}, payload, true);
             }
         }
     }
@@ -1650,29 +1789,65 @@ void ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_reserve_decompress_buf(siz
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
-void ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_insert_page_into_cache(
-        const std::vector<uint8_t>& level_bytes, const Slice& payload) {
-    StoragePageCache::CacheKey key =
-            _page_reader->make_page_cache_key(_page_reader->header_start_offset());
-    const std::vector<uint8_t>& header_bytes = _page_reader->header_bytes();
-    size_t total = header_bytes.size() + level_bytes.size() + payload.size;
-    auto page = std::make_unique<DataPage>(total, true, segment_v2::DATA_PAGE);
-    size_t pos = 0;
-    memcpy(page->data() + pos, header_bytes.data(), header_bytes.size());
-    pos += header_bytes.size();
-    if (!level_bytes.empty()) {
-        memcpy(page->data() + pos, level_bytes.data(), level_bytes.size());
-        pos += level_bytes.size();
+void ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_try_cache_page(const Slice& level_bytes,
+                                                                     const Slice& payload,
+                                                                     bool decompressed) {
+    const auto& header = _page_reader->header_bytes();
+    if (header.empty()) {
+        return;
     }
-    if (payload.size > 0) {
-        memcpy(page->data() + pos, payload.data, payload.size);
-        pos += payload.size;
+    const std::array parts {Slice(header.data(), header.size()), level_bytes, payload};
+    size_t bytes = 0;
+    for (const auto& part : parts) {
+        if (part.size > std::numeric_limits<size_t>::max() - bytes) {
+            return;
+        }
+        bytes += part.size;
     }
-    page->reset_size(total);
+
+    std::optional<StoragePageCache::CacheKey> key;
+    std::unique_ptr<DataPage> page;
+    try {
+        key.emplace(_page_reader->make_page_cache_key(_page_reader->header_start_offset()));
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool wait_gc = memory.wait_gc();
+        // The reader can decode from its existing buffer. The optional cache allocation must
+        // leave the query's GC wait available for the next required allocation.
+        memory.disable_wait_gc();
+        ++enable_thread_catch_bad_alloc;
+        Defer restore_alloc_check([&] {
+            --enable_thread_catch_bad_alloc;
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            }
+        });
+        page = std::make_unique<DataPage>(bytes, true, segment_v2::DATA_PAGE);
+    } catch (const Exception& e) {
+        if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
+            throw;
+        }
+        return;
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+
+    auto* output = page->data();
+    for (const auto& part : parts) {
+        if (!part.empty()) {
+            std::memcpy(output, part.data, part.size);
+            output += part.size;
+        }
+    }
+
     PageCacheHandle handle;
-    StoragePageCache::instance()->insert(key, page.get(), &handle, segment_v2::DATA_PAGE);
+    StoragePageCache::instance()->insert(*key, page.get(), &handle, segment_v2::DATA_PAGE);
     page.release();
-    _chunk_statistics.page_cache_write_counter += 1;
+    ++_chunk_statistics.page_cache_write_counter;
+    if (decompressed) {
+        ++_chunk_statistics.page_cache_decompressed_write_counter;
+    } else {
+        ++_chunk_statistics.page_cache_compressed_write_counter;
+    }
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
@@ -1759,6 +1934,68 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::materialize_values(
     }
     RETURN_IF_ERROR(status);
     _remaining_num_values -= select_vector.num_values();
+    return Status::OK();
+}
+
+template <bool IN_COLLECTION, bool OFFSET_INDEX>
+Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::materialize_flat_numeric(
+        IColumn& values, const DataTypeSerDe& serde, ParquetDecodeContext& context,
+        ParquetMaterializationState& state, const uint8_t* nulls, size_t num_values,
+        size_t num_nulls) {
+    SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+    if (num_values > _remaining_num_values || (_empty_value_section && num_values != num_nulls)) {
+        return Status::Corruption("Invalid Parquet page value count for flat numeric column");
+    }
+    RETURN_IF_ERROR(translate_value_encoding(_current_encoding, &context.encoding));
+    SCOPED_RAW_TIMER(&_chunk_statistics.materialization_time);
+    if (num_nulls == num_values) {
+        values.insert_many_defaults(num_values);
+    } else {
+        const size_t old_size = values.size();
+        const size_t physical = num_values - num_nulls;
+        // Identity numeric conversions cannot introduce NULLs. The decoder still performs
+        // the encoding-specific bounds checks, including validation of dictionary indices.
+        RETURN_IF_ERROR(
+                serde.read_column_from_parquet(values, *_page_decoder, context, physical, state));
+        if (num_nulls != 0) {
+            auto expand = [&](auto& typed) {
+                auto& data = typed.get_data();
+                data.resize(old_size + num_values);
+                // The compact prefix before the first NULL is already at its final offsets.
+                // A single NULL run needs only one overlapping move of the remaining values.
+                const auto* first = static_cast<const uint8_t*>(memchr(nulls, 1, num_values));
+                const size_t prefix = first - nulls;
+                auto* tail = data.data() + old_size + prefix;
+                const size_t remaining = physical - prefix;
+                if (num_nulls == 1 || memchr(first, 0, num_nulls) == nullptr) {
+                    if (remaining != 0) {
+                        memmove(tail + num_nulls, tail, remaining * sizeof(*tail));
+                    }
+                    memset(tail, 0, num_nulls * sizeof(*tail));
+                    return;
+                }
+                simd::expand_nullable_values(reinterpret_cast<uint8_t*>(tail), remaining, first,
+                                             num_values - prefix, sizeof(*tail));
+            };
+            switch (context.physical_type) {
+            case ParquetPhysicalType::INT32:
+                expand(assert_cast<ColumnInt32&>(values));
+                break;
+            case ParquetPhysicalType::INT64:
+                expand(assert_cast<ColumnInt64&>(values));
+                break;
+            case ParquetPhysicalType::FLOAT:
+                expand(assert_cast<ColumnFloat32&>(values));
+                break;
+            case ParquetPhysicalType::DOUBLE:
+                expand(assert_cast<ColumnFloat64&>(values));
+                break;
+            default:
+                return Status::InternalError("Unexpected Parquet flat numeric output type");
+            }
+        }
+    }
+    _remaining_num_values -= num_values;
     return Status::OK();
 }
 
@@ -1918,6 +2155,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
     selected_nulls->clear();
     selected_nulls->reserve(select_vector.num_values() - select_vector.num_filtered());
     size_t physical_cursor = 0;
+    const bool has_nulls = select_vector.num_nulls() != 0;
     auto build_selection = [&]<bool HAS_FILTER>() {
         ColumnSelectVector::DataReadType read_type;
         while (const size_t run_length = select_vector.get_next_run<HAS_FILTER>(&read_type)) {
@@ -1931,7 +2169,9 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
                     selection.ranges.push_back({.first = physical_cursor, .count = run_length});
                 }
                 selection.selected_values += run_length;
-                selected_nulls->resize_fill(selected_nulls->size() + run_length, 0);
+                if (has_nulls) {
+                    selected_nulls->resize_fill(selected_nulls->size() + run_length, 0);
+                }
                 physical_cursor += run_length;
                 break;
             case ColumnSelectVector::NULL_DATA:
@@ -1945,12 +2185,19 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
             }
         }
     };
-    if (select_vector.has_filter()) {
-        build_selection.template operator()<true>();
+    if (select_vector.has_filter() && !has_nulls) {
+        selection = select_vector.consume_filtered_non_null_selection();
     } else {
-        build_selection.template operator()<false>();
+        if (select_vector.has_filter()) {
+            build_selection.template operator()<true>();
+        } else {
+            build_selection.template operator()<false>();
+        }
+        selection.total_values = physical_cursor;
     }
-    selection.total_values = physical_cursor;
+    if (!has_nulls) {
+        selected_nulls->resize_fill(selection.selected_values, 0);
+    }
     DORIS_CHECK_EQ(selection.total_values, select_vector.num_values() - select_vector.num_nulls());
     DORIS_CHECK_EQ(selected_nulls->size(),
                    select_vector.num_values() - select_vector.num_filtered());
@@ -2035,24 +2282,31 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
     const bool raw_null_match = std::ranges::all_of(raw_conjuncts, [](const auto& conjunct) {
         return conjunct->raw_predicate_result_for_null();
     });
-    row_filter->reserve(selected_nulls->size());
-    size_t physical_row = 0;
-    for (size_t logical_row = 0; logical_row < selected_nulls->size(); ++logical_row) {
-        uint8_t& is_null = (*selected_nulls)[logical_row];
-        if (is_null != 0) {
-            row_filter->push_back(raw_null_match ? 1 : 0);
-        } else {
-            if (!physical_conversion_nulls->empty() &&
-                (*physical_conversion_nulls)[physical_row] != 0) {
-                is_null = 1;
-                row_filter->push_back(raw_null_match ? 1 : 0);
-                ++physical_row;
-                continue;
-            }
-            row_filter->push_back((*physical_matches)[physical_row++]);
+    if (physical_conversion_nulls->empty() && selected_nulls->size() == physical_matches->size()) {
+        // Logical and physical coordinates match when no selected row is NULL.
+        if (!physical_matches->empty()) {
+            row_filter->insert(physical_matches->begin(), physical_matches->end());
         }
+    } else {
+        row_filter->reserve(selected_nulls->size());
+        size_t physical_row = 0;
+        for (size_t logical_row = 0; logical_row < selected_nulls->size(); ++logical_row) {
+            uint8_t& is_null = (*selected_nulls)[logical_row];
+            if (is_null != 0) {
+                row_filter->push_back(raw_null_match ? 1 : 0);
+            } else {
+                if (!physical_conversion_nulls->empty() &&
+                    (*physical_conversion_nulls)[physical_row] != 0) {
+                    is_null = 1;
+                    row_filter->push_back(raw_null_match ? 1 : 0);
+                    ++physical_row;
+                    continue;
+                }
+                row_filter->push_back((*physical_matches)[physical_row++]);
+            }
+        }
+        DORIS_CHECK_EQ(physical_row, physical_matches->size());
     }
-    DORIS_CHECK_EQ(physical_row, physical_matches->size());
     for (const auto& conjunct : null_map_conjuncts) {
         RETURN_IF_ERROR(conjunct->execute_on_null_map(
                 selected_nulls->data(), selected_nulls->size(), _field_schema->data_type, column_id,
@@ -2066,12 +2320,38 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
 
 namespace {
 
+#ifdef __AVX2__
+// Caller has validated all IDs. Normalize filter bytes before extracting the bit mask.
+size_t project_sparse_int32(std::span<const uint32_t> ids, const uint8_t* filter,
+                            const int32_t* values, uint8_t* matches, int32_t* output) {
+    for (size_t i = 0; i < ids.size(); ++i) {
+        matches[i] = filter[ids[i]] != 0;
+    }
+    size_t kept = 0;
+    size_t i = 0;
+    for (; i + 32 <= ids.size(); i += 32) {
+        uint32_t mask = simd::bytes32_mask_to_bits32_mask(matches + i);
+        while (mask != 0) {
+            output[kept++] = values[ids[i + std::countr_zero(mask)]];
+            mask &= mask - 1;
+        }
+    }
+    for (; i < ids.size(); ++i) {
+        if (matches[i]) {
+            output[kept++] = values[ids[i]];
+        }
+    }
+    return kept;
+}
+#endif
+
 template <typename ColumnType>
-bool try_filter_and_project_dictionary_values(
-        const IColumn* typed_dictionary, IColumn* projected_values,
-        const std::vector<uint32_t>& selected_dictionary_indices,
-        const NullMap& nullable_selection_nulls, const IColumn::Filter& dictionary_filter,
-        IColumn::Filter* row_filter, size_t* survivor_count) {
+bool try_filter_and_project_dictionary_values(const IColumn* typed_dictionary,
+                                              IColumn* projected_values,
+                                              std::span<const uint32_t> selected_dictionary_indices,
+                                              const NullMap& nullable_selection_nulls,
+                                              const IColumn::Filter& dictionary_filter,
+                                              IColumn::Filter* row_filter, size_t* survivor_count) {
     if (typed_dictionary == nullptr || projected_values == nullptr) {
         return false;
     }
@@ -2083,6 +2363,52 @@ bool try_filter_and_project_dictionary_values(
 
     const auto& dictionary_data = dictionary->get_data();
     auto& projected_data = projected->get_data();
+    if (nullable_selection_nulls.empty()) {
+        const size_t count = selected_dictionary_indices.size();
+        if (count == 0) {
+            *survivor_count = 0;
+            return true;
+        }
+        const size_t start = projected_data.size();
+        const size_t filter_start = row_filter->size();
+        projected_data.resize(start + count);
+        row_filter->resize(filter_start + count);
+        auto* output = projected_data.data() + start;
+        auto* matches = row_filter->data() + filter_start;
+#ifdef __AVX2__
+        if constexpr (std::is_same_v<ColumnType, ColumnInt32>) {
+            // Small dictionaries and dense batches benefit from the fused loop below.
+            if (dictionary_data.size() >= 65536 && count >= 1024) {
+                constexpr size_t sample = 128;
+                size_t hits = 0;
+                for (size_t i = 0; i < sample; ++i) {
+                    hits += dictionary_filter[selected_dictionary_indices[i]] != 0;
+                }
+                if (hits <= sample / 4) {
+                    const auto kept = project_sparse_int32(selected_dictionary_indices,
+                                                           dictionary_filter.data(),
+                                                           dictionary_data.data(), matches, output);
+                    projected_data.resize(start + kept);
+                    *survivor_count = kept;
+                    return true;
+                }
+            }
+        }
+#endif
+        size_t survivors = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t id = selected_dictionary_indices[i];
+            const bool keep = dictionary_filter[id] != 0;
+            // A tentative write for a filtered ID is overwritten by a survivor or trimmed.
+            output[survivors] = dictionary_data[id];
+            matches[i] = keep;
+            survivors += keep;
+        }
+        projected_data.resize(start + survivors);
+        *survivor_count = survivors;
+        return true;
+    }
+
     projected_data.reserve(projected_data.size() + selected_dictionary_indices.size());
     row_filter->reserve(row_filter->size() + nullable_selection_nulls.size());
     size_t physical_row = 0;
@@ -2108,7 +2434,7 @@ bool try_filter_and_project_dictionary_values(
 
 bool try_filter_and_project_fixed_width_dictionary(
         const IColumn* typed_dictionary, IColumn* projected_values,
-        const std::vector<uint32_t>& selected_dictionary_indices,
+        std::span<const uint32_t> selected_dictionary_indices,
         const NullMap& nullable_selection_nulls, const IColumn::Filter& dictionary_filter,
         IColumn::Filter* row_filter, size_t* survivor_count) {
 #define TRY_FIXED_WIDTH_DICTIONARY_COLUMN(ColumnType)                                       \
@@ -2175,63 +2501,96 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                                   dictionary_filter.size(), _page_decoder->dictionary_size());
     }
 
-    ParquetSelection selection;
+    auto& dictionary_decoder = static_cast<BaseDictDecoder&>(*_page_decoder);
     _nullable_selection_nulls.clear();
-    _nullable_selection_nulls.reserve(select_vector.num_values() - select_vector.num_filtered());
-    size_t physical_cursor = 0;
-    auto build_selection = [&]<bool HAS_FILTER>() {
-        ColumnSelectVector::DataReadType read_type;
-        while (const size_t run_length = select_vector.get_next_run<HAS_FILTER>(&read_type)) {
-            switch (read_type) {
-            case ColumnSelectVector::CONTENT:
-                if (!selection.ranges.empty() &&
-                    selection.ranges.back().first + selection.ranges.back().count ==
-                            physical_cursor) {
-                    selection.ranges.back().count += run_length;
-                } else {
-                    selection.ranges.push_back({.first = physical_cursor, .count = run_length});
-                }
-                selection.selected_values += run_length;
-                _nullable_selection_nulls.resize_fill(_nullable_selection_nulls.size() + run_length,
-                                                      0);
-                physical_cursor += run_length;
-                break;
-            case ColumnSelectVector::NULL_DATA:
-                _nullable_selection_nulls.resize_fill(_nullable_selection_nulls.size() + run_length,
-                                                      1);
-                break;
-            case ColumnSelectVector::FILTERED_CONTENT:
-                physical_cursor += run_length;
-                break;
-            case ColumnSelectVector::FILTERED_NULL:
-                break;
-            }
-        }
-    };
-    if (select_vector.has_filter()) {
-        build_selection.template operator()<true>();
-    } else {
-        build_selection.template operator()<false>();
-    }
-    selection.total_values = physical_cursor;
-    DORIS_CHECK_EQ(selection.total_values, select_vector.num_values() - select_vector.num_nulls());
-    DORIS_CHECK_EQ(_nullable_selection_nulls.size(),
-                   select_vector.num_values() - select_vector.num_filtered());
-    if (UNLIKELY(_empty_value_section && selection.total_values != 0)) {
+    _selected_dictionary_indices.clear();
+    const size_t num_values = select_vector.num_values();
+    const size_t num_nulls = select_vector.num_nulls();
+    const size_t num_selected = num_values - select_vector.num_filtered();
+    if (UNLIKELY(_empty_value_section && num_values != num_nulls)) {
         return Status::Corruption(
                 "Parquet definition levels require {} values from an empty value section",
-                selection.total_values);
+                num_values - num_nulls);
     }
-
-    _selected_dictionary_indices.clear();
-    if (selection.selected_values == 0) {
-        RETURN_IF_ERROR(_page_decoder->skip_values(selection.total_values));
+    if (num_nulls == 0) {
+        if (num_selected == 0) {
+            RETURN_IF_ERROR(_page_decoder->skip_values(num_values));
+        } else if (num_selected <= num_values / 16) {
+            // A short survivor run should not require a full-page ID allocation. The range
+            // decoder still validates the IDs in the skipped gaps.
+            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+            const auto selection = select_vector.consume_filtered_non_null_selection();
+            _selected_dictionary_indices.resize(num_selected);
+            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
+            RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(
+                    selection, _selected_dictionary_indices, row_offset));
+        } else {
+            // Decode and validate every ID before compacting dense or fragmented selections.
+            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+            _selected_dictionary_indices.resize(num_values);
+            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
+            RETURN_IF_ERROR(dictionary_decoder.decode_dictionary_indices_into(
+                    _selected_dictionary_indices, row_offset));
+            if (select_vector.has_filter()) {
+                _selected_dictionary_indices.resize(
+                        select_vector.compact_non_null_indices(_selected_dictionary_indices));
+            }
+        }
+        DORIS_CHECK_EQ(_selected_dictionary_indices.size(), num_selected);
     } else {
-        SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
-        RETURN_IF_ERROR(_page_decoder->decode_selected_dictionary_indices(
-                selection, &_selected_dictionary_indices));
+        ParquetSelection selection;
+        _nullable_selection_nulls.reserve(select_vector.num_values() -
+                                          select_vector.num_filtered());
+        size_t physical_cursor = 0;
+        auto build_selection = [&]<bool HAS_FILTER>() {
+            ColumnSelectVector::DataReadType read_type;
+            while (const size_t run_length = select_vector.get_next_run<HAS_FILTER>(&read_type)) {
+                switch (read_type) {
+                case ColumnSelectVector::CONTENT:
+                    if (!selection.ranges.empty() &&
+                        selection.ranges.back().first + selection.ranges.back().count ==
+                                physical_cursor) {
+                        selection.ranges.back().count += run_length;
+                    } else {
+                        selection.ranges.push_back({.first = physical_cursor, .count = run_length});
+                    }
+                    selection.selected_values += run_length;
+                    _nullable_selection_nulls.resize_fill(
+                            _nullable_selection_nulls.size() + run_length, 0);
+                    physical_cursor += run_length;
+                    break;
+                case ColumnSelectVector::NULL_DATA:
+                    _nullable_selection_nulls.resize_fill(
+                            _nullable_selection_nulls.size() + run_length, 1);
+                    break;
+                case ColumnSelectVector::FILTERED_CONTENT:
+                    physical_cursor += run_length;
+                    break;
+                case ColumnSelectVector::FILTERED_NULL:
+                    break;
+                }
+            }
+        };
+        if (select_vector.has_filter()) {
+            build_selection.template operator()<true>();
+        } else {
+            build_selection.template operator()<false>();
+        }
+        selection.total_values = physical_cursor;
+        DORIS_CHECK_EQ(selection.total_values,
+                       select_vector.num_values() - select_vector.num_nulls());
+        DORIS_CHECK_EQ(_nullable_selection_nulls.size(),
+                       select_vector.num_values() - select_vector.num_filtered());
+        if (selection.selected_values == 0) {
+            RETURN_IF_ERROR(_page_decoder->skip_values(selection.total_values));
+        } else {
+            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+            _selected_dictionary_indices.resize(selection.selected_values);
+            RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(
+                    selection, _selected_dictionary_indices));
+        }
+        DORIS_CHECK_EQ(_selected_dictionary_indices.size(), selection.selected_values);
     }
-    DORIS_CHECK_EQ(_selected_dictionary_indices.size(), selection.selected_values);
 
     const bool direct_fixed_width_projection = try_filter_and_project_fixed_width_dictionary(
             typed_dictionary, projected_values, _selected_dictionary_indices,
@@ -2239,9 +2598,23 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
     auto* matched =
             matched_dictionary_ids == nullptr ? nullptr : &matched_dictionary_ids->get_data();
     if (!direct_fixed_width_projection && matched != nullptr) {
-        matched->reserve(matched->size() + selection.selected_values);
+        matched->reserve(matched->size() + _selected_dictionary_indices.size());
     }
-    if (!direct_fixed_width_projection) {
+    if (!direct_fixed_width_projection && _nullable_selection_nulls.empty()) {
+        const size_t filter_start = row_filter->size();
+        row_filter->resize(filter_start + num_selected);
+        size_t survivors = 0;
+        for (size_t i = 0; i < num_selected; ++i) {
+            const uint32_t id = _selected_dictionary_indices[i];
+            const bool keep = dictionary_filter[id] != 0;
+            (*row_filter)[filter_start + i] = keep;
+            if (keep && matched != nullptr) {
+                matched->push_back(cast_set<int32_t>(id));
+            }
+            survivors += keep;
+        }
+        *survivor_count = survivors;
+    } else if (!direct_fixed_width_projection) {
         row_filter->reserve(row_filter->size() + _nullable_selection_nulls.size());
         size_t physical_row = 0;
         size_t survivors = 0;
@@ -2274,29 +2647,29 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::seek_to_nested_row(size_t
     if constexpr (IN_COLLECTION && OFFSET_INDEX) {
         RETURN_IF_ERROR(ensure_first_data_page_parsed());
     }
-    if constexpr (OFFSET_INDEX) {
-        if (_page_reader->has_active_offset_index()) {
-            while (true) {
+    while (true) {
+        if constexpr (OFFSET_INDEX) {
+            if (_page_reader->has_active_offset_index()) {
                 if (_page_reader->start_row() <= left_row && left_row < _page_reader->end_row()) {
-                    break;
+                    RETURN_IF_ERROR(parse_page_header());
+                    if (_page_reader->has_active_offset_index()) {
+                        RETURN_IF_ERROR(load_page_data());
+                        RETURN_IF_ERROR(_skip_nested_rows_in_page(left_row - _current_row));
+                        _current_row = left_row;
+                        return Status::OK();
+                    }
+                    // Parsing can discard the index and change this page's bounds. Re-enter the
+                    // sequential decision below instead of seeking within the stale indexed span.
                 } else if (has_next_page()) {
                     RETURN_IF_ERROR(next_page());
-                    _current_row = _page_reader->start_row();
+                    continue;
                 } else [[unlikely]] {
                     return Status::InternalError("no match seek row {}, current row {}", left_row,
                                                  _current_row);
                 }
             }
-
-            RETURN_IF_ERROR(parse_page_header());
-            RETURN_IF_ERROR(load_page_data());
-            RETURN_IF_ERROR(_skip_nested_rows_in_page(left_row - _current_row));
-            _current_row = left_row;
-            return Status::OK();
         }
-    }
 
-    while (true) {
         RETURN_IF_ERROR(parse_page_header());
         if (_page_reader->is_header_v2() || !IN_COLLECTION) {
             if (_page_reader->start_row() <= left_row && left_row < _page_reader->end_row()) {
@@ -2408,7 +2781,16 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_nested_rows(
         }
         if (rep_level == 0) {               // rep_level 0 indicates start of new row
             if (*result_rows == max_rows) { // this page contain max_rows, page no end.
-                _current_row += max_rows;
+                // A V1 index can claim one row for a two-row page. This lookahead proves another
+                // row exists, so reject before a partial return lets an indexed seek skip it.
+                const auto next_row = _current_row + max_rows;
+                if ((_page_reader->is_header_v2() || _page_reader->has_active_offset_index()) &&
+                    next_row >= _page_reader->end_row()) {
+                    return Status::Corruption(
+                            "Parquet nested data page has another row at {}, expected end row {}",
+                            next_row, _page_reader->end_row());
+                }
+                _current_row = next_row;
                 _rep_level_rewind_one();
                 return Status::OK();
             }

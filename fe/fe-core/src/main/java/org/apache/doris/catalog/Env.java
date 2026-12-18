@@ -50,6 +50,7 @@ import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.TableStreamManager;
+import org.apache.doris.changelog.ChangelogMonitor;
 import org.apache.doris.changelog.ChangelogTtlDiscovery;
 import org.apache.doris.clone.ColocateTableCheckerAndBalancer;
 import org.apache.doris.clone.DynamicPartitionScheduler;
@@ -272,6 +273,7 @@ import org.apache.doris.resource.workloadgroup.WorkloadGroupMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyPublisher;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
@@ -295,7 +297,6 @@ import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.CompactionTask;
 import org.apache.doris.task.MasterTaskExecutor;
 import org.apache.doris.task.PriorityMasterTaskExecutor;
-import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TFrontendInfo;
 import org.apache.doris.thrift.TGetMetaDBMeta;
 import org.apache.doris.thrift.TGetMetaIndexMeta;
@@ -336,6 +337,7 @@ import org.apache.thrift.TException;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
@@ -572,6 +574,7 @@ public class Env {
     private ConstraintManager constraintManager;
 
     private BinlogGcer binlogGcer;
+    private final ChangelogMonitor changelogMonitor = new ChangelogMonitor(this);
     private final ChangelogTtlDiscovery changelogTtlDiscovery = new ChangelogTtlDiscovery();
 
     private QueryCancelWorker queryCancelWorker;
@@ -895,6 +898,9 @@ public class Env {
         this.eventProcessor = new EventProcessor(mtmvService);
         this.insertOverwriteManager = new InsertOverwriteManager();
         this.dnsCache = new DNSCache();
+        // A host that moved to a new IP must not keep RPC channels to the old one.
+        this.dnsCache.addAddressChangeListener(
+                (hostname, oldIp, newIp) -> BackendServiceProxy.removeChannels(hostname, oldIp));
         this.sqlCacheManager = new NereidsSqlCacheManager();
         this.sortedPartitionsCacheManager = new NereidsSortedPartitionsCacheManager();
         this.mtmvCacheManager = new MTMVCacheManager();
@@ -1859,6 +1865,8 @@ public class Env {
                             "true");
                 }
             }
+            // Like the upgrades above, rewrite the persisted global values that query_audit_always_on does not allow.
+            VariableMgr.applyQueryAuditPolicyToGlobalValues();
 
             getPolicyMgr().createDefaultStoragePolicy();
 
@@ -2090,6 +2098,7 @@ public class Env {
         if (Config.isCloudMode()) {
             changelogTtlDiscovery.start();
         }
+        changelogMonitor.start();
         columnIdFlusher.start();
         insertOverwriteManager.start();
         dictionaryManager.start();
@@ -2137,6 +2146,10 @@ public class Env {
         workloadRuntimeStatusMgr.start();
         admissionControl.start();
         splitSourceManager.start();
+
+        // loads the pinned hbo statistics this FE persisted in the internal database (a no-op when
+        // the feature is off); it runs in the background so that no user query pays for the load
+        hboPlanStatisticsManager.startPinnedStatisticsLoader();
     }
 
     private boolean transferToNonMaster(FrontendNodeType newType) {
@@ -2815,6 +2828,7 @@ public class Env {
             curFile.delete();
             throw new IOException();
         }
+        MetaHelper.syncDirectory(new File(this.imageDir));
         return curFile.getAbsolutePath();
     }
 
@@ -3925,7 +3939,8 @@ public class Env {
         try {
             boolean isIvm = mtmv.isIvm();
             StringBuilder sb = new StringBuilder("CREATE MATERIALIZED VIEW ");
-            sb.append(mtmv.getName());
+            // quote the name so that the DDL re-executes for names such as `select` or `mv-1`
+            sb.append(SqlUtils.getIdentSql(mtmv.getName()));
             addColNameAndComment(mtmv, sb, isIvm);
             sb.append("\n");
             sb.append(mtmv.getRefreshInfo());
@@ -4140,7 +4155,7 @@ public class Env {
         }
 
         // compression type
-        if (olapTable.getCompressionType() != TCompressionType.valueOf(Config.default_compression_type)) {
+        if (olapTable.getCompressionType() != PropertyAnalyzer.getDefaultCompressionType()) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_COMPRESSION).append("\" = \"");
             sb.append(olapTable.getCompressionType()).append("\"");
         }
@@ -4474,7 +4489,7 @@ public class Env {
                 sb.append("  ").append(
                         column.toSql(((OlapTable) table).getKeysType() == KeysType.UNIQUE_KEYS, true, true));
             } else {
-                sb.append("  ").append(column.toSql());
+                sb.append("  ").append(column.toSql(false, false, false, SqlModeHelper.hasNoBackSlashEscapes()));
             }
         }
         if (table instanceof OlapTable) {
@@ -4830,7 +4845,7 @@ public class Env {
                 sb.append("  ").append(
                         column.toSql(((OlapTable) table).getKeysType() == KeysType.UNIQUE_KEYS, true));
             } else {
-                sb.append("  ").append(column.toSql());
+                sb.append("  ").append(column.toSql(false, false, false, SqlModeHelper.hasNoBackSlashEscapes()));
             }
         }
         if (table instanceof OlapTable) {
@@ -5286,6 +5301,9 @@ public class Env {
             // modify fe in frontends
             LOG.info("replay modify frontend with new host: {}, exist frontend: {}", fe.getHost(), existFe);
             existFe.setHost(fe.getHost());
+            if (!Strings.isNullOrEmpty(fe.getCloudUniqueId())) {
+                existFe.setCloudUniqueId(fe.getCloudUniqueId());
+            }
         } finally {
             unlock();
         }
@@ -5660,6 +5678,10 @@ public class Env {
 
     public boolean isElectable() {
         return this.isElectable;
+    }
+
+    public ChangelogMonitor getChangelogMonitor() {
+        return changelogMonitor;
     }
 
     public boolean isMaster() {
@@ -6993,6 +7015,11 @@ public class Env {
         ConfigBase.setMutableConfig(key, value);
         if ("ldap_default_roles".equals(key)) {
             getAuth().getLdapManager().refresh(true, null);
+        }
+        Field field = ConfigBase.getField(key);
+        if (field != null && "enable_changelog_monitor".equals(field.getName())
+                && "false".equalsIgnoreCase(value.trim())) {
+            changelogMonitor.reset();
         }
         if (configtoThreads.get(key) != null) {
             try {

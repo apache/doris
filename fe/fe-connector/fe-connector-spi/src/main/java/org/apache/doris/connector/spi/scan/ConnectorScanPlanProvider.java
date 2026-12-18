@@ -21,6 +21,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TTableFormatFileDesc;
@@ -42,6 +43,22 @@ import java.util.Set;
  * which are then converted to Thrift structures and dispatched to BE.</p>
  */
 public interface ConnectorScanPlanProvider {
+
+    /**
+     * Admit a vector search against this handle's pinned schema and snapshot. Empty keeps ordinary SQL
+     * evaluation; an explicit search TVF reports an unsupported-search error. Other connectors opt out.
+     * The returned request owns any source-specific options and the synthesized distance column name.
+     */
+    default Optional<ConnectorVectorSearch> prepareVectorSearch(ConnectorSession session,
+            ConnectorTableHandle handle, ConnectorVectorSearch search, Set<String> backendCapabilities) {
+        return Optional.empty();
+    }
+
+    /** Attach the search and its analyzed prefilter without coupling the engine to source-specific Thrift. */
+    default void populateVectorSearchParams(TFileScanRangeParams params, ConnectorVectorSearch search,
+            List<TExpr> prefilter) {
+        params.setExternalSearchRequest(search.getRequest());
+    }
 
     /**
      * Whether this connector is PREDICATE-DRIVEN and therefore opts out of the FE prune-to-zero
@@ -185,6 +202,19 @@ public interface ConnectorScanPlanProvider {
      */
     default Set<String> getMustReadColumns(ConnectorSession session, ConnectorTableHandle handle) {
         return Collections.emptySet();
+    }
+
+    /**
+     * The columns BE materializes from each range instead of reading them, when the provider can name them
+     * without building its scan-node properties. The engine asks while it initializes the scan node, before
+     * it has attached the filter, so a provider whose properties depend on the filter (and cost something to
+     * build) avoids building them for nothing. Must agree with the
+     * {@link ScanNodePropertyKeys#PATH_PARTITION_KEYS} it returns later.
+     *
+     * @return the columns, or empty (the default) to have the engine read them from the properties
+     */
+    default Optional<List<String>> getPathPartitionKeys(ConnectorSession session, ConnectorTableHandle handle) {
+        return Optional.empty();
     }
 
     /**
@@ -513,7 +543,7 @@ public interface ConnectorScanPlanProvider {
 
     /**
      * Populates scan-level Thrift params that apply to all scan ranges.
-     * Called once after all ranges are distributed.
+     * Called once before split planning or background producers can publish any ranges.
      *
      * <p>Connectors that need to set fields on TFileScanRangeParams
      * (e.g., Paimon predicate, ES docvalue context) override this method.</p>

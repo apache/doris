@@ -639,6 +639,9 @@ struct RegexpReplaceImpl {
         const auto* pattern_col = check_and_get_column<ColumnString>(argument_columns[1].get());
         const auto* replace_col = check_and_get_column<ColumnString>(argument_columns[2].get());
 
+        // Pattern and replacement are constant within this block. Skip NULL rows before
+        // validating, and do not retain validation state across blocks of a lazy join.
+        bool validate_rewrite = true;
         for (size_t i = 0; i < input_rows_count; ++i) {
             if constexpr (CheckNull) {
                 if (null_map[i]) {
@@ -647,7 +650,9 @@ struct RegexpReplaceImpl {
                 }
             }
             _execute_inner_loop<true>(context, str_col, pattern_col, replace_col, source_const,
-                                      options_value, result_data, result_offset, i);
+                                      options_value, result_data, result_offset, i,
+                                      validate_rewrite);
+            validate_rewrite = false;
         }
     }
 
@@ -657,7 +662,8 @@ struct RegexpReplaceImpl {
                                     const ColumnString* replace_col, bool source_const,
                                     const StringRef& options_value,
                                     ColumnString::Chars& result_data,
-                                    ColumnString::Offsets& result_offset, const size_t index_now) {
+                                    ColumnString::Offsets& result_offset, const size_t index_now,
+                                    bool validate_rewrite = true) {
         auto* re = reinterpret_cast<re2::RE2*>(
                 context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
         std::unique_ptr<re2::RE2> scoped_re; // destroys re if state->re is nullptr
@@ -675,6 +681,17 @@ struct RegexpReplaceImpl {
 
         re2::StringPiece replace_str = re2::StringPiece(
                 replace_col->get_data_at(index_check_const(index_now, Const)).to_string_view());
+
+        if (validate_rewrite && !re->options().ignore_replace_escape()) {
+            std::string error;
+            // For invalid rewrites such as X\xY, GlobalReplace can consume a partial
+            // replacement while Replace keeps the original string. Reject both before
+            // modifying the source, unless the explicit permissive option is enabled.
+            if (!re->CheckRewriteString(replace_str, &error)) {
+                throw Exception(
+                        Status::InvalidArgument("Invalid regexp replacement string: {}", error));
+            }
+        }
 
         std::string result_str(
                 str_col->get_data_at(index_check_const(index_now, source_const)).to_string());

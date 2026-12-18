@@ -317,11 +317,11 @@ Status DataTypeNullableSerDe::write_column_to_pb(const IColumn& column, PValues&
     const auto& null_col = nullable_col.get_null_map_column();
     if (nullable_col.has_null(start, end)) {
         result.set_has_null(true);
-        auto* null_map = result.mutable_null_map();
-        null_map->Reserve(row_count);
-        const auto& data = null_col.get_data();
-        null_map->Add(data.begin() + start, data.begin() + end);
     }
+    auto* null_map = result.mutable_null_map();
+    null_map->Reserve(null_map->size() + row_count);
+    const auto& data = null_col.get_data();
+    null_map->Add(data.begin() + start, data.begin() + end);
     return nested_serde->write_column_to_pb(nullable_col.get_nested_column(), result, start, end);
 }
 
@@ -431,9 +431,15 @@ Status DataTypeNullableSerDe::read_column_from_arrow(IColumn& column,
     }
     auto& col = reinterpret_cast<ColumnNullable&>(column);
     NullMap& map_data = col.get_null_map_data();
-    for (auto i = start; i < end; ++i) {
-        auto is_null = arrow_array->IsNull(i);
-        map_data.emplace_back(is_null);
+    const auto old_size = map_data.size();
+    map_data.resize(old_size + (end - start));
+    auto* null_flags = map_data.data() + old_size;
+    if (arrow_array->null_count() == 0) {
+        memset(null_flags, 0, end - start);
+    } else {
+        for (auto i = start; i < end; ++i) {
+            null_flags[i - start] = arrow_array->IsNull(i);
+        }
     }
     return nested_serde->read_column_from_arrow(col.get_nested_column(), arrow_array, start, end,
                                                 ctz);

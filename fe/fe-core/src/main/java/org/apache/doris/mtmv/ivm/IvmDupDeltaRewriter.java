@@ -159,20 +159,20 @@ class IvmDupDeltaRewriter extends PlanVisitor<Optional<Plan>, Void> {
         // rows through the mark; the shared gate rejects both, so this rewriter accepts exactly what the
         // detail normalize accepts.
         IvmNormalizeCommonChecker.checkJoin(join, IvmNormalizeCommonChecker.DETAIL_JOIN_TYPES);
+        // Prefer reading the larger side via postSnapshot (plain OlapScan) instead of preSnapshot
+        // (stream@snapshot reconstruction).
+        int firstChildIndex = rewriteState.preferPostSnapshotOnRight(join.left(), join.right()) ? 1 : 0;
         List<Plan> contributions = new ArrayList<>(join.children().size());
-        Optional<Plan> leftDelta = join.left().accept(this, context);
-        if (leftDelta.isPresent()) {
-            // The left delta joins the right as it was before the window, so it matches the rows both
-            // sides already agreed on.
-            contributions.add(rewriteInnerJoinContribution(join, true, leftDelta.get(),
-                    helper.preSnapshot(join.right(), rewriteState)));
-        }
-        Optional<Plan> rightDelta = join.right().accept(this, context);
-        if (rightDelta.isPresent()) {
-            // The right delta joins the left as it is after the window, which is the side carrying the
-            // rows the left appended in the same window.
-            contributions.add(rewriteInnerJoinContribution(join, false, rightDelta.get(),
-                    helper.postSnapshot(join.left(), rewriteState)));
+        for (int deltaChildIndex : new int[] {firstChildIndex, 1 - firstChildIndex}) {
+            Optional<Plan> childDelta = join.child(deltaChildIndex).accept(this, context);
+            if (childDelta.isPresent()) {
+                Plan snapshotSide = join.child(1 - deltaChildIndex);
+                Pair<Plan, Map<Slot, Slot>> snapshot = deltaChildIndex == firstChildIndex
+                        ? helper.preSnapshot(snapshotSide, rewriteState)
+                        : helper.postSnapshot(snapshotSide, rewriteState);
+                contributions.add(rewriteInnerJoinContribution(
+                        join, deltaChildIndex == 0, childDelta.get(), snapshot));
+            }
         }
         return helper.combineDeltaPlans(contributions, join.getOutput());
     }
@@ -206,10 +206,10 @@ class IvmDupDeltaRewriter extends PlanVisitor<Optional<Plan>, Void> {
         slotMapping.putAll(helper.mapBusinessOutputs(join.left().getOutput(), leftPlan.getOutput()));
         slotMapping.putAll(helper.mapBusinessOutputs(join.right().getOutput(), rightPlan.getOutput()));
         helper.mapJoinConjunctInputs(join, leftPlan, rightPlan, slotMapping);
-        LogicalJoin<Plan, Plan> rewrittenJoin = new LogicalJoin<>(join.getJoinType(),
+        LogicalJoin<?, ?> rewrittenJoin = helper.withDeltaOnRight(new LogicalJoin<>(join.getJoinType(),
                 ExpressionUtils.replace(join.getHashJoinConjuncts(), slotMapping),
                 ExpressionUtils.replace(join.getOtherJoinConjuncts(), slotMapping), join.getDistributeHint(),
-                leftPlan, rightPlan, JoinReorderContext.EMPTY);
+                leftPlan, rightPlan, JoinReorderContext.EMPTY), deltaOnLeft, rewriteState);
         ImmutableList.Builder<NamedExpression> projects =
                 ImmutableList.builderWithExpectedSize(join.getOutput().size());
         for (Slot output : join.getOutput()) {

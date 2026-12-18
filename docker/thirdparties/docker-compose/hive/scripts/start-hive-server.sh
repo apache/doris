@@ -24,4 +24,6 @@ fi
 . /mnt/scripts/hive-common-lib.sh
 
 prepare_hive_aux_lib
+# The NameNode HTTP health check can pass before HDFS accepts writes.
+timeout 90s hdfs dfsadmin -safemode wait
 exec /opt/hive/bin/hive --service hiveserver2

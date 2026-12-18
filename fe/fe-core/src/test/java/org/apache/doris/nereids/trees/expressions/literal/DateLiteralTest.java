@@ -364,6 +364,8 @@ class DateLiteralTest {
         Assertions.assertEquals("'0000-03-02'", twoDays.toSql());
         Expression prev = new DateV2Literal(0, 3, 1).plusDays(-1);
         Assertions.assertEquals("'0000-02-28'", prev.toSql());
+        Expression prevTwoDays = new DateV2Literal(0, 3, 1).plusDays(-2);
+        Assertions.assertEquals("'0000-02-27'", prevTwoDays.toSql());
         Expression leapYear = new DateV2Literal(4, 2, 28).plusDays(1);
         Assertions.assertEquals("'0004-02-29'", leapYear.toSql());
     }

@@ -64,7 +64,20 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "testutil/desc_tbl_builder.h"
+#include "testutil/test_config.h"
 #include "util/timezone_utils.h"
+
+TEST(TEST_VEXPR, NodeTypesForLocallyConstructedExpressions) {
+    using namespace doris;
+    auto type = std::make_shared<DataTypeInt32>();
+    VSlotRef slot(1, 0, 1, type, "id");
+    EXPECT_EQ(slot.node_type(), TExprNodeType::SLOT_REF);
+    EXPECT_EQ(slot.op(), TExprOpcode::INVALID_OPCODE);
+
+    VLiteral literal(type, Field::create_field<TYPE_INT>(42));
+    EXPECT_EQ(literal.node_type(), TExprNodeType::LITERAL);
+    EXPECT_EQ(literal.op(), TExprOpcode::INVALID_OPCODE);
+}
 
 TEST(TEST_VEXPR, DecimalV2TypeIsCanonicalAtConstruction) {
     using namespace doris;
@@ -670,7 +683,7 @@ TEST(TEST_VEXPR, LITERALTEST) {
                 create_texpr_node_from((*result_column)[0], TYPE_DATEV2, 0, 0), true);
         EXPECT_EQ("2021-04-07", node->value());
     }
-    config::allow_zero_date = true;
+    test::set_config(config::allow_zero_date, true);
     {
         DateV2Value<DateV2ValueType> data_time_value;
         const char* date = "00000000";
@@ -868,7 +881,6 @@ TEST(TEST_VEXPR, LITERALTEST) {
             EXPECT_EQ("1.23456789", node->value());
         }
     }
-    config::allow_zero_date = false;
 }
 
 namespace doris {
