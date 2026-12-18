@@ -2554,10 +2554,8 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
     // This allows schema change to proceed normally while still permitting hole filling for versions
     // beyond the alter_version threshold.
     const bool is_schema_change_tablet = tablet->tablet_state() == TABLET_NOTREADY;
-    // Snapshot alter_version once at entry: concurrent schema-change cleanup or compaction commit
-    // can reset _alter_version to -1 without holding the tablet header lock. Re-reading it inside
-    // the loop after passing the entry guard would fill remaining historical versions with empty
-    // hole rowsets.
+    // Keep the entry cutoff as a floor: schema-change cleanup can reset it to -1
+    // without holding the header lock while we are collecting holes.
     const int64_t alter_version = tablet->alter_version();
     if (is_schema_change_tablet && alter_version <= 1) {
         LOG(INFO) << "Skip version hole filling for new schema change tablet "
@@ -2618,6 +2616,16 @@ Status CloudMetaMgr::fill_version_holes(CloudTablet* tablet, int64_t max_version
         }
     }
 
+    // Compaction can publish a higher registered cutoff while either gap loop runs.
+    // Recheck once before installation, including holes staged before the update.
+    if (is_schema_change_tablet && !hole_rowsets.empty()) {
+        const int64_t latest_alter_version = tablet->alter_version();
+        if (latest_alter_version > alter_version) {
+            std::erase_if(hole_rowsets, [latest_alter_version](const auto& rs) {
+                return rs->end_version() <= latest_alter_version;
+            });
+        }
+    }
     if (!hole_rowsets.empty()) {
         size_t hole_count = hole_rowsets.size();
         tablet->add_rowsets(std::move(hole_rowsets), false, wlock, false);

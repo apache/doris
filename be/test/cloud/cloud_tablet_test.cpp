@@ -1932,20 +1932,84 @@ public:
         return rowset;
     }
 
-    void setup_schema_change_gap_tablet(int64_t alter_version) {
+    void setup_schema_change_gap_tablet(int64_t alter_version, int64_t first = 4097,
+                                        int64_t second = 4099) {
         ASSERT_TRUE(_tablet->set_tablet_state(TABLET_NOTREADY).ok());
         _tablet->set_cumulative_layer_point(2);
         _tablet->set_alter_version(alter_version);
 
         auto rs_placeholder = create_rowset(Version(0, 1));
-        auto rs_4097 = create_rowset(Version(4097, 4097));
-        auto rs_4099 = create_rowset(Version(4099, 4099));
+        auto first_rs = create_rowset(Version(first, first));
+        auto second_rs = create_rowset(Version(second, second));
         ASSERT_NE(rs_placeholder, nullptr);
-        ASSERT_NE(rs_4097, nullptr);
-        ASSERT_NE(rs_4099, nullptr);
+        ASSERT_NE(first_rs, nullptr);
+        ASSERT_NE(second_rs, nullptr);
 
         std::unique_lock wlock(_tablet->get_header_lock());
-        _tablet->add_rowsets({rs_placeholder, rs_4097, rs_4099}, false, wlock, false);
+        _tablet->add_rowsets({rs_placeholder, first_rs, second_rs}, false, wlock, false);
+    }
+
+    void fill_with_cutoff_update(int64_t max_version, int64_t trigger_version, int64_t new_cutoff) {
+        auto* sp = SyncPoint::get_instance();
+        const bool was_enabled = sp->get_enable();
+        CountDownLatch trigger_update(1);
+        CountDownLatch update_done(1);
+        bool update_timed_out = false;
+        std::atomic<bool> cancel_update {false};
+        std::atomic<int> inject_count {0};
+
+        auto update_future = std::async(std::launch::async, [&] {
+            trigger_update.wait();
+            if (!cancel_update.load(std::memory_order_acquire)) {
+                _tablet->set_alter_version(new_cutoff);
+                inject_count.fetch_add(1, std::memory_order_release);
+            }
+            update_done.count_down();
+        });
+
+        Defer cleanup([&] {
+            if (!was_enabled) {
+                sp->disable_processing();
+            }
+            cancel_update.store(true, std::memory_order_release);
+            trigger_update.count_down();
+            update_done.count_down();
+            if (update_future.valid()) {
+                update_future.wait();
+            }
+        });
+
+        SyncPoint::CallbackGuard guard;
+        sp->set_call_back(
+                "CloudMetaMgr::fill_version_holes.before_check_alter_version",
+                [&](auto&& args) {
+                    auto* cb_tablet = try_any_cast<CloudTablet*>(args[0]);
+                    auto ver = try_any_cast<int64_t>(args[1]);
+                    if (cb_tablet != _tablet.get() || ver != trigger_version) {
+                        return;
+                    }
+                    trigger_update.count_down();
+                    // Return on timeout so the caller can release the header lock.
+                    update_timed_out = !update_done.wait_for(std::chrono::seconds(5));
+                },
+                &guard);
+        sp->enable_processing();
+
+        cloud::CloudMetaMgr meta_mgr;
+        {
+            std::unique_lock wlock(_tablet->get_header_lock());
+            auto status = meta_mgr.fill_version_holes(_tablet.get(), max_version, wlock);
+            ASSERT_TRUE(status.ok()) << status.to_string();
+            _tablet->reset_approximate_stats(3, 0, 0, 0);
+        }
+
+        cancel_update.store(true, std::memory_order_release);
+        trigger_update.count_down();
+        update_future.get();
+        ASSERT_FALSE(update_timed_out)
+                << "Timed out updating alter_version under the tablet header lock";
+        ASSERT_EQ(inject_count.load(std::memory_order_acquire), 1);
+        ASSERT_EQ(_tablet->alter_version(), new_cutoff);
     }
 
     std::pair<int64_t, int64_t> count_historical_rowsets(int64_t start_ver, int64_t end_ver) const {
@@ -2338,64 +2402,52 @@ TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest,
        TestFillVersionHolesWhenAlterVersionClearedMidLoop) {
     ASSERT_NO_FATAL_FAILURE(setup_schema_change_gap_tablet(4096));
 
-    auto* sp = SyncPoint::get_instance();
-    sp->clear_all_call_backs();
-    CountDownLatch trigger_clear(1);
-    CountDownLatch clear_done(1);
-    bool clear_timed_out = false;
-    std::atomic<bool> cancel_clear {false};
-    std::atomic<int> inject_count {0};
-
-    auto clear_future = std::async(std::launch::async, [&] {
-        trigger_clear.wait();
-        if (!cancel_clear.load(std::memory_order_acquire)) {
-            _tablet->set_alter_version(-1);
-            inject_count.fetch_add(1, std::memory_order_release);
-        }
-        clear_done.count_down();
-    });
-
-    Defer cleanup([&] {
-        sp->disable_processing();
-        sp->clear_all_call_backs();
-        cancel_clear.store(true, std::memory_order_release);
-        trigger_clear.count_down();
-        clear_done.count_down();
-        if (clear_future.valid()) {
-            clear_future.wait();
-        }
-    });
-
-    sp->set_call_back("CloudMetaMgr::fill_version_holes.before_check_alter_version",
-                      [&](auto&& args) {
-                          auto* cb_tablet = try_any_cast<CloudTablet*>(args[0]);
-                          auto ver = try_any_cast<int64_t>(args[1]);
-                          if (cb_tablet != _tablet.get() || ver != 1025) {
-                              return;
-                          }
-                          trigger_clear.count_down();
-                          // Return on timeout so the caller can release the header lock.
-                          clear_timed_out = !clear_done.wait_for(std::chrono::seconds(5));
-                      });
-    sp->enable_processing();
-
-    cloud::CloudMetaMgr meta_mgr;
-    {
-        std::unique_lock wlock(_tablet->get_header_lock());
-        auto status = meta_mgr.fill_version_holes(_tablet.get(), 4099, wlock);
-        ASSERT_TRUE(status.ok()) << status.to_string();
-        _tablet->reset_approximate_stats(3, 0, 0, 0);
-    }
-
-    cancel_clear.store(true, std::memory_order_release);
-    trigger_clear.count_down();
-    clear_future.get();
-    ASSERT_FALSE(clear_timed_out)
-            << "Timed out clearing alter_version under the tablet header lock";
-    ASSERT_EQ(inject_count.load(std::memory_order_acquire), 1);
-    ASSERT_EQ(_tablet->alter_version(), -1);
-
+    ASSERT_NO_FATAL_FAILURE(fill_with_cutoff_update(4099, 1025, -1));
     expect_only_post_alter_hole_filled();
+}
+
+TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest, TestConcurrentAlterVersionAccess) {
+    // Unlike the mid-loop test, leave the load and store unordered so TSAN can detect
+    // a regression to a non-atomic cutoff. Either value is valid before the join.
+    _tablet->set_alter_version(100);
+    auto writer = std::async(std::launch::async, [&] { _tablet->set_alter_version(150); });
+    const auto observed = _tablet->alter_version();
+    writer.get();
+    EXPECT_TRUE(observed == 100 || observed == 150);
+    EXPECT_EQ(_tablet->alter_version(), 150);
+}
+
+TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest,
+       TestFillVersionHolesHonorsHigherAlterVersionBeforeInstall) {
+    ASSERT_NO_FATAL_FAILURE(setup_schema_change_gap_tablet(100, 101, 110));
+    // The writer raises the cutoff after versions 102-105 have already been staged.
+    ASSERT_NO_FATAL_FAILURE(fill_with_cutoff_update(151, 106, 150));
+
+    const auto& rowsets = _tablet->rowset_map();
+    EXPECT_EQ(count_historical_rowsets(102, 109).first, 0);
+    EXPECT_EQ(count_historical_rowsets(111, 150).first, 0);
+    ASSERT_TRUE(rowsets.count(Version(151, 151)));
+    EXPECT_TRUE(rowsets.at(Version(151, 151))->is_hole_rowset());
+    EXPECT_EQ(rowsets.size(), 4);
+    EXPECT_EQ(_tablet->fetch_add_approximate_num_rowsets(0), 4);
+    EXPECT_EQ(_tablet->get_cloud_cumu_compaction_score(), 3);
+}
+
+TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest,
+       TestFillVersionHolesKeepsCutoffAcrossInternalAndTrailingGaps) {
+    ASSERT_NO_FATAL_FAILURE(setup_schema_change_gap_tablet(7, 4, 6));
+    ASSERT_NO_FATAL_FAILURE(fill_with_cutoff_update(9, 2, -1));
+
+    const auto& rowsets = _tablet->rowset_map();
+    for (int64_t ver : {2, 3, 5, 7}) {
+        EXPECT_FALSE(rowsets.count(Version(ver, ver))) << ver;
+    }
+    for (int64_t ver : {8, 9}) {
+        ASSERT_TRUE(rowsets.count(Version(ver, ver))) << ver;
+        EXPECT_TRUE(rowsets.at(Version(ver, ver))->empty());
+        EXPECT_TRUE(rowsets.at(Version(ver, ver))->is_hole_rowset());
+    }
+    EXPECT_EQ(rowsets.size(), 5);
 }
 
 TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest,
