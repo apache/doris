@@ -77,7 +77,10 @@ void PriorityTaskQueue::close() {
     }
 }
 
-PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal) {
+PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(
+        bool is_steal, const std::unique_lock<std::mutex>& lock) {
+    DCHECK(lock.owns_lock());
+    DCHECK_EQ(lock.mutex(), &_work_size_mutex);
     if (_total_task_size == 0 || _closed) {
         return nullptr;
     }
@@ -87,7 +90,7 @@ PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal) {
             // Entries are already counted and timed. Recompute their levels using
             // the runtime charged by the previous worker while they were waiting.
             while (!_penalty_queue.empty()) {
-                _push_to_sub_queue(_penalty_queue.front());
+                _push_to_sub_queue(_penalty_queue.front(), lock);
                 _penalty_queue.pop();
             }
         } else if (_total_task_size == _penalty_queue.size()) {
@@ -131,12 +134,12 @@ int PriorityTaskQueue::_compute_level(uint64_t runtime) {
 PipelineTaskSPtr PriorityTaskQueue::try_take(bool is_steal) {
     // TODO other efficient lock? e.g. if get lock fail, return null_ptr
     std::unique_lock<std::mutex> lock(_work_size_mutex);
-    return _try_take_unprotected(is_steal);
+    return _try_take_unprotected(is_steal, lock);
 }
 
 PipelineTaskSPtr PriorityTaskQueue::take(uint32_t timeout_ms) {
     std::unique_lock<std::mutex> lock(_work_size_mutex);
-    auto task = _try_take_unprotected(false);
+    auto task = _try_take_unprotected(false, lock);
     if (task || _closed) {
         return task;
     }
@@ -153,10 +156,13 @@ PipelineTaskSPtr PriorityTaskQueue::take(uint32_t timeout_ms) {
     } else {
         _wait_task.wait(lock);
     }
-    return _try_take_unprotected(false);
+    return _try_take_unprotected(false, lock);
 }
 
-void PriorityTaskQueue::_push_to_sub_queue(const PipelineTaskSPtr& task) {
+void PriorityTaskQueue::_push_to_sub_queue(const PipelineTaskSPtr& task,
+                                           const std::unique_lock<std::mutex>& lock) {
+    DCHECK(lock.owns_lock());
+    DCHECK_EQ(lock.mutex(), &_work_size_mutex);
     auto level = _compute_level(task->get_runtime_ns());
     // An idle subqueue should not gain priority while empty. adjust_runtime checks the
     // floor atomically with respect to workers charging their last time slice.
@@ -181,7 +187,7 @@ Status PriorityTaskQueue::push(PipelineTaskSPtr task) {
         }
         _penalty_queue.push(task);
     } else {
-        _push_to_sub_queue(task);
+        _push_to_sub_queue(task, lock);
     }
     _total_task_size++;
     DorisMetrics::instance()->pipeline_task_queue_size->increment(1);

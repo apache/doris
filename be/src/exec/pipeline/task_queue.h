@@ -91,8 +91,9 @@ public:
     }
 
 private:
-    PipelineTaskSPtr _try_take_unprotected(bool is_steal);
-    void _push_to_sub_queue(const PipelineTaskSPtr& task);
+    PipelineTaskSPtr _try_take_unprotected(bool is_steal, const std::unique_lock<std::mutex>& lock);
+    void _push_to_sub_queue(const PipelineTaskSPtr& task, const std::unique_lock<std::mutex>& lock);
+
     static constexpr auto LEVEL_QUEUE_TIME_FACTOR = 2;
     static constexpr size_t SUB_QUEUE_LEVEL = 6;
     SubTaskQueue _sub_queues[SUB_QUEUE_LEVEL];
