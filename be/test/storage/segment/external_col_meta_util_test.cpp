@@ -841,7 +841,8 @@ TEST(ExternalColMetaUtilTest, ReadColMetaIOAndParseErrors) {
 
     ColumnMetaPB meta;
     st = ExternalColMetaUtil::read_col_meta(short_fr, ptrs, /*col_id=*/0, &meta);
-    EXPECT_FALSE(st.ok()); // short read should fail
+    ASSERT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+    EXPECT_TRUE(st.msg().starts_with("short read ColumnMetaPB")) << st;
 
     // 2) Parse error: enough bytes but not a valid ColumnMetaPB.
     std::string parse_path = make_test_file_path("read_col_meta_parse.bin");
@@ -866,7 +867,8 @@ TEST(ExternalColMetaUtilTest, ReadColMetaIOAndParseErrors) {
     ptrs.entries = {{ptrs.region_start, e->length()}};
 
     st = ExternalColMetaUtil::read_col_meta(parse_fr, ptrs, /*col_id=*/0, &meta);
-    EXPECT_FALSE(st.ok()); // ParseFromArray should fail on bogus data
+    ASSERT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+    EXPECT_TRUE(st.msg().starts_with("failed to parse ColumnMetaPB")) << st;
 }
 
 // Ensure write_external_column_meta is a no-op when there are no columns.
