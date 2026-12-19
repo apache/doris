@@ -39,8 +39,11 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedSt
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
@@ -216,6 +219,8 @@ public abstract class IvmAggFunctionProcessor {
             long minMaxTopK) {
         return switch (stateKey) {
             case COUNT -> new Count(function.child(0));
+            case TRUE_COUNT -> new Count(new If(function.child(0), BooleanLiteral.TRUE,
+                    new NullLiteral(BooleanType.INSTANCE)));
             case SUM -> new Sum(function.child(0));
             case BITMAP_UNION -> new BitmapUnion(function.child(0));
             case MIN_TOPK -> new MinTopK(function.child(0), new BigIntLiteral(minMaxTopK));

@@ -39,7 +39,6 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MaxTopK;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MinTopK;
-import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.TopKFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
@@ -206,8 +205,7 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
             outputs.add(new Alias(buildTopKState(ctx.deleteOnlyValue(arg, dmlFactorSlot), topK),
                     deleteDeltaColumnName(target, ctx)));
         }
-        outputs.add(new Alias(new Sum(ctx.nonNullDeltaCountValue(arg, dmlFactorSlot)),
-                ctx.deltaColumnName(target, IvmAggFunctionKind.COUNT)));
+        outputs.add(ctx.nonNullDeltaCount(target, dmlFactorSlot));
     }
 
     /**

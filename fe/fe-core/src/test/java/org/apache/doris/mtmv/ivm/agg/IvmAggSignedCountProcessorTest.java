@@ -18,26 +18,67 @@
 package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.BooleanType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
-class IvmAggCountProcessorTest extends IvmAggProcessorTestBase {
+class IvmAggSignedCountProcessorTest extends IvmAggProcessorTestBase {
+    @Test
+    void testBooleanCountsAndApply() {
+        Slot flag = slot("flag", BooleanType.INSTANCE);
+        Slot count = slot("cnt", BigIntType.INSTANCE);
+        Slot trueCount = slot("true_cnt", BigIntType.INSTANCE);
+        for (IvmAggFunctionProcessor processor : List.of(new IvmAggSignedCountProcessor.BoolAndProcessor(),
+                new IvmAggSignedCountProcessor.BoolOrProcessor())) {
+            IvmAggTarget target = target(0, processor.handledFunctionKind(), "result", BooleanType.INSTANCE,
+                    ImmutableMap.of(IvmAggStateKey.COUNT, count, IvmAggStateKey.TRUE_COUNT, trueCount),
+                    ImmutableList.of(flag));
+            Assertions.assertFalse(processor.visibleColumnHoldsValueState(target));
+            List<NamedExpression> outputs = deltaOutputs(processor, target);
+            assertTwoSumDeltaOutputs(outputs);
+            Assertions.assertEquals(new If(flag, dmlFactor, new TinyIntLiteral((byte) 0)),
+                    outputs.get(1).child(0).child(0));
+            Set<String> defaults = new HashSet<>();
+            processor.collectZeroDefaultDeltaOutputNames(target, true, defaults, IvmAggExpressionBuilder.INSTANCE);
+            Assertions.assertEquals(Set.of("cnt", "true_cnt"), defaults);
+
+            Map<String, Expression> merged = apply(processor, target, ImmutableList.of(count, trueCount),
+                    mappedDeltaSlots(processor, target, outputs), slot("delta_group_count", BigIntType.INSTANCE));
+            Expression newCount = merged.get("cnt");
+            Expression newTrueCount = merged.get("true_cnt");
+            Assertions.assertTrue(newCount.anyMatch(node -> node instanceof AssertTrue));
+            Assertions.assertTrue(newTrueCount.anyMatch(node -> node instanceof AssertTrue));
+            Expression expected = processor instanceof IvmAggSignedCountProcessor.BoolAndProcessor
+                    ? new EqualTo(newTrueCount, newCount) : new GreaterThan(newTrueCount, new BigIntLiteral(0));
+            Assertions.assertEquals(new If(new GreaterThan(newCount, new BigIntLiteral(0)), expected,
+                    new NullLiteral(BooleanType.INSTANCE)), merged.get("result"));
+        }
+    }
+
     @Test
     void testCountStarUsesDeltaGroupCount() {
-        IvmAggCountProcessor processor = new IvmAggCountProcessor();
+        IvmAggFunctionProcessor processor = new IvmAggSignedCountProcessor.CountProcessor();
         Assertions.assertTrue(processor.supportsOriginalFunction(new Count()));
         Assertions.assertEquals(IvmAggFunctionKind.COUNT, processor.handledFunctionKind());
         Assertions.assertTrue(processor.targetArguments(new Count()).isEmpty());
@@ -54,7 +95,7 @@ class IvmAggCountProcessorTest extends IvmAggProcessorTestBase {
 
     @Test
     void testCountExprUsesSignedNonNullCount() {
-        IvmAggCountProcessor processor = new IvmAggCountProcessor();
+        IvmAggFunctionProcessor processor = new IvmAggSignedCountProcessor.CountProcessor();
         Assertions.assertEquals(ImmutableList.of(value), processor.targetArguments(new Count(value)));
 
         IvmAggTarget target = target(1, IvmAggFunctionKind.COUNT, "cnt_v", BigIntType.INSTANCE,
