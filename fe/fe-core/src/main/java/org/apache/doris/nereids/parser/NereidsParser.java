@@ -133,12 +133,12 @@ public class NereidsParser {
      * ParseSQL with logicalPlanBuilder.
      */
     public List<StatementBase> parseSQL(String originStr, @Nullable LogicalPlanBuilder logicalPlanBuilder) {
-        long parsingSqlMode = SqlModeHelper.readingMode();
         List<Pair<LogicalPlan, StatementContext>> logicalPlans = parseMultiple(originStr, logicalPlanBuilder);
         List<StatementBase> statementBases = Lists.newArrayList();
         for (Pair<LogicalPlan, StatementContext> parsedPlanToContext : logicalPlans) {
             statementBases.add(new LogicalPlanAdapter(
-                    parsedPlanToContext.first, parsedPlanToContext.second, parsingSqlMode));
+                    parsedPlanToContext.first, parsedPlanToContext.second,
+                    parsedPlanToContext.second.getParsedSqlMode(SqlModeHelper.MODE_DEFAULT)));
         }
         return statementBases;
     }
@@ -300,11 +300,15 @@ public class NereidsParser {
      */
     public List<Pair<LogicalPlan, StatementContext>> parseMultiple(String sql,
                                                                    @Nullable LogicalPlanBuilder logicalPlanBuilder) {
-        List<Pair<LogicalPlan, StatementContext>> result = parse(sql, logicalPlanBuilder, DorisParser::multiStatements);
+        // The plan builder applies SET_VAR hints after this token stream has been filled.
+        long lexerSqlMode = SqlModeHelper.readingMode();
+        List<Pair<LogicalPlan, StatementContext>> result = parse(parseTokens(sql, true, lexerSqlMode),
+                logicalPlanBuilder, DorisParser::multiStatements);
         // ensure each StatementContext has complete OriginStatement information
         for (int i = 0; i < result.size(); i++) {
             Pair<LogicalPlan, StatementContext> pair = result.get(i);
             StatementContext statementContext = pair.second;
+            statementContext.setParsedSqlMode(lexerSqlMode);
             if (statementContext.getOriginStatement() == null) {
                 statementContext.setOriginStatement(new OriginStatement(sql, i));
             }
@@ -355,7 +359,11 @@ public class NereidsParser {
 
     private <T> T parse(String sql, @Nullable LogicalPlanBuilder logicalPlanBuilder,
                         Function<DorisParser, ParserRuleContext> parseFunction) {
-        CommonTokenStream tokenStream = parseLeanTokens(sql);
+        return parse(parseLeanTokens(sql), logicalPlanBuilder, parseFunction);
+    }
+
+    private <T> T parse(CommonTokenStream tokenStream, @Nullable LogicalPlanBuilder logicalPlanBuilder,
+            Function<DorisParser, ParserRuleContext> parseFunction) {
         ParserRuleContext tree = toAst(tokenStream, parseFunction);
         LogicalPlanBuilder realLogicalPlanBuilder = logicalPlanBuilder == null
                     ? new LogicalPlanBuilder(getHintMap(tokenStream, DorisParser::selectHint))
@@ -413,11 +421,12 @@ public class NereidsParser {
 
     private static void collectAuditMaskRanges(DorisParser.MultiStatementsContext tree,
             Map<Pair<Integer, Integer>, String> codePointRanges) {
-        Map<Pair<Integer, Integer>, String> statementRanges = new TreeMap<>(new Pair.PairComparator<>());
+        Map<Pair<Integer, Integer>, String> validationRanges = new TreeMap<>(new Pair.PairComparator<>());
         for (DorisParser.StatementContext statement : tree.statement()) {
-            statementRanges.clear();
+            validationRanges.clear();
             try {
-                LogicalPlanBuilder builder = new LogicalPlanBuilderForEncryption(ImmutableMap.of(), statementRanges) {
+                // Keep the recovery path's per-statement checks. The shared visitor supplies the output ranges.
+                LogicalPlanBuilder builder = new LogicalPlanBuilderForEncryption(ImmutableMap.of(), validationRanges) {
                     @Override
                     public LogicalPlan visitInsertTable(DorisParser.InsertTableContext insert) {
                         // Visit the INSERT expressions without constructing an executable command.
@@ -427,9 +436,9 @@ public class NereidsParser {
                     }
                 };
                 ParserUtils.withOrigin(statement, () -> builder.visit(statement));
-                codePointRanges.putAll(statementRanges);
+                AuditSqlRedactor.collectAuditRanges(statement, codePointRanges);
             } catch (RuntimeException e) {
-                // A failure in one statement's legacy redactor must not discard other statements' text.
+                // Keep the other statements when one cannot be validated or masked.
                 codePointRanges.put(Pair.of(statement.start.getStartIndex(), statement.stop.getStopIndex()),
                         NeedAuditEncryption.AUDIT_SQL_UNAVAILABLE);
             }
@@ -544,8 +553,12 @@ public class NereidsParser {
     }
 
     private static CommonTokenStream parseTokens(String sql, boolean leanTokenMode) {
+        return parseTokens(sql, leanTokenMode, SqlModeHelper.readingMode());
+    }
+
+    private static CommonTokenStream parseTokens(String sql, boolean leanTokenMode, long lexerSqlMode) {
         DorisLexer lexer = new DorisLexer(CaseInsensitiveStream.fromString(sql));
-        lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
+        lexer.isNoBackslashEscapes = (lexerSqlMode & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0;
         lexer.isLeanTokenMode = leanTokenMode;
         CommonTokenStream tokenStream = leanTokenMode
                 ? new LeanTokenStream(lexer)

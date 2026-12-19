@@ -38,6 +38,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -769,22 +770,22 @@ public class Role implements GsonPostProcessable {
     public void revokePrivs(TablePattern tblPattern, PrivBitSet privs, Map<ColPrivilegeKey, Set<String>> colPrivileges,
             boolean errOnNonExist)
             throws DdlException {
-        if (!colPrivileges.isEmpty()) {
-            revokeCols(colPrivileges);
-        } else {
+        if (!privs.isEmpty() || MapUtils.isEmpty(colPrivileges)) {
             PrivBitSet existingPriv = tblPatternToPrivs.get(tblPattern);
             if (existingPriv == null) {
                 if (errOnNonExist) {
                     throw new DdlException(tblPattern + " does not exist in role " + roleName);
                 }
-                return;
+            } else {
+                // Validate and update the privilege table before changing the persisted grants.
+                revokePrivs(tblPattern, privs);
+                existingPriv.remove(privs);
+                if (existingPriv.isEmpty()) {
+                    tblPatternToPrivs.remove(tblPattern);
+                }
             }
-            existingPriv.remove(privs);
-            if (existingPriv.isEmpty()) {
-                tblPatternToPrivs.remove(tblPattern);
-            }
-            revokePrivs(tblPattern, privs);
         }
+        revokeCols(colPrivileges);
     }
 
     private void revokeCols(Map<ColPrivilegeKey, Set<String>> colPrivileges) {

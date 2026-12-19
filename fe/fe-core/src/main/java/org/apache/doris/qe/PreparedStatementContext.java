@@ -32,10 +32,10 @@ public class PreparedStatementContext {
     public PrepareCommand command;
     public ConnectContext ctx;
     private StatementContext statementContext;
+    final long prepareSqlMode;
     public String stmtString;
     // Preserve the effective PREPARE hash, including SQL conversion fallback, across connection commands.
     private final String sqlHash;
-    private final long auditSqlMode;
     public Optional<ShortCircuitQueryContext> shortCircuitQueryContext = Optional.empty();
     public Optional<GroupCommitPlanner> groupCommitPlanner = Optional.empty();
     // Long data belongs to a prepared statement and survives individual upload commands.
@@ -48,7 +48,9 @@ public class PreparedStatementContext {
 
     public PreparedStatementContext(PrepareCommand command,
                 ConnectContext ctx, StatementContext statementContext, String stmtString) {
-        this(command, ctx, statementContext, stmtString, SqlModeHelper.MODE_DEFAULT);
+        this(command, ctx, statementContext, stmtString, statementContext == null
+                ? ctx.getSessionVariable().getSqlMode()
+                : statementContext.getParsedSqlMode(ctx.getSessionVariable().getSqlMode()));
     }
 
     public PreparedStatementContext(PrepareCommand command, ConnectContext ctx,
@@ -56,18 +58,14 @@ public class PreparedStatementContext {
         this.command = command;
         this.ctx = ctx;
         this.statementContext = statementContext;
+        this.prepareSqlMode = auditSqlMode;
         this.stmtString = stmtString;
         this.sqlHash = ctx.getSqlHash();
-        this.auditSqlMode = auditSqlMode;
     }
 
     public boolean shouldMaskAuditTemplate() {
         return command.getLogicalPlan() instanceof NeedAuditEncryption redactor
                 && redactor.needAuditEncryption();
-    }
-
-    public String maskAuditSql(String sql) {
-        return SqlModeHelper.withSqlMode(auditSqlMode, () -> NeedAuditEncryption.maskSqlForAudit(sql));
     }
 
     public String getSqlHash() {

@@ -65,6 +65,7 @@ import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.AuditSqlRedactor;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -1710,13 +1711,11 @@ public class StmtExecutorTest extends TestWithFeService {
         Method logging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
         logging.setAccessible(true);
         try (TestLogAppender appender = TestLogAppender.attach(StmtExecutor.class);
-                MockedConstruction<NereidsParser> parsers = Mockito.mockConstruction(NereidsParser.class,
-                        (parser, context) -> Mockito.doThrow(
-                                new IllegalStateException("masking failed: " + AI_RESOURCE_LOG_SECRET))
-                                .when(parser).parseForEncryption(Mockito.anyString(), Mockito.anyMap(),
-                                        Mockito.eq(true)))) {
+                MockedStatic<AuditSqlRedactor> redactor = Mockito.mockStatic(AuditSqlRedactor.class)) {
+            redactor.when(() -> AuditSqlRedactor.redactStatements(sql, false))
+                    .thenThrow(new IllegalStateException("masking failed: " + AI_RESOURCE_LOG_SECRET));
             Assertions.assertEquals(MASKED_STMT_FALLBACK, logging.invoke(executor, sql));
-            Assertions.assertEquals(1, parsers.constructed().size());
+            redactor.verify(() -> AuditSqlRedactor.redactStatements(sql, false));
             assertMaskingFailureDoesNotLogSql(appender);
         }
     }
