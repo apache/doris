@@ -281,6 +281,7 @@ public class StatementContext implements Closeable {
     // prepared-statement context drops it per execution via resetConnectorStatementScope() (see
     // ExecuteCommand) so one execution's cached tables never leak into the next.
     private ConnectorStatementScopeImpl connectorStatementScope;
+    private final ConnectorStatementScope borrowedConnectorStatementScope;
     // Connector exports are shared per SessionVariable instance until invalidation or an execution reset,
     // avoiding repeated reflection while observing hints parsed after a view metadata session was created.
     private Map<String, String> connectorSessionProperties;
@@ -335,6 +336,7 @@ public class StatementContext implements Closeable {
     private final Map<List<String>, TableIf> insertTargetTables = Maps.newHashMap();
     // save view's def and sql mode to avoid them change before lock
     private final Map<List<String>, Pair<String, Map<String, String>>> viewInfos = Maps.newHashMap();
+    private boolean inViewPrivilegeBoundary;
     private volatile Map<ExternalViewLookup, ConnectorViewMetadata> externalViews = new ConcurrentHashMap<>();
     // Per planning attempt, what the table collection decided before the read locks, so that binding expands the same
     // view bodies: each catalog's SUPPORTS_VIEW_METADATA answer, and whether each external relation is a view.
@@ -490,6 +492,12 @@ public class StatementContext implements Closeable {
         this(connectContext, originStatement, 0);
     }
 
+    /** Uses an enclosing connector scope for read-only analysis while the enclosing owner manages its lifetime. */
+    public StatementContext(ConnectContext connectContext, OriginStatement originStatement,
+            ConnectorStatementScope borrowedConnectorStatementScope) {
+        this(connectContext, originStatement, 0, false, borrowedConnectorStatementScope);
+    }
+
     /**
      * StatementContext
      */
@@ -499,9 +507,15 @@ public class StatementContext implements Closeable {
 
     private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
             boolean showQuery) {
+        this(connectContext, originStatement, initialId, showQuery, null);
+    }
+
+    private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
+            boolean showQuery, ConnectorStatementScope borrowedConnectorStatementScope) {
         this.connectContext = connectContext;
         this.originStatement = originStatement;
         this.showQuery = showQuery;
+        this.borrowedConnectorStatementScope = borrowedConnectorStatementScope;
         exprIdGenerator = ExprId.createGenerator(initialId);
         if (!showQuery && connectContext != null && connectContext.getSessionVariable() != null) {
             if (CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
@@ -652,6 +666,17 @@ public class StatementContext implements Closeable {
                         + "' does not resolve to its physical database '" + database + "'");
             }
         }
+    }
+
+    /** Whether an enclosing persisted view is the authorization boundary for its definition. */
+    public boolean isInViewPrivilegeBoundary() {
+        return inViewPrivilegeBoundary;
+    }
+
+    public boolean exchangeViewPrivilegeBoundary(boolean insideBoundary) {
+        boolean previous = inViewPrivilegeBoundary;
+        inViewPrivilegeBoundary = insideBoundary;
+        return previous;
     }
 
     /** Whether analysis is inside the body of an external view that is being expanded or collected. */
@@ -1399,6 +1424,9 @@ public class StatementContext implements Closeable {
      * share it across the statement's read + write resolvers.
      */
     public synchronized ConnectorStatementScope getOrCreateConnectorStatementScope() {
+        if (borrowedConnectorStatementScope != null) {
+            return borrowedConnectorStatementScope;
+        }
         if (this.connectorStatementScope == null) {
             this.connectorStatementScope = new ConnectorStatementScopeImpl();
         }
@@ -1413,8 +1441,9 @@ public class StatementContext implements Closeable {
      * load, so a split producer that outlives the statement stops.
      */
     public synchronized ConnectorStatementScope getConnectorStatementScopeForNewSession() {
-        getOrCreateConnectorStatementScope();
-        return connectorStatementScope.isClosed() ? ConnectorStatementScope.NONE : connectorStatementScope;
+        ConnectorStatementScope scope = getOrCreateConnectorStatementScope();
+        return scope instanceof ConnectorStatementScopeImpl impl && impl.isClosed() ? ConnectorStatementScope.NONE
+                : scope;
     }
 
     /**
