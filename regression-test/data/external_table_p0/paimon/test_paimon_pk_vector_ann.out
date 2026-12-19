@@ -21,6 +21,66 @@
 all_null	8
 mixed	5
 
+-- !vector_snapshot_latest_indexed --
+8
+
+-- !vector_snapshot_latest_exact --
+8
+
+-- !vector_snapshot_version_indexed --
+7
+
+-- !vector_snapshot_version_exact --
+7
+
+-- !vector_history_exact_rows_version --
+512	512	131328
+
+-- !vector_history_indexed_subset_version --
+true
+
+-- !vector_snapshot_timestamp_indexed --
+7
+
+-- !vector_snapshot_timestamp_exact --
+7
+
+-- !vector_history_exact_rows_timestamp --
+512	512	131328
+
+-- !vector_history_indexed_subset_timestamp --
+true
+
+-- !vector_snapshot_tag_indexed --
+7
+
+-- !vector_snapshot_tag_exact --
+7
+
+-- !vector_history_exact_rows_tag --
+512	512	131328
+
+-- !vector_history_indexed_subset_tag --
+true
+
+-- !vector_snapshot_branch_indexed --
+9
+
+-- !vector_snapshot_branch_exact --
+9
+
+-- !vector_history_exact_rows_branch --
+512	512	131328
+
+-- !vector_history_indexed_subset_branch --
+true
+
+-- !updated_exact_source_versions --
+512	512	0	1
+
+-- !updated_indexed_source_versions --
+5	0	1
+
 -- !deleted_source --
 0
 

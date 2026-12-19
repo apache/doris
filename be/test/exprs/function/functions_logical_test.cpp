@@ -55,7 +55,7 @@ ColumnPtr execute_or(ColumnWithTypeAndName left, ColumnWithTypeAndName right, si
 class ColumnExpr final : public VExpr {
 public:
     ColumnExpr(ColumnPtr column, DataTypePtr type)
-            : VExpr(std::move(type), false), _column(std::move(column)) {}
+            : VExpr(std::move(type), TExprNodeType::FUNCTION_CALL), _column(std::move(column)) {}
 
     bool is_constant() const override { return false; }
 

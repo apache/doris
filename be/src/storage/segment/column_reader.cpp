@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -547,6 +548,10 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
         : _use_index_page_cache(!config::disable_storage_page_cache),
           _opts(opts),
           _num_rows(num_rows),
+          // The protobuf UID is unsigned and represents the invalid -1 UID as UINT32_MAX.
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1)
+                                  ? meta.raw_data_bytes()
+                                  : 0),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(DictEncodingType::UNKNOWN_DICT_ENCODING) {
     _meta_length = meta.length();
@@ -2975,8 +2980,9 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
         return Status::OK();
     }
 
-    ordinal_t pos_in_data = offset_in_page;
-    if (_page.has_null) {
+    if (page->has_null) {
+        // Commit the bitmap cursor only after the data decoder has also reached the target.
+        auto null_decoder = page->null_decoder;
         ordinal_t offset_in_data = 0;
         ordinal_t skips = offset_in_page;
 
@@ -2986,15 +2992,24 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
             offset_in_data = page->data_decoder->current_index();
         } else {
             // rewind null bitmap, and
-            page->null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
-                                                  cast_set<int>(page->null_bitmap.size), 1);
+            null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
+                                            cast_set<int>(page->null_bitmap.size), 1);
         }
 
-        auto skip_nulls = page->null_decoder.Skip(skips);
-        pos_in_data = offset_in_data + skips - skip_nulls;
+        size_t skip_nulls = 0;
+        RETURN_IF_CATCH_EXCEPTION({
+            if (!null_decoder.SkipAndCount(skips, &skip_nulls)) [[unlikely]] {
+                return Status::Corruption("Truncated null bitmap while seeking to position {}",
+                                          offset_in_page);
+            }
+        });
+        RETURN_IF_ERROR(
+                page->data_decoder->seek_to_position_in_page(offset_in_data + skips - skip_nulls));
+        page->null_decoder = null_decoder;
+    } else {
+        RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(offset_in_page));
     }
 
-    RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(pos_in_data));
     page->offset_in_page = offset_in_page;
     return Status::OK();
 }
@@ -3306,6 +3321,7 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                 return _page.data_decoder->read_by_rowids(
                         &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
             }));
+            _page.offset_in_page = cast_set<ordinal_t>(_page.data_decoder->current_index());
             total_read_count += nrows_to_read;
             remaining -= nrows_to_read;
         }

@@ -445,25 +445,21 @@ bool match_phrase_data_tokens(const FunctionMatchBase& function, const std::stri
                               const ColumnArray::Offsets64* array_offsets,
                               const ColumnUInt8::Container* array_element_null_map,
                               StreamingPhraseMatcher& matcher) {
-    matcher.reset_row();
-    int64_t position_base = 0;
-    const bool matched = for_each_data_element_tokens(
+    const bool analyzed =
+            analyzer_ctx && analyzer_ctx->requires_analysis() && analyzer_ctx->analyzer != nullptr;
+    // Match each array element independently so phrases do not cross element boundaries.
+    return for_each_data_element_tokens(
             function, column_name, analyzer_ctx, tokenizer, string_col, row, array_offsets,
             array_element_null_map, [&](std::span<const segment_v2::TermInfo> tokens) {
-                const bool analyzed = analyzer_ctx && analyzer_ctx->requires_analysis() &&
-                                      analyzer_ctx->analyzer != nullptr;
-                int32_t last_position = 0;
+                matcher.reset_row();
                 for (const auto& token : tokens) {
                     const int32_t position = analyzed ? token.position : 1;
-                    if (matcher.feed(token.get_single_term(), position_base + position)) {
+                    if (matcher.feed(token.get_single_term(), position)) {
                         return true;
                     }
-                    last_position = position;
                 }
-                position_base += last_position;
-                return false;
+                return matcher.finish();
             });
-    return matched || matcher.finish();
 }
 
 } // namespace

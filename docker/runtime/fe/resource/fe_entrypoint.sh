@@ -610,6 +610,28 @@ create_account_with_tls()
     log_stderr "[TLS] created new account and grant NODE_PRIV!"
 }
 
+# fe_prestop.sh writes its PID to this file before it stops the FE. The container ends when this
+# script exits, and kubelet then kills a hook that is still running and reports FailedPreStopHook
+# (exit code 137), although the FE stopped gracefully. stop_fe.sh notices the exit within 2
+# seconds, so wait for the hook, but not longer than PRESTOP_WAIT_SECONDS.
+wait_for_prestop_hook()
+{
+    local hook_pid deadline
+    hook_pid=$(cat "$DORIS_HOME/bin/prestop.pid" 2>/dev/null)
+    if [[ ! "$hook_pid" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+    deadline=$(($(date +%s) + ${PRESTOP_WAIT_SECONDS:-30}))
+    while kill -0 "$hook_pid" 2>/dev/null; do
+        if [[ $(date +%s) -ge $deadline ]]; then
+            log_stderr "[warn] the preStop hook (pid $hook_pid) is still running, exit anyway."
+            return 0
+        fi
+        sleep 0.2
+    done
+    log_stderr "[info] the preStop hook (pid $hook_pid) has finished."
+}
+
 fe_addrs=$1
 if [[ "x$fe_addrs" == "x" ]]; then
     echo "need fe address as parameter!"
@@ -639,3 +661,7 @@ else
     create_account
     start_fe_no_meta
 fi
+fe_exit_code=$?
+wait_for_prestop_hook
+log_stderr "[info] start_fe.sh exited with code $fe_exit_code."
+exit $fe_exit_code

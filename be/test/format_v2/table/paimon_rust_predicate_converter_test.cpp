@@ -71,9 +71,9 @@ using predicate_ptr = std::unique_ptr<paimon_predicate, predicate_deleter>;
 class TestBinaryPredicate final : public VExpr {
 public:
     TestBinaryPredicate(TExprOpcode::type opcode, VExprSPtr left, VExprSPtr right)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false) {
-        _node_type = opcode == TExprOpcode::EQ_FOR_NULL ? TExprNodeType::NULL_AWARE_BINARY_PRED
-                                                        : TExprNodeType::BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(),
+                    opcode == TExprOpcode::EQ_FOR_NULL ? TExprNodeType::NULL_AWARE_BINARY_PRED
+                                                       : TExprNodeType::BINARY_PRED) {
         _opcode = opcode;
         add_child(std::move(left));
         add_child(std::move(right));
@@ -97,8 +97,8 @@ private:
 // node_type() and the children, never executes the expr.
 class TestCastExpr final : public VExpr {
 public:
-    TestCastExpr(const DataTypePtr& target_type, VExprSPtr child) : VExpr(target_type, false) {
-        _node_type = TExprNodeType::CAST_EXPR;
+    TestCastExpr(const DataTypePtr& target_type, VExprSPtr child)
+            : VExpr(target_type, TExprNodeType::CAST_EXPR) {
         add_child(std::move(child));
     }
 
@@ -122,8 +122,7 @@ private:
 class UnsafeExpr final : public VExpr {
 public:
     explicit UnsafeExpr(VExprSPtr child)
-            : VExpr(make_nullable(std::make_shared<DataTypeInt32>()), false) {
-        _node_type = TExprNodeType::BINARY_PRED;
+            : VExpr(make_nullable(std::make_shared<DataTypeInt32>()), TExprNodeType::BINARY_PRED) {
         add_child(std::move(child));
     }
 

@@ -2895,7 +2895,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             Map<String, String> properties) {
         // The paimon Table the BE JNI reader deserializes. Set here rather than through a dedicated SPI
         // method: this hook already receives the very TFileScanRangeParams the engine sends, and it runs
-        // after the generic scan-range construction, so a plain set is enough. BE fails the scan outright
+        // before generic split planning and producer publication. BE fails the scan outright
         // when the field is missing ("missing serialized_table"), so it must be emitted for every scan.
         String serializedTable = properties.get(PROP_SERIALIZED_TABLE);
         if (serializedTable != null) {

@@ -26,6 +26,7 @@ import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
@@ -124,13 +125,13 @@ class PhysicalPlanStructInfoPlannerTest extends TestWithFeService {
         }
 
         @Override
-        protected void splitFragments(PhysicalPlan plan) {
+        protected void splitFragments(PhysicalPlan plan, ExplainLevel explainLevel) {
             // The production path releases Memo after translation. Retain it only on the test's
             // reference side; the cloned-plan builder must compute the same key without this map.
             for (Group group : getCascadesContext().getMemo().getGroups()) {
                 groups.put(group.getGroupId().asInt(), group);
             }
-            super.splitFragments(plan);
+            super.splitFragments(plan, explainLevel);
         }
     }
 

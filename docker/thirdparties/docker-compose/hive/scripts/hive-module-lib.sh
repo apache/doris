@@ -112,6 +112,36 @@ hash_files() {
     sha256sum "$@" | sha256sum | awk '{print $1}'
 }
 
+# Consumers have the source archives and pinned digests, but no extracted
+# payloads. Bind each module to the same inputs on both sides.
+snapshot_module_sha() {
+    local module=$1 dir script file path digest
+    local files=()
+    for script in /mnt/scripts/data/"$module"/*/run.sh; do
+        [[ -f $script ]] || continue
+        bootstrap_item_selected "$BOOTSTRAP_GROUPS" run_sh "${script#/mnt/scripts/}" || continue
+        dir=${script%/*}
+        for file in "$script" "$dir"/*.hql "$dir/data.tar.gz"; do
+            if [[ -f $file ]]; then files+=("$file"); fi
+        done
+    done
+    {
+        hash_files "${files[@]}"
+        case "$module" in
+            multi_catalog)
+                while read -r path digest; do
+                    [[ $path == */multi_catalog/* ]] || continue
+                    dir="data/multi_catalog/${path#*/multi_catalog/}"
+                    if bootstrap_item_selected "$BOOTSTRAP_GROUPS" download_dir "${dir%.tar.gz}"; then
+                        echo "$path $digest"
+                    fi
+                done < /mnt/fixture-archives.manifest
+                ;;
+            tvf) grep -E '/(test_hdfs_tvf_compression|test_tvf)/' /mnt/fixture-archives.manifest ;;
+        esac
+    } | sha256sum | awk '{print $1}'
+}
+
 calc_module_sha() {
     local module="$1"
     local files=()
@@ -119,6 +149,10 @@ calc_module_sha() {
 
     case "${module}" in
     default|multi_catalog|partition_type|statistics|tvf|regression|test)
+        if [[ -f "$HIVE_STATE_DIR/source-hashes-v1" ]]; then
+            snapshot_module_sha "$module"
+            return
+        fi
         while IFS= read -r -d '' file; do
             case "${file}" in
             *.sh|*.hql|*.tar.gz|*.csv|*.txt|*.json|*.parquet|*.orc|*.avro|*.gz)
@@ -227,7 +261,7 @@ refresh_run_scripts_in_dir() {
         if bootstrap_item_selected "${BOOTSTRAP_GROUPS}" "run_sh" "${relative_run_script}"; then
             run_scripts+=("${run_script}")
         fi
-    done < <(find "${module_dir}" -type f -name 'run.sh' -print0 | sort -z)
+    done < <(find "${module_dir}" -mindepth 2 -maxdepth 2 -type f -name 'run.sh' -print0 | sort -z)
 
     local total=${#run_scripts[@]}
     LAST_REFRESH_DETAIL="run_sh=${total}"

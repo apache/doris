@@ -1248,8 +1248,8 @@ Status IndexBuilder::do_build_inverted_index() {
     }
 
     DCHECK(!_alter_index_ids.empty());
-    _input_rowsets =
-            _tablet->pick_candidate_rowsets_to_build_inverted_index(_alter_index_ids, _is_drop_op);
+    _input_rowsets = DORIS_TRY(
+            _tablet->pick_candidate_rowsets_to_build_inverted_index(_alter_index_ids, _is_drop_op));
     if (_input_rowsets.empty()) {
         LOG(INFO) << "_input_rowsets is empty";
         return Status::OK();

@@ -1702,8 +1702,6 @@ Status CloudMetaMgr::update_tmp_rowset(const RowsetMeta& rs_meta, int64_t table_
                << ", rowset_id: " << rs_meta.rowset_id()
                << ", attach_changelog_tablet_id: " << attach_changelog->tablet_id()
                << ", attach_changelog_rowset_id: " << attach_changelog->rowset_id();
-    DCHECK_EQ(rs_meta.tablet_schema()->num_variant_columns(),
-              attach_changelog->tablet_schema()->num_variant_columns());
     RETURN_IF_ERROR(do_update_tmp_rowset(*attach_changelog, table_id));
     return do_update_tmp_rowset(rs_meta, table_id);
 }
@@ -1811,7 +1809,7 @@ Status CloudMetaMgr::abort_txn(const StreamLoadContext& ctx) {
     AbortTxnRequest req;
     AbortTxnResponse res;
     req.set_cloud_unique_id(config::cloud_unique_id);
-    req.set_reason(std::string(ctx.status.msg().substr(0, 1024)));
+    req.set_reason(std::string(ctx.status.status().msg().substr(0, 1024)));
     if (ctx.txn_id > 0) {
         req.set_txn_id(ctx.txn_id);
     } else if (ctx.db_id > 0 && !ctx.label.empty()) {

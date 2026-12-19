@@ -543,7 +543,7 @@ public interface ConnectorScanPlanProvider {
 
     /**
      * Populates scan-level Thrift params that apply to all scan ranges.
-     * Called once after all ranges are distributed.
+     * Called once before split planning or background producers can publish any ranges.
      *
      * <p>Connectors that need to set fields on TFileScanRangeParams
      * (e.g., Paimon predicate, ES docvalue context) override this method.</p>
