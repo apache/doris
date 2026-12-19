@@ -20,19 +20,23 @@ package org.apache.doris.mtmv.ivm;
 import java.util.Objects;
 
 /**
- * IVM layout signature produced from the normalized maintenance plan.
+ * IVM layout signature produced from the normalized maintenance {@code LogicalOlapTableSink}.
  *
- * <p>The canonical string records only normalized-plan properties that may change
- * IVM row-id or hidden-column layout, such as hidden output expressions, scan
- * identity, join child order, union arm order, and table sink column names and types.
- * The persisted signature stores only the SHA-256 digest. The canonical string and plan
- * tree are kept in memory for diagnostics during planning and refresh result publication.
+ * <p>The canonical string records the target table sink schema (column names and types),
+ * the live {@code RowIdHash} definition when used, and the base-table lineage expressions
+ * of every target-table {@code UNIQUE KEY} column (including {@code __DORIS_IVM_ROW_ID_COL__},
+ * visible keys, and {@code ivm_use_full_keys} hidden keys). The persisted signature stores
+ * only the SHA-256 digest. The canonical string and plan tree are kept in memory for
+ * diagnostics during planning and refresh result publication.
  *
  * <p>Example:
  * <pre>
  * canonicalString =
- *   IVM_LAYOUT_SIGNATURE_V1
- *   ROOT[plan=TABLE_SINK[columns=[...],child=PROJECT[hiddenOutputs=[...],child=SCAN[table=ctl.db.t]]]]
+ *   TABLE_SINK:
+ *     __DORIS_IVM_ROW_ID_COL__: INT
+ *     ...
+ *   UNIQUE_KEYS:
+ *     __DORIS_IVM_ROW_ID_COL__ = SLOT(ctl.db.t.id)
  * sha256 = 5a3f...e92c
  * </pre>
  */

@@ -74,8 +74,8 @@ public interface ConnectorPushdownOps {
      * by session configuration.</p>
      *
      * <p><b>Every shipped connector answers this deliberately; none of them merely inherits.</b> jdbc, paimon,
-     * maxcompute and the trino bridge return {@code false}; iceberg and elasticsearch state {@code true} at
-     * their own metadata class, each recording what it does with the predicate and that {@code true} is an
+     * maxcompute, iceberg and the trino bridge return {@code false}; elasticsearch states {@code true} at
+     * its own metadata class, recording what it does with the predicate and that {@code true} is an
      * accepted risk rather than a safety claim. hive and hudi declare nothing because for them the switch is
      * INERT — their scan planning ignores the residual filter entirely, and the predicate they do consume
      * arrives on the {@link #applyFilter} path, which is never gated on this method. A new connector should
@@ -83,5 +83,10 @@ public interface ConnectorPushdownOps {
      */
     default boolean supportsCastPredicatePushdown(ConnectorSession session) {
         return true;
+    }
+
+    /** Mixed catalogs resolve this against the plugin that owns the scan handle. */
+    default boolean supportsCastPredicatePushdown(ConnectorSession session, ConnectorTableHandle handle) {
+        return supportsCastPredicatePushdown(session);
     }
 }

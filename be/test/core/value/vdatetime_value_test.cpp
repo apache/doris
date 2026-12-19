@@ -21,6 +21,7 @@
 #include <gtest/gtest-test-part.h>
 
 #include <string>
+#include <string_view>
 
 #include "common/exception.h"
 #include "core/data_type_serde/datelike_serde_common.hpp"
@@ -28,6 +29,7 @@
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/test_config.h"
 #include "util/timezone_utils.h"
 
 namespace doris {
@@ -393,10 +395,12 @@ TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_fail
     }
 }
 
-TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero_date) {
-    const bool old_allow_zero_date = config::allow_zero_date;
-
+DORIS_TEST_CONFIG(VDateTimeValueTest,
+                  datelike_try_parse_fixed_canonical_datelike_prefix_zero_date) {
     config::allow_zero_date = true;
+}
+
+TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero_date) {
     {
         DateV2Value<DateV2ValueType> dt;
         EXPECT_EQ(try_parse_fixed_canonical_datelike_prefix("0000-00-00", 10, dt),
@@ -410,14 +414,12 @@ TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero
         EXPECT_EQ(dt.to_string(), "0000-01-01 11:22:33");
     }
 
-    config::allow_zero_date = false;
+    test::set_config(config::allow_zero_date, false);
     {
         DateV2Value<DateV2ValueType> dt;
         EXPECT_EQ(try_parse_fixed_canonical_datelike_prefix("0000-00-00", 10, dt),
                   DatelikeFastParseResult::FAIL);
     }
-
-    config::allow_zero_date = old_allow_zero_date;
 }
 
 TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {
@@ -456,6 +458,40 @@ TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {
         EXPECT_TRUE(date_v2.minute() == 0);
         EXPECT_TRUE(date_v2.second() == 0);
     }
+}
+
+TEST(VDateTimeValueTest, ParseOrdinalDateIgnoresPreviousTime) {
+    // Outside the lookup table, day number conversion validates the time in the destination.
+    DateV2Value<DateTimeV2ValueType> value(UINT64_MAX);
+    const std::string format = "%Y-%j %H:%i:%s";
+    const std::string input = "2100-060 12:34:56";
+    ASSERT_TRUE(
+            value.from_date_format_str(format.data(), format.size(), input.data(), input.size()));
+    EXPECT_EQ("2100-03-01 12:34:56.000000", value.to_string(6));
+}
+
+TEST(VDateTimeValueTest, ParseOrdinalDateWithCompositeTimeAndFraction) {
+    DateV2Value<DateTimeV2ValueType> value;
+    const std::string format = "%Y-%j %T.%f";
+    const std::string input = "2024-060 12:34:56.123456";
+    ASSERT_TRUE(
+            value.from_date_format_str(format.data(), format.size(), input.data(), input.size()));
+    EXPECT_EQ("2024-02-29 12:34:56.123456", value.to_string(6));
+}
+
+TEST(VDateTimeValueTest, ParseComputedDateWithOverlappingFields) {
+    DateV2Value<DateTimeV2ValueType> value(UINT64_MAX);
+    auto parse = [&](std::string_view format, std::string_view input) {
+        return value.from_date_format_str(format.data(), format.size(), input.data(), input.size());
+    };
+    // The last composite time wins over individual fields, and %f belongs to the outer format.
+    ASSERT_TRUE(parse("%Y-%j %T %r.%f %H", "2100-060 01:02:03 12:34:56 AM.012345 17"));
+    EXPECT_EQ("2100-03-01 00:34:56.012345", value.to_string(6));
+    ASSERT_TRUE(parse("%Y-%j %x-%v-%w", "2024-060 2024-01-1"));
+    EXPECT_EQ("2024-01-01 00:00:00.000000", value.to_string(6));
+    // The valid week date must not hide an out-of-range ordinal date.
+    EXPECT_FALSE(parse("%Y-%j %x-%v-%w", "9999-366 2024-01-1"));
+    EXPECT_FALSE(parse("%x-%v-%w %H:%i:%s", "2024-01-1 24:00:00"));
 }
 
 TEST(VDateTimeValueTest, datetime_v2_from_date_format_str_test) {

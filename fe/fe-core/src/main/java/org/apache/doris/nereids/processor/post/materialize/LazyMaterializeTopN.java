@@ -37,26 +37,24 @@ import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalGenerate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
-import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -68,34 +66,67 @@ import java.util.Set;
  */
 public class LazyMaterializeTopN extends PlanPostProcessor {
     private static final Logger LOG = LogManager.getLogger(LazyMaterializeTopN.class);
-    private boolean hasMaterialized = false;
+    private final Map<PhysicalTopN<?>, Boolean> externalSearchByTopN = new IdentityHashMap<>();
 
     @Override
     public Plan visitPhysicalTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
         try {
             Plan result = computeTopN(topN, ctx);
-            if (SessionVariable.isFeDebug()) {
-                Validator validator = new Validator();
-                validator.processRoot(result, ctx);
+            if (result != topN) {
+                if (SessionVariable.isFeDebug()) {
+                    new Validator().processRoot(result, ctx);
+                }
+                // Stop at the first successful TopN on this path. Sibling branches can fetch independently.
+                return result;
             }
-            return result;
         } catch (Exception e) {
             LOG.warn("lazy materialize topn failed", e);
             return topN;
         }
+        // An inner TopN can still defer columns needed by this TopN, including its order keys.
+        return super.visitPhysicalTopN(topN, ctx);
+    }
+
+    // Only TopNs can be queried again when the rewrite falls back to an inner sort.
+    @VisibleForTesting
+    boolean hasExternalSearch(Plan plan) {
+        if (plan instanceof PhysicalTopN) {
+            PhysicalTopN<?> topN = (PhysicalTopN<?>) plan;
+            Boolean cached = externalSearchByTopN.get(topN);
+            if (cached != null) {
+                return cached;
+            }
+            boolean result = hasExternalSearch(topN.child());
+            externalSearchByTopN.put(topN, result);
+            return result;
+        }
+        if (MaterializeProbeVisitor.isExternalSearch(plan)) {
+            return true;
+        }
+        for (Plan child : plan.children()) {
+            if (hasExternalSearch(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Plan computeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
-        if (hasMaterialized) {
+        // Keep the local sort directly below its merge or exchange. Only the final stage can fetch rows.
+        if (topN.getSortPhase().isLocal()) {
             return topN;
         }
-        if (SessionVariable.getTopNLazyMaterializationThreshold() < topN.getLimit()) {
+        // The threshold decides for the columns of tables, and a threshold of 0 or less turns it off. The columns of
+        // a search table function below this TopN are fetched late when the search's connector allowed it.
+        int threshold = SessionVariable.getTopNLazyMaterializationThreshold();
+        boolean thresholdAdmitsTopN = threshold > 0 && threshold >= topN.getLimit();
+        if (!thresholdAdmitsTopN && !hasExternalSearch(topN)) {
             return topN;
         }
         try {
             List<Slot> userVisibleOutput = ImmutableList.copyOf(topN.getOutput());
             List<Slot> effectiveOutput = ImmutableList.copyOf(topN.getOutput());
-            Plan result = doComputeTopN(topN, ctx, effectiveOutput);
+            Plan result = doComputeTopN(topN, ctx, effectiveOutput, thresholdAdmitsTopN);
             if (result == topN) {
                 return topN;
             }
@@ -107,7 +138,8 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         }
     }
 
-    private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput) {
+    private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput,
+            boolean thresholdAdmitsTopN) {
         Map<Slot, MaterializeSource> materializeMap = new HashMap<>();
         List<Slot> materializedSlots = new ArrayList<>();
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
@@ -131,7 +163,9 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
          */
         for (Slot slot : effectiveOutput) {
             Optional<MaterializeSource> source = computeMaterializeSource(topN, (SlotReference) slot,
-                    requiredMaterializedSlots);
+                    requiredMaterializedSlots)
+                    .filter(candidate -> thresholdAdmitsTopN
+                            || MaterializeProbeVisitor.isExternalSearch(candidate.relation));
             if (source.isPresent()) {
                 SlotReference baseSlot = source.get().baseSlot;
                 if (source.get().baseSlot.hasSubColPath()
@@ -224,7 +258,6 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             result = new PhysicalLazyMaterialize(result, result.getOutput(),
                     reOrderedMaterializedSlots, relationToLazySlotMap, relationToRowId, materializeMap,
                     null, ((AbstractPlan) result).getStats());
-            hasMaterialized = true;
         } else {
             List<Slot> reOrderedMaterializedSlots = new ArrayList<>();
             for (Slot slot : materializeInput) {
@@ -237,7 +270,6 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             result = new PhysicalLazyMaterialize(result, materializeInput,
                     reOrderedMaterializedSlots, relationToLazySlotMap, relationToRowId, materializeMap,
                     null, ((AbstractPlan) result).getStats());
-            hasMaterialized = true;
         }
         return result;
     }
@@ -324,10 +356,21 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
      *
      * <p>Therefore every slot consumed by this TopN and by the operators below it (its own order keys, the
      * expressions of every descendant operator and the slots that are required materialized already) is
-     * resolved through its identity alias chain. The only consumed slots that are not required are the ones
-     * {@link MaterializeProbeVisitor#isIndexLazyFilter} keeps lazy: {@link LazySlotPruning#visitPhysicalFilter}
-     * drops those from the scan's lazy slots for the same reason, so the scan keeps producing them for the
-     * predicate and nothing below the TopN can be starved. Project expressions are handled by
+     * resolved through its identity alias chain. The one read that does not count is a filter reading its own
+     * {@link MaterializeProbeVisitor#indexLazySlots}: {@link LazySlotPruning#visitPhysicalFilter} keeps those
+     * slots in the scan for the predicate. Another operator that reads such a slot still needs it, as the join
+     * does in
+     *
+     * <pre>
+     *   TopN(order by k)
+     *     HashJoin(body = s)
+     *       Project(body, body AS y, k)
+     *         TopN(order by k)
+     *           Filter(body MATCH_ANY 'error')
+     *             OlapScan
+     * </pre>
+     *
+     * where probing the outer output {@code y} resolves to {@code body}. Project expressions are handled by
      * {@link #collectProjectExprInputSlots}, which knows that a transparent {@code Alias(Slot)} output may
      * still be fetched lazily.
      *
@@ -342,42 +385,34 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         collectIdentityAliasMap(topN.child(), aliasToChild);
 
         Set<Slot> consumedSlots = new HashSet<>();
-        Set<Slot> indexLazySlots = new HashSet<>();
-        collectConsumedSlots(topN, consumedSlots, indexLazySlots);
+        collectConsumedSlots(topN, consumedSlots);
         consumedSlots.addAll(requiredMaterializedSlots);
         for (Slot slot : consumedSlots) {
-            if (!indexLazySlots.contains(slot)) {
-                collectAliasChain(slot, aliasToChild, requiredMaterializedSlots);
-            }
+            collectAliasChain(slot, aliasToChild, requiredMaterializedSlots);
         }
     }
 
     /** Collect the slots consumed by {@code plan} itself and by every operator below it. */
-    private void collectConsumedSlots(Plan plan, Set<Slot> consumedSlots, Set<Slot> indexLazySlots) {
+    private void collectConsumedSlots(Plan plan, Set<Slot> consumedSlots) {
         if (plan instanceof PhysicalSetOperation) {
             // Set operations are not materialized lazily, so nothing below them can be lazy either.
             return;
         }
-        if (!(plan instanceof PhysicalProject)) {
+        if (plan instanceof PhysicalFilter) {
+            // The scan keeps producing the index lazy slots for the filter, so only the filter's other slots count.
+            Set<Slot> indexLazySlots = MaterializeProbeVisitor.indexLazySlots((PhysicalFilter<?>) plan);
+            for (Slot slot : plan.getInputSlots()) {
+                if (!indexLazySlots.contains(slot)) {
+                    consumedSlots.add(slot);
+                }
+            }
+        } else if (!(plan instanceof PhysicalProject)) {
             // Project expressions are covered by collectProjectExprInputSlots, which keeps the input of a
             // transparent Alias(Slot) lazy because that alias output may still be fetched later.
             consumedSlots.addAll(plan.getInputSlots());
         }
-        if (plan instanceof PhysicalFilter
-                && MaterializeProbeVisitor.isIndexLazyFilter((PhysicalFilter<?>) plan)) {
-            indexLazySlots.addAll(plan.getInputSlots());
-        }
-        if (plan instanceof PhysicalGenerate) {
-            // PhysicalGenerate.getExpressions() exposes the generators only, while the lateral conjuncts
-            // are preserved by the implementation rule and executed by the generate itself. Generator
-            // outputs are produced by the generate, never by the child, exactly like LogicalGenerate.
-            PhysicalGenerate<?> generate = (PhysicalGenerate<?>) plan;
-            consumedSlots.addAll(Sets.difference(
-                    PlanUtils.fastGetInputSlots(generate.getConjuncts()),
-                    new HashSet<>(generate.getGeneratorOutput())));
-        }
         for (Plan child : plan.children()) {
-            collectConsumedSlots(child, consumedSlots, indexLazySlots);
+            collectConsumedSlots(child, consumedSlots);
         }
     }
 

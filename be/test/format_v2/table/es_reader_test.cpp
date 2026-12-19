@@ -220,7 +220,7 @@ protected:
 class NullableIntGreaterThanExpr final : public VExpr {
 public:
     NullableIntGreaterThanExpr(size_t block_position, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
               _value(value) {}
 

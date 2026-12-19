@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/PlanNodes_types.h>
 #include <glog/logging.h>
 #include <sys/types.h>
 
@@ -54,13 +53,9 @@
 class SipHash;
 
 namespace doris {
-template <TJoinOp::type JoinOpType>
-struct ProcessHashTableProbe;
-}
-
-namespace doris {
 class Arena;
 class ColumnSorter;
+struct ProcessHashTableProbeIndexes;
 } // namespace doris
 
 namespace doris {
@@ -76,9 +71,8 @@ class ColumnVector final : public COWHelper<IColumn, ColumnVector<T>> {
 private:
     using Self = ColumnVector;
     friend class COWHelper<IColumn, Self>;
-
-    template <TJoinOp::type JoinOpType>
-    friend struct doris::ProcessHashTableProbe;
+    // The hash join probe holds its index columns by value.
+    friend struct ProcessHashTableProbeIndexes;
 
     struct less;
     struct greater;
@@ -225,6 +219,8 @@ public:
     void update_hashes_with_value(uint64_t* __restrict hashes,
                                   const uint8_t* __restrict null_data) const override;
 
+    void update_equal_flags(EqualFlags& flags, const uint8_t* __restrict null_map) const override;
+
     size_t byte_size() const override { return data.size() * sizeof(data[0]); }
 
     size_t allocated_bytes() const override { return data.allocated_bytes(); }
@@ -253,6 +249,10 @@ public:
     int compare_at(size_t n, size_t m, const IColumn& rhs_, int nan_direction_hint) const override {
         return Compare::compare(
                 data[n], assert_cast<const Self&, TypeCheckOnRelease::DISABLE>(rhs_).data[m]);
+    }
+
+    bool can_use_partial_sort(size_t limit) const override {
+        return limit != 0 && static_cast<double>(limit) <= static_cast<double>(size()) / 8.0;
     }
 
     void get_permutation(bool reverse, size_t limit, int nan_direction_hint, HybridSorter& sorter,

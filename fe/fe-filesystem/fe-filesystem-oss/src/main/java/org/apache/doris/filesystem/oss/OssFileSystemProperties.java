@@ -80,10 +80,14 @@ public final class OssFileSystemProperties
             "com.aliyun.jindodata.oss.JindoOSS";
 
     @ConnectorProperty(names = {ENDPOINT, "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT",
-            "dlf.endpoint", "dlf.catalog.endpoint", "fs.oss.endpoint", "OSS_ENDPOINT"},
+            "fs.oss.endpoint", "OSS_ENDPOINT"},
             required = false,
             description = "The endpoint of OSS.")
     private String endpoint = "";
+
+    @ConnectorProperty(names = {"dlf.endpoint", "dlf.catalog.endpoint"}, required = false,
+            description = "The DLF metadata endpoint.")
+    private String dlfEndpoint = "";
 
     // Access-key aliases must not escape through typed diagnostic rendering.
     @ConnectorProperty(names = {ACCESS_KEY, "s3.access_key", "s3.access-key-id", "AWS_ACCESS_KEY",
@@ -102,8 +106,9 @@ public final class OssFileSystemProperties
             description = "The secret key of OSS.")
     private String secretKey = "";
 
+    // A DLF region must bind identically for metadata and storage, including the SDK spelling.
     @ConnectorProperty(names = {REGION, "s3.region", "AWS_REGION", "region", "REGION",
-            "dlf.region", "iceberg.rest.signing-region", "OSS_REGION"},
+            "dlf.region", "dlf.catalog.region", "iceberg.rest.signing-region", "OSS_REGION"},
             required = false,
             isRegionField = true,
             description = "The region of OSS.")
@@ -376,30 +381,18 @@ public final class OssFileSystemProperties
     private void normalize() {
         boolean dlfPublicAccess = ConnectorPropertiesUtils.parseBooleanProperty(
                 dlfAccessPublic, "dlf.access.public");
-        // Legacy AbstractS3CompatibleProperties.setEndpointIfPossible leg 2 (inherited by fe-core
-        // OSSProperties): derive the endpoint from the raw "uri" property when no endpoint key is
-        // set; parse failures are swallowed exactly like fe-core. Runs before the endpoint/region
-        // derivation so a uri-derived endpoint feeds region extraction and the standard-endpoint
-        // rewrite below, matching the legacy ordering.
+        String endpointForRegion = endpoint;
         if (StringUtils.isBlank(endpoint)) {
-            String derived = LegacyS3Uri.deriveEndpointQuietly(rawProperties, usePathStyle,
-                    forceParsingByStandardUrl);
-            if (StringUtils.isNotBlank(derived)) {
-                endpoint = derived;
+            endpointForRegion = StringUtils.defaultString(LegacyS3Uri.deriveEndpointQuietly(
+                    rawProperties, usePathStyle, forceParsingByStandardUrl));
+            if (ENDPOINT_PATTERN.matcher(endpointForRegion).matches()) {
+                endpoint = endpointForRegion;
             }
         }
-        if (StringUtils.isBlank(region) && StringUtils.isNotBlank(endpoint)) {
-            region = extractRegion(endpoint).orElse("");
+        if (StringUtils.isBlank(region)) {
+            region = extractRegion(endpointForRegion).or(() -> extractRegion(dlfEndpoint)).orElse("");
         }
         if (StringUtils.isBlank(endpoint) && StringUtils.isNotBlank(region)) {
-            endpoint = getOssEndpoint(region, dlfPublicAccess);
-        }
-        // Align fe-core OSSProperties.initNormalizeAndCheckProps: any endpoint that is not a
-        // standard OSS endpoint (e.g. the S3-compatible s3.<region>.aliyuncs.com spelling) is
-        // rewritten to oss-<region>[-internal].aliyuncs.com. Guarded on a non-blank region:
-        // with a blank region validate() throws first, exactly like fe-core.
-        if (StringUtils.isNotBlank(region)
-                && (StringUtils.isBlank(endpoint) || !ENDPOINT_PATTERN.matcher(endpoint).matches())) {
             endpoint = getOssEndpoint(region, dlfPublicAccess);
         }
     }

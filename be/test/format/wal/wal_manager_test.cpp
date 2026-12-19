@@ -28,6 +28,7 @@
 #include "io/fs/local_file_system.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -75,7 +76,7 @@ void WalManagerTest::_prepare() {
     }
 }
 void WalManagerTest::init() {
-    config::group_commit_wal_max_disk_limit = "100M";
+    test::set_config(config::group_commit_wal_max_disk_limit, "100M");
     _prepare();
     WARN_IF_ERROR(io::global_local_filesystem()->create_directory(
                           _wal_dir + "/" + std::to_string(_db_id) + "/" + std::to_string(_tb_id)),
@@ -106,13 +107,9 @@ void WalManagerTest::init() {
 }
 
 TEST_F(WalManagerTest, TestLastReplayWalFailedReason) {
-    const auto origin_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("WalTable.replay_wals.stop");
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove("WalTable.replay_wals.stop");
-        config::enable_debug_points = origin_enable_debug_points;
-    });
+    Defer defer([]() { DebugPoints::instance()->remove("WalTable.replay_wals.stop"); });
 
     const int64_t wal_id = 789;
     const std::string label = "test_last_replay_failed_reason";
@@ -141,81 +138,81 @@ TEST_F(WalManagerTest, TestDynamicWalSpaceLimt) {
     size_t wal_limit_bytes;
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "0%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "0%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 0);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "5%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "5%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     wal_limit_bytes = size_t(available_bytes * 0.05);
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, wal_limit_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "50%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "50%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     wal_limit_bytes = size_t(available_bytes * 0.5);
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, wal_limit_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "200%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "200%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     wal_limit_bytes = available_bytes * 2;
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, wal_limit_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "-10%";
+    test::set_config(config::group_commit_wal_max_disk_limit, "-10%");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::InternalError(""));
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, available_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "0";
+    test::set_config(config::group_commit_wal_max_disk_limit, "0");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 0);
 
     // 1M
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1048576";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1048576");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1048576);
 
     // 1G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1073741824";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1073741824");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1073741824);
 
     // 100G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "107374182400";
+    test::set_config(config::group_commit_wal_max_disk_limit, "107374182400");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 107374182400);
 
     // 1M
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1M";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1M");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1048576);
 
     // 1G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "1G";
+    test::set_config(config::group_commit_wal_max_disk_limit, "1G");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 1073741824);
 
     // 100G
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "100G";
+    test::set_config(config::group_commit_wal_max_disk_limit, "100G");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::OK());
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, 107374182400);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "-1024";
+    test::set_config(config::group_commit_wal_max_disk_limit, "-1024");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::InternalError(""));
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, available_bytes);
 
     _env->wal_mgr()->wal_limit_test_bytes = available_bytes;
-    config::group_commit_wal_max_disk_limit = "-1M";
+    test::set_config(config::group_commit_wal_max_disk_limit, "-1M");
     EXPECT_EQ(_env->wal_mgr()->_init_wal_dirs_info(), Status::InternalError(""));
     EXPECT_EQ(_env->wal_mgr()->wal_limit_test_bytes, available_bytes);
 }

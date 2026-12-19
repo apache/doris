@@ -43,6 +43,10 @@ class ColumnPredicate;
 
 struct IteratorRowRef;
 
+namespace io {
+struct FileReadAheadResources;
+}
+
 class StorageReadOptions {
 public:
     // Every storage read needs a statistics sink. Deleting the default constructor keeps copied
@@ -120,6 +124,7 @@ public:
     // Non-owning and initialized to a valid object by the constructor.
     OlapReaderStatistics* stats;
     bool use_page_cache = false;
+    bool skip_index_iterators = false;
     uint32_t block_row_max = 4096 - 32; // see https://github.com/apache/doris/pull/11816
     // Effective adaptive batch size byte budget.
     size_t preferred_block_size_bytes = 8388608UL;
@@ -141,6 +146,9 @@ public:
     // columns for orderby keys
     std::vector<uint32_t>* read_orderby_key_columns = nullptr;
     io::IOContext io_ctx;
+    // Bound by SegmentIterator to its source and reader-local stats/callbacks. Its columns share
+    // this binding and the query context carried by io_ctx.query_read_ahead.
+    std::shared_ptr<const io::FileReadAheadResources> file_read_ahead {};
     VExprContextSPtrs common_expr_ctxs_push_down;
     const std::set<int32_t>* output_columns = nullptr;
     // Extra storage key columns that are included only to keep the scan schema

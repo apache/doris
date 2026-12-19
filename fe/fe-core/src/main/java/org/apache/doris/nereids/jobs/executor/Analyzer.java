@@ -49,6 +49,7 @@ import org.apache.doris.nereids.rules.analysis.OneRowRelationExtractAggregate;
 import org.apache.doris.nereids.rules.analysis.OneRowRelationToProject;
 import org.apache.doris.nereids.rules.analysis.ProjectToGlobalAggregate;
 import org.apache.doris.nereids.rules.analysis.ProjectWithDistinctToAggregate;
+import org.apache.doris.nereids.rules.analysis.PushDownWhereThroughSearchTopN;
 import org.apache.doris.nereids.rules.analysis.QualifyToFilter;
 import org.apache.doris.nereids.rules.analysis.ReplaceExpressionByChildOutput;
 import org.apache.doris.nereids.rules.analysis.SubqueryToApply;
@@ -70,6 +71,7 @@ import java.util.List;
 public class Analyzer extends AbstractBatchJobExecutor {
 
     public static final List<RewriteJob> ANALYZE_JOBS = buildAnalyzeJobs();
+    public static final List<RewriteJob> IVM_ANALYZE_JOBS = buildIvmAnalyzeJobs();
 
     /**
      * constructor of Analyzer. For view, we only do bind relation since other analyze step will do by outer Analyzer.
@@ -114,10 +116,36 @@ public class Analyzer extends AbstractBatchJobExecutor {
         };
     }
 
+    /**
+     * Creates an analyzer that runs top-level IVM rewrite rules after semantic analysis completes.
+     * Kept separate from {@link #ANALYZE_JOBS} so nested sub-analyzers (CTE definitions/bodies,
+     * SQL views, and subquery expressions) do not run IVM rules prematurely on sub-plans.
+     */
+    public static Analyzer newIvmAnalyzer(CascadesContext cascadesContext) {
+        return new Analyzer(cascadesContext) {
+            @Override
+            public List<RewriteJob> getJobs() {
+                return IVM_ANALYZE_JOBS;
+            }
+        };
+    }
+
     private static List<RewriteJob> buildAnalyzeJobs() {
         return notTraverseChildrenOf(
                 ImmutableSet.of(LogicalView.class, LogicalCTEAnchor.class),
                 Analyzer::buildAnalyzerJobs
+        );
+    }
+
+    private static List<RewriteJob> buildIvmAnalyzeJobs() {
+        return notTraverseChildrenOf(
+                ImmutableSet.of(LogicalView.class, LogicalCTEAnchor.class),
+                () -> jobs(
+                        custom(RuleType.IVM_NORMALIZE_MTMV, IvmNormalizeMTMV::new),
+                        bottomUp(new IvmFullRefreshMTMV()),
+                        custom(RuleType.IVM_INCR_REFRESH_MTMV, IvmIncrRefreshMTMV::new),
+                        custom(RuleType.ADJUST_NULLABLE, () -> new AdjustNullable(true))
+                )
         );
     }
 
@@ -134,6 +162,9 @@ public class Analyzer extends AbstractBatchJobExecutor {
             ),
             topDown(new BindSink()),
             bottomUp(new CheckAnalysis(false)),
+            // Before HAVING, QUALIFY, subqueries and the optimizer add filters: here a filter over the TopN that
+            // merges a search table function's candidates is the WHERE written on the function.
+            topDown(new PushDownWhereThroughSearchTopN()),
             topDown(new FillUpQualifyMissingSlot()),
             bottomUp(
                     new OneRowRelationToProject(),
@@ -209,9 +240,6 @@ public class Analyzer extends AbstractBatchJobExecutor {
                     // merge normal filter and hidden column filter
                     new MergeFilters()
             ),
-            custom(RuleType.IVM_NORMALIZE_MTMV, IvmNormalizeMTMV::new),
-            bottomUp(new IvmFullRefreshMTMV()),
-            custom(RuleType.IVM_INCR_REFRESH_MTMV, IvmIncrRefreshMTMV::new),
             // for cte: analyze producer -> analyze consumer -> rewrite consumer -> rewrite producer,
             // in order to ensure cte consumer had right nullable attribute, need adjust nullable at analyze phase.
             custom(RuleType.ADJUST_NULLABLE, () -> new AdjustNullable(true))

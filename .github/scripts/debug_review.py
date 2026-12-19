@@ -16,7 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Submit an authorized PR snapshot and synchronize its verified result with the merge gate."""
+"""Submit an authorized PR snapshot. The cloud publisher supplies the verified gate receipt."""
 import hashlib
 import http.client
 import json
@@ -28,8 +28,12 @@ from urllib.parse import urlencode, urlsplit
 
 from review_github_api import decode_json, run_gh
 
-FC = "https://doris-c-trigger-mtjzjrppvu.cn-hongkong.fcapp.run/reviews"
+FC = "https://doris-cigger-hk-rcyzovlhbu.cn-hongkong.fcapp.run/reviews"
 AUDIENCE = "urn:apache:doris:ci:review"
+
+
+class ReviewSuperseded(ValueError):
+    pass
 
 
 class TransientHTTPError(Exception):
@@ -56,15 +60,14 @@ def json_request(url, token, body=None):
         conn.close()
 
 
-def fc(path, body, expected):
+def submit_to_fc(body):
     url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
     url += ("&" if "?" in url else "?") + urlencode({"audience": AUDIENCE})
-    # Each poll can outlive the previous GitHub OIDC token.
     for attempt in range(3):
         try:
             _, identity = json_request(url, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])
-            status, result = json_request(FC + path, identity["value"], body)
-            if status not in expected:
+            status, result = json_request(FC, identity["value"], body)
+            if status != 202:
                 raise ValueError(f"Unexpected FC HTTP {status}")
             return result
         except (OSError, http.client.HTTPException, TransientHTTPError):
@@ -80,13 +83,11 @@ def gh(path, *args):
 
 
 def requested_focus():
-    """None identifies the debug command. An empty string is a formal /review."""
     comment = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["comment"]["body"]
-    if comment.lower() == "run debugreview":
-        return None
-    if not comment.lower().startswith("/review"):
-        raise ValueError("Expected a review command")
-    return comment[len("/review"):].lstrip()
+    match = re.fullmatch(r"/review(?:[ \t\n\r](.*))?", comment, re.IGNORECASE | re.DOTALL | re.ASCII)
+    if not match:
+        raise ValueError("Expected /review with an optional focus")
+    return (match[1] or "").lstrip()
 
 
 def focus_suffix(focus):
@@ -143,83 +144,55 @@ def review(pr, head, base):
     request_id = "github:review:" + run
     repo_url = f"https://github.com/{repo}"
     run_url = f"{repo_url}/actions/runs/{run}"
-    pr_url = f"{repo_url}/pull/{pr}"
     source = f"code-review/source/automated/pr-{pr}/base-{base}"
 
     def current():
         live = gh(f"repos/{repo}/pulls/{pr}")
         return live["state"] == "open" and live["head"]["sha"] == head and live["base"]["sha"] == base
 
-    def write_status(context, state, description, target):
-        gh(f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"context={context}",
-           "-f", f"state={state}", "-f", f"description={description}", "-f", f"target_url={target}")
-
-    if not current():
-        print("PR changed before dispatch")
-        return
-    snapshot = dict(pr_number=pr, head_sha=head, base_sha=base)
-    def mark_pending():
-        description = f"Automated review is running for PR #{pr}."
-        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
-            print(f"aggregate_head={head}", file=outputs)
-        write_status("code-review", "pending", description, run_url)
-        write_status(source, "pending", description, run_url)
-
     focus = requested_focus()
-    formal = focus is not None
-    if formal:
-        mark_pending()
+    rerun = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")) > 1
+    if not current():
+        raise ReviewSuperseded("The PR snapshot changed before dispatch. Post a new /review on the open PR.")
+    if rerun:
+        # FC and its inbox deduplicate by run ID across GitHub reruns. A run
+        # that already authorized another snapshot needs a new /review event.
+        expected = f"fc-review/v1/{pr}/{head}/{base}{focus_suffix(focus)}"
+        pages = gh(f"repos/{repo}/actions/runs/{run}/jobs?filter=all&per_page=100", "--paginate", "--slurp")
+        for page in pages:
+            for job in page["jobs"]:
+                if (job["conclusion"] == "success" and job["name"].startswith("fc-review/v1/")
+                        and job["name"] != expected):
+                    raise ReviewSuperseded("This run authorized a different PR snapshot. Post a new /review.")
+    snapshot = dict(pr_number=pr, head_sha=head, base_sha=base)
+    for context in ("code-review", source):
+        gh(f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"context={context}",
+           "-f", "state=pending", "-f", "description=Waiting for the cloud review receipt.",
+           "-f", f"target_url={run_url}")
+    payload = dict(snapshot, review_focus=focus) if focus else snapshot
+    try:
         if len(focus.encode()) > 8192:
             raise ValueError("The cloud review focus exceeds 8192 UTF-8 bytes")
-    payload = dict(snapshot, review_focus=focus) if focus else snapshot
-    receipt = fc("", payload, (202,))
-    if receipt.get("request_id") != request_id:
-        raise ValueError("Receipt belongs to another run")
-    print(f"Submitted {request_id} for PR #{pr}", flush=True)
-    pending = formal
-    while True:
-        row = fc("/status", {"request_id": request_id}, (200, 202))
-        if row.get("request_id") != request_id:
-            raise ValueError("Status belongs to another run")
-        state = row["state"]
-        if state != "awaiting_status":
-            if (any(row.get(k) != v for k, v in snapshot.items())
-                    or type(row.get("preview_only")) is not bool):
-                raise ValueError("Status does not match the authorized snapshot")
-            if formal and (row["preview_only"] or state == "previewed"):
-                raise RuntimeError("The default review requires a publishing cloud worker")
-            if formal and state == "completed":
-                if row["result"].get("gate_receipt") is not True:
-                    raise RuntimeError("The cloud publisher did not record a gate receipt")
-                verdict(row["result"], pr_url, run_url, pr)
-                return
-            if state == "previewed":
-                print("ECS completed a preview")
-                return
-            if state == "superseded":
-                print("PR changed during review")
-                return
-            if state == "completed" and not row["preview_only"] and row["result"].get("gate_receipt") is True:
-                verdict(row["result"], pr_url, run_url, pr)
-                if not pending:
-                    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
-                        print(f"aggregate_head={head}", file=outputs)
-                print(f"Cloud publisher recorded the verdict for {row['result']['review_url']}")
-                return
-            if not row["preview_only"] and not pending:
-                if not current():
-                    return
-                mark_pending()
-                pending = True
-            if state == "completed" and not row["preview_only"]:
-                value = verdict(row["result"], pr_url, run_url, pr)
-                if current():
-                    write_status(source, *value)
-                    print(f"Recorded {value[0]} for {row['result']['review_url']}")
-                return
-            if state not in {"queued", "running", "publishing", "uncertain"}:
-                raise RuntimeError(f"Review ended with state {state}")
-        time.sleep(30)
+        receipt = submit_to_fc(payload)
+        if receipt.get("request_id") != request_id:
+            raise ValueError("Receipt belongs to another run")
+    except Exception:
+        gh(f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"context={source}",
+           "-f", "state=error", "-f", f"description=Cloud review submission failed for PR #{pr}.",
+           "-f", f"target_url={run_url}")
+        raise
+    print(f"FC accepted {request_id} for PR #{pr}. The cloud publisher will report the result.")
+
+
+def submit_current_review():
+    try:
+        review(int(os.environ["PR_NUMBER"]), os.environ["HEAD_SHA"], os.environ["BASE_SHA"])
+    except ReviewSuperseded as exc:
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+            print("superseded=true", file=output)
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+            print(f"Review was not submitted. {exc}", file=summary)
+        raise SystemExit(str(exc)) from None
 
 
 if __name__ == "__main__":
@@ -228,4 +201,4 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--focus-suffix"]:
         print("focus_suffix=" + focus_suffix(requested_focus()))
     else:
-        review(int(os.environ["PR_NUMBER"]), os.environ["HEAD_SHA"], os.environ["BASE_SHA"])
+        submit_current_review()

@@ -43,6 +43,8 @@
 #include "storage/index/inverted/snii/writer/posting_window_emitter.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
+#include "util/debug_points.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -258,6 +260,19 @@ uint64_t golden_digest(const std::string& name, const TabletIndex& meta) {
     return fnv1a64(bytes);
 }
 
+// The digest of the corpus written with dense norms forced, the form every index had before the
+// writer chose between dense and sparse norms.
+uint64_t dense_norms_digest(const std::string& name, const TabletIndex& meta) {
+    const bool debug_points_were_enabled = config::enable_debug_points;
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->clear();
+    DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
+    const uint64_t digest = golden_digest(name, meta);
+    DebugPoints::instance()->clear();
+    test::set_config(config::enable_debug_points, debug_points_were_enabled);
+    return digest;
+}
+
 // Writes `rows` through the production stack and returns the size of the segment file.
 size_t written_size(const std::string& name, const TabletIndex& meta,
                     const std::vector<std::string>& rows) {
@@ -282,32 +297,23 @@ protected:
     void SetUp() override {
         // Pin every live config the write path reads, so the digests do not move
         // under future default changes.
-        _saved_dict_lvl = config::snii_dict_block_zstd_level;
-        _saved_prx_lvl = config::snii_prx_zstd_level;
-        _saved_prx_load_lvl = config::snii_prx_zstd_level_direct_load;
-        _saved_prx_saving = config::snii_prx_zstd_min_saving_percent;
         assert_ok(io::global_local_filesystem()->delete_directory(kTestDir));
         assert_ok(io::global_local_filesystem()->create_directory(kTestDir));
-        config::snii_dict_block_zstd_level = 3;
-        config::snii_prx_zstd_level = 3;
-        config::snii_prx_zstd_level_direct_load = 3;
-        config::snii_prx_zstd_min_saving_percent = 0;
     }
 
     void TearDown() override {
-        config::snii_dict_block_zstd_level = _saved_dict_lvl;
-        config::snii_prx_zstd_level = _saved_prx_lvl;
-        config::snii_prx_zstd_level_direct_load = _saved_prx_load_lvl;
-        config::snii_prx_zstd_min_saving_percent = _saved_prx_saving;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
 private:
-    int32_t _saved_dict_lvl = 3;
-    int32_t _saved_prx_lvl = 3;
-    int32_t _saved_prx_load_lvl = 3;
-    int32_t _saved_prx_saving = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(SniiWriterGoldenBytes) {
+    config::snii_dict_block_zstd_level = 3;
+    config::snii_prx_zstd_level = 3;
+    config::snii_prx_zstd_level_direct_load = 3;
+    config::snii_prx_zstd_min_saving_percent = 0;
+}
 
 // Whole-image digests re-harvested after core metadata stopped writing an empty
 // norms section reference (SniiSectionRefsPB.norms is optional; production writers
@@ -319,8 +325,12 @@ private:
 // Whole-image digests re-harvested for the protobuf v1 metadata layout. They
 // still pin posting bytes together with every framing, directory, and metadata
 // byte, so future format changes remain explicit.
-constexpr uint64_t kGoldenEnglishPhrase = 0x8157f9dd81c5397cULL;
-constexpr uint64_t kGoldenUnicodePhrase = 0x9e2a4ba4abedaef9ULL;
+// The corpus has 4 NULL rows among 12, so the analyzed indexes now keep sparse norms, and their
+// digests moved. Written with dense norms forced, they keep their earlier digests.
+constexpr uint64_t kGoldenEnglishPhrase = 0x3d26e539492c3b63ULL;
+constexpr uint64_t kGoldenUnicodePhrase = 0x7074a5beaa075dbfULL;
+constexpr uint64_t kGoldenEnglishPhraseDenseNorms = 0x8157f9dd81c5397cULL;
+constexpr uint64_t kGoldenUnicodePhraseDenseNorms = 0x9e2a4ba4abedaef9ULL;
 constexpr uint64_t kGoldenKeywordDocsOnly = 0x27cec04c70573201ULL;
 
 // The default of the knob is part of the written format's behavior: the fixture above pins it to 0
@@ -330,9 +340,8 @@ TEST(SniiWriterPrxZstdSaving, DefaultLetsEachIndexSpendItsBudget) {
 }
 
 TEST(SniiWriterPrxZstdSaving, NegativeConfigGivesEachIndexABudget) {
-    const int32_t saved = config::snii_prx_zstd_min_saving_percent;
     const auto resolve = [](int32_t value) {
-        config::snii_prx_zstd_min_saving_percent = value;
+        test::set_config(config::snii_prx_zstd_min_saving_percent, value);
         doris::snii::writer::SniiIndexInput input;
         input.config = doris::snii::format::IndexConfig::kDocsPositions;
         snii_resolve_index_write_params(/*is_direct_load=*/true, /*has_norms=*/false, &input);
@@ -344,7 +353,6 @@ TEST(SniiWriterPrxZstdSaving, NegativeConfigGivesEachIndexABudget) {
     EXPECT_FALSE(resolve(30).prx_zstd_budget);
     EXPECT_EQ(resolve(30).prx_window_limits.zstd_min_saving_percent, 30);
     EXPECT_EQ(resolve(150).prx_window_limits.zstd_min_saving_percent, 100);
-    config::snii_prx_zstd_min_saving_percent = saved;
 }
 
 // Every document repeats the same positions, so a window is far smaller as zstd than as PFOR.
@@ -362,13 +370,13 @@ TEST_F(SniiWriterGoldenBytes, PrxZstdMinSavingConfigReachesTheWriter) {
     }
     const TabletIndex meta =
             make_meta({{"parser", "unicode"}, {"lower_case", "true"}, {"support_phrase", "true"}});
-    config::snii_prx_zstd_min_saving_percent = 0;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, 0);
     const size_t smallest = written_size("saving_0", meta, rows);
-    config::snii_prx_zstd_min_saving_percent = 30;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, 30);
     const size_t thirty = written_size("saving_30", meta, rows);
-    config::snii_prx_zstd_min_saving_percent = 100;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, 100);
     const size_t never_zstd = written_size("saving_100", meta, rows);
-    config::snii_prx_zstd_min_saving_percent = -1;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, -1);
     const size_t budgeted = written_size("saving_budget", meta, rows);
     EXPECT_EQ(thirty, smallest);
     EXPECT_EQ(budgeted, smallest);
@@ -382,6 +390,10 @@ TEST_F(SniiWriterGoldenBytes, EnglishPhrase) {
     EXPECT_EQ(digest, kGoldenEnglishPhrase)
             << "actual=0x" << std::hex << digest
             << " -- token-path output changed; see file header before re-harvesting";
+    const uint64_t dense_digest = dense_norms_digest("english_phrase_dense", meta);
+    EXPECT_EQ(dense_digest, kGoldenEnglishPhraseDenseNorms)
+            << "actual=0x" << std::hex << dense_digest
+            << " -- dense norms output changed; see file header before re-harvesting";
 }
 
 TEST_F(SniiWriterGoldenBytes, UnicodePhrase) {
@@ -391,6 +403,10 @@ TEST_F(SniiWriterGoldenBytes, UnicodePhrase) {
     EXPECT_EQ(digest, kGoldenUnicodePhrase)
             << "actual=0x" << std::hex << digest
             << " -- token-path output changed; see file header before re-harvesting";
+    const uint64_t dense_digest = dense_norms_digest("unicode_phrase_dense", meta);
+    EXPECT_EQ(dense_digest, kGoldenUnicodePhraseDenseNorms)
+            << "actual=0x" << std::hex << dense_digest
+            << " -- dense norms output changed; see file header before re-harvesting";
 }
 
 TEST_F(SniiWriterGoldenBytes, KeywordDocsOnly) {

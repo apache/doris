@@ -41,6 +41,7 @@
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/types.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
 #include "util/json/path_in_data.h"
 
@@ -713,11 +714,12 @@ TEST(ExternalColMetaUtilTest, BuildSegmentAndVerifyDataAndFooterMeta) {
         field = Field::create_field<TYPE_INT>(int32_t(rid * 10 + cid));
     };
 
+    const test::ScopedTempDirectory segment_dir("external_col_meta_segment");
     std::shared_ptr<Segment> segment;
     std::string segment_path;
     build_segment(opts, tablet_schema,
                   /*segment_id=*/0, tablet_schema, nrows, generator, &segment,
-                  std::string(kTestDir), &segment_path);
+                  segment_dir.path().string(), &segment_path);
 
     ASSERT_NE(segment, nullptr);
 
