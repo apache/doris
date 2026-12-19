@@ -38,20 +38,22 @@ bool ConditionCache::lookup(const KeyType& key, ConditionCacheHandle* handle) {
 
 template <typename KeyType>
 void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool>> result,
-                            int64_t base_granule) {
+                            int64_t base_granule, std::shared_ptr<roaring::Roaring> matching_rows) {
     auto encoded_key = key.encode();
     if (encoded_key.empty()) {
         return;
     }
     std::unique_ptr<ConditionCache::CacheValue> cache_value_ptr =
             std::make_unique<ConditionCache::CacheValue>();
+    const size_t charge =
+            result->capacity() + (matching_rows ? matching_rows->getSizeInBytes() : 0);
+    cache_value_ptr->matching_rows = std::move(matching_rows);
     cache_value_ptr->filter_result = result;
     cache_value_ptr->base_granule = base_granule;
 
     ConditionCacheHandle(
-            this,
-            LRUCachePolicy::insert(key.encode(), (void*)cache_value_ptr.release(),
-                                   result->capacity(), result->capacity(), CachePriority::NORMAL));
+            this, LRUCachePolicy::insert(key.encode(), (void*)cache_value_ptr.release(), charge,
+                                         charge, CachePriority::NORMAL));
 }
 
 // Explicit template instantiations
@@ -60,10 +62,10 @@ template bool ConditionCache::lookup<ConditionCache::CacheKey>(const CacheKey& k
 template bool ConditionCache::lookup<ConditionCache::ExternalCacheKey>(
         const ExternalCacheKey& key, ConditionCacheHandle* handle);
 template void ConditionCache::insert<ConditionCache::CacheKey>(
-        const CacheKey& key, std::shared_ptr<std::vector<bool>> filter_result,
-        int64_t base_granule);
+        const CacheKey& key, std::shared_ptr<std::vector<bool>> filter_result, int64_t base_granule,
+        std::shared_ptr<roaring::Roaring>);
 template void ConditionCache::insert<ConditionCache::ExternalCacheKey>(
         const ExternalCacheKey& key, std::shared_ptr<std::vector<bool>> filter_result,
-        int64_t base_granule);
+        int64_t base_granule, std::shared_ptr<roaring::Roaring>);
 
 } // namespace doris::segment_v2

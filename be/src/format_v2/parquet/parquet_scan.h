@@ -104,6 +104,8 @@ bool variant_projection_carries_residuals(const ParquetColumnSchema& schema,
 void prune_variant_residual_columns(const ParquetColumnSchema& schema,
                                     format::LocalColumnIndex* projection);
 
+uint16_t select_cached_rows(const ConditionCacheContext& ctx, int64_t first_row, uint16_t count,
+                            SelectionVector* selection, IColumn::Filter* mask);
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats);

@@ -747,9 +747,16 @@ sequenceDiagram
   end
 ```
 
-On a hit, only granules explicitly proven unnecessary by the bitmap are removed. Rows outside
+A granule hit removes only granules explicitly proven unnecessary by the bitmap. Rows outside
 bitmap coverage remain candidates. On a miss, granules containing surviving rows are marked,
 trading granularity for reuse and smaller cache entries.
+
+Version 2 also records matching file row numbers for immutable Parquet objects with an
+explicit S3 endpoint. It requires a complete split, at most 8192 granules per file, all
+runtime filters present and only runtime predicates safe for selected-row evaluation.
+Delete filters and row-ID reads are excluded. Publish the union only after all children
+reach EOF with the same key. A hit narrows covered batches before predicate evaluation.
+Uncovered batches retain all candidates, and surviving rows still run the predicates.
 
 ### 10.2 Adaptive Batches
 

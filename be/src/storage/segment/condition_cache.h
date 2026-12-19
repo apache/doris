@@ -52,6 +52,10 @@ struct ConditionCacheContext {
     int64_t base_granule = 0;                         // global granule index of filter_result[0]
     size_t num_granules = 0; // authoritative bitmap length; excludes allocation-only guard bits
     static constexpr int GRANULE_SIZE = 2048;
+    // Optional absolute file row IDs for immutable splits. Keep the coarse
+    // bitmap as the coverage boundary and fallback for every reader.
+    static constexpr size_t MAX_ROW_GRANULES = 8192;
+    std::shared_ptr<roaring::Roaring> matching_rows;
 };
 
 // Coordinates condition-cache MISS results produced by row-group children of one BE-local source
@@ -66,6 +70,7 @@ struct ConditionCacheSplitContext {
     std::optional<std::string> encoded_key;
     int64_t base_granule = 0;
     std::vector<bool> merged_filter_result;
+    std::shared_ptr<roaring::Roaring> merged_rows;
 };
 
 namespace segment_v2 {
@@ -97,6 +102,7 @@ public:
     class CacheValue : public LRUCacheValueBase {
     public:
         std::shared_ptr<std::vector<bool>> filter_result;
+        std::shared_ptr<roaring::Roaring> matching_rows;
         // The bitmap coordinate system is part of the cached result. A later scan may prune a
         // different first row group, so it must not derive this origin from its current plan.
         int64_t base_granule = 0;
@@ -105,6 +111,7 @@ public:
     // Cache key for external tables (Hive ORC/Parquet)
     struct ExternalCacheKey {
         static constexpr uint8_t BASE_GRANULE_AWARE_VERSION = 1;
+        static constexpr uint8_t ROW_MASK_VERSION = 2;
 
         ExternalCacheKey() = default;
         ExternalCacheKey(const std::string& path_, int64_t modification_time_, int64_t file_size_,
@@ -162,7 +169,8 @@ public:
 
     template <typename KeyType>
     void insert(const KeyType& key, std::shared_ptr<std::vector<bool>> filter_result,
-                int64_t base_granule = 0);
+                int64_t base_granule = 0,
+                std::shared_ptr<roaring::Roaring> matching_rows = nullptr);
 };
 
 class ConditionCacheHandle {
@@ -197,6 +205,11 @@ public:
             return nullptr;
         }
         return ((ConditionCache::CacheValue*)_cache->value(_handle))->filter_result;
+    }
+
+    std::shared_ptr<roaring::Roaring> get_matching_rows() const {
+        DORIS_CHECK(_cache != nullptr);
+        return static_cast<ConditionCache::CacheValue*>(_cache->value(_handle))->matching_rows;
     }
 
     int64_t get_base_granule() const {

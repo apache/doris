@@ -1505,9 +1505,43 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
                     HashUtil::xxHash64WithSeed(timezone->data(), timezone->size(), cache_digest);
         }
     }
-    _condition_cache_key = segment_v2::ConditionCache::ExternalCacheKey(
-            file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
-            segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
+    // Refined children share the source key. The planning reader must not
+    // repeat their row-mask work or count their skipped rows a second time.
+    using Key = segment_v2::ConditionCache::ExternalCacheKey;
+    const int64_t total_rows = _data_reader.reader->get_total_rows();
+    // An immutable object path identifies bytes only within its storage namespace.
+    // Do not cache exact row ordinals without an explicit object-store endpoint.
+    const auto& properties = _system_properties->properties;
+    const auto endpoint = properties.find("AWS_ENDPOINT");
+    const bool scoped = _system_properties->system_type == TFileType::FILE_S3 &&
+                        endpoint != properties.end() && !endpoint->second.empty();
+    if (scoped) {
+        for (const char* key :
+             {"provider", "AWS_REGION", "AWS_ENDPOINT", "AWS_NEED_OVERRIDE_ENDPOINT"}) {
+            if (auto it = properties.find(key); it != properties.end()) {
+                cache_digest = HashUtil::xxHash64WithSeed(it->first.data(), it->first.size(),
+                                                          cache_digest);
+                cache_digest = HashUtil::xxHash64WithSeed(it->second.data(), it->second.size(),
+                                                          cache_digest);
+            }
+        }
+    }
+    const bool row_level =
+            scoped && _condition_cache_split_participating && _format == FileFormat::PARQUET &&
+            file.is_immutable && _all_runtime_filters_applied_for_split &&
+            !file_request.row_ids.has_value() && total_rows > 0 &&
+            std::cmp_less_equal(total_rows, ConditionCacheContext::MAX_ROW_GRANULES *
+                                                    ConditionCacheContext::GRANULE_SIZE) &&
+            std::ranges::all_of(file_request.conjuncts, [](const auto& ctx) {
+                // RF wrappers keep the predicate outside VExpr::_children. Check the
+                // actual expression before omitting rows that could raise an error.
+                const auto& root = ctx->root();
+                const auto impl = root->get_impl();
+                return root->is_rf_wrapper() && impl && impl->is_safe_to_execute_on_selected_rows();
+            });
+    _condition_cache_key =
+            Key(file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
+                row_level ? Key::ROW_MASK_VERSION : Key::BASE_GRANULE_AWARE_VERSION);
     _condition_cache_initialized = true;
 
     segment_v2::ConditionCacheHandle handle;
@@ -1516,7 +1550,6 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
         _condition_cache = handle.get_filter_result();
         ++_condition_cache_hit_count;
     } else {
-        const int64_t total_rows = _data_reader.reader->get_total_rows();
         if (total_rows <= 0) {
             return Status::OK();
         }
@@ -1531,6 +1564,11 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     if (_condition_cache != nullptr) {
         _condition_cache_ctx = std::make_shared<ConditionCacheContext>();
         _condition_cache_ctx->is_hit = condition_cache_hit;
+        if (row_level) {
+            _condition_cache_ctx->matching_rows = condition_cache_hit
+                                                          ? handle.get_matching_rows()
+                                                          : std::make_shared<roaring::Roaring>();
+        }
         _condition_cache_ctx->filter_result = _condition_cache;
         _condition_cache_ctx->num_granules = _condition_cache->size();
         if (condition_cache_hit) {
@@ -1548,6 +1586,7 @@ void TableReader::_finalize_reader_condition_cache() {
         const bool complete_miss = _condition_cache_initialized &&
                                    !_condition_cache_split_invalid && _current_reader_reached_eof;
         std::shared_ptr<std::vector<bool>> published_filter;
+        std::shared_ptr<roaring::Roaring> published_rows;
         int64_t published_base_granule = 0;
         {
             std::lock_guard lock(_condition_cache_split_context->lock);
@@ -1568,7 +1607,8 @@ void TableReader::_finalize_reader_condition_cache() {
                 split_context.cache_hit_seen = true;
             } else if (!complete_miss) {
                 split_context.valid = false;
-            } else if (_condition_cache_ctx != nullptr && _condition_cache != nullptr) {
+            } else if (split_context.valid && _condition_cache_ctx != nullptr &&
+                       _condition_cache != nullptr) {
                 DORIS_CHECK(_condition_cache_ctx->num_granules <= _condition_cache->size());
                 const int64_t local_base = _condition_cache_ctx->base_granule;
                 const size_t local_size = _condition_cache_ctx->num_granules;
@@ -1582,7 +1622,12 @@ void TableReader::_finalize_reader_condition_cache() {
                     const int64_t local_end = local_base + cast_set<int64_t>(local_size);
                     const int64_t combined_base = std::min(split_context.base_granule, local_base);
                     const int64_t combined_end = std::max(merged_end, local_end);
-                    if (combined_base != split_context.base_granule || combined_end != merged_end) {
+                    if (_condition_cache_ctx->matching_rows &&
+                        std::cmp_greater(combined_end - combined_base,
+                                         ConditionCacheContext::MAX_ROW_GRANULES)) {
+                        split_context.valid = false;
+                    } else if (combined_base != split_context.base_granule ||
+                               combined_end != merged_end) {
                         std::vector<bool> combined(cast_set<size_t>(combined_end - combined_base),
                                                    false);
                         for (size_t index = 0; index < split_context.merged_filter_result.size();
@@ -1594,7 +1639,14 @@ void TableReader::_finalize_reader_condition_cache() {
                         split_context.merged_filter_result = std::move(combined);
                     }
                 }
-                for (size_t index = 0; index < local_size; ++index) {
+                if (split_context.valid && _condition_cache_ctx->matching_rows) {
+                    if (split_context.merged_rows) {
+                        *split_context.merged_rows |= *_condition_cache_ctx->matching_rows;
+                    } else {
+                        split_context.merged_rows = std::move(_condition_cache_ctx->matching_rows);
+                    }
+                }
+                for (size_t index = 0; split_context.valid && index < local_size; ++index) {
                     const auto merged_index =
                             cast_set<size_t>(local_base - split_context.base_granule) + index;
                     split_context.merged_filter_result[merged_index] =
@@ -1609,6 +1661,7 @@ void TableReader::_finalize_reader_condition_cache() {
                 !split_context.cache_hit_seen && !split_context.merged_filter_result.empty()) {
                 // A source-level entry is visible only after every physical child reaches EOF;
                 // publishing an earlier partial MISS would let a sibling HIT skip valid rows.
+                published_rows = std::move(split_context.merged_rows);
                 published_base_granule = split_context.base_granule;
                 published_filter = std::make_shared<std::vector<bool>>(
                         std::move(split_context.merged_filter_result));
@@ -1617,7 +1670,7 @@ void TableReader::_finalize_reader_condition_cache() {
         if (published_filter != nullptr) {
             if (auto* cache = segment_v2::ConditionCache::instance(); cache != nullptr) {
                 cache->insert(_condition_cache_key, std::move(published_filter),
-                              published_base_granule);
+                              published_base_granule, std::move(published_rows));
             }
         }
         _condition_cache = nullptr;
