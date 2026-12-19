@@ -50,6 +50,16 @@ log_error() {
     exit 1
 }
 
+# MySQL reads the credentials from the option file without putting them on the command line.
+MYSQL_CLIENT_OPTIONS=(-uroot)
+if [[ -n "${DORIS_MYSQL_DEFAULTS_FILE:-}" ]]; then
+    if [[ ! -f "$DORIS_MYSQL_DEFAULTS_FILE" || ! -r "$DORIS_MYSQL_DEFAULTS_FILE" ]]; then
+        log_error "DORIS_MYSQL_DEFAULTS_FILE must name a readable MySQL option file"
+    fi
+    MYSQL_CLIENT_OPTIONS=("--defaults-file=$DORIS_MYSQL_DEFAULTS_FILE")
+fi
+readonly -a MYSQL_CLIENT_OPTIONS
+
 # Check whether it is a source file call
 is_sourced() {
     [ "${#FUNCNAME[@]}" -ge 2 ] && 
@@ -166,14 +176,14 @@ check_be_status() {
     while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
         if [ "$1" = "true" ]; then
             # Check FE status
-            if mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+            if mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
                 -N -e "SHOW FRONTENDS" 2>/dev/null | grep -w "${MASTER_FE_IP}" &>/dev/null; then
                 log_info "Master FE is ready"
                 return 0
             fi
         else
             # Check BE status
-            if mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+            if mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
                 -N -e "SHOW BACKENDS" 2>/dev/null | grep -w "${CURRENT_BE_IP}" | grep -w "${CURRENT_BE_PORT}" | grep -w "true" &>/dev/null; then
                 log_info "BE node is ready"
                 return 0
@@ -210,11 +220,11 @@ process_init_files() {
                 ;;
             *.sql)    
                 log_info "Executing SQL file $f"
-                mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" < "$f"
+                mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" < "$f"
                 ;;
             *.sql.gz)  
                 log_info "Executing compressed SQL file $f"
-                gunzip -c "$f" | mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}"
+                gunzip -c "$f" | mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}"
                 ;;
             *)         
                 log_warn "Ignoring $f"
