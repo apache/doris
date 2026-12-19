@@ -79,6 +79,28 @@ public class ProfileCompletionStateTest {
     }
 
     @Test
+    public void renderingDoesNotWaitForProfileMonitor() throws Exception {
+        Profile profile = profile();
+        ExecutionProfile execution = profile.getExecutionProfiles().get(0);
+        execution.addFragmentBackend(new PlanFragmentId(0), 1L);
+        profile.markQueryFinished();
+        report(execution, "127.0.0.1", true);
+        ExecutorService renderer = Executors.newSingleThreadExecutor();
+        try {
+            // updateSummary() holds this monitor while it takes ProfileManager's write lock, and
+            // ProfileManager renders under its read lock, so rendering must not need the monitor.
+            synchronized (profile) {
+                Future<String> rendered = renderer.submit(profile::getProfileByLevel);
+                Assert.assertTrue(rendered.get(10, TimeUnit.SECONDS)
+                        .contains("Profile Completion State: COMPLETE"));
+            }
+        } finally {
+            renderer.shutdownNow();
+            Assert.assertTrue(renderer.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     public void waitsForEveryBackendAndRejectsStaleReports() {
         Profile profile = profile();
         ExecutionProfile execution = profile.getExecutionProfiles().get(0);
