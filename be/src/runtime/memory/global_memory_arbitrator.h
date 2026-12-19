@@ -91,7 +91,7 @@ public:
     }
 
     static bool reserve_process_memory(int64_t bytes);
-    static bool try_reserve_process_memory(int64_t bytes);
+    static bool try_reserve_process_memory(int64_t bytes, int64_t headroom = 0);
     static void shrink_process_reserved(int64_t bytes);
 
     static inline int64_t process_reserved_memory() {

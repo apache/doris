@@ -2226,7 +2226,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
         }
     };
     if (select_vector.has_filter() && !has_nulls) {
-        selection = select_vector.consume_filtered_non_null_selection();
+        select_vector.consume_filtered_non_null_selection(selection);
     } else {
         if (select_vector.has_filter()) {
             build_selection.template operator()<true>();
@@ -2560,7 +2560,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
     if (num_nulls == 0) {
         if (num_selected == 0) {
             RETURN_IF_ERROR(_page_decoder->skip_values(num_values));
-        } else if (num_selected <= num_values / 16) {
+        } else if (num_selected <= num_values / SPARSE_DICTIONARY_RATIO) {
             // A short survivor run should not require a full-page ID allocation. The range
             // decoder still validates the IDs in the skipped gaps.
             SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);

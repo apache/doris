@@ -113,9 +113,9 @@ std::string WorkloadGroup::debug_string() const {
             _remote_scan_bytes_per_second);
 }
 
-bool WorkloadGroup::try_add_wg_refresh_interval_memory_growth(int64_t size) {
+bool WorkloadGroup::try_add_wg_refresh_interval_memory_growth(int64_t size, int64_t headroom) {
     auto realtime_total_mem_used =
-            _total_mem_used + _wg_refresh_interval_memory_growth.load() + size;
+            _total_mem_used + _wg_refresh_interval_memory_growth.load() + size + headroom;
     if (((double)realtime_total_mem_used >
          ((double)_memory_limit * _memory_high_watermark.load(std::memory_order_relaxed) / 100))) {
         // If a group is enable memory overcommit, then not need check the limit

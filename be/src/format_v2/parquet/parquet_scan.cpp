@@ -79,6 +79,8 @@ std::vector<size_t> order_adaptive_predicates(
         };
         return score(left) < score(right);
     });
+    // Even a sparse dictionary filter can gather expensive projected values. Keep the
+    // measured cost order so cheaper predicates can discard those rows before the gather.
     return ordered;
 }
 

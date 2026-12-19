@@ -236,6 +236,36 @@ Status FilterMap::generate_nested_filter_map(const std::vector<level_t>& rep_lev
     return Status::OK();
 }
 
+// A definition-level run has constant nullness. Combine it with the filter in one pass
+// so a second scan of the data map is unnecessary.
+static size_t fill_filtered_run(ColumnSelectVector::DataReadType* run_data, const uint8_t* flags,
+                                size_t run_length, bool is_null) {
+    using DataReadType = ColumnSelectVector::DataReadType;
+    using enum DataReadType;
+    const auto null_bit = static_cast<uint8_t>(is_null);
+    size_t num_read = 0;
+    size_t i = 0;
+#ifdef __AVX2__
+    // Any nonzero byte means keep. Bit 0 encodes nullness and bit 1 rejection.
+    static_assert(CONTENT == 0 && NULL_DATA == 1 && FILTERED_CONTENT == 2 && FILTERED_NULL == 3);
+    const auto nulls = _mm256_set1_epi8(null_bit);
+    const auto rejected = _mm256_set1_epi8(FILTERED_CONTENT);
+    for (; i + 32 <= run_length; i += 32) {
+        const auto bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(flags + i));
+        const auto drop = _mm256_cmpeq_epi8(bytes, _mm256_setzero_si256());
+        const auto types = _mm256_or_si256(nulls, _mm256_and_si256(drop, rejected));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(run_data + i), types);
+        num_read += 32 - std::popcount(static_cast<uint32_t>(_mm256_movemask_epi8(drop)));
+    }
+#endif
+    for (; i < run_length; ++i) {
+        const bool keep = flags[i] != 0;
+        run_data[i] = static_cast<DataReadType>(null_bit + (keep ? CONTENT : FILTERED_CONTENT));
+        num_read += keep;
+    }
+    return num_read;
+}
+
 Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map, size_t num_values,
                                 NullMap* null_map, FilterMap* filter_map, size_t filter_map_index,
                                 const std::unordered_set<size_t>* skipped_indices) {
@@ -257,15 +287,8 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
             _num_nulls += is_null ? run_length : 0;
             auto* run_data = _data_map.data() + map_index;
             if (skipped_indices == nullptr) {
-                // A definition-level run has constant nullness, so its filter bytes can produce
-                // the final read types without initializing and rescanning the data map.
-                const auto null_bit = static_cast<uint8_t>(is_null);
-                for (size_t i = 0; i < run_length; ++i) {
-                    const bool keep = filter[filter_map_index + map_index + i] != 0;
-                    run_data[i] = static_cast<DataReadType>(null_bit +
-                                                            (keep ? CONTENT : FILTERED_CONTENT));
-                    num_read += keep;
-                }
+                num_read += fill_filtered_run(run_data, filter + filter_map_index + map_index,
+                                              run_length, is_null);
             } else {
                 std::fill_n(run_data, run_length, is_null ? FILTERED_NULL : FILTERED_CONTENT);
             }
@@ -406,11 +429,11 @@ __attribute__((target("avx512f"), noinline)) static size_t compact_dictionary_id
         const auto flags = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data_map + read));
         const auto keep = static_cast<uint16_t>(
                 _mm_movemask_epi8(_mm_cmpeq_epi8(flags, _mm_setzero_si128())));
-        if (keep != 0) {
-            const auto group = _mm512_loadu_si512(ids + read);
-            _mm512_mask_compressstoreu_epi32(ids + kept, keep, group);
-            kept += std::popcount(keep);
-        }
+        // A full store avoids a data-dependent branch on sparse masks. Since kept <= read,
+        // its unused suffix can only touch already-loaded IDs and is discarded by the caller.
+        const auto group = _mm512_loadu_si512(ids + read);
+        _mm512_storeu_si512(ids + kept, _mm512_maskz_compress_epi32(keep, group));
+        kept += std::popcount(keep);
     }
     for (; read < count; ++read) {
         ids[kept] = ids[read];

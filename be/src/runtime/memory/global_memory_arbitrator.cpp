@@ -105,8 +105,8 @@ bool GlobalMemoryArbitrator::reserve_process_memory(int64_t bytes) {
     return true;
 }
 
-bool GlobalMemoryArbitrator::try_reserve_process_memory(int64_t bytes) {
-    if (sys_mem_available() - bytes < MemInfo::sys_mem_available_warning_water_mark()) {
+bool GlobalMemoryArbitrator::try_reserve_process_memory(int64_t bytes, int64_t headroom) {
+    if (sys_mem_available() - bytes - headroom < MemInfo::sys_mem_available_warning_water_mark()) {
         doris::ProcessProfile::instance()->memory_profile()->print_log_process_usage();
         return false;
     }
@@ -116,7 +116,7 @@ bool GlobalMemoryArbitrator::try_reserve_process_memory(int64_t bytes) {
         new_reserved_mem = old_reserved_mem + bytes;
         if (UNLIKELY(PerfCounters::get_vm_rss() +
                              refresh_interval_memory_growth.load(std::memory_order_relaxed) +
-                             new_reserved_mem >=
+                             new_reserved_mem + headroom >=
                      MemInfo::soft_mem_limit())) {
             doris::ProcessProfile::instance()->memory_profile()->print_log_process_usage();
             return false;
