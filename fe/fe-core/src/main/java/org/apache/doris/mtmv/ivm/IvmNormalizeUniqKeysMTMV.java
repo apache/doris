@@ -34,16 +34,20 @@ import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BitmapUnionCount;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.TopKFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UuidNumeric;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -65,6 +69,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.SupportChangelog;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.TinyIntType;
@@ -848,7 +853,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         Plan newChild = agg.child().accept(this, context.enterAggregate().afterNonSink());
 
         // After NormalizeAggregate, outputs are: group-by key Slots + Alias(AggFunc)
-        List<NamedExpression> origOutputs = agg.getOutputExpressions();
+        List<NamedExpression> origOutputs = rewriteCountDistinctToBitmap(agg.getOutputExpressions(), newChild);
         List<Expression> groupByExprs = agg.getGroupByExpressions();
         boolean scalarAgg = groupByExprs.isEmpty();
 
@@ -976,6 +981,51 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             identityKeysByNode.put(result, resolvedGroupKeys);
         }
         return result;
+    }
+
+    private List<NamedExpression> rewriteCountDistinctToBitmap(
+            List<NamedExpression> outputExpressions, Plan child) {
+        if (!isAppendOnlyInnerJoinPlan(child) || !child.anyMatch(LogicalOlapScan.class::isInstance)) {
+            return outputExpressions;
+        }
+        List<NamedExpression> rewrittenOutputs = new ArrayList<>(outputExpressions);
+        for (int i = 0; i < rewrittenOutputs.size(); i++) {
+            NamedExpression outputExpression = rewrittenOutputs.get(i);
+            if (!(outputExpression instanceof Alias)
+                    || !(((Alias) outputExpression).child() instanceof Count)) {
+                continue;
+            }
+            Count count = (Count) ((Alias) outputExpression).child();
+            if (!count.isDistinct() || count.arity() != 1 || !(count.child(0) instanceof Slot)) {
+                continue;
+            }
+            Slot countInput = (Slot) count.child(0);
+            if (!countInput.getDataType().isIntegerLikeType()
+                    || !hasNonNegativeFilter(child, countInput)) {
+                continue;
+            }
+            Expression bitmapInput = new ToBitmap(
+                    TypeCoercionUtils.castIfNotMatchType(countInput, BigIntType.INSTANCE));
+            BitmapUnionCount bitmapUnionCount = new BitmapUnionCount(bitmapInput);
+            rewrittenOutputs.set(i, ((Alias) outputExpression)
+                    .withChildren(ImmutableList.of(bitmapUnionCount)));
+        }
+        return rewrittenOutputs;
+    }
+
+    private static boolean hasNonNegativeFilter(Plan plan, Slot slot) {
+        return plan.anyMatch(node -> node instanceof LogicalFilter
+                && ((LogicalFilter<?>) node).getConjuncts().stream()
+                        .anyMatch(predicate -> isNonNegativePredicate(predicate, slot)));
+    }
+
+    private static boolean isNonNegativePredicate(Expression predicate, Slot slot) {
+        if (!(predicate instanceof GreaterThanEqual)
+                || !((GreaterThanEqual) predicate).left().equals(slot)
+                || !(((GreaterThanEqual) predicate).right() instanceof IntegerLikeLiteral)) {
+            return false;
+        }
+        return ((IntegerLikeLiteral) ((GreaterThanEqual) predicate).right()).getLongValue() == 0;
     }
 
     private void checkOuterJoinDeterministicRowId(JoinType joinType, boolean leftDet, boolean rightDet) {
