@@ -698,10 +698,10 @@ public class IcebergScanNode extends FileQueryScanNode {
     }
 
     public void createScanRangeLocations() throws UserException {
-        startIcebergRanges(true).finish();
+        startIcebergRanges(true, false).finish();
     }
 
-    private ScanRangeCompletion startIcebergRanges(boolean reportProfile) throws UserException {
+    private ScanRangeCompletion startIcebergRanges(boolean reportProfile, boolean overlap) throws UserException {
         Schema scanSchema = getQuerySchema();
         // Metadata (system) table scans never resolve physical data columns by name, so a malformed
         // name-mapping property must not fail them. Data scans are validated here instead: a
@@ -745,7 +745,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         plannedScanSchema = scanSchema;
         plannedNameMapping = nameMapping;
         enableCurrentIcebergScanSemantics();
-        ScanRangeCompletion ranges = startScanRangeLocations(reportProfile);
+        ScanRangeCompletion ranges = startScanRangeLocations(reportProfile, overlap);
         Set<Integer> deleteFields = equalityDeleteFieldIds;
         return () -> {
             ranges.finish();
@@ -1771,6 +1771,9 @@ public class IcebergScanNode extends FileQueryScanNode {
 
             @Override
             public List<Split> getNextBatch() throws Exception {
+                if (tasks == null) {
+                    splitAssignment.startFirstSplitTimer();
+                }
                 return preExecutionAuthenticator.execute(() -> {
                     if (tasks == null) {
                         tasks = planFileScanTask(scan);
@@ -2341,7 +2344,7 @@ public class IcebergScanNode extends FileQueryScanNode {
 
     ScanRangeCompletion startFinalization(boolean reportProfile) throws UserException {
         beginScanFinalization(reportProfile);
-        ScanRangeCompletion ranges = startIcebergRanges(reportProfile);
+        ScanRangeCompletion ranges = startIcebergRanges(reportProfile, true);
         return () -> {
             ranges.finish();
             finishScanFinalization(reportProfile);

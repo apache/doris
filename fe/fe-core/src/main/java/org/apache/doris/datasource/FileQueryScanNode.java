@@ -458,10 +458,11 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     @Override
     public void createScanRangeLocations() throws UserException {
-        startScanRangeLocations(true).finish();
+        startScanRangeLocations(true, false).finish();
     }
 
-    protected final ScanRangeCompletion startScanRangeLocations(boolean reportProfile) throws UserException {
+    protected final ScanRangeCompletion startScanRangeLocations(boolean reportProfile, boolean overlap)
+            throws UserException {
         long start = System.currentTimeMillis();
         StmtExecutor executor = reportProfile ? ConnectContext.get().getExecutor() : null;
         if (executor != null) {
@@ -525,7 +526,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
             // Only provide the unique ID of split source to backend.
             getScanTaskLease();
             splitAssignment = createSplitAssignment(locationProperties, pathPartitionKeys, admissionResult);
-            splitAssignment.start();
+            splitAssignment.start(overlap);
             return () -> finishBatchScanRanges(locationProperties, maxWaitTime, executor, start);
         } else {
             List<Split> inputSplits = getSplits(numBackends);

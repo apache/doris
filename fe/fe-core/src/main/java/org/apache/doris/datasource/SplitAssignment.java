@@ -65,6 +65,7 @@ public class SplitAssignment {
     private Split sampleSplit = null;
     private static final long FIRST_SPLIT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
     private long firstSplitStart;
+    private boolean firstSplitTimerDeferred;
     private long firstSplitReady;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
@@ -113,13 +114,32 @@ public class SplitAssignment {
     }
 
     void start() throws UserException {
+        start(false);
+    }
+
+    void start(boolean deferTimer) throws UserException {
+        firstSplitTimerDeferred = deferTimer;
         splitGenerator.startSplit(backendPolicy.numBackends());
-        firstSplitStart = nanoTime();
+        if (!deferTimer) {
+            firstSplitStart = nanoTime();
+        }
+    }
+
+    // A prefetched scan spends no budget queued behind an earlier scan. Start the
+    // clock once, when the worker starts planning or the planner needs this scan.
+    public void startFirstSplitTimer() {
+        synchronized (assignLock) {
+            if (firstSplitTimerDeferred) {
+                firstSplitStart = nanoTime();
+                firstSplitTimerDeferred = false;
+            }
+        }
     }
 
     // Waiting for an earlier scan must neither extend this producer's deadline nor
     // turn a split published on time into a timeout when observed later.
     void awaitFirstSplit() throws UserException {
+        startFirstSplitTimer();
         synchronized (assignLock) {
             while (exception == null && !isStopped.get()) {
                 boolean ready = sampleSplit != null || scheduleFinished.get();

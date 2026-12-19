@@ -146,21 +146,58 @@ public class SplitAssignmentTest {
         splitGeneratorThread.join(1000); // Wait for thread to complete
     }
 
+    private class TimedAssignment extends SplitAssignment {
+        long now;
+
+        TimedAssignment() {
+            super(mockBackendPolicy, mockSplitGenerator, mockSplitToScanRange,
+                    Collections.emptyMap(), Collections.emptyList(), true);
+        }
+
+        @Override
+        long nanoTime() {
+            return now;
+        }
+    }
+
+    @Test
+    void testQueuedScanDoesNotSpendFirstSplitTimeoutBehindEarlierScan() throws Exception {
+        TimedAssignment queued = new TimedAssignment();
+        queued.start(true);
+        // One worker serves two scans. Each scan needs 18 s to produce its first batch.
+        queued.now = TimeUnit.SECONDS.toNanos(18);
+        queued.startFirstSplitTimer();
+        queued.now = TimeUnit.SECONDS.toNanos(36);
+        queued.finishSchedule();
+        queued.awaitFirstSplit();
+
+        TimedAssignment slow = new TimedAssignment();
+        slow.start(true);
+        slow.now = TimeUnit.SECONDS.toNanos(18);
+        slow.startFirstSplitTimer();
+        slow.now = TimeUnit.SECONDS.toNanos(49);
+        slow.startFirstSplitTimer();
+        slow.finishSchedule();
+        Assertions.assertThrows(UserException.class, slow::awaitFirstSplit);
+
+        TimedAssignment stalled = new TimedAssignment();
+        stalled.start(true);
+        stalled.now = TimeUnit.SECONDS.toNanos(18);
+        Thread.currentThread().interrupt();
+        try {
+            Assertions.assertThrows(UserException.class, stalled::awaitFirstSplit);
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        stalled.now = TimeUnit.SECONDS.toNanos(49);
+        stalled.startFirstSplitTimer();
+        stalled.finishSchedule();
+        Assertions.assertThrows(UserException.class, stalled::awaitFirstSplit);
+    }
+
     @Test
     void testDeadlineTracksPublicationInsteadOfAwaitOrder() throws Exception {
-        class TimedAssignment extends SplitAssignment {
-            long now;
-
-            TimedAssignment() {
-                super(mockBackendPolicy, mockSplitGenerator, mockSplitToScanRange,
-                        Collections.emptyMap(), Collections.emptyList(), true);
-            }
-
-            @Override
-            long nanoTime() {
-                return now;
-            }
-        }
         new Expectations() {
             {
                 mockSplitToScanRange.getScanRange(mockBackend, Collections.emptyMap(), mockSplit,
