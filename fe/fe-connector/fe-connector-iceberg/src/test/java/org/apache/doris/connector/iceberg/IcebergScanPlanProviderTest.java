@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -8166,6 +8167,33 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void mixedHmsMetadataRowsKeepCatalogResolverOnFe() {
+        FakeIcebergTable table = fakeTable("t1");
+        table.setIo(new PropsOnlyFileIO(Map.of()));
+        Assertions.assertFalse(IcebergScanPlanProvider.requiresLocalMetadataRows(table));
+        FileIO io = new LocationAwareFileIO();
+        table.setIo(new IcebergScanFileIO(new IcebergV4FileIO(io, table.location()), () -> { }));
+        Assertions.assertTrue(IcebergScanPlanProvider.requiresLocalMetadataRows(table));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hms", "hadoop", "jdbc", "rest"})
+    public void scanResolvesStaticCredentialsFromTheTableLocation(String flavor) {
+        FakeIcebergTable table = fakeTable("t1");
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        context.storageProperties = List.of(fakeBackendStorage(Map.of("AWS_ENDPOINT", "oss", "AWS_TOKEN", "other")));
+        context.resolvedStorage = new ResolvedStorage("COS", table.location(), Map.of(),
+                Map.of("AWS_ENDPOINT", "cos"), path -> path);
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", flavor)), opsReturning(table), context);
+        Map<String, String> props = provider.getScanNodeProperties(
+                null, new IcebergTableHandle("db1", "t1"), Collections.emptyList(), Optional.empty());
+        Assertions.assertEquals("cos", props.get("location.AWS_ENDPOINT"));
+        Assertions.assertEquals(table.location(), context.resolvedLocation);
+        Assertions.assertFalse(props.containsKey("location.AWS_TOKEN"));
+    }
+
+    @Test
     public void getScanNodePropertiesPrefersOssOverGenericS3Fallback() {
         FakeIcebergTable table = fakeTable("t1");
         RecordingConnectorContext context = new RecordingConnectorContext();
@@ -8190,6 +8218,28 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals("false", props.get("location.use_path_style"));
         Assertions.assertNull(props.get("location.AWS_CREDENTIALS_PROVIDER_TYPE"),
                 "generic S3-only properties must not leak into an explicitly matched OSS scan");
+    }
+
+    @Test
+    public void restCredentialRefreshBypassesStaticLocationLookup() {
+        FakeIcebergTable table = fakeTable("t1");
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        context.storageProperties = List.of(fakeBackendStorage(Map.of("AWS_ENDPOINT", "unrelated")));
+        context.resolvedStorage = new ResolvedStorage("COS", table.location(), Map.of(),
+                Map.of("AWS_TOKEN", "static"), path -> path);
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(restVendedFlagOn()), opsReturning(table), context);
+        for (String token : List.of("first", "renewed")) {
+            StorageCredential credential = StorageCredential.create("s3://b", Map.of("s3.session-token", token));
+            table.setIo(new VendedFileIO(Map.of(), List.of(credential)));
+            context.vendedBeProps = Map.of("AWS_TOKEN", token);
+            Map<String, String> result = provider.getScanNodeProperties(
+                    null, new IcebergTableHandle("db1", "t1"), Collections.emptyList(), Optional.empty());
+            Assertions.assertEquals(token, result.get("location.AWS_TOKEN"));
+            Assertions.assertFalse(result.containsKey("location.AWS_ENDPOINT"));
+            Assertions.assertEquals(token, context.lastCredentialRequest.get("s3.session-token"));
+            Assertions.assertNull(context.resolvedLocation);
+        }
     }
 
     @Test

@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
@@ -257,7 +258,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private HudiStatementTable loadHudiTable(HudiTableHandle hudiHandle) {
-        Configuration hadoopConf = buildHadoopConf();
+        Configuration hadoopConf = buildHadoopConf(storage(), properties, hudiHandle.getBasePath());
         HoodieTableMetaClient metaClient = buildMetaClient(hadoopConf, hudiHandle.getBasePath());
         String generation = metaClient.getCommitsAndCompactionTimeline()
                 .filterCompletedInstants()
@@ -518,34 +519,19 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
             props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", partKeys));
         }
 
-        // BE-facing storage for the native + JNI readers, mirroring legacy getLocationProperties' dual merge.
-        //  (1) BE-canonical static credentials (AWS_* for object stores, resolved hadoop.*/dfs.* for HDFS): BE's
-        //      native (FILE_S3) reader understands ONLY these canonical keys, so without them a private bucket
-        //      403s (the raw catalog aliases s3.access_key/... are useless to it). Sourced from the context's
-        //      single normalization hook. Empty for no context (offline tests) or a credential-less warehouse.
-        if (context != null) {
-            storage().getBackendStorageProperties()
-                    .forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
-        }
-        //  (1b) Hadoop-canonical object-store config (fs.s3a.* / fs.oss.* / resolved hadoop.*/dfs.*) TRANSLATED
-        //      from the catalog's typed StorageProperties, for the Hudi JNI reader's own Hadoop FileSystem.
-        //      S3AFileSystem reads ONLY fs.s3a.* — never the AWS_* canonical keys (1) nor the s3. aliases (2) — so
-        //      without this a private s3a warehouse configured with the Doris s3. aliases throws
-        //      NoAuthWithAWSException in the JNI scanner. This is the "hadoopProperties" half of legacy
-        //      getLocationProperties' merge that the raw passthrough (2) alone does not reconstruct (the catalog
-        //      carries s3. aliases, not fs.s3a. keys). Emitted BEFORE (2) so a user-inline fs./hadoop. key still
-        //      wins (mirrors buildHadoopConf precedence); null context yields an empty map (offline / HDFS-only).
-        storageHadoopConfig(context).forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
-        //  (2) Hadoop-format passthrough for the Hudi JNI reader (its own Hadoop FileSystem: fs.s3a.* etc).
-        //      Emitted AFTER the canonical set so an overlapping hadoop key resolves to the catalog's explicit
-        //      value (legacy putAll order: backendStorageProperties then hadoopProperties). The s3./oss./cos./obs.
-        //      Doris aliases are harmless to BE (ignored by both readers) but kept so no configured key is dropped.
+        // Native and JNI readers must use the same binding. Explicit Hadoop options still win below.
+        ConnectorStorageContext storage = storage();
+        Optional<ResolvedStorage> resolved = storage.resolveStorage(hudiHandle.getBasePath());
+        resolved.map(ResolvedStorage::getBackendProperties).orElseGet(storage::getBackendStorageProperties)
+                .forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
+        hadoopProperties(storage, resolved)
+                .forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             if (key.startsWith("hadoop.") || key.startsWith("fs.")
                     || key.startsWith("dfs.") || key.startsWith("hive.")
-                    || key.startsWith("s3.") || key.startsWith("cos.")
-                    || key.startsWith("oss.") || key.startsWith("obs.")) {
+                    || (!resolved.isPresent() && (key.startsWith("s3.") || key.startsWith("cos.")
+                            || key.startsWith("oss.") || key.startsWith("obs.")))) {
                 props.put(ScanNodePropertyKeys.LOCATION_PREFIX + key, entry.getValue());
             }
         }
@@ -1301,13 +1287,10 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
         return "parquet";
     }
 
-    private Configuration buildHadoopConf() {
+    static Configuration buildHadoopConf(ConnectorStorageContext storage, Map<String, String> properties,
+            String basePath) {
         Configuration conf = new Configuration();
-        // Overlay the catalog's bound fe-filesystem storage config (s3.access_key -> fs.s3a.access.key, etc.)
-        // FIRST so an inline user fs./dfs./hadoop. key still wins in the loop below. Without this the FE-side
-        // HoodieTableMetaClient's S3AFileSystem gets no object-store credentials and cannot read
-        // .hoodie/hoodie.properties (NoAuthWithAWSException). Mirrors iceberg/paimon buildStorageHadoopConfig.
-        storageHadoopConfig(context).forEach(conf::set);
+        hadoopProperties(storage, storage.resolveStorage(basePath)).forEach(conf::set);
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             if (key.startsWith("hadoop.") || key.startsWith("fs.")
@@ -1319,25 +1302,19 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
         return conf;
     }
 
-    /**
-     * The canonical object-store/HDFS Hadoop config (fs.s3a.* / fs.oss.* / hadoop.* …) translated from the
-     * catalog's bound fe-filesystem {@code StorageProperties}. This is the ONLY source of the S3/OSS credentials
-     * the FE-side {@link HoodieTableMetaClient} needs — the raw catalog aliases (s3.access_key, …) are NOT Hadoop
-     * keys and S3AFileSystem never reads them. Empty for a null context (offline unit tests) or a catalog with no
-     * typed storage. Mirrors {@code IcebergConnector.buildStorageHadoopConfig} / {@code PaimonConnector}.
-     */
-    static Map<String, String> storageHadoopConfig(ConnectorContext context) {
-        Map<String, String> merged = new HashMap<>();
-        if (context != null) {
-            context.getStorageContext().getStorageProperties().forEach(sp ->
-                    sp.toHadoopProperties().ifPresent(h -> merged.putAll(h.toHadoopConfigurationMap())));
+    private static Map<String, String> hadoopProperties(ConnectorStorageContext storage,
+            Optional<ResolvedStorage> resolved) {
+        if (resolved.isPresent()) {
+            return resolved.get().getHadoopProperties();
         }
+        Map<String, String> merged = new HashMap<>();
+        storage.getStorageProperties().forEach(sp ->
+                sp.toHadoopProperties().ifPresent(h -> merged.putAll(h.toHadoopConfigurationMap())));
         return merged;
     }
 
-    /** This catalog's engine-owned storage services (see {@link ConnectorContext#getStorageContext()}). */
     private ConnectorStorageContext storage() {
-        return context.getStorageContext();
+        return context == null ? ConnectorStorageContext.NOOP : context.getStorageContext();
     }
 
     /** Package-private for offline unit tests of key construction. */

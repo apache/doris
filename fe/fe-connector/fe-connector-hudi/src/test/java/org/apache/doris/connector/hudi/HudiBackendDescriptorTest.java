@@ -19,6 +19,7 @@ package org.apache.doris.connector.hudi;
 
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
@@ -140,6 +141,40 @@ public class HudiBackendDescriptorTest {
                 return backendProps;
             }
         };
+        return withStorage(storage);
+    }
+
+    @Test
+    public void scanResolvesBothReadersUsingTheOriginalTablePath() {
+        ConnectorStorageContext storage = new ConnectorStorageContext() {
+            @Override
+            public Optional<ResolvedStorage> resolveStorage(String location) {
+                Assertions.assertEquals("cosn://bucket/db/t", location);
+                return Optional.of(new ResolvedStorage("COS", location,
+                        Map.of("fs.s3a.access.key", "cos"),
+                        Map.of("AWS_ACCESS_KEY", "cos"), path -> path));
+            }
+
+            @Override
+            public Map<String, String> getBackendStorageProperties() {
+                return Map.of("AWS_ACCESS_KEY", "oss", "AWS_TOKEN", "other");
+            }
+        };
+        Assertions.assertEquals("cos", HudiScanPlanProvider.buildHadoopConf(
+                storage, Map.of(), "cosn://bucket/db/t").get("fs.s3a.access.key"));
+        HudiScanPlanProvider provider = new HudiScanPlanProvider(
+                Map.of("oss.secret_key", "other", "fs.s3a.connection.maximum", "30"), withStorage(storage));
+        Map<String, String> result = provider.getScanNodeProperties(null,
+                new HudiTableHandle("db", "t", "cosn://bucket/db/t", "COPY_ON_WRITE"),
+                Collections.emptyList(), Optional.empty());
+        Assertions.assertEquals("cos", result.get("location.AWS_ACCESS_KEY"));
+        Assertions.assertEquals("cos", result.get("location.fs.s3a.access.key"));
+        Assertions.assertFalse(result.containsKey("location.AWS_TOKEN"));
+        Assertions.assertFalse(result.containsKey("location.oss.secret_key"));
+        Assertions.assertEquals("30", result.get("location.fs.s3a.connection.maximum"));
+    }
+
+    private static ConnectorContext withStorage(ConnectorStorageContext storage) {
         return new ConnectorContext() {
             @Override
             public String getCatalogName() {
@@ -197,22 +232,7 @@ public class HudiBackendDescriptorTest {
                 return Collections.singletonList(sp);
             }
         };
-        return new ConnectorContext() {
-            @Override
-            public String getCatalogName() {
-                return "c";
-            }
-
-            @Override
-            public long getCatalogId() {
-                return 0;
-            }
-
-            @Override
-            public ConnectorStorageContext getStorageContext() {
-                return storage;
-            }
-        };
+        return withStorage(storage);
     }
 
     @Test

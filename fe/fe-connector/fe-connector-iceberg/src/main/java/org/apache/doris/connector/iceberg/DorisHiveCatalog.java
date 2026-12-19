@@ -17,6 +17,9 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.io.FileIO;
 
@@ -29,6 +32,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class DorisHiveCatalog extends HiveCatalog {
     private final AtomicBoolean closed = new AtomicBoolean();
     private FileIO ownedFileIO;
+
+    static Catalog build(String name, Map<String, String> options, Configuration conf) {
+        DorisHiveCatalog catalog = (DorisHiveCatalog) CatalogUtil.buildIcebergCatalog(name, options, conf);
+        // HiveCatalog.setConf copies the Configuration, losing the FE-only resolver. Reattach it
+        // to the owned reader before publishing the catalog. Keep Hive's own configuration intact.
+        if (conf instanceof LocationAwareFileIO.StorageConfiguration) {
+            ((LocationAwareFileIO) catalog.ownedFileIO).storage = (LocationAwareFileIO.StorageConfiguration) conf;
+        }
+        return catalog;
+    }
 
     @Override
     public void initialize(String name, Map<String, String> properties) {
