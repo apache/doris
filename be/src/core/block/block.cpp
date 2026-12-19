@@ -1054,7 +1054,7 @@ Status Block::serialize(int be_exec_version, PBlock* pblock,
     });
 
     // serialize data values
-    // when data type is HLL, content_uncompressed_size maybe larger than real size.
+    // when data type is HLL/BITMAP, content_uncompressed_size maybe larger than real size.
     std::string column_values;
     try {
         // TODO: After support c++23, we should use resize_and_overwrite to replace resize

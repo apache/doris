@@ -962,13 +962,17 @@ struct BitmapToBase64 {
         std::string ser_buff;
         size_t encoded_offset = 0;
         for (size_t i = 0; i < size; ++i) {
-            data[i].write(ser_buff);
-            const size_t encoded_size = 4 * ((ser_buff.size() + 2) / 3);
+            const size_t ser_bound = data[i].getSizeInBytes();
+            if (ser_bound > ser_buff.size()) {
+                ser_buff.resize(ser_bound);
+            }
+            const size_t written = data[i].write_to(ser_buff.data());
+            const size_t encoded_size = 4 * ((written + 2) / 3);
             ColumnString::check_chars_length(encoded_offset + encoded_size, size);
             chars.resize(encoded_offset + encoded_size);
             const auto outlen =
-                    base64_encode(reinterpret_cast<const unsigned char*>(ser_buff.data()),
-                                  ser_buff.size(), chars.data() + encoded_offset);
+                    base64_encode(reinterpret_cast<const unsigned char*>(ser_buff.data()), written,
+                                  chars.data() + encoded_offset);
             DCHECK_EQ(outlen, encoded_size);
             encoded_offset += encoded_size;
             offsets[i] = cast_set<UInt32>(encoded_offset);

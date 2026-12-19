@@ -956,6 +956,17 @@ TEST(BitmapValueTest, intersect_count_decodes_consecutive_bitmaps) {
             EXPECT_TRUE(roundtrip.has_same_keys(src));
             EXPECT_EQ(roundtrip.intersect_count(), 1014);
         }
+
+        std::string malformed(sizeof(int32_t) + detail::Helper::serialize_size(a) + 1, '\0');
+        char* bad_writer = detail::Helper::write_to(int32_t {1}, malformed.data());
+        bad_writer = detail::Helper::write_to(a, bad_writer);
+        *bad_writer = static_cast<char>(0xff);
+        EXPECT_THROW(
+                {
+                    const BitmapIntersect<StoredKey> invalid(malformed.data());
+                    (void)invalid;
+                },
+                doris::Exception);
     };
     check(int32_t {11}, int32_t {12});
     check(std::string("first"), std::string("second"));

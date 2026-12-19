@@ -83,9 +83,14 @@ TEST(AggBitmapTest, bitmap_union_test) {
     agg_function->add(place, column, agg_test_batch_size, arena);
     agg_function->insert_result_into_range(place, ans, 0, 3);
     EXPECT_EQ(ans.size(), 4);
+    for (size_t i = 1; i <= 3; ++i) {
+        EXPECT_EQ(ans.get_element(i).cardinality(), dense.cardinality());
+        EXPECT_EQ(ans.get_element(i).to_string(), dense.to_string());
+    }
     std::string compact_bytes;
     ans.get_element(1).write(compact_bytes);
     EXPECT_LT(compact_bytes.size(), dense.getSizeInBytes());
+    EXPECT_NE(ans.get_element(1)._bitmap, nullptr);
     EXPECT_EQ(ans.get_element(1)._bitmap, ans.get_element(3)._bitmap);
     agg_function->insert_result_into_vec({place}, 0, ans, 1);
     EXPECT_EQ(ans.size(), 5);
