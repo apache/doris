@@ -147,6 +147,14 @@ Status SpillFileReader::_read_footer(size_t file_size, bool fetch_small_part) {
         return Status::InternalError("spill part {} of {} bytes has a corrupted block count {}",
                                      _file_reader->path().native(), file_size, _part_block_count);
     }
+    // A zero-block part contains only the tail and has a zero max block size. Otherwise,
+    // a corrupted count could make the reader silently skip a nonempty part as an empty run.
+    if (_part_block_count == 0 &&
+        (file_size != kFooterTailBytes || _part_max_sub_block_size != 0)) {
+        return Status::InternalError(
+                "spill part {} has a corrupted zero-block footer: file size {}, max block size {}",
+                _file_reader->path().native(), file_size, _part_max_sub_block_size);
+    }
     const size_t footer_size = kFooterTailBytes + _part_block_count * sizeof(size_t);
     const size_t footer_start = file_size - footer_size;
 
