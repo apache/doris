@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PrimitiveType;
@@ -30,8 +31,11 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -39,23 +43,32 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
 
@@ -134,6 +147,110 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
 
         Slot result = helper.findSlotByName(slots, Column.CHANGELOG_OP_COL);
         Assertions.assertSame(opSlot, result);
+    }
+
+    @Test
+    void testFindSlotByName_caseInsensitiveFallbackAndExactPreference() {
+        Slot lowerId = new SlotReference("id", IntegerType.INSTANCE, true);
+        Assertions.assertSame(lowerId, helper.findSlotByName(ImmutableList.of(lowerId), "ID"));
+
+        Slot upperId = new SlotReference("ID", IntegerType.INSTANCE, true);
+        List<Slot> both = ImmutableList.of(lowerId, upperId);
+        Assertions.assertSame(lowerId, helper.findSlotByName(both, "id"));
+        Assertions.assertSame(upperId, helper.findSlotByName(both, "ID"));
+        Assertions.assertNull(helper.findSlotByNameOrNull(both, "Id"));
+        Assertions.assertThrows(IvmException.class, () -> helper.findSlotByName(both, "Id"));
+
+        // Indexed and linear lookups share the same ambiguity contract for duplicate-named slots
+        Slot upperId2 = new SlotReference("ID", IntegerType.INSTANCE, true);
+        List<Slot> dupUpper = ImmutableList.of(upperId, upperId2);
+        IvmDeltaRewriteHelper.SlotNameIndex dupIndex = helper.indexOutputsByName(dupUpper);
+        Assertions.assertSame(upperId, helper.findSlotByNameOrNull(dupUpper, "ID"));
+        Assertions.assertSame(upperId, dupIndex.get("ID"));
+        Assertions.assertNull(helper.findSlotByNameOrNull(dupUpper, "id"));
+        Assertions.assertNull(dupIndex.get("id"));
+    }
+
+    @Test
+    void testAlignDryRunOutputNames() {
+        Slot upperId = new SlotReference("ID", IntegerType.INSTANCE, true);
+        Slot valSlot = new SlotReference("val", IntegerType.INSTANCE, true);
+        LogicalEmptyRelation deltaPlan = new LogicalEmptyRelation(new RelationId(204),
+                ImmutableList.of(upperId, valSlot));
+
+        Plan aligned = helper.alignDryRunOutputNames(deltaPlan, ImmutableList.of("id", "val"));
+        Assertions.assertInstanceOf(LogicalProject.class, aligned);
+        Assertions.assertEquals(ImmutableList.of("id", "val"),
+                aligned.getOutput().stream().map(Slot::getName).collect(Collectors.toList()));
+
+        Plan unchanged = helper.alignDryRunOutputNames(deltaPlan, ImmutableList.of("ID", "val"));
+        Assertions.assertSame(deltaPlan, unchanged);
+    }
+
+    @Test
+    void testRebindSinkOutputsCaseInsensitive() {
+        Slot childId = new SlotReference("id", IntegerType.INSTANCE, true);
+        Slot childGrp = new SlotReference("grpkey", IntegerType.INSTANCE, true);
+        Slot sinkId = new SlotReference("ID", IntegerType.INSTANCE, true);
+        Slot sinkGrp = new SlotReference("GrpKey", IntegerType.INSTANCE, true);
+
+        List<NamedExpression> rebound = helper.rebindSinkOutputs(
+                ImmutableList.of(sinkId, sinkGrp), ImmutableList.of(childId, childGrp), "sink");
+        Assertions.assertEquals(ImmutableList.of(childId, childGrp), rebound);
+    }
+
+    @Test
+    void testFinalizeQueryWithCaseMismatchedInsertedColumnsAndAdapterProject() {
+        Slot idSlot = new SlotReference("id", IntegerType.INSTANCE, true);
+        Slot grpSlot = new SlotReference("grpkey", IntegerType.INSTANCE, true);
+        Slot rowIdSlot = new SlotReference(Column.IVM_ROW_ID_COL, IntegerType.INSTANCE, true);
+        Slot dmlFactorSlot = new SlotReference(Column.IVM_DML_FACTOR_COL, TinyIntType.INSTANCE, false);
+        Slot seqSlot = new SlotReference(Column.SEQUENCE_COL, BigIntType.INSTANCE, false);
+        LogicalEmptyRelation deltaPlan = new LogicalEmptyRelation(new RelationId(201),
+                ImmutableList.of(idSlot, grpSlot, rowIdSlot, dmlFactorSlot, seqSlot));
+        IvmDeltaRewriteResult result = new IvmDeltaRewriteResult(deltaPlan, dmlFactorSlot, seqSlot, 1);
+
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getInsertedColumnNames())
+                .thenReturn(ImmutableList.of("ID", "GrpKey", Column.IVM_ROW_ID_COL));
+        IvmIncrRefreshContext ctx = new IvmIncrRefreshContext(mtmv, newConnectContext(), null, false);
+
+        Alias idAdapter = new Alias(idSlot, "ID");
+        Alias grpAdapter = new Alias(grpSlot, "GrpKey");
+        Alias rowIdAdapter = new Alias(rowIdSlot, Column.IVM_ROW_ID_COL);
+        Alias seqAdapter = new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL);
+        Alias delAdapter = new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN);
+        LogicalProject<?> adapterProject = new LogicalProject<>(
+                ImmutableList.of(idAdapter, grpAdapter, rowIdAdapter, seqAdapter, delAdapter), deltaPlan);
+
+        Plan finalized = helper.finalizeQuery(
+                Pair.of(deltaPlan, ImmutableList.of(adapterProject)), result, ctx);
+        Assertions.assertInstanceOf(LogicalProject.class, finalized);
+        LogicalProject<?> topAdapter = (LogicalProject<?>) finalized;
+        Assertions.assertEquals(ImmutableList.of("ID", "GrpKey", Column.IVM_ROW_ID_COL,
+                Column.SEQUENCE_COL, Column.DELETE_SIGN),
+                topAdapter.getOutput().stream().map(Slot::getName).collect(Collectors.toList()));
+        LogicalProject<?> deleteSignProject = (LogicalProject<?>) topAdapter.child();
+        Assertions.assertEquals("ID", deleteSignProject.getOutput().get(0).getName());
+        Assertions.assertEquals("GrpKey", deleteSignProject.getOutput().get(1).getName());
+    }
+
+    @Test
+    void testMapJoinConjunctInputsPrefersExactNameWhenSidesDifferOnlyByCase() {
+        Slot leftId = new SlotReference("id", IntegerType.INSTANCE, true);
+        Slot rightId = new SlotReference("ID", IntegerType.INSTANCE, true);
+        LogicalEmptyRelation left = new LogicalEmptyRelation(new RelationId(202), ImmutableList.of(leftId));
+        LogicalEmptyRelation right = new LogicalEmptyRelation(new RelationId(203), ImmutableList.of(rightId));
+        Slot conjunctLeft = new SlotReference("id", IntegerType.INSTANCE, true);
+        Slot conjunctRight = new SlotReference("ID", IntegerType.INSTANCE, true);
+        LogicalJoin<LogicalEmptyRelation, LogicalEmptyRelation> join = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(conjunctLeft, conjunctRight)),
+                left, right, JoinReorderContext.EMPTY);
+
+        Map<Slot, Slot> slotMapping = new HashMap<>();
+        helper.mapJoinConjunctInputs(join, left, right, slotMapping);
+        Assertions.assertSame(leftId, slotMapping.get(conjunctLeft));
+        Assertions.assertSame(rightId, slotMapping.get(conjunctRight));
     }
 
     @Test

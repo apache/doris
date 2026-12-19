@@ -432,7 +432,7 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey);
+                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
                 if (deltaKey == null) {
                     continue;
                 }
@@ -451,13 +451,28 @@ class IvmAggDeltaHandler {
      * own delta slot), falling back to the name-keyed lookup for legacy callers whose keys
      * have distinct names.
      */
-    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey) {
-        for (Slot keySlot : delta.deltaGroupKeySlots) {
-            if (keySlot.getExprId().equals(identityKey.getExprId())) {
-                return keySlot;
+    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey, IvmRewriteResult rewriteResult) {
+        Slot direct = findDeltaGroupKeyByExprId(delta, identityKey);
+        if (direct != null) {
+            return direct;
+        }
+        Slot originKey = rewriteResult == null ? null : rewriteResult.getIdentityKeySource(identityKey.getExprId());
+        if (originKey != null) {
+            Slot resolved = findDeltaGroupKeyByExprId(delta, originKey);
+            if (resolved != null) {
+                return resolved;
             }
         }
         return findDeltaKeyByName(delta, identityKey.getName());
+    }
+
+    private Slot findDeltaGroupKeyByExprId(DeltaPlanParts delta, Slot target) {
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (keySlot.getExprId().equals(target.getExprId())) {
+                return keySlot;
+            }
+        }
+        return null;
     }
 
     private Slot findDeltaKeyByName(DeltaPlanParts delta, String name) {
@@ -471,17 +486,35 @@ class IvmAggDeltaHandler {
         }
         // The embedded name was sanitized at the sink (IVM/Doris prefixes and _COL__ stripped,
         // possibly truncated), so the delta group keys must be sanitized the same way to match.
-        Slot matched = null;
+        // Prefer an exact sanitized match before considering a unique case-insensitive match so
+        // distinct keys such as l.id and r.ID stay unambiguous.
+        Slot exactMatched = null;
+        Slot foldedMatched = null;
+        boolean foldedAmbiguous = false;
         for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
-            if (IvmUtil.sanitizeIvmKeyName(entry.getKey()).equals(embedded)) {
-                if (matched != null) {
+            String sanitized = IvmUtil.sanitizeIvmKeyName(entry.getKey());
+            if (sanitized.equals(embedded)) {
+                if (exactMatched != null) {
                     throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                             "IVM ambiguous identity key match for embedded key name: " + embedded);
                 }
-                matched = entry.getValue();
+                exactMatched = entry.getValue();
+            } else if (sanitized.equalsIgnoreCase(embedded)) {
+                if (foldedMatched != null) {
+                    foldedAmbiguous = true;
+                } else {
+                    foldedMatched = entry.getValue();
+                }
             }
         }
-        return matched;
+        if (exactMatched != null) {
+            return exactMatched;
+        }
+        if (foldedAmbiguous) {
+            throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                    "IVM ambiguous identity key match for embedded key name: " + embedded);
+        }
+        return foldedMatched;
     }
 
     private String parseHiddenKeyOriginalName(String hiddenName) {
