@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "core/column/column_nullable.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
@@ -916,8 +917,39 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                 schema.name = "value";
                 schema.type = field.data_type;
                 NativeColumnReader reader(schema, schema.type, schema.type, nullptr, {});
+                if (predicate && filtered_tail) {
+                    ASSERT_TRUE(native->dictionary_values(field.data_type).has_value());
+                }
                 reader._native_reader = std::move(native);
                 reader._row_group_rows = total_rows;
+                if (predicate && filtered_tail) {
+                    // A later window may fail after the first one appended a value.
+                    reader._selected_ranges = {{0, page_rows}};
+                    reader._dictionary_filter_enabled = true;
+                    auto projected = make_nullable(field.data_type)->create_column();
+                    projected->insert_default();
+                    SelectionVector selection(1);
+                    selection.set_index(0, 0);
+                    IColumn::Filter matches;
+                    uint16_t survivors = 0;
+                    bool used = false;
+                    const auto st = reader.select_with_dictionary_filter(
+                            selection, 1, page_rows, IColumn::Filter {1}, projected.get(), &matches,
+                            &survivors, &used);
+                    const auto& nullable = assert_cast<const ColumnNullable&>(*projected);
+                    const auto& nulls = nullable.get_null_map_data();
+                    EXPECT_EQ(nullable.get_nested_column().size(), nulls.size());
+                    if (corrupt) {
+                        EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+                        EXPECT_EQ(nulls, (NullMap {1}));
+                    } else {
+                        ASSERT_TRUE(st.ok()) << st;
+                        EXPECT_TRUE(used);
+                        EXPECT_EQ(survivors, 1);
+                        EXPECT_EQ(nulls, (NullMap {1, 0}));
+                    }
+                    continue;
+                }
                 auto dict = ColumnInt32::create();
                 dict->insert_value(0);
                 MutableColumnPtr output = ColumnInt32::create();

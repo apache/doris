@@ -810,10 +810,21 @@ Status NativeColumnReader::select_with_dictionary_filter(
     int64_t direct_survivor_count = 0;
     bool projected_directly = false;
     bool direct_filter_used = false;
-    RETURN_IF_ERROR(read_with_dictionary_filter(
+    auto status = read_with_dictionary_filter(
             batch_rows, filter_data, selected_rows == 0, dictionary_filter, typed_dictionary,
             projected_values, direct_matched_ids, row_filter, &direct_survivor_count,
-            &direct_rows_read, &projected_directly, &direct_filter_used));
+            &direct_rows_read, &projected_directly, &direct_filter_used);
+    if (!status.ok()) {
+        // Direct projection appends values per window, but commits null bits only
+        // after the full request succeeds. Discard any uncommitted values.
+        if (projected_nullable != nullptr) {
+            const size_t committed = projected_nullable->get_null_map_data().size();
+            if (projected_values->size() > committed) {
+                projected_values->pop_back(projected_values->size() - committed);
+            }
+        }
+        return status;
+    }
     if (direct_filter_used) {
         advance_selected_span(direct_rows_read);
         *survivor_count = cast_set<uint16_t>(direct_survivor_count);
