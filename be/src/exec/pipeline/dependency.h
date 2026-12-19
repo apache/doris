@@ -450,7 +450,7 @@ public:
     /// Each instance has num_buckets hash tables + 1 shared arena.
     struct PerInstanceData {
         /// Each bucket has its own BucketedAggDataVariants.
-        /// Uses PHHashMap<StringRef> for string keys instead of StringHashMap.
+        /// Single-string buckets cache the content hash in the PHMap key.
         std::vector<std::unique_ptr<BucketedAggDataVariants>> bucket_agg_data;
         std::unique_ptr<Arena> arena;
 

@@ -18,11 +18,10 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+
+#include "exec/common/hash_table/packed_string_key.h"
 
 namespace doris::packed_string_join {
 
@@ -44,28 +43,6 @@ size_t max_build_key_length(const uint8_t* chars, const Offset* offsets, size_t 
         max_length = std::max(max_length, length);
     }
     return max_length;
-}
-
-template <typename Key>
-inline constexpr auto MASKS = [] {
-    std::array<Key, sizeof(Key) + 1> masks {};
-    std::array<uint8_t, sizeof(Key)> bytes {};
-    for (size_t i = 0; i < sizeof(Key); ++i) {
-        bytes[i] = 0xff;
-        masks[i + 1] = std::bit_cast<Key>(bytes);
-    }
-    return masks;
-}();
-
-// The string column's right padding permits a full-width load for a nonempty key.
-template <typename Key>
-inline Key pack(const uint8_t* chars, size_t begin, size_t length) {
-    if (length == 0) {
-        return Key {};
-    }
-    Key key;
-    std::memcpy(&key, chars + begin, sizeof(Key));
-    return key & MASKS<Key>[length];
 }
 
 template <bool Build, typename Key, typename Offset, typename Hash>
@@ -93,7 +70,7 @@ void prepare(const Offset* offsets, const uint8_t* chars, const uint8_t* null_ma
                 continue;
             }
         }
-        const Key key = pack<Key>(chars, begin, length);
+        const Key key = packed_string_key::pack<Key>(chars, begin, length);
         keys[i] = key;
         buckets[i] = hash(key) & (bucket_size - 1);
     }
