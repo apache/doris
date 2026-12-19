@@ -34,6 +34,7 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.foundation.format.FormatOptions;
+import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -561,8 +562,9 @@ public class NereidsPlanner extends Planner {
                     .setNereidsRewriteTime(TimeUtils.getStartTimeMs());
         }
         // MATCH binds during analysis. SEARCH needs constant folding and slot binding first.
-        if (statementContext.getMvRefreshPredicates().isPresent()) {
-            // A refresh reparses the stored SQL and can resolve different SEARCH options.
+        // Incremental refresh reparses the definition without setting partition predicates.
+        if (statementContext.getMvRefreshPredicates().isPresent()
+                || statementContext.getIvmRewriteContext().map(IvmRewriteContext::isIncrementalRefresh).orElse(false)) {
             MaterializedViewUtils.checkAnalyzerOptions(statementContext);
         }
         if (MaterializedViewUtils.containMaterializedViewHook(statementContext)
