@@ -153,9 +153,11 @@ public class AuthenticationIntegrationRuntime {
     }
 
     public void replayUpsertAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
-        pluginManager.removePlugin(meta.getName());
-        runtimeStates.remove(meta.getName());
-        brokenReasons.remove(meta.getName());
+        boolean preserved = pluginManager.removePluginIfConfigMismatch(toIntegration(meta));
+        if (!preserved) {
+            runtimeStates.remove(meta.getName());
+            brokenReasons.remove(meta.getName());
+        }
         dirtyIntegrations.remove(meta.getName());
     }
 
