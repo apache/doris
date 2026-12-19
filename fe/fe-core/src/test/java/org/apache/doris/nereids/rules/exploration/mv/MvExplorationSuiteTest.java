@@ -24,6 +24,7 @@ import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleSet;
 import org.apache.doris.nereids.rules.exploration.mv.Predicates.SplitPredicate;
 import org.apache.doris.nereids.rules.exploration.mv.StructInfo.PlanCheckContext;
+import org.apache.doris.nereids.rules.exploration.mv.mapping.ExpressionMapping;
 import org.apache.doris.nereids.rules.exploration.mv.mapping.RelationMapping;
 import org.apache.doris.nereids.rules.exploration.mv.mapping.SlotMapping;
 import org.apache.doris.nereids.sqltest.SqlTestBase;
@@ -31,14 +32,20 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum0;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.PlanChecker;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Objects;
@@ -1007,8 +1014,87 @@ public class MvExplorationSuiteTest extends SqlTestBase {
                 buildStructInfo("select count(*) as c from T1")));
     }
 
+    @Test
+    void testRejectRollupAfterCompensatingMatchingHaving() {
+        connectContext.getSessionVariable().setDisableNereidsRules("OLAP_SCAN_PARTITION_PRUNE,PRUNE_EMPTY_PARTITION");
+        // Compensation recognizes the same COUNT expression, even though one COUNT is per (id, score)
+        // and the other is per id. It must not make the filtered view eligible for rollup.
+        StructInfo view = buildStructInfo("select id, score, count(*) as n from T1 group by id, score having n >= 2");
+        String query = "select id, count(*) as n from T1 group by id having count(*) >= 2";
+        assertRejectsAggregateRollup(query, view);
+    }
+
+    @Test
+    void testRejectRollupWithAggregateFilterInRangeBucket() throws Exception {
+        connectContext.getSessionVariable().setDisableNereidsRules("OLAP_SCAN_PARTITION_PRUNE,PRUNE_EMPTY_PARTITION");
+        createTable("create table mv_having_range_input (id int, bucket int, arr array<int>) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties ('replication_num' = '1')");
+        String from = " from mv_having_range_input";
+        String having = " having element_at(arr, count(*)) = 1";
+        StructInfo view = buildStructInfo("select id, bucket, arr, count(*) as n" + from
+                + " group by id, bucket, arr" + having);
+        // The splitter classifies ElementAt by its first argument, but the index still depends on COUNT.
+        Assertions.assertTrue(view.getSplitPredicate().getRangePredicateMap().keySet().stream()
+                .anyMatch(predicate -> predicate.containsType(AggregateFunction.class)));
+        assertRejectsAggregateRollup("select id, arr, count(*) as n" + from + " group by id, arr" + having, view);
+    }
+
+    @Test
+    void testKeepDirectHavingRewriteAndRollupFromUnfilteredView() {
+        connectContext.getSessionVariable().setDisableNereidsRules("OLAP_SCAN_PARTITION_PRUNE,PRUNE_EMPTY_PARTITION");
+        String fineGrain = "select id, score, count(*) as n from T1 group by id, score";
+        String sameGrain = fineGrain + " having count(*) >= 2";
+        Plan direct = rewriteAggregateCandidate(sameGrain, buildStructInfo(sameGrain),
+                Mockito.mock(MaterializationContext.class));
+        Assertions.assertInstanceOf(LogicalProject.class, direct);
+        Assertions.assertFalse(direct.containsType(LogicalAggregate.class));
+
+        Plan rolledUp = rewriteAggregateCandidate("select id, count(*) as n from T1 group by id",
+                buildStructInfo(fineGrain), Mockito.mock(MaterializationContext.class));
+        Assertions.assertNotNull(rolledUp);
+        Assertions.assertTrue(rolledUp.collectToList(LogicalAggregate.class::isInstance).stream()
+                .flatMap(aggregate -> ((LogicalAggregate<?>) aggregate).getOutputExpressions().stream())
+                .anyMatch(output -> output.containsType(Sum0.class)));
+    }
+
+    private void assertRejectsAggregateRollup(String querySql, StructInfo view) {
+        MaterializationContext materialization = Mockito.mock(MaterializationContext.class);
+        Assertions.assertNull(rewriteAggregateCandidate(querySql, view, materialization));
+        Mockito.verify(materialization).recordFailReason(Mockito.any(StructInfo.class),
+                Mockito.eq("Cannot roll up a materialized view filtered on aggregate output"), Mockito.any());
+    }
+
+    private Plan rewriteAggregateCandidate(String querySql, StructInfo view, MaterializationContext materialization) {
+        CascadesContext queryContext = createCascadesContext(querySql, connectContext);
+        StructInfo query = buildStructInfo(queryContext);
+        RelationMapping relationMapping = RelationMapping.generate(query.getRelations(), view.getRelations(), 8).get(0);
+        SlotMapping viewToQuery = SlotMapping.generate(relationMapping).inverse();
+        LogicalCompatibilityContext compatibility = LogicalCompatibilityContext.from(
+                relationMapping, viewToQuery, query, view);
+        ComparisonResult comparison = StructInfo.isGraphLogicalEquals(query, view, compatibility);
+        Assertions.assertFalse(comparison.isInvalid());
+        TestAggregateMaterializedViewRule rule = new TestAggregateMaterializedViewRule();
+        SplitPredicate compensation = rule.predicatesCompensate(query, view, viewToQuery, comparison, queryContext);
+        // All fixture predicates are already covered. The guard, not predicate compensation, must reject the rollup.
+        Assertions.assertFalse(compensation.isInvalid());
+        Assertions.assertTrue(compensation.isAlwaysTrue());
+
+        // Supply synthetic MV scan outputs; shuttling, compensation, and aggregate rewrite use the real rule code.
+        LogicalEmptyRelation mvScan = new LogicalEmptyRelation(queryContext.getStatementContext().getNextRelationId(),
+                view.getTopPlan().getOutput().stream()
+                        .map(slot -> new SlotReference(slot.getName(), slot.getDataType(), slot.nullable()))
+                        .collect(ImmutableList.toImmutableList()));
+        Mockito.when(materialization.getShuttledExprToScanExprMapping()).thenReturn(
+                ExpressionMapping.generate(view.getPlanOutputShuttledExpressions(), mvScan.getOutput()));
+        return rule.rewriteQueryByView(AbstractMaterializedViewRule.MatchMode.COMPLETE, query, view, viewToQuery,
+                mvScan, materialization, queryContext);
+    }
+
     private StructInfo buildStructInfo(String sql) {
-        CascadesContext cascadesContext = createCascadesContext(sql, connectContext);
+        return buildStructInfo(createCascadesContext(sql, connectContext));
+    }
+
+    private StructInfo buildStructInfo(CascadesContext cascadesContext) {
         Plan plan = PlanChecker.from(cascadesContext)
                 .analyze()
                 .rewrite()
