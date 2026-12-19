@@ -79,7 +79,6 @@
 #include "exec/operator/local_merge_sort_source_operator.h"
 #include "exec/operator/materialization_opertor.h"
 #include "exec/operator/maxcompute_table_sink_operator.h"
-#include "exec/operator/memory_scratch_sink_operator.h"
 #include "exec/operator/meta_scan_operator.h"
 #include "exec/operator/multi_cast_data_stream_sink.h"
 #include "exec/operator/multi_cast_data_stream_source.h"
@@ -1395,15 +1394,6 @@ Status PipelineFragmentContext::_create_data_sink(ObjectPool* pool, const TDataS
         }
         break;
     }
-    case TDataSinkType::MEMORY_SCRATCH_SINK: {
-        if (!thrift_sink.__isset.memory_scratch_sink) {
-            return Status::InternalError("Missing data buffer sink.");
-        }
-
-        _sink = std::make_shared<MemoryScratchSinkOperatorX>(row_desc, next_sink_operator_id(),
-                                                             output_exprs);
-        break;
-    }
     case TDataSinkType::RESULT_FILE_SINK: {
         if (!thrift_sink.__isset.result_file_sink) {
             return Status::InternalError("Missing result file sink.");
@@ -2274,14 +2264,11 @@ bool PipelineFragmentContext::_close_fragment_instance() {
                                         print_id(_query_id), _fragment_id, st.to_string());
         }
     }
-    // Print profile content in info log is a tempoeray solution for stream load and external_connector.
-    // Since stream load does not have someting like coordinator on FE, so
-    // backend can not report profile to FE, ant its profile can not be shown
-    // in the same way with other query. So we print the profile content to info log.
 
+    // Log stream load and group commit load profiles here because these loads have no FE
+    // coordinator to collect the profiles.
     if (_runtime_state->enable_profile() &&
         (_query_ctx->get_query_source() == QuerySource::STREAM_LOAD ||
-         _query_ctx->get_query_source() == QuerySource::EXTERNAL_CONNECTOR ||
          _query_ctx->get_query_source() == QuerySource::GROUP_COMMIT_LOAD)) {
         std::stringstream ss;
         // Compute the _local_time_percent before pretty_print the runtime_profile

@@ -857,14 +857,6 @@ DEFINE_Int32(max_routine_load_thread_pool_size, "1024");
 // the timeout of condition variable wait in blocking_get and blocking_put
 DEFINE_mInt32(blocking_queue_cv_wait_timeout_ms, "1000");
 
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DEFINE_mInt32(max_memory_sink_batch_count, "20");
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DEFINE_mInt32(scan_context_gc_interval_min, "5");
-
 // es scroll keep-alive
 DEFINE_String(es_scroll_keepalive, "5m");
 
