@@ -36,6 +36,7 @@ public:
 private:
     String get_name() const override { return name; }
     size_t get_number_of_arguments() const override { return 1; }
+    bool need_replace_null_data_to_default() const override { return true; }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         return make_nullable(std::make_shared<DataTypeFloat64>());
@@ -44,8 +45,15 @@ private:
     static void execute_in_iterations(const double* src_data, double* dst_data, NullMap& null_map,
                                       size_t size) {
         for (size_t i = 0; i < size; i++) {
-            null_map[i] = src_data[i] <= 0;
-            Impl::execute(&src_data[i], &dst_data[i]);
+            // Skip libm log for non-positive inputs (including NULL rows replaced with 0.0) and
+            // write 0.0 so output NULL slots stay initialized; NaN still takes the else branch.
+            if (src_data[i] <= 0) {
+                null_map[i] = 1;
+                dst_data[i] = 0.0;
+            } else {
+                null_map[i] = 0;
+                Impl::execute(&src_data[i], &dst_data[i]);
+            }
         }
     }
 

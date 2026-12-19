@@ -52,6 +52,10 @@ public:
         return std::make_shared<DataTypeString>();
     }
 
+    // Replace masked NULL double payloads with 0.0 so uninitialized slots never reach
+    // format_number's floating-point branches.
+    bool need_replace_null_data_to_default() const override { return true; }
+
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         auto column = block.get_by_position(arguments[0]).column;

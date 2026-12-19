@@ -21,7 +21,9 @@
 
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
 #include "core/types.h"
 #include "testutil/column_helper.h"
 
@@ -178,6 +180,46 @@ TEST(ColumnWithTypeAndNameTest, unnest_const_nullable_with_shared_source_replace
     EXPECT_TRUE(is_column_const(*result.column));
     EXPECT_EQ(result.column->get_int(0), 0);
     EXPECT_EQ(original_nullable_column.get_nested_column().get_int(0), 1);
+}
+
+TEST(ColumnWithTypeAndNameTest, unnest_nullable_skips_copy_when_nested_does_not_support_replace) {
+    auto nullable_string_type =
+            std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
+
+    {
+        auto nested_column = ColumnHelper::create_column<DataTypeString>({"a", "b", "c"});
+        auto nullable_column = ColumnNullable::create(
+                nested_column, ColumnHelper::create_column<DataTypeUInt8>({false, true, false}));
+        auto visible_alias = ColumnNullable::create(
+                nested_column, ColumnHelper::create_column<DataTypeUInt8>({false, false, false}));
+        ColumnWithTypeAndName column_with_type_and_name {std::move(nullable_column),
+                                                         nullable_string_type, "nullable_str"};
+
+        const auto info = column_with_type_and_name.get_nullable_column_info();
+        auto result = column_with_type_and_name.unnest_nullable(info, true);
+
+        EXPECT_EQ(result.column.get(), nested_column.get());
+        EXPECT_EQ(assert_cast<const ColumnString&>(*result.column).get_data_at(1).to_string(), "b");
+        EXPECT_FALSE(visible_alias->is_null_at(1));
+    }
+
+    {
+        auto nested_column = ColumnHelper::create_column<DataTypeString>({"payload"});
+        auto nullable_column = ColumnNullable::create(
+                nested_column, ColumnHelper::create_column<DataTypeUInt8>({true}));
+        ColumnWithTypeAndName column_with_type_and_name {
+                ColumnConst::create(std::move(nullable_column), 3), nullable_string_type,
+                "const_nullable_str"};
+        ColumnPtr source_alias = column_with_type_and_name.column;
+
+        const auto info = column_with_type_and_name.get_nullable_column_info();
+        auto result = column_with_type_and_name.unnest_nullable(info, true);
+
+        EXPECT_TRUE(is_column_const(*result.column));
+        EXPECT_EQ(assert_cast<const ColumnConst&>(*result.column).get_data_column_ptr().get(),
+                  nested_column.get());
+        EXPECT_EQ(source_alias->size(), 3);
+    }
 }
 
 } // namespace doris
