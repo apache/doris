@@ -155,7 +155,13 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                 while (wait_milliseconds < doris::config::thread_wait_gc_max_milliseconds) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     if (!doris::GlobalMemoryArbitrator::is_exceed_hard_mem_limit(size)) {
-                        doris::GlobalMemoryArbitrator::refresh_interval_memory_growth += size;
+                        const int64_t uncovered =
+                                doris::GlobalMemoryArbitrator::sub_thread_reserve_memory(
+                                        static_cast<int64_t>(size));
+                        if (uncovered > 0) {
+                            doris::GlobalMemoryArbitrator::refresh_interval_memory_growth +=
+                                    uncovered;
+                        }
                         break;
                     }
                     wait_milliseconds += 100;
