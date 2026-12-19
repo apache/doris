@@ -44,6 +44,7 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.PrivInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Sets;
@@ -343,13 +344,13 @@ public class DualPasswordTest {
         Assertions.assertEquals(RedirectStatus.FORWARD_WITH_SYNC, cmd.toRedirectStatus());
 
         grantPriv(false);
-        Assertions.assertThrows(AnalysisException.class, () -> cmd.run(ctx, null));
+        Assertions.assertThrows(AnalysisException.class, () -> cmd.run(ctx, Mockito.mock(StmtExecutor.class)));
         // nothing changed: p1 still the only valid password
         Assertions.assertTrue(canLogin("gated", "p1"));
         Assertions.assertFalse(canLogin("gated", "p2"));
 
         grantPriv(true);
-        cmd.run(ctx, null);
+        cmd.run(ctx, Mockito.mock(StmtExecutor.class));
         Assertions.assertTrue(canLogin("gated", "p2"));
         Assertions.assertTrue(canLogin("gated", "p1"));
 
@@ -373,7 +374,7 @@ public class DualPasswordTest {
 
         NereidsParser parser = new NereidsParser();
         SetOptionsCommand cmd = (SetOptionsCommand) parser.parseSingle("SET PASSWORD = PASSWORD('p2')");
-        cmd.run(ctx, null);
+        cmd.run(ctx, Mockito.mock(StmtExecutor.class));
         Assertions.assertTrue(canLogin("selfplain", "p2"));
         Assertions.assertFalse(canLogin("selfplain", "p1"));
     }

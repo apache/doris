@@ -50,6 +50,7 @@ import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.commands.ExecuteCommand;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.thrift.TUniqueId;
@@ -156,6 +157,24 @@ public class MysqlConnectProcessor extends ConnectProcessor {
     @Override
     protected void handleExecute(PrepareCommand prepareCommand, long stmtId, PreparedStatementContext prepCtx,
             ByteBuffer packetBuf, TUniqueId queryId) {
+        if (!(prepareCommand.getLogicalPlan() instanceof SetOptionsCommand)) {
+            executePreparedStatement(prepareCommand, stmtId, prepCtx, packetBuf, queryId);
+            return;
+        }
+        String previousSqlHash = ctx.getSqlHash();
+        String preparedSqlHash = prepCtx.getSqlHash();
+        // Keep the effective PREPARE hash for rule checks and forwarding throughout this execution.
+        ctx.setSqlHash(preparedSqlHash != null ? preparedSqlHash
+                : DigestUtils.md5Hex(prepareCommand.getOriginalStmt().originStmt));
+        try {
+            executePreparedStatement(prepareCommand, stmtId, prepCtx, packetBuf, queryId);
+        } finally {
+            ctx.setSqlHash(previousSqlHash);
+        }
+    }
+
+    private void executePreparedStatement(PrepareCommand prepareCommand, long stmtId,
+            PreparedStatementContext prepCtx, ByteBuffer packetBuf, TUniqueId queryId) {
         MysqlProtocolAdapter.of(ctx).beginPreparedExecute(prepCtx);
         int paramCount = prepareCommand.placeholderCount();
         LOG.debug("execute prepared statement {}, paramCount {}", stmtId, paramCount);

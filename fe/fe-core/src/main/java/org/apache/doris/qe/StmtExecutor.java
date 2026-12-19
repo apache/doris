@@ -97,6 +97,7 @@ import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.commands.Redirect;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.commands.SupportProfile;
 import org.apache.doris.nereids.trees.plans.commands.TransactionCommand;
 import org.apache.doris.nereids.trees.plans.commands.UpdateCommand;
@@ -253,6 +254,7 @@ public class StmtExecutor {
     private RedirectStatus redirectStatus = null;
     private Planner planner;
     private boolean isProxy;
+    private String forwardedSetSqlHash;
     private ShowResultSet proxyShowResultSet = null;
     private Data.PQueryStatistics.Builder statisticsForAuditLog;
     private boolean isCached;
@@ -326,6 +328,10 @@ public class StmtExecutor {
                 context.getSessionVariable().enableProfile(),
                 context.getSessionVariable().getProfileLevel(),
                 context.getSessionVariable().getAutoProfileThresholdMs());
+    }
+
+    void setForwardedSetSqlHash(String sqlHash) {
+        this.forwardedSetSqlHash = sqlHash;
     }
 
     public boolean isProxy() {
@@ -1259,6 +1265,14 @@ public class StmtExecutor {
         }
         // Forwarded statements use a fresh StatementContext; retain the parsed statement for later consumers.
         if (isProxy) {
+            if (parsedStmt instanceof LogicalPlanAdapter adapter
+                    && adapter.getLogicalPlan() instanceof SetOptionsCommand) {
+                // A legacy follower may send the entire batch and stmtIdx without a digest.
+                originStmt = adapter.getStatementContext().getOriginStatement();
+                statementContext.setOriginStatement(originStmt);
+                context.setSqlHash(forwardedSetSqlHash != null
+                        ? forwardedSetSqlHash : DigestUtils.md5Hex(originStmt.originStmt));
+            }
             this.context.getStatementContext().setParsedStatement(parsedStmt);
         }
     }
@@ -1541,6 +1555,9 @@ public class StmtExecutor {
             LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
         }
         masterOpExecutor.setMoreStmtExists(moreStmtExists);
+        if (parsedStmt instanceof LogicalPlanAdapter adapter && adapter.getLogicalPlan() instanceof SetOptionsCommand) {
+            masterOpExecutor.setSqlHash(context.getSqlHash());
+        }
         masterOpExecutor.execute();
         // A successful RPC can still carry a failed statement. Do not apply its local changes.
         if (MysqlStateType.ERR.name().equalsIgnoreCase(masterOpExecutor.getProxyStatus())) {
