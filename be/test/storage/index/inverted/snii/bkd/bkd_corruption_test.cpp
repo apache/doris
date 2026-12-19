@@ -22,7 +22,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <roaring/roaring.hh>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,8 +33,10 @@
 #include "common/status.h"
 #include "storage/index/inverted/snii/bkd/bkd_builder.h"
 #include "storage/index/inverted/snii/bkd/bkd_format.h"
+#include "storage/index/inverted/snii/bkd/bkd_index_block.h"
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 #include "storage/index/inverted/snii/bkd/bkd_types.h"
+#include "storage/index/inverted/snii/bkd/leaf_codec.h"
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/encoding/byte_sink.h"
 #include "storage/index/inverted/snii/encoding/byte_source.h"
@@ -94,6 +98,7 @@ public:
     }
 
     Status read_into(uint64_t offset, uint8_t* out, size_t out_len) override {
+        ++reads_;
         if (out_len == 0) {
             return Status::OK();
         }
@@ -109,8 +114,62 @@ public:
 
     uint64_t size() const override { return bytes_.size(); }
 
+    // The number of reads so far.
+    size_t reads() const { return reads_; }
+
 private:
     std::vector<uint8_t> bytes_;
+    size_t reads_ = 0;
+};
+
+// The before_read hook of a check that reads all of bkd_data.
+Status keep_reading() {
+    return Status::OK();
+}
+
+// The cache block size of a check whose reads do not go through a file cache.
+constexpr uint64_t kNoCacheBlocks = 0;
+
+// Serves a read from `cached`, a copy of the file, when every cache block of `block_size` bytes it
+// touches is in `cached_blocks`, and from `remote` otherwise, as a file cache read that does not
+// write the cache serves a miss.
+class PartlyCachedFileReader final : public io::FileReader {
+public:
+    PartlyCachedFileReader(std::vector<uint8_t> remote, std::vector<uint8_t> cached,
+                           uint64_t block_size, std::set<uint64_t> cached_blocks)
+            : remote_(std::move(remote)),
+              cached_(std::move(cached)),
+              block_size_(block_size),
+              cached_blocks_(std::move(cached_blocks)) {}
+
+    Status read_at(uint64_t offset, size_t len, std::vector<uint8_t>* out) override {
+        out->resize(len);
+        return read_into(offset, out->data(), len);
+    }
+
+    Status read_into(uint64_t offset, uint8_t* out, size_t out_len) override {
+        if (out_len == 0) {
+            return Status::OK();
+        }
+        if (offset > remote_.size() || out_len > remote_.size() - offset) {
+            return Status::Error<ErrorCode::CORRUPTION, false>("read past EOF");
+        }
+        bool all_cached = true;
+        for (uint64_t block = offset / block_size_; block <= (offset + out_len - 1) / block_size_;
+             ++block) {
+            all_cached = all_cached && cached_blocks_.contains(block);
+        }
+        std::memcpy(out, (all_cached ? cached_ : remote_).data() + offset, out_len);
+        return Status::OK();
+    }
+
+    uint64_t size() const override { return remote_.size(); }
+
+private:
+    std::vector<uint8_t> remote_;
+    std::vector<uint8_t> cached_;
+    uint64_t block_size_;
+    std::set<uint64_t> cached_blocks_;
 };
 
 // ---------------------------------------------------------------------------
@@ -124,6 +183,9 @@ constexpr size_t kTrailingPad = 3;
 struct Image {
     std::vector<uint8_t> bytes;
     BkdSections sections;
+    // The container's crc32c of bkd_data. When set, probe() checks bkd_data right after open, as
+    // the index file reader does.
+    std::optional<uint32_t> data_crc32c;
     size_t data_begin = 0;
     size_t data_size = 0;
     size_t index_begin = 0;
@@ -179,9 +241,12 @@ Status build_image(const std::vector<Point>& points, uint32_t points_per_leaf, I
 // The point set every sweep runs over: 200 distinct values in 13 leaves, so the
 // index has a real split array, real whole-leaf hits and real boundary leaves --
 // a single-leaf index would leave most of the decode paths untouched.
+// One point per row, so this is also the segment's row count.
+constexpr uint32_t kSweepRows = 200;
+
 std::vector<Point> sweep_points() {
     std::vector<Point> points;
-    for (uint32_t i = 0; i < 200; ++i) {
+    for (uint32_t i = 0; i < kSweepRows; ++i) {
         points.push_back(Point {static_cast<int64_t>(i), i});
     }
     return points;
@@ -213,26 +278,27 @@ Outcome probe(const Image& image) {
     Outcome outcome;
     MemoryFileReader file(image.bytes);
     std::unique_ptr<BkdReader> reader;
-    outcome.open_status = BkdReader::open(&file, image.sections, &reader);
+    outcome.open_status = BkdReader::open(&file, image.sections, kSweepRows, &reader);
     if (!outcome.open_status.ok()) {
         // Contract 3: nothing is published when open fails.
         EXPECT_EQ(reader, nullptr);
         return outcome;
     }
     EXPECT_NE(reader, nullptr);
+    if (image.data_crc32c.has_value()) {
+        outcome.open_status =
+                reader->check_data_crc32c(*image.data_crc32c, keep_reading, kNoCacheBlocks);
+        if (!outcome.open_status.ok()) {
+            return outcome;
+        }
+    }
     outcome.opened = true;
 
     BkdQueryScratch scratch;
     roaring::Roaring hits;
-    // NOTE: the verdict below is on Status only, and that is a real limit of this
-    // suite rather than an oversight. The outcome worth catching is a damaged
-    // index returning a plausible bitmap whose doc ids address rows the segment
-    // does not have -- the caller indexes a column with them. It cannot be
-    // checked here: the header's doc_count is a count of DISTINCT documents, not
-    // a bound on doc-id VALUES, and the two differ for any column with gaps (null
-    // rows, empty arrays). Asserting `max < doc_count` rejects legitimate sparse
-    // indexes -- a single point at doc id 5 has doc_count 1. Closing this needs
-    // the format to record a doc-id bound; nothing in bkd_index does today.
+    // The verdict below is on Status only. The reader rejects doc ids at or past kSweepRows, but
+    // with no bkd_data checksum set a damaged leaf can still decode to other rows below it, which
+    // only the checksum catches (EveryByteFlipInBkdDataIsRejectedByItsChecksum).
     for (const auto& [low, high] : query_battery()) {
         const std::vector<uint8_t> lower = sortable_bigint(low);
         const std::vector<uint8_t> upper = sortable_bigint(high);
@@ -419,7 +485,8 @@ TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsAStatusNeverACrash) {
     ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
     ASSERT_GT(original.data_size, 0U);
 
-    // Leaf data is checked when read, so malformed fields must never read beyond the block.
+    // Without a checksum to compare, leaf data is checked when read, so malformed fields must never
+    // read beyond the block.
     for (size_t offset = 0; offset < original.data_size; ++offset) {
         for (const uint8_t mask : {uint8_t {0x01}, uint8_t {0x40}, uint8_t {0xFF}}) {
             Image damaged = original;
@@ -428,6 +495,139 @@ TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsAStatusNeverACrash) {
                                            << std::hex << static_cast<int>(mask);
         }
     }
+}
+
+uint32_t data_crc32c_of(const Image& image) {
+    return crc32c(Slice(image.bytes.data() + image.data_begin, image.data_size));
+}
+
+// With the container's checksum to compare, no flip in bkd_data gets past the check.
+TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsRejectedByItsChecksum) {
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
+    ASSERT_GT(original.data_size, 0U);
+    original.data_crc32c = data_crc32c_of(original);
+    const Outcome intact = probe(original);
+    ASSERT_TRUE(intact.open_status.ok()) << intact.open_status;
+    ASSERT_TRUE(intact.query_status.ok()) << intact.query_status;
+
+    for (size_t offset = 0; offset < original.data_size; ++offset) {
+        for (const uint8_t mask : {uint8_t {0x01}, uint8_t {0x40}, uint8_t {0xFF}}) {
+            Image damaged = original;
+            damaged.bytes[damaged.data_begin + offset] ^= mask;
+            const Outcome outcome = probe(damaged);
+            EXPECT_TRUE(is_rejected(outcome.open_status,
+                                    "flip at data byte " + std::to_string(offset)));
+        }
+    }
+}
+
+// The checksum is compared exactly, and an empty bkd_data has the checksum of no bytes.
+TEST(BkdCorruptionTest, BkdDataChecksumIsComparedExactly) {
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
+    original.data_crc32c = data_crc32c_of(original) ^ 1U;
+    EXPECT_TRUE(is_rejected(probe(original).open_status, "checksum off by one bit"));
+
+    Image empty;
+    ASSERT_TRUE(build_image({}, 16, &empty).ok());
+    ASSERT_EQ(empty.data_size, 0U);
+    empty.data_crc32c = crc32c(Slice());
+    const Outcome outcome = probe(empty);
+    EXPECT_TRUE(outcome.open_status.ok()) << outcome.open_status;
+    EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;
+}
+
+// check_data_crc32c reads bkd_data in pieces of this size.
+constexpr uint64_t kCheckReadBytes = 1U << 20;
+constexpr uint32_t kLongDataRows = 160000;
+
+// An image of kLongDataRows rows whose bkd_data is longer than one check read.
+Status build_long_data_image(Image* out) {
+    std::vector<Point> points;
+    points.reserve(kLongDataRows);
+    for (uint32_t i = 0; i < kLongDataRows; ++i) {
+        // Values spread over the whole int64 range keep leaves from packing into a few bytes.
+        points.push_back(
+                Point {.value = static_cast<int64_t>(i * 0x9E3779B97F4A7C15ULL), .doc_id = i});
+    }
+    return build_image(points, 512, out);
+}
+
+// With more than one check read of bkd_data, the checksum must cover every piece, so flips at the
+// end of the first piece, at the start of the second and in the last byte are all caught.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
+    Image original;
+    ASSERT_TRUE(build_long_data_image(&original).ok());
+    ASSERT_GT(original.data_size, kCheckReadBytes);
+    const uint32_t expected = data_crc32c_of(original);
+    {
+        MemoryFileReader file(original.bytes);
+        std::unique_ptr<BkdReader> reader;
+        ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
+        const Status status = reader->check_data_crc32c(expected, keep_reading, kNoCacheBlocks);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+
+    for (const uint64_t offset :
+         std::vector<uint64_t> {kCheckReadBytes - 1, kCheckReadBytes, original.data_size - 1}) {
+        std::vector<uint8_t> damaged = original.bytes;
+        damaged[original.data_begin + offset] ^= 0x01;
+        MemoryFileReader file(std::move(damaged));
+        std::unique_ptr<BkdReader> reader;
+        // open() reads only bkd_index, so the flip is left to the checksum.
+        ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
+        EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected, keep_reading, kNoCacheBlocks),
+                                "flip at data byte " + std::to_string(offset)));
+    }
+}
+
+// The check asks before_read before each read of bkd_data and stops at the first status other than
+// OK, returning it without another read. The checksum matches, so only the stop can fail it.
+TEST(BkdCorruptionTest, CheckStopsBeforeTheNextReadWhenAskedTo) {
+    Image original;
+    ASSERT_TRUE(build_long_data_image(&original).ok());
+    ASSERT_GT(original.data_size, kCheckReadBytes);
+    MemoryFileReader file(original.bytes);
+    std::unique_ptr<BkdReader> reader;
+    ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
+    const size_t reads_at_open = file.reads();
+
+    int asked = 0;
+    const Status status = reader->check_data_crc32c(
+            data_crc32c_of(original),
+            [&asked] {
+                return ++asked == 1 ? Status::OK() : Status::Cancelled("stopped by the test");
+            },
+            kNoCacheBlocks);
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    EXPECT_NE(status.to_string().find("stopped by the test"), std::string::npos) << status;
+    EXPECT_EQ(asked, 2);
+    EXPECT_EQ(file.reads() - reads_at_open, 1U);
+}
+
+// A damaged cached copy of one cache block is caught even when the rest of bkd_data is not cached:
+// the check reads that block on its own, from the cached copy, which a leaf read inside the block
+// uses too. Read in one piece, as without a file cache, bkd_data comes from the intact remote copy.
+TEST(BkdCorruptionTest, CheckReadsACachedBlockFromItsCachedCopy) {
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
+    constexpr uint64_t kBlockSize = 64;
+    ASSERT_GT(original.data_size, 4 * kBlockSize);
+    const uint64_t damaged_at = original.data_begin + original.data_size / 2;
+    std::vector<uint8_t> cached = original.bytes;
+    cached[damaged_at] ^= 0x01;
+    PartlyCachedFileReader file(original.bytes, std::move(cached), kBlockSize,
+                                {damaged_at / kBlockSize});
+    std::unique_ptr<BkdReader> reader;
+    ASSERT_TRUE(BkdReader::open(&file, original.sections, kSweepRows, &reader).ok());
+
+    const uint32_t expected = data_crc32c_of(original);
+    EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected, keep_reading, kBlockSize),
+                            "damaged cached block"));
+    const Status status = reader->check_data_crc32c(expected, keep_reading, kNoCacheBlocks);
+    EXPECT_TRUE(status.ok()) << status;
 }
 
 TEST(BkdCorruptionTest, EveryReframedPayloadFlipIsAStatusNeverACrash) {
@@ -672,7 +872,7 @@ TEST(BkdCorruptionTest, SelfConsistentButAbsurdLeafCountsAreRejectedAtOpen) {
         // the sizing site, so no query is run and nothing large is allocated.
         MemoryFileReader file(damaged.bytes);
         std::unique_ptr<BkdReader> reader;
-        const Status status = BkdReader::open(&file, damaged.sections, &reader);
+        const Status status = BkdReader::open(&file, damaged.sections, kSweepRows, &reader);
         EXPECT_TRUE(is_rejected(status, "leaf count above points_per_leaf"));
         EXPECT_EQ(reader, nullptr);
     }
@@ -696,7 +896,7 @@ TEST(BkdCorruptionTest, AbsurdPointsPerLeafIsRejectedAtOpen) {
         const Image damaged = assemble(reframe(encode_payload(damaged_payload)), data_bytes);
         MemoryFileReader file(damaged.bytes);
         std::unique_ptr<BkdReader> reader;
-        const Status status = BkdReader::open(&file, damaged.sections, &reader);
+        const Status status = BkdReader::open(&file, damaged.sections, kSweepRows, &reader);
         EXPECT_TRUE(is_rejected(status, "points_per_leaf out of range"));
         EXPECT_EQ(reader, nullptr);
     }
@@ -743,7 +943,7 @@ TEST(BkdCorruptionTest, SelfConsistentSplitAboveGlobalMaximumIsRejectedBeforeQue
     // routed the query to leaf 0 while doc 15 remained in leaf 1.
     MemoryFileReader file(damaged.bytes);
     std::unique_ptr<BkdReader> reader;
-    const Status status = BkdReader::open(&file, damaged.sections, &reader);
+    const Status status = BkdReader::open(&file, damaged.sections, 20, &reader);
     EXPECT_TRUE(is_rejected(status, "split above global maximum"));
     EXPECT_EQ(reader, nullptr);
 }
@@ -798,12 +998,13 @@ TEST(BkdCorruptionTest, SectionExtentsAreValidatedNotTrusted) {
     // An extent that does not fit the file must be rejected BEFORE its length
     // reaches a read -- otherwise a damaged named-file table is a
     // multi-gigabyte allocation, not a downgrade.
-    const BkdSections beyond_index {original.sections.index_offset, file_size + 1,
-                                    original.sections.data_offset, original.sections.data_length};
-    const BkdSections huge_index {original.sections.index_offset, uint64_t {1} << 60,
-                                  original.sections.data_offset, original.sections.data_length};
-    const BkdSections beyond_data {original.sections.index_offset, original.sections.index_length,
-                                   file_size - 2, 16};
+    BkdSections beyond_index = original.sections;
+    beyond_index.index_length = file_size + 1;
+    BkdSections huge_index = original.sections;
+    huge_index.index_length = uint64_t {1} << 60;
+    BkdSections beyond_data = original.sections;
+    beyond_data.data_offset = file_size - 2;
+    beyond_data.data_length = 16;
     for (const BkdSections& sections : {beyond_index, huge_index, beyond_data}) {
         Image damaged = original;
         damaged.sections = sections;
@@ -895,6 +1096,142 @@ TEST(BkdCorruptionTest, RandomMutationsNeverEscapeTheStatusContract) {
             }
             }
             EXPECT_TRUE(survives(damaged));
+        }
+    }
+}
+
+// ===========================================================================
+// Doc ids past the segment's last row
+// ===========================================================================
+
+// Five leaves of 8 points over 40 rows, row r at doc id r * scale:
+//   leaf 0  values 0..7              kRaw
+//   leaf 1  value 100                kAllEqual
+//   leaf 2  200 (rows 16..19), 201 (rows 20..23)  kRle
+//   leaf 3  values 300..307          kRaw
+//   leaf 4  values 400..407          kRaw
+constexpr uint32_t kBoundRows = 40;
+constexpr uint32_t kBoundPointsPerLeaf = 8;
+
+int64_t bound_value(uint32_t row) {
+    if (row < 8) {
+        return row;
+    }
+    if (row < 16) {
+        return 100;
+    }
+    if (row < 24) {
+        return row < 20 ? 200 : 201;
+    }
+    return row < 32 ? 300 + (row - 24) : 400 + (row - 32);
+}
+
+// The layout above with row `moved` renumbered to row kBoundRows. Its value, and so its leaf, stays.
+std::vector<Point> bound_points(uint32_t scale, uint32_t moved) {
+    std::vector<Point> points;
+    for (uint32_t row = 0; row < kBoundRows; ++row) {
+        if (row != moved) {
+            points.push_back(Point {.value = bound_value(row), .doc_id = row * scale});
+        }
+    }
+    points.push_back(Point {.value = bound_value(moved), .doc_id = kBoundRows * scale});
+    return points;
+}
+
+::testing::AssertionResult leaf_has_mode(const Image& image, uint32_t leaf, LeafValueMode mode) {
+    const std::vector<uint8_t> index = image.index_bytes();
+    BkdIndexBlockReader block;
+    const Status open_status = BkdIndexBlockReader::open(Slice(index), image.data_size, &block);
+    if (!open_status.ok() || leaf >= block.leaf_count()) {
+        return ::testing::AssertionFailure() << "no leaf " << leaf << ": " << open_status;
+    }
+    const uint64_t begin = block.leaf(leaf).offset;
+    const uint64_t end =
+            leaf + 1 < block.leaf_count() ? block.leaf(leaf + 1).offset : image.data_size;
+    DecodedLeafBlock decoded;
+    const Status status =
+            decode_leaf_block(Slice(image.bytes.data() + image.data_begin + begin, end - begin),
+                              kBytesPerDim, block.leaf(leaf).count, &decoded);
+    if (!status.ok()) {
+        return ::testing::AssertionFailure() << "leaf " << leaf << ": " << status;
+    }
+    if (decoded.value_mode != mode) {
+        return ::testing::AssertionFailure()
+               << "leaf " << leaf << " has mode " << static_cast<int>(decoded.value_mode);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// A leaf doc id at or past doc_id_end fails the query on every path that reads it: a boundary
+// leaf, a whole leaf set through the flat bitmap or through the sort, and lookup_many. With one
+// more row the same doc id is the last row and is answered.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST(BkdCorruptionTest, LeafDocIdAtTheRowCountIsRejectedOnEveryReadPath) {
+    struct Case {
+        const char* name;
+        uint32_t moved;
+        uint32_t leaf;
+        LeafValueMode mode;
+        int64_t value;
+    };
+    const Case cases[] = {
+            {.name = "all_equal",
+             .moved = 15,
+             .leaf = 1,
+             .mode = LeafValueMode::kAllEqual,
+             .value = 100},
+            {.name = "rle", .moved = 23, .leaf = 2, .mode = LeafValueMode::kRle, .value = 201},
+            {.name = "raw", .moved = 27, .leaf = 3, .mode = LeafValueMode::kRaw, .value = 303},
+    };
+    // `> 7` reads leaves 1 to 3 whole, and the flat bitmap takes their doc ids only below
+    // 3 leaves * 8 points * 256 = 6144: scale 1 stays below it, scale 1000 goes through the sort.
+    for (const uint32_t scale : {1U, 1000U}) {
+        for (const Case& c : cases) {
+            SCOPED_TRACE(std::string(c.name) + " scale " + std::to_string(scale));
+            const std::vector<Point> points = bound_points(scale, c.moved);
+            Image image;
+            ASSERT_TRUE(build_image(points, kBoundPointsPerLeaf, &image).ok());
+            ASSERT_TRUE(leaf_has_mode(image, c.leaf, c.mode));
+
+            const uint32_t past_end = kBoundRows * scale;
+            const std::vector<uint8_t> key = sortable_bigint(c.value);
+            const std::vector<uint8_t> seven = sortable_bigint(7);
+            roaring::Roaring equal_rows;
+            roaring::Roaring above_seven;
+            for (const Point& point : points) {
+                if (point.value == c.value) {
+                    equal_rows.add(point.doc_id);
+                }
+                if (point.value > 7) {
+                    above_seven.add(point.doc_id);
+                }
+            }
+            for (const uint32_t doc_id_end : {past_end, past_end + 1}) {
+                SCOPED_TRACE("doc_id_end " + std::to_string(doc_id_end));
+                MemoryFileReader file(image.bytes);
+                std::unique_ptr<BkdReader> reader;
+                ASSERT_TRUE(BkdReader::open(&file, image.sections, doc_id_end, &reader).ok());
+                roaring::Roaring boundary;
+                roaring::Roaring whole;
+                roaring::Roaring looked_up;
+                const Status boundary_status =
+                        reader->range(Slice(key), true, Slice(key), true, &boundary);
+                const Status whole_status =
+                        reader->range(Slice(seven), false, Slice(), true, &whole);
+                const Status lookup_status = reader->lookup_many({Slice(key)}, &looked_up);
+                if (doc_id_end == past_end) {
+                    EXPECT_TRUE(is_rejected(boundary_status, "boundary leaf"));
+                    EXPECT_TRUE(is_rejected(whole_status, "whole leaves"));
+                    EXPECT_TRUE(is_rejected(lookup_status, "lookup_many"));
+                    continue;
+                }
+                ASSERT_TRUE(boundary_status.ok()) << boundary_status;
+                ASSERT_TRUE(whole_status.ok()) << whole_status;
+                ASSERT_TRUE(lookup_status.ok()) << lookup_status;
+                EXPECT_TRUE(boundary == equal_rows) << boundary.toString();
+                EXPECT_TRUE(whole == above_seven) << whole.toString();
+                EXPECT_TRUE(looked_up == equal_rows) << looked_up.toString();
+            }
         }
     }
 }

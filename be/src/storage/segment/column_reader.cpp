@@ -1039,7 +1039,8 @@ Status ColumnReader::_load_index(const std::shared_ptr<IndexFileReader>& index_f
                     index_meta, index_file_reader, reader_type, rows_of_segment,
                     _meta_type == FieldType::OLAP_FIELD_TYPE_ARRAY);
         } else if (field_is_numeric_type(type)) {
-            index_reader = SniiBkdIndexReader::create_shared(index_meta, index_file_reader);
+            index_reader = SniiBkdIndexReader::create_shared(index_meta, index_file_reader,
+                                                             rows_of_segment);
         } else {
             return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                     "SNII inverted index storage format does not support index type {}", type);

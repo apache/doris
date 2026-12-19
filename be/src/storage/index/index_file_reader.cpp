@@ -17,14 +17,22 @@
 
 #include "storage/index/index_file_reader.h"
 
+#include <fmt/format.h>
+
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "common/config.h"
+#include "cpp/sync_point.h"
+#include "runtime/runtime_state.h"
 #include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_fs_directory.h"
+#include "storage/index/index_query_context.h"
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
 #include "storage/index/inverted/snii/snii_ann_store.h"
 #include "storage/tablet/tablet_schema.h"
@@ -206,6 +214,17 @@ Status IndexFileReader::_init_snii(const io::IOContext* io_ctx) {
     snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&meta_io_ctx);
     RETURN_IF_ERROR(doris::snii::reader::SniiSegmentReader::open(_snii_file_reader.get(),
                                                                  _snii_segment_reader.get()));
+    // The reader needs every bkd_data extent to tell which file cache blocks hold checked bkd_data.
+    std::vector<snii_doris::DorisSniiFileReader::FileExtent> bkd_data_extents;
+    for (const doris::snii::format::LogicalIndexMetadataRef& entry :
+         _snii_segment_reader->logical_indexes()) {
+        for (const doris::snii::format::NamedBlobFileRef& blob : entry.files) {
+            if (blob.name == "bkd_data") {
+                bkd_data_extents.push_back({.offset = blob.offset, .length = blob.length});
+            }
+        }
+    }
+    _snii_file_reader->set_bkd_data_extents(std::move(bkd_data_extents));
     return Status::OK();
 }
 
@@ -401,15 +420,144 @@ Status IndexFileReader::snii_core_metadata(uint64_t index_id, std::string_view s
     return _snii_segment_reader->core_metadata_for_index(index_id, suffix, out);
 }
 
-Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_snii_bkd_index(
-        const TabletIndex* index_meta, const io::IOContext* io_ctx) const {
-    DCHECK(_storage_format == InvertedIndexStorageFormatPB::SNII);
-    std::shared_lock<std::shared_mutex> lock(_mutex);
-    if (_snii_segment_reader == nullptr) {
-        return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
-                "SNII index file {} is not opened",
-                InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)));
+namespace {
+
+// Reports a failed read as INVERTED_INDEX_FILE_CORRUPTED, so the scan answers the predicate from the
+// column instead of failing the query, and the next query reads again because a failed open is not
+// cached. The codes listed are those failed local, object storage and HDFS reads return, such as
+// NETWORK_ERROR when object storage does not answer; CANCELLED and resource limits pass through.
+Status fall_back_on_read_failure(Status status, std::string_view failed_read) {
+    switch (status.code()) {
+    case ErrorCode::IO_ERROR:
+    case ErrorCode::INTERNAL_ERROR:
+    case ErrorCode::NETWORK_ERROR:
+    case ErrorCode::NOT_FOUND:
+    case ErrorCode::PERMISSION_DENIED:
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "{}: {}", failed_read, status.to_string_no_stack());
+    default:
+        return status;
     }
+}
+
+// The cancel reason of a cancelled query, OK otherwise. A null `runtime_state` is never cancelled.
+Status query_cancel_reason(RuntimeState* runtime_state) {
+    if (runtime_state == nullptr || !runtime_state->is_cancelled()) {
+        return Status::OK();
+    }
+    return runtime_state->cancel_reason();
+}
+
+// Checks bkd_data against its crc32c under a payload IO context, as the ANN reader does, so a cold
+// check does not fill the file cache's index queue. The check skips peer reads, as the leaf reads of
+// a checked index do, and reads one file cache block at a time, so each block comes from the copy a
+// leaf read inside it would use: the cached copy, or remote storage when the block is not cached.
+// A cancelled query stops the check before its next read and sets `*cancelled`. A failed read is
+// returned as it is.
+Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c,
+                      const io::IOContext* io_ctx, RuntimeState* runtime_state, bool* cancelled) {
+    io::IOContext data_io_ctx = io_ctx != nullptr ? *io_ctx : io::IOContext {};
+    data_io_ctx.is_inverted_index = true;
+    data_io_ctx.is_index_data = false;
+    data_io_ctx.bypass_peer_read = true;
+    snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&data_io_ctx);
+    // Remote index files are read through the file cache only when it is enabled.
+    const uint64_t cache_block_size =
+            config::enable_file_cache ? static_cast<uint64_t>(config::file_cache_each_block_size)
+                                      : 0;
+    return reader.check_data_crc32c(
+            crc32c,
+            [runtime_state, cancelled]() {
+                TEST_SYNC_POINT("IndexFileReader::check_bkd_data::before_read");
+                Status reason = query_cancel_reason(runtime_state);
+                *cancelled = !reason.ok();
+                return reason;
+            },
+            cache_block_size);
+}
+
+// Checks bkd_data unless it passed through `check`, the index has no bkd_data,
+// snii_bkd_data_crc_check_max_bytes is 0, or bkd_data is above that limit, which keeps a cold
+// 100 MiB read off the first answer. Sets `*checked` when the query relies on that check, passed
+// or not, which also decides that its leaf reads skip peer reads as the check reads do.
+// Concurrent callers share one check through `check`, and only a pass is remembered, so a skipped,
+// failed or cancelled check runs again next time. A caller waiting for another query's check stops
+// waiting once its own query is cancelled. A query cancelled by the time its check or its wait ends
+// gets its cancel reason back unconverted, whatever its code. A failed read becomes
+// INVERTED_INDEX_FILE_CORRUPTED only here, after the shared check, so it stays with the query whose
+// read failed.
+Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
+                           std::optional<uint32_t> crc32c, const io::IOContext* io_ctx,
+                           RuntimeState* runtime_state, doris::snii::bkd::BkdDataCheck* check,
+                           bool* checked) {
+    *checked = crc32c.has_value() && snii_doris::bkd_data_check_covers(reader.data_length());
+    if (!*checked || check->passed()) {
+        return Status::OK();
+    }
+    bool cancelled = false;
+    Status status = check->run(
+            [&](bool* stopped) {
+                Status result = check_bkd_data(reader, *crc32c, io_ctx, runtime_state, &cancelled);
+                *stopped = cancelled;
+                return result;
+            },
+            [runtime_state, &cancelled]() {
+                TEST_SYNC_POINT("IndexFileReader::check_bkd_data_once::wait");
+                Status reason = query_cancel_reason(runtime_state);
+                cancelled = !reason.ok();
+                return reason;
+            });
+    if (cancelled) {
+        return status;
+    }
+    // The last read of a check follows its last cancel poll. A query cancelled during that read
+    // returns its cancel reason here instead of reading leaves; a pass is still kept for the others.
+    RETURN_IF_ERROR(query_cancel_reason(runtime_state));
+    return fall_back_on_read_failure(std::move(status),
+                                     "reading bkd_data to check its crc32c failed, which is a read "
+                                     "failure and not a checksum mismatch");
+}
+
+// Opens the BKD reader with the segment's row count as the bound on leaf doc ids, then checks
+// bkd_data. With the searcher cache off every query opens the index again, so the check of the
+// segment's reader keeps a passed check from running at every open.
+Status open_bkd_reader(doris::snii::io::FileReader* file,
+                       const doris::snii::bkd::BkdSections& sections, uint32_t rows_of_segment,
+                       std::optional<uint32_t> data_crc32c, const io::IOContext* io_ctx,
+                       RuntimeState* runtime_state, doris::snii::bkd::BkdDataCheck* bkd_data_check,
+                       bool* bkd_data_checked, std::unique_ptr<doris::snii::bkd::BkdReader>* out) {
+    std::unique_ptr<doris::snii::bkd::BkdReader> reader;
+    RETURN_IF_ERROR(doris::snii::bkd::BkdReader::open(file, sections, rows_of_segment, &reader));
+    RETURN_IF_ERROR(check_bkd_data_once(*reader, data_crc32c, io_ctx, runtime_state, bkd_data_check,
+                                        bkd_data_checked));
+    *out = std::move(reader);
+    return Status::OK();
+}
+
+} // namespace
+
+Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_snii_bkd_index(
+        const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t rows_of_segment,
+        doris::snii::bkd::BkdDataCheck* bkd_data_check, RuntimeState* runtime_state,
+        bool* bkd_data_checked) const {
+    DCHECK(_storage_format == InvertedIndexStorageFormatPB::SNII);
+    const doris::snii::format::LogicalIndexMetadataRef* entry = nullptr;
+    doris::snii::io::FileReader* file = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lock(_mutex);
+        if (_snii_segment_reader == nullptr) {
+            return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
+                    "SNII index file {} is not opened",
+                    InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)));
+        }
+        RETURN_IF_ERROR_RESULT(
+                _snii_segment_reader->blob_entry(cast_set<uint64_t>(index_meta->index_id()),
+                                                 index_meta->get_index_suffix(), &entry));
+        file = _snii_segment_reader->reader();
+    }
+    // The reads below run without _mutex, so a long bkd_data check does not block every init() on
+    // this file. Callers open an index only after init() succeeded, and the segment reader never
+    // changes after that.
     io::IOContext meta_io_ctx;
     if (io_ctx != nullptr) {
         meta_io_ctx = *io_ctx;
@@ -418,29 +566,64 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
     meta_io_ctx.is_index_data = true;
     snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&meta_io_ctx);
 
-    const doris::snii::format::LogicalIndexMetadataRef* entry = nullptr;
-    RETURN_IF_ERROR_RESULT(_snii_segment_reader->blob_entry(
-            cast_set<uint64_t>(index_meta->index_id()), index_meta->get_index_suffix(), &entry));
-
     // Placement is the container's decision, so every extent comes from the
     // sealed directory rather than from anything the producer remembered.
     doris::snii::bkd::BkdSections sections;
-    auto searcher = std::make_unique<doris::snii::bkd::BkdSearcher>();
+    const doris::snii::format::NamedBlobFileRef* data = nullptr;
+    const doris::snii::format::NamedBlobFileRef* nulls = nullptr;
     for (const doris::snii::format::NamedBlobFileRef& blob : entry->files) {
         if (blob.name == "bkd_data") {
             sections.data_offset = blob.offset;
             sections.data_length = blob.length;
+            data = &blob;
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
         } else if (blob.name == "bkd_nulls") {
-            searcher->null_bitmap_offset = blob.offset;
-            searcher->null_bitmap_length = blob.length;
+            nulls = &blob;
         }
     }
-    RETURN_IF_ERROR_RESULT(doris::snii::bkd::BkdReader::open(_snii_segment_reader->reader(),
-                                                             sections, &searcher->reader));
+    // Every SNII BKD writer stores bkd_nulls, which read_null_bitmap reads, so an entry without it is
+    // damaged.
+    if (nulls == nullptr) {
+        return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "SNII BKD index {} in {} has no bkd_nulls", index_meta->index_id(),
+                InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)));
+    }
+    auto searcher = std::make_unique<doris::snii::bkd::BkdSearcher>();
+    searcher->null_bitmap_offset = nulls->offset;
+    searcher->null_bitmap_length = nulls->length;
+    if (data != nullptr) {
+        searcher->data_crc32c = data->crc32c;
+    }
+    // The segment iterator only logs this status before it evaluates the predicate row by row, so
+    // the status names the file to rebuild. The query's cancel reason is no error of this file and
+    // goes back as it is, so the scan still tells it from one.
+    if (Status status =
+                open_bkd_reader(file, sections, rows_of_segment, searcher->data_crc32c, io_ctx,
+                                runtime_state, bkd_data_check, bkd_data_checked, &searcher->reader);
+        !status.ok()) {
+        if (is_query_cancel_reason(runtime_state, status)) {
+            return ResultError(std::move(status));
+        }
+        return ResultError(std::move(status.prepend(
+                fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),
+                            InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)))));
+    }
+    // The searcher reads the file this segment's reader saw pass, so once cached it does not
+    // check that file again.
+    if (bkd_data_check->passed()) {
+        searcher->data_check.mark_passed();
+    }
     return searcher;
+}
+
+Status IndexFileReader::check_cached_snii_bkd_data(doris::snii::bkd::BkdSearcher* searcher,
+                                                   const io::IOContext* io_ctx,
+                                                   RuntimeState* runtime_state,
+                                                   bool* bkd_data_checked) {
+    return check_bkd_data_once(*searcher->reader, searcher->data_crc32c, io_ctx, runtime_state,
+                               &searcher->data_check, bkd_data_checked);
 }
 
 Status IndexFileReader::prepare_snii_rewrite_snapshot(

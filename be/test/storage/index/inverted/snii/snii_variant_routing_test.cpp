@@ -31,6 +31,7 @@
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
 #include "storage/index/inverted/snii/snii_bkd_index_writer.h"
+#include "storage/index/inverted/snii/snii_bkd_searcher.h"
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
@@ -214,12 +215,17 @@ TEST_F(SniiVariantRoutingTest, StringAndNumericSubColumnsRouteAndCoexistInOneCon
     ASSERT_TRUE((*text_reader)->lookup("alpha", &found, &entry, &frq_base, &prx_base).ok());
     EXPECT_TRUE(found);
 
-    auto numeric_reader = index_file_reader.open_snii_bkd_index(numeric_index, nullptr);
+    const auto rows_of_segment = static_cast<uint32_t>(numeric_values.size());
+    ::doris::snii::bkd::BkdDataCheck bkd_data_check;
+    bool bkd_data_checked = false;
+    auto numeric_reader = index_file_reader.open_snii_bkd_index(
+            numeric_index, nullptr, rows_of_segment, &bkd_data_check, nullptr, &bkd_data_checked);
     ASSERT_TRUE(numeric_reader.has_value()) << numeric_reader.error();
 
     // Cross-lookups under the WRONG kind must not accidentally succeed -- that would be exactly
     // the collision the suffix keying exists to prevent.
-    auto wrong_kind_blob = index_file_reader.open_snii_bkd_index(text_index, nullptr);
+    auto wrong_kind_blob = index_file_reader.open_snii_bkd_index(
+            text_index, nullptr, rows_of_segment, &bkd_data_check, nullptr, &bkd_data_checked);
     EXPECT_FALSE(wrong_kind_blob.has_value());
     auto wrong_kind_text = index_file_reader.open_snii_index(numeric_index);
     EXPECT_FALSE(wrong_kind_text.has_value());

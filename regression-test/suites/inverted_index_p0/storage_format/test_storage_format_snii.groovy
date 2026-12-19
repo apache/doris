@@ -449,6 +449,9 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     order_qt_bkd_ge """SELECT id FROM test_storage_format_snii_bkd WHERE score >= 0 ORDER BY id"""
     order_qt_bkd_between """SELECT id FROM test_storage_format_snii_bkd WHERE score BETWEEN -1 AND 50 ORDER BY id"""
     order_qt_bkd_in """SELECT id FROM test_storage_format_snii_bkd WHERE score IN (-100, 0, 100) ORDER BY id"""
+    // NE and NOT IN negate the index answer with the NULL bitmap, so the NULL row must not answer.
+    order_qt_bkd_ne """SELECT id FROM test_storage_format_snii_bkd WHERE score != 0 ORDER BY id"""
+    order_qt_bkd_not_in """SELECT id FROM test_storage_format_snii_bkd WHERE score NOT IN (-100, 0, 100) ORDER BY id"""
 
     // A NULL row owns no point, so it must not answer any comparison, and
     // IS NULL must still find it.
@@ -470,6 +473,8 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     order_qt_bkd_noindex_lt """SELECT id FROM test_storage_format_snii_bkd WHERE score < 1 ORDER BY id"""
     order_qt_bkd_noindex_between """SELECT id FROM test_storage_format_snii_bkd WHERE score BETWEEN -1 AND 50 ORDER BY id"""
     order_qt_bkd_noindex_decimal """SELECT id FROM test_storage_format_snii_bkd WHERE price >= 0.0001 ORDER BY id"""
+    order_qt_bkd_noindex_ne """SELECT id FROM test_storage_format_snii_bkd WHERE score != 0 ORDER BY id"""
+    order_qt_bkd_noindex_not_in """SELECT id FROM test_storage_format_snii_bkd WHERE score NOT IN (-100, 0, 100) ORDER BY id"""
     sql "SET enable_inverted_index_query = true"
 
     // ARRAY<numeric> on SNII: each element is indexed as its own point under the
