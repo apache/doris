@@ -1524,8 +1524,8 @@ void TabletManager::get_partition_related_tablets(int64_t partition_id,
 void TabletManager::get_partitions_visible_version(std::map<int64_t, int64_t>* partitions_version) {
     std::shared_lock rdlock(_partitions_lock);
     for (const auto& [partition_id, partition] : _partitions) {
-        partitions_version->insert(
-                {partition_id, partition.visible_version->version.load(std::memory_order_relaxed)});
+        partitions_version->emplace(partition_id,
+                                    std::get<0>(partition.visible_version->get_version_and_time()));
     }
 }
 

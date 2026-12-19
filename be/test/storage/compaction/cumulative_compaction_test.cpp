@@ -23,8 +23,12 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <barrier>
+#include <chrono>
 #include <filesystem>
 #include <memory>
+#include <thread>
+#include <tuple>
 
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
@@ -38,6 +42,7 @@
 #include "storage/compaction/cumulative_compaction_changelog_policy.h"
 #include "storage/compaction/cumulative_compaction_policy.h"
 #include "storage/data_dir.h"
+#include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/storage_engine.h"
@@ -48,6 +53,51 @@
 
 namespace doris {
 using namespace config;
+
+TEST(VersionWithTimeTest, TimestampTracksOnlyAdvances) {
+    VersionWithTime visible;
+    const auto [initial_version, initial_time] = visible.get_version_and_time();
+    EXPECT_EQ(initial_version, 0);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    visible.update_version_monoto(4);
+    const auto advanced = visible.get_version_and_time();
+    EXPECT_EQ(std::get<0>(advanced), 4);
+    EXPECT_GT(std::get<1>(advanced), initial_time);
+
+    // Make a misplaced timestamp refresh observable at millisecond resolution.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    visible.update_version_monoto(4);
+    EXPECT_EQ(visible.get_version_and_time(), advanced);
+    visible.update_version_monoto(3);
+    EXPECT_EQ(visible.get_version_and_time(), advanced);
+}
+
+TEST(VersionWithTimeTest, ConcurrentUpdatesAndReads) {
+    VersionWithTime visible;
+    constexpr int64_t max_version = 1000;
+    std::barrier start(3);
+    const auto advance = [&](int64_t first_version) {
+        start.arrive_and_wait();
+        for (int64_t version = first_version; version <= max_version; version += 2) {
+            visible.update_version_monoto(version);
+        }
+    };
+
+    std::jthread odd_writer(advance, 1);
+    std::jthread even_writer(advance, 2);
+    auto previous = visible.get_version_and_time();
+    start.arrive_and_wait();
+    for (int64_t i = 0; i < max_version; ++i) {
+        const auto current = visible.get_version_and_time();
+        EXPECT_GE(std::get<0>(current), std::get<0>(previous));
+        EXPECT_GE(std::get<1>(current), std::get<1>(previous));
+        previous = current;
+    }
+    odd_writer.join();
+    even_writer.join();
+    EXPECT_EQ(std::get<0>(visible.get_version_and_time()), max_version);
+}
 
 class CumulativeCompactionTest : public testing::Test {
 public:
@@ -382,7 +432,7 @@ TEST_F(CumulativeCompactionTest, TestPickExpiredChangelogRowsetUsesFrozenCutoff)
     auto tablet = std::make_shared<Tablet>(storage_engine, tablet_meta, nullptr,
                                            CUMULATIVE_SIZE_BASED_POLICY);
     auto visible = std::make_shared<VersionWithTime>();
-    visible->version.store(4);
+    visible->update_version_monoto(4);
     tablet->set_visible_version(visible);
     TestableCumulativeCompactionMixin compaction(storage_engine, tablet);
     compaction.snapshot_changelog_ttl();
@@ -465,7 +515,7 @@ TEST_F(CumulativeCompactionTest, TestFilterExpiredChangelogRowsets) {
     auto tablet = std::make_shared<Tablet>(storage_engine, tablet_meta, nullptr,
                                            CUMULATIVE_SIZE_BASED_POLICY);
     auto visible = std::make_shared<VersionWithTime>();
-    visible->version.store(4);
+    visible->update_version_monoto(4);
     tablet->set_visible_version(visible);
     TestableCumulativeCompactionMixin compaction(storage_engine, tablet);
     compaction.snapshot_changelog_ttl();
@@ -526,7 +576,7 @@ TEST_F(CumulativeCompactionTest, TestRecordChangelogTtlCleanup) {
     auto tablet = std::make_shared<Tablet>(storage_engine, tablet_meta, nullptr,
                                            CUMULATIVE_SIZE_BASED_POLICY);
     auto visible = std::make_shared<VersionWithTime>();
-    visible->version.store(4);
+    visible->update_version_monoto(4);
     tablet->set_visible_version(visible);
 
     auto empty = create_rowset({1, 1}, 0, false, 0);

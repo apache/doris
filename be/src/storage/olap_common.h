@@ -19,16 +19,17 @@
 
 #include <netinet/in.h>
 
-#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <functional>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
@@ -473,22 +474,26 @@ struct MowContext {
     std::shared_ptr<DeleteBitmap> delete_bitmap;
 };
 
-// used for controll compaction
-struct VersionWithTime {
-    std::atomic<int64_t> version;
-    int64_t update_ts;
-
-    VersionWithTime() : version(0), update_ts(MonotonicMillis()) {}
-
+// Compaction uses the time at which the visible version last advanced.
+class VersionWithTime {
+public:
     void update_version_monoto(int64_t new_version) {
-        int64_t cur_version = version.load(std::memory_order_relaxed);
-        while (cur_version < new_version) {
-            if (version.compare_exchange_strong(cur_version, new_version, std::memory_order_relaxed,
-                                                std::memory_order_relaxed)) {
-                update_ts = MonotonicMillis();
-                break;
-            }
+        std::lock_guard lock(_mutex);
+        // Duplicate and delayed updates must not reset the time spent at this version.
+        if (new_version > _version) {
+            _version = new_version;
+            _update_ts = MonotonicMillis();
         }
     }
+
+    std::tuple<int64_t, int64_t> get_version_and_time() const {
+        std::lock_guard lock(_mutex);
+        return {_version, _update_ts};
+    }
+
+private:
+    mutable std::mutex _mutex;
+    int64_t _version = 0;
+    int64_t _update_ts = MonotonicMillis();
 };
 } // namespace doris
