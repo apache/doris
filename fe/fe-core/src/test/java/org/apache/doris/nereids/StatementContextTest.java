@@ -914,6 +914,7 @@ public class StatementContextTest {
             Mockito.when(hive.supportInternalPartitionPruned(Mockito.any())).thenReturn(true);
             Column partitionColumn = new Column("p", Type.INT);
             Mockito.when(hive.getPartitionColumns(Mockito.any())).thenReturn(List.of(partitionColumn));
+            Mockito.when(hive.getFullSchema(Mockito.any())).thenReturn(List.of(partitionColumn));
             Mockito.when(hive.initSelectedPartitions(Mockito.any()))
                     .thenReturn(SelectedPartitions.DEFERRED_PARTITION_PRUNING);
             Map<String, PartitionItem> fullView = ImmutableMap.of(
@@ -1047,7 +1048,9 @@ public class StatementContextTest {
         Mockito.when(hive.getId()).thenReturn(41L);
         Mockito.when(hive.supportsExternalMetadataPreload()).thenReturn(true);
         Mockito.when(hive.supportsConnectorPartitionPruning()).thenReturn(true);
-        Mockito.when(hive.getPartitionColumns(Mockito.any())).thenReturn(List.of(new Column("p", Type.INT)));
+        Column partitionColumn = new Column("p", Type.INT);
+        Mockito.when(hive.getPartitionColumns(Mockito.any())).thenReturn(List.of(partitionColumn));
+        Mockito.when(hive.getFullSchema(Mockito.any())).thenReturn(List.of(partitionColumn));
         Map<String, PartitionItem> items = ImmutableMap.of("p=1", new ListPartitionItem(List.of(
                 PartitionKey.createPartitionKey(List.of(new PartitionValue("1")), List.of(new Column("p", Type.INT))))));
         ConnectorFilteredPartitionView view = Mockito.mock(ConnectorFilteredPartitionView.class);
@@ -1269,6 +1272,7 @@ public class StatementContextTest {
         Mockito.when(hive.loadSnapshot(Mockito.any(), Mockito.any())).thenReturn(Mockito.mock(MvccSnapshot.class));
         Column partitionColumn = new Column("p", Type.INT);
         Mockito.when(hive.getPartitionColumns(Mockito.any())).thenReturn(List.of(partitionColumn));
+        Mockito.when(hive.getFullSchema(Mockito.any())).thenReturn(List.of(partitionColumn));
         Map<String, PartitionItem> fullView = ImmutableMap.of(
                 "p=1", new ListPartitionItem(List.of(PartitionKey.createPartitionKey(
                         List.of(new PartitionValue("1")), List.of(partitionColumn)))),

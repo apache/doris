@@ -21,6 +21,7 @@ import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnNames;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.catalog.MapType;
@@ -96,6 +97,7 @@ import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TVariantSerializeType;
 
+import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -266,10 +268,10 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
             pluginTableHandle = ((ConnectorFileSourceOps) metadata).getFileTableHandle(session, source);
             List<Column> pluginColumns = ConnectorColumnConverter.convertColumns(
                     metadata.getTableSchema(session, pluginTableHandle).getColumns());
-            // Kept in the plugin's spelling; names that differ only in case are refused, as a file's are.
-            Set<String> columnLowerNames = new HashSet<>();
+            // Kept in the plugin's spelling; names a query could not tell apart are refused, as a file's are.
+            Set<String> columnKeys = new HashSet<>();
             for (Column column : pluginColumns) {
-                addColumnLowerName(columnLowerNames, column.getName());
+                addColumnName(columnKeys, column.getName());
             }
             columns = pluginColumns;
         } catch (UserException e) {
@@ -291,15 +293,15 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
     }
 
     /**
-     * Records a column's name in lower case and returns it, refusing a name another column already took: Doris
-     * resolves column names regardless of case, so two columns whose names differ only in case cannot be told apart.
+     * Records a column's name, refusing one that is the same as a name another column already took: Doris resolves
+     * column names regardless of case, telling them apart as {@link ColumnNames} does, so a query could not tell
+     * such two columns apart.
      */
-    private static String addColumnLowerName(Set<String> columnLowerNames, String columnName) {
-        String colLowerName = columnName.toLowerCase();
-        if (!columnLowerNames.add(colLowerName)) {
-            throw new NotSupportedException("Repeated lowercase column names: " + colLowerName);
+    private static void addColumnName(Set<String> columnKeys, String columnName) {
+        String columnKey = ColumnNames.key(columnName);
+        if (!columnKeys.add(columnKey)) {
+            throw new NotSupportedException("Repeated lowercase column names: " + columnKey);
         }
-        return colLowerName;
     }
 
     // The keys in properties map need to be lowercase.
@@ -601,25 +603,25 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
             return;
         }
         // add fetched file columns
-        Set<String> columnLowerNames = new HashSet<>();
+        Set<String> columnKeys = new HashSet<>();
         boolean preserveColumnCase = fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_JSON;
         for (int idx = 0; idx < result.getColumnNums(); ++idx) {
             PTypeDesc type = result.getColumnTypes(idx);
             String originalColName = result.getColumnNames(idx);
-            String colLowerName = addColumnLowerName(columnLowerNames, originalColName);
-            String colName = preserveColumnCase ? originalColName : colLowerName;
+            // BE finds a file column by its name with only ASCII letters folded, so only those fold here: a Σ turned
+            // into σ would find no column, and every row would read NULL.
+            String colName = preserveColumnCase ? originalColName : Ascii.toLowerCase(originalColName);
+            addColumnName(columnKeys, colName);
             columns.add(new Column(colName, getColumnType(type.getTypesList(), 0).key(), true));
         }
         // add path columns
         // HACK(tsy): path columns are all treated as STRING type now, after BE supports reading all columns
         //  types by all format readers from file meta, maybe reading path columns types from BE then.
         for (String colName : pathPartitionKeys) {
-            String colLowerName = colName.toLowerCase();
-            if (columnLowerNames.contains(colLowerName)) {
+            if (!columnKeys.add(ColumnNames.key(colName))) {
                 throw new NotSupportedException(
                         "Path partition column conflicts with an existing column: " + colName);
             }
-            columnLowerNames.add(colLowerName);
             columns.add(new Column(colName, ScalarType.createVarcharType(ScalarType.MAX_VARCHAR_LENGTH), false));
         }
         if (columns.isEmpty() && fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_AVRO) {
