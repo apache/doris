@@ -24,12 +24,20 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.common.Pair;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.types.DataType;
@@ -66,6 +74,8 @@ class IvmDeltaRewriteState {
      * value means the table is unlimited (full table).
      */
     private final Map<OlapTable, List<Long>> windowPartitionIdsByTable;
+    /** CTE producers registered during rewrite, ordered inner-first for root anchoring. */
+    private final List<LogicalCTEProducer<Plan>> cteProducers = new ArrayList<>();
     private int nextDeltaScanIndex;
 
     /**
@@ -326,6 +336,87 @@ class IvmDeltaRewriteState {
             }
         }
         return false;
+    }
+
+    /**
+     * Returns true when a SNAPSHOT stream scan actually has pending delta partitions that require
+     * historical version reconstruction; an unchanged snapshot scan lowers to a plain OlapScan.
+     */
+    boolean requiresSnapshotRebuild(LogicalOlapTableStreamScan scan) {
+        if (!scan.isSnapshot()) {
+            return false;
+        }
+        if (includeExhaustedStreams) {
+            return true;
+        }
+        OlapTable baseTable = scan.getTable().getBaseTable();
+        OlapTableStream stream = baseTable == null ? null : streams.get(baseTable);
+        if (stream == null) {
+            return false;
+        }
+        List<Long> partitionIds = scan.getSelectedPartitionIds();
+        if (partitionIds.isEmpty()) {
+            partitionIds = new ArrayList<>(baseTable.getPartitionIds());
+        }
+        return hasPendingData(stream, partitionIds);
+    }
+
+    /**
+     * Registers a CTE producer to be anchored at the rewrite root once recursive rewriting completes.
+     * Keeping producers out of intermediate subtrees lets {@code LogicalPlanDeepCopier} copy
+     * consumers cleanly across nested joins.
+     */
+    LogicalCTEProducer<Plan> registerCteProducer(Plan childPlan, StatementContext statementContext) {
+        CTEId cteId = statementContext != null
+                ? statementContext.getNextCTEId()
+                : StatementScopeIdGenerator.newCTEId();
+        LogicalCTEProducer<Plan> producer = new LogicalCTEProducer<>(cteId, childPlan);
+        if (statementContext != null) {
+            statementContext.setCteProducer(cteId, producer);
+        }
+        cteProducers.add(producer);
+        return producer;
+    }
+
+    /**
+     * Creates a {@link LogicalCTEConsumer} for {@code producer} and remaps {@code sourceToProducerOutput}
+     * onto the consumer's fresh output slots.
+     */
+    Pair<Plan, Map<Slot, Slot>> newCteConsumer(LogicalCTEProducer<Plan> producer,
+            Map<Slot, Slot> sourceToProducerOutput, String cteName, StatementContext statementContext) {
+        RelationId relationId = statementContext != null
+                ? statementContext.getNextRelationId()
+                : StatementScopeIdGenerator.newRelationId();
+        LogicalCTEConsumer consumer = new LogicalCTEConsumer(relationId, producer.getCteId(), cteName, producer);
+        Map<Slot, Slot> producerToConsumer = new HashMap<>();
+        for (Map.Entry<Slot, Slot> entry : consumer.getConsumerToProducerOutputMap().entrySet()) {
+            producerToConsumer.put(entry.getValue(), entry.getKey());
+        }
+        Map<Slot, Slot> sourceToConsumer = new HashMap<>();
+        for (Map.Entry<Slot, Slot> entry : sourceToProducerOutput.entrySet()) {
+            Slot consumerSlot = producerToConsumer.get(entry.getValue());
+            if (consumerSlot != null) {
+                sourceToConsumer.put(entry.getKey(), consumerSlot);
+            }
+        }
+        return Pair.of(consumer, sourceToConsumer);
+    }
+
+    boolean hasCteProducers() {
+        return !cteProducers.isEmpty();
+    }
+
+    /**
+     * Wraps {@code root} with {@link LogicalCTEAnchor} nodes for all registered producers in
+     * dependency order (earlier producers anchored outermost so later producers may consume them).
+     */
+    Plan wrapWithCteAnchors(Plan root) {
+        Plan current = root;
+        for (int i = cteProducers.size() - 1; i >= 0; i--) {
+            LogicalCTEProducer<Plan> producer = cteProducers.get(i);
+            current = new LogicalCTEAnchor<>(producer.getCteId(), producer, current);
+        }
+        return current;
     }
 
     boolean preferPostSnapshotOnRight(Plan left, Plan right) {

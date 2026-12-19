@@ -30,6 +30,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -40,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ConnectionId;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
@@ -53,6 +55,9 @@ import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -101,6 +106,15 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         private Optional<IvmDeltaRewriteResult> exposeRewritePlanOptional(Plan plan, IvmIncrRefreshContext ctx) {
             return runWithIvmRewriteContext(ctx, () -> {
+                // Mirror production: the statement's RelationId counter is always past every
+                // RelationId already present in the input plan (constructed outside this context).
+                int maxInputRelationId = plan.collectToList(LogicalOlapScan.class::isInstance).stream()
+                        .mapToInt(node -> ((LogicalOlapScan) node).getRelationId().asInt())
+                        .max()
+                        .orElse(-1);
+                while (StatementScopeIdGenerator.newRelationId().asInt() <= maxInputRelationId) {
+                    // advance statement counter past fixture scan RelationIds
+                }
                 Map<OlapTable, OlapTableStream> streams = new HashMap<>();
                 plan.collectToList(LogicalOlapScan.class::isInstance).forEach(node -> {
                     LogicalOlapScan scan = (LogicalOlapScan) node;
@@ -383,8 +397,9 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         Assertions.assertNotNull(result.dmlFactorSlot);
         Assertions.assertEquals(Column.IVM_DML_FACTOR_COL, result.dmlFactorSlot.getName());
-        Assertions.assertInstanceOf(LogicalProject.class, result.plan);
-        LogicalProject<?> topProject = (LogicalProject<?>) result.plan;
+        Plan body = unwrapCteAnchors(result.plan);
+        Assertions.assertInstanceOf(LogicalProject.class, body);
+        LogicalProject<?> topProject = (LogicalProject<?>) body;
         assertSingleFinalRowId(topProject);
         LogicalUnion union = findOnlyUnion(result.plan);
         Assertions.assertEquals(3, union.children().size());
@@ -635,8 +650,11 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         }
         Assertions.assertEquals(1, aggregate.getOutputExpressions().stream()
                 .filter(expr -> expr.anyMatch(child -> child instanceof Sum)).count());
-        Assertions.assertTrue(union.collectToList(node -> node instanceof LogicalOlapScan).stream()
-                .allMatch(scan -> IvmDeltaRewriteHelper.INSTANCE.isIncrementalDeltaScan((LogicalOlapScan) scan)),
+        List<LogicalOlapScan> eventScans = collectScansThroughCtes(union, collectRootCteProducers(result.plan));
+        Assertions.assertFalse(eventScans.isEmpty(),
+                "Unique-key event generation should read at least one incremental delta scan");
+        Assertions.assertTrue(eventScans.stream()
+                .allMatch(IvmDeltaRewriteHelper.INSTANCE::isIncrementalDeltaScan),
                 "Unique-key event generation must not read null-side snapshots");
 
         LogicalProject<?> repair = (LogicalProject<?>) union.child(1);
@@ -678,7 +696,8 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         IvmDeltaRewriteResult result = handler.exposeRewritePlan(bundle.topProject, ctx);
 
-        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) result.plan).child();
+        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) unwrapCteAnchors(
+                result.plan)).child();
         Assertions.assertInstanceOf(LogicalUnion.class, joinOutputProject.child());
         LogicalUnion union = (LogicalUnion) joinOutputProject.child();
         assertFullOuterDetailAndRepair(union, JoinType.LEFT_OUTER_JOIN, 2);
@@ -697,7 +716,8 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         IvmDeltaRewriteResult result = handler.exposeRewritePlan(bundle.topProject, ctx);
 
-        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) result.plan).child();
+        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) unwrapCteAnchors(
+                result.plan)).child();
         Assertions.assertInstanceOf(LogicalUnion.class, joinOutputProject.child());
         LogicalUnion union = (LogicalUnion) joinOutputProject.child();
         assertFullOuterDetailAndRepair(union, JoinType.RIGHT_OUTER_JOIN, 2);
@@ -757,7 +777,8 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         IvmDeltaRewriteResult result = handler.exposeRewritePlan(bundle.topProject, ctx);
 
-        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) result.plan).child();
+        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) unwrapCteAnchors(
+                result.plan)).child();
         Assertions.assertInstanceOf(LogicalUnion.class, joinOutputProject.child());
         LogicalUnion union = (LogicalUnion) joinOutputProject.child();
         Assertions.assertEquals(3, union.children().size());
@@ -781,12 +802,14 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         IvmDeltaRewriteResult result = handler.exposeRewritePlan(bundle.topProject, ctx);
 
-        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) result.plan).child();
+        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) unwrapCteAnchors(
+                result.plan)).child();
         Assertions.assertInstanceOf(LogicalUnion.class, joinOutputProject.child());
         LogicalUnion union = (LogicalUnion) joinOutputProject.child();
-        Assertions.assertEquals(2, union.children().size());
+        Assertions.assertEquals(3, union.children().size());
         assertUnionChildrenAlign(union);
-        assertLeftNullSideRowId((LogicalProject<?>) union.child(1), bundle.leftOutputSize, (byte) 1);
+        assertLeftNullSideRowId((LogicalProject<?>) union.child(1), bundle.leftOutputSize, (byte) -1);
+        assertLeftNullSideRowId((LogicalProject<?>) union.child(2), bundle.leftOutputSize, (byte) 1);
     }
 
     @Test
@@ -801,7 +824,8 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
 
         IvmDeltaRewriteResult result = handler.exposeRewritePlan(bundle.topProject, ctx);
 
-        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) result.plan).child();
+        LogicalProject<?> joinOutputProject = (LogicalProject<?>) ((LogicalProject<?>) unwrapCteAnchors(
+                result.plan)).child();
         Assertions.assertInstanceOf(LogicalUnion.class, joinOutputProject.child());
         Assertions.assertEquals(3, ((LogicalUnion) joinOutputProject.child()).children().size());
     }
@@ -836,10 +860,11 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         IvmIncrRefreshContext ctx = newRefreshContext(bundle.topProject, bundle.rewriteResult);
 
         IvmDeltaRewriteResult result = handler.exposeRewritePlan(bundle.topProject, ctx);
+        Map<CTEId, LogicalCTEProducer<?>> producers = collectRootCteProducers(result.plan);
         LogicalUnion union = findOnlyUnion(result.plan);
 
-        assertSnapshotBranch(union.child(1), false);
-        assertSnapshotBranch(union.child(2), true);
+        assertSnapshotBranch(union.child(1), false, producers);
+        assertSnapshotBranch(union.child(2), true, producers);
     }
 
     @Test
@@ -877,7 +902,7 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         IvmDeltaRewriteResult result = handler.exposeRewritePlan(topJoin.topProject, ctx);
 
         Assertions.assertNotNull(result.dmlFactorSlot);
-        Assertions.assertEquals(2, result.plan.collectToList(node ->
+        Assertions.assertEquals(1, result.plan.collectToList(node ->
                 node instanceof LogicalJoin
                         && ((LogicalJoin<?, ?>) node).getJoinType() == JoinType.LEFT_OUTER_JOIN).size());
         List<LogicalUnion> unions = result.plan.collectToList(node -> node instanceof LogicalUnion);
@@ -886,13 +911,201 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         assertNoDuplicateScanRelationIds(result.plan);
     }
 
-    private void assertSnapshotBranch(Plan branch, boolean postSnapshot) {
+    @Test
+    void testNullSideDeltaEventPathSharesComplexDeltaAndKeyAggregateViaCte() {
+        LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1301, "cte_ev_left");
+        LogicalOlapScan rightDelta = buildScanForTable(1302, "cte_ev_right");
+        LogicalOlapScan rightOther = buildSnapshotScanForTable(1303, "cte_ev_right_other");
+        LogicalProject<Plan> complexNullSide = normalizedInnerJoin(
+                rowIdProject(rightDelta), rowIdProject(rightOther));
+        NormalizedOuterJoinPlan bundle = normalizedOuterJoin(rowIdProject(leftSnapshot), complexNullSide);
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
+                bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
+
+        Map<CTEId, LogicalCTEProducer<?>> producers = collectRootCteProducers(result.plan);
+        Assertions.assertEquals(2, producers.size());
+        Assertions.assertEquals(1, result.plan.collectToList(LogicalAggregate.class::isInstance).size());
+        Map<CTEId, Long> consumerCounts = countCteConsumers(result.plan);
+        for (LogicalCTEProducer<?> producer : producers.values()) {
+            Assertions.assertEquals(2L, consumerCounts.getOrDefault(producer.getCteId(), 0L),
+                    "Expected 2 consumers for producer " + producer.getCteId());
+        }
+        assertNoDuplicateScanRelationIds(result.plan);
+    }
+
+    @Test
+    void testGeneralNullSideRepairKeepsSimpleRetainedScanInlineForRuntimeFiltering() {
+        LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1311, "cte_simple_left");
+        LogicalOlapScan rightDelta = buildScanForTable(1312, "cte_simple_right");
+        NormalizedOuterJoinPlan bundle = normalizedOuterJoinWithNonHashOtherConjunct(
+                rowIdProject(leftSnapshot), rowIdProject(rightDelta));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
+                bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
+
+        Assertions.assertTrue(collectRootCteProducers(result.plan).isEmpty(),
+                "Simple single-table retained and delta scans should remain inline");
+        assertNoDuplicateScanRelationIds(result.plan);
+    }
+
+    @Test
+    void testGeneralNullSideRepairSharesComplexRetainedSnapshotAndDeltaViaCte() {
+        LogicalOlapScan leftA = buildSnapshotScanForTable(1321, "cte_gen_left_a");
+        LogicalOlapScan leftB = buildSnapshotScanForTable(1322, "cte_gen_left_b");
+        LogicalOlapScan rightA = buildScanForTable(1323, "cte_gen_right_a");
+        LogicalOlapScan rightB = buildSnapshotScanForTable(1324, "cte_gen_right_b");
+        LogicalProject<Plan> complexRetained = normalizedInnerJoin(rowIdProject(leftA), rowIdProject(leftB));
+        LogicalProject<Plan> complexDelta = normalizedInnerJoin(rowIdProject(rightA), rowIdProject(rightB));
+        NormalizedOuterJoinPlan bundle = normalizedOuterJoinWithNonHashOtherConjunct(complexRetained, complexDelta);
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
+                bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
+
+        Map<CTEId, LogicalCTEProducer<?>> producers = collectRootCteProducers(result.plan);
+        Assertions.assertEquals(2, producers.size());
+        Map<CTEId, Long> consumerCounts = countCteConsumers(result.plan);
+        for (LogicalCTEProducer<?> producer : producers.values()) {
+            Assertions.assertEquals(3L, consumerCounts.getOrDefault(producer.getCteId(), 0L),
+                    "Expected 3 consumers for producer " + producer.getCteId());
+        }
+        assertNoDuplicateScanRelationIds(result.plan);
+    }
+
+    @Test
+    void testNestedOuterJoinChainWithMultipleNullSideDeltasAnchorsAllCtesAtRoot() {
+        LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1331, "cte_chain_a");
+        LogicalOlapScan middleDelta = buildScanForTable(1332, "cte_chain_b");
+        LogicalOlapScan rightDelta = buildScanForTable(1333, "cte_chain_c");
+        LogicalOlapScan rightOther = buildSnapshotScanForTable(1334, "cte_chain_d");
+        NormalizedOuterJoinPlan firstJoin = normalizedOuterJoin(rowIdProject(leftSnapshot), rowIdProject(middleDelta));
+        LogicalProject<Plan> complexRight = normalizedInnerJoin(rowIdProject(rightDelta), rowIdProject(rightOther));
+        NormalizedOuterJoinPlan topJoin = normalizedOuterJoin(firstJoin.topProject, complexRight);
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
+                topJoin.topProject, newRefreshContext(topJoin.topProject));
+
+        Map<CTEId, LogicalCTEProducer<?>> producers = collectRootCteProducers(result.plan);
+        Assertions.assertFalse(producers.isEmpty());
+        Plan body = unwrapCteAnchors(result.plan);
+        Assertions.assertTrue(body.collectToList(LogicalCTEAnchor.class::isInstance).isEmpty(),
+                "All CTE anchors should be placed at the rewrite root");
+        // Walk anchors from outermost to innermost: every producer may only reference CTEs that
+        // were already anchored before it so physical translation builds dependencies first.
+        Set<CTEId> anchoredSoFar = new HashSet<>();
+        int producerDependencies = 0;
+        Plan cursor = result.plan;
+        while (cursor instanceof LogicalCTEAnchor) {
+            LogicalCTEAnchor<?, ?> anchor = (LogicalCTEAnchor<?, ?>) cursor;
+            LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) anchor.child(0);
+            List<LogicalCTEConsumer> deps = producer.child().collectToList(LogicalCTEConsumer.class::isInstance);
+            for (LogicalCTEConsumer dep : deps) {
+                Assertions.assertTrue(anchoredSoFar.contains(dep.getCteId()),
+                        "CTE producer " + producer.getCteId() + " depends on CTE " + dep.getCteId()
+                                + " which is not anchored before it");
+                producerDependencies++;
+            }
+            anchoredSoFar.add(producer.getCteId());
+            cursor = anchor.child(1);
+        }
+        Assertions.assertTrue(producerDependencies > 0,
+                "Expected fixture to exercise at least one inter-CTE dependency");
+        List<LogicalCTEConsumer> consumers = result.plan.collectToList(LogicalCTEConsumer.class::isInstance);
+        Assertions.assertFalse(consumers.isEmpty());
+        for (LogicalCTEConsumer consumer : consumers) {
+            Assertions.assertTrue(producers.containsKey(consumer.getCteId()),
+                    "Consumer references unanchored CTE " + consumer.getCteId());
+        }
+        assertNoDuplicateScanRelationIds(result.plan);
+    }
+
+    @Test
+    void testFullOuterJoinKeepsLeftDetailDeltaInline() {
+        LogicalOlapScan leftDelta = buildScanForTable(1341, "cte_foj_left_a");
+        LogicalOlapScan leftOther = buildSnapshotScanForTable(1342, "cte_foj_left_d");
+        LogicalOlapScan rightSnapshot = buildSnapshotScanForTable(1343, "cte_foj_right");
+        LogicalProject<Plan> complexLeft = normalizedInnerJoin(rowIdProject(leftDelta), rowIdProject(leftOther));
+        NormalizedOuterJoinPlan bundle = normalizedFullOuterJoin(complexLeft, rowIdProject(rightSnapshot));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
+                bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
+
+        // Only the repair-key aggregate is shared via CTE between pre/post repair branches; the
+        // LEFT_OUTER_JOIN detail branch keeps its left delta inline so it cannot stall a shared
+        // MultiCastDataStreamer behind the right snapshot hash build.
+        Map<CTEId, LogicalCTEProducer<?>> producers = collectRootCteProducers(result.plan);
+        Assertions.assertEquals(1, producers.size(),
+                "Expected only the repair-key aggregate CTE producer for FULL OUTER left delta: " + producers);
+        LogicalCTEProducer<?> onlyProducer = producers.values().iterator().next();
+        Assertions.assertInstanceOf(LogicalAggregate.class, onlyProducer.child(),
+                "Expected the single CTE producer to be the repair-key aggregate");
+        Map<CTEId, Long> consumerCounts = countCteConsumers(result.plan);
+        Assertions.assertEquals(ImmutableList.of(2L), new java.util.ArrayList<>(consumerCounts.values()));
+        List<LogicalJoin> detailLeftJoins = unwrapCteAnchors(result.plan).collectToList(
+                node -> node instanceof LogicalJoin
+                        && ((LogicalJoin<?, ?>) node).getJoinType() == JoinType.LEFT_OUTER_JOIN);
+        Assertions.assertEquals(1, detailLeftJoins.size());
+        Assertions.assertTrue(detailLeftJoins.get(0).left().collectToList(LogicalCTEConsumer.class::isInstance)
+                .isEmpty(), "FULL OUTER left detail probe must keep delta inline rather than reading a CTE");
+        assertNoDuplicateScanRelationIds(result.plan);
+    }
+
+    private Plan unwrapCteAnchors(Plan plan) {
+        Plan current = plan;
+        while (current instanceof LogicalCTEAnchor) {
+            current = ((LogicalCTEAnchor<?, ?>) current).child(1);
+        }
+        return current;
+    }
+
+    private Map<CTEId, LogicalCTEProducer<?>> collectRootCteProducers(Plan plan) {
+        Map<CTEId, LogicalCTEProducer<?>> producers = new HashMap<>();
+        Plan current = plan;
+        while (current instanceof LogicalCTEAnchor) {
+            LogicalCTEAnchor<?, ?> anchor = (LogicalCTEAnchor<?, ?>) current;
+            Assertions.assertInstanceOf(LogicalCTEProducer.class, anchor.child(0));
+            LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) anchor.child(0);
+            producers.put(producer.getCteId(), producer);
+            current = anchor.child(1);
+        }
+        return producers;
+    }
+
+    private Map<CTEId, Long> countCteConsumers(Plan plan) {
+        Map<CTEId, Long> counts = new HashMap<>();
+        List<LogicalCTEConsumer> consumers = plan.collectToList(LogicalCTEConsumer.class::isInstance);
+        for (LogicalCTEConsumer consumer : consumers) {
+            counts.merge(consumer.getCteId(), 1L, Long::sum);
+        }
+        return counts;
+    }
+
+    private List<LogicalOlapScan> collectScansThroughCtes(Plan plan, Map<CTEId, LogicalCTEProducer<?>> producers) {
+        List<LogicalOlapScan> scans = new java.util.ArrayList<>(
+                plan.collectToList(node -> node instanceof LogicalOlapScan));
+        Set<CTEId> visited = new HashSet<>();
+        java.util.ArrayDeque<LogicalCTEConsumer> queue = new java.util.ArrayDeque<>(
+                plan.collectToList(LogicalCTEConsumer.class::isInstance));
+        while (!queue.isEmpty()) {
+            LogicalCTEConsumer consumer = queue.poll();
+            if (!visited.add(consumer.getCteId())) {
+                continue;
+            }
+            LogicalCTEProducer<?> producer = producers.get(consumer.getCteId());
+            if (producer != null) {
+                scans.addAll(producer.child().collectToList(node -> node instanceof LogicalOlapScan));
+                queue.addAll(producer.child().collectToList(LogicalCTEConsumer.class::isInstance));
+            }
+        }
+        return scans;
+    }
+
+    private void assertSnapshotBranch(Plan branch, boolean postSnapshot, Map<CTEId, LogicalCTEProducer<?>> producers) {
         Assertions.assertInstanceOf(LogicalProject.class, branch);
         LogicalProject<?> project = (LogicalProject<?>) branch;
         Assertions.assertInstanceOf(LogicalJoin.class, project.child());
         LogicalJoin<?, ?> antiJoin = (LogicalJoin<?, ?>) project.child();
-        List<LogicalOlapScan> affectedKeyScans = antiJoin.left()
-                .collectToList(node -> node instanceof LogicalOlapScan);
+        List<LogicalOlapScan> affectedKeyScans = collectScansThroughCtes(antiJoin.left(), producers);
         Assertions.assertTrue(affectedKeyScans.stream().anyMatch(IvmDeltaRewriteHelper.INSTANCE::isIncrementalDeltaScan),
                 "Affected-key side should still read delta rows: " + affectedKeyScans);
 
