@@ -228,6 +228,7 @@ public:
         // General LIMIT budget forwarded to SegmentIterator. -1 means no limit.
         int64_t general_read_limit = -1;
         TChangelogScanType::type changelog_scan_type = TChangelogScanType::NONE;
+        bool changelog_projected_min_delta = false;
     };
 
     TabletReader() = default;

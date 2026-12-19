@@ -142,6 +142,7 @@ public class OlapScanNode extends ScanNode {
     public static final String OLAP_START_TIMESTAMP = "startTimestamp";
     public static final String OLAP_END_TIMESTAMP = "endTimestamp";
     public static final String OLAP_INCREMENT_TYPE = "incrementType";
+    public static final String OLAP_PROJECTED_MIN_DELTA = "projectedMinDelta";
 
     /*
      * When the field value is ON, the storage engine can return the data directly
@@ -1414,6 +1415,7 @@ public class OlapScanNode extends ScanNode {
         private final List<TColumn> columnsDesc = new ArrayList<>();
         private final List<TOlapTableIndex> indexDesc = new ArrayList<>();
         private TChangelogReadColumnMappings changelogMappings;
+        private boolean changelogProjectedMinDelta;
         private int schemaVersion;
     }
 
@@ -1449,6 +1451,8 @@ public class OlapScanNode extends ScanNode {
         }
         if (olapTable instanceof OlapChangelogTableWrapper) {
             schema.changelogMappings = buildChangelogReadColumnMappings();
+            schema.changelogProjectedMinDelta = isProjectedMinDelta(
+                    scanParams, ((OlapChangelogTableWrapper) olapTable).getOriginTable());
         }
         if (selectedIndexId != -1) {
             schema.schemaVersion = olapTable.getIndexSchemaVersion(selectedIndexId);
@@ -1468,6 +1472,9 @@ public class OlapScanNode extends ScanNode {
         if (schema.changelogMappings != null) {
             msg.olap_scan_node.setReadChangelog(true);
             msg.olap_scan_node.setChangelogColumnMappings(schema.changelogMappings);
+            if (schema.changelogProjectedMinDelta) {
+                msg.olap_scan_node.setChangelogProjectedMinDelta(true);
+            }
         }
         if (selectedIndexId != -1) {
             msg.olap_scan_node.setSchemaVersion(schema.schemaVersion);
@@ -2061,13 +2068,15 @@ public class OlapScanNode extends ScanNode {
         TChangelogScanType scanType = parseChangelogScanType(scanParams, wrapper.getOriginTable());
         List<TChangelogReadColumnPair> pairs = new ArrayList<>();
         if (scanType == TChangelogScanType.DETAIL || scanType == TChangelogScanType.MIN_DELTA) {
+            boolean requireCompleteRow = scanType == TChangelogScanType.MIN_DELTA
+                    && !isProjectedMinDelta(scanParams, wrapper.getOriginTable());
             Map<Integer, SlotDescriptor> slotsByUid = desc.getSlots().stream()
                     .filter(slot -> slot.getColumn() != null)
                     .collect(Collectors.toMap(slot -> slot.getColumn().getUniqueId(), slot -> slot));
             for (Pair<Column, Column> columns : wrapper.getChangelogReadColumnPairs()) {
                 SlotDescriptor current = slotsByUid.get(columns.first.getUniqueId());
                 SlotDescriptor before = slotsByUid.get(columns.second.getUniqueId());
-                if (scanType == TChangelogScanType.MIN_DELTA || current != null || before != null) {
+                if (requireCompleteRow || current != null || before != null) {
                     Preconditions.checkState(current != null && before != null,
                             "Incomplete changelog pair in final scan tuple: %s", columns.first.getName());
                     TChangelogReadColumnPair pair = new TChangelogReadColumnPair();
@@ -2104,6 +2113,13 @@ public class OlapScanNode extends ScanNode {
             }
         }
         return scanType;
+    }
+
+    public static boolean isProjectedMinDelta(TableScanParams scanParams, OlapTable olapTable)
+            throws ParseException {
+        return scanParams != null
+                && parseChangelogScanType(scanParams, olapTable) == TChangelogScanType.MIN_DELTA
+                && Boolean.parseBoolean(scanParams.getMapParams().get(OLAP_PROJECTED_MIN_DELTA));
     }
 
     @Override

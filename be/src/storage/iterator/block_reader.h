@@ -44,6 +44,13 @@ class RuntimeProfile;
 
 class BlockReader final : public TabletReader {
 public:
+    enum class ProjectedMinDeltaCompareMode : uint8_t {
+        DEFAULT,
+        BITWISE_FLOAT,
+        BITWISE_DOUBLE,
+        CONSERVATIVE,
+    };
+
     // Out of line, as the destructor: the header only declares BlockIterator.
     BlockReader();
     ~BlockReader() override;
@@ -79,7 +86,9 @@ private:
 
     uint32_t _resolve_source_column_ordinal(uint32_t ordinal, bool use_before) const;
 
-    bool _min_delta_values_equal(size_t last_row);
+    bool _min_delta_values_equal(ChangelogOp first_op, size_t last_row);
+
+    void _init_projected_min_delta_compare_modes();
 
     void _init_pending_row_columns(const Block& block);
 
@@ -157,6 +166,8 @@ private:
     // Unsupported compare_at means equality cannot be proven, so MIN_DELTA conservatively keeps
     // UPDATE rows. Column types are stable within a reader; cache this after the first exception.
     bool _min_delta_value_compare_unsupported = false;
+    bool _changelog_projected_min_delta = false;
+    std::vector<ProjectedMinDeltaCompareMode> _projected_min_delta_compare_modes;
     bool _filter_delete_sign = false;
     bool _filter_row_ttl = false;
     int64_t _row_ttl_now_us = 0;
