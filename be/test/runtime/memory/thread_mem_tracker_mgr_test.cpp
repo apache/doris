@@ -543,4 +543,32 @@ TEST_F(ThreadMemTrackerMgrTest, ReserveMemoryFailed) {
     }
 }
 
+TEST_F(ThreadMemTrackerMgrTest, NestedLimiterSwitchMovesConsumerStackWithoutCopying) {
+    auto outer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Outer");
+    auto inner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Inner");
+    auto consumer = std::make_shared<MemTracker>("UT-Consumer");
+    std::unique_ptr<ThreadContext> thread_context = std::make_unique<ThreadContext>();
+    auto rc = ResourceContext::create_shared();
+    rc->memory_context()->set_mem_tracker(outer);
+    thread_context->attach_task(rc);
+
+    auto* mgr = thread_context->thread_mem_tracker_mgr.get();
+    ASSERT_TRUE(mgr->push_consumer_tracker(consumer.get()));
+    const auto* orig_data = mgr->_consumer_tracker_stack.data();
+    ASSERT_NE(orig_data, nullptr);
+
+    mgr->attach_limiter_tracker(inner);
+    EXPECT_TRUE(mgr->_consumer_tracker_stack.empty());
+    ASSERT_FALSE(mgr->_last_attach_snapshots_stack.empty());
+    EXPECT_EQ(mgr->_last_attach_snapshots_stack.back().consumer_tracker_stack.data(), orig_data);
+    mgr->detach_limiter_tracker();
+
+    ASSERT_EQ(mgr->_consumer_tracker_stack.size(), 1);
+    EXPECT_EQ(mgr->_consumer_tracker_stack[0], consumer.get());
+    EXPECT_EQ(mgr->_consumer_tracker_stack.data(), orig_data);
+
+    mgr->pop_consumer_tracker();
+    thread_context->detach_task();
+}
+
 } // end namespace doris
