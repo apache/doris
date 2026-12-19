@@ -311,6 +311,8 @@ public class HMSExternalCatalog extends ExternalCatalog {
     @Override
     protected void checkProperties(CatalogProperty property) throws DdlException {
         super.checkProperties(property);
+        CacheSpec.checkBooleanProperty(property.getOrDefault(HudiExternalMetaCache.INCREMENTAL_SYNC, null),
+                HudiExternalMetaCache.INCREMENTAL_SYNC);
         String hiveParquetTimeZone = property.getOrDefault(
                 FileFormatConstants.PROP_HIVE_PARQUET_TIME_ZONE, null);
         if (hiveParquetTimeZone != null) {
