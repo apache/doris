@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("sparse_key_byte_order", "p0") {
+suite("sparse_key_byte_order", "p0,nonConcurrent") {
+    sql "SET group_commit = 'off_mode'"
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
     // The parser rejects an explicit doc-mode property beside sparse properties.
     sql "SET debug_variant_enable_doc_mode = false"
     for (def keyModel : ["DUPLICATE", "UNIQUE"]) {
@@ -60,8 +63,17 @@ suite("sparse_key_byte_order", "p0") {
                 def projection = """SELECT id, v['a-b'], v['a b'], v['a\$b'], v['a%2Eb'],
                     v['a']['c'], CAST(v['a'] AS STRING), CAST(v AS STRING)
                     FROM ${tableName} ORDER BY id"""
+                // One MoW case deletes an old key after a newer rowset has replaced another key.
+                def hasDelete = keyModel == "UNIQUE" && shardCount == 3 && !docMode
+                if (hasDelete) {
+                    sql "DELETE FROM ${tableName} WHERE id = 4"
+                }
                 qt_before_compaction projection
-                trigger_and_wait_compaction(tableName, "full", 1800)
+                setBeConfigTemporary([enable_ordered_data_compaction: false,
+                                      enable_vertical_compaction: true,
+                                      enable_vertical_compact_variant_subcolumns: true]) {
+                    trigger_and_wait_compaction(tableName, "full", 1800)
+                }
                 qt_after_compaction projection
             }
         }
