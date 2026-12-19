@@ -37,6 +37,7 @@ import org.apache.thrift.TSerializer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -56,6 +57,8 @@ public class ShortCircuitQueryContext {
     public final int schemaVersion;
     public final OlapTable tbl;
     private final long fileCacheQueryLimitBytes;
+    // The serialized output expressions may contain locale-dependent folded literals.
+    private final String lcTimeNames;
 
     public final OlapScanNode scanNode;
     public final Queriable analzyedQuery;
@@ -81,8 +84,9 @@ public class ShortCircuitQueryContext {
         return returnTypes;
     }
 
-    public ShortCircuitQueryContext(Planner planner, Queriable analzyedQuery) throws TException {
+    public ShortCircuitQueryContext(Planner planner, Queriable analzyedQuery, String lcTimeNames) throws TException {
         this.planner = planner;
+        this.lcTimeNames = lcTimeNames;
         this.serializedDescTable = ByteString.copyFrom(
                 new TSerializer().serialize(planner.getDescTable().toThrift()));
         TQueryOptions options = planner.getQueryOptions() != null ? planner.getQueryOptions() : new TQueryOptions();
@@ -113,7 +117,8 @@ public class ShortCircuitQueryContext {
     }
 
     @VisibleForTesting
-    ShortCircuitQueryContext(OlapTable tbl, int schemaVersion, long fileCacheQueryLimitBytes) {
+    ShortCircuitQueryContext(OlapTable tbl, int schemaVersion, long fileCacheQueryLimitBytes,
+            String lcTimeNames) {
         this.planner = null;
         this.serializedDescTable = ByteString.EMPTY;
         this.serializedOutputExpr = ByteString.EMPTY;
@@ -122,12 +127,14 @@ public class ShortCircuitQueryContext {
         this.tbl = tbl;
         this.schemaVersion = schemaVersion;
         this.fileCacheQueryLimitBytes = fileCacheQueryLimitBytes;
+        this.lcTimeNames = lcTimeNames;
         this.scanNode = null;
         this.analzyedQuery = null;
     }
 
     public boolean isReusable(ConnectContext ctx) {
         return this.tbl.getBaseSchemaVersion() == this.schemaVersion
+                && Objects.equals(this.lcTimeNames, ctx.getSessionVariable().getLcTimeNames())
                 && this.fileCacheQueryLimitBytes == ctx.getSessionVariable().fileCacheQueryLimitBytes;
     }
 

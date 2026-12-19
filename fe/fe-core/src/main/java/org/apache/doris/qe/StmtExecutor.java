@@ -1498,7 +1498,8 @@ public class StmtExecutor {
             ShortCircuitQueryContext shortCircuitQueryContext =
                         statementContext.getShortCircuitQueryContext() != null
                                 ? statementContext.getShortCircuitQueryContext()
-                                : new ShortCircuitQueryContext(planner, (Queriable) parsedStmt);
+                                : new ShortCircuitQueryContext(planner, (Queriable) parsedStmt,
+                                        context.getSessionVariable().getLcTimeNames());
             coordBase = new PointQueryExecutor(shortCircuitQueryContext,
                         context.getSessionVariable().getMaxMsgSizeOfResultReceiver());
             context.getState().setIsQuery(true);

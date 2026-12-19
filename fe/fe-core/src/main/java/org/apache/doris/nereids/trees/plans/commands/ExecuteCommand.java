@@ -173,7 +173,8 @@ public class ExecuteCommand extends Command {
         if (executor.getContext().getStatementContext().isShortCircuitQuery()) {
             // cache short-circuit plan
             preparedStmtCtx.shortCircuitQueryContext = Optional.of(
-                    new ShortCircuitQueryContext(executor.planner(), (Queriable) executor.getParsedStmt()));
+                    new ShortCircuitQueryContext(executor.planner(), (Queriable) executor.getParsedStmt(),
+                            ctx.getSessionVariable().getLcTimeNames()));
             statementContext.setShortCircuitQueryContext(preparedStmtCtx.shortCircuitQueryContext.get());
         }
     }
