@@ -424,6 +424,23 @@ public:
     virtual TxnErrorCode get_versionstamp(Versionstamp* versionstamp) {
         return TxnErrorCode::TXN_INVALID_ARGUMENT;
     }
+
+    /**
+     * Returns a list of keys that can split the given range [begin, end) into
+     * (roughly) equally sized chunks based on `chunk_size`.
+     * The returned `split_points` includes `begin` and `end` (consistent with FDB C API).
+     *
+     * @param begin inclusive start key
+     * @param end exclusive end key
+     * @param chunk_size target chunk size in bytes (must be > 0)
+     * @param split_points output split point keys
+     * @return TXN_OK for success, otherwise error
+     */
+    virtual TxnErrorCode get_range_split_points(std::string_view begin, std::string_view end,
+                                                int64_t chunk_size,
+                                                std::vector<std::string>* split_points) {
+        return TxnErrorCode::TXN_INVALID_ARGUMENT;
+    }
 };
 
 class RangeGetIterator {
@@ -822,6 +839,10 @@ public:
     TxnErrorCode batch_scan(std::vector<std::optional<std::pair<std::string, std::string>>>* res,
                             const std::vector<std::pair<std::string, std::string>>& ranges,
                             const BatchGetOptions& opts = BatchGetOptions()) override;
+
+    TxnErrorCode get_range_split_points(std::string_view begin, std::string_view end,
+                                        int64_t chunk_size,
+                                        std::vector<std::string>* split_points) override;
 
     size_t approximate_bytes(bool fetch_from_underlying_kv = false) const override;
 

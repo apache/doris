@@ -1315,6 +1315,53 @@ TxnErrorCode Transaction::batch_scan(
     return TxnErrorCode::TXN_OK;
 }
 
+TxnErrorCode Transaction::get_range_split_points(std::string_view begin, std::string_view end,
+                                                 int64_t chunk_size,
+                                                 std::vector<std::string>* split_points) {
+    DCHECK(split_points != nullptr);
+    if (chunk_size <= 0 || begin >= end) {
+        return TxnErrorCode::TXN_INVALID_ARGUMENT;
+    }
+
+    split_points->clear();
+    StopWatch sw;
+    auto* fut = fdb_transaction_get_range_split_points(
+            txn_, reinterpret_cast<const uint8_t*>(begin.data()), static_cast<int>(begin.size()),
+            reinterpret_cast<const uint8_t*>(end.data()), static_cast<int>(end.size()), chunk_size);
+    DORIS_CLOUD_DEFER {
+        fdb_future_destroy(fut);
+        g_bvar_txn_kv_get_range_split_points << sw.elapsed_us();
+    };
+
+    RETURN_IF_ERROR(await_future(fut));
+    auto err = fdb_future_get_error(fut);
+    if (err) {
+        LOG(WARNING) << __PRETTY_FUNCTION__
+                     << " failed to get range split points, begin=" << hex(begin)
+                     << " end=" << hex(end) << " chunk_size=" << chunk_size
+                     << " err=" << fdb_get_error(err);
+        return cast_as_txn_code(err);
+    }
+
+    const FDBKey* keys = nullptr;
+    int count = 0;
+    err = fdb_future_get_key_array(fut, &keys, &count);
+    if (err) {
+        LOG(WARNING) << __PRETTY_FUNCTION__
+                     << " failed to fdb_future_get_key_array, begin=" << hex(begin)
+                     << " end=" << hex(end) << " chunk_size=" << chunk_size
+                     << " err=" << fdb_get_error(err);
+        return cast_as_txn_code(err);
+    }
+
+    split_points->reserve(count);
+    for (int i = 0; i < count; ++i) {
+        split_points->emplace_back(reinterpret_cast<const char*>(keys[i].key),
+                                   static_cast<size_t>(keys[i].key_length));
+    }
+    return TxnErrorCode::TXN_OK;
+}
+
 FullRangeGetIterator::FullRangeGetIterator(std::string begin, std::string end,
                                            FullRangeGetOptions opts)
         : opts_(std::move(opts)), begin_(std::move(begin)), end_(std::move(end)) {

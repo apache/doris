@@ -6079,8 +6079,15 @@ int InstanceRecycler::recycle_rowsets() {
         scan_and_statistics_rowsets();
     }
     // recycle_func and loop_done for scan and recycle
-    int ret = scan_and_recycle(recyc_rs_key0, recyc_rs_key1, std::move(handle_rowset_kv),
+    int ret = 0;
+    if (config::enable_recycle_rowsets_by_range) {
+        ret = scan_and_recycle_by_ranges(recyc_rs_key0, recyc_rs_key1,
+                                         config::recycle_rowsets_range_chunk_size_bytes,
+                                         std::move(handle_rowset_kv), std::move(loop_done));
+    } else {
+        ret = scan_and_recycle(recyc_rs_key0, recyc_rs_key1, std::move(handle_rowset_kv),
                                std::move(loop_done));
+    }
 
     worker_pool->stop();
 
@@ -6961,6 +6968,183 @@ int InstanceRecycler::scan_and_recycle(
             ret = -1;
         }
     }
+    return ret;
+}
+
+std::vector<InstanceRecycler::RecycleScanRange> InstanceRecycler::build_scan_ranges(
+        std::string_view begin, std::string_view end,
+        const std::vector<std::string>& split_points) {
+    if (begin >= end) {
+        return {};
+    }
+
+    auto make_single_range = [&]() {
+        return std::vector<RecycleScanRange> {
+                RecycleScanRange {std::string(begin), std::string(end)}};
+    };
+
+    if (split_points.empty()) {
+        return make_single_range();
+    }
+
+    if (!std::is_sorted(split_points.begin(), split_points.end())) {
+        LOG_WARNING("split_points are not sorted, fallback to single scan range")
+                .tag("begin", hex(begin))
+                .tag("end", hex(end))
+                .tag("split_points_size", split_points.size());
+        return make_single_range();
+    }
+
+    if (split_points.front() != begin || split_points.back() != end) {
+        LOG_WARNING("split_points boundaries do not match [begin, end), normalizing")
+                .tag("begin", hex(begin))
+                .tag("end", hex(end))
+                .tag("first_split_point", hex(split_points.front()))
+                .tag("last_split_point", hex(split_points.back()))
+                .tag("split_points_size", split_points.size());
+    }
+
+    std::vector<RecycleScanRange> ranges;
+    ranges.reserve(split_points.size() + 1);
+    std::string_view prev = begin;
+    for (const auto& point : split_points) {
+        if (point <= prev || point >= end) {
+            continue;
+        }
+        ranges.push_back(RecycleScanRange {std::string(prev), point});
+        prev = point;
+    }
+    ranges.push_back(RecycleScanRange {std::string(prev), std::string(end)});
+    return ranges;
+}
+
+std::vector<InstanceRecycler::RecycleScanRange> InstanceRecycler::split_scan_ranges(
+        std::string_view begin, std::string_view end, int64_t chunk_size) {
+    if (begin >= end) {
+        return {};
+    }
+
+    std::vector<std::string> split_points;
+    std::unique_ptr<Transaction> txn;
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err == TxnErrorCode::TXN_OK) {
+        err = txn->get_range_split_points(begin, end, chunk_size, &split_points);
+    }
+
+    if (err != TxnErrorCode::TXN_OK) {
+        LOG_WARNING("failed to get range split points, fallback to single scan range")
+                .tag("instance_id", instance_id_)
+                .tag("begin", hex(begin))
+                .tag("end", hex(end))
+                .tag("chunk_size", chunk_size)
+                .tag("err", err);
+        return build_scan_ranges(begin, end, {});
+    }
+
+    auto ranges = build_scan_ranges(begin, end, split_points);
+    LOG_WARNING("split scan ranges")
+            .tag("instance_id", instance_id_)
+            .tag("begin", hex(begin))
+            .tag("end", hex(end))
+            .tag("chunk_size", chunk_size)
+            .tag("split_points_size", split_points.size())
+            .tag("num_ranges", ranges.size());
+    return ranges;
+}
+
+int InstanceRecycler::scan_and_recycle_by_ranges(
+        std::string_view begin, std::string_view end, int64_t chunk_size,
+        std::function<int(std::string_view k, std::string_view v)> recycle_func,
+        std::function<int()> loop_done) {
+    LOG(INFO) << "begin scan_and_recycle_by_ranges key_range=[" << hex(begin) << "," << hex(end)
+              << ") chunk_size=" << chunk_size;
+    int ret = 0;
+    int64_t cnt = 0;
+    int64_t num_pages = 0;
+    int64_t num_rotations = 0;
+    int get_range_retried = 0;
+    size_t num_ranges = 0;
+    std::string err;
+    DORIS_CLOUD_DEFER {
+        LOG(INFO) << "finish scan_and_recycle_by_ranges key_range=[" << hex(begin) << ","
+                  << hex(end) << ") num_ranges=" << num_ranges << " num_pages=" << num_pages
+                  << " num_rotations=" << num_rotations << " num_scanned=" << cnt
+                  << " get_range_retried=" << get_range_retried << " ret=" << ret << " err=" << err;
+    };
+
+    auto ranges = split_scan_ranges(begin, end, chunk_size);
+    num_ranges = ranges.size();
+    if (ranges.size() > 1) {
+        std::mt19937_64 rng(std::random_device {}());
+        std::shuffle(ranges.begin(), ranges.end(), rng);
+    }
+    std::deque<RecycleScanRange> range_queue(std::make_move_iterator(ranges.begin()),
+                                             std::make_move_iterator(ranges.end()));
+
+    while (!range_queue.empty()) {
+        if (stopped()) {
+            err = "recycler stopped before scan completed";
+            ret = -1;
+            return ret;
+        }
+        if (get_range_retried > 1000) {
+            err = "txn_get exceeds max retry(1000), may not scan all keys";
+            ret = -3;
+            return ret;
+        }
+
+        std::unique_ptr<RangeGetIterator> it;
+        auto& front = range_queue.front();
+        int get_ret = txn_get(txn_kv_.get(), front.begin_key, front.end_key, it);
+        if (get_ret != 0) {
+            LOG(WARNING) << "failed to get kv, range=[" << hex(front.begin_key) << ","
+                         << hex(front.end_key) << ") num_scanned=" << cnt
+                         << " txn_get_ret=" << get_ret
+                         << " get_range_retried=" << get_range_retried;
+            ++get_range_retried;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            continue;
+        }
+
+        RecycleScanRange range = std::move(front);
+        range_queue.pop_front();
+        if (!it->has_next()) {
+            LOG(INFO) << "no keys in the given range=[" << hex(range.begin_key) << ","
+                      << hex(range.end_key) << ")";
+            continue;
+        }
+
+        ++num_pages;
+        LOG(INFO) << "scan_and_recycle_by_ranges iterator key_range=[" << hex(range.begin_key)
+                  << "," << hex(range.end_key) << ") iterator->size()=" << it->size();
+        while (it->has_next()) {
+            ++cnt;
+            auto [k, v] = it->next();
+            if (!it->has_next()) {
+                range.begin_key = k;
+                VLOG_DEBUG << "iterator has no more kvs. key=" << hex(k);
+            }
+            if (recycle_func(k, v) != 0) {
+                err = "recycle_func error";
+                ret = -1;
+            }
+        }
+        // Keep `it` alive until `loop_done()` returns so string_views passed to `recycle_func`
+        // remain valid, matching `scan_and_recycle()`.
+        if (loop_done && loop_done() != 0) {
+            err = "loop_done error";
+            ret = -1;
+        }
+
+        if (it->more()) {
+            range.begin_key.push_back('\x00');
+            if (range.begin_key < range.end_key) {
+                ++num_rotations;
+                range_queue.push_back(std::move(range));
+            }
+        }
+    }
+
     return ret;
 }
 

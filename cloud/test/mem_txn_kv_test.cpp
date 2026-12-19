@@ -17,9 +17,11 @@
 
 #include "meta-store/mem_txn_kv.h"
 
+#include <fmt/format.h>
 #include <gtest/gtest-death-test.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <thread>
@@ -1783,4 +1785,108 @@ TEST(TxnMemKvTest, WatchKeyRaceConditionTest) {
         watch_key_race_condition_test(mem_txn_kv);
     }
     watch_key_race_condition_test(fdb_txn_kv);
+}
+
+static void get_range_split_points_test(std::shared_ptr<cloud::TxnKv> txn_kv) {
+    using namespace doris::cloud;
+    std::string txn_kv_class = dynamic_cast<MemTxnKv*>(txn_kv.get()) != nullptr ? " memkv" : " fdb";
+    std::unique_ptr<Transaction> txn;
+
+    const std::string prefix = "split_points_ut_";
+    const std::string begin = prefix + "0000";
+    const std::string end = prefix + "9999";
+
+    // Clean up any leftover keys before test
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->remove(begin, end);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK) << txn_kv_class;
+
+    // Invalid arguments
+    std::vector<std::string> split_points;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(txn->get_range_split_points(begin, end, 0, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+    EXPECT_EQ(txn->get_range_split_points(begin, end, -100, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+    EXPECT_EQ(txn->get_range_split_points(end, begin, 1024, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+    EXPECT_EQ(txn->get_range_split_points(begin, begin, 1024, &split_points),
+              TxnErrorCode::TXN_INVALID_ARGUMENT)
+            << txn_kv_class;
+
+    // Empty range returns sorted boundaries covering [begin, end)
+    ASSERT_EQ(txn->get_range_split_points(begin, end, 1024, &split_points), TxnErrorCode::TXN_OK)
+            << txn_kv_class;
+    ASSERT_GE(split_points.size(), 2) << txn_kv_class;
+    EXPECT_EQ(split_points.front(), begin) << txn_kv_class;
+    EXPECT_EQ(split_points.back(), end) << txn_kv_class;
+    EXPECT_TRUE(std::is_sorted(split_points.begin(), split_points.end())) << txn_kv_class;
+
+    // Populate keys and verify strictly sorted boundaries
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    for (int i = 0; i < 20; ++i) {
+        std::string key = fmt::format("{}{:04d}", prefix, i);
+        txn->put(key, std::string(128, 'a'));
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK) << txn_kv_class;
+
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(txn->get_range_split_points(begin, end, 512, &split_points), TxnErrorCode::TXN_OK)
+            << txn_kv_class;
+    ASSERT_GE(split_points.size(), 2) << txn_kv_class;
+    EXPECT_EQ(split_points.front(), begin) << txn_kv_class;
+    EXPECT_EQ(split_points.back(), end) << txn_kv_class;
+    EXPECT_TRUE(std::is_sorted(split_points.begin(), split_points.end())) << txn_kv_class;
+
+    // Clean up
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->remove(begin, end);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK) << txn_kv_class;
+}
+
+TEST(TxnMemKvTest, GetRangeSplitPointsTest) {
+    using namespace doris::cloud;
+
+    auto mem_txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
+    ASSERT_NE(mem_txn_kv.get(), nullptr);
+
+    get_range_split_points_test(mem_txn_kv);
+    get_range_split_points_test(fdb_txn_kv);
+
+    // MemTxnKv-specific exact chunk split & MVCC tombstone visibility check
+    std::unique_ptr<Transaction> txn;
+    const std::string begin = "mvcc_split_00";
+    const std::string end = "mvcc_split_99";
+    ASSERT_EQ(mem_txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    for (int i = 1; i <= 6; ++i) {
+        txn->put(fmt::format("mvcc_split_{:02d}", i), std::string(90, 'v'));
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    // Snapshot read transaction before deleting keys
+    std::unique_ptr<Transaction> old_txn;
+    ASSERT_EQ(mem_txn_kv->create_txn(&old_txn), TxnErrorCode::TXN_OK);
+
+    // Delete all keys in a newer transaction
+    ASSERT_EQ(mem_txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->remove(begin, end);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    // Newer transaction sees empty range -> [begin, end]
+    std::vector<std::string> new_splits;
+    ASSERT_EQ(mem_txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(txn->get_range_split_points(begin, end, 200, &new_splits), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(new_splits.size(), 2);
+    EXPECT_EQ(new_splits[0], begin);
+    EXPECT_EQ(new_splits[1], end);
+
+    // Older transaction still sees the 6 keys (~103 bytes each) and splits into multiple chunks
+    std::vector<std::string> old_splits;
+    ASSERT_EQ(old_txn->get_range_split_points(begin, end, 200, &old_splits), TxnErrorCode::TXN_OK);
+    EXPECT_GT(old_splits.size(), 2);
+    EXPECT_EQ(old_splits.front(), begin);
+    EXPECT_EQ(old_splits.back(), end);
 }
