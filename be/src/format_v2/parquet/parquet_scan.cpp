@@ -1245,6 +1245,7 @@ void ParquetScanScheduler::set_plan(std::shared_ptr<RowGroupScanPlan> plan) {
     _enable_bloom_filter = plan->enable_bloom_filter;
     _scan_plan = std::move(plan);
     _condition_cache_filtered_rows = 0;
+    _pending_cache_filtered_rows = 0;
     _predicate_filtered_rows = 0;
     _remaining_plans_need_replanning = false;
     _requested_leaf_ids_need_refresh = false;
@@ -1279,8 +1280,12 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
                 plan.selected_ranges, *_condition_cache_ctx->filter_result, plan.first_file_row,
                 _condition_cache_ctx->base_granule);
         const int64_t new_rows = count_range_rows(plan.selected_ranges);
-        _condition_cache_filtered_rows += old_rows - new_rows;
-        if (!plan.selected_ranges.empty()) {
+        if (plan.selected_ranges.empty()) {
+            _condition_cache_filtered_rows += old_rows;
+        } else {
+            // A planning reader may hand surviving groups to children that replan
+            // them. Only the reader that consumes the plan owns partial pruning.
+            _pending_cache_filtered_rows += old_rows - new_rows;
             filtered_plans.push_back(std::move(plan));
         }
     }
@@ -3348,6 +3353,7 @@ Status ParquetScanScheduler::read_next_batch(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema, Block* file_block,
         size_t* rows, bool* eof) {
     DORIS_CHECK(_active_request != nullptr);
+    _condition_cache_filtered_rows += std::exchange(_pending_cache_filtered_rows, 0);
     *rows = 0;
     if (!_pending_predicate_selection.empty()) {
         RETURN_IF_ERROR(materialize_pending_predicate_batch(*_active_request, file_block, rows));

@@ -58,7 +58,20 @@ TEST(ParquetSelectionCompactionTest, RowMaskPrunesEmptyGranulesWithoutFragmentin
     EXPECT_EQ(ranges[1].length, 4096);
     EXPECT_EQ(ranges[2].start, 10240 - 2043);
     EXPECT_EQ(ranges[2].length, 3);
-    EXPECT_EQ(scheduler.condition_cache_filtered_rows(), 4096);
+    // The parent can still hand this group off to a child.
+    EXPECT_EQ(scheduler.condition_cache_filtered_rows(), 0);
+    EXPECT_EQ(scheduler._pending_cache_filtered_rows, 4096);
+
+    auto empty = std::make_shared<RowGroupScanPlan>();
+    auto& rejected = empty->row_groups.emplace_back();
+    rejected.first_file_row = 2048;
+    rejected.row_group_rows = 2048;
+    rejected.selected_ranges = {{.start = 0, .length = 2048}};
+    scheduler.set_plan(empty);
+    scheduler.set_condition_cache_context(ctx);
+    EXPECT_TRUE(scheduler.empty());
+    EXPECT_EQ(scheduler.condition_cache_filtered_rows(), 2048);
+    EXPECT_EQ(scheduler._pending_cache_filtered_rows, 0);
 }
 
 TEST(ParquetSelectionCompactionTest, EmptyCachedBatchSkipsOnceWithoutRefiltering) {

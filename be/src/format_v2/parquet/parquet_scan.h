@@ -424,6 +424,7 @@ private:
     std::shared_ptr<ParquetAdaptiveContext> _adaptive_context;
     std::shared_ptr<ConditionCacheContext> _condition_cache_ctx;
     int64_t _condition_cache_filtered_rows = 0;
+    int64_t _pending_cache_filtered_rows = 0;
     int64_t _predicate_filtered_rows = 0;
     int64_t _raw_rows_read = 0;
 };

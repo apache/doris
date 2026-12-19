@@ -1499,7 +1499,7 @@ public:
         DORIS_CHECK(rows != nullptr);
         DORIS_CHECK(eof != nullptr);
         DORIS_CHECK(_request != nullptr);
-        if (_returned_batch) {
+        if (_returned_batch || _state->total_rows == 0) {
             *rows = 0;
             *eof = true;
             return Status::OK();
@@ -4530,7 +4530,8 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             &state, runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 0)));
 
     auto scan = [&](const std::string& endpoint, bool cancel, bool hit, bool expect_mask = true,
-                    size_t first_size = 1, size_t second_size = 1, bool serial = false) {
+                    size_t first_size = 1, size_t second_size = 1, bool serial = false,
+                    bool filters_ready = true) {
         SCOPED_TRACE(endpoint);
         TFileScanRangeParams params;
         params.__set_file_type(TFileType::FILE_S3);
@@ -4560,6 +4561,7 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             options.current_range.__set_file_size(4096);
             options.current_range.__set_start_offset(child * 2048);
             options.current_range.__set_size(serial ? 4096 : 2048);
+            options.all_runtime_filters_applied = filters_ready;
             options.condition_cache_digest = 23;
             options.condition_cache_source_range = std::pair<int64_t, int64_t>(0, 4096);
             options.condition_cache_split_context = split;
@@ -4568,8 +4570,15 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             Block block = build_table_block(columns);
             bool eos = false;
             ASSERT_TRUE(reader.get_block(&block, &eos).ok());
-            ASSERT_NE(fake->condition_cache_ctx, nullptr);
-            ASSERT_EQ(fake->condition_cache_ctx->is_hit, hit);
+            if (!granules && !hit) {
+                EXPECT_EQ(fake->condition_cache_ctx, nullptr);
+            } else {
+                ASSERT_NE(fake->condition_cache_ctx, nullptr);
+                ASSERT_EQ(fake->condition_cache_ctx->is_hit, hit);
+                if (!filters_ready) {
+                    EXPECT_EQ(fake->condition_cache_ctx->matching_rows, nullptr);
+                }
+            }
             if (serial) {
                 EXPECT_EQ(fake->condition_cache_ctx->matching_rows, nullptr);
                 if (!hit) {
@@ -4587,16 +4596,21 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
                 const auto& coarse = *handle.get_filter_result();
                 ASSERT_EQ(coarse.size(), first_size + second_size);
                 EXPECT_TRUE(coarse[0]);
-                EXPECT_TRUE(coarse[first_size]);
+                if (second_size > 0) {
+                    EXPECT_TRUE(coarse[first_size]);
+                }
                 if (!expect_mask) {
                     EXPECT_EQ(handle.get_matching_rows(), nullptr);
                     continue;
                 }
                 ASSERT_NE(handle.get_matching_rows(), nullptr);
-                EXPECT_EQ(handle.get_matching_rows()->cardinality(), 2);
+                EXPECT_EQ(handle.get_matching_rows()->cardinality(),
+                          first_size && second_size ? 2 : 1);
                 EXPECT_TRUE(handle.get_matching_rows()->contains(0u));
-                EXPECT_TRUE(handle.get_matching_rows()->contains(
-                        static_cast<uint32_t>(first_size * ConditionCacheContext::GRANULE_SIZE)));
+                if (second_size > 0) {
+                    EXPECT_TRUE(handle.get_matching_rows()->contains(static_cast<uint32_t>(
+                            first_size * ConditionCacheContext::GRANULE_SIZE)));
+                }
             }
         }
     };
@@ -4620,6 +4634,20 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
     scan("serial-first.example", false, false, false, 9216, 9216, true);
     scan("serial-first.example", false, true, false, 9216, 9216);
     scan("limit.example", false, true, true, 4096, 4096, true);
+
+    // An empty footer plan still completes under the same source key.
+    scan("empty-first.example", false, false, true, 0, 2);
+    scan("empty-first.example", false, true, true, 0, 2);
+    scan("empty-last.example", false, false, true, 2, 0);
+    scan("empty-last.example", false, true, true, 2, 0);
+
+    // A disabled RF changes readiness without adding a predicate. A reader
+    // awaiting filters may reuse the coarse bitmap but not the exact positions.
+    scan("late.example", false, false, false, 1, 1, true, false);
+    scan("late.example", false, true, false, 1, 1, true);
+    scan("early.example", false, false, false, 1, 1, true);
+    scan("early.example", false, true, false, 1, 1, true, false);
+    scan("one.example", false, true, true, 1, 1, false, false);
 
     // The RF wrapper alone does not establish that its nested expression is safe.
     auto nested = table_int32_sum_greater_than_expr(0, 0, 0, 0, 1);
