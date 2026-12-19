@@ -20,6 +20,7 @@
 // returning NULL), the query should not crash but fall back to normal execution.
 
 suite("ann_range_search_nullable_literal") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "drop table if exists ann_nullable_test"
     sql "drop table if exists ann_nullable_threshold"
 

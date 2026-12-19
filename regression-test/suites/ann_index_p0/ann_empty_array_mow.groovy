@@ -21,8 +21,7 @@ suite("ann_empty_array_mow", "nonConcurrent") {
     setBeConfigTemporary([enable_ann_index_empty_array: true, ann_index_build_min_segment_rows: 0]) {
         try {
             sql "SET group_commit = off_mode"
-            sql "SET ann_index_candidate_rows_threshold = 0"
-            sql "SET ann_index_candidate_rows_percent_threshold = 0"
+            sql "SET ann_index_max_distance_computations = 0"
             sql "SET hnsw_ef_search = 256"
             for (def indexType : ['hnsw', 'ivf', 'ivf_on_disk']) {
                 for (def lightDelete : [false, true]) {
@@ -153,8 +152,7 @@ suite("ann_empty_array_mow", "nonConcurrent") {
             sql "SET enable_unique_key_partial_update = DEFAULT"
             sql "SET partial_update_new_key_behavior = DEFAULT"
             sql "SET group_commit = DEFAULT"
-            sql "SET ann_index_candidate_rows_threshold = DEFAULT"
-            sql "SET ann_index_candidate_rows_percent_threshold = DEFAULT"
+            sql "SET ann_index_max_distance_computations = DEFAULT"
             sql "SET hnsw_ef_search = DEFAULT"
         }
     }
