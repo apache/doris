@@ -565,10 +565,13 @@ private:
     // Returns 0 for success, -1 for error.
     // out_storage_type: if not null, will be set to the delete bitmap storage type.
     // keys: if not null, will collect all versioned delete bitmap keys for batch deletion.
+    // reference_instance_id: source instance owning the delete bitmap and packed file metadata;
+    // falls back to instance_id_ when empty.
     int decrement_delete_bitmap_packed_file_ref_counts(int64_t tablet_id,
                                                        const std::string& rowset_id,
                                                        DeleteBitmapStorageType* out_storage_type,
-                                                       std::vector<std::string>* keys = nullptr);
+                                                       std::vector<std::string>* keys = nullptr,
+                                                       std::string_view reference_instance_id = {});
 
     int delete_packed_file_and_kv(const std::string& packed_file_path,
                                   const std::string& packed_key,

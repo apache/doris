@@ -34,6 +34,7 @@
 #include "common/util.h"
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
+#include "meta-store/blob_message.h"
 #include "meta-store/codec.h"
 #include "meta-store/document_message.h"
 #include "meta-store/document_message_get_range.h"
@@ -200,13 +201,15 @@ std::string next_rowset_id() {
 }
 
 void add_tablet(CreateTabletsRequest& req, int64_t table_id, int64_t index_id, int64_t partition_id,
-                int64_t tablet_id, TabletStatePB state = TabletStatePB::PB_RUNNING) {
+                int64_t tablet_id, TabletStatePB state = TabletStatePB::PB_RUNNING,
+                bool enable_unique_key_merge_on_write = false) {
     auto tablet = req.add_tablet_metas();
     tablet->set_table_id(table_id);
     tablet->set_index_id(index_id);
     tablet->set_partition_id(partition_id);
     tablet->set_tablet_id(tablet_id);
     tablet->set_tablet_state(state);
+    tablet->set_enable_unique_key_merge_on_write(enable_unique_key_merge_on_write);
     auto schema = tablet->mutable_schema();
     schema->set_schema_version(0);
     auto first_rowset = tablet->add_rs_metas();
@@ -222,13 +225,15 @@ void add_tablet(CreateTabletsRequest& req, int64_t table_id, int64_t index_id, i
 
 void create_tablet(MetaServiceProxy* meta_service, const std::string& cloud_unique_id,
                    int64_t db_id, int64_t table_id, int64_t index_id, int64_t partition_id,
-                   int64_t tablet_id, TabletStatePB state = TabletStatePB::PB_RUNNING) {
+                   int64_t tablet_id, TabletStatePB state = TabletStatePB::PB_RUNNING,
+                   bool enable_unique_key_merge_on_write = false) {
     brpc::Controller cntl;
     CreateTabletsRequest req;
     CreateTabletsResponse res;
     req.set_db_id(db_id);
     req.set_cloud_unique_id(cloud_unique_id);
-    add_tablet(req, table_id, index_id, partition_id, tablet_id, state);
+    add_tablet(req, table_id, index_id, partition_id, tablet_id, state,
+               enable_unique_key_merge_on_write);
     meta_service->create_tablets(&cntl, &req, &res, nullptr);
     ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
     ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << tablet_id;
@@ -2562,4 +2567,335 @@ TEST(RecycleVersionedKeysTest, BatchDeleteExceedsMaxBatchSize) {
         }
         EXPECT_EQ(count, 0) << "All ref_count keys should be cleaned up";
     }
+}
+
+namespace {
+
+void verify_clone_release_delete_bitmap_packed_slices(const std::string& test_prefix,
+                                                      bool use_batch_path) {
+    auto meta_service = get_meta_service();
+    auto txn_kv = meta_service->txn_kv();
+    std::string source_instance_id = test_prefix + "_source";
+    std::string clone_instance_id = test_prefix + "_clone";
+    std::string source_cloud_unique_id = fmt::format("1:{}:0", source_instance_id);
+    std::string clone_cloud_unique_id = fmt::format("1:{}:0", clone_instance_id);
+    ASSERT_NO_FATAL_FAILURE(create_and_refresh_instance(meta_service.get(), source_instance_id));
+    ASSERT_NO_FATAL_FAILURE(create_and_refresh_instance(meta_service.get(), clone_instance_id));
+
+    constexpr int64_t db_id = 1;
+    constexpr int64_t table_id = 2;
+    constexpr int64_t index_id = 3;
+    constexpr int64_t partition_id = 4;
+    constexpr int64_t tablet_id = 5;
+    constexpr int64_t kSliceSize = 128;
+
+    ASSERT_NO_FATAL_FAILURE(prepare_and_commit_index(meta_service.get(), source_cloud_unique_id,
+                                                     db_id, table_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(prepare_and_commit_partition(meta_service.get(), source_cloud_unique_id,
+                                                         db_id, table_id, partition_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(create_tablet(meta_service.get(), source_cloud_unique_id, db_id,
+                                          table_id, index_id, partition_id, tablet_id,
+                                          TabletStatePB::PB_RUNNING, true));
+
+    auto accessor = std::make_shared<MockAccessor>();
+    std::string rowset_shared_pkg;
+    std::string rowset_last_pkg;
+    std::string rowset_keep_pkg;
+    ASSERT_NO_FATAL_FAILURE(insert_rowset(meta_service.get(), source_cloud_unique_id, db_id,
+                                          "label_shared", table_id, partition_id, tablet_id,
+                                          &rowset_shared_pkg, accessor.get()));
+    ASSERT_NO_FATAL_FAILURE(insert_rowset(meta_service.get(), source_cloud_unique_id, db_id,
+                                          "label_last", table_id, partition_id, tablet_id,
+                                          &rowset_last_pkg, accessor.get()));
+    ASSERT_NO_FATAL_FAILURE(insert_rowset(meta_service.get(), source_cloud_unique_id, db_id,
+                                          "label_keep", table_id, partition_id, tablet_id,
+                                          &rowset_keep_pkg, accessor.get()));
+
+    const std::string shared_packed_path =
+            fmt::format("data/packed_file/{}/dbm_shared.dat", tablet_id);
+    const std::string last_packed_path = fmt::format("data/packed_file/{}/dbm_last.dat", tablet_id);
+    ASSERT_EQ(0, accessor->put_file(shared_packed_path, "shared packed delete bitmap"));
+    ASSERT_EQ(0, accessor->put_file(last_packed_path, "last packed delete bitmap"));
+
+    auto put_dbm_storage = [&](Transaction* txn, const std::string& rowset_id,
+                               const std::string& packed_path, int64_t offset) {
+        DeleteBitmapStoragePB storage;
+        storage.set_store_in_fdb(false);
+        auto* loc = storage.mutable_packed_slice_location();
+        loc->set_packed_file_path(packed_path);
+        loc->set_offset(offset);
+        loc->set_size(kSliceSize);
+        std::string key =
+                versioned::meta_delete_bitmap_key({source_instance_id, tablet_id, rowset_id});
+        cloud::blob_put(txn, key, storage, 0);
+    };
+
+    auto add_slice = [&](PackedFileInfoPB* info, const std::string& rowset_id, int64_t offset) {
+        auto* slice = info->add_slices();
+        slice->set_path(delete_bitmap_path(tablet_id, rowset_id));
+        slice->set_offset(offset);
+        slice->set_size(kSliceSize);
+        slice->set_deleted(false);
+        slice->set_corrected(true);
+        slice->set_tablet_id(tablet_id);
+        slice->set_rowset_id(rowset_id);
+    };
+
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+
+        put_dbm_storage(txn.get(), rowset_shared_pkg, shared_packed_path, 0);
+        put_dbm_storage(txn.get(), rowset_keep_pkg, shared_packed_path, kSliceSize);
+        put_dbm_storage(txn.get(), rowset_last_pkg, last_packed_path, 0);
+
+        PackedFileInfoPB shared_packed_info;
+        shared_packed_info.set_ref_cnt(2);
+        shared_packed_info.set_total_slice_num(2);
+        shared_packed_info.set_total_slice_bytes(2 * kSliceSize);
+        shared_packed_info.set_remaining_slice_bytes(2 * kSliceSize);
+        shared_packed_info.set_state(PackedFileInfoPB::NORMAL);
+        shared_packed_info.set_corrected(true);
+        shared_packed_info.set_resource_id(std::string(RESOURCE_ID));
+        add_slice(&shared_packed_info, rowset_shared_pkg, 0);
+        add_slice(&shared_packed_info, rowset_keep_pkg, kSliceSize);
+        txn->put(packed_file_key({source_instance_id, shared_packed_path}),
+                 shared_packed_info.SerializeAsString());
+
+        PackedFileInfoPB last_packed_info;
+        last_packed_info.set_ref_cnt(1);
+        last_packed_info.set_total_slice_num(1);
+        last_packed_info.set_total_slice_bytes(kSliceSize);
+        last_packed_info.set_remaining_slice_bytes(kSliceSize);
+        last_packed_info.set_state(PackedFileInfoPB::NORMAL);
+        last_packed_info.set_corrected(true);
+        last_packed_info.set_resource_id(std::string(RESOURCE_ID));
+        add_slice(&last_packed_info, rowset_last_pkg, 0);
+        txn->put(packed_file_key({source_instance_id, last_packed_path}),
+                 last_packed_info.SerializeAsString());
+
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    // Clone tablet from source instance A to clone instance B.
+    // B holds rowsets with reference_instance_id = A and no local delete bitmap or packed file KV.
+    ASSERT_NO_FATAL_FAILURE(
+            clone_tablet(txn_kv.get(), source_instance_id, clone_instance_id, tablet_id));
+
+    auto fetch_rowset_metas = [&](const std::string& inst_id) {
+        std::map<std::string, RowsetMetaCloudPB> res;
+        std::unique_ptr<Transaction> txn;
+        EXPECT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::vector<std::pair<RowsetMetaCloudPB, Versionstamp>> metas;
+        MetaReader reader(inst_id);
+        EXPECT_EQ(reader.get_load_rowset_metas(txn.get(), tablet_id, &metas), TxnErrorCode::TXN_OK);
+        for (const auto& [meta, _] : metas) {
+            res.emplace(meta.rowset_id_v2(), meta);
+        }
+        return res;
+    };
+
+    auto source_rowsets = fetch_rowset_metas(source_instance_id);
+    auto clone_rowsets = fetch_rowset_metas(clone_instance_id);
+    ASSERT_TRUE(source_rowsets.contains(rowset_shared_pkg));
+    ASSERT_TRUE(source_rowsets.contains(rowset_last_pkg));
+    ASSERT_TRUE(clone_rowsets.contains(rowset_shared_pkg));
+    ASSERT_TRUE(clone_rowsets.contains(rowset_last_pkg));
+    ASSERT_EQ(clone_rowsets.at(rowset_shared_pkg).reference_instance_id(), source_instance_id);
+    ASSERT_EQ(clone_rowsets.at(rowset_last_pkg).reference_instance_id(), source_instance_id);
+
+    auto put_recycle_rowset = [&](const std::string& inst_id, const RowsetMetaCloudPB& meta) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        RecycleRowsetPB recycle_pb;
+        recycle_pb.set_type(RecycleRowsetPB::COMPACT);
+        recycle_pb.set_creation_time(::time(nullptr));
+        recycle_pb.mutable_rowset_meta()->CopyFrom(meta);
+        std::string key = recycle_rowset_key({inst_id, tablet_id, meta.rowset_id_v2()});
+        txn->put(key, recycle_pb.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    };
+
+    auto get_ref_count = [&](const std::string& rowset_id, int64_t* ref_count) -> TxnErrorCode {
+        std::unique_ptr<Transaction> txn;
+        TxnErrorCode err = txn_kv->create_txn(&txn);
+        if (err != TxnErrorCode::TXN_OK) return err;
+        std::string key =
+                versioned::data_rowset_ref_count_key({source_instance_id, tablet_id, rowset_id});
+        std::string val;
+        err = txn->get(key, &val);
+        if (err != TxnErrorCode::TXN_OK) return err;
+        EXPECT_TRUE(txn->decode_atomic_int(val, ref_count));
+        return TxnErrorCode::TXN_OK;
+    };
+
+    auto get_packed_info = [&](const std::string& inst_id, const std::string& packed_path,
+                               PackedFileInfoPB* info) -> TxnErrorCode {
+        std::unique_ptr<Transaction> txn;
+        TxnErrorCode err = txn_kv->create_txn(&txn);
+        if (err != TxnErrorCode::TXN_OK) return err;
+        std::string val;
+        err = txn->get(packed_file_key({inst_id, packed_path}), &val);
+        if (err != TxnErrorCode::TXN_OK) return err;
+        EXPECT_TRUE(info->ParseFromString(val));
+        return TxnErrorCode::TXN_OK;
+    };
+
+    auto check_dbm_exists = [&](const std::string& inst_id,
+                                const std::string& rowset_id) -> TxnErrorCode {
+        std::unique_ptr<Transaction> txn;
+        TxnErrorCode err = txn_kv->create_txn(&txn);
+        if (err != TxnErrorCode::TXN_OK) return err;
+        std::string key = versioned::meta_delete_bitmap_key({inst_id, tablet_id, rowset_id});
+        ValueBuf val;
+        return cloud::blob_get(txn.get(), key, &val);
+    };
+
+    // Confirm clone B has no local delete bitmap or packed file metadata.
+    {
+        PackedFileInfoPB unused;
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND,
+                  check_dbm_exists(clone_instance_id, rowset_shared_pkg));
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND,
+                  check_dbm_exists(clone_instance_id, rowset_last_pkg));
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND,
+                  get_packed_info(clone_instance_id, shared_packed_path, &unused));
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND,
+                  get_packed_info(clone_instance_id, last_packed_path, &unused));
+    }
+
+    config::force_immediate_recycle = true;
+    DORIS_CLOUD_DEFER {
+        config::force_immediate_recycle = false;
+    };
+
+    InstanceInfoPB source_instance_info;
+    InstanceInfoPB clone_instance_info;
+    ASSERT_NO_FATAL_FAILURE(
+            get_instance(meta_service.get(), source_cloud_unique_id, source_instance_info));
+    ASSERT_NO_FATAL_FAILURE(
+            get_instance(meta_service.get(), clone_cloud_unique_id, clone_instance_info));
+
+    // Phase 1: Source instance A releases its reference (shared ref_count 2 -> 1).
+    // Target slices in A's packed files must remain active and files must remain intact.
+    ASSERT_NO_FATAL_FAILURE(
+            put_recycle_rowset(source_instance_id, source_rowsets.at(rowset_shared_pkg)));
+    ASSERT_NO_FATAL_FAILURE(
+            put_recycle_rowset(source_instance_id, source_rowsets.at(rowset_last_pkg)));
+    {
+        auto source_recycler =
+                get_instance_recycler(meta_service.get(), source_instance_info, accessor);
+        ASSERT_EQ(0, source_recycler->recycle_rowsets());
+    }
+
+    {
+        int64_t ref_count = 0;
+        ASSERT_EQ(TxnErrorCode::TXN_OK, get_ref_count(rowset_shared_pkg, &ref_count));
+        EXPECT_EQ(1, ref_count);
+        ASSERT_EQ(TxnErrorCode::TXN_OK, get_ref_count(rowset_last_pkg, &ref_count));
+        EXPECT_EQ(1, ref_count);
+
+        EXPECT_EQ(TxnErrorCode::TXN_OK, check_dbm_exists(source_instance_id, rowset_shared_pkg));
+        EXPECT_EQ(TxnErrorCode::TXN_OK, check_dbm_exists(source_instance_id, rowset_last_pkg));
+
+        PackedFileInfoPB shared_info;
+        ASSERT_EQ(TxnErrorCode::TXN_OK,
+                  get_packed_info(source_instance_id, shared_packed_path, &shared_info));
+        EXPECT_EQ(2, shared_info.ref_cnt());
+        EXPECT_EQ(PackedFileInfoPB::NORMAL, shared_info.state());
+        for (const auto& slice : shared_info.slices()) {
+            EXPECT_FALSE(slice.deleted());
+        }
+        EXPECT_EQ(0, accessor->exists(shared_packed_path));
+
+        PackedFileInfoPB last_info;
+        ASSERT_EQ(TxnErrorCode::TXN_OK,
+                  get_packed_info(source_instance_id, last_packed_path, &last_info));
+        EXPECT_EQ(1, last_info.ref_cnt());
+        EXPECT_EQ(PackedFileInfoPB::NORMAL, last_info.state());
+        ASSERT_EQ(1, last_info.slices_size());
+        EXPECT_FALSE(last_info.slices(0).deleted());
+        EXPECT_EQ(0, accessor->exists(last_packed_path));
+    }
+
+    // Phase 2: Clone instance B releases the last reference (shared ref_count 1 -> 0).
+    auto clone_recycler = get_instance_recycler(meta_service.get(), clone_instance_info, accessor);
+    if (use_batch_path) {
+        RecyclerMetricsContext ctx;
+        ASSERT_EQ(0, clone_recycler->recycle_tablet(tablet_id, ctx));
+    } else {
+        ASSERT_NO_FATAL_FAILURE(
+                put_recycle_rowset(clone_instance_id, clone_rowsets.at(rowset_shared_pkg)));
+        ASSERT_NO_FATAL_FAILURE(
+                put_recycle_rowset(clone_instance_id, clone_rowsets.at(rowset_last_pkg)));
+        ASSERT_EQ(0, clone_recycler->recycle_rowsets());
+    }
+
+    // Both released rowsets should have their ref count and delete bitmap metadata removed in A.
+    {
+        int64_t ref_count = 0;
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND, get_ref_count(rowset_shared_pkg, &ref_count));
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND, get_ref_count(rowset_last_pkg, &ref_count));
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND,
+                  check_dbm_exists(source_instance_id, rowset_shared_pkg));
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND,
+                  check_dbm_exists(source_instance_id, rowset_last_pkg));
+        EXPECT_EQ(1, accessor->exists(segment_path(tablet_id, rowset_shared_pkg, 0)));
+        EXPECT_EQ(1, accessor->exists(segment_path(tablet_id, rowset_last_pkg, 0)));
+    }
+
+    // Shared packed file still has another valid slice (rowset_keep_pkg):
+    // target slice is marked deleted, ref_cnt drops from 2 to 1, and packed file is retained.
+    {
+        PackedFileInfoPB shared_info;
+        ASSERT_EQ(TxnErrorCode::TXN_OK,
+                  get_packed_info(source_instance_id, shared_packed_path, &shared_info));
+        EXPECT_EQ(1, shared_info.ref_cnt());
+        EXPECT_EQ(kSliceSize, shared_info.remaining_slice_bytes());
+        EXPECT_EQ(PackedFileInfoPB::NORMAL, shared_info.state());
+        bool saw_deleted_target = false;
+        bool saw_active_other = false;
+        for (const auto& slice : shared_info.slices()) {
+            if (slice.rowset_id() == rowset_shared_pkg) {
+                EXPECT_TRUE(slice.deleted());
+                saw_deleted_target = true;
+            } else if (slice.rowset_id() == rowset_keep_pkg) {
+                EXPECT_FALSE(slice.deleted());
+                saw_active_other = true;
+            }
+        }
+        EXPECT_TRUE(saw_deleted_target);
+        EXPECT_TRUE(saw_active_other);
+        EXPECT_EQ(0, accessor->exists(shared_packed_path));
+    }
+
+    // Packed file whose last valid slice belonged to rowset_last_pkg:
+    // both A's packed file metadata KV and the object in storage must be removed.
+    {
+        PackedFileInfoPB last_info;
+        EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND,
+                  get_packed_info(source_instance_id, last_packed_path, &last_info));
+        EXPECT_EQ(1, accessor->exists(last_packed_path));
+    }
+
+    // Unreleased shared rowset (rowset_keep_pkg) must remain intact.
+    {
+        int64_t ref_count = 0;
+        ASSERT_EQ(TxnErrorCode::TXN_OK, get_ref_count(rowset_keep_pkg, &ref_count));
+        EXPECT_EQ(use_batch_path ? 1 : 2, ref_count);
+        EXPECT_EQ(TxnErrorCode::TXN_OK, check_dbm_exists(source_instance_id, rowset_keep_pkg));
+        EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, rowset_keep_pkg, 0)));
+    }
+}
+
+} // namespace
+
+TEST(RecycleVersionedKeysTest, CloneReleaseDeleteBitmapPackedSliceSingle) {
+    ASSERT_NO_FATAL_FAILURE(verify_clone_release_delete_bitmap_packed_slices(
+            "clone_release_dbm_packed_single", false));
+}
+
+TEST(RecycleVersionedKeysTest, CloneReleaseDeleteBitmapPackedSliceBatch) {
+    ASSERT_NO_FATAL_FAILURE(verify_clone_release_delete_bitmap_packed_slices(
+            "clone_release_dbm_packed_batch", true));
 }
