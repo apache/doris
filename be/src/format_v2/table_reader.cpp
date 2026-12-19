@@ -1505,8 +1505,6 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
                     HashUtil::xxHash64WithSeed(timezone->data(), timezone->size(), cache_digest);
         }
     }
-    // Refined children share the source key. The planning reader must not
-    // repeat their row-mask work or count their skipped rows a second time.
     using Key = segment_v2::ConditionCache::ExternalCacheKey;
     const int64_t total_rows = _data_reader.reader->get_total_rows();
     // An immutable object path identifies bytes only within its storage namespace.
@@ -1526,13 +1524,12 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
             }
         }
     }
-    // All children need the same source key. A child's row count only bounds its
-    // own mask, not the span of the final merged bitmap.
-    const bool row_level =
-            scoped && _condition_cache_split_participating && _format == FileFormat::PARQUET &&
-            file.is_immutable && _all_runtime_filters_applied_for_split &&
-            !file_request.row_ids.has_value() && total_rows > 0 &&
-            std::ranges::all_of(file_request.conjuncts, [](const auto& ctx) {
+    // A source can be read serially or split across scanners. Both layouts must
+    // find the same coarse bitmap. Only split children collect or use exact rows.
+    const bool row_mask_eligible =
+            scoped && _format == FileFormat::PARQUET && file.is_immutable &&
+            _all_runtime_filters_applied_for_split && !file_request.row_ids.has_value() &&
+            total_rows > 0 && std::ranges::all_of(file_request.conjuncts, [](const auto& ctx) {
                 // RF wrappers keep the predicate outside VExpr::_children. Check the
                 // actual expression before omitting rows that could raise an error.
                 const auto& root = ctx->root();
@@ -1541,7 +1538,7 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
             });
     _condition_cache_key =
             Key(file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
-                row_level ? Key::ROW_MASK_VERSION : Key::BASE_GRANULE_AWARE_VERSION);
+                row_mask_eligible ? Key::ROW_MASK_VERSION : Key::BASE_GRANULE_AWARE_VERSION);
     _condition_cache_initialized = true;
 
     segment_v2::ConditionCacheHandle handle;
@@ -1564,7 +1561,7 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     if (_condition_cache != nullptr) {
         _condition_cache_ctx = std::make_shared<ConditionCacheContext>();
         _condition_cache_ctx->is_hit = condition_cache_hit;
-        if (row_level) {
+        if (row_mask_eligible && _condition_cache_split_participating) {
             if (condition_cache_hit) {
                 _condition_cache_ctx->matching_rows = handle.get_matching_rows();
             } else if (std::cmp_less_equal(total_rows,

@@ -4530,15 +4530,17 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             &state, runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 0)));
 
     auto scan = [&](const std::string& endpoint, bool cancel, bool hit, bool expect_mask = true,
-                    size_t first_size = 1, size_t second_size = 1) {
+                    size_t first_size = 1, size_t second_size = 1, bool serial = false) {
         SCOPED_TRACE(endpoint);
         TFileScanRangeParams params;
         params.__set_file_type(TFileType::FILE_S3);
         params.properties["AWS_ENDPOINT"] = endpoint;
-        auto split = std::make_shared<ConditionCacheSplitContext>(2);
-        for (int child = 0; child < 2; ++child) {
+        auto split = serial ? nullptr : std::make_shared<ConditionCacheSplitContext>(2);
+        const int children = serial ? 1 : 2;
+        for (int child = 0; child < children; ++child) {
             auto fake = std::make_shared<FakeFileReaderState>();
-            const size_t granules = child == 0 ? first_size : second_size;
+            const size_t granules =
+                    serial ? first_size + second_size : (child == 0 ? first_size : second_size);
             fake->total_rows = granules * ConditionCacheContext::GRANULE_SIZE;
             fake->condition_cache_base_granule = child == 0 ? 0 : first_size;
             fake->condition_cache_num_granules = granules;
@@ -4557,7 +4559,7 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             options.current_range.__set_path("s3://bucket/test.parquet");
             options.current_range.__set_file_size(4096);
             options.current_range.__set_start_offset(child * 2048);
-            options.current_range.__set_size(2048);
+            options.current_range.__set_size(serial ? 4096 : 2048);
             options.condition_cache_digest = 23;
             options.condition_cache_source_range = std::pair<int64_t, int64_t>(0, 4096);
             options.condition_cache_split_context = split;
@@ -4568,10 +4570,18 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             ASSERT_TRUE(reader.get_block(&block, &eos).ok());
             ASSERT_NE(fake->condition_cache_ctx, nullptr);
             ASSERT_EQ(fake->condition_cache_ctx->is_hit, hit);
+            if (serial) {
+                EXPECT_EQ(fake->condition_cache_ctx->matching_rows, nullptr);
+                if (!hit) {
+                    // The fake reader marks the first granule of each physical read.
+                    // Model the same second survivor when both groups share one reader.
+                    (*fake->condition_cache_ctx->filter_result)[first_size] = true;
+                }
+            }
             auto key = reader.TEST_condition_cache_key();
             ASSERT_TRUE(reader.close().ok());
             segment_v2::ConditionCacheHandle handle;
-            bool published = hit || (child == 1 && !cancel);
+            bool published = hit || (child + 1 == children && !cancel);
             ASSERT_EQ(cache.get()->lookup(key, &handle), published);
             if (published) {
                 const auto& coarse = *handle.get_filter_result();
@@ -4603,6 +4613,13 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
     scan("large.example", false, true, false, 4608, 4608);
     scan("mixed.example", false, false, false, 8193, 1);
     scan("mixed.example", false, true, false, 8193, 1);
+
+    // Changing the BE split target must not hide a previously published coarse bitmap.
+    scan("split-first.example", false, false, false, 9216, 9216);
+    scan("split-first.example", false, true, false, 9216, 9216, true);
+    scan("serial-first.example", false, false, false, 9216, 9216, true);
+    scan("serial-first.example", false, true, false, 9216, 9216);
+    scan("limit.example", false, true, true, 4096, 4096, true);
 
     // The RF wrapper alone does not establish that its nested expression is safe.
     auto nested = table_int32_sum_greater_than_expr(0, 0, 0, 0, 1);

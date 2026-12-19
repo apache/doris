@@ -754,7 +754,9 @@ trading granularity for reuse and smaller cache entries.
 Version 2 also records matching file row numbers for immutable Parquet objects with an
 explicit S3 endpoint. It requires a complete split, all runtime filters present and only
 runtime predicates safe for selected-row evaluation. If the merged span exceeds 8192
-granules, publish the coarse bitmap without row positions under the same split key.
+granules, publish the coarse bitmap without row positions. Serial and split readers
+use the same source key for the coarse bitmap. Only split children collect or apply
+exact positions.
 Delete filters and row-ID reads are excluded. Publish the union only after all children
 reach EOF with the same key. A hit narrows covered batches before predicate evaluation.
 Uncovered batches retain all candidates, and surviving rows still run the predicates.
