@@ -136,11 +136,17 @@ public:
 
     size_t get_dimension() const { return _dimension; }
 
+    // Includes trailing empty arrays, which have no entry in the inverted lists.
+    void set_segment_rows(size_t rows) { _segment_rows = rows; }
+
+    virtual bool can_search_by_list(size_t candidates) const { return false; }
+
     void set_metric(AnnIndexMetric metric) { _metric = metric; }
 
     void set_type(AnnIndexType type) { _index_type = type; }
 
 protected:
+    size_t _segment_rows = 0;
     // When adding vectors to the index, use this variable to check the dimension of the vectors.
     size_t _dimension = 0;
     AnnIndexMetric _metric = AnnIndexMetric::L2;   // Default metric is L2 distance

@@ -19,9 +19,11 @@
 #include <faiss/IndexHNSW.h>
 #include <faiss/IndexIDMap.h>
 #include <faiss/IndexIVFFlat.h>
+#include <faiss/impl/IDSelector.h>
 #include <faiss/impl/io.h>
 #include <faiss/index_io.h>
 #include <faiss/invlists/PreadInvertedLists.h>
+#include <gen_cpp/snii.pb.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <omp.h>
@@ -39,6 +41,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "common/config.h"
@@ -48,10 +51,12 @@
 #include "storage/index/ann/ann_index_files.h"
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
-// metrics.h not used directly here
+#include "storage/index/ann/ivf_row_id_map.h"
 #include "storage/index/ann/vector_search_utils.h"
+#include "storage/index/inverted/clucene/lucene_ann_store.h"
 #include "testutil/scoped_storage_page_cache.h"
 #include "testutil/test_config.h"
+#include "util/coding.h"
 #include "util/cpu_info.h"
 #include "util/defer_op.h"
 
@@ -89,6 +94,7 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
             }
             ASSERT_TRUE(writer.train(64, vectors.data()).ok());
             ASSERT_TRUE(writer.add_with_ids(64, vectors.data(), labels.data()).ok());
+            writer.set_segment_rows(rows);
             std::shared_ptr<lucene::store::Directory> dir =
                     std::make_shared<lucene::store::RAMDirectory>();
             ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
@@ -122,13 +128,14 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
                                                 std::to_string(static_cast<int>(metric)));
             ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
             EXPECT_EQ(reader._indexed_rows, nullptr);
-            // Concurrent first complements share one complete domain, including IDs-only disk reads.
+            // Concurrent first complements must all see the complete set of indexed rows.
+            EXPECT_EQ(reader._ivf_map, nullptr);
             std::barrier start(4);
             std::vector<std::future<Status>> initializations;
             for (int i = 0; i < 4; ++i) {
                 initializations.emplace_back(std::async(std::launch::async, [&] {
                     start.arrive_and_wait();
-                    return reader._init_indexed_rows();
+                    return reader._init_row_metadata(rows, nullptr);
                 }));
             }
             for (auto& initialization : initializations) {
@@ -138,7 +145,16 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
             for (auto id : labels) {
                 indexed.add(cast_set<uint32_t>(id));
             }
+            ASSERT_NE(reader._indexed_rows, nullptr);
             EXPECT_EQ(*reader._indexed_rows, indexed);
+            if (type == FaissBuildParameter::IndexType::HNSW) {
+                EXPECT_EQ(reader._ivf_map, nullptr);
+            } else {
+                ASSERT_NE(reader._ivf_map, nullptr);
+                for (uint32_t row = 0; row < rows; ++row) {
+                    EXPECT_EQ(reader._ivf_map->entry(row) != 0, indexed.contains(row));
+                }
+            }
             HNSWSearchParameters hnsw;
             hnsw.ef_search = 256;
             IVFSearchParameters ivf;
@@ -207,6 +223,353 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
     }
 }
 
+TEST_F(VectorSearchTest, IvfMapPreassignmentOnlyForInMemoryTopN) {
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
+    using Type = FaissBuildParameter::IndexType;
+    using Metric = FaissBuildParameter::MetricType;
+    using Quantizer = FaissBuildParameter::Quantizer;
+    auto check = [&](Type type, Metric metric, Quantizer quantizer) {
+        const auto prefix = fmt::format("ivf-map-{}-{}-{}", static_cast<int>(type),
+                                        static_cast<int>(metric), static_cast<int>(quantizer));
+        SCOPED_TRACE(prefix);
+        FaissBuildParameter build;
+        build.dim = 4;
+        build.index_type = type;
+        build.metric_type = metric;
+        build.ivf_nlist = 4;
+        build.quantizer = quantizer;
+        build.pq_m = 2;
+        build.pq_nbits = 2;
+        FaissVectorIndex writer;
+        writer.build(build);
+        constexpr int n = 256;
+        std::vector<float> vectors(n * build.dim);
+        for (int i = 0; i < n; ++i) {
+            vectors[i * build.dim + i % 4] = 1.0f + (i / 4) * 0.001f;
+        }
+        ASSERT_TRUE(writer.train(n, vectors.data()).ok());
+        ASSERT_TRUE(writer.add(n, vectors.data()).ok());
+
+        // Take one posting from each of three distinct lists. nprobe=1 cannot
+        // return two of them, and a missing selector would return noncandidates.
+        auto* ivf = dynamic_cast<faiss::IndexIVF*>(writer._index.get());
+        ASSERT_NE(ivf, nullptr);
+        roaring::Roaring candidates;
+        roaring::Roaring one_per_list;
+        std::vector<uint32_t> expected_lists(n);
+        for (size_t i = 0; i < ivf->nlist; ++i) {
+            const size_t size = ivf->invlists->list_size(i);
+            ASSERT_GT(size, 0);
+            faiss::InvertedLists::ScopedIds ids(ivf->invlists, i);
+            one_per_list.add(cast_set<uint32_t>(ids[0]));
+            if (i < 3) {
+                candidates.add(cast_set<uint32_t>(ids[0]));
+            }
+            for (size_t j = 0; j < size; ++j) {
+                expected_lists[ids[j]] = cast_set<uint32_t>(i + 1);
+            }
+        }
+        const float query[] = {1, 2, 3, 4};
+        IVFSearchParameters params;
+        params.nprobe = 4;
+        params.rows_of_segment = n;
+        params.roaring = &candidates;
+        // Use a native full probe as the reference. The writer can also rebuild a map.
+        auto selector = FaissVectorIndex::roaring_to_faiss_selector(candidates);
+        faiss::SearchParametersIVF all_lists;
+        all_lists.nprobe = ivf->nlist;
+        all_lists.sel = selector.get();
+        faiss::idx_t expected_ids[2];
+        float expected_scores[2];
+        ivf->search(1, query, 2, expected_scores, expected_ids, &all_lists);
+        ASSERT_GE(expected_ids[1], 0);
+
+        // Distinguish an empty filter from a singleton whose maximum physical row ID is zero.
+        roaring::Roaring first;
+        params.roaring = &first;
+        IndexSearchResult empty;
+        ASSERT_TRUE(writer.ann_topn_search(query, 1, params, empty).ok());
+        EXPECT_TRUE(empty.row_ids->empty());
+        first.add(0);
+        IndexSearchResult zero;
+        ASSERT_TRUE(writer.ann_topn_search(query, 1, params, zero).ok());
+        EXPECT_EQ(*zero.roaring, first);
+        if (type == Type::IVF) {
+            ASSERT_NE(writer._ivf_map, nullptr);
+            EXPECT_EQ(writer._indexed_rows, nullptr);
+            for (uint32_t row = 0; row < n; ++row) {
+                EXPECT_EQ(writer._ivf_map->entry(row), expected_lists[row]);
+            }
+        } else {
+            EXPECT_EQ(writer._ivf_map, nullptr);
+        }
+        params.roaring = &candidates;
+
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        ASSERT_TRUE(dir->fileExists(ivf_map_file_name));
+        FaissVectorIndex reader;
+        reader.set_type(type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
+                                                                    : AnnIndexType::IVF_ON_DISK);
+        reader.set_metric(metric == Metric::IP ? AnnIndexMetric::IP : AnnIndexMetric::L2);
+        reader.set_ivfdata_cache_key_prefix(prefix);
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        EXPECT_EQ(reader._ivf_map, nullptr);
+        ASSERT_EQ(reader.can_search_by_list(4), type == Type::IVF);
+        EXPECT_FALSE(reader.can_search_by_list(5));
+        params.nprobe = 1;
+        if (type == Type::IVF_ON_DISK) {
+            // Exactly one eligible ID per list. A lost selector or probing every
+            // represented list would return two rows instead of one.
+            params.roaring = &one_per_list;
+            IndexSearchResult single;
+            ASSERT_TRUE(reader.ann_topn_search(query, 2, params, single).ok());
+            ASSERT_EQ(single.row_ids->size(), 1);
+            const auto row = cast_set<uint32_t>(single.row_ids->front());
+            ASSERT_TRUE(one_per_list.contains(row));
+            faiss::idx_t nearest_list;
+            ivf->quantizer->assign(1, query, &nearest_list);
+            EXPECT_EQ(expected_lists[row], nearest_list + 1);
+            // A wide radius admits every posting. Range must still honor both
+            // the one-list probe limit and the one allowed row in that list.
+            IndexSearchResult range;
+            params.is_le_or_lt = metric == Metric::L2;
+            const float radius = params.is_le_or_lt ? 100.0f : -100.0f;
+            ASSERT_TRUE(reader.range_search(query, radius, params, range).ok());
+            ASSERT_NE(range.roaring, nullptr);
+            EXPECT_EQ(*range.roaring, *single.roaring);
+            params.roaring = &candidates;
+            params.nprobe = 4;
+            // The map remains available to range complements even though TopN skips it.
+            EXPECT_EQ(reader._ivf_map, nullptr);
+            ASSERT_TRUE(reader._init_row_metadata(n, nullptr).ok());
+        }
+        IndexSearchResult result;
+        ASSERT_TRUE(reader.ann_topn_search(query, 2, params, result).ok());
+        ASSERT_NE(reader._ivf_map, nullptr);
+        EXPECT_EQ(reader._indexed_rows, nullptr);
+        for (uint32_t row = 0; row < n; ++row) {
+            EXPECT_EQ(reader._ivf_map->entry(row), expected_lists[row]);
+        }
+        ASSERT_EQ(result.row_ids->size(), 2);
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ((*result.row_ids)[i], cast_set<uint64_t>(expected_ids[i]));
+            EXPECT_TRUE(result.roaring->contains(cast_set<uint32_t>(expected_ids[i])));
+            const float expected =
+                    metric == Metric::L2 ? std::sqrt(expected_scores[i]) : expected_scores[i];
+            EXPECT_NEAR(result.distances[i], expected, 1e-5f);
+        }
+
+        // Reuse the reader with a different filter spanning both ends of a byte,
+        // the next byte and the last row. Ask for all four to catch any dropped bit.
+        candidates = roaring::Roaring();
+        candidates.add(0);
+        candidates.add(7);
+        candidates.add(8);
+        candidates.add(n - 1);
+        IndexSearchResult boundary;
+        ASSERT_TRUE(reader.ann_topn_search(query, 4, params, boundary).ok());
+        EXPECT_EQ(*boundary.roaring, candidates);
+
+        // Five candidates reach the ordinary probe path at exactly 1.25 * nlist.
+        // ID 64 needs a second word. All later postings must be rejected.
+        candidates = roaring::Roaring::bitmapOf(5, 0, 7, 8, 63, 64);
+        ASSERT_FALSE(reader.can_search_by_list(candidates.cardinality()));
+        params.nprobe = 4;
+        IndexSearchResult ordinary;
+        ASSERT_TRUE(reader.ann_topn_search(query, 6, params, ordinary).ok());
+        EXPECT_EQ(*ordinary.roaring, candidates);
+    };
+    for (auto type : {Type::IVF, Type::IVF_ON_DISK}) {
+        for (auto metric : {Metric::IP, Metric::L2}) {
+            for (auto quantizer :
+                 {Quantizer::FLAT, Quantizer::SQ4, Quantizer::SQ8, Quantizer::PQ}) {
+                check(type, metric, quantizer);
+            }
+        }
+    }
+}
+
+TEST_F(VectorSearchTest, IvfMapSparseComplementAndLegacyFile) {
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.ivf_nlist = 1;
+    build.index_type = FaissBuildParameter::IndexType::IVF;
+    FaissVectorIndex writer;
+    writer.build(build);
+    const float vectors[] = {1, 0, 2, 0, 3, 0};
+    const Int64 ids[] = {1, 3, 8};
+    ASSERT_TRUE(writer.train(3, vectors).ok());
+    ASSERT_TRUE(writer.add_with_ids(3, vectors, ids).ok());
+    writer.set_segment_rows(10);
+    auto dir = std::make_shared<lucene::store::RAMDirectory>();
+    ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+    for (bool legacy : {false, true}) {
+        if (legacy) {
+            ASSERT_TRUE(dir->deleteFile(ivf_map_file_name));
+        }
+        FaissVectorIndex reader;
+        reader.set_type(AnnIndexType::IVF);
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        roaring::Roaring candidates;
+        candidates.addRange(0, 10);
+        candidates.remove(3);
+        IVFSearchParameters params;
+        params.rows_of_segment = 10;
+        params.roaring = &candidates;
+        params.is_le_or_lt = false;
+        IndexSearchResult result;
+        const float query[] = {0, 0};
+        if (!legacy) {
+            // Fail after reading the header. Do not cache the error or silently scan lists.
+            struct FailOnceMapInput final : AnnIndexInput {
+                std::unique_ptr<AnnIndexInput> input;
+                bool failed = false;
+                uint64_t length() const override { return input->length(); }
+                Status read_at(uint64_t offset, void* out, size_t size,
+                               const io::IOContext* io_ctx) override {
+                    if (!failed && offset + size == length()) {
+                        failed = true;
+                        return Status::IOError("injected IVF map payload read failure");
+                    }
+                    return input->read_at(offset, out, size, io_ctx);
+                }
+            };
+            auto input = std::make_unique<FailOnceMapInput>();
+            input->input = std::move(reader._ivf_map_input);
+            ASSERT_NE(input->input, nullptr);
+            reader._ivf_map_input = std::move(input);
+            IndexSearchResult failed;
+            auto status = reader.range_search(query, 1.5f, params, failed);
+            EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>());
+            EXPECT_EQ(reader._ivf_map, nullptr);
+            EXPECT_EQ(reader._indexed_rows, nullptr);
+            EXPECT_TRUE(reader.can_search_by_list(1));
+        }
+        ASSERT_TRUE(reader.range_search(query, 1.5f, params, result).ok());
+        ASSERT_EQ(result.roaring->cardinality(), 1);
+        EXPECT_TRUE(result.roaring->contains(8));
+        ASSERT_NE(reader._indexed_rows, nullptr);
+        ASSERT_NE(reader._ivf_map, nullptr);
+        EXPECT_EQ(reader._ivf_map_input, nullptr);
+        EXPECT_EQ(*reader._indexed_rows, roaring::Roaring::bitmapOf(3, 1, 3, 8));
+        EXPECT_EQ(reader._ivf_map->entry(8), 1);
+        EXPECT_EQ(reader._ivf_map->entry(9), 0);
+        const auto* map = reader._ivf_map.get();
+        const auto* indexed = reader._indexed_rows.get();
+
+        // Row 3 was filtered out on the first call. A cached query result would miss it.
+        candidates.add(3);
+        IndexSearchResult wider;
+        ASSERT_TRUE(reader.range_search(query, 1.5f, params, wider).ok());
+        EXPECT_EQ(*wider.roaring, roaring::Roaring::bitmapOf(2, 3, 8));
+        EXPECT_EQ(reader._indexed_rows.get(), indexed);
+
+        // Physical row 8 exceeds ntotal. Reuse the map for TopN on both file versions.
+        candidates = roaring::Roaring();
+        candidates.add(8);
+        params.nprobe = 1;
+        EXPECT_TRUE(reader.can_search_by_list(candidates.cardinality()));
+        IndexSearchResult topn;
+        ASSERT_TRUE(reader.ann_topn_search(query, 1, params, topn).ok());
+        EXPECT_EQ(*topn.roaring, candidates);
+        EXPECT_EQ(reader._ivf_map.get(), map);
+
+        // TopN first, with only row 8 selected. Both file versions must cache the
+        // entire sparse domain before the first range complement.
+        FaissVectorIndex fresh;
+        fresh.set_type(AnnIndexType::IVF);
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&fresh, dir).ok());
+        ASSERT_TRUE(fresh.can_search_by_list(1));
+        IndexSearchResult first;
+        ASSERT_TRUE(fresh.ann_topn_search(query, 1, params, first).ok());
+        EXPECT_EQ(*first.roaring, candidates);
+        ASSERT_NE(fresh._ivf_map, nullptr);
+        ASSERT_NE(fresh._indexed_rows, nullptr);
+        EXPECT_EQ(*fresh._indexed_rows, roaring::Roaring::bitmapOf(3, 1, 3, 8));
+        const auto* first_map = fresh._ivf_map.get();
+        const auto* first_rows = fresh._indexed_rows.get();
+        candidates.addRange(0, 10);
+        IndexSearchResult after_topn;
+        ASSERT_TRUE(fresh.range_search(query, 1.5f, params, after_topn).ok());
+        EXPECT_EQ(*after_topn.roaring, *wider.roaring);
+        EXPECT_EQ(fresh._ivf_map.get(), first_map);
+        EXPECT_EQ(fresh._indexed_rows.get(), first_rows);
+        EXPECT_EQ(dir->fileExists(ivf_map_file_name), !legacy);
+    }
+}
+
+TEST_F(VectorSearchTest, IvfMapWidthsAndVersion) {
+    for (uint32_t lists : {255U, 256U, 65535U, 65536U}) {
+        faiss::IndexFlatL2 quantizer(1);
+        faiss::IndexIVFFlat ivf(&quantizer, 1, lists);
+        const float value = 1;
+        ivf.invlists->add_entry(lists - 1, 1, reinterpret_cast<const uint8_t*>(&value));
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        LuceneAnnSink sink(dir);
+        ASSERT_TRUE(IvfRowIdMap::write(&sink, ivf, 3).ok());
+        LuceneAnnSource source(dir);
+        auto input = source.open_input(ivf_map_file_name);
+        ASSERT_TRUE(input.has_value());
+        const size_t width = lists <= 255 ? 1 : (lists <= 65535 ? 2 : 4);
+        std::vector<uint8_t> bytes((*input)->length());
+        ASSERT_TRUE((*input)->read_at(0, bytes.data(), bytes.size(), nullptr).ok());
+        ASSERT_GE(bytes.size(), sizeof(uint32_t));
+        const size_t header_size = decode_fixed32_le(bytes.data());
+        const size_t payload_offset = sizeof(uint32_t) + header_size;
+        ASSERT_EQ(bytes.size(), payload_offset + 3 * width);
+        snii::IvfRowIdMapHeaderPB header;
+        ASSERT_TRUE(
+                header.ParseFromArray(bytes.data() + sizeof(uint32_t), cast_set<int>(header_size)));
+        EXPECT_EQ(header.version(), 1);
+        EXPECT_EQ(header.bytes_per_entry(), width);
+        // Empty lists ensure membership comes from the persisted map for every width.
+        FaissVectorIndex reader;
+        reader._index = std::make_unique<faiss::IndexIVFFlat>(&quantizer, 1, lists);
+        reader._ivf_map_input = std::move(*input);
+        ASSERT_TRUE(reader._init_row_metadata(3, nullptr).ok());
+        ASSERT_NE(reader._indexed_rows, nullptr);
+        EXPECT_EQ(*reader._indexed_rows, roaring::Roaring::bitmapOf(1, 1));
+        ASSERT_NE(reader._ivf_map, nullptr);
+        EXPECT_EQ(reader._ivf_map->entry(0), 0);
+        EXPECT_EQ(reader._ivf_map->entry(1), lists);
+        EXPECT_EQ(reader._ivf_map->entry(2), 0);
+
+        auto read_modified = [&](const std::vector<uint8_t>& data) -> Status {
+            auto copy = std::make_shared<lucene::store::RAMDirectory>();
+            LuceneAnnSink dest(copy);
+            auto out = DORIS_TRY(dest.create_output(ivf_map_file_name));
+            RETURN_IF_ERROR(out->append(data.data(), data.size()));
+            RETURN_IF_ERROR(out->close());
+            LuceneAnnSource src(copy);
+            auto bad_input = DORIS_TRY(src.open_input(ivf_map_file_name));
+            IvfRowIdMap bad;
+            return bad.load(*bad_input, 3, lists, nullptr);
+        };
+        auto with_header = [&](const snii::IvfRowIdMapHeaderPB& modified) {
+            const auto serialized = modified.SerializeAsString();
+            std::vector<uint8_t> file(sizeof(uint32_t));
+            encode_fixed32_le(file.data(), cast_set<uint32_t>(serialized.size()));
+            file.insert(file.end(), serialized.begin(), serialized.end());
+            file.insert(file.end(), bytes.begin() + payload_offset, bytes.end());
+            return file;
+        };
+        header.mutable_unknown_fields()->AddVarint(100, 42);
+        EXPECT_TRUE(read_modified(with_header(header)).ok());
+        header.set_version(2);
+        EXPECT_TRUE(read_modified(with_header(header)).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+        auto bad_header = bytes;
+        bad_header[sizeof(uint32_t)] = 0; // A protobuf field tag cannot be zero.
+        EXPECT_TRUE(read_modified(bad_header).is<ErrorCode::CORRUPTION>());
+        encode_fixed32_le(bad_header.data(), UINT32_MAX);
+        EXPECT_TRUE(read_modified(bad_header).is<ErrorCode::CORRUPTION>());
+        bytes.back() ^= 1;
+        EXPECT_TRUE(read_modified(bytes).is<ErrorCode::CORRUPTION>());
+        bytes.pop_back();
+        EXPECT_TRUE(read_modified(bytes).is<ErrorCode::CORRUPTION>());
+    }
+}
+
 TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
     struct FailOnceIdsReader : faiss::RandomAccessReader {
         mutable int reads = 0;
@@ -238,13 +601,20 @@ TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
     auto* reader_ptr = reader.get();
     pread->set_reader(std::move(reader));
     ivf->replace_invlists(pread.release(), true);
-    auto status = index._init_indexed_rows();
+    auto status = index._init_row_metadata(4, nullptr);
     EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>());
+    EXPECT_EQ(index._ivf_map, nullptr);
     EXPECT_EQ(index._indexed_rows, nullptr);
-    ASSERT_TRUE(index._init_indexed_rows().ok());
+    ASSERT_TRUE(index._init_row_metadata(4, nullptr).ok());
+    ASSERT_NE(index._ivf_map, nullptr);
+    EXPECT_EQ(index._ivf_map->entry(0), 1);
+    EXPECT_EQ(index._ivf_map->entry(1), 0);
+    EXPECT_EQ(index._ivf_map->entry(3), 2);
+    EXPECT_FALSE(index.can_search_by_list(1));
+    ASSERT_NE(index._indexed_rows, nullptr);
     EXPECT_EQ(*index._indexed_rows, roaring::Roaring::bitmapOf(2, 0, 3));
     EXPECT_EQ(reader_ptr->reads, 4);
-    ASSERT_TRUE(index._init_indexed_rows().ok());
+    ASSERT_TRUE(index._init_row_metadata(4, nullptr).ok());
     EXPECT_EQ(reader_ptr->reads, 4);
 }
 
@@ -356,182 +726,195 @@ TEST_F(VectorSearchTest, AllEmptySparseIndexNeedsNoTraining) {
     }
 }
 
-// Test saving and loading an index
-TEST_F(VectorSearchTest, TestSaveAndLoad) {
-    std::vector<FaissBuildParameter::Quantizer> quantizers = {
-            FaissBuildParameter::Quantizer::FLAT, FaissBuildParameter::Quantizer::SQ4,
-            FaissBuildParameter::Quantizer::SQ8, FaissBuildParameter::Quantizer::PQ};
+class AnnIndexRoundTripTest
+        : public testing::TestWithParam<std::tuple<const char*, const char*, const char*>> {
+public:
+    static std::string name(const testing::TestParamInfo<ParamType>& info) {
+        const auto [type, metric, quantizer] = info.param;
+        return fmt::format("{}_{}_{}", type, metric, quantizer);
+    }
 
-    for (auto quantizer : quantizers) {
-        // Step 1: Create first index instance
-        auto index1 = std::make_unique<FaissVectorIndex>();
-
-        // Step 2: Set build parameters
-        FaissBuildParameter params;
-        params.dim = 128;       // Vector dimension
-        params.max_degree = 16; // HNSW max connections
-        params.pq_m = 4;
-        params.pq_nbits = 8;
-        params.index_type = FaissBuildParameter::IndexType::HNSW;
-        params.quantizer = quantizer;
-        index1->build(params);
-
-        // Step 3: Add vectors to the index
-        const int num_vectors = 100;
-        std::vector<float> vectors;
-        for (int i = 0; i < num_vectors; i++) {
-            auto tmp = vector_search_utils::generate_random_vector(params.dim);
-            vectors.insert(vectors.end(), tmp.begin(), tmp.end());
+    static void check_rows(const IndexSearchResult& result, size_t count,
+                           const roaring::Roaring& candidates, const std::vector<float>& scores) {
+        ASSERT_NE(result.row_ids, nullptr);
+        ASSERT_NE(result.distances, nullptr);
+        ASSERT_NE(result.roaring, nullptr);
+        ASSERT_EQ(result.row_ids->size(), count);
+        roaring::Roaring seen;
+        for (size_t i = 0; i < count; ++i) {
+            const auto id = (*result.row_ids)[i];
+            ASSERT_LT(id, scores.size());
+            EXPECT_TRUE(candidates.contains(cast_set<uint32_t>(id)));
+            EXPECT_TRUE(seen.addChecked(cast_set<uint32_t>(id)));
+            EXPECT_NEAR(result.distances[i], scores[id], 1e-4f);
         }
+        EXPECT_EQ(*result.roaring, seen);
+    }
+};
 
-        std::ignore = index1->train(num_vectors, vectors.data());
-        std::ignore = index1->add(num_vectors, vectors.data());
+TEST_P(AnnIndexRoundTripTest, TopNAndRangeWithAndWithoutFilter) {
+    const auto [type, metric, quantizer] = GetParam();
+    const int old_threads = omp_get_max_threads();
+    Defer restore_threads([&] { omp_set_num_threads(old_threads); });
+    test::set_config(config::omp_threads_limit, 1);
+    ScopedStoragePageCache cache;
 
-        // Step 4: Save the index
-        auto save_status = vector_search_utils::save_to_directory(index1.get(), _ram_dir);
-        ASSERT_TRUE(save_status.ok()) << "Failed to save index: " << save_status.to_string();
+    // An 8-bit PQ codebook needs at least 256 training points per subquantizer.
+    // Keep the indexed subset small enough for a fully connected HNSW graph.
+    constexpr int training_rows = 512;
+    constexpr int rows = 64;
+    constexpr int dim = 8;
+    constexpr int k = 10;
+    FaissBuildParameter build;
+    build.index_type = FaissBuildParameter::string_to_index_type(type);
+    build.metric_type = FaissBuildParameter::string_to_metric_type(metric);
+    build.quantizer = FaissBuildParameter::string_to_quantizer(quantizer);
+    build.dim = dim;
+    build.max_degree = rows;
+    build.ef_construction = rows;
+    build.ivf_nlist = 4;
+    build.pq_m = 2;
+    build.pq_nbits = 8;
+    const bool l2 = build.metric_type == FaissBuildParameter::MetricType::L2;
+    const bool hnsw = build.index_type == FaissBuildParameter::IndexType::HNSW;
 
-        // Step 5: Create a new index instance
-        auto index2 = std::make_unique<FaissVectorIndex>();
-
-        // Step 6: Load the index
-        auto load_status = vector_search_utils::load_from_directory(index2.get(), _ram_dir);
-        ASSERT_TRUE(load_status.ok()) << "Failed to load index: " << load_status.to_string();
-
-        // Step 7: Verify the loaded index works by searching
-        auto query_vec = vector_search_utils::generate_random_vector(params.dim);
-        const int top_k = 10;
-
-        // TopN search requires a candidate roaring and rows_of_segment now.
-        HNSWSearchParameters topn_params;
-        auto topn_roaring = std::make_unique<roaring::Roaring>();
-        for (int i = 0; i < num_vectors; ++i) topn_roaring->add(i);
-        topn_params.roaring = topn_roaring.get();
-        topn_params.rows_of_segment = num_vectors;
-
-        IndexSearchResult search_result1;
-        IndexSearchResult search_result2;
-
-        std::ignore = index1->ann_topn_search(query_vec.data(), top_k, topn_params, search_result1);
-
-        std::ignore = index2->ann_topn_search(query_vec.data(), top_k, topn_params, search_result2);
-
-        // Compare the results
-        EXPECT_EQ(search_result1.roaring->cardinality(), search_result2.roaring->cardinality())
-                << "Row ID cardinality mismatch";
-        for (size_t i = 0; i < search_result1.roaring->cardinality(); ++i) {
-            EXPECT_EQ(search_result1.distances[i], search_result2.distances[i])
-                    << "Distance mismatch at index " << i;
+    // Separate two groups along the first axis so the range boundary stays clear
+    // of quantization error. Vary the other coordinates to exercise ranking.
+    const float query[dim] = {8, 1, -1, 0, 1, 0, -1, 0};
+    const float radius = l2 ? 6.0f : 20.0f;
+    std::mt19937 rng(42);
+    std::vector<float> vectors(training_rows * dim);
+    for (int i = 0; i < training_rows; ++i) {
+        for (int j = 0; j < dim; ++j) {
+            vectors[i * dim + j] = static_cast<float>(rng() % 129) / 64.0f - 1.0f;
         }
+        vectors[i * dim] += i % 2 == 0 ? 8.0f : -8.0f;
+    }
+    FaissVectorIndex writer;
+    writer.build(build);
+    auto status = writer.train(training_rows, vectors.data());
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(writer._index->is_trained);
+    status = writer.add(rows, vectors.data());
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(writer._index->ntotal, rows);
 
-        HNSWSearchParameters hnsw_params;
-        auto roaring_bitmap = std::make_unique<roaring::Roaring>();
-        hnsw_params.roaring = roaring_bitmap.get();
-        for (size_t i = 0; i < num_vectors; ++i) {
-            hnsw_params.roaring->add(i);
+    // Compute one unfiltered score per physical row before save() replaces disk
+    // IVF lists with metadata. Apply the candidate mask independently below.
+    std::vector<float> scores(rows);
+    if (build.quantizer == FaissBuildParameter::Quantizer::FLAT) {
+        for (int i = 0; i < rows; ++i) {
+            float score = 0;
+            for (int j = 0; j < dim; ++j) {
+                const float x = vectors[i * dim + j];
+                const float delta = x - query[j];
+                score += l2 ? delta * delta : x * query[j];
+            }
+            scores[i] = l2 ? std::sqrt(score) : score;
         }
-        IndexSearchResult range_search_result1;
-        std::ignore = index1->range_search(vectors.data(), 10, hnsw_params, range_search_result1);
-        IndexSearchResult range_search_result2;
-        std::ignore = index2->range_search(vectors.data(), 10, hnsw_params, range_search_result2);
-        EXPECT_EQ(range_search_result1.roaring->cardinality(),
-                  range_search_result2.roaring->cardinality())
-                << "Row ID cardinality mismatch";
-        for (size_t i = 0; i < range_search_result1.roaring->cardinality(); ++i) {
-            EXPECT_EQ(range_search_result1.distances[i], range_search_result2.distances[i])
-                    << "Distance mismatch at index " << i;
+    } else {
+        faiss::SearchParametersHNSW graph;
+        graph.efSearch = 2 * rows;
+        faiss::SearchParametersIVF lists;
+        lists.nprobe = build.ivf_nlist;
+        const faiss::SearchParameters* native =
+                hnsw ? static_cast<const faiss::SearchParameters*>(&graph) : &lists;
+        faiss::idx_t ids[rows];
+        float distances[rows];
+        writer._index->search(1, query, rows, distances, ids, native);
+        roaring::Roaring seen;
+        for (int i = 0; i < rows; ++i) {
+            ASSERT_GE(ids[i], 0);
+            ASSERT_LT(ids[i], rows);
+            ASSERT_TRUE(seen.addChecked(cast_set<uint32_t>(ids[i])));
+            scores[ids[i]] = l2 ? std::sqrt(distances[i]) : distances[i];
         }
+    }
+
+    auto dir = std::make_shared<lucene::store::RAMDirectory>();
+    status = vector_search_utils::save_to_directory(&writer, dir);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    FaissVectorIndex reader;
+    reader.set_type(string_to_ann_index_type(type));
+    reader.set_metric(string_to_metric(metric));
+    reader.set_ivfdata_cache_key_prefix(
+            fmt::format("round-trip-{}-{}-{}", type, metric, quantizer));
+    status = vector_search_utils::load_from_directory(&reader, dir);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(reader._index->ntotal, rows);
+    ASSERT_TRUE(reader._index->is_trained);
+
+    HNSWSearchParameters graph;
+    graph.ef_search = 2 * rows;
+    IVFSearchParameters lists;
+    lists.nprobe = build.ivf_nlist;
+    IndexSearchParameters& params = hnsw ? static_cast<IndexSearchParameters&>(graph) : lists;
+    params.rows_of_segment = rows;
+    std::vector<uint32_t> ranked;
+    for (uint32_t id = 0; id < rows; ++id) {
+        ASSERT_TRUE(std::isfinite(scores[id]));
+        ranked.push_back(id);
+    }
+    std::sort(ranked.begin(), ranked.end(), [&](uint32_t a, uint32_t b) {
+        return l2 ? scores[a] < scores[b] : scores[a] > scores[b];
+    });
+    for (bool filtered : {false, true}) {
+        SCOPED_TRACE(filtered);
+        roaring::Roaring candidates;
+        roaring::Roaring expected_range;
+        std::vector<float> expected_scores;
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            // Exclude the best match and every third row after it.
+            if (filtered && i % 3 == 0) {
+                continue;
+            }
+            const auto id = ranked[i];
+            candidates.add(id);
+            expected_scores.push_back(scores[id]);
+            if (l2 ? scores[id] < radius : scores[id] > radius) {
+                expected_range.add(id);
+            }
+        }
+        ASSERT_GT(expected_range.cardinality(), k);
+        ASSERT_LT(expected_range.cardinality(), candidates.cardinality());
+        params.roaring = &candidates;
+
+        // Tied codes may swap IDs. Check both the score at each rank and the
+        // score of the returned ID, without requiring a particular tie order.
+        IndexSearchResult topn;
+        status = reader.ann_topn_search(query, k, params, topn);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        ASSERT_NO_FATAL_FAILURE(check_rows(topn, k, candidates, scores));
+        for (int i = 0; i < k; ++i) {
+            EXPECT_NEAR(topn.distances[i], expected_scores[i], 1e-4f);
+        }
+        IndexSearchResult range;
+        params.is_le_or_lt = l2;
+        params.include_boundary = false;
+        status = reader.range_search(query, radius, params, range);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        ASSERT_NO_FATAL_FAILURE(
+                check_rows(range, expected_range.cardinality(), candidates, scores));
+        EXPECT_EQ(*range.roaring, expected_range);
+
+        // L2 >= radius and IP <= radius return only the complementary bitmap.
+        IndexSearchResult complement;
+        params.is_le_or_lt = !l2;
+        params.include_boundary = true;
+        status = reader.range_search(query, radius, params, complement);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        ASSERT_NE(complement.roaring, nullptr);
+        EXPECT_EQ(*complement.roaring, candidates - expected_range);
+        EXPECT_EQ(complement.row_ids, nullptr);
+        EXPECT_EQ(complement.distances, nullptr);
     }
 }
 
-TEST_F(VectorSearchTest, TestSaveAndLoadIVF) {
-    std::vector<FaissBuildParameter::Quantizer> quantizers = {
-            FaissBuildParameter::Quantizer::FLAT, FaissBuildParameter::Quantizer::SQ4,
-            FaissBuildParameter::Quantizer::SQ8, FaissBuildParameter::Quantizer::PQ};
-
-    for (auto quantizer : quantizers) {
-        // Step 1: Create first index instance
-        auto index1 = std::make_unique<FaissVectorIndex>();
-
-        // Step 2: Set build parameters
-        FaissBuildParameter params;
-        params.dim = 128; // Vector dimension
-        params.ivf_nlist = 4;
-        params.pq_m = 4;
-        params.pq_nbits = 8;
-        params.quantizer = quantizer;
-        params.index_type = FaissBuildParameter::IndexType::IVF;
-        index1->build(params);
-
-        // Step 3: Add vectors to the index
-        const int num_vectors = 100;
-        std::vector<float> vectors;
-        for (int i = 0; i < num_vectors; i++) {
-            auto tmp = vector_search_utils::generate_random_vector(params.dim);
-            vectors.insert(vectors.end(), tmp.begin(), tmp.end());
-        }
-
-        std::ignore = index1->train(num_vectors, vectors.data());
-        std::ignore = index1->add(num_vectors, vectors.data());
-
-        // Step 4: Save the index
-        auto save_status = vector_search_utils::save_to_directory(index1.get(), _ram_dir);
-        ASSERT_TRUE(save_status.ok()) << "Failed to save index: " << save_status.to_string();
-
-        // Step 5: Create a new index instance
-        auto index2 = std::make_unique<FaissVectorIndex>();
-        index2->set_type(segment_v2::AnnIndexType::IVF);
-
-        // Step 6: Load the index
-        auto load_status = vector_search_utils::load_from_directory(index2.get(), _ram_dir);
-        ASSERT_TRUE(load_status.ok()) << "Failed to load index: " << load_status.to_string();
-
-        // Step 7: Verify the loaded index works by searching
-        auto query_vec = vector_search_utils::generate_random_vector(params.dim);
-        const int top_k = 10;
-
-        // TopN search requires a candidate roaring and rows_of_segment now.
-        IVFSearchParameters topn_params;
-        auto topn_roaring = std::make_unique<roaring::Roaring>();
-        for (int i = 0; i < num_vectors; ++i) topn_roaring->add(i);
-        topn_params.roaring = topn_roaring.get();
-        topn_params.rows_of_segment = num_vectors;
-        topn_params.nprobe = 4;
-
-        IndexSearchResult search_result1;
-        IndexSearchResult search_result2;
-
-        std::ignore = index1->ann_topn_search(query_vec.data(), top_k, topn_params, search_result1);
-
-        std::ignore = index2->ann_topn_search(query_vec.data(), top_k, topn_params, search_result2);
-
-        // Compare the results
-        EXPECT_EQ(search_result1.roaring->cardinality(), search_result2.roaring->cardinality())
-                << "Row ID cardinality mismatch";
-        for (size_t i = 0; i < search_result1.roaring->cardinality(); ++i) {
-            EXPECT_EQ(search_result1.distances[i], search_result2.distances[i])
-                    << "Distance mismatch at index " << i;
-        }
-
-        IVFSearchParameters ivf_params;
-        auto roaring_bitmap = std::make_unique<roaring::Roaring>();
-        ivf_params.roaring = roaring_bitmap.get();
-        for (size_t i = 0; i < num_vectors; ++i) {
-            ivf_params.roaring->add(i);
-        }
-        IndexSearchResult range_search_result1;
-        std::ignore = index1->range_search(vectors.data(), 10, ivf_params, range_search_result1);
-        IndexSearchResult range_search_result2;
-        std::ignore = index2->range_search(vectors.data(), 10, ivf_params, range_search_result2);
-        EXPECT_EQ(range_search_result1.roaring->cardinality(),
-                  range_search_result2.roaring->cardinality())
-                << "Row ID cardinality mismatch";
-        for (size_t i = 0; i < range_search_result1.roaring->cardinality(); ++i) {
-            EXPECT_EQ(range_search_result1.distances[i], range_search_result2.distances[i])
-                    << "Distance mismatch at index " << i;
-        }
-    }
-}
+INSTANTIATE_TEST_SUITE_P(Faiss, AnnIndexRoundTripTest,
+                         testing::Combine(testing::Values("hnsw", "ivf", "ivf_on_disk"),
+                                          testing::Values("l2_distance", "inner_product"),
+                                          testing::Values("flat", "sq4", "sq8", "pq")),
+                         AnnIndexRoundTripTest::name);
 
 TEST_F(VectorSearchTest, UpdateRoaring) {
     // Create a roaring bitmap
