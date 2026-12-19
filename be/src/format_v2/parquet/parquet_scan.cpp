@@ -1266,9 +1266,15 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
                                      ConditionCacheContext::GRANULE_SIZE - 1) /
                                     ConditionCacheContext::GRANULE_SIZE;
         DORIS_CHECK(end_granule > _condition_cache_ctx->base_granule);
-        _condition_cache_ctx->num_granules =
-                std::min(_condition_cache_ctx->filter_result->size(),
-                         static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule));
+        // The initial allocation counts surviving rows. File-relative indexes also
+        // span pruned groups between them. Truncating this span would turn a later
+        // survivor into a false bit when another split extends the merged bitmap.
+        const auto span = static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule);
+        _condition_cache_ctx->num_granules = span;
+        _condition_cache_ctx->filter_result->resize(span, false);
+        if (span > ConditionCacheContext::MAX_ROW_GRANULES) {
+            _condition_cache_ctx->matching_rows.reset();
+        }
         return;
     }
 

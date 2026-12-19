@@ -74,6 +74,55 @@ TEST(ParquetSelectionCompactionTest, RowMaskPrunesEmptyGranulesWithoutFragmentin
     EXPECT_EQ(scheduler._pending_cache_filtered_rows, 0);
 }
 
+TEST(ParquetSelectionCompactionTest, SparseRowGroupsKeepLastSurvivorAcrossCacheHit) {
+    constexpr int64_t granule = ConditionCacheContext::GRANULE_SIZE;
+    constexpr int64_t rows = 1024 * granule;
+    auto make_plan = [] {
+        auto plan = std::make_shared<RowGroupScanPlan>();
+        for (int i : {0, 2}) {
+            auto& group = plan->row_groups.emplace_back();
+            group.first_file_row = i * rows;
+            group.row_group_rows = rows;
+            group.selected_ranges = {{.start = 0, .length = rows}};
+        }
+        return plan;
+    };
+
+    for (bool exact : {false, true}) {
+        auto ctx = std::make_shared<ConditionCacheContext>();
+        // Two retained groups and one guard bit. The middle group was pruned.
+        ctx->filter_result = std::make_shared<std::vector<bool>>(2049, false);
+        if (exact) {
+            ctx->matching_rows = std::make_shared<roaring::Roaring>();
+        }
+        ParquetScanScheduler writer;
+        writer.set_plan(make_plan());
+        writer.set_condition_cache_context(ctx);
+        SelectionVector selection(1);
+        writer.mark_condition_cache_granules(selection, 1, 0);
+        writer.mark_condition_cache_granules(selection, 1, 3 * rows - 1);
+
+        // A sibling extends the coarse bitmap. No valid position may become false.
+        ctx->filter_result->resize(3073, false);
+        ctx->filter_result->back() = true;
+        ctx->is_hit = true;
+        auto hit = make_plan();
+        ParquetScanScheduler reader;
+        reader.set_plan(hit);
+        reader.set_condition_cache_context(ctx);
+        ASSERT_EQ(hit->row_groups.size(), 2);
+        const auto& ranges = hit->row_groups.back().selected_ranges;
+        ASSERT_EQ(ranges.size(), 1);
+        EXPECT_EQ(ranges.front().start, rows - granule);
+        EXPECT_EQ(ranges.front().length, granule);
+        EXPECT_EQ(ctx->num_granules, 3072);
+        if (exact) {
+            ASSERT_NE(ctx->matching_rows, nullptr);
+            EXPECT_TRUE(ctx->matching_rows->contains(static_cast<uint32_t>(3 * rows - 1)));
+        }
+    }
+}
+
 TEST(ParquetSelectionCompactionTest, EmptyCachedBatchSkipsOnceWithoutRefiltering) {
     struct Cursor : ParquetColumnReader {
         int64_t skipped = 0;
