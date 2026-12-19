@@ -2278,6 +2278,13 @@ public class Config extends ConfigBase {
     @ConfField(description = "Maximum cache number of Hudi/Iceberg tables.")
     public static long max_external_table_cache_num = 1000;
 
+    @ConfField(mutable = true, masterOnly = false, description = {
+            "Whether to fix Hudi MOR JNI reads for file slices that contain only "
+                    + "delta logs and no base file.",
+            "是否修复 Hudi MOR 表仅包含 delta log 的切片使用 JNI 读取时，"
+                    + "传入空 base file 路径的问题。"})
+    public static boolean enable_hudi_jni_empty_base_file_fix = true;
+
     @ConfField(description = "Maximum cache number of database and table instances in external catalogs.")
     public static long max_meta_object_cache_num = 1000;
 
