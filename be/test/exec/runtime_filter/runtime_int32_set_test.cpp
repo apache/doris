@@ -66,6 +66,103 @@ TEST(RuntimeInt32SetTest, ExactSignedMembershipAndExistingMask) {
     EXPECT_TRUE(set.contain_null());
 }
 
+template <PrimitiveType Type>
+void check_typed_probes() {
+    using Key = typename PrimitiveTypeTraits<Type>::CppType;
+    using Column = typename PrimitiveTypeTraits<Type>::ColumnType;
+    RuntimeIntegerSet<Type> set(true);
+    HybridSet<Type> reference(true);
+    HybridSetBase& runtime = set;
+    auto values = Column::create();
+    NullMap nulls;
+    IColumn::Filter active;
+    for (int i = -128; i < 128; ++i) {
+        const Key value = i;
+        if (i % 2 == 0) {
+            set.insert(&value);
+            reference.insert(&value);
+        }
+        values->insert_value(value);
+        nulls.push_back(i % 3 == 0);
+        active.push_back(i % 5 == 0 ? 0 : 0xff);
+    }
+    set.insert(static_cast<const void*>(nullptr));
+    reference.insert(static_cast<const void*>(nullptr));
+    auto check = [&](bool nullable, const uint8_t* mask) {
+        const size_t rows = values->size();
+        ColumnUInt8::Container actual(rows, 9);
+        ColumnUInt8::Container expected(rows, 9);
+        if (nullable) {
+            runtime.find_batch_nullable(*values, rows, nulls, actual, mask);
+            reference.find_batch_nullable(*values, rows, nulls, expected, mask);
+        } else {
+            runtime.find_batch(*values, rows, actual, mask);
+            reference.find_batch(*values, rows, expected, mask);
+        }
+        for (size_t i = 0; i < rows; ++i) {
+            ASSERT_EQ(actual[i], expected[i]) << i;
+        }
+    };
+    check(true, active.data());
+    ASSERT_TRUE(set._bitmap.words);
+    check(false, active.data());
+    check(true, nullptr);
+    check(false, nullptr);
+    Key odd = -63;
+    set.insert(&odd);
+    reference.insert(&odd);
+    ASSERT_FALSE(set._bitmap_ready.load());
+    check(false, nullptr);
+    ASSERT_TRUE(set._bitmap.words);
+    Key extreme = std::numeric_limits<Key>::max();
+    set.insert(&extreme);
+    reference.insert(&extreme);
+    check(true, active.data());
+    ASSERT_FALSE(set._bitmap.words);
+    check(false, active.data());
+}
+
+TEST(RuntimeInt32SetTest, TypedMembershipPreservesNullAndInactiveRows) {
+    check_typed_probes<TYPE_INT>();
+    check_typed_probes<TYPE_BIGINT>();
+}
+
+TEST(RuntimeInt32SetTest, DigestMatchesSortedSetAcrossSeedsMergeNullAndReuse) {
+    RuntimeInt32Set set(true);
+    HybridSet<TYPE_INT> expected(true);
+    auto compare = [&] {
+        for (uint64_t seed : {11, 23, 11, 31, 23}) {
+            EXPECT_EQ(set.get_digest(seed), expected.get_digest(seed));
+        }
+    };
+    for (int round = 0; round < 2; ++round) {
+        for (int i = round; i < 130; ++i) {
+            set.insert(&i);
+            expected.insert(&i);
+        }
+        compare();
+        int extra = -100;
+        set.insert(&extra);
+        expected.insert(&extra);
+        compare();
+        RuntimeInt32Set only_null(true);
+        only_null.insert(static_cast<const void*>(nullptr));
+        const auto size_before = set.size();
+        const auto digest_before = set.get_digest(11);
+        HybridSetBase& base = set;
+        base.insert(&only_null);
+        expected.insert(static_cast<const void*>(nullptr));
+        EXPECT_EQ(set.size(), size_before);
+        EXPECT_TRUE(set.contain_null());
+        if (round == 0) {
+            EXPECT_NE(set.get_digest(11), digest_before);
+        }
+        compare();
+        set.clear();
+        expected.clear();
+    }
+}
+
 TEST(RuntimeInt32SetTest, WideAndSmallSetsUseExactFallback) {
     RuntimeInt32Set set(false);
     const std::array<int32_t, 4> values {std::numeric_limits<int32_t>::min(), -1, 10000000, 17};

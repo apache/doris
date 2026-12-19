@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -34,8 +35,8 @@
 
 namespace doris {
 
-// Retain the ordinary hash set for serialization, merges, and other predicate paths. Only raw
-// signed integer probes can use the additional exact bitmap because their values need no type conversion.
+// Retain the ordinary hash set for serialization, merges, and other predicate paths. Raw and
+// typed integer probes share the additional exact bitmap because their values need no type conversion.
 template <PrimitiveType Type>
     requires(Type == TYPE_INT || Type == TYPE_BIGINT)
 class RuntimeIntegerSet final : public HybridSet<Type> {
@@ -49,57 +50,65 @@ public:
     using Base::insert;
 
     void insert(const void* data) override {
-        _invalidate_bitmap();
+        _invalidate_indexes();
         Base::insert(data);
     }
 
     void insert_range_from(const ColumnPtr& column, size_t start, size_t end) override {
-        _invalidate_bitmap();
+        _invalidate_indexes();
         Base::insert_range_from(column, start, end);
     }
 
     void clear() override {
-        _invalidate_bitmap();
+        _invalidate_indexes();
         _short_probe_rows.store(0, std::memory_order_relaxed);
         Base::clear();
+    }
+
+    uint64_t get_digest(uint64_t seed) override {
+        if (this->size() < 64) {
+            return Base::get_digest(seed);
+        }
+        // Scanner and localized predicates use different seeds on the same
+        // immutable RF. Reuse the original sorted digest, including the NULL bit.
+        std::lock_guard guard(_bitmap_mutex);
+        for (size_t i = 0; i < _digest_count; ++i) {
+            const auto& entry = _digests[i];
+            if (entry.seed == seed && entry.has_null == this->_contain_null) {
+                return entry.value;
+            }
+        }
+        const auto value = Base::get_digest(seed);
+        if (_digest_count < _digests.size()) {
+            _digests[_digest_count++] = {seed, value, this->_contain_null};
+        }
+        return value;
     }
 
     void find_batch_raw_fixed(
             const uint8_t* values, size_t rows, size_t value_width,
             uint8_t* matches) const override { // NOLINT(readability-non-const-parameter)
-        const size_t keys = this->size();
-        if (rows == 0 || value_width != sizeof(Key) || keys < 64) {
+        if (value_width != sizeof(Key) || !_bitmap_available(rows)) {
             Base::find_batch_raw_fixed(values, rows, value_width, matches);
             return;
         }
-        if (!_bitmap_ready.load(std::memory_order_acquire)) {
-            // Selective readers probe several small spans. Count their rows together so that
-            // fragmentation cannot leave a frequently used set on the hash path for the whole scan.
-            // One full 4096-row batch also qualifies when the build set is larger than a batch.
-            // The relaxed counter only selects a build attempt. _bitmap_ready publishes the data.
-            const size_t build_after_rows = std::min<size_t>(keys, 4096);
-            if (rows < build_after_rows &&
-                _short_probe_rows.fetch_add(rows, std::memory_order_relaxed) + rows <
-                        build_after_rows) {
-                Base::find_batch_raw_fixed(values, rows, value_width, matches);
-                return;
-            }
-            _prepare_bitmap(rows);
-        }
-        if (!_bitmap.words) {
-            Base::find_batch_raw_fixed(values, rows, value_width, matches);
-            return;
-        }
-        const auto* words = _bitmap.words.get();
-        const auto base = _bitmap.base;
-        const auto span = _bitmap.span;
         for (size_t row = 0; row < rows; ++row) {
             UnsignedKey key;
             std::memcpy(&key, values + row * sizeof(key), sizeof(key));
-            const UnsignedKey offset = key - base;
-            const bool found = offset < span && ((words[offset >> 6] >> (offset & 63)) & 1U);
+            const bool found = _bitmap.contains(key);
             matches[row] &= found ? 1 : 0;
         }
+    }
+
+    void find_batch(const IColumn& column, size_t rows, ColumnUInt8::Container& results,
+                    const uint8_t* __restrict filter = nullptr) override {
+        _probe_column<false>(column, rows, nullptr, results, filter);
+    }
+
+    void find_batch_nullable(const IColumn& column, size_t rows, const NullMap& null_map,
+                             ColumnUInt8::Container& results,
+                             const uint8_t* __restrict filter = nullptr) override {
+        _probe_column<true>(column, rows, &null_map, results, filter);
     }
 
 private:
@@ -116,12 +125,63 @@ private:
     };
 
     struct Bitmap {
+        bool contains(UnsignedKey key) const {
+            const UnsignedKey offset = key - base;
+            return offset < span && ((words[offset >> 6] >> (offset & 63)) & 1U);
+        }
+
         UnsignedKey base = 0;
         uint32_t span = 0;
         std::unique_ptr<uint64_t[], BitmapDeleter> words {nullptr, BitmapDeleter {}};
     };
 
-    void _invalidate_bitmap() {
+    bool _bitmap_available(size_t rows) const {
+        const size_t keys = this->size();
+        if (rows == 0 || keys < 64) {
+            return false;
+        }
+        if (!_bitmap_ready.load(std::memory_order_acquire)) {
+            // Selective readers probe several small spans. Count their rows together so that
+            // fragmentation cannot leave a frequently used set on the hash path for the whole scan.
+            // One full 4096-row batch also qualifies when the build set is larger than a batch.
+            // The relaxed counter only selects a build attempt. _bitmap_ready publishes the data.
+            const size_t build_after_rows = std::min<size_t>(keys, 4096);
+            if (rows < build_after_rows &&
+                _short_probe_rows.fetch_add(rows, std::memory_order_relaxed) + rows <
+                        build_after_rows) {
+                return false;
+            }
+            _prepare_bitmap(rows);
+        }
+        return _bitmap.words != nullptr;
+    }
+
+    // Typed IN writes a new result, unlike the raw probe that intersects an existing mask.
+    // Preserve inactive rows and let the RF wrapper apply null-aware semantics afterwards.
+    template <bool nullable>
+    void _probe_column(const IColumn& column, size_t rows, const NullMap* null_map,
+                       ColumnUInt8::Container& results, const uint8_t* __restrict filter) {
+        if (!_bitmap_available(rows)) {
+            Base::template _find_batch<nullable, false>(column, rows, null_map, results, filter);
+            return;
+        }
+        const auto* data = assert_cast<const typename Base::ColumnType&>(column).get_data().data();
+        auto* output = results.data();
+        for (size_t row = 0; row < rows; ++row) {
+            if (filter != nullptr && !filter[row]) {
+                continue;
+            }
+            const bool found = _bitmap.contains(static_cast<UnsignedKey>(data[row]));
+            if constexpr (nullable) {
+                output[row] = static_cast<uint8_t>(found) & !(*null_map)[row];
+            } else {
+                output[row] = found;
+            }
+        }
+    }
+
+    void _invalidate_indexes() {
+        _digest_count = 0;
         // As with the hash set, inserts and clear require exclusive access. Published runtime
         // filters can be probed by multiple scanners, so lazy bitmap construction is synchronized.
         if (_bitmap_ready.load(std::memory_order_relaxed)) {
@@ -214,6 +274,13 @@ private:
         return result;
     }
 
+    struct Digest {
+        uint64_t seed;
+        uint64_t value;
+        bool has_null;
+    };
+    std::array<Digest, 2> _digests {};
+    size_t _digest_count = 0;
     mutable std::mutex _bitmap_mutex;
     mutable std::atomic<size_t> _short_probe_rows {0};
     mutable std::atomic<bool> _bitmap_ready {false};
