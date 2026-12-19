@@ -53,8 +53,7 @@ struct VariantStatistics {
         stats->set_has_nested_group(has_nested_group);
     }
 
-    // Additive merge: only update sparse_column_non_null_size from pb
-    // without touching other maps (subcolumns, doc_value, has_nested_group).
+    // Merge one sparse shard without touching the document or subcolumn statistics.
     void merge_sparse_from_pb(const VariantStatisticsPB& stats) {
         has_sparse_shard = true;
         max_sparse_shard_statistics_size = std::max<size_t>(
