@@ -21,7 +21,19 @@
     {{ label }} = {{ engine }}
 {%- endmacro %}
 
-{% macro doris__partition_by() -%}
+{% macro doris__partition_by(temporary=false) -%}
+  {% set auto = config.get('auto_partition') %}
+  {% if auto is not none %}
+    {% for option in ['partition_by', 'partition_type', 'partition_by_init'] %}
+      {% if config.get(option) is not none %}
+        {% do exceptions.raise_compiler_error('auto_partition conflicts with ' ~ option) %}
+      {% endif %}
+    {% endfor %}
+    {% set clause = doris__auto_partition(auto) %}
+    {# Incremental staging tables only carry the incoming batch. Their
+       inferred columns may be nullable even for a non-nullable target. #}
+    {{ return('' if temporary else clause) }}
+  {% endif %}
   {% set cols = config.get('partition_by', validator=validation.any[list, basestring]) %}
   {% set partition_type = config.get('partition_type', 'RANGE') %}
   {% if cols is not none %}
@@ -40,6 +52,35 @@
           {% endfor %}
         {% endif %}
     )
+  {% endif %}
+{%- endmacro %}
+
+{% macro doris__auto_partition(auto) -%}
+  {% if auto is not mapping %}
+    {% do exceptions.raise_compiler_error('auto_partition must be a mapping') %}
+  {% endif %}
+  {% if auto.get('type') == 'range' %}
+    {% if auto | sort != ['column', 'granularity', 'type'] or
+          auto.column is not string or not auto.column | trim or
+          auto.granularity not in ['year', 'quarter', 'month', 'week', 'day', 'hour', 'minute', 'second'] %}
+      {% do exceptions.raise_compiler_error('auto_partition range requires a column and a valid date_trunc granularity') %}
+    {% endif %}
+    AUTO PARTITION BY RANGE (date_trunc(`{{ auto.column | replace('`', '``') }}`, '{{ auto.granularity }}')) ()
+  {% elif auto.get('type') == 'list' %}
+    {% set cols = auto.get('columns') %}
+    {% if auto | sort != ['columns', 'type'] or cols is not sequence or cols is string or cols is mapping or not cols %}
+      {% do exceptions.raise_compiler_error('auto_partition list requires a non-empty list of columns') %}
+    {% endif %}
+    AUTO PARTITION BY LIST (
+      {%- for col in cols %}
+        {%- if col is not string or not col | trim %}
+          {% do exceptions.raise_compiler_error('auto_partition column names must be non-empty strings') %}
+        {% endif -%}
+        `{{ col | replace('`', '``') }}`{{ ', ' if not loop.last }}
+      {%- endfor -%}
+    ) ()
+  {% else %}
+    {% do exceptions.raise_compiler_error('auto_partition type must be range or list') %}
   {% endif %}
 {%- endmacro %}
 
