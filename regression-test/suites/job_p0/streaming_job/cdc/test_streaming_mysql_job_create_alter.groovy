@@ -136,7 +136,7 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties.replication_num" = "1"
                 )
             """
-            exception "Failed to parse db type from jdbcUrl"
+            exception "Connector/J cannot handle a connection string"
         }
 
         // error jdbc url format
@@ -157,7 +157,7 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties.replication_num" = "1"
                 )
             """
-            exception "Access denied for user"
+            exception "SQL state 28000"
         }
 
         // no exist db or tables
@@ -178,10 +178,10 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties.replication_num" = "1"
                 )
             """
-            exception "Access denied for user"
+            exception "SQL state 28000"
         }
 
-        // no exist db or empty db
+        // Non-existent database is rejected when opening the source connection.
         test {
             sql """CREATE JOB ${jobName}
                 ON STREAMING
@@ -199,7 +199,7 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties.replication_num" = "1"
                 )
             """
-            exception "No source tables found in database"
+            exception "SQL state 42000"
         }
 
         // no match table
@@ -220,7 +220,7 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties.replication_num" = "1"
                 )
             """
-            exception "Can not found match table in database"
+            exception "Source table does not exist or is inaccessible: noexisttable"
         }
 
         connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {

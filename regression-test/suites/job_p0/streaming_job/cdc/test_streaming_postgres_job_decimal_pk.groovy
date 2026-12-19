@@ -71,7 +71,8 @@ suite("test_streaming_postgres_job_decimal_pk", "p0,external,pg,external_docker,
                     "snapshot_split_size" = "2"
                 )
                 TO DATABASE ${currentDb} (
-                  "table.create.properties.replication_num" = "1"
+                  "table.create.properties.replication_num" = "1",
+                  "load.max_filter_ratio" = "0"
                 )
             """
 
@@ -122,7 +123,26 @@ suite("test_streaming_postgres_job_decimal_pk", "p0,external,pg,external_docker,
 
         qt_select_after_incr """select amount, payload from ${currentDb}.${table1} order by amount asc"""
 
-        sql """DROP JOB IF EXISTS where jobname = '${jobName}'"""
+        // Special numerics become NULL and cannot be written to a NOT NULL target key.
+        try {
+            connect("${pgUser}", "${pgPassword}", "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}") {
+                sql "INSERT INTO ${pgDB}.${pgSchema}.${table1} VALUES ('NaN', 'special_numeric_key')"
+            }
+            Awaitility.await().atMost(300, SECONDS).pollInterval(2, SECONDS).until({
+                def job = (sql """SELECT FailedTaskCount,ErrorMsg FROM jobs("type"="insert")
+                        WHERE Name='${jobName}'""")[0]
+                def error = job[1].toString().toLowerCase()
+                job[0].toLong() > 0 && error.contains("stream load error")
+                        && error.contains("amount") && error.contains("null")
+            })
+            qt_special_numeric_key_failure """SELECT CAST(FailedTaskCount>0 AS INT),
+                    CAST(lower(ErrorMsg) LIKE '%stream load error%' AS INT),
+                    CAST(lower(ErrorMsg) LIKE '%amount%' AS INT),CAST(lower(ErrorMsg) LIKE '%null%' AS INT)
+                    FROM jobs("type"="insert") WHERE Name='${jobName}'"""
+            qt_after_special_numeric_key "SELECT amount,payload FROM ${currentDb}.${table1} ORDER BY amount"
+        } finally {
+            sql """DROP JOB IF EXISTS where jobname = '${jobName}'"""
+        }
 
         def jobCountRsp = sql """select count(1) from jobs("type"="insert") where Name ='${jobName}'"""
         assert jobCountRsp.get(0).get(0) == 0

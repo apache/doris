@@ -331,19 +331,28 @@ public class CreateJobInfo {
         LogicalPlan logicalPlan = parser.parseSingle(sql);
         if (logicalPlan instanceof InsertIntoTableCommand) {
             InsertIntoTableCommand insertIntoTableCommand = (InsertIntoTableCommand) logicalPlan;
+            ConnectContext ctx = ConnectContext.get();
+            String originalCloudCluster = ctx.getSessionVariable().getCloudCluster();
             try {
-                insertIntoTableCommand.initPlan(ConnectContext.get(), ConnectContext.get().getExecutor(), false);
+                String computeGroup = StreamingInsertJob.validateComputeGroupProperty(properties);
+                if (computeGroup != null) {
+                    // TVF schema inspection must use the job's compute group during initial planning.
+                    ctx.setCloudCluster(computeGroup);
+                }
+                insertIntoTableCommand.initPlan(ctx, ctx.getExecutor(), false);
                 return new StreamingInsertJob(labelNameOptional.get(),
                         JobStatus.PENDING,
                         currentDbName,
                         comment,
-                        ConnectContext.get().getCurrentUserIdentity(),
+                        ctx.getCurrentUserIdentity(),
                         jobExecutionConfiguration,
                         System.currentTimeMillis(),
                         sql,
                         properties);
             } catch (Exception e) {
                 throw new AnalysisException(e.getMessage());
+            } finally {
+                ctx.setCloudCluster(originalCloudCluster);
             }
         } else {
             throw new AnalysisException("Streaming jobs only support INSERT statements");

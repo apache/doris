@@ -16,7 +16,14 @@
 // under the License.
 
 
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpHandler
+import com.sun.net.httpserver.HttpServer
 import org.awaitility.Awaitility
+
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.URI
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
@@ -31,15 +38,14 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
 
     sql """DROP JOB IF EXISTS where jobname = '${jobName}'"""
     sql """drop table if exists ${currentDb}.${table1} force"""
+    sql "DROP JOB IF EXISTS WHERE jobname='postgres_ssl_tvf_job'"
+    sql "DROP TABLE IF EXISTS postgres_ssl_tvf_rows FORCE"
 
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String pg_port = context.config.otherConfigs.get("pg_14_port");
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-        String s3_endpoint = getS3Endpoint()
-        String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/postgresql-42.5.0.jar"
 
         // create test
         connect("${pgUser}", "${pgPassword}", "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}") {
@@ -62,23 +68,52 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
-        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
-        sql """CREATE FILE "ca.pem"
-            IN ${currentDb}
-            PROPERTIES
-            (
-                "url" = "http://${qaBuildBucket}.${qaBuildEndpoint}/jianxu/root.crt",
-                "catalog" = "streaming_job"
-            )
-        """
+        byte[] caBytes = new File(context.dataPath, "root.crt").bytes
+        String certificateHost = context.config.otherConfigs.get("httpTvfHost")?.trim()
+        if (!certificateHost) {
+            certificateHost = InetAddress.getLocalHost().getHostAddress()
+        }
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
+        server.createContext("/root.crt", { HttpExchange exchange ->
+            try {
+                if (exchange.requestURI.path != "/root.crt") {
+                    exchange.sendResponseHeaders(404, -1)
+                    return
+                }
+                if (exchange.requestMethod != "HEAD" && exchange.requestMethod != "GET") {
+                    exchange.sendResponseHeaders(405, -1)
+                    return
+                }
+                exchange.responseHeaders.set("Content-Length", Integer.toString(caBytes.length))
+                boolean head = exchange.requestMethod == "HEAD"
+                exchange.sendResponseHeaders(200, head ? -1 : caBytes.length)
+                if (!head) {
+                    exchange.responseBody.withCloseable { output -> output.write(caBytes) }
+                }
+            } finally {
+                exchange.close()
+            }
+        } as HttpHandler)
+        String certificateUrl = new URI("http", null, certificateHost, server.address.port,
+                "/root.crt", null, null).toString()
+        server.start()
+        try {
+            sql """CREATE FILE "ca.pem"
+                IN ${currentDb}
+                PROPERTIES
+                (
+                    "url" = "${certificateUrl}",
+                    "catalog" = "streaming_job"
+                )
+            """
+        } finally {
+            server.stop(0)
+        }
 
         sql """CREATE JOB ${jobName}
                 ON STREAMING
                 FROM POSTGRES (
                     "jdbc_url" = "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}",
-                    "driver_url" = "${driver_url}",
-                    "driver_class" = "org.postgresql.Driver",
                     "user" = "${pgUser}",
                     "password" = "${pgPassword}",
                     "database" = "${pgDB}",
@@ -129,7 +164,11 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             sql """DELETE FROM ${pgDB}.${pgSchema}.${table1} WHERE name = 'A1';"""
         }
 
-        sleep(60000); // wait for cdc incremental data
+        Awaitility.await().atMost(180, SECONDS).pollInterval(2, SECONDS).until({
+            def rows = sql """SELECT name,age FROM ${table1} ORDER BY name"""
+            rows.size() == 2 && rows[0][0] == 'B1' && rows[0][1] == 10
+                    && rows[1][0] == 'Doris' && rows[1][1] == 18
+        })
 
         // check incremental data
         qt_select_binlog_table1 """ SELECT * FROM ${table1} order by name asc """
@@ -142,6 +181,59 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
         assert loadStat.scannedRows == 5
         assert loadStat.loadBytes == 246
         assert jobInfo.get(0).get(1) == "RUNNING"
+
+        sql """CREATE TABLE postgres_ssl_tvf_rows (name VARCHAR(600), age INT)
+                DUPLICATE KEY(name) DISTRIBUTED BY HASH(name) BUCKETS 1
+                PROPERTIES ("replication_num"="1")"""
+        try {
+            sql """CREATE JOB postgres_ssl_tvf_job PROPERTIES ("max_interval"="5") ON STREAMING DO
+                    INSERT INTO postgres_ssl_tvf_rows SELECT name,age FROM cdc_stream("type"="postgres", "jdbc_url"="jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}",
+                        "user"="${pgUser}", "password"="${pgPassword}", "database"="${pgDB}",
+                        "schema"="${pgSchema}", "table"="${table1}", "offset"="initial",
+                        "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:ca.pem")"""
+            Awaitility.await().atMost(300, SECONDS).pollInterval(2, SECONDS).until({
+                (sql "SELECT COUNT(*) FROM postgres_ssl_tvf_rows")[0][0] == 2
+            })
+            qt_ssl_job_snapshot "SELECT name,age FROM postgres_ssl_tvf_rows ORDER BY name"
+            sql "PAUSE JOB WHERE jobname='postgres_ssl_tvf_job'"
+            Awaitility.await().atMost(60, SECONDS).pollInterval(1, SECONDS).until({
+                (sql """SELECT Status FROM jobs("type"="insert") WHERE Name='postgres_ssl_tvf_job'""")[0][0] == 'PAUSED'
+            })
+            connect("${pgUser}", "${pgPassword}", "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}") {
+                sql "INSERT INTO ${pgSchema}.${table1}(name,age) VALUES ('SSLResume',27)"
+            }
+            sql "RESUME JOB WHERE jobname='postgres_ssl_tvf_job'"
+            Awaitility.await().atMost(180, SECONDS).pollInterval(2, SECONDS).until({
+                (sql "SELECT COUNT(*) FROM postgres_ssl_tvf_rows WHERE name='SSLResume' AND age=27")[0][0] == 1
+            })
+            qt_ssl_job_resumed "SELECT name,age FROM postgres_ssl_tvf_rows ORDER BY name"
+        } finally {
+            sql "DROP JOB IF EXISTS WHERE jobname='postgres_ssl_tvf_job'"
+        }
+
+        String standaloneResource = "ssl_tvf_" + UUID.randomUUID().toString().replace("-", "")
+        def standaloneOffset
+        try {
+            connect("${pgUser}", "${pgPassword}", "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}") {
+                sql "CREATE PUBLICATION ${standaloneResource} FOR TABLE ${pgSchema}.${table1}"
+                def position = sql """SELECT (lsn - '0/0'::pg_lsn)::text
+                        FROM pg_create_logical_replication_slot('${standaloneResource}','pgoutput')"""
+                standaloneOffset = """{"lsn":"${position[0][0]}"}"""
+                sql "INSERT INTO ${pgSchema}.${table1}(name,age) VALUES ('SSLStandalone',28)"
+            }
+            qt_ssl_standalone_tvf """SELECT name,age FROM cdc_stream("type"="postgres",
+                    "jdbc_url"="jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}",
+                    "user"="${pgUser}", "password"="${pgPassword}", "database"="${pgDB}",
+                    "schema"="${pgSchema}", "table"="${table1}", "offset"='${standaloneOffset}',
+                    "slot_name"="${standaloneResource}", "publication_name"="${standaloneResource}",
+                    "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:ca.pem") ORDER BY name"""
+        } finally {
+            connect("${pgUser}", "${pgPassword}", "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}") {
+                sql """SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+                        WHERE slot_name='${standaloneResource}'"""
+                sql "DROP PUBLICATION IF EXISTS ${standaloneResource}"
+            }
+        }
 
         sql """
             DROP JOB IF EXISTS where jobname =  '${jobName}'

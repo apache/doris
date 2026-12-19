@@ -54,7 +54,11 @@ suite("test_streaming_postgres_job_array_types", "p0,external,pg,external_docker
                 varchar_array_col       varchar(50)[],
                 text_array_col          text[],
                 timestamp_array_col     timestamp[],
-                timestamptz_array_col   timestamptz[]
+                timestamptz_array_col   timestamptz[],
+                numeric_array_col       numeric(20,6)[],
+                bpchar_array_col        char(4)[],
+                date_array_col          date[],
+                json_array_col          json[]
             );
             """
             // mock snapshot data
@@ -70,7 +74,11 @@ suite("test_streaming_postgres_job_array_types", "p0,external,pg,external_docker
                 ARRAY['foo'::varchar, 'bar'::varchar],
                 ARRAY['hello', 'world'],
                 ARRAY['2024-01-01 12:00:00'::timestamp, '2024-06-01 00:00:00'::timestamp],
-                ARRAY['2024-01-01 12:00:00+08'::timestamptz, '2024-06-01 00:00:00+00'::timestamptz]
+                ARRAY['2024-01-01 12:00:00+08'::timestamptz, '2024-06-01 00:00:00+00'::timestamptz],
+                ARRAY[12345678901234.123456, NULL],
+                ARRAY['abcd', NULL],
+                ARRAY[DATE '2024-02-29', NULL],
+                ARRAY['{"v":1}'::json, NULL]
             );
             """
         }
@@ -128,7 +136,11 @@ suite("test_streaming_postgres_job_array_types", "p0,external,pg,external_docker
                 ARRAY['baz'::varchar, 'qux'::varchar],
                 ARRAY['foo', 'bar'],
                 ARRAY['2025-01-01 06:00:00'::timestamp, '2025-06-01 18:00:00'::timestamp],
-                ARRAY['2025-01-01 06:00:00+08'::timestamptz, '2025-06-01 18:00:00+00'::timestamptz]
+                ARRAY['2025-01-01 06:00:00+08'::timestamptz, '2025-06-01 18:00:00+00'::timestamptz],
+                ARRAY[-0.000001, 2.500000],
+                ARRAY['efgh', 'ijkl'],
+                ARRAY[DATE '1970-01-01', DATE '2025-06-01'],
+                ARRAY['[1,2]'::json, 'null'::json]
             );
             """
         }
