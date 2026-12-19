@@ -338,7 +338,7 @@ contrib_modules=(
     "apache-orc https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
     "clucene https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
     "openblas https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
-    "faiss https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
+    "faiss https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss-1.16.1.tar.gz"
     "h3 https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
 )
 contrib_paths=()

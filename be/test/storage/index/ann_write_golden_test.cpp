@@ -15,20 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Frozen ANN index files. ANN is moving off the CLucene directory, and the files faiss writes must
-// stay what they are, in V2 and in SNII: every sub-file of an HNSW, IVF and IVF_ON_DISK index is
-// frozen in ann_write_golden.txt. faiss builds with OpenMP threads and an HNSW graph depends on
-// how they interleave, so the builds here run on one thread, and each index is written twice to
-// show the bytes repeat.
+// Freeze the ANN payload bytes written through V2 and SNII. Each index is written twice on one
+// thread to check repeatability. ReadsFaiss111Indexes checks the old payloads independently.
 
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -124,9 +124,49 @@ std::vector<float> vectors() {
     return values;
 }
 
+// HNSW's priority queues compare only distances. Distinct distances from every indexed vector
+// keep the graph independent of how libc++ and libstdc++ order tied candidates. Coordinates in
+// [-700, 699] keep the L2 sum below 2^24, so SIMD and scalar paths compare the same integers.
+std::vector<float> hnsw_vectors() {
+    std::vector<float> values;
+    values.reserve(kRows * kDim);
+    std::vector<std::unordered_set<int>> distances(kRows);
+    std::mt19937 random(17);
+    for (uint32_t row = 0; row < kRows; ++row) {
+        for (;;) {
+            std::array<float, kDim> point;
+            for (float& coordinate : point) {
+                coordinate = static_cast<float>(static_cast<int>(random() % 1400) - 700);
+            }
+            std::array<int, kRows> to_existing;
+            std::unordered_set<int> from_new_point {0};
+            for (uint32_t i = 0; i < row; ++i) {
+                int distance = 0;
+                for (uint32_t d = 0; d < kDim; ++d) {
+                    const float delta = point[d] - values[i * kDim + d];
+                    distance += static_cast<int>(delta * delta);
+                }
+                if (distances[i].contains(distance) || !from_new_point.insert(distance).second) {
+                    break;
+                }
+                to_existing[i] = distance;
+            }
+            if (from_new_point.size() == row + 1) {
+                for (uint32_t i = 0; i < row; ++i) {
+                    distances[i].insert(to_existing[i]);
+                }
+                distances[row] = std::move(from_new_point);
+                values.insert(values.end(), point.begin(), point.end());
+                break;
+            }
+        }
+    }
+    return values;
+}
+
 // Writes the vectors into an ANN index; returns the index path prefix.
 std::string write_ann_index(const std::string& name, InvertedIndexStorageFormatPB format,
-                            const TabletIndex& meta) {
+                            const TabletIndex& meta, const std::vector<float>& values) {
     const std::string prefix = std::string(kTestDir) + "/" + name;
     const auto fs = io::global_local_filesystem();
     io::FileWriterPtr file_writer;
@@ -138,7 +178,6 @@ std::string write_ann_index(const std::string& name, InvertedIndexStorageFormatP
                                       /*tablet_id=*/8800);
     AnnIndexColumnWriter writer(&index_file_writer, &meta);
     EXPECT_TRUE(writer.init().ok());
-    const std::vector<float> values = vectors();
     std::vector<uint64_t> offsets(kRows + 1);
     for (uint32_t row = 0; row <= kRows; ++row) {
         offsets[row] = static_cast<uint64_t>(row) * kDim;
@@ -217,41 +256,18 @@ std::map<std::string, SubFile> sub_files(const std::string& prefix,
     return files;
 }
 
-// The integer vectors make every distance exact, and many of them equal. faiss's HNSW keeps its
-// candidates in std::priority_queue ordered by distance alone (faiss/impl/HNSW.h), so equal ones
-// come out in the order of the standard library's heap: libc++ builds another graph than libstdc++,
-// which made the reference lines. A libc++ build checks its own lines, named after the library and
-// the architecture (only arm64 is frozen so far).
-constexpr std::string_view kHnswVariant =
-#ifdef _LIBCPP_VERSION
-#ifdef __aarch64__
-        "libc++-arm64";
-#else
-        "libc++-x86_64";
-#endif
-#else
-        "";
-#endif
-
 std::string golden_name(const Format& format, const AnnCase& ann_case) {
     std::string name = std::string(format.name) + "/" + ann_case.name;
-    if (std::string_view(ann_case.name) == "hnsw" && !kHnswVariant.empty()) {
-        name += "@";
-        name += kHnswVariant;
+    if (std::string_view(ann_case.name) == "hnsw") {
+        name += "@faiss-1.16.1";
     }
     return name;
 }
 
-// The lines this build must compute: every line except the HNSW ones of another variant.
+// Keep the frozen 1.11 HNSW lines alongside the 1.16.1 fixture.
 bool owned_by_this_build(const std::string& name) {
-    const auto at = name.find('@');
-    const std::string_view base = std::string_view(name).substr(0, at);
-    if (!base.ends_with("/hnsw")) {
-        return true;
-    }
-    const std::string_view variant =
-            at == std::string::npos ? std::string_view() : std::string_view(name).substr(at + 1);
-    return variant == kHnswVariant;
+    return !std::string_view(name).substr(0, name.find('@')).ends_with("/hnsw") ||
+           name.ends_with("@faiss-1.16.1");
 }
 
 } // namespace
@@ -277,16 +293,20 @@ DORIS_TEST_SUITE_CONFIG(AnnWriteGolden) {
 
 TEST_F(AnnWriteGolden, MatchesTheFrozenDigests) {
     test::GoldenFile file(kGoldenFile);
+    const auto graph_vectors = hnsw_vectors();
+    const auto ivf_vectors = vectors();
     for (const Format& format : kFormats) {
         for (const AnnCase& ann_case : ann_cases()) {
             const std::string name = golden_name(format, ann_case);
             const TabletIndex meta = ann_meta(ann_case);
+            const auto& input_vectors =
+                    std::string_view(ann_case.name) == "hnsw" ? graph_vectors : ivf_vectors;
             std::map<std::string, SubFile> first;
             for (int round = 0; round < 2; ++round) {
                 const std::string prefix =
                         write_ann_index(std::string(format.name) + "_" + ann_case.name + "_" +
                                                 std::to_string(round),
-                                        format.format, meta);
+                                        format.format, meta, input_vectors);
                 const std::map<std::string, SubFile> files = sub_files(prefix, format.format, meta);
                 ASSERT_FALSE(files.empty()) << name;
                 if (round == 0) {
