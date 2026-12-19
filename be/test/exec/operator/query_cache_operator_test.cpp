@@ -21,6 +21,7 @@
 #include <memory>
 #include <thread>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
@@ -31,9 +32,11 @@
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/value/quantile_state.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/cache_sink_operator.h"
 #include "exec/operator/cache_source_operator.h"
 #include "exec/operator/repeat_operator.h"
+#include "gen_cpp/data.pb.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/mem_tracker_limiter.h"
@@ -1362,6 +1365,113 @@ TEST_F(QueryCacheOperatorTest, test_quantile_write_back_process_oom_preserves_wa
     doris::QueryCacheHandle handle;
     EXPECT_FALSE(query_cache->lookup(cache_key, version, &handle));
     EXPECT_EQ(baseline, cache_tracker->consumption());
+}
+
+static void verify_hit_block_serializes_once(
+        CacheSourceOperatorX* source, RuntimeState* state,
+        const std::shared_ptr<MemTrackerLimiter>& reader,
+        const std::shared_ptr<MemTrackerLimiter>& cache_tracker, int64_t stored,
+        std::atomic<int>* compress_count) {
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+    Block hit_block;
+    bool eos = false;
+    ASSERT_TRUE(source->get_block(state, &hit_block, &eos).ok());
+    ASSERT_EQ(hit_block.rows(), 2);
+    EXPECT_EQ(0, compress_count->load());
+
+    size_t uncompressed_bytes = 0;
+    size_t compressed_bytes = 0;
+    int64_t compression_time = 0;
+    PBlock wire;
+    ASSERT_TRUE(hit_block
+                        .serialize(BeExecVersionManager::get_newest_version(), &wire,
+                                   &uncompressed_bytes, &compressed_bytes, &compression_time,
+                                   segment_v2::NO_COMPRESSION)
+                        .ok());
+    EXPECT_EQ(1, compress_count->load());
+    EXPECT_GT(reader->consumption(), 0);
+    EXPECT_EQ(stored, cache_tracker->consumption());
+
+    // A second serialization of the emitted hit block reuses the reader-local view.
+    PBlock wire2;
+    ASSERT_TRUE(hit_block
+                        .serialize(BeExecVersionManager::get_newest_version(), &wire2,
+                                   &uncompressed_bytes, &compressed_bytes, &compression_time,
+                                   segment_v2::NO_COMPRESSION)
+                        .ok());
+    EXPECT_EQ(1, compress_count->load());
+    EXPECT_EQ(stored, cache_tracker->consumption());
+}
+
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, test_quantile_hit_serialize_compresses_once) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+static Status insert_shared_pending_quantile_entry(QueryCache* cache,
+                                                   const std::vector<TScanRangeParams>& scan_ranges,
+                                                   const TQueryCacheParam& cache_param,
+                                                   const DataTypePtr& quantile_type, size_t rows) {
+    auto column = ColumnQuantileState::create();
+    QuantileState pending;
+    for (int i = 0; i < 4096; ++i) {
+        pending.add_value(i);
+    }
+    column->get_data().assign(rows, pending);
+    Block cached_block;
+    cached_block.insert({std::move(column), quantile_type, "q"});
+    const auto block_bytes = static_cast<int64_t>(cached_block.allocated_bytes());
+    CacheResult to_cache;
+    to_cache.emplace_back(Block::create_unique(std::move(cached_block)));
+    std::string cache_key;
+    int64_t version = 0;
+    RETURN_IF_ERROR(QueryCache::build_cache_key(scan_ranges, cache_param, &cache_key, &version));
+    return cache->insert(cache_key, version, to_cache, {0}, block_bytes);
+}
+
+TEST_F(QueryCacheOperatorTest, test_quantile_hit_serialize_compresses_once) {
+    auto quantile_type = std::make_shared<DataTypeQuantileState>();
+    auto* row_desc = new MockRowDescriptor {{quantile_type}, &pool};
+
+    TQueryCacheParam cache_param;
+    cache_param.node_id = 0;
+    cache_param.digest = "quantile_hit_serialize_once";
+    cache_param.output_slot_mapping[0] = 0;
+    cache_param.tablet_to_range.insert({42, "test"});
+    cache_param.force_refresh_query_cache = false;
+    cache_param.entry_max_bytes = 1024 * 1024;
+    cache_param.entry_max_rows = 1000;
+
+    ASSERT_TRUE(insert_shared_pending_quantile_entry(query_cache, scan_ranges, cache_param,
+                                                     quantile_type, 2)
+                        .ok());
+
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto stored = cache_tracker->consumption();
+
+    sink = std::make_unique<CacheSinkOperatorX>();
+    source = std::make_unique<CacheSourceOperatorX>();
+    child_op->set_mock_row_desc(std::unique_ptr<MockRowDescriptor>(row_desc));
+    EXPECT_TRUE(source->set_child(child_op));
+    source->_cache_param = cache_param;
+    source->_query_cache_runtime = std::make_shared<QueryCacheRuntime>(cache_param, query_cache);
+    source->_row_descriptor = *row_desc;
+    create_local_state();
+    ASSERT_NE(source_local_state->_hit_cache_results, nullptr);
+
+    std::atomic<int> compress_count {0};
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "QuantileState::read_processed:compress",
+            [&](auto&&) { compress_count.fetch_add(1, std::memory_order_relaxed); }, &guard);
+    sync->enable_processing();
+    Defer disable_sync {[&] { sync->disable_processing(); }};
+
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "hit-reader");
+    ASSERT_NO_FATAL_FAILURE(verify_hit_block_serializes_once(
+            source.get(), state.get(), reader, cache_tracker, stored, &compress_count));
+    EXPECT_EQ(0, reader->consumption());
+    EXPECT_EQ(stored, cache_tracker->consumption());
 }
 
 } // namespace doris

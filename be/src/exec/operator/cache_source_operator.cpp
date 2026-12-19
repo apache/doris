@@ -23,6 +23,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/value/quantile_state.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/thread_context.h"
@@ -237,6 +238,7 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
             ScopedMutableBlock scoped_mutable_block(block);
             auto& mutable_block = scoped_mutable_block.mutable_block();
             RETURN_IF_ERROR(mutable_block.merge(*cache_block_to_merge));
+            QuantileState::share_cache_views(mutable_block);
             scoped_mutable_block.restore();
         }
         if (local_state._is_incremental && local_state._need_insert_cache) {

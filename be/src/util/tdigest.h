@@ -519,6 +519,19 @@ public:
 
     void compress() { _process(); }
 
+    // Materialize a compressed digest from a read-only pending source without
+    // retaining the temporary sort buffer after compression.
+    void compress_from(const TDigest& source) {
+        DCHECK(source.have_unprocessed());
+        TDigest next(source._compression, source._max_unprocessed, source._max_processed);
+        next._unprocessed.reserve(source.total_size());
+        next._unprocessed.assign(source._unprocessed.begin(), source._unprocessed.end());
+        next._process(source);
+        // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
+        DorisVector<Centroid>().swap(next._unprocessed);
+        *this = std::move(next);
+    }
+
     // A reader can fail its memory check while building the cumulative index, after
     // _process() has cleared the pending samples. Keep the shared digest retryable.
     void compress_for_read() {
