@@ -28,6 +28,10 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
@@ -38,7 +42,10 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLimit;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -54,6 +61,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public class ChildrenPropertiesRegulatorTest {
 
@@ -71,6 +79,30 @@ public class ChildrenPropertiesRegulatorTest {
         Mockito.when(cascadesContext.getConnectContext()).thenReturn(connectContext);
         Mockito.when(cascadesContext.getStatementContext()).thenReturn(statementContext);
         Mockito.when(mockedJobContext.getCascadesContext()).thenReturn(cascadesContext);
+    }
+
+    @Test
+    public void testLocalStringCardinalityForExtrema() {
+        SlotReference value = new SlotReference("v", IntegerType.INSTANCE);
+        Min min = new Min(value);
+        Max max = new Max(value);
+        ColumnStatisticBuilder builder = new ColumnStatisticBuilder(10_000_000).setNdv(200_000);
+        Assertions.assertFalse(ChildrenPropertiesRegulator.preferShuffleForStringExtrema(
+                builder.build(), 10_000_000, 32, 0.3, Set.of(min)));
+        ColumnStatistic skewed = builder.setHotValues(Map.of(new StringLiteral("hot"), 0.75f)).build();
+        Assertions.assertFalse(ChildrenPropertiesRegulator.preferShuffleForStringExtrema(
+                skewed, 10_000_000, 32, 0.3, Set.of(min)));
+        ColumnStatistic stats = builder.setHotValues(Map.of()).build();
+        Assertions.assertTrue(ChildrenPropertiesRegulator.preferShuffleForStringExtrema(
+                stats, 10_000_000, 32, 0.3, Set.of(min, max)));
+        Assertions.assertFalse(ChildrenPropertiesRegulator.preferShuffleForStringExtrema(
+                stats, 10_000_000, 4, 0.3, Set.of(min)));
+        Assertions.assertFalse(ChildrenPropertiesRegulator.preferShuffleForStringExtrema(
+                stats, 10_000_000, 32, 0.3, Set.of(min, new Count())));
+        Assertions.assertFalse(ChildrenPropertiesRegulator.preferShuffleForStringExtrema(
+                stats, 10_000_000, 32, 0.3, Set.of(new Max(new SlotReference("s", StringType.INSTANCE)))));
+        Assertions.assertFalse(ChildrenPropertiesRegulator.preferShuffleForStringExtrema(
+                stats, 10_000_000, 32, 0.3, Set.of()));
     }
 
     @Test

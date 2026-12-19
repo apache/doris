@@ -584,6 +584,7 @@ public:
     Status seek_to_ordinal(ordinal_t ord) override;
 
     Status seek_to_page_start();
+    Status read_string_batch(size_t count, MutableColumnPtr& dst);
 
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override;
 

@@ -176,6 +176,8 @@ public:
         RuntimeState* runtime_state = nullptr;
 
         TPushAggOp::type push_down_agg_type_opt = TPushAggOp::NONE;
+        // A single-slot grouped count can consume a repeated string as ColumnConst.
+        bool allow_constant_string_blocks = false;
         VExprContextSPtrs common_expr_ctxs_push_down;
 
         // Used by compaction to initialize source segment row-id mappings.

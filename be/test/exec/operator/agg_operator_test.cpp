@@ -24,6 +24,7 @@
 
 #include "common/config.h"
 #include "common/exception.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -373,6 +374,40 @@ struct BucketedAggOperatorTest : public testing::Test {
     OperatorContext sink_ctxs[NUM_INSTANCES];
     OperatorContext source_ctx;
 };
+
+TEST_F(BucketedAggOperatorTest, count_uniform_string_with_signed_byte) {
+    using Method = MethodSerialized<AggregatedDataWithStringKey>;
+    auto* local =
+            static_cast<BucketedAggSinkLocalState*>(sink_ctxs[0].state.get_sink_local_state());
+    shared_state->use_simple_count = true;
+    for (auto* bucket : local->_bucket_agg_data) {
+        bucket->method_variant.emplace<Method>();
+    }
+
+    auto strings = ColumnString::create();
+    auto bytes = ColumnInt8::create();
+    for (int i = 0; i < 2048; ++i) {
+        strings->insert_data("x\0y", 3);
+        bytes->insert_value(static_cast<Int8>(i % 256 - 128));
+    }
+    ColumnRawPtrs columns {strings.get(), bytes.get()};
+    local->_emplace_into_hash_table(nullptr, columns, 2048);
+    EXPECT_EQ(local->_uniform_key_rows->value(), 2048);
+
+    // The ordinary path must find the same serialized keys, even after the
+    // temporary serialization arena has been reused.
+    strings->insert_data("other", 5);
+    bytes->insert_value(-128);
+    local->_emplace_into_hash_table(nullptr, columns, 2049);
+    EXPECT_EQ(local->_uniform_key_rows->value(), 2048);
+    std::map<UInt64, int> counts;
+    for (auto* bucket : local->_bucket_agg_data) {
+        auto& method = std::get<Method>(bucket->method_variant);
+        method.hash_table->for_each_mapped(
+                [&](auto& mapped) { ++counts[reinterpret_cast<UInt64&>(mapped)]; });
+    }
+    EXPECT_EQ(counts, (std::map<UInt64, int> {{1, 1}, {16, 256}}));
+}
 
 TEST_F(BucketedAggOperatorTest, merges_two_sinks) {
     ASSERT_TRUE(sink(0, {1, 2, 3}, true).ok());

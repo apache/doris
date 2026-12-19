@@ -19,6 +19,7 @@
 
 #include <gen_cpp/Metrics_types.h>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "cpp/sync_point.h"
+#include "exec/common/uniform_string_key.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
@@ -1031,7 +1033,6 @@ void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                              using HashMethodType = std::decay_t<decltype(agg_method)>;
                              using AggState = typename HashMethodType::State;
                              AggState state(key_columns);
-                             agg_method.init_serialized_keys(key_columns, num_rows);
 
                              auto creator = [this](const auto& ctor, auto& key, auto& origin) {
                                  HashMethodType::try_presis_key_and_origin(key, origin,
@@ -1056,6 +1057,21 @@ void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                                  }
                              };
 
+                             // The evaluators still see every row, but a uniform
+                             // string group needs only one hash table lookup.
+                             if constexpr (HashMethodType::is_string_hash_map()) {
+                                 StringRef key;
+                                 if (num_rows > 1 && uniform_string_key(key_columns[0], key)) {
+                                     const auto hash = agg_method.hash_table->hash(key);
+                                     auto* mapped = state.lazy_emplace_key(*agg_method.hash_table,
+                                                                           0, key, hash, creator,
+                                                                           creator_for_null_key);
+                                     std::fill_n(places, num_rows, *mapped);
+                                     COUNTER_UPDATE(_hash_table_input_counter, num_rows);
+                                     return;
+                                 }
+                             }
+                             agg_method.init_serialized_keys(key_columns, num_rows);
                              SCOPED_TIMER(_hash_table_emplace_timer);
                              lazy_emplace_batch(
                                      agg_method, state, num_rows, creator, creator_for_null_key,

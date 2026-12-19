@@ -23,6 +23,7 @@
 #include <stddef.h>
 
 #include <boost/iterator/iterator_facade.hpp>
+#include <cstring>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -249,6 +250,16 @@ public:
         set.rehash(size + set.size());
 
         for (size_t i = 0; i < size; ++i) {
+            // Partial string counts store fixed-width fingerprints. Prefetch
+            // the destination bucket while consuming the preceding keys.
+            if constexpr (is_string_type(T) || is_varbinary(T)) {
+                if (i + HASH_MAP_PREFETCH_DIST < size) {
+                    KeyType next;
+                    memcpy(&next, buf.data() + HASH_MAP_PREFETCH_DIST * sizeof(KeyType),
+                           sizeof(next));
+                    set.prefetch_hash(set.hash(next));
+                }
+            }
             KeyType ref;
             buf.read_binary(ref);
             set.insert(ref);
