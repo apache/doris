@@ -1499,7 +1499,7 @@ public:
         DORIS_CHECK(rows != nullptr);
         DORIS_CHECK(eof != nullptr);
         DORIS_CHECK(_request != nullptr);
-        if (_returned_batch) {
+        if (_returned_batch || _state->total_rows == 0) {
             *rows = 0;
             *eof = true;
             return Status::OK();
@@ -1556,6 +1556,10 @@ public:
             // one row from that granule. The fake reader does it here so TableReader tests can
             // focus on condition-cache lifecycle decisions without depending on Parquet internals.
             (*_state->condition_cache_ctx->filter_result)[0] = true;
+            if (auto& rows = _state->condition_cache_ctx->matching_rows) {
+                rows->add(static_cast<uint32_t>(_state->condition_cache_base_granule *
+                                                ConditionCacheContext::GRANULE_SIZE));
+            }
         }
         return Status::OK();
     }
@@ -1665,6 +1669,8 @@ public:
     FakeTableReader(std::vector<ColumnDefinition> file_schema,
                     std::shared_ptr<FakeFileReaderState> state)
             : _file_schema(std::move(file_schema)), _state(std::move(state)) {}
+
+    using TableReader::mark_current_data_file_immutable;
 
     const segment_v2::ConditionCache::ExternalCacheKey& TEST_condition_cache_key() const {
         return _condition_cache_key;
@@ -4510,6 +4516,144 @@ TEST(TableReaderTest, Int96ConditionCacheCannotHideRowsUnderAnotherTimezone) {
     scan("Asia/Shanghai", ROWS, false);
     scan("Asia/Shanghai", ROWS, true);
     std::filesystem::remove(path);
+}
+
+TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
+    ScopedConditionCacheForTest cache;
+    std::vector<ColumnDefinition> file_schema;
+    file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
+    std::vector<ColumnDefinition> columns;
+    columns.push_back(make_table_column(0, "id", std::make_shared<DataTypeInt32>()));
+    set_name_identifiers(&columns);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto predicate = prepared_conjunct(
+            &state, runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 0)));
+
+    auto scan = [&](const std::string& endpoint, bool cancel, bool hit, bool expect_mask = true,
+                    size_t first_size = 1, size_t second_size = 1, bool serial = false,
+                    bool filters_ready = true) {
+        SCOPED_TRACE(endpoint);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_S3);
+        params.properties["AWS_ENDPOINT"] = endpoint;
+        auto split = serial ? nullptr : std::make_shared<ConditionCacheSplitContext>(2);
+        const int children = serial ? 1 : 2;
+        for (int child = 0; child < children; ++child) {
+            auto fake = std::make_shared<FakeFileReaderState>();
+            const size_t granules =
+                    serial ? first_size + second_size : (child == 0 ? first_size : second_size);
+            fake->total_rows = granules * ConditionCacheContext::GRANULE_SIZE;
+            fake->condition_cache_base_granule = child == 0 ? 0 : first_size;
+            fake->condition_cache_num_granules = granules;
+            fake->eof_with_first_batch = !(child == 1 && cancel);
+            FakeTableReader reader(file_schema, fake);
+            ASSERT_TRUE(reader.init({.projected_columns = columns,
+                                     .conjuncts = {predicate},
+                                     .format = FileFormat::PARQUET,
+                                     .scan_params = &params,
+                                     .io_ctx = nullptr,
+                                     .runtime_state = &state,
+                                     .scanner_profile = nullptr,
+                                     .condition_cache_digest = 23})
+                                .ok());
+            SplitReadOptions options;
+            options.current_range.__set_path("s3://bucket/test.parquet");
+            options.current_range.__set_file_size(4096);
+            options.current_range.__set_start_offset(child * 2048);
+            options.current_range.__set_size(serial ? 4096 : 2048);
+            options.all_runtime_filters_applied = filters_ready;
+            options.condition_cache_digest = 23;
+            options.condition_cache_source_range = std::pair<int64_t, int64_t>(0, 4096);
+            options.condition_cache_split_context = split;
+            ASSERT_TRUE(reader.prepare_split(options).ok());
+            reader.mark_current_data_file_immutable();
+            Block block = build_table_block(columns);
+            bool eos = false;
+            ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+            if (!granules && !hit) {
+                EXPECT_EQ(fake->condition_cache_ctx, nullptr);
+            } else {
+                ASSERT_NE(fake->condition_cache_ctx, nullptr);
+                ASSERT_EQ(fake->condition_cache_ctx->is_hit, hit);
+                if (!filters_ready) {
+                    EXPECT_EQ(fake->condition_cache_ctx->matching_rows, nullptr);
+                }
+            }
+            if (serial) {
+                EXPECT_EQ(fake->condition_cache_ctx->matching_rows, nullptr);
+                if (!hit) {
+                    // The fake reader marks the first granule of each physical read.
+                    // Model the same second survivor when both groups share one reader.
+                    (*fake->condition_cache_ctx->filter_result)[first_size] = true;
+                }
+            }
+            auto key = reader.TEST_condition_cache_key();
+            ASSERT_TRUE(reader.close().ok());
+            segment_v2::ConditionCacheHandle handle;
+            bool published = hit || (child + 1 == children && !cancel);
+            ASSERT_EQ(cache.get()->lookup(key, &handle), published);
+            if (published) {
+                const auto& coarse = *handle.get_filter_result();
+                ASSERT_EQ(coarse.size(), first_size + second_size);
+                EXPECT_TRUE(coarse[0]);
+                if (second_size > 0) {
+                    EXPECT_TRUE(coarse[first_size]);
+                }
+                if (!expect_mask) {
+                    EXPECT_EQ(handle.get_matching_rows(), nullptr);
+                    continue;
+                }
+                ASSERT_NE(handle.get_matching_rows(), nullptr);
+                EXPECT_EQ(handle.get_matching_rows()->cardinality(),
+                          first_size && second_size ? 2 : 1);
+                EXPECT_TRUE(handle.get_matching_rows()->contains(0u));
+                if (second_size > 0) {
+                    EXPECT_TRUE(handle.get_matching_rows()->contains(static_cast<uint32_t>(
+                            first_size * ConditionCacheContext::GRANULE_SIZE)));
+                }
+            }
+        }
+    };
+    scan("one.example", true, false);
+    scan("one.example", false, false);
+    scan("one.example", false, true);
+    scan("two.example", false, false);
+    scan("", false, false, false);
+
+    // At the limit retain both masks. Above it, publish and reuse only coarse bits.
+    scan("limit.example", false, false, true, 4096, 4096);
+    scan("large.example", true, false, false, 4608, 4608);
+    scan("large.example", false, false, false, 4608, 4608);
+    scan("large.example", false, true, false, 4608, 4608);
+    scan("mixed.example", false, false, false, 8193, 1);
+    scan("mixed.example", false, true, false, 8193, 1);
+
+    // Changing the BE split target must not hide a previously published coarse bitmap.
+    scan("split-first.example", false, false, false, 9216, 9216);
+    scan("split-first.example", false, true, false, 9216, 9216, true);
+    scan("serial-first.example", false, false, false, 9216, 9216, true);
+    scan("serial-first.example", false, true, false, 9216, 9216);
+    scan("limit.example", false, true, true, 4096, 4096, true);
+
+    // An empty footer plan still completes under the same source key.
+    scan("empty-first.example", false, false, true, 0, 2);
+    scan("empty-first.example", false, true, true, 0, 2);
+    scan("empty-last.example", false, false, true, 2, 0);
+    scan("empty-last.example", false, true, true, 2, 0);
+
+    // A disabled RF changes readiness without adding a predicate. A reader
+    // awaiting filters may reuse the coarse bitmap but not the exact positions.
+    scan("late.example", false, false, false, 1, 1, true, false);
+    scan("late.example", false, true, false, 1, 1, true);
+    scan("early.example", false, false, false, 1, 1, true);
+    scan("early.example", false, true, false, 1, 1, true, false);
+    scan("one.example", false, true, true, 1, 1, false, false);
+
+    // The RF wrapper alone does not establish that its nested expression is safe.
+    auto nested = table_int32_sum_greater_than_expr(0, 0, 0, 0, 1);
+    ASSERT_FALSE(nested->is_safe_to_execute_on_selected_rows());
+    predicate = prepared_conjunct(&state, runtime_filter_wrapper_expr(std::move(nested)));
+    scan("nested.example", false, false, false);
 }
 
 TEST(TableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEntry) {

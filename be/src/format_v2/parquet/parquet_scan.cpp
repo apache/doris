@@ -62,6 +62,34 @@ namespace doris::format::parquet {
 
 namespace detail {
 
+// The bitmap is a prefilter. All present rows still pass through the
+// original predicates. A partial or unavailable cache cannot reject this batch.
+uint16_t select_cached_rows(const ConditionCacheContext& ctx, int64_t first_row, uint16_t count,
+                            SelectionVector* selection, IColumn::Filter* mask) {
+    if (!ctx.matching_rows || !ctx.filter_result || count == 0 || first_row < 0 ||
+        first_row > std::numeric_limits<uint32_t>::max() - (count - 1)) {
+        return count;
+    }
+    const int64_t last = first_row + count - 1;
+    if (first_row / ConditionCacheContext::GRANULE_SIZE < ctx.base_granule ||
+        std::cmp_greater_equal(last / ConditionCacheContext::GRANULE_SIZE - ctx.base_granule,
+                               ctx.filter_result->size())) {
+        return count;
+    }
+    auto it = ctx.matching_rows->begin();
+    it.equalorlarger(static_cast<uint32_t>(first_row));
+    const auto end = ctx.matching_rows->end();
+    if (it == end || *it > last) {
+        return 0;
+    }
+    mask->resize(count);
+    memset(mask->data(), 0, count);
+    for (; it != end && *it <= last; ++it) {
+        (*mask)[*it - first_row] = 1;
+    }
+    return cast_set<uint16_t>(selection->compact_with_selection_filter(mask->data(), count));
+}
+
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
@@ -1217,6 +1245,7 @@ void ParquetScanScheduler::set_plan(std::shared_ptr<RowGroupScanPlan> plan) {
     _enable_bloom_filter = plan->enable_bloom_filter;
     _scan_plan = std::move(plan);
     _condition_cache_filtered_rows = 0;
+    _pending_cache_filtered_rows = 0;
     _predicate_filtered_rows = 0;
     _remaining_plans_need_replanning = false;
     _requested_leaf_ids_need_refresh = false;
@@ -1237,9 +1266,15 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
                                      ConditionCacheContext::GRANULE_SIZE - 1) /
                                     ConditionCacheContext::GRANULE_SIZE;
         DORIS_CHECK(end_granule > _condition_cache_ctx->base_granule);
-        _condition_cache_ctx->num_granules =
-                std::min(_condition_cache_ctx->filter_result->size(),
-                         static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule));
+        // The initial allocation counts surviving rows. File-relative indexes also
+        // span pruned groups between them. Truncating this span would turn a later
+        // survivor into a false bit when another split extends the merged bitmap.
+        const auto span = static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule);
+        _condition_cache_ctx->num_granules = span;
+        _condition_cache_ctx->filter_result->resize(span, false);
+        if (span > ConditionCacheContext::MAX_ROW_GRANULES) {
+            _condition_cache_ctx->matching_rows.reset();
+        }
         return;
     }
 
@@ -1251,8 +1286,12 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
                 plan.selected_ranges, *_condition_cache_ctx->filter_result, plan.first_file_row,
                 _condition_cache_ctx->base_granule);
         const int64_t new_rows = count_range_rows(plan.selected_ranges);
-        _condition_cache_filtered_rows += old_rows - new_rows;
-        if (!plan.selected_ranges.empty()) {
+        if (plan.selected_ranges.empty()) {
+            _condition_cache_filtered_rows += old_rows;
+        } else {
+            // A planning reader may hand surviving groups to children that replan
+            // them. Only the reader that consumes the plan owns partial pruning.
+            _pending_cache_filtered_rows += old_rows - new_rows;
             filtered_plans.push_back(std::move(plan));
         }
     }
@@ -2960,6 +2999,18 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         return status;
     };
 
+    if (_condition_cache_ctx && _condition_cache_ctx->is_hit &&
+        _condition_cache_ctx->matching_rows) {
+        const auto start = _current_row_group_first_row + _current_row_group_rows_read;
+        *selected_rows =
+                detail::select_cached_rows(*_condition_cache_ctx, start, *selected_rows, selection,
+                                           &_predicate_compaction_filter_scratch);
+        _condition_cache_filtered_rows += batch_rows - *selected_rows;
+        if (*selected_rows == 0) {
+            // No column was read. Advance each cursor once and keep the empty block compact.
+            return skip_unmaterialized_predicate_columns();
+        }
+    }
     RETURN_IF_ERROR(read_round_by_round());
     if (*selected_rows == 0) {
         RETURN_IF_ERROR(skip_unmaterialized_predicate_columns());
@@ -3292,6 +3343,9 @@ void ParquetScanScheduler::mark_condition_cache_granules(const SelectionVector& 
     auto& cache = *_condition_cache_ctx->filter_result;
     for (uint16_t selection_idx = 0; selection_idx < selected_rows; ++selection_idx) {
         const int64_t file_row = batch_first_file_row + selection.get_index(selection_idx);
+        if (_condition_cache_ctx->matching_rows && std::in_range<uint32_t>(file_row)) {
+            _condition_cache_ctx->matching_rows->add(static_cast<uint32_t>(file_row));
+        }
         const int64_t granule = file_row / ConditionCacheContext::GRANULE_SIZE;
         const int64_t cache_idx = granule - _condition_cache_ctx->base_granule;
         if (cache_idx >= 0 && static_cast<size_t>(cache_idx) < cache.size()) {
@@ -3305,6 +3359,7 @@ Status ParquetScanScheduler::read_next_batch(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema, Block* file_block,
         size_t* rows, bool* eof) {
     DORIS_CHECK(_active_request != nullptr);
+    _condition_cache_filtered_rows += std::exchange(_pending_cache_filtered_rows, 0);
     *rows = 0;
     if (!_pending_predicate_selection.empty()) {
         RETURN_IF_ERROR(materialize_pending_predicate_batch(*_active_request, file_block, rows));

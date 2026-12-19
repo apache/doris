@@ -1051,6 +1051,7 @@ Status ParquetReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     }
 
     const auto predicate_filtered_rows_before = _state->scheduler.predicate_filtered_rows();
+    const auto cache_before = _state->scheduler.condition_cache_filtered_rows();
     const auto raw_rows_read_before = _state->scheduler.raw_rows_read();
     Status st = _state->scheduler.read_next_batch(_state->file_context, _state->file_schema,
                                                   file_block, rows, eof);
@@ -1064,6 +1065,8 @@ Status ParquetReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     }
     _sync_page_cache_profile();
     if (_io_ctx != nullptr) {
+        _io_ctx->condition_cache_filtered_rows +=
+                _state->scheduler.condition_cache_filtered_rows() - cache_before;
         _io_ctx->predicate_filtered_rows +=
                 _state->scheduler.predicate_filtered_rows() - predicate_filtered_rows_before;
     }
@@ -1112,9 +1115,8 @@ void ParquetReader::set_condition_cache_context(std::shared_ptr<ConditionCacheCo
     }
     _state->scheduler.set_condition_cache_context(std::move(ctx));
     if (_io_ctx != nullptr) {
-        // Condition-cache HIT filters row ranges before batch reading, so skipped rows never belong
-        // to a later get_block() batch. Report the plan-level skipped rows at the same point where
-        // the scan plan is rewritten.
+        // Fully pruned groups have no reader left to report them. Partial pruning
+        // is included in the first batch delta of the reader that scans the group.
         _io_ctx->condition_cache_filtered_rows += _state->scheduler.condition_cache_filtered_rows();
     }
 }
