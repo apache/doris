@@ -18,11 +18,16 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstring>
 
 #include "agent/be_exec_version_manager.h"
+#include "core/block/block.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_fixed_length_object.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "exprs/aggregate/aggregate_function_state_combine.h"
 #include "exprs/aggregate/aggregate_function_state_merge.h"
@@ -201,6 +206,67 @@ protected:
         }
     }
 
+    static void exchange_states(const AggregateFunctionPtr& writer, const ColumnPtr& input,
+                                int version, Block& received) {
+        const IColumn* columns[] = {input.get()};
+        auto intermediate = writer->create_serialize_column();
+        Arena arena;
+        writer->streaming_agg_serialize_to_column(columns, intermediate, input->size(), arena);
+        Block block({{intermediate->get_ptr(), writer->get_serialized_type(), "state"}});
+        PBlock wire;
+        size_t uncompressed = 0;
+        size_t compressed = 0;
+        int64_t elapsed = 0;
+        ASSERT_TRUE(block.serialize(version, &wire, &uncompressed, &compressed, &elapsed,
+                                    segment_v2::CompressionTypePB::SNAPPY)
+                            .ok());
+        ASSERT_TRUE(received.deserialize(wire, &uncompressed, &elapsed).ok());
+    }
+
+    static void check_fixed_states(const char* name, int version, size_t legacy_width,
+                                   size_t packed_width) {
+        SCOPED_TRACE(name);
+        constexpr int packed = USE_PACKED_AGGREGATE_STATES_VERSION;
+        const auto type = std::make_shared<DataTypeInt64>();
+        const auto input = ColumnHelper::create_column<DataTypeInt64>({2, 50, 7, 0, 11, 19});
+        auto& factory = AggregateFunctionSimpleFactory::instance();
+        auto reader = factory.get(name, {type}, nullptr, false, packed);
+        auto writer = factory.get(name, {type}, nullptr, false, version);
+        ASSERT_NE(reader, nullptr);
+        ASSERT_NE(writer, nullptr);
+        Block received;
+        ASSERT_NO_FATAL_FAILURE(exchange_states(writer, input, version, received));
+        const auto& fixed =
+                assert_cast<const ColumnFixedLengthObject&>(*received.get_by_position(0).column);
+        ASSERT_EQ(fixed.item_size(), version == packed ? packed_width : legacy_width);
+        ASSERT_EQ(fixed.size(), input->size());
+
+        Arena arena;
+        const IColumn* columns[] = {input.get()};
+        auto stored = std::make_shared<DataTypeAggState>(DataTypes {type}, false, name, version,
+                                                         reader->get_return_type());
+        auto nested = stored->get_nested_function();
+        // The query running _union may be newer than the table's schema.
+        nested->set_version(packed);
+        auto persisted = stored->create_column();
+        nested->streaming_agg_serialize_to_column(columns, persisted, input->size(), arena);
+        const auto& disk = assert_cast<const ColumnFixedLengthObject&>(*persisted);
+        ASSERT_EQ(disk.item_size(), legacy_width);
+        if (version < packed) {
+            // An old receiver reads the same aligned slots as a stored column.
+            ASSERT_EQ(fixed.byte_size(), disk.byte_size());
+            EXPECT_EQ(
+                    std::memcmp(fixed.get_data().data(), disk.get_data().data(), disk.byte_size()),
+                    0);
+        }
+        check_function(nested, {input}, stored);
+        auto merge = AggregateStateMerge::create(reader, {stored}, reader->get_return_type());
+        for (bool selected : {false, true}) {
+            check_batches(merge, reader, fixed, selected);
+            check_batches(merge, reader, disk, selected);
+        }
+    }
+
     static void check_scratch_requirement(const std::string& name, const DataTypes& arguments,
                                           const Columns& inputs, bool needs_scratch,
                                           bool result_nullable = false, bool null_v2 = false) {
@@ -258,6 +324,17 @@ TEST_F(AggregateStateUnionTest, NullableStringMinStateLifetime) {
           ColumnHelper::create_nullable_column<DataTypeString>(
                   {std::string(4096, 'a'), "z", "c", "", std::string(8192, 'b'), "e"},
                   {0, 0, 0, 1, 0, 0}));
+}
+
+TEST_F(AggregateStateUnionTest, PackedIntermediatesKeepStoredStatesReadable) {
+    constexpr int packed = USE_PACKED_AGGREGATE_STATES_VERSION;
+    for (int version : {packed - 1, packed}) {
+        SCOPED_TRACE(version);
+        for (const auto* name : {"min", "max", "any"}) {
+            ASSERT_NO_FATAL_FAILURE(check_fixed_states(name, version, 16, 9));
+        }
+        ASSERT_NO_FATAL_FAILURE(check_fixed_states("avg", version, 32, 24));
+    }
 }
 
 TEST_F(AggregateStateUnionTest, NativeNumericReadersNeedNoScratch) {

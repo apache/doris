@@ -259,6 +259,10 @@ struct creator_without_type {
                                 attr.be_exec_version));
                     },
                     make_bool_variant(result_is_nullable));
+        } else {
+            // Like the nullable wrapper, a bare aggregate can create intermediate columns
+            // before the operator calls set_version (e.g. a spill partition).
+            result->set_version(attr.be_exec_version);
         }
         CHECK_AGG_FUNCTION_SERIALIZED_TYPE(AggregateFunctionTemplate);
         return AggregateFunctionPtr(result.release());

@@ -25,13 +25,14 @@ namespace doris {
 // The nested aggregate keeps the selected function codec. This adapter only changes
 // the serialized column representation; it does not select an execution implementation.
 // Every add/merge/reset operates on the same V2 execution state.
-// Other native AGG_STATE types (count, bitmap, array, map) retain their existing codecs.
+// Non-nullable fixed-width states keep the original aligned slots across query versions.
 
 AggregateFunctionPtr make_agg_state_compatible_function(AggregateFunctionPtr function) {
     if (function->has_legacy_nullable_state_format()) {
         const auto* concrete_function = function.get();
         return concrete_function->create_legacy_nullable_codec(std::move(function));
     }
+    function->use_agg_state_storage_format();
     return function;
 }
 
