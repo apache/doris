@@ -1105,7 +1105,7 @@ struct DateTimeFloorCeilCore {
             }
             if constexpr (Flag::Unit == QUARTER) {
                 diff = (ts_arg.year() - ts_origin.year()) * 4 +
-                       (ts_arg.month() - ts_origin.month()) / 3;
+                       (ts_arg.quarter() - ts_origin.quarter());
                 trivial_part_ts_arg =
                         (ts_arg.month() - 1) % 3 * 100000000 + (ts_arg.to_int64() % 100000000);
                 trivial_part_ts_res = (ts_origin.month() - 1) % 3 * 100000000 +
@@ -1156,7 +1156,7 @@ struct DateTimeFloorCeilCore {
             }
             if constexpr (Flag::Unit == QUARTER) {
                 diff = (ts_arg.year() - ts_origin.year()) * 4 +
-                       (ts_arg.month() - ts_origin.month()) / 3;
+                       (ts_arg.quarter() - ts_origin.quarter());
                 trivial_part_ts_arg = ((ts_arg.month() - 1) % 3) * BASE_MONTH_FOR_DATEV2 +
                                       (ts_arg.to_date_int_val() & MASK_YEAR_MONTH_FOR_DATEV2);
                 trivial_part_ts_res = ((ts_origin.month() - 1) % 3) * BASE_MONTH_FOR_DATEV2 +
@@ -1208,7 +1208,7 @@ struct DateTimeFloorCeilCore {
             }
             if constexpr (Flag::Unit == QUARTER) {
                 diff = (calc_arg.year() - calc_origin.year()) * 4 +
-                       (calc_arg.month() - calc_origin.month()) / 3;
+                       (calc_arg.quarter() - calc_origin.quarter());
                 trivial_part_ts_arg = ((calc_arg.month() - 1) % 3) * BASE_MONTH_FOR_DATETIMEV2 +
                                       (calc_arg.to_date_int_val() & MASK_YEAR_MONTH_FOR_DATETIMEV2);
                 trivial_part_ts_res =
