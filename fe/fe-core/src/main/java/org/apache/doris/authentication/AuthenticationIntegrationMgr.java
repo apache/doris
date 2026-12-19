@@ -168,6 +168,8 @@ public class AuthenticationIntegrationMgr implements Writable {
             AuthenticationIntegrationMeta meta, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
+            AuthenticationIntegrationMeta previous = nameToIntegration.get(meta.getName());
+            meta.ensureFreshRuntimeConfigToken(previous == null ? null : previous.getRuntimeConfigToken());
             nameToIntegration.put(meta.getName(), meta);
             if (runtime != null) {
                 runtime.replayUpsertAuthenticationIntegration(meta);
@@ -185,7 +187,13 @@ public class AuthenticationIntegrationMgr implements Writable {
             AuthenticationIntegrationMeta meta, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
-            AuthenticationIntegrationMeta previous = nameToIntegration.put(meta.getName(), meta);
+            AuthenticationIntegrationMeta previous = nameToIntegration.get(meta.getName());
+            if (previous != null && previous.hasSameRuntimeConfig(meta)) {
+                meta.inheritRuntimeConfigTokenFrom(previous);
+            } else {
+                meta.ensureFreshRuntimeConfigToken(previous == null ? null : previous.getRuntimeConfigToken());
+            }
+            nameToIntegration.put(meta.getName(), meta);
             if (runtime != null && (previous == null || !previous.hasSameRuntimeConfig(meta))) {
                 runtime.replayUpsertAuthenticationIntegration(meta);
             }
@@ -240,6 +248,11 @@ public class AuthenticationIntegrationMgr implements Writable {
         AuthenticationIntegrationMgr mgr = GsonUtils.GSON.fromJson(json, AuthenticationIntegrationMgr.class);
         if (mgr.nameToIntegration == null) {
             mgr.nameToIntegration = new LinkedHashMap<>();
+        }
+        for (AuthenticationIntegrationMeta meta : mgr.nameToIntegration.values()) {
+            if (meta != null) {
+                meta.getRuntimeConfigToken();
+            }
         }
         return mgr;
     }

@@ -48,6 +48,7 @@ public class AuthenticationIntegrationMeta extends UserAuditMetadata implements 
     private Map<String, String> properties;
     @SerializedName(value = "c")
     private String comment;
+    private transient volatile Object runtimeConfigToken;
 
     private AuthenticationIntegrationMeta() {
         super();
@@ -55,16 +56,23 @@ public class AuthenticationIntegrationMeta extends UserAuditMetadata implements 
         this.type = "";
         this.properties = Collections.emptyMap();
         this.comment = null;
+        this.runtimeConfigToken = new Object();
     }
 
     public AuthenticationIntegrationMeta(String name, String type, Map<String, String> properties, String comment,
             String createUser, long createTime, String alterUser, long modifyTime) {
+        this(name, type, properties, comment, createUser, createTime, alterUser, modifyTime, new Object());
+    }
+
+    private AuthenticationIntegrationMeta(String name, String type, Map<String, String> properties, String comment,
+            String createUser, long createTime, String alterUser, long modifyTime, Object runtimeConfigToken) {
         super(createUser, createTime, alterUser, modifyTime);
         this.name = Objects.requireNonNull(name, "name can not be null");
         this.type = Objects.requireNonNull(type, "type can not be null");
         this.properties = Collections.unmodifiableMap(
                 new LinkedHashMap<>(Objects.requireNonNull(properties, "properties can not be null")));
         this.comment = comment;
+        this.runtimeConfigToken = runtimeConfigToken != null ? runtimeConfigToken : new Object();
     }
 
     /**
@@ -113,9 +121,11 @@ public class AuthenticationIntegrationMeta extends UserAuditMetadata implements 
         }
         Map<String, String> mergedProperties = new LinkedHashMap<>(properties);
         mergedProperties.putAll(propertiesDelta);
+        Object nextToken = Objects.equals(properties, mergedProperties) ? getRuntimeConfigToken() : new Object();
         return new AuthenticationIntegrationMeta(name, type, mergedProperties, comment,
                 getCreateUser(), getCreateTime(),
-                Objects.requireNonNull(alterUser, "alterUser can not be null"), System.currentTimeMillis());
+                Objects.requireNonNull(alterUser, "alterUser can not be null"), System.currentTimeMillis(),
+                nextToken);
     }
 
     /**
@@ -133,15 +143,45 @@ public class AuthenticationIntegrationMeta extends UserAuditMetadata implements 
             }
             reducedProperties.remove(key);
         }
+        Object nextToken = Objects.equals(properties, reducedProperties) ? getRuntimeConfigToken() : new Object();
         return new AuthenticationIntegrationMeta(name, type, reducedProperties, comment,
                 getCreateUser(), getCreateTime(),
-                Objects.requireNonNull(alterUser, "alterUser can not be null"), System.currentTimeMillis());
+                Objects.requireNonNull(alterUser, "alterUser can not be null"), System.currentTimeMillis(),
+                nextToken);
     }
 
     public AuthenticationIntegrationMeta withComment(String newComment, String alterUser) {
         return new AuthenticationIntegrationMeta(name, type, properties, newComment,
                 getCreateUser(), getCreateTime(),
-                Objects.requireNonNull(alterUser, "alterUser can not be null"), System.currentTimeMillis());
+                Objects.requireNonNull(alterUser, "alterUser can not be null"), System.currentTimeMillis(),
+                getRuntimeConfigToken());
+    }
+
+    /**
+     * Return the unique process-local identity token representing this metadata's runtime config revision.
+     */
+    public Object getRuntimeConfigToken() {
+        Object token = runtimeConfigToken;
+        if (token != null) {
+            return token;
+        }
+        synchronized (this) {
+            if (runtimeConfigToken == null) {
+                runtimeConfigToken = new Object();
+            }
+            return runtimeConfigToken;
+        }
+    }
+
+    void inheritRuntimeConfigTokenFrom(AuthenticationIntegrationMeta previous) {
+        this.runtimeConfigToken = previous.getRuntimeConfigToken();
+    }
+
+    void ensureFreshRuntimeConfigToken(Object previousToken) {
+        Object current = this.runtimeConfigToken;
+        if (current == null || current == previousToken) {
+            this.runtimeConfigToken = new Object();
+        }
     }
 
     /**

@@ -27,6 +27,8 @@ import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.authentication.rolemapping.RoleMappingEvaluator;
 import org.apache.doris.authentication.spi.AuthenticationPlugin;
 import org.apache.doris.authentication.spi.AuthenticationPluginFactory;
+import org.apache.doris.extension.loader.ClassLoadingPolicy;
+import org.apache.doris.extension.loader.DirectoryPluginRuntimeManager;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -46,11 +48,13 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Unit tests for {@link AuthenticationService}.
@@ -812,11 +816,23 @@ class AuthenticationServiceTest {
     }
 
     @Test
-    @DisplayName("UT-SVC-D-004: Config replacement waits for active leased call before closing old plugin")
+    @DisplayName("UT-SVC-D-004: Config replacement defers closure submission until active lease releases")
     void testConcurrentConfigReplacementKeepsActiveAuthenticationPluginOpen() throws Exception {
+        assertConfigReplacementDefersClosureSubmission(false);
+        assertConfigReplacementDefersClosureSubmission(true);
+    }
+
+    private void assertConfigReplacementDefersClosureSubmission(boolean bindUser) throws Exception {
         IntegrationRegistry realRegistry = new IntegrationRegistry();
         BindingRegistry realBindings = new BindingRegistry();
-        AuthenticationPluginManager realManager = new AuthenticationPluginManager();
+        ExecutorService closureWorker = Executors.newSingleThreadExecutor();
+        AtomicInteger submittedClosures = new AtomicInteger(0);
+        Executor countingExecutor = command -> {
+            submittedClosures.incrementAndGet();
+            closureWorker.execute(command);
+        };
+        AuthenticationPluginManager realManager = new AuthenticationPluginManager(
+                new DirectoryPluginRuntimeManager<>(), ClassLoadingPolicy.defaultPolicy(), countingExecutor, 4);
         List<String> closedMarkers = new CopyOnWriteArrayList<>();
         CountDownLatch v1AuthEntered = new CountDownLatch(1);
         CountDownLatch releaseV1Auth = new CountDownLatch(1);
@@ -829,7 +845,83 @@ class AuthenticationServiceTest {
 
             @Override
             public AuthenticationPlugin create() {
-                return new BlockingServicePlugin(closedMarkers, v1AuthEntered, releaseV1Auth, closedDuringAuth);
+                return new BlockingServicePlugin(
+                        closedMarkers, null, null, v1AuthEntered, releaseV1Auth, closedDuringAuth, null);
+            }
+        });
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("corp")
+                .type("blocking-service-test")
+                .property("marker", "v1")
+                .build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("corp")
+                .type("blocking-service-test")
+                .property("marker", "v2")
+                .build();
+        realRegistry.register(v1);
+        realRegistry.setAuthenticationChain(Collections.singletonList(v1));
+        if (bindUser) {
+            realBindings.register("alice", "corp");
+        }
+
+        AuthenticationService realService = new AuthenticationService(
+                realRegistry, realManager, new BindingResolver(realRegistry, realBindings), roleMappingEvaluator);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<AuthenticationOutcome> activeFuture = executor.submit(
+                    () -> realService.authenticateWithOutcome(testRequest));
+            Assertions.assertTrue(v1AuthEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for v1 authenticate() to enter");
+
+            realRegistry.register(v2);
+            realRegistry.setAuthenticationChain(Collections.singletonList(v2));
+
+            AuthenticationOutcome secondOutcome = realService.authenticateWithOutcome(testRequest);
+            Assertions.assertTrue(secondOutcome.isSuccess());
+            Assertions.assertEquals("v2", secondOutcome.getAuthResult().getPrincipal().getAuthenticator());
+            Assertions.assertEquals(0, submittedClosures.get(),
+                    "Closure task must not be submitted while an active lease holds v1");
+            Assertions.assertTrue(closedMarkers.isEmpty());
+
+            releaseV1Auth.countDown();
+            AuthenticationOutcome firstOutcome = activeFuture.get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(firstOutcome.isSuccess());
+            Assertions.assertEquals("v1", firstOutcome.getAuthResult().getPrincipal().getAuthenticator());
+            Assertions.assertFalse(closedDuringAuth.get());
+
+            Assertions.assertTrue(realManager.awaitPendingClosures(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(1, submittedClosures.get());
+            Assertions.assertEquals(Collections.singletonList("v1"), closedMarkers);
+        } finally {
+            releaseV1Auth.countDown();
+            executor.shutdownNow();
+            closureWorker.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("UT-SVC-D-005: Superseded standalone request cannot overwrite newer plugin instance")
+    void testSupersededStandaloneRequestDoesNotOverwriteNewerPlugin() throws Exception {
+        IntegrationRegistry realRegistry = new IntegrationRegistry();
+        BindingRegistry realBindings = new BindingRegistry();
+        AuthenticationPluginManager realManager = new AuthenticationPluginManager();
+        List<String> closedMarkers = new CopyOnWriteArrayList<>();
+        List<BlockingServicePlugin> createdPlugins = new CopyOnWriteArrayList<>();
+        CountDownLatch v1InitEntered = new CountDownLatch(1);
+        CountDownLatch releaseV1Init = new CountDownLatch(1);
+        realManager.registerFactory(new AuthenticationPluginFactory() {
+            @Override
+            public String name() {
+                return "blocking-service-test";
+            }
+
+            @Override
+            public AuthenticationPlugin create() {
+                return new BlockingServicePlugin(
+                        closedMarkers, v1InitEntered, releaseV1Init, null, null, null, createdPlugins);
             }
         });
 
@@ -851,58 +943,90 @@ class AuthenticationServiceTest {
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
-            Future<AuthenticationOutcome> activeFuture = executor.submit(
+            Future<AuthenticationOutcome> staleFuture = executor.submit(
                     () -> realService.authenticateWithOutcome(testRequest));
-            Assertions.assertTrue(v1AuthEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for v1 authenticate() to enter");
+            Assertions.assertTrue(v1InitEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for v1 initialize() to enter");
 
             realRegistry.register(v2);
             realRegistry.setAuthenticationChain(Collections.singletonList(v2));
 
-            AuthenticationOutcome secondOutcome = realService.authenticateWithOutcome(testRequest);
-            Assertions.assertTrue(secondOutcome.isSuccess());
-            Assertions.assertEquals("v2", secondOutcome.getAuthResult().getPrincipal().getAuthenticator());
-            Assertions.assertTrue(closedMarkers.isEmpty());
+            AuthenticationOutcome currentOutcome = realService.authenticateWithOutcome(testRequest);
+            Assertions.assertTrue(currentOutcome.isSuccess());
+            Assertions.assertEquals("v2", currentOutcome.getAuthResult().getPrincipal().getAuthenticator());
+            Assertions.assertEquals(2, createdPlugins.size());
+            BlockingServicePlugin v2Plugin = createdPlugins.get(1);
+            Assertions.assertEquals(1, v2Plugin.getAuthCount());
 
-            releaseV1Auth.countDown();
-            AuthenticationOutcome firstOutcome = activeFuture.get(5, TimeUnit.SECONDS);
-            Assertions.assertTrue(firstOutcome.isSuccess());
-            Assertions.assertEquals("v1", firstOutcome.getAuthResult().getPrincipal().getAuthenticator());
-            Assertions.assertFalse(closedDuringAuth.get());
+            releaseV1Init.countDown();
+            AuthenticationOutcome retriedOutcome = staleFuture.get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(retriedOutcome.isSuccess());
+            Assertions.assertEquals("v2", retriedOutcome.getAuthResult().getPrincipal().getAuthenticator());
 
             Assertions.assertTrue(realManager.awaitPendingClosures(5, TimeUnit.SECONDS));
             Assertions.assertEquals(Collections.singletonList("v1"), closedMarkers);
+            Assertions.assertEquals(2, createdPlugins.size());
+            Assertions.assertEquals(2, v2Plugin.getAuthCount());
         } finally {
-            releaseV1Auth.countDown();
+            releaseV1Init.countDown();
             executor.shutdownNow();
         }
     }
 
     private void stubPlugin(AuthenticationIntegration integration, AuthenticationPlugin targetPlugin)
             throws AuthenticationException {
-        Mockito.when(pluginManager.getPluginLease(integration))
+        Object revisionToken = new Object();
+        Mockito.when(integrationRegistry.resolveCurrent(integration.getName()))
+                .thenReturn(new IntegrationRegistry.VersionedIntegration(integration, revisionToken));
+        Mockito.when(integrationRegistry.isCurrentRevision(integration.getName(), revisionToken))
+                .thenReturn(true);
+        Mockito.when(pluginManager.acquireOrCreatePluginLease(
+                        Mockito.eq(integration), Mockito.eq(revisionToken), Mockito.any()))
                 .thenAnswer(invocation -> AuthenticationPluginManager.PluginLease.unmanagedForTest(targetPlugin));
     }
 
     private static final class BlockingServicePlugin implements AuthenticationPlugin {
         private final List<String> closedMarkers;
+        private final CountDownLatch v1InitEntered;
+        private final CountDownLatch releaseV1Init;
         private final CountDownLatch v1AuthEntered;
         private final CountDownLatch releaseV1Auth;
         private final AtomicBoolean closedDuringAuth;
+        private final List<BlockingServicePlugin> createdPlugins;
         private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final AtomicInteger authCount = new AtomicInteger(0);
         private String marker;
 
-        private BlockingServicePlugin(List<String> closedMarkers, CountDownLatch v1AuthEntered,
-                CountDownLatch releaseV1Auth, AtomicBoolean closedDuringAuth) {
+        private BlockingServicePlugin(List<String> closedMarkers,
+                CountDownLatch v1InitEntered, CountDownLatch releaseV1Init,
+                CountDownLatch v1AuthEntered, CountDownLatch releaseV1Auth,
+                AtomicBoolean closedDuringAuth, List<BlockingServicePlugin> createdPlugins) {
             this.closedMarkers = closedMarkers;
+            this.v1InitEntered = v1InitEntered;
+            this.releaseV1Init = releaseV1Init;
             this.v1AuthEntered = v1AuthEntered;
             this.releaseV1Auth = releaseV1Auth;
             this.closedDuringAuth = closedDuringAuth;
+            this.createdPlugins = createdPlugins;
         }
 
         @Override
         public void initialize(AuthenticationIntegration integration) {
             marker = integration.getProperty("marker", "missing");
+            if (createdPlugins != null) {
+                createdPlugins.add(this);
+            }
+            if ("v1".equals(marker) && v1InitEntered != null && releaseV1Init != null) {
+                v1InitEntered.countDown();
+                try {
+                    if (!releaseV1Init.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Timed out waiting to release v1 initialize()");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted during v1 initialize()", e);
+                }
+            }
         }
 
         @Override
@@ -918,7 +1042,7 @@ class AuthenticationServiceTest {
         @Override
         public AuthenticationResult authenticate(
                 AuthenticationRequest request, AuthenticationIntegration integration) {
-            if ("v1".equals(marker)) {
+            if ("v1".equals(marker) && v1AuthEntered != null && releaseV1Auth != null) {
                 v1AuthEntered.countDown();
                 try {
                     if (!releaseV1Auth.await(5, TimeUnit.SECONDS)) {
@@ -928,14 +1052,19 @@ class AuthenticationServiceTest {
                     Thread.currentThread().interrupt();
                     throw new AssertionError("Interrupted during v1 authenticate()", e);
                 }
-                if (closed.get()) {
+                if (closed.get() && closedDuringAuth != null) {
                     closedDuringAuth.set(true);
                 }
             }
+            authCount.incrementAndGet();
             return AuthenticationResult.success(BasicPrincipal.builder()
                     .name(request.getUsername())
                     .authenticator(marker)
                     .build());
+        }
+
+        private int getAuthCount() {
+            return authCount.get();
         }
 
         @Override

@@ -75,13 +75,11 @@ public class AuthenticationIntegrationRuntime {
 
     private static final class GenerationToken {
         private final long rebuildEpoch;
-        private final Object integrationToken;
-        private final long dropEpoch;
+        private final Object runtimeConfigToken;
 
-        private GenerationToken(long rebuildEpoch, Object integrationToken, long dropEpoch) {
+        private GenerationToken(long rebuildEpoch, Object runtimeConfigToken) {
             this.rebuildEpoch = rebuildEpoch;
-            this.integrationToken = integrationToken;
-            this.dropEpoch = dropEpoch;
+            this.runtimeConfigToken = runtimeConfigToken;
         }
 
         @Override
@@ -94,13 +92,12 @@ public class AuthenticationIntegrationRuntime {
             }
             GenerationToken other = (GenerationToken) obj;
             return rebuildEpoch == other.rebuildEpoch
-                    && integrationToken == other.integrationToken
-                    && dropEpoch == other.dropEpoch;
+                    && runtimeConfigToken == other.runtimeConfigToken;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(rebuildEpoch, System.identityHashCode(integrationToken), dropEpoch);
+            return Objects.hash(rebuildEpoch, System.identityHashCode(runtimeConfigToken));
         }
     }
 
@@ -136,14 +133,12 @@ public class AuthenticationIntegrationRuntime {
     private final RoleMappingEvaluator roleMappingEvaluator;
     private final Map<String, RuntimeState> runtimeStates = new ConcurrentHashMap<>();
     private final Map<String, String> brokenReasons = new ConcurrentHashMap<>();
-    private final Map<String, Object> integrationTokens = new ConcurrentHashMap<>();
     // Lock ordering: AuthenticationIntegrationMgr.lock -> cacheStateLock
     // -> AuthenticationPluginManager.pluginByIntegration. Never call AuthenticationIntegrationMgr under cacheStateLock,
     // and never invoke plugin lifecycle callbacks (validate, initialize, close) under cacheStateLock.
     private final Object cacheStateLock = new Object();
     // Even values denote a quiescent epoch; odd values indicate an in-progress full rebuild.
     private volatile long rebuildSequence = 0L;
-    private volatile long dropEpoch = 0L;
 
     public AuthenticationIntegrationRuntime() {
         this(new AuthenticationPluginManager(), createDefaultRoleMappingEvaluator());
@@ -170,7 +165,6 @@ public class AuthenticationIntegrationRuntime {
     public void activatePreparedAuthenticationIntegration(PreparedAuthenticationIntegration prepared) {
         String integrationName = prepared.getIntegration().getName();
         synchronized (cacheStateLock) {
-            advanceIntegrationGeneration(integrationName);
             pluginManager.installPlugin(prepared.getIntegration(), prepared.getPlugin());
             runtimeStates.put(integrationName, RuntimeState.AVAILABLE);
             brokenReasons.remove(integrationName);
@@ -191,8 +185,6 @@ public class AuthenticationIntegrationRuntime {
 
     public void removeAuthenticationIntegration(String integrationName) {
         synchronized (cacheStateLock) {
-            integrationTokens.remove(integrationName);
-            dropEpoch++;
             pluginManager.removePlugin(integrationName);
             runtimeStates.remove(integrationName);
             brokenReasons.remove(integrationName);
@@ -201,7 +193,6 @@ public class AuthenticationIntegrationRuntime {
 
     public void markAuthenticationIntegrationDirty(String integrationName) {
         synchronized (cacheStateLock) {
-            advanceIntegrationGeneration(integrationName);
             // Retire immediately so failed subsequent reloads never retain the previous instance or its resources.
             pluginManager.removePlugin(integrationName);
             runtimeStates.remove(integrationName);
@@ -213,7 +204,6 @@ public class AuthenticationIntegrationRuntime {
         AuthenticationIntegration integration = toIntegration(meta);
         String integrationName = meta.getName();
         synchronized (cacheStateLock) {
-            advanceIntegrationGeneration(integrationName);
             boolean preserved = pluginManager.retirePluginIfConfigMismatch(integration);
             if (preserved) {
                 // A concurrent login already initialized this plugin from the newly replayed metadata.
@@ -233,8 +223,6 @@ public class AuthenticationIntegrationRuntime {
         synchronized (cacheStateLock) {
             long previousSeq = rebuildSequence;
             rebuildSequence = previousSeq + 1L;
-            integrationTokens.clear();
-            dropEpoch++;
             pluginManager.clearCache();
             runtimeStates.clear();
             brokenReasons.clear();
@@ -389,27 +377,29 @@ public class AuthenticationIntegrationRuntime {
             AuthenticationIntegrationMeta requestedMeta, boolean markBrokenOnFailure)
             throws AuthenticationException {
         while (true) {
-            GenerationToken observedGeneration = currentGeneration(requestedMeta.getName());
-            AuthenticationIntegrationMeta currentMeta = resolveCurrentAuthenticationIntegration(requestedMeta);
+            long observedEpoch = currentRebuildEpoch();
+            AuthenticationIntegrationMgr mgr = currentIntegrationMgr();
+            AuthenticationIntegrationMeta currentMeta = mgr != null
+                    ? mgr.getAuthenticationIntegration(requestedMeta.getName()) : requestedMeta;
             if (currentMeta == null) {
                 throw new AuthenticationException(
                         "Authentication integration does not exist: " + requestedMeta.getName(),
                         AuthenticationFailureType.MISCONFIGURED);
             }
             String integrationName = currentMeta.getName();
-            if (!integrationName.equals(requestedMeta.getName())) {
-                observedGeneration = currentGeneration(integrationName);
-            }
+            Object observedToken = currentMeta.getRuntimeConfigToken();
+            GenerationToken expectedGen = new GenerationToken(observedEpoch, observedToken);
             AuthenticationIntegration integration = toIntegration(currentMeta);
             try {
                 ensurePluginFactoryLoaded(integration.getType());
             } catch (AuthenticationException e) {
-                if (markBrokenIfCurrentOrStale(integrationName, e, observedGeneration, markBrokenOnFailure)) {
+                if (markBrokenIfCurrentOrStale(
+                        mgr, integrationName, e, observedToken, observedEpoch, markBrokenOnFailure)) {
                     continue;
                 }
                 throw e;
             }
-            if (!currentGeneration(integrationName).equals(observedGeneration)) {
+            if (!isCurrentMetaAndEpoch(mgr, integrationName, observedToken, observedEpoch)) {
                 continue;
             }
 
@@ -417,19 +407,28 @@ public class AuthenticationIntegrationRuntime {
                     pluginManager.acquireCachedPluginLease(integration);
             if (cachedLease != null) {
                 if (runtimeStates.get(integrationName) == RuntimeState.AVAILABLE) {
-                    if (!currentGeneration(integrationName).equals(observedGeneration)) {
+                    if (!isCurrentMetaAndEpoch(mgr, integrationName, observedToken, observedEpoch)) {
                         cachedLease.close();
                         continue;
                     }
                     return new ResolvedAuthenticationPlugin(integration, cachedLease);
                 }
                 boolean staleCached = false;
-                synchronized (cacheStateLock) {
-                    if (!currentGeneration(integrationName).equals(observedGeneration)) {
-                        staleCached = true;
-                    } else {
-                        runtimeStates.put(integrationName, RuntimeState.AVAILABLE);
-                        brokenReasons.remove(integrationName);
+                if (mgr != null) {
+                    mgr.readLock();
+                }
+                try {
+                    synchronized (cacheStateLock) {
+                        if (!isCurrentMetaAndEpochLocked(mgr, integrationName, observedToken, observedEpoch)) {
+                            staleCached = true;
+                        } else {
+                            runtimeStates.put(integrationName, RuntimeState.AVAILABLE);
+                            brokenReasons.remove(integrationName);
+                        }
+                    }
+                } finally {
+                    if (mgr != null) {
+                        mgr.readUnlock();
                     }
                 }
                 if (staleCached) {
@@ -439,25 +438,35 @@ public class AuthenticationIntegrationRuntime {
                 return new ResolvedAuthenticationPlugin(integration, cachedLease);
             }
 
-            GenerationToken expectedGen = observedGeneration;
             AuthenticationPluginManager.PluginLease lease;
             try {
                 lease = pluginManager.acquireOrCreatePluginLease(
                         integration,
                         expectedGen,
                         publishAction -> {
-                            synchronized (cacheStateLock) {
-                                if (!currentGeneration(integrationName).equals(expectedGen)) {
-                                    return false;
+                            if (mgr != null) {
+                                mgr.readLock();
+                            }
+                            try {
+                                synchronized (cacheStateLock) {
+                                    if (!isCurrentMetaAndEpochLocked(
+                                            mgr, integrationName, observedToken, observedEpoch)) {
+                                        return false;
+                                    }
+                                    publishAction.run();
+                                    runtimeStates.put(integrationName, RuntimeState.AVAILABLE);
+                                    brokenReasons.remove(integrationName);
+                                    return true;
                                 }
-                                publishAction.run();
-                                runtimeStates.put(integrationName, RuntimeState.AVAILABLE);
-                                brokenReasons.remove(integrationName);
-                                return true;
+                            } finally {
+                                if (mgr != null) {
+                                    mgr.readUnlock();
+                                }
                             }
                         });
             } catch (AuthenticationException e) {
-                if (markBrokenIfCurrentOrStale(integrationName, e, expectedGen, markBrokenOnFailure)) {
+                if (markBrokenIfCurrentOrStale(
+                        mgr, integrationName, e, observedToken, observedEpoch, markBrokenOnFailure)) {
                     continue;
                 }
                 throw e;
@@ -466,7 +475,7 @@ public class AuthenticationIntegrationRuntime {
             if (lease == null) {
                 continue;
             }
-            if (!currentGeneration(integrationName).equals(expectedGen)) {
+            if (!isCurrentMetaAndEpoch(mgr, integrationName, observedToken, observedEpoch)) {
                 lease.close();
                 continue;
             }
@@ -474,12 +483,14 @@ public class AuthenticationIntegrationRuntime {
         }
     }
 
-    private AuthenticationIntegrationMeta resolveCurrentAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
+    private AuthenticationIntegrationMgr currentIntegrationMgr() {
         Env env = Env.getCurrentEnv();
-        if (env == null || env.getAuthenticationIntegrationMgr() == null) {
-            return meta;
-        }
-        return env.getAuthenticationIntegrationMgr().getAuthenticationIntegration(meta.getName());
+        return env == null ? null : env.getAuthenticationIntegrationMgr();
+    }
+
+    private AuthenticationIntegrationMeta resolveCurrentAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
+        AuthenticationIntegrationMgr mgr = currentIntegrationMgr();
+        return mgr == null ? meta : mgr.getAuthenticationIntegration(meta.getName());
     }
 
     private void ensurePluginFactoryLoaded(String pluginType) throws AuthenticationException {
@@ -509,36 +520,61 @@ public class AuthenticationIntegrationRuntime {
         }
     }
 
-    private GenerationToken currentGeneration(String integrationName) {
+    private long currentRebuildEpoch() {
         while (true) {
             long epoch = rebuildSequence;
             if ((epoch & 1L) != 0L) {
                 Thread.yield();
                 continue;
             }
-            long currentDropEpoch = dropEpoch;
-            Object token = integrationTokens.get(integrationName);
-            if (epoch == rebuildSequence && (token != null || currentDropEpoch == dropEpoch)) {
-                return new GenerationToken(epoch, token, token == null ? currentDropEpoch : 0L);
-            }
+            return epoch;
         }
     }
 
-    private void advanceIntegrationGeneration(String integrationName) {
-        integrationTokens.put(integrationName, new Object());
+    private boolean isCurrentMetaAndEpoch(
+            AuthenticationIntegrationMgr mgr, String integrationName, Object observedToken, long observedEpoch) {
+        if (currentRebuildEpoch() != observedEpoch) {
+            return false;
+        }
+        if (mgr == null) {
+            return true;
+        }
+        AuthenticationIntegrationMeta latest = mgr.getAuthenticationIntegration(integrationName);
+        return latest != null && latest.getRuntimeConfigToken() == observedToken;
     }
 
-    private boolean markBrokenIfCurrentOrStale(String integrationName, AuthenticationException exception,
-            GenerationToken observedGeneration, boolean markBrokenOnFailure) {
+    private boolean isCurrentMetaAndEpochLocked(
+            AuthenticationIntegrationMgr mgr, String integrationName, Object observedToken, long observedEpoch) {
+        if (rebuildSequence != observedEpoch) {
+            return false;
+        }
+        if (mgr == null) {
+            return true;
+        }
+        AuthenticationIntegrationMeta latest = mgr.getAuthenticationIntegration(integrationName);
+        return latest != null && latest.getRuntimeConfigToken() == observedToken;
+    }
+
+    private boolean markBrokenIfCurrentOrStale(AuthenticationIntegrationMgr mgr, String integrationName,
+            AuthenticationException exception, Object observedToken, long observedEpoch, boolean markBrokenOnFailure) {
         boolean shouldLogBroken = false;
-        synchronized (cacheStateLock) {
-            if (!currentGeneration(integrationName).equals(observedGeneration)) {
-                return true;
+        if (mgr != null) {
+            mgr.readLock();
+        }
+        try {
+            synchronized (cacheStateLock) {
+                if (!isCurrentMetaAndEpochLocked(mgr, integrationName, observedToken, observedEpoch)) {
+                    return true;
+                }
+                if (markBrokenOnFailure) {
+                    runtimeStates.put(integrationName, RuntimeState.BROKEN);
+                    brokenReasons.put(integrationName, Strings.nullToEmpty(exception.getMessage()));
+                    shouldLogBroken = true;
+                }
             }
-            if (markBrokenOnFailure) {
-                runtimeStates.put(integrationName, RuntimeState.BROKEN);
-                brokenReasons.put(integrationName, Strings.nullToEmpty(exception.getMessage()));
-                shouldLogBroken = true;
+        } finally {
+            if (mgr != null) {
+                mgr.readUnlock();
             }
         }
         if (shouldLogBroken) {

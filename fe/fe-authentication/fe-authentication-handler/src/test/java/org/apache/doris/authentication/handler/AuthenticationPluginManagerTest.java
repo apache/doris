@@ -762,18 +762,20 @@ public class AuthenticationPluginManagerTest {
     void testSlowCloseIsolationAndBoundedRetirements() throws Exception {
         List<String> initialized = Collections.synchronizedList(new ArrayList<>());
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch slowClosesEntered = new CountDownLatch(2);
+        CountDownLatch slowCloseEntered = new CountDownLatch(1);
         CountDownLatch releaseSlowCloses = new CountDownLatch(1);
         CountDownLatch fastCloseDone = new CountDownLatch(1);
 
         AuthenticationPluginManager boundedManager = new AuthenticationPluginManager(
                 new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
                 new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
-                4,
+                2,
                 2);
         boundedManager.registerFactory(new BlockingClosePluginFactory(
-                initialized, closed, slowClosesEntered, releaseSlowCloses, fastCloseDone));
+                initialized, closed, slowCloseEntered, releaseSlowCloses, fastCloseDone));
 
+        AuthenticationIntegration slowA0 = AuthenticationIntegration.builder()
+                .name("slow_a").type("blocking-close").property("endpoint", "a0").build();
         AuthenticationIntegration slowA1 = AuthenticationIntegration.builder()
                 .name("slow_a").type("blocking-close").property("endpoint", "a1").build();
         AuthenticationIntegration slowA2 = AuthenticationIntegration.builder()
@@ -787,34 +789,40 @@ public class AuthenticationPluginManagerTest {
                 .name("fast_b").type("blocking-close")
                 .property("endpoint", "b2").property("block_close", "false").build();
 
+        AuthenticationPluginManager.PluginLease leasedA0 = null;
         try {
+            // A retired plugin still held by an active lease must not consume pending close capacity.
+            leasedA0 = boundedManager.acquireOrCreatePluginLease(slowA0, new Object(), null);
             boundedManager.getPlugin(slowA1);
             boundedManager.getPlugin(slowA2);
+            Assertions.assertTrue(slowCloseEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for slow_a close to block");
             boundedManager.removePlugin("slow_a");
-            Assertions.assertTrue(slowClosesEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for two slow closes to block");
 
-            // While slow_a closes remain blocked, healthy fast_b closes immediately without queuing behind slow_a.
+            // While slow_a occupies one worker with one queued close, fast_b closes immediately on the other worker.
             boundedManager.getPlugin(fastB1);
             boundedManager.removePlugin("fast_b");
             Assertions.assertTrue(fastCloseDone.await(5, TimeUnit.SECONDS),
                     "Healthy plugin close should not be blocked behind unrelated slow closes");
             Assertions.assertTrue(closed.contains("b1"));
 
-            // Exceeding maxPendingRetirementsPerIntegration for slow_a is rejected before creating a 3rd instance.
+            // Exceeding maxPendingClosuresPerIntegration rejects slow_a with continuable SOURCE_UNAVAILABLE.
             AuthenticationException capacityEx = Assertions.assertThrows(AuthenticationException.class,
                     () -> boundedManager.getPlugin(slowA3));
-            Assertions.assertEquals(AuthenticationFailureType.INTERNAL_ERROR, capacityEx.getFailureType());
+            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, capacityEx.getFailureType());
 
             // Unrelated fast_b remains unaffected and can initialize fresh instances.
             Assertions.assertNotNull(boundedManager.getPlugin(fastB2));
         } finally {
+            if (leasedA0 != null) {
+                leasedA0.close();
+            }
             releaseSlowCloses.countDown();
         }
 
         Assertions.assertTrue(boundedManager.awaitPendingClosures(5, TimeUnit.SECONDS));
         Assertions.assertNotNull(boundedManager.getPlugin(slowA3));
-        Assertions.assertTrue(closed.containsAll(Arrays.asList("a1", "a2", "b1")));
+        Assertions.assertTrue(closed.containsAll(Arrays.asList("a0", "a1", "a2", "b1")));
     }
 
     private static void createServiceOnlyJar(Path jarPath, String providerClassName) throws IOException {

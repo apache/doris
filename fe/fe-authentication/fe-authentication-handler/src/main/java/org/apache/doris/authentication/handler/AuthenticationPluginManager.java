@@ -34,8 +34,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,7 +49,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -104,37 +106,38 @@ public class AuthenticationPluginManager {
     private final List<String> apiVersionRejections = new CopyOnWriteArrayList<>();
 
     private static final Object DIRECT_GENERATION_TOKEN = new Object();
-    private static final int DEFAULT_MAX_PENDING_RETIREMENTS = 64;
-    private static final int DEFAULT_MAX_PENDING_RETIREMENTS_PER_INTEGRATION = 4;
+    private static final int DEFAULT_MAX_RETIREMENT_WORKERS = 8;
+    private static final int DEFAULT_MAX_PENDING_CLOSURES_PER_INTEGRATION = 4;
 
     /** Plugin instances by integration name */
     private final Map<String, ManagedPlugin> pluginByIntegration = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<InFlightKey, CompletableFuture<ManagedPlugin>> inFlightInits =
             new ConcurrentHashMap<>();
     private final Object retirementMonitor = new Object();
-    private final Map<String, Integer> pendingRetirementsByIntegration = new HashMap<>();
-    private int pendingRetirements = 0;
+    private final Map<String, PerIntegrationCloseQueue> closeQueues = new HashMap<>();
+    private int pendingClosures = 0;
     private final Object inFlightWaiterMonitor = new Object();
     private int inFlightWaiters = 0;
 
     private final DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager;
     private final ClassLoadingPolicy classLoadingPolicy;
     private final Executor retirementExecutor;
-    private final int maxPendingRetirements;
-    private final int maxPendingRetirementsPerIntegration;
+    private final int maxPendingClosuresPerIntegration;
 
-    private static Executor createRetirementExecutor() {
-        return new ThreadPoolExecutor(
-                0,
-                Integer.MAX_VALUE,
+    private static Executor createRetirementExecutor(int maxWorkers) {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                maxWorkers,
+                maxWorkers,
                 30L,
                 TimeUnit.SECONDS,
-                new SynchronousQueue<>(),
+                new LinkedBlockingQueue<>(),
                 runnable -> {
                     Thread thread = new Thread(runnable, "auth-plugin-retirement");
                     thread.setDaemon(true);
                     return thread;
                 });
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     public AuthenticationPluginManager() {
@@ -148,26 +151,30 @@ public class AuthenticationPluginManager {
     public AuthenticationPluginManager(DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager,
             ClassLoadingPolicy classLoadingPolicy) {
         this(runtimeManager, classLoadingPolicy,
-                DEFAULT_MAX_PENDING_RETIREMENTS, DEFAULT_MAX_PENDING_RETIREMENTS_PER_INTEGRATION);
+                DEFAULT_MAX_RETIREMENT_WORKERS, DEFAULT_MAX_PENDING_CLOSURES_PER_INTEGRATION);
     }
 
     AuthenticationPluginManager(DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager,
             ClassLoadingPolicy classLoadingPolicy,
-            int maxPendingRetirements,
-            int maxPendingRetirementsPerIntegration) {
+            int maxRetirementWorkers,
+            int maxPendingClosuresPerIntegration) {
+        this(runtimeManager,
+                classLoadingPolicy,
+                createRetirementExecutor(validatePositive(maxRetirementWorkers, "maxRetirementWorkers")),
+                maxPendingClosuresPerIntegration);
+    }
+
+    AuthenticationPluginManager(DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager,
+            ClassLoadingPolicy classLoadingPolicy,
+            Executor retirementExecutor,
+            int maxPendingClosuresPerIntegration) {
         this.runtimeManager = Objects.requireNonNull(runtimeManager, "runtimeManager");
         this.classLoadingPolicy = classLoadingPolicy != null
                 ? classLoadingPolicy
                 : ClassLoadingPolicy.defaultPolicy();
-        if (maxPendingRetirements <= 0) {
-            throw new IllegalArgumentException("maxPendingRetirements must be positive");
-        }
-        if (maxPendingRetirementsPerIntegration <= 0) {
-            throw new IllegalArgumentException("maxPendingRetirementsPerIntegration must be positive");
-        }
-        this.maxPendingRetirements = maxPendingRetirements;
-        this.maxPendingRetirementsPerIntegration = maxPendingRetirementsPerIntegration;
-        this.retirementExecutor = createRetirementExecutor();
+        this.retirementExecutor = Objects.requireNonNull(retirementExecutor, "retirementExecutor");
+        this.maxPendingClosuresPerIntegration = validatePositive(
+                maxPendingClosuresPerIntegration, "maxPendingClosuresPerIntegration");
 
         ServiceLoader.load(AuthenticationPluginFactory.class)
                 .forEach(factory -> {
@@ -585,20 +592,22 @@ public class AuthenticationPluginManager {
         return plugin;
     }
 
+    private static int validatePositive(int value, String name) {
+        if (value <= 0) {
+            throw new IllegalArgumentException(name + " must be positive");
+        }
+        return value;
+    }
+
     private void ensureRetirementCapacity(String integrationName) throws AuthenticationException {
         synchronized (retirementMonitor) {
-            int integrationPending = pendingRetirementsByIntegration.getOrDefault(integrationName, 0);
-            if (integrationPending >= maxPendingRetirementsPerIntegration) {
+            PerIntegrationCloseQueue queue = closeQueues.get(integrationName);
+            int integrationPending = queue == null ? 0 : queue.outstanding;
+            if (integrationPending >= maxPendingClosuresPerIntegration) {
                 throw new AuthenticationException(
                         "Too many pending plugin closures for integration '" + integrationName + "' ("
-                                + integrationPending + "/" + maxPendingRetirementsPerIntegration + ")",
-                        AuthenticationFailureType.INTERNAL_ERROR);
-            }
-            if (pendingRetirements >= maxPendingRetirements) {
-                throw new AuthenticationException(
-                        "Too many pending authentication plugin closures across manager ("
-                                + pendingRetirements + "/" + maxPendingRetirements + ")",
-                        AuthenticationFailureType.INTERNAL_ERROR);
+                                + integrationPending + "/" + maxPendingClosuresPerIntegration + ")",
+                        AuthenticationFailureType.SOURCE_UNAVAILABLE);
             }
         }
     }
@@ -659,46 +668,72 @@ public class AuthenticationPluginManager {
         }
     }
 
-    private void onPluginRetired(String integrationName) {
+    private void scheduleAsyncClose(String integrationName, AuthenticationPlugin plugin) {
+        if (plugin == null) {
+            return;
+        }
+        PerIntegrationCloseQueue queue;
+        boolean shouldSubmit = false;
         synchronized (retirementMonitor) {
-            pendingRetirements++;
-            pendingRetirementsByIntegration.merge(integrationName, 1, Integer::sum);
+            queue = closeQueues.computeIfAbsent(integrationName, k -> new PerIntegrationCloseQueue());
+            queue.pending.addLast(plugin);
+            queue.outstanding++;
+            pendingClosures++;
+            if (!queue.running) {
+                queue.running = true;
+                shouldSubmit = true;
+            }
+        }
+        if (shouldSubmit) {
+            submitDrainTask(integrationName, queue);
         }
     }
 
-    private void scheduleAsyncClose(String integrationName, AuthenticationPlugin plugin) {
-        if (plugin == null) {
-            finishPendingRetirement(integrationName);
-            return;
-        }
+    private void submitDrainTask(String integrationName, PerIntegrationCloseQueue queue) {
         try {
-            retirementExecutor.execute(() -> {
-                try {
-                    closePluginSafely(integrationName, plugin);
-                } finally {
-                    finishPendingRetirement(integrationName);
-                }
-            });
+            retirementExecutor.execute(() -> drainCloseQueue(integrationName, queue));
         } catch (RuntimeException e) {
-            finishPendingRetirement(integrationName);
+            synchronized (retirementMonitor) {
+                int dropped = queue.pending.size();
+                queue.pending.clear();
+                queue.running = false;
+                queue.outstanding = Math.max(0, queue.outstanding - dropped);
+                pendingClosures = Math.max(0, pendingClosures - dropped);
+                if (queue.outstanding == 0) {
+                    closeQueues.remove(integrationName, queue);
+                }
+                if (pendingClosures == 0) {
+                    retirementMonitor.notifyAll();
+                }
+            }
             LOG.warn("Failed to schedule async close for integration '{}': {}",
                     integrationName, e.getMessage(), e);
         }
     }
 
-    private void finishPendingRetirement(String integrationName) {
-        synchronized (retirementMonitor) {
-            pendingRetirements = Math.max(0, pendingRetirements - 1);
-            Integer current = pendingRetirementsByIntegration.get(integrationName);
-            if (current != null) {
-                if (current <= 1) {
-                    pendingRetirementsByIntegration.remove(integrationName);
-                } else {
-                    pendingRetirementsByIntegration.put(integrationName, current - 1);
+    private void drainCloseQueue(String integrationName, PerIntegrationCloseQueue queue) {
+        while (true) {
+            AuthenticationPlugin next;
+            synchronized (retirementMonitor) {
+                next = queue.pending.pollFirst();
+                if (next == null) {
+                    queue.running = false;
+                    if (queue.outstanding == 0) {
+                        closeQueues.remove(integrationName, queue);
+                    }
+                    return;
                 }
             }
-            if (pendingRetirements == 0) {
-                retirementMonitor.notifyAll();
+            try {
+                closePluginSafely(integrationName, next);
+            } finally {
+                synchronized (retirementMonitor) {
+                    queue.outstanding = Math.max(0, queue.outstanding - 1);
+                    pendingClosures = Math.max(0, pendingClosures - 1);
+                    if (pendingClosures == 0) {
+                        retirementMonitor.notifyAll();
+                    }
+                }
             }
         }
     }
@@ -715,7 +750,7 @@ public class AuthenticationPluginManager {
         Objects.requireNonNull(unit, "unit");
         long deadlineNanos = System.nanoTime() + unit.toNanos(Math.max(0L, timeout));
         synchronized (retirementMonitor) {
-            while (pendingRetirements > 0) {
+            while (pendingClosures > 0) {
                 long remainingNanos = deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0L) {
                     return false;
@@ -874,6 +909,12 @@ public class AuthenticationPluginManager {
         }
     }
 
+    private static final class PerIntegrationCloseQueue {
+        private final Deque<AuthenticationPlugin> pending = new ArrayDeque<>();
+        private boolean running = false;
+        private int outstanding = 0;
+    }
+
     private static final class ManagedPlugin {
         private final String integrationName;
         private final String type;
@@ -917,11 +958,8 @@ public class AuthenticationPluginManager {
         }
 
         private void retire() {
-            if (retired.compareAndSet(false, true)) {
-                owner.onPluginRetired(integrationName);
-                if (refCount.decrementAndGet() == 0) {
-                    owner.scheduleAsyncClose(integrationName, plugin);
-                }
+            if (retired.compareAndSet(false, true) && refCount.decrementAndGet() == 0) {
+                owner.scheduleAsyncClose(integrationName, plugin);
             }
         }
     }

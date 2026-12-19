@@ -120,14 +120,14 @@ public class AuthenticationService {
         // 2. User binding is mandatory: only try the bound integration
         if (hasUserBinding) {
             AuthenticationIntegration integration = candidates.get(0);
-            try (AuthenticationPluginManager.PluginLease lease = pluginManager.getPluginLease(integration)) {
-                AuthenticationPlugin plugin = lease.getPlugin();
+            try (LeasedCandidate active = resolveCandidateLease(integration)) {
+                AuthenticationPlugin plugin = active.lease.getPlugin();
                 if (!plugin.supports(request)) {
                     throw new AuthenticationException(
                             "No authentication integration supports request for user: " + request.getUsername());
                 }
-                AuthenticationResult result = plugin.authenticate(request, integration);
-                return toOutcome(integration, result);
+                AuthenticationResult result = plugin.authenticate(request, active.integration);
+                return toOutcome(active.integration, result);
             }
         }
 
@@ -137,9 +137,9 @@ public class AuthenticationService {
         boolean anySupported = false;
 
         for (AuthenticationIntegration candidate : candidates) {
-            AuthenticationPluginManager.PluginLease candidateLease;
+            LeasedCandidate resolved;
             try {
-                candidateLease = pluginManager.getPluginLease(candidate);
+                resolved = resolveCandidateLease(candidate);
             } catch (AuthenticationException e) {
                 AuthenticationException wrapped = wrapPreparationException(candidate, e);
                 if (!shouldContinueInChain(wrapped)) {
@@ -149,8 +149,9 @@ public class AuthenticationService {
                 lastFailureResult = AuthenticationResult.failure(wrapped);
                 continue;
             }
-            try (AuthenticationPluginManager.PluginLease activeLease = candidateLease) {
-                AuthenticationPlugin candidatePlugin = activeLease.getPlugin();
+            try (LeasedCandidate active = resolved) {
+                AuthenticationIntegration currentIntegration = active.integration;
+                AuthenticationPlugin candidatePlugin = active.lease.getPlugin();
                 if (!candidatePlugin.supports(request)) {
                     continue;
                 }
@@ -158,22 +159,22 @@ public class AuthenticationService {
 
                 AuthenticationResult result;
                 try {
-                    result = candidatePlugin.authenticate(request, candidate);
+                    result = candidatePlugin.authenticate(request, currentIntegration);
                 } catch (AuthenticationException e) {
                     if (!shouldContinueInChain(e)) {
                         throw e;
                     }
-                    lastFailureIntegration = candidate;
+                    lastFailureIntegration = currentIntegration;
                     lastFailureResult = AuthenticationResult.failure(e);
                     continue;
                 }
                 if (result.isSuccess() || result.isContinue()) {
-                    return toOutcome(candidate, result);
+                    return toOutcome(currentIntegration, result);
                 }
                 if (!shouldContinueInChain(result)) {
-                    return toOutcome(candidate, result);
+                    return toOutcome(currentIntegration, result);
                 }
-                lastFailureIntegration = candidate;
+                lastFailureIntegration = currentIntegration;
                 lastFailureResult = result;
             }
         }
@@ -225,6 +226,50 @@ public class AuthenticationService {
      */
     public BindingResolver getBindingResolver() {
         return bindingResolver;
+    }
+
+    private LeasedCandidate resolveCandidateLease(AuthenticationIntegration candidate)
+            throws AuthenticationException {
+        while (true) {
+            IntegrationRegistry.VersionedIntegration current =
+                    integrationRegistry.resolveCurrent(candidate.getName());
+            if (current == null) {
+                throw new AuthenticationException(
+                        "Authentication integration not found: " + candidate.getName(),
+                        AuthenticationFailureType.MISCONFIGURED);
+            }
+            AuthenticationIntegration currentIntegration = current.getIntegration();
+            Object expectedRevision = current.getRevisionToken();
+            AuthenticationPluginManager.PluginLease lease = pluginManager.acquireOrCreatePluginLease(
+                    currentIntegration,
+                    expectedRevision,
+                    publishAction -> integrationRegistry.runIfCurrentRevision(
+                            currentIntegration.getName(), expectedRevision, publishAction));
+            if (lease == null) {
+                continue;
+            }
+            if (!integrationRegistry.isCurrentRevision(currentIntegration.getName(), expectedRevision)) {
+                lease.close();
+                continue;
+            }
+            return new LeasedCandidate(currentIntegration, lease);
+        }
+    }
+
+    private static final class LeasedCandidate implements AutoCloseable {
+        private final AuthenticationIntegration integration;
+        private final AuthenticationPluginManager.PluginLease lease;
+
+        private LeasedCandidate(
+                AuthenticationIntegration integration, AuthenticationPluginManager.PluginLease lease) {
+            this.integration = integration;
+            this.lease = lease;
+        }
+
+        @Override
+        public void close() {
+            lease.close();
+        }
     }
 
     private AuthenticationOutcome toOutcome(AuthenticationIntegration integration, AuthenticationResult result)
