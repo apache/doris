@@ -63,6 +63,9 @@ public class SplitAssignment {
     private final int queueCapacity;
     private final Object assignLock = new Object();
     private Split sampleSplit = null;
+    private static final long FIRST_SPLIT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private long firstSplitStart;
+    private long firstSplitReady;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
 
@@ -101,21 +104,38 @@ public class SplitAssignment {
     }
 
     public void init() throws UserException {
+        start();
+        awaitFirstSplit();
+    }
+
+    long nanoTime() {
+        return System.nanoTime();
+    }
+
+    void start() throws UserException {
         splitGenerator.startSplit(backendPolicy.numBackends());
+        firstSplitStart = nanoTime();
+    }
+
+    // Waiting for an earlier scan must neither extend this producer's deadline nor
+    // turn a split published on time into a timeout when observed later.
+    void awaitFirstSplit() throws UserException {
         synchronized (assignLock) {
-            final int waitIntervalTimeMillis = 100;
-            final int initTimeoutMillis = 30000; // 30s
-            int waitTotalTime = 0;
-            while (sampleSplit == null && needMoreSplit()) {
-                try {
-                    assignLock.wait(waitIntervalTimeMillis);
-                } catch (InterruptedException e) {
-                    throw new UserException(e.getMessage(), e);
+            while (exception == null && !isStopped.get()) {
+                boolean ready = sampleSplit != null || scheduleFinished.get();
+                long elapsed = (ready ? firstSplitReady : nanoTime()) - firstSplitStart;
+                long remaining = FIRST_SPLIT_TIMEOUT_NANOS - elapsed;
+                if (remaining < 0 || (!ready && remaining == 0)) {
+                    throw new UserException("Failed to get first split after waiting for 30 seconds.");
                 }
-                waitTotalTime += waitIntervalTimeMillis;
-                if (waitTotalTime > initTimeoutMillis) {
-                    throw new UserException("Failed to get first split after waiting for "
-                            + (waitTotalTime / 1000) + " seconds.");
+                if (ready) {
+                    return;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(assignLock, remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new UserException(e.getMessage(), e);
                 }
             }
         }
@@ -167,6 +187,7 @@ public class SplitAssignment {
         synchronized (assignLock) {
             if (sampleSplit == null) {
                 sampleSplit = splits.iterator().next();
+                firstSplitReady = nanoTime();
                 assignLock.notifyAll();
             }
         }
@@ -311,7 +332,12 @@ public class SplitAssignment {
     }
 
     public void finishSchedule() {
-        scheduleFinished.set(true);
+        synchronized (assignLock) {
+            if (!scheduleFinished.get() && sampleSplit == null) {
+                firstSplitReady = nanoTime();
+            }
+            scheduleFinished.set(true);
+        }
         notifyAssignment();
     }
 

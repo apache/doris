@@ -698,6 +698,10 @@ public class IcebergScanNode extends FileQueryScanNode {
     }
 
     public void createScanRangeLocations() throws UserException {
+        startIcebergRanges(true).finish();
+    }
+
+    private ScanRangeCompletion startIcebergRanges(boolean reportProfile) throws UserException {
         Schema scanSchema = getQuerySchema();
         // Metadata (system) table scans never resolve physical data columns by name, so a malformed
         // name-mapping property must not fail them. Data scans are validated here instead: a
@@ -741,9 +745,12 @@ public class IcebergScanNode extends FileQueryScanNode {
         plannedScanSchema = scanSchema;
         plannedNameMapping = nameMapping;
         enableCurrentIcebergScanSemantics();
-        super.createScanRangeLocations();
-
-        initializeIcebergSchemaInfo(nameMapping, scanSchema, equalityDeleteFieldIds);
+        ScanRangeCompletion ranges = startScanRangeLocations(reportProfile);
+        Set<Integer> deleteFields = equalityDeleteFieldIds;
+        return () -> {
+            ranges.finish();
+            initializeIcebergSchemaInfo(nameMapping, scanSchema, deleteFields);
+        };
     }
 
     @VisibleForTesting
@@ -2321,6 +2328,71 @@ public class IcebergScanNode extends FileQueryScanNode {
                     first.uniqueStatementScan = false;
                 }
             }
+        }
+    }
+
+    // Bound outstanding first-split waits per statement. The existing fair scheduler still
+    // controls producer admission and per-scan backpressure. No planner state changes threads.
+    private static final int MAX_PENDING_SCANS = 4;
+
+    boolean canOverlapSplitPlanning() {
+        return uniqueStatementScan && !isSystemTable && isBatchModeEnabled();
+    }
+
+    ScanRangeCompletion startFinalization(boolean reportProfile) throws UserException {
+        beginScanFinalization(reportProfile);
+        ScanRangeCompletion ranges = startIcebergRanges(reportProfile);
+        return () -> {
+            ranges.finish();
+            finishScanFinalization(reportProfile);
+        };
+    }
+
+    /** Start consecutive independent scans, then publish their ranges in plan order. */
+    public static void finalizeScans(List<ScanNode> scans) throws UserException {
+        int index = 0;
+        while (index < scans.size()) {
+            int end = index;
+            while (end < scans.size() && end - index < MAX_PENDING_SCANS
+                    && scans.get(end) instanceof IcebergScanNode
+                    && ((IcebergScanNode) scans.get(end)).canOverlapSplitPlanning()) {
+                end++;
+            }
+            if (end - index < 2) {
+                scans.get(index++).finalizeForNereids();
+                continue;
+            }
+            List<ScanRangeCompletion> pending = new ArrayList<>(end - index);
+            int started = index;
+            try {
+                while (started < end) {
+                    IcebergScanNode scan = (IcebergScanNode) scans.get(started++);
+                    try {
+                        // SummaryProfile has one set of timestamps. As in serial execution,
+                        // keep the last scan as the sole writer of the final interval.
+                        pending.add(scan.startFinalization(started == end));
+                    } catch (UserException | RuntimeException failure) {
+                        // Earlier scans must report their results first, as in serial planning.
+                        pending.add(() -> {
+                            throw failure;
+                        });
+                        break;
+                    }
+                }
+                for (ScanRangeCompletion completion : pending) {
+                    completion.finish();
+                }
+            } catch (UserException | RuntimeException | Error failure) {
+                for (int i = index; i < started; i++) {
+                    try {
+                        ((IcebergScanNode) scans.get(i)).stop();
+                    } catch (RuntimeException cleanup) {
+                        failure.addSuppressed(cleanup);
+                    }
+                }
+                throw failure;
+            }
+            index = end;
         }
     }
 

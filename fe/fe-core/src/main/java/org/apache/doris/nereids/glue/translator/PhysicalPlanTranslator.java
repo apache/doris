@@ -336,12 +336,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
         IcebergScanNode.prepareStatementScanTaskReuse(context.getScanNodes());
-        for (ScanNode scanNode : context.getScanNodes()) {
-            try {
-                scanNode.finalizeForNereids();
-            } catch (Exception e) {
-                throw new RuntimeException(e.getMessage(), e);
-            }
+        try {
+            IcebergScanNode.finalizeScans(context.getScanNodes());
+        } catch (Exception e) {
+            throw new RuntimeException(e.getMessage(), e);
         }
 
         if (isSimpleQuery(physicalPlan)) {
