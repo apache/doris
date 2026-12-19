@@ -267,6 +267,15 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
         return super.visitTableValuedFunction(ctx);
     }
 
+    // insert into tvf
+    @Override
+    public LogicalPlan visitInsertIntoTVF(DorisParser.InsertIntoTVFContext ctx) {
+        DorisParser.PropertyItemListContext properties = ctx.tvfProperties;
+        encryptProperty(visitPropertyItemList(properties), properties.start.getStartIndex(),
+                properties.stop.getStopIndex());
+        return super.visitInsertIntoTVF(ctx);
+    }
+
     // create job select tvf
     @Override
     public LogicalPlan visitCreateScheduledJob(DorisParser.CreateScheduledJobContext ctx) {

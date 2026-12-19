@@ -58,7 +58,6 @@ import org.apache.doris.nereids.trees.plans.Explainable;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.algebra.InlineTable;
-import org.apache.doris.nereids.trees.plans.algebra.TVFRelation;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
@@ -905,7 +904,8 @@ public class InsertIntoTableCommand extends Command
 
     @Override
     public boolean needAuditEncryption() {
-        return originLogicalQuery.anyMatch(node -> node instanceof TVFRelation);
+        return NeedAuditEncryption.readsTableValuedFunction(originLogicalQuery)
+                || cte.map(NeedAuditEncryption::readsTableValuedFunction).orElse(false);
     }
 
     /**

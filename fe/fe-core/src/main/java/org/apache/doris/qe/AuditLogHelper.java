@@ -38,6 +38,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.InlineTable;
 import org.apache.doris.nereids.trees.plans.algebra.OneRowRelation;
 import org.apache.doris.nereids.trees.plans.commands.Command;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
@@ -414,7 +415,11 @@ public class AuditLogHelper {
             encryptSql = isSyntaxErr ? "Syntax Error" : auditSqlRedactor.apply(origStmt);
         } else if (parsedStmt instanceof LogicalPlanAdapter) {
             LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
-            if ((logicalPlan instanceof NeedAuditEncryption)) {
+            if (parsedStmt.isExplain() || logicalPlan instanceof ExplainCommand) {
+                // Once an EXPLAIN runs, the statement is the plan it explains, which may no longer hold the
+                // table-valued functions the EXPLAIN reads or writes; so the text of every EXPLAIN is masked.
+                encryptSql = NeedAuditEncryption.maskSql(origStmt, false);
+            } else if ((logicalPlan instanceof NeedAuditEncryption)) {
                 encryptSql = ((NeedAuditEncryption) logicalPlan).geneEncryptionSQL(origStmt);
             }
         } else {
