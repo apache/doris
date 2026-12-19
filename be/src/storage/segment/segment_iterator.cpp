@@ -783,6 +783,17 @@ void compact_unordered_row_ranges(DorisVector<RowRange>& seek_ranges) {
 }
 } // namespace
 
+struct SegmentIterator::ShortKeySeekContext {
+    const ReadSchema* schema = nullptr;
+    MutableColumns block;
+    std::vector<std::unique_ptr<ColumnIterator>> iterators;
+};
+
+bool SegmentIterator::_use_primary_key_index() const {
+    return _segment->_tablet_schema->keys_type() == UNIQUE_KEYS &&
+           _segment->get_primary_key_index() != nullptr;
+}
+
 Status SegmentIterator::_get_row_ranges_by_keys() {
     SCOPED_RAW_TIMER(&_opts.stats->generate_row_ranges_by_keys_ns);
     DorisMetrics::instance()->segment_row_total->increment(num_rows());
@@ -801,22 +812,23 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         return Status::OK();
     }
 
+    ShortKeySeekContext seek_ctx;
     DorisVector<RowRange> seek_ranges;
     bool ordered = true;
     for (const auto& key_range : _opts.key_ranges) {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
-        RETURN_IF_ERROR(_prepare_seek(key_range));
+        RETURN_IF_ERROR(_prepare_seek(key_range, seek_ctx));
         if (key_range.upper_key != nullptr) {
             // If client want to read upper_bound, the include_upper is true. So we
             // should get the first ordinal at which key is larger than upper_bound.
             // So we call _lookup_ordinal with include_upper's negate
             RETURN_IF_ERROR(_lookup_ordinal(*key_range.upper_key, !key_range.include_upper,
-                                            num_rows(), &upper_rowid));
+                                            num_rows(), seek_ctx, &upper_rowid));
         }
         if (upper_rowid > 0 && key_range.lower_key != nullptr) {
             RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
-                                            upper_rowid, &lower_rowid));
+                                            upper_rowid, seek_ctx, &lower_rowid));
         }
         DCHECK_LE(lower_rowid, upper_rowid);
         // A seek that lands between existing keys contributes no rows.
@@ -854,11 +866,12 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
     return Status::OK();
 }
 
-// Set up environment for the following seek.
-Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_range) {
-    // TabletReader builds every bound from the same TabletSchema and scan-key width. The seek
-    // block and iterators are initialized once and reused by all ranges, so their schemas must be
-    // identical.
+Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_range,
+                                      ShortKeySeekContext& ctx) {
+    if (_use_primary_key_index()) {
+        return Status::OK();
+    }
+
     auto check_same_key_schema = [](const ReadSchema& lhs, const ReadSchema& rhs) {
         DORIS_CHECK_EQ(lhs.num_read_columns(), rhs.num_read_columns());
         for (size_t ordinal = 0; ordinal < lhs.num_read_columns(); ++ordinal) {
@@ -877,48 +890,36 @@ Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_ra
     if (key_schema == nullptr) {
         return Status::OK();
     }
-    if (!_seek_schema) {
-        _seek_schema = std::make_unique<ReadSchema>(*key_schema);
-    } else {
-        check_same_key_schema(*_seek_schema, *key_schema);
-    }
-    // todo(wb) need refactor here, when using pk to search, _seek_block is useless
-    if (_seek_block.empty()) {
-        auto seek_block = _seek_schema->create_read_block();
-        _seek_block = std::move(seek_block).mutate_columns();
+    if (ctx.schema != nullptr) {
+        check_same_key_schema(*ctx.schema, *key_schema);
+        return Status::OK();
     }
 
-    // The seek key schema covers the leading key columns of the TABLET schema;
-    // a key column may not be part of the read schema at all. Reuse the shared
-    // iterator when it is, otherwise the seek path owns a dedicated one.
-    if (_seek_column_iterators.empty()) {
-        _seek_column_iterators.resize(_seek_schema->num_read_columns(), nullptr);
-    }
-    for (size_t i = 0; i < _seek_schema->num_read_columns(); ++i) {
-        if (_seek_column_iterators[i] != nullptr) {
-            continue;
-        }
-        const TabletColumn* col = _seek_schema->column(i);
-        int32_t read_ordinal = _schema->ordinal_by_uid(col->unique_id());
-        if (read_ordinal >= 0 && _column_iterators[read_ordinal] != nullptr) {
-            _seek_column_iterators[i] = _column_iterators[read_ordinal].get();
-            continue;
-        }
+    // Build full-value seek iterators directly from ColumnReader to bypass scan access_paths
+    // (OFFSET_ONLY / NULL_MAP_ONLY) without cloning StorageReadOptions.
+    const ColumnIteratorOptions iter_opts {
+            .use_page_cache = _opts.use_page_cache,
+            .file_reader = _file_reader.get(),
+            .stats = _opts.stats,
+            .io_ctx = _opts.io_ctx,
+            .file_read_ahead = _opts.file_read_ahead,
+    };
+
+    std::vector<std::unique_ptr<ColumnIterator>> iterators;
+    iterators.reserve(key_schema->num_read_columns());
+    for (size_t i = 0; i < key_schema->num_read_columns(); ++i) {
+        const TabletColumn* col = key_schema->column(i);
+        std::shared_ptr<ColumnReader> reader;
+        RETURN_IF_ERROR(_segment->_get_column_reader_for_read(*col, _opts, &reader));
         std::unique_ptr<ColumnIterator> iter;
-        RETURN_IF_ERROR(
-                _segment->new_column_iterator(*col, &iter, &_opts, &_variant_sparse_column_cache));
-        ColumnIteratorOptions iter_opts {
-                .use_page_cache = _opts.use_page_cache,
-                .file_reader = _file_reader.get(),
-                .stats = _opts.stats,
-                .io_ctx = _opts.io_ctx,
-                .file_read_ahead = _opts.file_read_ahead,
-        };
+        RETURN_IF_ERROR(reader->new_iterator(&iter, col, &_opts));
         RETURN_IF_ERROR(iter->init(iter_opts));
-        _seek_column_iterators[i] = iter.get();
-        _owned_seek_column_iterators.emplace_back(std::move(iter));
+        iterators.push_back(std::move(iter));
     }
 
+    ctx.block = key_schema->create_read_block().mutate_columns();
+    ctx.iterators = std::move(iterators);
+    ctx.schema = key_schema;
     return Status::OK();
 }
 
@@ -2316,13 +2317,23 @@ Status SegmentIterator::_init_index_iterators() {
     return Status::OK();
 }
 
+static int compare_short_key_with_seek_block(const RowCursor& key, const MutableColumns& seek_block,
+                                             size_t num_key_cols) {
+    for (uint32_t i = 0; i < num_key_cols; ++i) {
+        auto ord = key.field(i) <=> (*seek_block[i])[0];
+        if (ord != std::strong_ordering::equal) {
+            return ord == std::strong_ordering::less ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
 Status SegmentIterator::_lookup_ordinal(const RowCursor& key, bool is_include, rowid_t upper_bound,
-                                        rowid_t* rowid) {
-    if (_segment->_tablet_schema->keys_type() == UNIQUE_KEYS &&
-        _segment->get_primary_key_index() != nullptr) {
+                                        ShortKeySeekContext& ctx, rowid_t* rowid) {
+    if (_use_primary_key_index()) {
         return _lookup_ordinal_from_pk_index(key, is_include, rowid);
     }
-    return _lookup_ordinal_from_sk_index(key, is_include, upper_bound, rowid);
+    return _lookup_ordinal_from_sk_index(key, is_include, upper_bound, ctx, rowid);
 }
 
 // look up one key to get its ordinal at which can get data by using short key index.
@@ -2335,7 +2346,8 @@ Status SegmentIterator::_lookup_ordinal(const RowCursor& key, bool is_include, r
 // 2. binary search to find exact ordinal that match the input condition
 // Make is_include template to reduce branch
 Status SegmentIterator::_lookup_ordinal_from_sk_index(const RowCursor& key, bool is_include,
-                                                      rowid_t upper_bound, rowid_t* rowid) {
+                                                      rowid_t upper_bound, ShortKeySeekContext& ctx,
+                                                      rowid_t* rowid) const {
     const ShortKeyIndexDecoder* sk_index_decoder = _segment->get_short_key_index();
     DCHECK(sk_index_decoder != nullptr);
 
@@ -2371,8 +2383,8 @@ Status SegmentIterator::_lookup_ordinal_from_sk_index(const RowCursor& key, bool
     // binary search to find the exact key
     while (start < end) {
         rowid_t mid = (start + end) / 2;
-        RETURN_IF_ERROR(_seek_and_peek(mid));
-        int cmp = _compare_short_key_with_seek_block(key, num_key_cols);
+        RETURN_IF_ERROR(_seek_and_peek(mid, ctx));
+        int cmp = compare_short_key_with_seek_block(key, ctx.block, num_key_cols);
         if (cmp > 0) {
             start = mid + 1;
         } else if (cmp == 0) {
@@ -2462,22 +2474,19 @@ Status SegmentIterator::_lookup_ordinal_from_pk_index(const RowCursor& key, bool
     return Status::OK();
 }
 
-// seek to the row and load that row to _seek_block
-Status SegmentIterator::_seek_and_peek(rowid_t rowid) {
+Status SegmentIterator::_seek_and_peek(rowid_t rowid, ShortKeySeekContext& ctx) const {
     {
         _opts.stats->block_init_seek_num += 1;
         SCOPED_RAW_TIMER(&_opts.stats->block_init_seek_ns);
-        for (size_t i = 0; i < _seek_schema->num_read_columns(); ++i) {
-            RETURN_IF_ERROR(_seek_column_iterators[i]->seek_to_ordinal(rowid));
+        for (auto& iter : ctx.iterators) {
+            RETURN_IF_ERROR(iter->seek_to_ordinal(rowid));
         }
     }
 
-    //note(wb) reset _seek_block for memory reuse
-    // it is easier to use row based memory layout for clear memory
-    for (size_t i = 0; i < _seek_schema->num_read_columns(); ++i) {
-        _seek_block[i]->clear();
+    for (size_t i = 0; i < ctx.iterators.size(); ++i) {
+        ctx.block[i]->clear();
         size_t num_rows = 1;
-        RETURN_IF_ERROR(_seek_column_iterators[i]->next_batch(&num_rows, _seek_block[i]));
+        RETURN_IF_ERROR(ctx.iterators[i]->next_batch(&num_rows, ctx.block[i]));
         if (num_rows != 1) {
             return Status::Error<ErrorCode::INTERNAL_ERROR>("nrows(1) != rows_read({})", num_rows);
         }

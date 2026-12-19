@@ -126,19 +126,25 @@ private:
     // Pass the pruned row selection and dependency role to every independently planned column.
     void _prepare_scan_read_ahead();
 
+    struct ShortKeySeekContext;
+    bool _use_primary_key_index() const;
+
     // calculate row ranges that fall into requested key ranges using short key index
     [[nodiscard]] Status _get_row_ranges_by_keys();
-    [[nodiscard]] Status _prepare_seek(const StorageReadOptions::KeyRange& key_range);
+    [[nodiscard]] Status _prepare_seek(const StorageReadOptions::KeyRange& key_range,
+                                       ShortKeySeekContext& ctx);
     [[nodiscard]] Status _lookup_ordinal(const RowCursor& key, bool is_include, rowid_t upper_bound,
-                                         rowid_t* rowid);
+                                         ShortKeySeekContext& ctx, rowid_t* rowid);
     // lookup the ordinal of given key from short key index
     // the returned rowid is rowid in primary index, not the rowid encoded in primary key
     [[nodiscard]] Status _lookup_ordinal_from_sk_index(const RowCursor& key, bool is_include,
-                                                       rowid_t upper_bound, rowid_t* rowid);
+                                                       rowid_t upper_bound,
+                                                       ShortKeySeekContext& ctx,
+                                                       rowid_t* rowid) const;
     // lookup the ordinal of given key from primary key index
     [[nodiscard]] Status _lookup_ordinal_from_pk_index(const RowCursor& key, bool is_include,
                                                        rowid_t* rowid);
-    [[nodiscard]] Status _seek_and_peek(rowid_t rowid);
+    [[nodiscard]] Status _seek_and_peek(rowid_t rowid, ShortKeySeekContext& ctx) const;
 
     // calculate row ranges that satisfy requested column conditions using various column index
     [[nodiscard]] Status _get_row_ranges_by_column_conditions();
@@ -279,18 +285,6 @@ private:
     bool _prune_column(ColumnId cid, MutableColumnPtr& column, size_t num_of_defaults);
 
     Status _construct_compound_expr_context();
-
-    // Both the key cursor and _seek_block lay out the leading tablet key
-    // columns densely, so position i addresses the same column in both.
-    int _compare_short_key_with_seek_block(const RowCursor& key, size_t num_key_cols) {
-        for (uint32_t i = 0; i < num_key_cols; ++i) {
-            auto ord = key.field(i) <=> (*_seek_block[i])[0];
-            if (ord != std::strong_ordering::equal) {
-                return ord == std::strong_ordering::less ? -1 : 1;
-            }
-        }
-        return 0;
-    }
 
     Status _convert_column_to_expected_type(ColumnId column_id);
     Status _convert_to_expected_type(const std::vector<ColumnId>& ordinals);
@@ -437,18 +431,6 @@ private:
     // make a copy of `_opts.column_predicates` in order to make local changes
     std::vector<std::shared_ptr<ColumnPredicate>> _col_predicates;
     VExprContextSPtrs _common_expr_ctxs_push_down;
-    // row schema of the key to seek
-    // only used in `_get_row_ranges_by_keys`
-    std::unique_ptr<ReadSchema> _seek_schema;
-    // used to binary search the rowid for a given key
-    // only used in `_get_row_ranges_by_keys`
-    MutableColumns _seek_block;
-    // Per-seek-schema-ordinal column iterators for the short-key seek path.
-    // Points into _column_iterators when the key column is also read, otherwise
-    // into _owned_seek_column_iterators (a seek key column may not be part of
-    // the read schema at all).
-    std::vector<ColumnIterator*> _seek_column_iterators;
-    std::vector<std::unique_ptr<ColumnIterator>> _owned_seek_column_iterators;
 
     io::FileReaderSPtr _file_reader;
 
