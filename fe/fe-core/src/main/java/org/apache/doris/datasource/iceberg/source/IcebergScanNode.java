@@ -263,6 +263,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     private String cachedFsIdentifier;
 
     private Boolean isBatchMode = null;
+    private int manifestWidth;
     private Boolean canUseSnapshotCount = null;
     private boolean isSystemTable = false;
 
@@ -698,6 +699,11 @@ public class IcebergScanNode extends FileQueryScanNode {
     }
 
     public void createScanRangeLocations() throws UserException {
+        startIcebergRanges(true, false).finish();
+    }
+
+    private ScanRangeCompletion startIcebergRanges(boolean reportProfile, boolean overlap)
+            throws UserException {
         Schema scanSchema = getQuerySchema();
         // Metadata (system) table scans never resolve physical data columns by name, so a malformed
         // name-mapping property must not fail them. Data scans are validated here instead: a
@@ -741,9 +747,12 @@ public class IcebergScanNode extends FileQueryScanNode {
         plannedScanSchema = scanSchema;
         plannedNameMapping = nameMapping;
         enableCurrentIcebergScanSemantics();
-        super.createScanRangeLocations();
-
-        initializeIcebergSchemaInfo(nameMapping, scanSchema, equalityDeleteFieldIds);
+        ScanRangeCompletion ranges = startScanRangeLocations(reportProfile, overlap);
+        Set<Integer> deleteFields = equalityDeleteFieldIds;
+        return () -> {
+            ranges.finish();
+            initializeIcebergSchemaInfo(nameMapping, scanSchema, deleteFields);
+        };
     }
 
     @VisibleForTesting
@@ -1764,6 +1773,9 @@ public class IcebergScanNode extends FileQueryScanNode {
 
             @Override
             public List<Split> getNextBatch() throws Exception {
+                if (tasks == null) {
+                    splitAssignment.startFirstSplitTimer();
+                }
                 return preExecutionAuthenticator.execute(() -> {
                     if (tasks == null) {
                         tasks = planFileScanTask(scan);
@@ -2322,6 +2334,113 @@ public class IcebergScanNode extends FileQueryScanNode {
                 }
             }
         }
+    }
+
+    // Bound outstanding first-split waits per statement. The existing fair scheduler still
+    // controls producer admission and per-scan backpressure. No planner state changes threads.
+    private static final int MAX_PENDING_SCANS = 4;
+
+    int overlapWidth() {
+        // A compatibility fallback may enumerate tasks synchronously, before split production.
+        if (!uniqueStatementScan || isSystemTable || !isBatchModeEnabled()
+                || hasSmoothUpgradeSourceBackend(backendPolicy.getBackends()) || !isBatchMode()) {
+            return 0;
+        }
+        return manifestWidth;
+    }
+
+    ScanRangeCompletion startFinalization(boolean reportProfile) throws UserException {
+        beginScanFinalization(reportProfile);
+        ScanRangeCompletion ranges = startIcebergRanges(reportProfile, true);
+        return () -> {
+            ranges.finish();
+            finishScanFinalization(reportProfile);
+        };
+    }
+
+    /** Start consecutive independent scans, then publish their ranges in plan order. */
+    public static void finalizeScans(List<ScanNode> scans) throws UserException {
+        finalizeScans(scans, Config.external_scan_split_threads, Config.external_scan_metadata_threads,
+                Config.external_scan_task_queue_capacity);
+    }
+
+    @VisibleForTesting
+    static void finalizeScans(List<ScanNode> scans, int splitThreads, int metadataThreads, int queueCapacity)
+            throws UserException {
+        // A first batch can leave both a split worker and manifest reads running. Decide
+        // before starting any producer, accounting for later scans even across groups.
+        if (!canOverlap(scans, splitThreads, metadataThreads, queueCapacity)) {
+            for (ScanNode scan : scans) {
+                scan.finalizeForNereids();
+            }
+            return;
+        }
+
+        for (int index = 0; index < scans.size(); index += MAX_PENDING_SCANS) {
+            int end = Math.min(scans.size(), index + MAX_PENDING_SCANS);
+            if (end - index == 1) {
+                scans.get(index).finalizeForNereids();
+                return;
+            }
+            List<ScanRangeCompletion> pending = new ArrayList<>(end - index);
+            int started = index;
+            try {
+                while (started < end) {
+                    IcebergScanNode scan = (IcebergScanNode) scans.get(started++);
+                    try {
+                        // SummaryProfile has one set of timestamps. As in serial execution,
+                        // keep the last scan as the sole writer of the final interval.
+                        pending.add(scan.startFinalization(started == end));
+                    } catch (UserException | RuntimeException failure) {
+                        // Earlier scans must report their results first, as in serial planning.
+                        pending.add(() -> {
+                            throw failure;
+                        });
+                        break;
+                    }
+                }
+                for (ScanRangeCompletion completion : pending) {
+                    completion.finish();
+                }
+            } catch (UserException | RuntimeException | Error failure) {
+                for (int i = index; i < started; i++) {
+                    try {
+                        ((IcebergScanNode) scans.get(i)).stop();
+                    } catch (RuntimeException cleanup) {
+                        failure.addSuppressed(cleanup);
+                    }
+                }
+                throw failure;
+            }
+        }
+    }
+
+    private static boolean canOverlap(List<ScanNode> scans, int splitThreads, int metadataThreads, int queueCapacity)
+            throws UserException {
+        int slots = Math.min(metadataThreads, queueCapacity);
+        if (scans.size() < 2 || scans.size() > splitThreads || scans.size() > slots) {
+            return false;
+        }
+        for (int i = 0; i < scans.size(); ++i) {
+            if (!(scans.get(i) instanceof IcebergScanNode)) {
+                return false;
+            }
+            int width;
+            try {
+                width = ((IcebergScanNode) scans.get(i)).overlapWidth();
+            } catch (RuntimeException failure) {
+                // Inspecting the snapshot of a later scan must not mask an earlier error.
+                for (int j = 0; j < i; ++j) {
+                    scans.get(j).finalizeForNereids();
+                }
+                throw failure;
+            }
+            if (width <= 0 || width > slots) {
+                return false;
+            }
+            slots -= width;
+        }
+        return true;
     }
 
     private <T> List<T> getOrPlanSerializedIcebergTasks(
@@ -3361,9 +3480,10 @@ public class IcebergScanNode extends FileQueryScanNode {
 
         try {
             return preExecutionAuthenticator.execute(() -> {
+                Snapshot snapshot = createTableScan().snapshot();
+                List<ManifestFile> data = snapshot.dataManifests(icebergTable.io());
                 try (CloseableIterator<ManifestFile> matchingManifest =
-                        IcebergUtils.getMatchingManifest(
-                                createTableScan().snapshot().dataManifests(icebergTable.io()),
+                        IcebergUtils.getMatchingManifest(data,
                                 DorisDataTableScan.specsForScan(createTableScan()),
                                 createTableScan().filter()).iterator()) {
                     int cnt = 0;
@@ -3371,6 +3491,8 @@ public class IcebergScanNode extends FileQueryScanNode {
                         ManifestFile next = matchingManifest.next();
                         cnt += next.addedFilesCount() + next.existingFilesCount();
                         if (cnt >= sessionVariable.getNumFilesInBatchMode()) {
+                            // Iceberg loads both lists together. Deletes finish before data reads start.
+                            manifestWidth = Math.max(data.size(), snapshot.deleteManifests(icebergTable.io()).size());
                             isBatchMode = true;
                             return true;
                         }

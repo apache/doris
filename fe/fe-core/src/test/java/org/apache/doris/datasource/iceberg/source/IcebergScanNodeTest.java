@@ -1102,6 +1102,168 @@ public class IcebergScanNodeTest {
         }
     }
 
+    private static final class RecordingScan extends TestIcebergScanNode {
+        final List<String> events;
+        final String label;
+        boolean failOnAdmission;
+        int width = 1;
+        boolean reportsProfile;
+        boolean failOnStart;
+        boolean failOnFinish;
+
+        RecordingScan(List<String> events, String label) {
+            super(new SessionVariable());
+            this.events = events;
+            this.label = label;
+        }
+
+        @Override
+        int overlapWidth() {
+            if (failOnAdmission) {
+                throw new IllegalStateException("admission failed");
+            }
+            return width;
+        }
+
+        @Override
+        ScanRangeCompletion startFinalization(boolean reportProfile) throws UserException {
+            events.add("start" + label);
+            this.reportsProfile = reportProfile;
+            if (failOnStart) {
+                throw new UserException("start failed");
+            }
+            return () -> {
+                events.add("finish" + label);
+                if (failOnFinish) {
+                    throw new UserException("finish failed");
+                }
+            };
+        }
+
+        @Override
+        public void finalizeForNereids() throws UserException {
+            events.add("serial" + label);
+            if (failOnFinish) {
+                throw new UserException("finish failed");
+            }
+        }
+
+        @Override
+        public void stop() {
+            events.add("stop" + label);
+        }
+    }
+
+    @Test
+    public void testSplitPlanningIsBoundedAndPublishesInOrder() throws Exception {
+        List<String> events = new ArrayList<>();
+        RecordingScan a = new RecordingScan(events, "a");
+        RecordingScan d = new RecordingScan(events, "d");
+        IcebergScanNode.finalizeScans(Arrays.asList(a, new RecordingScan(events, "b"),
+                new RecordingScan(events, "c"), d, new RecordingScan(events, "e")));
+        Assert.assertFalse(a.reportsProfile);
+        Assert.assertTrue(d.reportsProfile);
+        Assert.assertEquals(Arrays.asList("starta", "startb", "startc", "startd",
+                "finisha", "finishb", "finishc", "finishd", "seriale"), events);
+    }
+
+    @Test
+    public void testSplitPlanningRespectsBothPoolsAndQueueCapacity() throws Exception {
+        for (int[] limits : new int[][] {
+                {2, 1, 128}, {1, 2, 128}, {4, 4, 1}, {4, 2, 128}, {4, 4, 2}, {2, 4, 128}}) {
+            List<String> events = new ArrayList<>();
+            IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"),
+                    new RecordingScan(events, "b"), new RecordingScan(events, "c")),
+                    limits[0], limits[1], limits[2]);
+            Assert.assertEquals(Arrays.toString(limits), Arrays.asList("seriala", "serialb", "serialc"), events);
+        }
+    }
+
+    @Test
+    public void testFirstSplitReservesFullManifestWindows() throws Exception {
+        for (int workers : new int[] {2, 3, 4}) {
+            List<String> events = new ArrayList<>();
+            RecordingScan a = new RecordingScan(events, "a");
+            RecordingScan b = new RecordingScan(events, "b");
+            a.width = 2;
+            b.width = 2;
+            IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, workers, 128);
+            Assert.assertEquals(workers == 4
+                    ? Arrays.asList("starta", "startb", "finisha", "finishb")
+                    : Arrays.asList("seriala", "serialb"), events);
+        }
+    }
+
+    @Test
+    public void testLaterSnapshotFailureDoesNotMaskEarlierPlanningFailure() {
+        List<String> events = new ArrayList<>();
+        RecordingScan a = new RecordingScan(events, "a");
+        RecordingScan b = new RecordingScan(events, "b");
+        a.failOnFinish = true;
+        b.failOnAdmission = true;
+        UserException failure = Assert.assertThrows(UserException.class,
+                () -> IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, 2, 128));
+        Assert.assertTrue(failure.getMessage().contains("finish failed"));
+        Assert.assertEquals(Arrays.asList("seriala"), events);
+    }
+
+    @Test
+    public void testFirstBatchDoesNotReleaseManifestBudget() throws Exception {
+        // A and B can each return a full batch while their second manifest is still loading.
+        for (int workers : new int[] {4, 7}) {
+            List<String> events = new ArrayList<>();
+            RecordingScan a = new RecordingScan(events, "a");
+            RecordingScan b = new RecordingScan(events, "b");
+            RecordingScan c = new RecordingScan(events, "c");
+            a.width = 2;
+            b.width = 2;
+            c.width = 3;
+            IcebergScanNode.finalizeScans(Arrays.asList(a, b, c), 4, workers, 128);
+            Assert.assertEquals(workers == 4
+                    ? Arrays.asList("seriala", "serialb", "serialc")
+                    : Arrays.asList("starta", "startb", "startc", "finisha", "finishb", "finishc"), events);
+        }
+    }
+
+    @Test
+    public void testSynchronousScanPreventsSpeculativeStarts() throws Exception {
+        List<String> events = new ArrayList<>();
+        RecordingScan b = new RecordingScan(events, "b");
+        b.width = 0;
+        IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"), b), 2, 2, 128);
+        Assert.assertEquals(Arrays.asList("seriala", "serialb"), events);
+    }
+
+    @Test
+    public void testEarlierPlanningErrorPrecedesLaterStartupFailure() {
+        List<String> events = new ArrayList<>();
+        RecordingScan a = new RecordingScan(events, "a");
+        RecordingScan b = new RecordingScan(events, "b");
+        a.failOnFinish = true;
+        b.failOnStart = true;
+        UserException failure = Assert.assertThrows(UserException.class,
+                () -> IcebergScanNode.finalizeScans(Arrays.asList(a, b, new RecordingScan(events, "c"))));
+        Assert.assertTrue(failure.getMessage().contains("finish failed"));
+        Assert.assertEquals(Arrays.asList("starta", "startb", "finisha", "stopa", "stopb"), events);
+    }
+
+    @Test
+    public void testPlanningFailureStopsStartedScansOnly() {
+        List<String> events = new ArrayList<>();
+        RecordingScan a = new RecordingScan(events, "a");
+        RecordingScan b = new RecordingScan(events, "b");
+        RecordingScan c = new RecordingScan(events, "c");
+        b.failOnStart = true;
+        Assert.assertThrows(UserException.class, () -> IcebergScanNode.finalizeScans(Arrays.asList(a, b, c)));
+        Assert.assertEquals(Arrays.asList("starta", "startb", "finisha", "stopa", "stopb"), events);
+        events.clear();
+        b.failOnStart = false;
+        b.failOnFinish = true;
+        Assert.assertThrows(UserException.class, () -> IcebergScanNode.finalizeScans(Arrays.asList(a, b, c)));
+        Assert.assertEquals(Arrays.asList("starta", "startb", "startc", "finisha", "finishb",
+                "stopa", "stopb", "stopc"), events);
+    }
+
     @Test
     public void testStatementScanTaskReuseRequiresAnotherScanOfTheSameTable() throws Exception {
         StatementContext statementContext = new StatementContext();

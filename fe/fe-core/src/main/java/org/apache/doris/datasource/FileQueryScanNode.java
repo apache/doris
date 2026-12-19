@@ -339,13 +339,21 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     // Create scan range locations and the statistics.
     protected void doFinalize() throws UserException {
-        if (ConnectContext.get().getExecutor() != null) {
+        beginScanFinalization(true);
+        createScanRangeLocations();
+        finishScanFinalization(true);
+    }
+
+    protected final void beginScanFinalization(boolean reportProfile) {
+        if (reportProfile && ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setFinalizeScanNodeStartTime();
         }
         convertPredicate();
-        createScanRangeLocations();
+    }
+
+    protected final void finishScanFinalization(boolean reportProfile) throws UserException {
         updateRequiredSlots();
-        if (ConnectContext.get().getExecutor() != null) {
+        if (reportProfile && ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setFinalizeScanNodeFinishTime();
         }
     }
@@ -443,10 +451,20 @@ public abstract class FileQueryScanNode extends FileScanNode {
         return Optional.empty();
     }
 
+    @FunctionalInterface
+    protected interface ScanRangeCompletion {
+        void finish() throws UserException;
+    }
+
     @Override
     public void createScanRangeLocations() throws UserException {
+        startScanRangeLocations(true, false).finish();
+    }
+
+    protected final ScanRangeCompletion startScanRangeLocations(boolean reportProfile, boolean overlap)
+            throws UserException {
         long start = System.currentTimeMillis();
-        StmtExecutor executor = ConnectContext.get().getExecutor();
+        StmtExecutor executor = reportProfile ? ConnectContext.get().getExecutor() : null;
         if (executor != null) {
             executor.getSummaryProfile().setGetSplitsStartTime();
         }
@@ -482,7 +500,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 curLocations.addToLocations(location);
                 scanRangeLocations.add(curLocations);
                 scanBackendIds.add(backendId);
-                return;
+                return () -> { };
             }
         }
 
@@ -508,55 +526,16 @@ public abstract class FileQueryScanNode extends FileScanNode {
             // Only provide the unique ID of split source to backend.
             getScanTaskLease();
             splitAssignment = createSplitAssignment(locationProperties, pathPartitionKeys, admissionResult);
-            splitAssignment.init();
+            splitAssignment.start(overlap);
+            return () -> finishBatchScanRanges(locationProperties, maxWaitTime, executor, start);
+        } else {
+            List<Split> inputSplits = getSplits(numBackends);
             if (executor != null) {
                 executor.getSummaryProfile().setGetSplitsFinishTime();
             }
-            if (splitAssignment.getSampleSplit() == null && !isFileStreamType()) {
-                return;
-            }
-            FileSplit fileSplit = (FileSplit) splitAssignment.getSampleSplit();
-            TFileType locationType = fileSplit.getLocationType();
-            selectedSplitNum = numApproximateSplits();
-            if (selectedSplitNum < 0) {
-                throw new UserException("Approximate split number should not be negative");
-            }
-            totalFileSize = fileSplit.getLength() * selectedSplitNum;
-            // Not accurate, only used to estimate concurrency.
-            // Here, we must take the max of 1, because
-            // in the case of multiple BEs, `numApproximateSplits() / backendPolicy.numBackends()` may be 0,
-            // and finally numSplitsPerBE is 0, resulting in no data being queried.
-            int numSplitsPerBE = Math.max(selectedSplitNum / backendPolicy.numBackends(), 1);
-            for (Backend backend : backendPolicy.getBackends()) {
-                SplitSource splitSource = new SplitSource(backend, splitAssignment, maxWaitTime,
-                        sessionVariable.splitInitialBatchSize);
-                splitSources.add(splitSource);
-                Env.getCurrentEnv().getSplitSourceManager().registerSplitSource(splitSource);
-                TScanRangeLocations curLocations = newLocations();
-                TSplitSource tSource = new TSplitSource();
-                tSource.setSplitSourceId(splitSource.getUniqueId());
-                tSource.setNumSplits(numSplitsPerBE);
-                tSource.setSupportsClose(true);
-                curLocations.getScanRange().getExtScanRange().getFileScanRange().setSplitSource(tSource);
-                TScanRangeLocation location = new TScanRangeLocation();
-                location.setBackendId(backend.getId());
-                location.setServer(new TNetworkAddress(backend.getHost(), backend.getBePort()));
-                curLocations.addToLocations(location);
-                // So there's only one scan range for each backend.
-                // Each backend only starts up one ScanNode instance.
-                // However, even one ScanNode instance can provide maximum scanning concurrency.
-                scanRangeLocations.add(curLocations);
-                setLocationPropertiesIfNecessary(backend, locationType, locationProperties);
-                scanBackendIds.add(backend.getId());
-            }
-        } else {
-            List<Split> inputSplits = getSplits(numBackends);
-            if (ConnectContext.get().getExecutor() != null) {
-                ConnectContext.get().getExecutor().getSummaryProfile().setGetSplitsFinishTime();
-            }
             selectedSplitNum = inputSplits.size();
             if (inputSplits.isEmpty() && !isFileStreamType()) {
-                return;
+                return () -> { };
             }
             Set<String> distinctFilePaths = new HashSet<>();
             Multimap<Backend, Split> assignment =  backendPolicy.computeScanRangeAssignment(inputSplits);
@@ -575,6 +554,57 @@ public abstract class FileQueryScanNode extends FileScanNode {
             selectedFileNum = distinctFilePaths.size();
         }
 
+        finishScanRanges(executor, start);
+        return () -> { };
+    }
+
+    private void finishBatchScanRanges(Map<String, String> locationProperties, long maxWaitTime,
+            StmtExecutor executor, long start) throws UserException {
+        splitAssignment.awaitFirstSplit();
+        if (executor != null) {
+            executor.getSummaryProfile().setGetSplitsFinishTime();
+        }
+        if (splitAssignment.getSampleSplit() == null && !isFileStreamType()) {
+            return;
+        }
+        FileSplit fileSplit = (FileSplit) splitAssignment.getSampleSplit();
+        TFileType locationType = fileSplit.getLocationType();
+        selectedSplitNum = numApproximateSplits();
+        if (selectedSplitNum < 0) {
+            throw new UserException("Approximate split number should not be negative");
+        }
+        totalFileSize = fileSplit.getLength() * selectedSplitNum;
+        // Not accurate, only used to estimate concurrency.
+        // Here, we must take the max of 1, because
+        // in the case of multiple BEs, `numApproximateSplits() / backendPolicy.numBackends()` may be 0,
+        // and finally numSplitsPerBE is 0, resulting in no data being queried.
+        int numSplitsPerBE = Math.max(selectedSplitNum / backendPolicy.numBackends(), 1);
+        for (Backend backend : backendPolicy.getBackends()) {
+            SplitSource splitSource = new SplitSource(backend, splitAssignment, maxWaitTime,
+                    sessionVariable.splitInitialBatchSize);
+            splitSources.add(splitSource);
+            Env.getCurrentEnv().getSplitSourceManager().registerSplitSource(splitSource);
+            TScanRangeLocations curLocations = newLocations();
+            TSplitSource tSource = new TSplitSource();
+            tSource.setSplitSourceId(splitSource.getUniqueId());
+            tSource.setNumSplits(numSplitsPerBE);
+            tSource.setSupportsClose(true);
+            curLocations.getScanRange().getExtScanRange().getFileScanRange().setSplitSource(tSource);
+            TScanRangeLocation location = new TScanRangeLocation();
+            location.setBackendId(backend.getId());
+            location.setServer(new TNetworkAddress(backend.getHost(), backend.getBePort()));
+            curLocations.addToLocations(location);
+            // So there's only one scan range for each backend.
+            // Each backend only starts up one ScanNode instance.
+            // However, even one ScanNode instance can provide maximum scanning concurrency.
+            scanRangeLocations.add(curLocations);
+            setLocationPropertiesIfNecessary(backend, locationType, locationProperties);
+            scanBackendIds.add(backend.getId());
+        }
+        finishScanRanges(executor, start);
+    }
+
+    private void finishScanRanges(StmtExecutor executor, long start) {
         getSerializedTable().ifPresent(params::setSerializedTable);
         getSerializedTableCacheKey().ifPresent(params::setSerializedTableCacheKey);
 

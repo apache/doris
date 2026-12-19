@@ -146,6 +146,115 @@ public class SplitAssignmentTest {
         splitGeneratorThread.join(1000); // Wait for thread to complete
     }
 
+    private class TimedAssignment extends SplitAssignment {
+        long now;
+
+        TimedAssignment() {
+            super(mockBackendPolicy, mockSplitGenerator, mockSplitToScanRange,
+                    Collections.emptyMap(), Collections.emptyList(), true);
+        }
+
+        @Override
+        long nanoTime() {
+            return now;
+        }
+    }
+
+    @Test
+    void testQueuedScanDoesNotSpendFirstSplitTimeoutBehindEarlierScan() throws Exception {
+        TimedAssignment queued = new TimedAssignment();
+        queued.start(true);
+        // One worker serves two scans. Each scan needs 18 s to produce its first batch.
+        queued.now = TimeUnit.SECONDS.toNanos(18);
+        queued.startFirstSplitTimer();
+        queued.now = TimeUnit.SECONDS.toNanos(36);
+        queued.finishSchedule();
+        queued.awaitFirstSplit();
+
+        TimedAssignment slow = new TimedAssignment();
+        slow.start(true);
+        slow.now = TimeUnit.SECONDS.toNanos(18);
+        slow.startFirstSplitTimer();
+        slow.now = TimeUnit.SECONDS.toNanos(49);
+        slow.startFirstSplitTimer();
+        slow.finishSchedule();
+        Assertions.assertThrows(UserException.class, slow::awaitFirstSplit);
+
+        TimedAssignment stalled = new TimedAssignment();
+        stalled.start(true);
+        stalled.now = TimeUnit.SECONDS.toNanos(18);
+        Thread.currentThread().interrupt();
+        try {
+            Assertions.assertThrows(UserException.class, stalled::awaitFirstSplit);
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        stalled.now = TimeUnit.SECONDS.toNanos(49);
+        stalled.startFirstSplitTimer();
+        stalled.finishSchedule();
+        Assertions.assertThrows(UserException.class, stalled::awaitFirstSplit);
+    }
+
+    @Test
+    void testDeadlineTracksPublicationInsteadOfAwaitOrder() throws Exception {
+        new Expectations() {
+            {
+                mockSplitToScanRange.getScanRange(mockBackend, Collections.emptyMap(), mockSplit,
+                        Collections.emptyList(), true);
+                result = mockScanRangeLocations;
+            }
+        };
+        for (boolean empty : new boolean[] {true, false}) {
+            for (int seconds : new int[] {29, 30, 31}) {
+                TimedAssignment assignment = new TimedAssignment();
+                assignment.start();
+                assignment.now = TimeUnit.SECONDS.toNanos(seconds);
+                if (empty) {
+                    assignment.finishSchedule();
+                } else {
+                    assignment.createScanRanges(mockBackend, Collections.singletonList(mockSplit));
+                }
+                assignment.now = TimeUnit.SECONDS.toNanos(40);
+                if (seconds <= 30) {
+                    assignment.awaitFirstSplit();
+                } else {
+                    Assertions.assertThrows(UserException.class, assignment::awaitFirstSplit);
+                }
+            }
+        }
+        TimedAssignment pending = new TimedAssignment();
+        pending.start();
+        pending.now = TimeUnit.SECONDS.toNanos(31);
+        Assertions.assertThrows(UserException.class, pending::awaitFirstSplit);
+    }
+
+    @Test
+    void testEmptyProducerCanFinishBeforeAwait() throws Exception {
+        splitAssignment.start();
+        splitAssignment.finishSchedule();
+        splitAssignment.awaitFirstSplit();
+        Assertions.assertNull(splitAssignment.getSampleSplit());
+    }
+
+    @Test
+    void testProducerFailureBetweenStartAndAwaitIsPropagated() throws Exception {
+        splitAssignment.start();
+        UserException failure = new UserException("first batch failed");
+        splitAssignment.setException(failure);
+        Assertions.assertSame(failure, Assertions.assertThrows(UserException.class,
+                splitAssignment::awaitFirstSplit));
+    }
+
+    @Test
+    void testCancellationBetweenStartAndAwait() throws Exception {
+        splitAssignment.start();
+        splitAssignment.stop();
+        splitAssignment.awaitFirstSplit();
+        Assertions.assertTrue(splitAssignment.isStop());
+        Assertions.assertNull(splitAssignment.getSampleSplit());
+    }
+
     @Test
     void testInitTimeout() throws Exception {
         // Use MockUp to simulate timeout behavior quickly instead of waiting 30 seconds
