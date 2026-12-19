@@ -264,6 +264,8 @@ public class StatementContext implements Closeable {
     // map placeholder id to comparison slot, which will used to replace conjuncts
     // directly
     private final Map<PlaceholderId, SlotReference> idToComparisonSlot = new TreeMap<>();
+    // Function parameters can have a required type without a comparison slot.
+    private final Map<PlaceholderId, DataType> placeholderTypes = new TreeMap<>();
 
     // collect all hash join conditions to compute node connectivity in join graph
     private final List<Expression> joinFilters = new ArrayList<>();
@@ -555,6 +557,7 @@ public class StatementContext implements Closeable {
         StatementContext next = copyExpressionState(connectContext, showQuery);
         // Carry over the short-circuit state used to execute the cached prepared plan.
         next.idToComparisonSlot.putAll(idToComparisonSlot);
+        next.placeholderTypes.putAll(placeholderTypes);
         next.isShortCircuitQuery = isShortCircuitQuery;
         next.hasNondeterministic = hasNondeterministic;
         return next;
@@ -1583,6 +1586,10 @@ public class StatementContext implements Closeable {
 
     public Map<PlaceholderId, Expression> getIdToPlaceholderRealExpr() {
         return idToPlaceholderRealExpr;
+    }
+
+    public Map<PlaceholderId, DataType> getPlaceholderTypes() {
+        return placeholderTypes;
     }
 
     public Map<PlaceholderId, SlotReference> getIdToComparisonSlot() {

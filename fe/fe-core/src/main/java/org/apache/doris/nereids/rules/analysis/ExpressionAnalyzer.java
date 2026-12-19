@@ -583,13 +583,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitUnboundFunction(UnboundFunction unboundFunction, ExpressionRewriteContext context) {
-        if (unboundFunction.arity() == 3 && StringUtils.isEmpty(unboundFunction.getDbName())) {
-            String name = unboundFunction.getName();
-            if ("match".equalsIgnoreCase(name) || "match_any".equalsIgnoreCase(name)
-                    || "match_all".equalsIgnoreCase(name)) {
-                return bindMatchFunction(unboundFunction, context);
-            }
-        }
+        UnboundFunction original = unboundFunction;
         FunctionRegistry functionRegistry = Env.getCurrentEnv().getFunctionRegistry();
         FunctionBuilder builder = null;
         if (unboundFunction.isHighOrder()) {
@@ -609,6 +603,13 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         List<Object> arguments = constructUnboundFunctionArguments(unboundFunction);
         String dbName = unboundFunction.getDbName();
         if (StringUtils.isEmpty(dbName)) {
+            if (isMatchFunction(unboundFunction)) {
+                Expression match = tryBindMatchFunction(original, unboundFunction, arguments,
+                        functionRegistry, context);
+                if (match != null) {
+                    return match;
+                }
+            }
             // we will change arithmetic function like add(), subtract(), bitnot()
             // to the corresponding objects rather than BoundFunction.
             if (ArithmeticFunctionBinder.INSTANCE.isBinaryArithmetic(unboundFunction.getName())) {
@@ -1112,19 +1113,50 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 inSubquery.isNot());
     }
 
-    private Expression bindMatchFunction(UnboundFunction function, ExpressionRewriteContext context) {
-        Expression argument = function.child(2);
-        Expression options = ExpressionUtils.foldConstantArgument(argument.accept(this, context));
-        if (function.isDistinct() || !(options instanceof StringLikeLiteral)) {
+    private boolean isMatchFunction(UnboundFunction function) {
+        String name = function.getName();
+        return function.arity() == 3 && ("match".equalsIgnoreCase(name)
+                || "match_any".equalsIgnoreCase(name) || "match_all".equalsIgnoreCase(name));
+    }
+
+    private boolean isMatchColumn(Expression left) {
+        return left instanceof SlotReference && left.getDataType().isStringLikeType()
+                && !((SlotReference) left).hasSubColPath();
+    }
+
+    // Return null to let the regular registry bind an existing overload, including alias UDFs.
+    private Expression tryBindMatchFunction(UnboundFunction original, UnboundFunction function,
+            List<Object> arguments, FunctionRegistry registry, ExpressionRewriteContext context) {
+        Expression left = function.child(0);
+        Expression right = function.child(1);
+        Expression argument = original.child(2);
+        boolean prepare = context != null && context.cascadesContext.getStatementContext().isPrepareStage()
+                && argument.anyMatch(Placeholder.class::isInstance);
+        boolean preferUdf = ConnectContext.get() != null
+                && ConnectContext.get().getSessionVariable().preferUdfOverBuiltin;
+        boolean applicable = !function.isDistinct() && isMatchColumn(left)
+                && (right.getDataType().isStringLikeType() || right.getDataType().isNullType())
+                && (prepare || (function.child(2).isConstant() && function.child(2).getDataType().isStringLikeType()));
+        if ((preferUdf || !applicable) && registry.findUdfBuilder(function.getDbName(), function.getName())
+                .stream().anyMatch(builder -> builder.canApply(arguments))) {
+            return null;
+        }
+        if (function.isDistinct()) {
             throw new AnalysisException("MATCH(column, query, options) requires a constant JSON string");
         }
+        if (argument instanceof Placeholder && isFlightParameterAnalysis(context)) {
+            context.cascadesContext.getStatementContext().getPlaceholderTypes()
+                    .put(((Placeholder) argument).getPlaceholderId(), StringType.INSTANCE);
+        }
         boolean all = "match_all".equalsIgnoreCase(function.getName());
-        // PREPARE only needs the output schema. visitPlaceholder supplies a temporary numeric
-        // string there. EXECUTE re-analyzes the original function with the actual JSON value.
-        if (context != null && context.cascadesContext.getStatementContext().isPrepareStage()
-                && argument.anyMatch(Placeholder.class::isInstance)) {
-            return visitMatch(all ? new MatchAll(function.child(0), function.child(1))
-                    : new MatchAny(function.child(0), function.child(1)), context);
+        // MySQL supplies a temporary string and Flight supplies a typed placeholder. Both
+        // re-analyze the original expression with the actual JSON string after binding.
+        if (prepare) {
+            return bindMatch(all ? new MatchAll(left, right) : new MatchAny(left, right), left, right, context);
+        }
+        Expression options = ExpressionUtils.foldConstantArgument(function.child(2));
+        if (!(options instanceof StringLikeLiteral)) {
+            throw new AnalysisException("MATCH(column, query, options) requires a constant JSON string");
         }
         MatchOptions parsed;
         try {
@@ -1133,16 +1165,16 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             throw new AnalysisException(e.getMessage(), e);
         }
         List<Expression> children = function.children().subList(0, 2);
-        return visitMatch(all ? new MatchAll(children, parsed) : new MatchAny(children, parsed), context);
+        return bindMatch(all ? new MatchAll(children, parsed) : new MatchAny(children, parsed), left, right, context);
     }
 
     @Override
     public Expression visitMatch(Match match, ExpressionRewriteContext context) {
-        Expression left = match.left().accept(this, context);
-        Expression right = match.right().accept(this, context);
+        return bindMatch(match, match.left().accept(this, context), match.right().accept(this, context), context);
+    }
 
-        if (match.getOptions() != null && (!(left instanceof SlotReference)
-                || !left.getDataType().isStringLikeType() || ((SlotReference) left).hasSubColPath())) {
+    private Expression bindMatch(Match match, Expression left, Expression right, ExpressionRewriteContext context) {
+        if (match.getOptions() != null && !isMatchColumn(left)) {
             throw new AnalysisException("MATCH with analyzer options requires a STRING or VARCHAR column");
         }
         // check child type

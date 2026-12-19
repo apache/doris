@@ -73,6 +73,22 @@ class AnalyzerOptionsTest {
     }
 
     @Test
+    void indexAnalyzerFieldsUseTheSameComparisonThroughout() {
+        // Dotless i compares equal to i under CASE_INSENSITIVE_ORDER but stays distinct when lowercased.
+        String dsl = "title:app";
+        String options = "{\"index_analyzers\":{\"tıtle\":\"standard\"}}";
+        QsPlan plan = SearchDslParser.parseDsl(dsl, options);
+        Assertions.assertEquals("standard", plan.getIndexAnalyzer("TITLE"));
+        Assertions.assertTrue(plan.requiresAnalyzerBinding("title"));
+        Assertions.assertEquals(plan, QsPlan.fromJson(plan.toJson()));
+        QsPlan ascii = SearchDslParser.parseDsl(dsl, options.replace('ı', 'i'));
+        Assertions.assertEquals(ascii, plan);
+        Assertions.assertEquals(ascii.hashCode(), plan.hashCode());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> SearchDslParser.parseDsl(dsl,
+                "{\"index_analyzers\":{\"tıtle\":\"unknown\",\"title\":\"standard\"}}"));
+    }
+
+    @Test
     void legacyOptionsKeepTheirExistingParserBehavior() {
         String duplicate = "{\"default_operator\":\"and\",\"default_operator\":\"or\"";
         QsPlan plan = SearchDslParser.parseDsl("name:app", duplicate + "}");
