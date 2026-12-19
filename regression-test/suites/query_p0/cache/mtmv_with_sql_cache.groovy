@@ -240,10 +240,10 @@ suite("mtmv_with_sql_cache") {
 
                             sql """ALTER MATERIALIZED VIEW ${mv_name3} rename ${mv_name1};"""
                             sleep(10 * 1000)
-                            assertHasCache "select * from ${mv_name1}"  // Since this SQL query hasn't been executed before, so it's still valid now.
+                            assertNoCache "select * from ${mv_name1}"
                             assertNoCache mtmv_sql1
                             assertHasCache "select * from ${nested_mv_name1}" // nested mtmv don't change
-                            assertHasCache nested_mtmv_sql1 // Since this SQL query hasn't been executed before, so it's still valid now.
+                            assertNoCache nested_mtmv_sql1
 
                             retryUntilHasSqlCache mtmv_sql1
                             assertHasCache mtmv_sql1
@@ -864,7 +864,11 @@ suite("mtmv_with_sql_cache") {
                             sql "alter table ${tb_name1} add partition p6 values[('6'),('7'))"
                             sleep(10 * 1000)
                             assertHasCache "select * from ${mv_name1}"
-                            assertNoCache mtmv_sql1
+                            if (isCloudMode()) {
+                                assertNoCache mtmv_sql1
+                            } else {
+                                assertHasCache mtmv_sql1
+                            }
                             assertHasCache "select * from ${nested_mv_name1}"
                             assertHasCache nested_mtmv_sql1
 

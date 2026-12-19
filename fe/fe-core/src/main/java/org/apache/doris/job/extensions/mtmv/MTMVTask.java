@@ -2272,6 +2272,16 @@ public class MTMVTask extends AbstractTask {
         return taskContext;
     }
 
+    public MTMVTaskRefreshMode getRefreshMode() {
+        return refreshMode;
+    }
+
+    /** Set refresh mode for tests constructing synthetic MTMV task results. */
+    @VisibleForTesting
+    public void setRefreshMode(MTMVTaskRefreshMode refreshMode) {
+        this.refreshMode = refreshMode;
+    }
+
     public long getMtmvSchemaChangeVersion() {
         return mtmvSchemaChangeVersion;
     }
@@ -2300,6 +2310,12 @@ public class MTMVTask extends AbstractTask {
 
     public IvmRefreshMethod getIvmRefreshMethod() {
         return ivmRefreshMethod;
+    }
+
+    /** Set IVM refresh method for tests constructing synthetic IVM task results. */
+    @VisibleForTesting
+    public void setIvmRefreshMethod(IvmRefreshMethod ivmRefreshMethod) {
+        this.ivmRefreshMethod = ivmRefreshMethod;
     }
 
     public String getIvmFailureReason() {

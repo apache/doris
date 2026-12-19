@@ -20,6 +20,8 @@ package org.apache.doris.catalog;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
+import org.apache.doris.rpc.RpcException;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
@@ -152,6 +154,32 @@ public class OlapTableWrapper extends OlapTable {
     @Override
     public PartitionInfo getPartitionInfo() {
         return originTable.getPartitionInfo();
+    }
+
+    @Override
+    public long getPartitionTopologyVersion() {
+        return originTable.getPartitionTopologyVersion();
+    }
+
+    @Override
+    public long getSqlCacheTopologyVersion() {
+        return originTable.getSqlCacheTopologyVersion();
+    }
+
+    @Override
+    public Object getPartitionMetaVersion(CatalogRelation scan) throws RpcException {
+        return originTable.getPartitionMetaVersion(scan);
+    }
+
+    @Override
+    public long getPartitionMetaLoadTimeMillis(CatalogRelation scan) {
+        return originTable.getPartitionMetaLoadTimeMillis(scan);
+    }
+
+    @Override
+    public Pair<Object, Map<Long, PartitionItem>> getOriginPartitionsWithVersion(CatalogRelation scan)
+            throws RpcException {
+        return originTable.getOriginPartitionsWithVersion(scan);
     }
 
     @Override

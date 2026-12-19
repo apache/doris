@@ -477,7 +477,13 @@ public class MTMV extends OlapTable {
             if (!isReplay && ivmInfo.isEnableIvm()) {
                 snapshotsToWrite = snapshotsOfCleanPartitions(partitionSnapshots);
             }
+            boolean hadFullSnapshotCoverage = hasFullSnapshotCoverage();
             this.refreshSnapshot.updateSnapshots(snapshotsToWrite, getPartitionNames());
+            if (task.getStatus() != TaskStatus.SUCCESS && hadFullSnapshotCoverage != hasFullSnapshotCoverage()) {
+                // A failed task can still merge snapshots for committed partition rebuilds and change
+                // full snapshot coverage, which gates output predicates on cached rewrite plans.
+                invalidateRewriteCache();
+            }
             if (publishCache) {
                 // Publish only after the refreshed partitions have been recorded. A partial
                 // refresh may restore NORMAL while other partitions still use the old definition.
@@ -1866,11 +1872,14 @@ public class MTMV extends OlapTable {
         this.mvRwLock.writeLock().unlock();
     }
 
+    private boolean hasFullSnapshotCoverage() {
+        return refreshSnapshot.getPartitionSnapshots().keySet().containsAll(getPartitionNames());
+    }
+
     private MTMVCache cacheWithValidOutputPredicates(MTMVCache cache) {
         // A cache built from the current definition can prove facts about stored rows only after
         // every partition has been refreshed. Callers hold the MV lock while publishing it.
-        if (status.getState() == MTMVState.SCHEMA_CHANGE
-                || !refreshSnapshot.getPartitionSnapshots().keySet().containsAll(getPartitionNames())) {
+        if (status.getState() == MTMVState.SCHEMA_CHANGE || !hasFullSnapshotCoverage()) {
             return cache.withoutOutputPredicates();
         }
         return cache;
