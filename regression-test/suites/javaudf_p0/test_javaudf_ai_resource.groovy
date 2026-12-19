@@ -102,7 +102,7 @@ suite("test_javaudf_ai_resource", "p0,auth") {
             exception "constant string"
         }
         sql "CREATE USER '${user}' IDENTIFIED BY 'AiResource_12345'"
-        sql "GRANT SELECT_PRIV ON ${context.dbName}.* TO '${user}'"
+        sql "GRANT SELECT_PRIV, LOAD_PRIV ON ${context.dbName}.* TO '${user}'"
         if (isCloudMode()) {
             def clusters = sql "SHOW CLUSTERS"
             sql "GRANT USAGE_PRIV ON CLUSTER `${clusters[0][0]}` TO '${user}'"
@@ -117,6 +117,17 @@ suite("test_javaudf_ai_resource", "p0,auth") {
             checkDenied()
             sql_impl(admin, "GRANT USAGE_PRIV ON RESOURCE '${first}' TO '${user}'")
             order_qt_granted "SELECT ai_resource_model('${first}', 'input')"
+            sql "SET enable_fast_analyze_into_values = true"
+            sql "INSERT INTO javaudf_ai_point VALUES (3, ai_resource_model('${first}', 'fast'))"
+            test {
+                sql """INSERT INTO javaudf_ai_point VALUES
+                       (4, ai_resource_model('${first}', 'allowed')),
+                       (5, ai_resource_model(concat('${second}', ''), 'denied'))"""
+                exception "privilege(s) on resource ${second}"
+            }
+            sql "SET enable_fast_analyze_into_values = false"
+            sql "INSERT INTO javaudf_ai_point VALUES (6, ai_resource_model('${first}', 'normal'))"
+            order_qt_insert_values "SELECT id, content FROM javaudf_ai_point WHERE id >= 3"
             test {
                 sql "SELECT ai_resource_model('${second}', 'input')"
                 exception "privilege(s) on resource ${second}"

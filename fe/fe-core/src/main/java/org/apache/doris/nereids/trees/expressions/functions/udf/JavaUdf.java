@@ -37,6 +37,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -93,14 +94,24 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
     }
 
     @Override
-    public void checkLegalityAfterRewrite() {
-        if (useAiResource) {
+    public void checkLegalityBeforeTypeCoercion() {
+        // MySQL PREPARE substitutes placeholder IDs for unbound values. EXECUTE binds the resource name.
+        if (useAiResource && !ConnectContext.get().getStatementContext().isPrepareStage()) {
             Expression name = ExpressionUtils.foldConstantArgument(getArgument(0));
             if (!(name instanceof StringLikeLiteral) || ((StringLikeLiteral) name).getStringValue().isEmpty()) {
                 throw new AnalysisException("Resource name must be a non-empty constant string");
             }
             AIFunction.validateAndRegisterResource(((StringLikeLiteral) name).getStringValue());
         }
+    }
+
+    @Override
+    public void checkLegalityAfterRewrite() {
+        checkLegalityBeforeTypeCoercion();
+    }
+
+    public boolean usesAiResource() {
+        return useAiResource;
     }
 
     // PointQueryExecutor opens output expressions without the QueryContext that supplies AI resources.

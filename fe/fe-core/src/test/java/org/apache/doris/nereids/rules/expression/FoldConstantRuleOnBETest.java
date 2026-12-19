@@ -18,6 +18,9 @@
 package org.apache.doris.nereids.rules.expression;
 
 import org.apache.doris.analysis.ExprId;
+import org.apache.doris.catalog.Function;
+import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.catalog.FunctionVolatility;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
@@ -31,8 +34,10 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbParse;
+import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdf;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -188,6 +193,25 @@ class FoldConstantRuleOnBETest extends ExpressionRewriteTestHelper {
         Expression supported = new EqualTo(new Add(new IntegerLiteral(1), new IntegerLiteral(2)),
                 new IntegerLiteral(3));
         Assertions.assertEquals(ImmutableList.of(supported), collectConstants(new And(filter, supported)));
+    }
+
+    @Test
+    void testSkipAiResourceInImmutableJavaUdf() {
+        JavaUdf ai = immutableJavaUdf(true);
+        JavaUdf ordinary = immutableJavaUdf(false);
+        Assertions.assertTrue(ai.isConstant());
+        Assertions.assertTrue(collectConstants(ai).isEmpty());
+        Assertions.assertTrue(collectConstants(new IsNull(ai)).isEmpty());
+        Assertions.assertEquals(ImmutableList.of(ordinary), collectConstants(ordinary));
+        Assertions.assertEquals(ImmutableList.of(ordinary), collectConstants(new EqualTo(ai, ordinary)));
+    }
+
+    private JavaUdf immutableJavaUdf(boolean useAiResource) {
+        FunctionSignature signature = FunctionSignature.ret(StringType.INSTANCE).args(StringType.INSTANCE);
+        return new JavaUdf(useAiResource ? "ai_model" : "echo", 1, "db", Function.BinaryType.JAVA_UDF, signature,
+                Function.NullableMode.ALWAYS_NULLABLE, FunctionVolatility.IMMUTABLE,
+                Udf.createVolatileIdentity(FunctionVolatility.IMMUTABLE), null, "evaluate", null, null, "",
+                false, 360, useAiResource, new StringLiteral("resource"));
     }
 
     private List<Expression> collectConstants(Expression expression) {

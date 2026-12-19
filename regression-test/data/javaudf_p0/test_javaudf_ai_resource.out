@@ -19,6 +19,10 @@ javaudf_ai_second/second/two
 -- !granted --
 javaudf_ai_first/first/input
 
+-- !insert_values --
+3	javaudf_ai_first/first/fast
+6	javaudf_ai_first/first/normal
+
 -- !bound_granted --
 javaudf_ai_first/first/input
 
