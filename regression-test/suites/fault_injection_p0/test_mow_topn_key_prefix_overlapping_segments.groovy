@@ -39,7 +39,7 @@ suite("test_mow_topn_key_prefix_overlapping_segments", "nonConcurrent") {
         }
         sql "sync"
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${table}")
-        def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+        def (code, out, err) = curl("GET", tablets[0].MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
         assertEquals(0, code)
         def hasMergeLayout = parseJson(out.trim()).rs_metas.any { meta ->
             meta.segments_overlap_pb == "OVERLAPPING" && meta.num_segments > 1
