@@ -1161,6 +1161,20 @@ public class IcebergScanNodeTest {
     }
 
     @Test
+    public void testSplitPlanningRespectsBothPoolsAndQueueCapacity() throws Exception {
+        for (int[] limits : new int[][] {{2, 1, 128}, {1, 2, 128}, {4, 4, 1}, {4, 2, 128}, {4, 4, 2}}) {
+            List<String> events = new ArrayList<>();
+            IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"),
+                    new RecordingScan(events, "b"), new RecordingScan(events, "c")),
+                    limits[0], limits[1], limits[2]);
+            List<String> expected = limits[0] == 1 || limits[1] == 1 || limits[2] == 1
+                    ? Arrays.asList("seriala", "serialb", "serialc")
+                    : Arrays.asList("starta", "startb", "finisha", "finishb", "serialc");
+            Assert.assertEquals(Arrays.toString(limits), expected, events);
+        }
+    }
+
+    @Test
     public void testIneligibleScansSeparatePlanningGroups() throws Exception {
         List<String> events = new ArrayList<>();
         RecordingScan boundary = new RecordingScan(events, "c");

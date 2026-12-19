@@ -2353,10 +2353,20 @@ public class IcebergScanNode extends FileQueryScanNode {
 
     /** Start consecutive independent scans, then publish their ranges in plan order. */
     public static void finalizeScans(List<ScanNode> scans) throws UserException {
+        finalizeScans(scans, Config.external_scan_split_threads, Config.external_scan_metadata_threads,
+                Config.external_scan_task_queue_capacity);
+    }
+
+    @VisibleForTesting
+    static void finalizeScans(List<ScanNode> scans, int splitThreads, int metadataThreads, int queueCapacity)
+            throws UserException {
+        // A split worker can block on manifest I/O after its first-split timer starts.
+        // Bound speculative starts by both pools and the per-statement queue.
+        int limit = Math.min(Math.min(splitThreads, metadataThreads), Math.min(queueCapacity, MAX_PENDING_SCANS));
         int index = 0;
         while (index < scans.size()) {
             int end = index;
-            while (end < scans.size() && end - index < MAX_PENDING_SCANS
+            while (limit > 1 && end < scans.size() && end - index < limit
                     && scans.get(end) instanceof IcebergScanNode
                     && ((IcebergScanNode) scans.get(end)).canOverlapSplitPlanning()) {
                 end++;
