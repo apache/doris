@@ -20,6 +20,7 @@
 #include <butil/macros.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -194,6 +195,26 @@ public:
 
     // Add a committed rowset.
     Status add_inc_rowset(const RowsetSharedPtr& rowset);
+
+    // Schema-change publish coordination. Caller holds the header lock; mutations
+    // require the exclusive lock. Before freeze, publish raises the minimum history
+    // requirement. After freeze only ALTER may advance it to the selected history end.
+    int64_t schema_change_required_version_unlocked() const {
+        return _schema_change_required_version;
+    }
+    void update_schema_change_required_version_unlocked(int64_t version) {
+        _schema_change_required_version = std::max(_schema_change_required_version, version);
+    }
+    bool schema_change_conversion_started_unlocked() const {
+        return _schema_change_conversion_started;
+    }
+    void set_schema_change_conversion_started_unlocked() {
+        _schema_change_conversion_started = true;
+    }
+    // Rebuild _schema_change_required_version from recovered rowset intervals
+    // without materializing per-version gaps. Caller holds the exclusive header lock.
+    void rebuild_schema_change_required_version_unlocked();
+
     /// Delete stale rowset by timing. This delete policy uses now() minutes
     /// config::tablet_rowset_expired_stale_sweep_time_sec to compute the deadline of expired rowset
     /// to delete.  When rowset is deleted, it will be added to StorageEngine unused map and record
@@ -596,6 +617,10 @@ private:
     // We use a separate lock rather than _meta_lock, to avoid blocking read queries
     // during publish_txn, which might take hundreds of milliseconds
     mutable std::mutex _rowset_update_lock;
+
+    // Protected by _meta_lock. Used only by MoW schema-change shadow tablets.
+    int64_t _schema_change_required_version = -1;
+    bool _schema_change_conversion_started = false;
 
     // if this tablet is broken, set to true. default is false
     std::atomic<bool> _is_bad;

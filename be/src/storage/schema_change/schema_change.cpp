@@ -22,11 +22,13 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <roaring/roaring.hh>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -45,6 +47,7 @@
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "cpp/sync_point.h"
 #include "exec/common/util.hpp"
 #include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -934,9 +937,11 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
         return res;
     }
     _new_tablet->set_alter_failed(false);
-    Defer defer([this] {
+    Defer defer([this, &res] {
         // if tablet state is not TABLET_RUNNING when return, indicates that alter has failed.
-        if (_new_tablet->tablet_state() != TabletState::TABLET_RUNNING) {
+        // Skip marking alter_failed on retryable errors so tablet report won't mark the shadow bad.
+        if (_new_tablet->tablet_state() != TabletState::TABLET_RUNNING &&
+            !res.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>()) {
             _new_tablet->set_alter_failed(true);
         }
     });
@@ -985,11 +990,11 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
     // begin to find deltas to convert from base tablet to new tablet so that
     // obtain base tablet and new tablet's push lock and header write lock to prevent loading data
     {
-        std::lock_guard base_tablet_lock(_base_tablet->get_push_lock());
-        std::lock_guard new_tablet_lock(_new_tablet->get_push_lock());
-        std::lock_guard base_tablet_wlock(_base_tablet->get_header_lock());
+        std::unique_lock base_tablet_lock(_base_tablet->get_push_lock());
+        std::unique_lock new_tablet_lock(_new_tablet->get_push_lock());
+        std::unique_lock base_tablet_wlock(_base_tablet->get_header_lock());
         SCOPED_SIMPLE_TRACE_IF_TIMEOUT(TRACE_TABLET_LOCK_THRESHOLD);
-        std::lock_guard new_tablet_wlock(_new_tablet->get_header_lock());
+        std::unique_lock new_tablet_wlock(_new_tablet->get_header_lock());
 
         do {
             RowsetSharedPtr max_rowset;
@@ -1016,6 +1021,65 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                         request.alter_version);
                 break;
             }
+
+            const bool is_mow = _new_tablet->enable_unique_key_merge_on_write();
+            if (is_mow) {
+                int timeout_ms = 10000;
+                DBUG_EXECUTE_IF(
+                        "SchemaChangeJob._do_process_alter_tablet.wait_base_version_timeout_ms",
+                        { timeout_ms = dp->param<int>("timeout_ms", 100); });
+                const auto deadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+                auto wait_for_base_publish = [&]() {
+                    new_tablet_wlock.unlock();
+                    base_tablet_wlock.unlock();
+                    new_tablet_lock.unlock();
+                    base_tablet_lock.unlock();
+
+                    TEST_SYNC_POINT("SchemaChangeJob::wait_for_base_publish");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+                    base_tablet_lock.lock();
+                    new_tablet_lock.lock();
+                    base_tablet_wlock.lock();
+                    new_tablet_wlock.lock();
+                };
+
+                // Shadow publishes can raise the required version while the locks are released.
+                // Recheck it against the refreshed base history without extending the deadline.
+                while (max_rowset->end_version() <
+                       _new_tablet->schema_change_required_version_unlocked()) {
+                    if (_local_storage_engine.stopped()) {
+                        res = Status::InternalError(
+                                "storage engine stopped waiting for base publishes, "
+                                "base_max_version={}, required_version={}, alter_version={}",
+                                max_rowset->end_version(),
+                                _new_tablet->schema_change_required_version_unlocked(),
+                                request.alter_version);
+                        break;
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        res = Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR>(
+                                "timed out waiting for base publishes, "
+                                "base_max_version={}, required_version={}, alter_version={}",
+                                max_rowset->end_version(),
+                                _new_tablet->schema_change_required_version_unlocked(),
+                                request.alter_version);
+                        break;
+                    }
+
+                    wait_for_base_publish();
+                    res = _get_versions_to_be_changed(&versions_to_be_changed, &max_rowset);
+                    if (!res) {
+                        break;
+                    }
+                }
+                if (!res) {
+                    break;
+                }
+            }
+
             // before calculating version_to_be_changed,
             // remove all data from new tablet, prevent to rewrite data(those double pushed when wait)
             LOG(INFO) << "begin to remove all data before end version from new tablet to prevent "
@@ -1044,6 +1108,11 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                 }
             }
             std::vector<RowsetSharedPtr> empty_vec;
+            if (is_mow) {
+                // Record the selected history before removing its physical coverage.
+                _new_tablet->update_schema_change_required_version_unlocked(
+                        max_rowset->end_version());
+            }
             RETURN_IF_ERROR(_new_tablet->delete_rowsets(rowsets_to_delete, false));
             // inherit cumulative_layer_point from base_tablet
             // check if new_tablet.ce_point > base_tablet.ce_point?
@@ -1108,6 +1177,9 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                     LOG(WARNING) << "failed to init rowset reader: " << _base_tablet->tablet_id();
                     break;
                 }
+            }
+            if (res.ok() && is_mow) {
+                _new_tablet->set_schema_change_conversion_started_unlocked();
             }
         } while (false);
     }
