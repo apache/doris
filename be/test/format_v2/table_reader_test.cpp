@@ -4529,7 +4529,8 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
     auto predicate = prepared_conjunct(
             &state, runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 0)));
 
-    auto scan = [&](const std::string& endpoint, bool cancel, bool hit, bool expect_mask = true) {
+    auto scan = [&](const std::string& endpoint, bool cancel, bool hit, bool expect_mask = true,
+                    size_t first_size = 1, size_t second_size = 1) {
         SCOPED_TRACE(endpoint);
         TFileScanRangeParams params;
         params.__set_file_type(TFileType::FILE_S3);
@@ -4537,9 +4538,10 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
         auto split = std::make_shared<ConditionCacheSplitContext>(2);
         for (int child = 0; child < 2; ++child) {
             auto fake = std::make_shared<FakeFileReaderState>();
-            fake->total_rows = 2 * ConditionCacheContext::GRANULE_SIZE;
-            fake->condition_cache_base_granule = child;
-            fake->condition_cache_num_granules = 1;
+            const size_t granules = child == 0 ? first_size : second_size;
+            fake->total_rows = granules * ConditionCacheContext::GRANULE_SIZE;
+            fake->condition_cache_base_granule = child == 0 ? 0 : first_size;
+            fake->condition_cache_num_granules = granules;
             fake->eof_with_first_batch = !(child == 1 && cancel);
             FakeTableReader reader(file_schema, fake);
             ASSERT_TRUE(reader.init({.projected_columns = columns,
@@ -4572,6 +4574,10 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             bool published = hit || (child == 1 && !cancel);
             ASSERT_EQ(cache.get()->lookup(key, &handle), published);
             if (published) {
+                const auto& coarse = *handle.get_filter_result();
+                ASSERT_EQ(coarse.size(), first_size + second_size);
+                EXPECT_TRUE(coarse[0]);
+                EXPECT_TRUE(coarse[first_size]);
                 if (!expect_mask) {
                     EXPECT_EQ(handle.get_matching_rows(), nullptr);
                     continue;
@@ -4580,7 +4586,7 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
                 EXPECT_EQ(handle.get_matching_rows()->cardinality(), 2);
                 EXPECT_TRUE(handle.get_matching_rows()->contains(0u));
                 EXPECT_TRUE(handle.get_matching_rows()->contains(
-                        static_cast<uint32_t>(ConditionCacheContext::GRANULE_SIZE)));
+                        static_cast<uint32_t>(first_size * ConditionCacheContext::GRANULE_SIZE)));
             }
         }
     };
@@ -4589,6 +4595,14 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
     scan("one.example", false, true);
     scan("two.example", false, false);
     scan("", false, false, false);
+
+    // At the limit retain both masks. Above it, publish and reuse only coarse bits.
+    scan("limit.example", false, false, true, 4096, 4096);
+    scan("large.example", true, false, false, 4608, 4608);
+    scan("large.example", false, false, false, 4608, 4608);
+    scan("large.example", false, true, false, 4608, 4608);
+    scan("mixed.example", false, false, false, 8193, 1);
+    scan("mixed.example", false, true, false, 8193, 1);
 
     // The RF wrapper alone does not establish that its nested expression is safe.
     auto nested = table_int32_sum_greater_than_expr(0, 0, 0, 0, 1);

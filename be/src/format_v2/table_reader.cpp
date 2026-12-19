@@ -1526,12 +1526,12 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
             }
         }
     }
+    // All children need the same source key. A child's row count only bounds its
+    // own mask, not the span of the final merged bitmap.
     const bool row_level =
             scoped && _condition_cache_split_participating && _format == FileFormat::PARQUET &&
             file.is_immutable && _all_runtime_filters_applied_for_split &&
             !file_request.row_ids.has_value() && total_rows > 0 &&
-            std::cmp_less_equal(total_rows, ConditionCacheContext::MAX_ROW_GRANULES *
-                                                    ConditionCacheContext::GRANULE_SIZE) &&
             std::ranges::all_of(file_request.conjuncts, [](const auto& ctx) {
                 // RF wrappers keep the predicate outside VExpr::_children. Check the
                 // actual expression before omitting rows that could raise an error.
@@ -1565,9 +1565,13 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
         _condition_cache_ctx = std::make_shared<ConditionCacheContext>();
         _condition_cache_ctx->is_hit = condition_cache_hit;
         if (row_level) {
-            _condition_cache_ctx->matching_rows = condition_cache_hit
-                                                          ? handle.get_matching_rows()
-                                                          : std::make_shared<roaring::Roaring>();
+            if (condition_cache_hit) {
+                _condition_cache_ctx->matching_rows = handle.get_matching_rows();
+            } else if (std::cmp_less_equal(total_rows,
+                                           ConditionCacheContext::MAX_ROW_GRANULES *
+                                                   ConditionCacheContext::GRANULE_SIZE)) {
+                _condition_cache_ctx->matching_rows = std::make_shared<roaring::Roaring>();
+            }
         }
         _condition_cache_ctx->filter_result = _condition_cache;
         _condition_cache_ctx->num_granules = _condition_cache->size();
@@ -1612,7 +1616,8 @@ void TableReader::_finalize_reader_condition_cache() {
                 DORIS_CHECK(_condition_cache_ctx->num_granules <= _condition_cache->size());
                 const int64_t local_base = _condition_cache_ctx->base_granule;
                 const size_t local_size = _condition_cache_ctx->num_granules;
-                if (split_context.merged_filter_result.empty()) {
+                const bool first = split_context.merged_filter_result.empty();
+                if (first) {
                     split_context.base_granule = local_base;
                     split_context.merged_filter_result.assign(local_size, false);
                 } else {
@@ -1622,12 +1627,7 @@ void TableReader::_finalize_reader_condition_cache() {
                     const int64_t local_end = local_base + cast_set<int64_t>(local_size);
                     const int64_t combined_base = std::min(split_context.base_granule, local_base);
                     const int64_t combined_end = std::max(merged_end, local_end);
-                    if (_condition_cache_ctx->matching_rows &&
-                        std::cmp_greater(combined_end - combined_base,
-                                         ConditionCacheContext::MAX_ROW_GRANULES)) {
-                        split_context.valid = false;
-                    } else if (combined_base != split_context.base_granule ||
-                               combined_end != merged_end) {
+                    if (combined_base != split_context.base_granule || combined_end != merged_end) {
                         std::vector<bool> combined(cast_set<size_t>(combined_end - combined_base),
                                                    false);
                         for (size_t index = 0; index < split_context.merged_filter_result.size();
@@ -1639,14 +1639,18 @@ void TableReader::_finalize_reader_condition_cache() {
                         split_context.merged_filter_result = std::move(combined);
                     }
                 }
-                if (split_context.valid && _condition_cache_ctx->matching_rows) {
-                    if (split_context.merged_rows) {
-                        *split_context.merged_rows |= *_condition_cache_ctx->matching_rows;
-                    } else {
-                        split_context.merged_rows = std::move(_condition_cache_ctx->matching_rows);
-                    }
+                // A partial row mask would reject valid rows. Once the span exceeds
+                // the budget, keep merging coarse bits only, including later children.
+                auto& rows = _condition_cache_ctx->matching_rows;
+                if (!rows || split_context.merged_filter_result.size() >
+                                     ConditionCacheContext::MAX_ROW_GRANULES) {
+                    split_context.merged_rows.reset();
+                } else if (first) {
+                    split_context.merged_rows = std::move(rows);
+                } else if (split_context.merged_rows) {
+                    *split_context.merged_rows |= *rows;
                 }
-                for (size_t index = 0; split_context.valid && index < local_size; ++index) {
+                for (size_t index = 0; index < local_size; ++index) {
                     const auto merged_index =
                             cast_set<size_t>(local_base - split_context.base_granule) + index;
                     split_context.merged_filter_result[merged_index] =
