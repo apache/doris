@@ -17,11 +17,13 @@
 
 package org.apache.doris.nereids.rules.exploration.mv;
 
+import org.apache.doris.analysis.SearchDslParser;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.StructInfoMap;
 import org.apache.doris.nereids.properties.OrderKey;
@@ -38,9 +40,12 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Search;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PreAggStatus;
@@ -57,6 +62,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.trees.plans.visitor.NondeterministicFunctionCollector;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableList;
@@ -699,6 +705,71 @@ public class MaterializedViewUtils {
                     ? new Nullable(replacedExpression) : new NonNullable(replacedExpression);
         }
         return new Alias(sourceExpression.getExprId(), innerExpression, sourceExpression.getName());
+    }
+
+    /** A materialized row cannot track changes to a query-only analyzer. */
+    public static void checkAnalyzerOptions(StatementContext statementContext) {
+        rejectAnalyzerOptions(containsAnalyzerOptions(statementContext));
+    }
+
+    /** Sync views stop before SEARCH binding. Apply the query's checks to the selected value. */
+    public static void checkSyncAnalyzerOptions(StatementContext statementContext,
+            Map<Slot, Expression> projections, Function<Expression, Expression> fold) {
+        rejectAnalyzerOptions(statementContext.hasSearchAnalyzerOptions());
+        for (Expression argument : statementContext.getSearchOptionExpressions()) {
+            Expression options = ExpressionUtils.replace(argument, projections);
+            String json = Search.getOptionsJson(fold.apply(options));
+            try {
+                rejectAnalyzerOptions(SearchDslParser.hasAnalyzerOptions(json));
+            } catch (IllegalArgumentException e) {
+                throw new AnalysisException(e.getMessage(), e);
+            }
+            rejectAnalyzerOptions(hasAnalyzerInBranch(options, fold));
+        }
+    }
+
+    // The saved definition retains unselected branches. Only their result expressions can supply options.
+    private static boolean hasAnalyzerInBranch(Expression expression, Function<Expression, Expression> fold) {
+        Optional<List<Expression>> results = expression instanceof Coalesce
+                ? Optional.of(expression.children()) : ExpressionUtils.getCaseWhenLikeBranchResults(expression);
+        if (results.isPresent()) {
+            return results.get().stream().anyMatch(result ->
+                    hasAnalyzerOptions(fold.apply(result)) || hasAnalyzerInBranch(result, fold));
+        }
+        // Look through wrappers such as CAST or CONCAT for nested choices.
+        return expression.children().stream().anyMatch(child -> hasAnalyzerInBranch(child, fold));
+    }
+
+    private static void rejectAnalyzerOptions(boolean hasOptions) {
+        if (hasOptions) {
+            throw new AnalysisException("MATCH and SEARCH analyzer options are not supported "
+                    + "in materialized view definitions");
+        }
+    }
+
+    /** Check bound predicates and original SEARCH arguments, including filters pruned before slot binding. */
+    public static boolean containsAnalyzerOptions(StatementContext statementContext) {
+        return statementContext.hasSearchAnalyzerOptions() || statementContext.getSearchOptionExpressions().stream()
+                .anyMatch(options -> hasAnalyzerOptions(options, ExpressionUtils::foldConstantArgument));
+    }
+
+    private static boolean hasAnalyzerOptions(Expression options, Function<Expression, Expression> fold) {
+        // An IF or CASE may choose a different branch when the materialized view is refreshed.
+        return ExpressionUtils.getCaseWhenLikeBranchResults(options)
+                .map(branches -> branches.stream().anyMatch(branch -> hasAnalyzerOptions(branch, fold)))
+                .orElseGet(() -> hasAnalyzerOptions(fold.apply(options)));
+    }
+
+    private static boolean hasAnalyzerOptions(Expression value) {
+        if (!(value instanceof StringLikeLiteral)) {
+            return false;
+        }
+        try {
+            return SearchDslParser.hasAnalyzerOptions(((StringLikeLiteral) value).getStringValue());
+        } catch (IllegalArgumentException ignored) {
+            // Unused branches can contain invalid JSON. Binding validates the selected value.
+            return false;
+        }
     }
 
     /**

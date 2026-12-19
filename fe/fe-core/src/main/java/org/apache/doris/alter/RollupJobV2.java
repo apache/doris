@@ -938,7 +938,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                     origStmt.originStmt);
             ConnectContext ctx = ConnectContextUtil.getDummyCtx(db.getFullName());
             try {
-                command.validate(ctx);
+                command.analyzeDefinition(ctx);
             } finally {
                 ctx.cleanup();
             }

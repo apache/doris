@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions;
 
+import org.apache.doris.analysis.MatchOptions;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 
 import com.google.common.collect.ImmutableList;
@@ -35,13 +36,14 @@ public class MatchAll extends Match {
         super(ImmutableList.of(left, right), "MATCH_ALL", analyzer);
     }
 
-    private MatchAll(List<Expression> children, String analyzer) {
-        super(children, "MATCH_ALL", analyzer);
+    public MatchAll(List<Expression> children, MatchOptions options) {
+        super(children, "MATCH_ALL", options.getIndexAnalyzer(), options);
     }
 
     @Override
     protected MatchAll createInstance(List<Expression> children, String analyzer) {
-        return new MatchAll(children, analyzer);
+        return getOptions() == null
+                ? new MatchAll(children.get(0), children.get(1), analyzer) : new MatchAll(children, getOptions());
     }
 
     @Override

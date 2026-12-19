@@ -46,6 +46,10 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
 import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
@@ -74,6 +78,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmapWithCheck;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -201,10 +206,22 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
      * @throws Exception auth denied
      */
     public void validate(ConnectContext ctx) throws Exception {
+        PlanValidator validator = new PlanValidator();
+        CascadesContext context = analyzeDefinition(ctx, validator);
+        // Use the same bottom-up projection substitutions that produced the stored filter.
+        MaterializedViewUtils.checkSyncAnalyzerOptions(ctx.getStatementContext(), validator.context.exprReplaceMap,
+                options -> foldSearchOptions(options, context));
+    }
+
+    /** Reconstruct the stored columns and filter during replay without applying new creation restrictions. */
+    public CascadesContext analyzeDefinition(ConnectContext ctx) throws Exception {
+        return analyzeDefinition(ctx, new PlanValidator());
+    }
+
+    private CascadesContext analyzeDefinition(ConnectContext ctx, PlanValidator planValidator) throws Exception {
         Pair<LogicalPlan, CascadesContext> result = analyzeLogicalPlan(logicalPlan, ctx);
         CheckPrivileges checkPrivileges = new CheckPrivileges();
         checkPrivileges.rewriteRoot(result.first, result.second.getCurrentJobContext());
-        PlanValidator planValidator = new PlanValidator();
         planValidator.validate(result.first, result.second);
         mvColumnItemList = planValidator.context.selectItems;
         whereClauseItem = planValidator.context.filterItem;
@@ -215,6 +232,27 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                 .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName, baseIndexName,
                         PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ALTER");
+        }
+        return result.second;
+    }
+
+    // Sync views preserve the original predicate and skip slot binding. Only fold the options for validation.
+    private static Expression foldSearchOptions(Expression options, CascadesContext context) {
+        Expression value = ExpressionUtils.foldConstantArgument(options);
+        if (value instanceof Literal) {
+            return value;
+        }
+        SessionVariable session = context.getConnectContext().getSessionVariable();
+        boolean skipFold = session.isDebugSkipFoldConstant();
+        try {
+            session.setDebugSkipFoldConstant(false);
+            // Ordinary queries simplify conditions such as id <=> id before binding SEARCH.
+            ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(context);
+            Expression simplified = ExpressionNormalizationAndOptimization.NO_MIN_MAX_RANGE_INSTANCE
+                    .rewrite(options, rewriteContext);
+            return FoldConstantRule.evaluate(simplified, rewriteContext);
+        } finally {
+            session.setDebugSkipFoldConstant(skipFold);
         }
     }
 

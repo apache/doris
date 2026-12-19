@@ -449,10 +449,13 @@ Status TextIndexReader::_run_request(const IndexQueryContextPtr& context,
                                                     .max_expansions = max_expansions}
                                  .encode()};
         } else {
-            cache_key = {index_file_key, column_name, query_type,
-                         InvertedIndexRawQuerySemantic {.raw_query_bytes = request.text,
-                                                        .query_type = query_type,
-                                                        .max_expansions = max_expansions}};
+            InvertedIndexRawQuerySemantic semantic {.raw_query_bytes = request.text,
+                                                    .query_type = query_type,
+                                                    .max_expansions = max_expansions};
+            if (request.analyzer_ctx && request.analyzer_ctx->search_analyzer) {
+                semantic.analyzer_binding = request.analyzer_ctx->match_predicate_key;
+            }
+            cache_key = {index_file_key, column_name, query_type, semantic};
         }
     }
     auto* cache = InvertedIndexQueryCache::instance();

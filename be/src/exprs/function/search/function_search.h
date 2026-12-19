@@ -99,7 +99,8 @@ public:
             std::unordered_map<std::string, IndexIterator*> iterators, uint32_t num_rows,
             InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
             const IndexExecContext* index_exec_ctx, const TabletColumn* nested_column,
-            const std::shared_ptr<IndexQueryContext>& index_query_context = nullptr) const;
+            const std::shared_ptr<IndexQueryContext>& index_query_context = nullptr,
+            const InvertedIndexAnalyzerCtx* search_analyzer = nullptr) const;
 
     // Lowers `clause` to the logical IR and compiles it: every leaf goes to the
     // compiler of the index its field resolved to. `binding_key` receives the
@@ -109,7 +110,12 @@ public:
                                  FieldReaderResolver& resolver,
                                  inverted_index::query_v2::QueryPtr* out, std::string* binding_key,
                                  const std::string& default_operator, int32_t minimum_should_match,
-                                 uint32_t num_rows = 0, bool scoring = true) const;
+                                 uint32_t num_rows = 0, bool scoring = true,
+                                 const InvertedIndexAnalyzerCtx* search_analyzer = nullptr) const;
+
+    // Pin the query analyzer once for both statistics collection and leaf compilation.
+    static std::shared_ptr<const InvertedIndexAnalyzerCtx> bind_search_analyzer(
+            const TSearchAnalyzer& binding);
 
     // The signature of `search_param` in the DSL result cache, empty when it cannot be serialized.
     static std::string dsl_cache_signature(const TSearchParam& search_param,
@@ -131,7 +137,8 @@ private:
             std::unordered_map<std::string, IndexIterator*> iterators, uint32_t num_rows,
             InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
             const IndexExecContext* index_exec_ctx, const TabletColumn* nested_column,
-            const std::shared_ptr<IndexQueryContext>& index_query_context) const;
+            const std::shared_ptr<IndexQueryContext>& index_query_context,
+            const InvertedIndexAnalyzerCtx* search_analyzer) const;
 };
 
 } // namespace doris

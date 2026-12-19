@@ -414,7 +414,7 @@ public class ExprToThriftVisitor extends ExprVisitor<Void, TExprNode> {
 
     @Override
     public Void visitMatchPredicate(MatchPredicate expr, TExprNode msg) {
-        msg.node_type = TExprNodeType.MATCH_PRED;
+        msg.node_type = expr.getOptions() == null ? TExprNodeType.MATCH_PRED : TExprNodeType.MATCH_PRED_WITH_OPTIONS;
         msg.setOpcode(toThriftOpcode(expr.getOp()));
         msg.match_predicate = new TMatchPredicate(
                 expr.getInvertedIndexParser(), expr.getInvertedIndexParserMode());
@@ -422,6 +422,7 @@ public class ExprToThriftVisitor extends ExprVisitor<Void, TExprNode> {
         msg.match_predicate.setParserLowercase(expr.getInvertedIndexParserLowercase());
         msg.match_predicate.setParserStopwords(expr.getInvertedIndexParserStopwords());
         msg.match_predicate.setAnalyzerName(expr.getInvertedIndexAnalyzerName());
+        msg.match_predicate.setSearchAnalyzer(expr.getSearchAnalyzer());
         return null;
     }
 
@@ -433,7 +434,8 @@ public class ExprToThriftVisitor extends ExprVisitor<Void, TExprNode> {
 
     @Override
     public Void visitSearchPredicate(SearchPredicate expr, TExprNode msg) {
-        msg.node_type = TExprNodeType.SEARCH_EXPR;
+        msg.node_type = expr.getQsPlan().hasAnalyzerOptions()
+                ? TExprNodeType.SEARCH_EXPR_WITH_ANALYZERS : TExprNodeType.SEARCH_EXPR;
         msg.setSearchParam(buildSearchThriftParam(expr));
         return null;
     }
@@ -640,6 +642,7 @@ public class ExprToThriftVisitor extends ExprVisitor<Void, TExprNode> {
     static TSearchParam buildSearchThriftParam(SearchPredicate expr) {
         TSearchParam param = new TSearchParam();
         param.setOriginalDsl(expr.getDslString());
+        param.setSearchAnalyzer(expr.getSearchAnalyzer());
         param.setRoot(convertQsNodeToThrift(expr.getQsPlan().getRoot()));
 
         List<TSearchFieldBinding> bindings = new ArrayList<>();
