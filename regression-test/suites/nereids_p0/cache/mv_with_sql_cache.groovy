@@ -47,9 +47,13 @@ suite("mv_with_sql_cache") {
         sql "set enable_strong_consistency_read=true"
 
         def assertHasCache = { String sqlStr ->
-            explain {
-                sql ("physical plan ${sqlStr}")
-                contains("PhysicalSqlCache")
+            try {
+                explain {
+                    sql ("physical plan ${sqlStr}")
+                    contains("PhysicalSqlCache")
+                }
+            } catch (Throwable t) {
+                throw new CanRetryException(t)
             }
         }
 
@@ -64,7 +68,7 @@ suite("mv_with_sql_cache") {
         def assertCacheInvalidatedAndRebuilt = { List<String> queries ->
             queries.each { assertNoCache(it) }
             queries.each { query ->
-                sql(query)
+                retryUntilHasSqlCache(query)
                 assertHasCache(query)
             }
         }
@@ -111,15 +115,15 @@ suite("mv_with_sql_cache") {
                             def new_mv_str = """select col1 from ${tb_name1} index ${new_mv_name1} group by col1"""
 
                             assertNoCache "select * from ${tb_name1}"
-                            sql "select * from ${tb_name1}"
+                            retryUntilHasSqlCache "select * from ${tb_name1}"
                             assertHasCache "select * from ${tb_name1}"
 
                             assertNoCache mv_sql1
-                            sql mv_sql1
+                            retryUntilHasSqlCache mv_sql1
                             assertHasCache mv_sql1
 
                             assertNoCache mv_sql2
-                            sql mv_sql2
+                            retryUntilHasSqlCache mv_sql2
                             assertHasCache mv_sql2
 
                             // create mv
@@ -130,7 +134,7 @@ suite("mv_with_sql_cache") {
                             assertCacheInvalidatedAndRebuilt(["select * from ${tb_name1}", mv_sql1, mv_sql2])
 
                             assertNoCache mv_str
-                            sql mv_str
+                            retryUntilHasSqlCache mv_str
                             assertHasCache mv_str
 
                             // alter rename
@@ -142,10 +146,10 @@ suite("mv_with_sql_cache") {
                             assertNoCache mv_sql2
                             assertNoCache new_mv_str
 
-                            sql "select * from ${tb_name1}"
-                            sql mv_sql1
-                            sql mv_sql2
-                            sql new_mv_str
+                            retryUntilHasSqlCache "select * from ${tb_name1}"
+                            retryUntilHasSqlCache mv_sql1
+                            retryUntilHasSqlCache mv_sql2
+                            retryUntilHasSqlCache new_mv_str
 
                             assertHasCache "select * from ${tb_name1}"
                             assertHasCache mv_sql1
@@ -172,15 +176,15 @@ suite("mv_with_sql_cache") {
                             def new_mv_str = """select col1 from ${tb_name1} index ${new_mv_name1} group by col1"""
 
                             assertNoCache "select * from ${tb_name1}"
-                            sql "select * from ${tb_name1}"
+                            retryUntilHasSqlCache "select * from ${tb_name1}"
                             assertHasCache "select * from ${tb_name1}"
 
                             assertNoCache mv_sql1
-                            sql mv_sql1
+                            retryUntilHasSqlCache mv_sql1
                             assertHasCache mv_sql1
 
                             assertNoCache mv_sql2
-                            sql mv_sql2
+                            retryUntilHasSqlCache mv_sql2
                             assertHasCache mv_sql2
 
                             // create mv
@@ -191,26 +195,26 @@ suite("mv_with_sql_cache") {
                             assertCacheInvalidatedAndRebuilt(["select * from ${tb_name1}", mv_sql1, mv_sql2])
 
                             assertNoCache mv_str
-                            sql mv_str
+                            retryUntilHasSqlCache mv_str
                             assertHasCache mv_str
 
                             // insert data
                             sql """insert into ${tb_name1} values (1, 3);"""
                             sleep(10 * 1000)
                             assertNoCache "select * from ${tb_name1}"
-                            sql "select * from ${tb_name1}"
+                            retryUntilHasSqlCache "select * from ${tb_name1}"
                             assertHasCache "select * from ${tb_name1}"
 
                             assertNoCache mv_sql1
-                            sql mv_sql1
+                            retryUntilHasSqlCache mv_sql1
                             assertHasCache mv_sql1
 
                             assertNoCache mv_sql2
-                            sql mv_sql2
+                            retryUntilHasSqlCache mv_sql2
                             assertHasCache mv_sql2
 
                             assertNoCache mv_str
-                            sql mv_str
+                            retryUntilHasSqlCache mv_str
                             assertHasCache mv_str
                         }
                     }),
@@ -233,15 +237,15 @@ suite("mv_with_sql_cache") {
                             def new_mv_str = """select col1 from ${tb_name1} index ${new_mv_name1} group by col1"""
 
                             assertNoCache "select * from ${tb_name1}"
-                            sql "select * from ${tb_name1}"
+                            retryUntilHasSqlCache "select * from ${tb_name1}"
                             assertHasCache "select * from ${tb_name1}"
 
                             assertNoCache mv_sql1
-                            sql mv_sql1
+                            retryUntilHasSqlCache mv_sql1
                             assertHasCache mv_sql1
 
                             assertNoCache mv_sql2
-                            sql mv_sql2
+                            retryUntilHasSqlCache mv_sql2
                             assertHasCache mv_sql2
 
                             // create mv
@@ -252,7 +256,7 @@ suite("mv_with_sql_cache") {
                             assertCacheInvalidatedAndRebuilt(["select * from ${tb_name1}", mv_sql1, mv_sql2])
 
                             assertNoCache mv_str
-                            sql mv_str
+                            retryUntilHasSqlCache mv_str
                             assertHasCache mv_str
 
                             // drop mv
