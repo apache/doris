@@ -35,9 +35,14 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
+import org.apache.doris.datasource.mvcc.PluginDrivenPartitionView;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.rules.expression.rules.PartitionPruner;
+import org.apache.doris.nereids.rules.expression.rules.PartitionPruner.PartitionPruneResult;
+import org.apache.doris.nereids.rules.expression.rules.PartitionPruner.PartitionTableType;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.AssertNumRowsElement;
 import org.apache.doris.nereids.trees.expressions.CTEId;
@@ -138,6 +143,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalWindow;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalWorkTableReference;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
@@ -168,9 +174,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.DoubleSupplier;
 import java.util.stream.Collectors;
@@ -381,7 +389,77 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
 
     @Override
     public Statistics visitLogicalFilter(LogicalFilter<? extends Plan> filter, Void context) {
-        return computeFilter(filter, groupExpression.childStatistics(0));
+        Statistics estimated = computeFilter(filter, groupExpression.childStatistics(0));
+        if (estimated.isFromHbo()) {
+            // A recorded or explicitly pinned row count takes precedence over a metadata estimate.
+            return estimated;
+        }
+        OptionalLong upperBound = getFilteredFileScanRowCountBound(filter);
+        if (upperBound.isPresent() && upperBound.getAsLong() < estimated.getRowCount()) {
+            Statistics bounded = estimated.withRowCount(upperBound.getAsLong());
+            bounded.rescaleNumNulls(estimated.getRowCount());
+            return bounded;
+        }
+        return estimated;
+    }
+
+    private OptionalLong getFilteredFileScanRowCountBound(LogicalFilter<? extends Plan> filter) {
+        if (cascadesContext == null) {
+            return OptionalLong.empty();
+        }
+        // Collect the retained predicates of consecutive filters. Join, project and other groups
+        // consume the resulting filter statistics through their normal child statistics.
+        Expression predicate = filter.getPredicate();
+        Plan input = filter.child();
+        while (input instanceof GroupPlan) {
+            Group group = ((GroupPlan) input).getGroup();
+            if (group.getLogicalExpressions().isEmpty()) {
+                return OptionalLong.empty();
+            }
+            input = group.getFirstLogicalExpression().getPlan();
+            if (input instanceof LogicalFilter) {
+                LogicalFilter<?> nested = (LogicalFilter<?>) input;
+                predicate = ExpressionUtils.and(predicate, nested.getPredicate());
+                input = nested.child();
+            }
+        }
+        if (!(input instanceof LogicalFileScan)) {
+            return OptionalLong.empty();
+        }
+        LogicalFileScan scan = (LogicalFileScan) input;
+        // A nonempty materialized universe is required. Explicit selectors can use other read modes.
+        if (!scan.getSelectedPartitions().isPruned
+                || scan.getSelectedPartitions().state != LogicalFileScan.SelectedPartitions.State.MATERIALIZED
+                || scan.getSelectedPartitions().totalPartitionNum <= 0
+                || scan.getTableSnapshot().isPresent() || scan.getScanParams().isPresent()) {
+            return OptionalLong.empty();
+        }
+        Optional<PluginDrivenPartitionView> view = cascadesContext.getStatementContext()
+                .getSnapshot(scan.getTable(), scan.getTableSnapshot(), scan.getScanParams())
+                .filter(PluginDrivenMvccSnapshot.class::isInstance).map(PluginDrivenMvccSnapshot.class::cast)
+                .flatMap(PluginDrivenMvccSnapshot::getMaterializedRangeViewWithRowCounts);
+        if (view.isEmpty()) {
+            return OptionalLong.empty();
+        }
+        PluginDrivenPartitionView partitions = view.get();
+        Map<String, Slot> outputByName = new HashMap<>();
+        for (Slot output : scan.getOutput()) {
+            outputByName.put(output.getName().toLowerCase(Locale.ROOT), output);
+        }
+        List<Slot> partitionSlots = partitions.getPartitionColumnNames().stream()
+                .map(name -> outputByName.get(name.toLowerCase(Locale.ROOT))).collect(Collectors.toList());
+        if (partitionSlots.contains(null) || partitionSlots.stream().distinct().count() != partitionSlots.size()) {
+            return OptionalLong.empty();
+        }
+        if (Collections.disjoint(predicate.getInputSlots(), partitionSlots)) {
+            return OptionalLong.empty();
+        }
+        // The SDK may ignore required partition names, and MTMV re-pruning can inherit a subset.
+        // Only the current predicates evaluated against the full pin can bound the filter output.
+        PartitionPruneResult<String> result = PartitionPruner.pruneWithResult(
+                partitionSlots, predicate, partitions.getItems(), cascadesContext,
+                PartitionTableType.EXTERNAL, partitions.getSortedRanges());
+        return result.hasPartitionPredicate ? partitions.sumRowCounts(result.partitions) : OptionalLong.empty();
     }
 
     /**

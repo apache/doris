@@ -300,18 +300,15 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                 ? PartitionType.RANGE : PartitionType.UNPARTITIONED;
         boolean snapshotIdFreshness =
                 view.getFreshness() == ConnectorMvccPartitionView.Freshness.SNAPSHOT_ID;
-        List<Type> types = partitionColumns.stream().map(Column::getType).collect(Collectors.toList());
         List<ConnectorMvccPartition> partitions = view.getStyle() == ConnectorMvccPartitionView.Style.RANGE
                 ? view.getPartitions() : Collections.emptyList();
-        PluginDrivenPartitionView.Key key = version
-                .map(v -> PluginDrivenPartitionView.Key.versioned(getId(), getDbName(), getName(), v, types, true))
-                .orElseGet(() -> PluginDrivenPartitionView.Key.range(
-                        getId(), getDbName(), getName(), partitions, types));
+        PluginDrivenPartitionView.Key key = PluginDrivenPartitionView.Key.range(
+                getId(), getDbName(), getName(), partitions, partitionColumns, version);
         PluginDrivenPartitionView converted = cachedPartitionView(key, k -> {
             List<Type> frozenTypes = k.frozenTypes();
-            List<Column> columns = Lists.newArrayListWithCapacity(partitionColumns.size());
-            for (int i = 0; i < partitionColumns.size(); i++) {
-                columns.add(new Column(partitionColumns.get(i).getName(), frozenTypes.get(i)));
+            List<Column> columns = Lists.newArrayListWithCapacity(frozenTypes.size());
+            for (int i = 0; i < frozenTypes.size(); i++) {
+                columns.add(new Column(k.partitionColumnNames().get(i), frozenTypes.get(i)));
             }
             return buildRangePartitionView(version.isPresent() ? partitions : k.rangePartitions(),
                     columns, k.buildSortedRanges());
@@ -325,6 +322,7 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
             List<Column> partitionColumns, boolean buildSortedRanges) {
         Map<String, PartitionItem> nameToPartitionItem = Maps.newHashMap();
         Map<String, Long> nameToFreshnessValue = Maps.newHashMap();
+        Map<String, Long> rowCounts = Maps.newHashMap();
         for (ConnectorMvccPartition partition : partitions) {
             try {
                 nameToPartitionItem.put(partition.getName(),
@@ -336,8 +334,13 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                         + partition.getName() + ", partitionColumns: " + partitionColumns, e);
             }
             nameToFreshnessValue.put(partition.getName(), partition.getFreshnessValue());
+            if (partition.getRowCount() != ConnectorPartitionInfo.UNKNOWN) {
+                rowCounts.put(partition.getName(), partition.getRowCount());
+            }
         }
-        return new PluginDrivenPartitionView(nameToPartitionItem, nameToFreshnessValue, buildSortedRanges);
+        return new PluginDrivenPartitionView(nameToPartitionItem, nameToFreshnessValue, rowCounts,
+                partitionColumns.stream().map(Column::getName).collect(Collectors.toList()),
+                buildSortedRanges);
     }
 
     /**
