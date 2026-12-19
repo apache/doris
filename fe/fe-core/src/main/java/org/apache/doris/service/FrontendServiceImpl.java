@@ -4751,6 +4751,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             errorStatus.setStatusCode(TStatusCode.NOT_MASTER);
             errorStatus.addToErrorMsgs(NOT_MASTER_ERR_MSG);
             LOG.warn("failed to createPartition: {}", NOT_MASTER_ERR_MSG);
+            result.setStatus(errorStatus);
             return result;
         }
 
@@ -5075,6 +5076,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             errorStatus.setStatusCode(TStatusCode.NOT_MASTER);
             errorStatus.addToErrorMsgs(NOT_MASTER_ERR_MSG);
             LOG.warn("failed to replace Partition: {}", NOT_MASTER_ERR_MSG);
+            result.setStatus(errorStatus);
             return result;
         }
 
