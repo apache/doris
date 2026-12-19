@@ -1082,16 +1082,24 @@ if [[ "${BUILD_CLOUD}" -eq 1 ]]; then
     fi
     MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
     echo "-- Make program: ${MAKE_PROGRAM}"
+    echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
     echo "-- Extra cxx flags: ${EXTRA_CXX_FLAGS:-}"
     mkdir -p "${CMAKE_BUILD_DIR}"
     cd "${CMAKE_BUILD_DIR}"
+    # CMake remembers ccache after it leaves PATH. Keep any other cached launcher.
+    if [[ -z "${CMAKE_USE_CCACHE_CXX}" && -f CMakeCache.txt ]]; then
+        for lang in CXX C; do
+            if grep -Eq "^CMAKE_${lang}_COMPILER_LAUNCHER:[^=]+=ccache$" CMakeCache.txt; then
+                CLOUD_EXTRA_CMAKE_ARGS+=("-UCMAKE_${lang}_COMPILER_LAUNCHER")
+            fi
+        done
+    fi
     "${CMAKE_CMD}" -G "${GENERATOR}" \
         -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
         -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
         -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}" \
         -DMAKE_TEST=OFF \
-        "${CMAKE_USE_CCACHE}" \
         -DUSE_LIBCPP="${USE_LIBCPP}" \
         -DENABLE_HDFS_STORAGE_VAULT=${ENABLE_HDFS_STORAGE_VAULT:-ON} \
         -DSTRIP_DEBUG_INFO="${STRIP_DEBUG_INFO}" \
@@ -1101,6 +1109,8 @@ if [[ "${BUILD_CLOUD}" -eq 1 ]]; then
         -DBUILD_CHECK_META="${BUILD_CHECK_META:-OFF}" \
         -DENABLE_DYNAMIC_ARCH="${ENABLE_DYNAMIC_ARCH}" \
         "${CLOUD_EXTRA_CMAKE_ARGS[@]}" \
+        ${CMAKE_USE_CCACHE_CXX:+"${CMAKE_USE_CCACHE_CXX}"} \
+        ${CMAKE_USE_CCACHE_C:+"${CMAKE_USE_CCACHE_C}"} \
         "${DORIS_HOME}/cloud/"
     "${BUILD_SYSTEM}" -j "${PARALLEL}"
     "${BUILD_SYSTEM}" install

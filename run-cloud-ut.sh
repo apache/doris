@@ -260,9 +260,19 @@ fi
 
 MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
 echo "-- Make program: ${MAKE_PROGRAM}"
+echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
 
 cd "${CMAKE_BUILD_DIR}"
 find . -name "*.gcda" -exec rm {} \;
+
+# CMake remembers ccache after it leaves PATH. Keep any other cached launcher.
+if [[ -z "${CMAKE_USE_CCACHE_CXX}" && -f CMakeCache.txt ]]; then
+    for lang in CXX C; do
+        if grep -Eq "^CMAKE_${lang}_COMPILER_LAUNCHER:[^=]+=ccache$" CMakeCache.txt; then
+            CLOUD_EXTRA_CMAKE_ARGS+=("-UCMAKE_${lang}_COMPILER_LAUNCHER")
+        fi
+    done
+fi
 
 "${CMAKE_CMD}" -G "${GENERATOR}" \
     -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
@@ -276,9 +286,10 @@ find . -name "*.gcda" -exec rm {} \;
     -DUSE_JEMALLOC=OFF \
     -DSTRICT_MEMORY_USE=OFF \
     -DENABLE_CLANG_COVERAGE="${ENABLE_CLANG_COVERAGE}" \
-    "${CMAKE_USE_CCACHE}" \
     -DBUILD_AZURE="${BUILD_AZURE}" \
     "${CLOUD_EXTRA_CMAKE_ARGS[@]}" \
+    ${CMAKE_USE_CCACHE_CXX:+"${CMAKE_USE_CCACHE_CXX}"} \
+    ${CMAKE_USE_CCACHE_C:+"${CMAKE_USE_CCACHE_C}"} \
     "${DORIS_HOME}/cloud/"
 "${BUILD_SYSTEM}" -j "${PARALLEL}"
 "${BUILD_SYSTEM}" install
