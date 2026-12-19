@@ -1105,7 +1105,7 @@ public class IcebergScanNodeTest {
     private static final class RecordingScan extends TestIcebergScanNode {
         final List<String> events;
         final String label;
-        boolean eligible = true;
+        boolean failOnAdmission;
         int width = 1;
         boolean reportsProfile;
         boolean failOnStart;
@@ -1118,14 +1118,16 @@ public class IcebergScanNodeTest {
         }
 
         @Override
-        boolean canOverlapSplitPlanning() {
-            return eligible;
+        int overlapWidth() {
+            if (failOnAdmission) {
+                throw new IllegalStateException("admission failed");
+            }
+            return width;
         }
 
         @Override
-        ScanRangeCompletion startFinalization(boolean reportProfile, PendingScans pending) throws UserException {
-            boolean overlap = pending.admit(width);
-            events.add((overlap ? "start" : "fallback") + label);
+        ScanRangeCompletion startFinalization(boolean reportProfile) throws UserException {
+            events.add("start" + label);
             this.reportsProfile = reportProfile;
             if (failOnStart) {
                 throw new UserException("start failed");
@@ -1139,8 +1141,11 @@ public class IcebergScanNodeTest {
         }
 
         @Override
-        public void finalizeForNereids() {
+        public void finalizeForNereids() throws UserException {
             events.add("serial" + label);
+            if (failOnFinish) {
+                throw new UserException("finish failed");
+            }
         }
 
         @Override
@@ -1164,15 +1169,13 @@ public class IcebergScanNodeTest {
 
     @Test
     public void testSplitPlanningRespectsBothPoolsAndQueueCapacity() throws Exception {
-        for (int[] limits : new int[][] {{2, 1, 128}, {1, 2, 128}, {4, 4, 1}, {4, 2, 128}, {4, 4, 2}}) {
+        for (int[] limits : new int[][] {
+                {2, 1, 128}, {1, 2, 128}, {4, 4, 1}, {4, 2, 128}, {4, 4, 2}, {2, 4, 128}}) {
             List<String> events = new ArrayList<>();
             IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"),
                     new RecordingScan(events, "b"), new RecordingScan(events, "c")),
                     limits[0], limits[1], limits[2]);
-            List<String> expected = limits[0] == 1 || limits[1] == 1 || limits[2] == 1
-                    ? Arrays.asList("seriala", "serialb", "serialc")
-                    : Arrays.asList("starta", "startb", "finisha", "finishb", "serialc");
-            Assert.assertEquals(Arrays.toString(limits), expected, events);
+            Assert.assertEquals(Arrays.toString(limits), Arrays.asList("seriala", "serialb", "serialc"), events);
         }
     }
 
@@ -1187,41 +1190,48 @@ public class IcebergScanNodeTest {
             IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, workers, 128);
             Assert.assertEquals(workers == 4
                     ? Arrays.asList("starta", "startb", "finisha", "finishb")
-                    : Arrays.asList("starta", "finisha", "fallbackb", "finishb"), events);
+                    : Arrays.asList("seriala", "serialb"), events);
         }
     }
 
     @Test
-    public void testPlanningFailureAtManifestBudgetBoundary() {
+    public void testLaterSnapshotFailureDoesNotMaskEarlierPlanningFailure() {
         List<String> events = new ArrayList<>();
         RecordingScan a = new RecordingScan(events, "a");
         RecordingScan b = new RecordingScan(events, "b");
-        a.width = 2;
         a.failOnFinish = true;
+        b.failOnAdmission = true;
         UserException failure = Assert.assertThrows(UserException.class,
                 () -> IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, 2, 128));
         Assert.assertTrue(failure.getMessage().contains("finish failed"));
-        Assert.assertEquals(Arrays.asList("starta", "finisha", "stopa", "stopb"), events);
+        Assert.assertEquals(Arrays.asList("seriala"), events);
     }
 
     @Test
     public void testFirstBatchDoesNotReleaseManifestBudget() throws Exception {
-        List<String> events = new ArrayList<>();
-        IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"),
-                new RecordingScan(events, "b"), new RecordingScan(events, "c"),
-                new RecordingScan(events, "d")), 2, 3, 128);
-        Assert.assertEquals(Arrays.asList("starta", "startb", "finisha", "finishb",
-                "serialc", "seriald"), events);
+        // A and B can each return a full batch while their second manifest is still loading.
+        for (int workers : new int[] {4, 7}) {
+            List<String> events = new ArrayList<>();
+            RecordingScan a = new RecordingScan(events, "a");
+            RecordingScan b = new RecordingScan(events, "b");
+            RecordingScan c = new RecordingScan(events, "c");
+            a.width = 2;
+            b.width = 2;
+            c.width = 3;
+            IcebergScanNode.finalizeScans(Arrays.asList(a, b, c), 4, workers, 128);
+            Assert.assertEquals(workers == 4
+                    ? Arrays.asList("seriala", "serialb", "serialc")
+                    : Arrays.asList("starta", "startb", "startc", "finisha", "finishb", "finishc"), events);
+        }
     }
 
     @Test
-    public void testIneligibleScansSeparatePlanningGroups() throws Exception {
+    public void testSynchronousScanPreventsSpeculativeStarts() throws Exception {
         List<String> events = new ArrayList<>();
-        RecordingScan boundary = new RecordingScan(events, "c");
-        boundary.eligible = false;
-        IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"), new RecordingScan(events, "b"),
-                boundary, new RecordingScan(events, "d")));
-        Assert.assertEquals(Arrays.asList("starta", "startb", "finisha", "finishb", "serialc", "seriald"), events);
+        RecordingScan b = new RecordingScan(events, "b");
+        b.width = 0;
+        IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"), b), 2, 2, 128);
+        Assert.assertEquals(Arrays.asList("seriala", "serialb"), events);
     }
 
     @Test
