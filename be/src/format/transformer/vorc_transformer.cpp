@@ -25,6 +25,7 @@
 #include <exception>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 
 #include "common/cast_set.h"
@@ -69,6 +70,89 @@
 
 namespace doris {
 #include "common/compile_check_begin.h"
+
+// ORC exposes no field renaming API. Rebuild the parsed containers in schema order so that
+// even a quoted name nested under a list or map is restored before the writer sees the type.
+static std::unique_ptr<orc::Type> restore_orc_field_names(const orc::Type& type,
+                                                          const std::vector<std::string>& names,
+                                                          size_t& next_name) {
+    auto child = [&](uint64_t i) {
+        return restore_orc_field_names(*type.getSubtype(i), names, next_name);
+    };
+    switch (type.getKind()) {
+    case orc::STRUCT: {
+        auto result = orc::createStructType();
+        for (uint64_t i = 0; i < type.getSubtypeCount(); ++i) {
+            // A colon cannot be an unquoted name. All quoted names, including a literal
+            // colon, have a corresponding entry in names.
+            const auto& field = type.getFieldName(i);
+            const auto& name = field == ":" ? names.at(next_name++) : field;
+            result->addStructField(name, child(i));
+        }
+        return result;
+    }
+    case orc::LIST:
+        return orc::createListType(child(0));
+    case orc::MAP: {
+        // Consume names in the key before the value regardless of argument evaluation order.
+        auto key = child(0);
+        return orc::createMapType(std::move(key), child(1));
+    }
+    case orc::UNION: {
+        auto result = orc::createUnionType();
+        for (uint64_t i = 0; i < type.getSubtypeCount(); ++i) {
+            result->addUnionChild(child(i));
+        }
+        return result;
+    }
+    case orc::DECIMAL:
+        return orc::createDecimalType(type.getPrecision(), type.getScale());
+    case orc::CHAR:
+    case orc::VARCHAR:
+        return orc::createCharType(type.getKind(), type.getMaximumLength());
+    default:
+        return orc::createPrimitiveType(type.getKind());
+    }
+}
+
+static std::unique_ptr<orc::Type> parse_orc_schema(const std::string& schema) {
+    // ORC counts angle brackets before parsing quotes, so even `x>y` can close a struct.
+    // Keep the library parser for the type grammar and hide quoted identifiers from it.
+    size_t start = schema.find('`');
+    if (start == std::string::npos) {
+        return orc::Type::buildTypeFromString(schema);
+    }
+    std::string masked;
+    std::vector<std::string> names;
+    size_t pos = 0;
+    while (start != std::string::npos) {
+        masked.append(schema, pos, start - pos);
+        masked += "`:`";
+        pos = start + 1;
+        auto& name = names.emplace_back();
+        while (true) {
+            const auto end = schema.find('`', pos);
+            if (end == std::string::npos) {
+                throw std::logic_error("Invalid ORC field name: unmatched quote");
+            }
+            name.append(schema, pos, end - pos);
+            pos = end + 1;
+            // A doubled backtick is part of the name, as in `item``id`.
+            if (pos == schema.size() || schema[pos] != '`') {
+                break;
+            }
+            name += '`';
+            ++pos;
+        }
+        if (name.empty()) {
+            throw std::logic_error("Empty quoted ORC field name");
+        }
+        start = schema.find('`', pos);
+    }
+    masked.append(schema, pos);
+    size_t next_name = 0;
+    return restore_orc_field_names(*orc::Type::buildTypeFromString(masked), names, next_name);
+}
 
 static Status annotate_orc_uuid(const DataTypePtr& data_type, orc::Type* orc_type) {
     const auto nested_type = remove_nullable(data_type);
@@ -213,7 +297,7 @@ VOrcTransformer::VOrcTransformer(RuntimeState* state, doris::io::FileWriter* fil
 Status VOrcTransformer::open() {
     if (!_schema_str.empty()) {
         try {
-            _schema = orc::Type::buildTypeFromString(_schema_str);
+            _schema = parse_orc_schema(_schema_str);
             DORIS_CHECK_EQ(_schema->getSubtypeCount(), _output_vexpr_ctxs.size());
             for (size_t index = 0; index < _output_vexpr_ctxs.size(); ++index) {
                 RETURN_IF_ERROR(
