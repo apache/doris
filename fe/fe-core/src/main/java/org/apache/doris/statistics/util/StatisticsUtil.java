@@ -954,13 +954,13 @@ public class StatisticsUtil {
             long currentUpdateRows = tableStatsStatus.partitionUpdateRows.getOrDefault(id, 0L);
             long lastUpdateRows = partitionUpdateRows.get(id);
             long changedRows = currentUpdateRows - lastUpdateRows;
-            if (changedRows > 0) {
+            if (changedRows != 0) {
                 changedPartitions++;
                 // Too much partition changed, need to reanalyze.
                 if (changedPartitions >= UPDATED_PARTITION_THRESHOLD) {
                     return true;
                 }
-                double changeRate = (((double) changedRows) / currentUpdateRows) * 100;
+                double changeRate = (((double) Math.abs(changedRows)) / Math.abs(currentUpdateRows)) * 100;
                 // One partition changed too much, need to reanalyze.
                 if (changeRate > (100 - StatisticsUtil.getTableStatsHealthThreshold())) {
                     return true;

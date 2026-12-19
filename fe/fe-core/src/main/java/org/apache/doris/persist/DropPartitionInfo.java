@@ -48,9 +48,18 @@ public class DropPartitionInfo implements Writable {
     private long version = 0L;
     @SerializedName(value = "versionTime")
     private long versionTime = 0L;
+    @SerializedName(value = "removedRows")
+    private long removedRows = 0L;
 
     public DropPartitionInfo(Long dbId, Long tableId, Long partitionId, String partitionName,
             boolean isTempPartition, boolean forceDrop, long recycleTime, long version, long versionTime) {
+        this(dbId, tableId, partitionId, partitionName, isTempPartition, forceDrop, recycleTime,
+                version, versionTime, 0L);
+    }
+
+    public DropPartitionInfo(Long dbId, Long tableId, Long partitionId, String partitionName,
+            boolean isTempPartition, boolean forceDrop, long recycleTime, long version, long versionTime,
+            long removedRows) {
         this.dbId = dbId;
         this.tableId = tableId;
         this.partitionId = partitionId;
@@ -71,6 +80,7 @@ public class DropPartitionInfo implements Writable {
         this.sql = sb.toString();
         this.version = version;
         this.versionTime = versionTime;
+        this.removedRows = removedRows;
     }
 
     public Long getDbId() {
@@ -109,6 +119,10 @@ public class DropPartitionInfo implements Writable {
 
     public long getVersionTime() {
         return versionTime;
+    }
+
+    public long getRemovedRows() {
+        return removedRows;
     }
 
     public static DropPartitionInfo read(DataInput in) throws IOException {
@@ -152,6 +166,7 @@ public class DropPartitionInfo implements Writable {
                 && (partitionName.equals(info.partitionName))
                 && (isTempPartition == info.isTempPartition)
                 && (forceDrop == info.forceDrop)
-                && (recycleTime == info.recycleTime);
+                && (recycleTime == info.recycleTime)
+                && (removedRows == info.removedRows);
     }
 }
