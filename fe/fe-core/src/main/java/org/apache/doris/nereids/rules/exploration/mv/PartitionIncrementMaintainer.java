@@ -74,6 +74,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
@@ -133,20 +134,21 @@ public class PartitionIncrementMaintainer {
             List<Plan> children = union.children();
             List<PartitionIncrementCheckContext> childrenContextList = new ArrayList<>();
             Slot unionSlotToCheck = output.get(index);
+            RelatedTableColumnInfo unionSlotInfo = context.getPartitionAndRefExpressionMap().get(unionSlotToCheck);
             for (int i = 0; i < children.size(); i++) {
                 List<SlotReference> regularChildOutput = union.getRegularChildOutput(i);
                 SlotReference childMvPartitionSlot = regularChildOutput.get(index);
                 Optional<Expression> childPartitionExpression = replace(childMvPartitionSlot, unionSlotToCheck,
-                        context.getPartitionAndRefExpressionMap().get(unionSlotToCheck)
-                                .getPartitionExpression());
+                        unionSlotInfo.getPartitionExpression());
                 PartitionIncrementCheckContext childContext = new PartitionIncrementCheckContext(childMvPartitionSlot,
                         childPartitionExpression.orElse(null), context.getProducerCteIdToPlanMap(),
-                        children.get(i), context.getCascadesContext());
+                        children.get(i), context.getCascadesContext(), unionSlotInfo.isOriginalPartition());
                 children.get(i).accept(this, childContext);
                 childrenContextList.add(childContext);
             }
             boolean allReachRelationCheck = true;
             boolean allIsFromTablePartitionColumn = true;
+            Optional<String> expectedUnionUnit = null;
             for (PartitionIncrementCheckContext childContext : childrenContextList) {
                 if (childContext.isFailFast()) {
                     context.addFailReason(String.format(
@@ -161,8 +163,26 @@ public class PartitionIncrementMaintainer {
                     if (tableColumnInfo.isReachRelationCheck()) {
                         childAnyReachRelationCheck = true;
                     }
-                    childAnyIsFromTablePartitionColumn
-                            = childAnyIsFromTablePartitionColumn || tableColumnInfo.isFromTablePartitionColumn();
+                    if (tableColumnInfo.isFromTablePartitionColumn()) {
+                        childAnyIsFromTablePartitionColumn = true;
+                        Optional<String> unit = extractDateTruncUnit(tableColumnInfo);
+                        if (unit == null) {
+                            context.addFailReason("union all child partition expression has invalid date_trunc");
+                            context.setFailFast(true);
+                            return null;
+                        }
+                        if (tableColumnInfo.isOriginalPartition()) {
+                            if (expectedUnionUnit == null) {
+                                expectedUnionUnit = unit;
+                            } else if (!expectedUnionUnit.equals(unit)) {
+                                context.addFailReason(String.format(
+                                        "union all child partition date_trunc units do not match: %s vs %s",
+                                        expectedUnionUnit.orElse("none"), unit.orElse("none")));
+                                context.setFailFast(true);
+                                return null;
+                            }
+                        }
+                    }
                 }
                 if (!childAnyReachRelationCheck) {
                     context.addFailReason(String.format(
@@ -174,9 +194,11 @@ public class PartitionIncrementMaintainer {
                 allIsFromTablePartitionColumn = allIsFromTablePartitionColumn && childAnyIsFromTablePartitionColumn;
             }
             if (allReachRelationCheck && allIsFromTablePartitionColumn) {
-                childrenContextList.forEach(
-                        childContext -> context.getPartitionAndRefExpressionMap().putAll(
-                                childContext.getPartitionAndRefExpressionMap()));
+                for (PartitionIncrementCheckContext childContext : childrenContextList) {
+                    if (!context.putAllPartitionAndRefExpressions(childContext.getPartitionAndRefExpressionMap())) {
+                        return null;
+                    }
+                }
             } else {
                 context.collectFailedTableSet(union);
                 context.addFailReason("not union all output pass partition increment check");
@@ -217,7 +239,9 @@ public class PartitionIncrementMaintainer {
                 }
             }
             if (!needAddMap.isEmpty()) {
-                context.getPartitionAndRefExpressionMap().putAll(needAddMap);
+                if (!context.putAllPartitionAndRefExpressions(needAddMap)) {
+                    return null;
+                }
             }
             return super.visit(producerPlan, context);
         }
@@ -254,6 +278,9 @@ public class PartitionIncrementMaintainer {
                     context.getShuttledEqualSlotSet().add(partitionEqualSlotPair.value());
                 }
                 for (Slot partitionEqualSlot : partitionEqualSlotPair.key()) {
+                    if (context.getPartitionAndRefExpressionMap().containsKey(partitionEqualSlot)) {
+                        continue;
+                    }
                     // If equal slot set founded, add the slot and ref expression to checker context
                     Optional<Expression> replacedPartitionExpression = replace(partitionEqualSlot, partitionSlotToCheck,
                             context.getPartitionAndRefExpressionMap().get(partitionSlotToCheck)
@@ -264,7 +291,9 @@ public class PartitionIncrementMaintainer {
                 }
             }
             if (!toAdd.isEmpty()) {
-                context.getPartitionAndRefExpressionMap().putAll(toAdd);
+                if (!context.putAllPartitionAndRefExpressions(toAdd)) {
+                    return null;
+                }
             }
             // check join type and partition column side
             Set<Slot> leftColumnSet = join.child(0).getOutputSet();
@@ -673,15 +702,47 @@ public class PartitionIncrementMaintainer {
                         continue;
                     }
                     SlotReference checkedPartitionSlot = partitionColumnSlots.iterator().next();
-                    context.getPartitionAndRefExpressionMap().put(checkedPartitionSlot,
+                    if (!context.putPartitionAndRefExpression(checkedPartitionSlot,
                             RelatedTableColumnInfo.of(checkedPartitionSlot, partitionExpressionActual,
                                     partitionTableColumnInfo.isOriginalPartition(),
-                                    partitionTableColumnInfo.isFromTablePartitionColumn()));
+                                    partitionTableColumnInfo.isFromTablePartitionColumn()))) {
+                        return false;
+                    }
                     checked = true;
                 }
             }
             return checked;
         }
+    }
+
+    /**
+     * Return the normalized lower-case date_trunc time unit of a partition column info,
+     * empty when the expression contains no effective date_trunc (including day truncation on
+     * DATE/DATEV2), or null when it contains multiple date_trunc calls or a non-literal unit.
+     */
+    public static Optional<String> extractDateTruncUnit(RelatedTableColumnInfo columnInfo) {
+        Optional<Expression> partitionExpression = columnInfo.getPartitionExpression();
+        if (!partitionExpression.isPresent()) {
+            return Optional.empty();
+        }
+        List<DateTrunc> dateTruncs = partitionExpression.get().collectToList(DateTrunc.class::isInstance);
+        if (dateTruncs.isEmpty()) {
+            return Optional.empty();
+        }
+        if (dateTruncs.size() > 1) {
+            return null;
+        }
+        DateTrunc dateTrunc = dateTruncs.get(0);
+        Expression unitExpr = dateTrunc.getArgument(1 - dateTrunc.getMonotonicFunctionChildIndex());
+        if (!(unitExpr instanceof Literal)) {
+            return null;
+        }
+        String unit = ((Literal) unitExpr).getStringValue().toLowerCase(Locale.ROOT);
+        DataType dataType = columnInfo.getPartitionNamedExpression().getDataType();
+        if ("day".equals(unit) && (dataType.isDateType() || dataType.isDateV2Type())) {
+            return Optional.empty();
+        }
+        return Optional.of(unit);
     }
 
     /**
@@ -771,8 +832,19 @@ public class PartitionIncrementMaintainer {
                 Expression mvPartitionExpression, Map<CTEId, Plan> producerCteIdToPlanMap,
                 Plan originalPlan,
                 CascadesContext cascadesContext) {
+            this(mvPartitionColumn, mvPartitionExpression, producerCteIdToPlanMap, originalPlan, cascadesContext, true);
+        }
+
+        /**
+         * Construct partition increment check context with explicit original-partition provenance.
+         */
+        public PartitionIncrementCheckContext(NamedExpression mvPartitionColumn,
+                Expression mvPartitionExpression, Map<CTEId, Plan> producerCteIdToPlanMap,
+                Plan originalPlan,
+                CascadesContext cascadesContext,
+                boolean isOriginalPartition) {
             this.partitionAndRefExpressionMap.put(mvPartitionColumn, RelatedTableColumnInfo.of(
-                    mvPartitionColumn, mvPartitionExpression, true, false));
+                    mvPartitionColumn, mvPartitionExpression, isOriginalPartition, false));
             this.cascadesContext = cascadesContext;
             this.producerCteIdToPlanMap = producerCteIdToPlanMap;
             this.originalPlan = originalPlan;
@@ -808,6 +880,45 @@ public class PartitionIncrementMaintainer {
 
         public Map<NamedExpression, RelatedTableColumnInfo> getPartitionAndRefExpressionMap() {
             return partitionAndRefExpressionMap;
+        }
+
+        /**
+         * Record a tracked partition expression for a slot, failing fast if an existing entry for the
+         * same slot has a conflicting date_trunc unit.
+         */
+        public boolean putPartitionAndRefExpression(NamedExpression key, RelatedTableColumnInfo value) {
+            RelatedTableColumnInfo existing = partitionAndRefExpressionMap.get(key);
+            if (existing != null) {
+                Optional<String> existingUnit = extractDateTruncUnit(existing);
+                Optional<String> newUnit = extractDateTruncUnit(value);
+                if (existingUnit == null || newUnit == null || !existingUnit.equals(newUnit)) {
+                    addFailReason(String.format("conflicting partition expressions for %s: %s vs %s",
+                            key, existing.getPartitionExpression().orElse(null),
+                            value.getPartitionExpression().orElse(null)));
+                    setFailFast(true);
+                    return false;
+                }
+                if (existing.isFromTablePartitionColumn()) {
+                    value.setFromTablePartitionColumn(true);
+                }
+                if (existing.isReachRelationCheck()) {
+                    value.setReachRelationCheck(true);
+                }
+            }
+            partitionAndRefExpressionMap.put(key, value);
+            return true;
+        }
+
+        /**
+         * Record all tracked partition expressions via {@link #putPartitionAndRefExpression}.
+         */
+        public boolean putAllPartitionAndRefExpressions(Map<NamedExpression, RelatedTableColumnInfo> entries) {
+            for (Map.Entry<NamedExpression, RelatedTableColumnInfo> entry : entries.entrySet()) {
+                if (!putPartitionAndRefExpression(entry.getKey(), entry.getValue())) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         public Map<CTEId, Plan> getProducerCteIdToPlanMap() {
