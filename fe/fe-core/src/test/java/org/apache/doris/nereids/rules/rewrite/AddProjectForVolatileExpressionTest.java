@@ -302,6 +302,6 @@ public class AddProjectForVolatileExpressionTest implements MemoPatternMatchSupp
                 FunctionSignature.ret(IntegerType.INSTANCE).args(
                         Collections.nCopies(arguments.length, IntegerType.INSTANCE).toArray(new IntegerType[0])),
                 NullableMode.ALWAYS_NULLABLE, volatility, volatileIdentity,
-                null, "evaluate", null, null, "", false, 360, arguments);
+                null, "evaluate", null, null, "", false, 360, false, arguments);
     }
 }

@@ -1596,7 +1596,7 @@ public class GroupStructInfoGoldenTest {
                 FunctionSignature.ret(BooleanType.INSTANCE).args(IntegerType.INSTANCE),
                 NullableMode.ALWAYS_NULLABLE, FunctionVolatility.IMMUTABLE,
                 Udf.createVolatileIdentity(FunctionVolatility.IMMUTABLE),
-                null, "evaluate", null, null, "", false, 360, t1.getOutput().get(0));
+                null, "evaluate", null, null, "", false, 360, false, t1.getOutput().get(0));
         return describe(new LogicalFilter<>(ImmutableSet.of(udf), t1));
     }
 

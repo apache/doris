@@ -57,6 +57,7 @@ Status JavaFunctionCall::open(FunctionContext* context, FunctionContext::Functio
             auto function_cache = UserFunctionCache::instance();
             TJavaUdfExecutorCtorParams ctor_params;
             ctor_params.__set_fn(fn_);
+            RETURN_IF_ERROR(context->set_udf_prepare_params(ctor_params));
             // get jar path if both file path location and checksum are null
             if (!fn_.hdfs_location.empty() && !fn_.checksum.empty()) {
                 RETURN_IF_ERROR(function_cache->get_jarpath(fn_.id, fn_.hdfs_location, fn_.checksum,

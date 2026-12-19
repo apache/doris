@@ -44,8 +44,9 @@ public:
                                                    const ColumnNumbers& arguments, uint32_t result,
                                                    size_t input_rows_count)>;
 
-    explicit JavaUdfPreparedFunction(const execute_call_back& func, const std::string& name)
-            : callback_function(func), name(name) {}
+    explicit JavaUdfPreparedFunction(const execute_call_back& func, const std::string& name,
+                                     bool fold_constants)
+            : callback_function(func), name(name), _fold_constants(fold_constants) {}
 
     String get_name() const override { return name; }
 
@@ -56,10 +57,12 @@ protected:
     }
 
     bool use_default_implementation_for_nulls() const override { return false; }
+    bool use_default_implementation_for_constants() const override { return _fold_constants; }
 
 private:
     execute_call_back callback_function;
     std::string name;
+    bool _fold_constants;
 };
 
 class JavaFunctionCall : public IFunctionBase {
@@ -91,7 +94,7 @@ public:
                             std::forward<decltype(PH3)>(PH3), std::forward<decltype(PH4)>(PH4),
                             std::forward<decltype(PH5)>(PH5));
                 },
-                fn_.name.function_name);
+                fn_.name.function_name, is_use_default_implementation_for_constants());
     }
 
     Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) override;
@@ -101,7 +104,11 @@ public:
 
     Status close(FunctionContext* context, FunctionContext::FunctionStateScope scope) override;
 
-    bool is_use_default_implementation_for_constants() const override { return true; }
+    bool is_use_default_implementation_for_constants() const override {
+        return !fn_.use_ai_resource;
+    }
+
+    bool is_blockable() const override { return fn_.use_ai_resource; }
 
     bool is_udf_function() const override { return true; }
 

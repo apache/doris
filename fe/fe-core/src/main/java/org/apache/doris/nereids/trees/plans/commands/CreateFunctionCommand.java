@@ -23,6 +23,7 @@ import org.apache.doris.analysis.FunctionParams;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StmtType;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggregateFunction;
 import org.apache.doris.catalog.AliasFunction;
 import org.apache.doris.catalog.ArrayType;
@@ -152,6 +153,7 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     public static final String IS_RETURN_NULL = "always_nullable";
     // iff is static load, BE will be cache the udf class load, so only need load once
     public static final String IS_STATIC_LOAD = "static_load";
+    public static final String USE_AI_RESOURCE = "use_ai_resource";
     public static final String EXPIRATION_TIME = "expiration_time";
     public static final String RUNTIME_VERSION = "runtime_version";
     public static final String VOLATILITY = "volatility";
@@ -180,6 +182,7 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     private Function function;
     private String checksum = "";
     private boolean isStaticLoad = false;
+    private boolean useAiResource;
     private long expirationTime = 360; // default 6 hours = 360 minutes
     // now set udf default NullableMode is ALWAYS_NULLABLE
     // if not, will core dump when input is not null column, but need return null
@@ -306,6 +309,22 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
         // check argument
         argsDef.analyze();
 
+        String type = properties.getOrDefault(BINARY_TYPE, "JAVA_UDF");
+        if (properties.containsKey(USE_AI_RESOURCE)) {
+            UserIdentity user = ctx.getCurrentUserIdentity();
+            if (user == null || !user.isRootUser()) {
+                throw new AnalysisException("Only root can set use_ai_resource");
+            }
+            if (isAggregate || isTableFunction || isAlias || argsDef.isVariadic() || !"JAVA_UDF".equals(type)) {
+                throw new AnalysisException("use_ai_resource requires a fixed-arity Java scalar UDF");
+            }
+            useAiResource = Boolean.TRUE.equals(parseBooleanFromProperties(USE_AI_RESOURCE));
+            if (useAiResource && (argsDef.getArgTypes().length == 0
+                    || argsDef.getArgTypes()[0].getPrimitiveType() != PrimitiveType.STRING)) {
+                throw new AnalysisException("use_ai_resource requires a STRING first argument");
+            }
+        }
+
         // alias function does not need analyze following params
         if (isAlias) {
             return;
@@ -317,7 +336,6 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             intermediateType = returnType;
         }
 
-        String type = properties.getOrDefault(BINARY_TYPE, "JAVA_UDF");
         binaryType = getFunctionBinaryType(type);
         if (binaryType == null) {
             throw new AnalysisException("Unknown function type: '" + type + "'");
@@ -663,6 +681,7 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
         function.setRuntimeVersion(runtimeVersion);
         function.setFunctionCode(functionCode);
         function.setVolatility(volatility);
+        function.setUseAiResource(useAiResource);
     }
 
     private void analyzeJavaUdaf(String clazz) throws AnalysisException {

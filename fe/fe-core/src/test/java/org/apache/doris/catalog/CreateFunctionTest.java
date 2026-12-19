@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -37,6 +38,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.CreateFunctionInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.UnionNode;
@@ -82,6 +84,46 @@ public class CreateFunctionTest extends TestWithFeService {
     @Override
     protected void runBeforeAll() throws Exception {
         FeConstants.runningUnitTest = true;
+    }
+
+    public static class AiFunction {
+        private String model;
+
+        public void prepare(Map<String, Object> params) {
+            model = (String) params.get("model_name");
+        }
+
+        public String evaluate(String resource, String text) {
+            return model + text;
+        }
+    }
+
+    @Test
+    public void testAiResourceFunction() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database ai_udf_db;");
+        new DorisAssert(ctx).useDatabase("ai_udf_db");
+        String sql = "create function ai_udf_db.ai_fn(string, string) returns string properties("
+                + "'type'='JAVA_UDF', 'symbol'='" + AiFunction.class.getName() + "', 'use_ai_resource'='true');";
+        assertCreateFunctionAnalysisException(ctx, sql.replace("string, string", "int, string"),
+                "requires a STRING first argument");
+        assertCreateFunctionAnalysisException(ctx, sql.replace("'true'", "'invalid'"),
+                "you should set it false or true");
+        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
+        try {
+            assertCreateFunctionAnalysisException(ctx, sql, "Only root can set use_ai_resource");
+            assertCreateFunctionAnalysisException(ctx, sql.replace("'true'", "'false'"),
+                    "Only root can set use_ai_resource");
+        } finally {
+            ctx.setCurrentUserIdentity(UserIdentity.ROOT);
+        }
+        createFunction(sql, ctx);
+        Function fn = findFunction(Env.getCurrentInternalCatalog().getDbNullable("ai_udf_db"), "ai_fn");
+        Function restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(fn, Function.class), Function.class);
+        Assertions.assertTrue(restored.usesAiResource());
+        Assertions.assertTrue(FunctionToThriftConverter.toThrift(restored,
+                restored.getReturnType(), restored.getArgs(), new Boolean[] {true, true}).isUseAiResource());
+        Assertions.assertTrue(FunctionToSqlConverter.toSql(restored, false).contains("\"USE_AI_RESOURCE\"=\"true\""));
     }
 
     @Test

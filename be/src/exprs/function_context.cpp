@@ -26,8 +26,10 @@
 // binary. For example, it would be unfortunate if they had a random dependency
 // on libhdfs.
 #include "common/cast_set.h"
+#include "core/column/column.h"
 #include "core/data_type/data_type.h"
 #include "core/string_ref.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
 
 namespace doris {
@@ -130,6 +132,39 @@ doris::ConstantExprResult* FunctionContext::get_constant_col(int i) const {
         return nullptr;
     }
     return _constant_cols[i].get();
+}
+
+Status FunctionContext::set_udf_prepare_params(TJavaUdfExecutorCtorParams& params) const {
+    if (!params.fn.use_ai_resource) {
+        return Status::OK();
+    }
+    const auto* arg = get_constant_col(0);
+    if (arg == nullptr || arg->column().is_null_at(0)) {
+        return Status::InvalidArgument("Expected a constant resource name");
+    }
+    auto* query = _state ? _state->get_query_ctx() : nullptr;
+    if (query == nullptr || !query->get_ai_resources()) {
+        return Status::InvalidArgument("Missing AI resources for function");
+    }
+    const auto& resources = *query->get_ai_resources();
+    const auto name = arg->column().get_data_at(0).to_string();
+    const auto it = resources.find(name);
+    if (it == resources.end()) {
+        return Status::InvalidArgument("AI resource '{}' not found", name);
+    }
+    // Only the selected endpoint is authorized. Embedding can have independent credentials.
+    const auto& r = it->second;
+    auto& prepare = params.prepare_params;
+    prepare.__set_ai_resource({{"endpoint", r.endpoint},
+                               {"provider_type", r.provider_type},
+                               {"model_name", r.model_name},
+                               {"max_retries", std::to_string(r.max_retries)},
+                               {"retry_delay_second", std::to_string(r.retry_delay_second)}});
+    if (r.__isset.api_key) {
+        prepare.ai_resource.emplace("api_key", r.api_key);
+    }
+    params.__isset.prepare_params = true;
+    return Status::OK();
 }
 
 int FunctionContext::get_num_args() const {

@@ -73,6 +73,11 @@ public abstract class AIFunction extends ScalarFunction
 
         //Check if the resource is valid
         String resourceName = resourceNameArgument.toString().replaceAll("^['\"]|['\"]$", "");
+        validateAndRegisterResource(resourceName);
+    }
+
+    /** Check access and register the selected resource for this statement. */
+    public static void validateAndRegisterResource(String resourceName) {
         checkResourceUsagePrivilege(resourceName);
         Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(resourceName);
         if (!(resource instanceof AIResource)) {

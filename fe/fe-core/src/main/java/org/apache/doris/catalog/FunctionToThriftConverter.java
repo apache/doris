@@ -191,6 +191,9 @@ public class FunctionToThriftConverter {
         tfn.setVectorized(fn.isVectorized());
         tfn.setIsUdtfFunction(fn.isUDTFunction());
         tfn.setIsStaticLoad(fn.isStaticLoad());
+        if (fn.usesAiResource()) {
+            tfn.setUseAiResource(true);
+        }
         tfn.setExpirationTime(fn.getExpirationTime());
         return tfn;
     }
