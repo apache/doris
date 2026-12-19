@@ -758,7 +758,7 @@ public class AuthenticationPluginManagerTest {
     }
 
     @Test
-    @DisplayName("UT-HANDLER-PM-031: Slow closes are isolated across integrations and bounded per integration")
+    @DisplayName("UT-HANDLER-PM-031: Slow closes are isolated across integrations and bounded globally")
     void testSlowCloseIsolationAndBoundedRetirements() throws Exception {
         List<String> initialized = Collections.synchronizedList(new ArrayList<>());
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
@@ -770,12 +770,11 @@ public class AuthenticationPluginManagerTest {
                 new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
                 new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
                 2,
-                2);
+                2,
+                4);
         boundedManager.registerFactory(new BlockingClosePluginFactory(
                 initialized, closed, slowCloseEntered, releaseSlowCloses, fastCloseDone));
 
-        AuthenticationIntegration slowA0 = AuthenticationIntegration.builder()
-                .name("slow_a").type("blocking-close").property("endpoint", "a0").build();
         AuthenticationIntegration slowA1 = AuthenticationIntegration.builder()
                 .name("slow_a").type("blocking-close").property("endpoint", "a1").build();
         AuthenticationIntegration slowA2 = AuthenticationIntegration.builder()
@@ -788,11 +787,15 @@ public class AuthenticationPluginManagerTest {
         AuthenticationIntegration fastB2 = AuthenticationIntegration.builder()
                 .name("fast_b").type("blocking-close")
                 .property("endpoint", "b2").property("block_close", "false").build();
+        AuthenticationIntegration slowB1 = AuthenticationIntegration.builder()
+                .name("slow_b").type("blocking-close").property("endpoint", "sb1").build();
+        AuthenticationIntegration slowB2 = AuthenticationIntegration.builder()
+                .name("slow_b").type("blocking-close").property("endpoint", "sb2").build();
+        AuthenticationIntegration otherC1 = AuthenticationIntegration.builder()
+                .name("other_c").type("blocking-close")
+                .property("endpoint", "c1").property("block_close", "false").build();
 
-        AuthenticationPluginManager.PluginLease leasedA0 = null;
         try {
-            // A retired plugin still held by an active lease must not consume pending close capacity.
-            leasedA0 = boundedManager.acquireOrCreatePluginLease(slowA0, new Object(), null);
             boundedManager.getPlugin(slowA1);
             boundedManager.getPlugin(slowA2);
             Assertions.assertTrue(slowCloseEntered.await(5, TimeUnit.SECONDS),
@@ -806,23 +809,155 @@ public class AuthenticationPluginManagerTest {
                     "Healthy plugin close should not be blocked behind unrelated slow closes");
             Assertions.assertTrue(closed.contains("b1"));
 
-            // Exceeding maxPendingClosuresPerIntegration rejects slow_a with continuable SOURCE_UNAVAILABLE.
+            // Exceeding maxRetiringPerIntegration rejects slow_a with continuable SOURCE_UNAVAILABLE.
             AuthenticationException capacityEx = Assertions.assertThrows(AuthenticationException.class,
                     () -> boundedManager.getPlugin(slowA3));
             Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, capacityEx.getFailureType());
 
-            // Unrelated fast_b remains unaffected and can initialize fresh instances.
+            // Unrelated fast_b remains unaffected while total retiring count is below maxTotalRetiring.
             Assertions.assertNotNull(boundedManager.getPlugin(fastB2));
+
+            // Saturating both workers and hitting maxTotalRetiring (4) bounds unrelated cold init too.
+            boundedManager.getPlugin(slowB1);
+            boundedManager.getPlugin(slowB2);
+            boundedManager.removePlugin("slow_b");
+            AuthenticationException globalCapacityEx = Assertions.assertThrows(AuthenticationException.class,
+                    () -> boundedManager.getPlugin(otherC1));
+            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, globalCapacityEx.getFailureType());
         } finally {
-            if (leasedA0 != null) {
-                leasedA0.close();
-            }
             releaseSlowCloses.countDown();
         }
 
         Assertions.assertTrue(boundedManager.awaitPendingClosures(5, TimeUnit.SECONDS));
         Assertions.assertNotNull(boundedManager.getPlugin(slowA3));
-        Assertions.assertTrue(closed.containsAll(Arrays.asList("a0", "a1", "a2", "b1")));
+        Assertions.assertNotNull(boundedManager.getPlugin(otherC1));
+        Assertions.assertTrue(closed.containsAll(Arrays.asList("a1", "a2", "b1", "sb1", "sb2")));
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-032: Retirement queue keeps draining after a provider close throws LinkageError")
+    void testRetirementQueueRecoversAfterLinkageError() throws Exception {
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        AtomicBoolean firstCloseThrew = new AtomicBoolean(false);
+        AuthenticationPluginManager manager = new AuthenticationPluginManager(
+                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
+                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
+                1,
+                4,
+                8);
+        manager.registerFactory(new AuthenticationPluginFactory() {
+            @Override
+            public String name() {
+                return "error-close";
+            }
+
+            @Override
+            public AuthenticationPlugin create() {
+                return new AuthenticationPlugin() {
+                    private String marker;
+
+                    @Override
+                    public void initialize(AuthenticationIntegration integration) {
+                        marker = integration.getProperty("marker", "unset");
+                    }
+
+                    @Override
+                    public void close() {
+                        closed.add(marker);
+                        if ("v1".equals(marker)) {
+                            firstCloseThrew.set(true);
+                            throw new LinkageError("Simulated linkage error in close");
+                        }
+                    }
+
+                    @Override
+                    public String name() {
+                        return "error-close";
+                    }
+
+                    @Override
+                    public boolean supports(AuthenticationRequest request) {
+                        return true;
+                    }
+
+                    @Override
+                    public AuthenticationResult authenticate(
+                            AuthenticationRequest request, AuthenticationIntegration integration) {
+                        return AuthenticationResult.success(BasicPrincipal.builder()
+                                .name(request.getUsername())
+                                .authenticator(marker)
+                                .build());
+                    }
+                };
+            }
+        });
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("flaky").type("error-close").property("marker", "v1").build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("flaky").type("error-close").property("marker", "v2").build();
+        AuthenticationIntegration v3 = AuthenticationIntegration.builder()
+                .name("flaky").type("error-close").property("marker", "v3").build();
+        AuthenticationIntegration v4 = AuthenticationIntegration.builder()
+                .name("flaky").type("error-close").property("marker", "v4").build();
+
+        AuthenticationPluginManager.PluginLease lease1 = manager.acquireOrCreatePluginLease(v1, new Object(), null);
+        AuthenticationPluginManager.PluginLease lease2 = manager.acquireOrCreatePluginLease(v2, new Object(), null);
+        manager.removePlugin("flaky");
+        // Retire both v1 and v2 into the queue together before releasing leases.
+        lease1.close();
+        lease2.close();
+        Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(firstCloseThrew.get());
+
+        // Subsequent retirements for the same integration must still schedule and close cleanly.
+        manager.getPlugin(v3);
+        manager.removePlugin("flaky");
+        Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2", "v3")));
+        Assertions.assertNotNull(manager.getPlugin(v4));
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-033: Detached plugins with active leases reserve per-integration retiring capacity")
+    void testDetachedActiveLeasesReservePerIntegrationCapacity() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        AuthenticationPluginManager manager = new AuthenticationPluginManager(
+                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
+                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
+                2,
+                2,
+                8);
+        manager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("leased_cap").type("recording-config").property("endpoint", "v1").build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("leased_cap").type("recording-config").property("endpoint", "v2").build();
+        AuthenticationIntegration v3 = AuthenticationIntegration.builder()
+                .name("leased_cap").type("recording-config").property("endpoint", "v3").build();
+
+        AuthenticationPluginManager.PluginLease lease1 = manager.acquireOrCreatePluginLease(v1, new Object(), null);
+        manager.removePlugin("leased_cap");
+        AuthenticationPluginManager.PluginLease lease2 = manager.acquireOrCreatePluginLease(v2, new Object(), null);
+        manager.removePlugin("leased_cap");
+
+        try {
+            // Even with zero queued closes, two active detached leases reserve the integration's retiring slots.
+            Assertions.assertTrue(closed.isEmpty());
+            AuthenticationException ex = Assertions.assertThrows(AuthenticationException.class,
+                    () -> manager.getPlugin(v3));
+            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, ex.getFailureType());
+            Assertions.assertTrue(closed.isEmpty());
+        } finally {
+            lease1.close();
+            lease2.close();
+        }
+
+        Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2")));
+        Assertions.assertNotNull(manager.getPlugin(v3));
     }
 
     private static void createServiceOnlyJar(Path jarPath, String providerClassName) throws IOException {

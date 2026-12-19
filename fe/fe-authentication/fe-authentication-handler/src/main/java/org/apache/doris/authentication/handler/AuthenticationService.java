@@ -120,7 +120,8 @@ public class AuthenticationService {
         // 2. User binding is mandatory: only try the bound integration
         if (hasUserBinding) {
             AuthenticationIntegration integration = candidates.get(0);
-            try (LeasedCandidate active = resolveCandidateLease(integration)) {
+            try (LeasedCandidate active = resolveCandidateLease(
+                    integration, IntegrationRegistry.CandidateScope.DIRECT)) {
                 AuthenticationPlugin plugin = active.lease.getPlugin();
                 if (!plugin.supports(request)) {
                     throw new AuthenticationException(
@@ -139,7 +140,8 @@ public class AuthenticationService {
         for (AuthenticationIntegration candidate : candidates) {
             LeasedCandidate resolved;
             try {
-                resolved = resolveCandidateLease(candidate);
+                resolved = resolveCandidateLease(
+                        candidate, IntegrationRegistry.CandidateScope.CHAIN_OR_DEFAULT);
             } catch (AuthenticationException e) {
                 AuthenticationException wrapped = wrapPreparationException(candidate, e);
                 if (!shouldContinueInChain(wrapped)) {
@@ -228,11 +230,12 @@ public class AuthenticationService {
         return bindingResolver;
     }
 
-    private LeasedCandidate resolveCandidateLease(AuthenticationIntegration candidate)
+    private LeasedCandidate resolveCandidateLease(
+            AuthenticationIntegration candidate, IntegrationRegistry.CandidateScope scope)
             throws AuthenticationException {
         while (true) {
             IntegrationRegistry.VersionedIntegration current =
-                    integrationRegistry.resolveCurrent(candidate.getName());
+                    integrationRegistry.resolveCurrent(candidate.getName(), scope);
             if (current == null) {
                 throw new AuthenticationException(
                         "Authentication integration not found: " + candidate.getName(),
@@ -244,11 +247,11 @@ public class AuthenticationService {
                     currentIntegration,
                     expectedRevision,
                     publishAction -> integrationRegistry.runIfCurrentRevision(
-                            currentIntegration.getName(), expectedRevision, publishAction));
+                            currentIntegration.getName(), scope, expectedRevision, publishAction));
             if (lease == null) {
                 continue;
             }
-            if (!integrationRegistry.isCurrentRevision(currentIntegration.getName(), expectedRevision)) {
+            if (!integrationRegistry.isCurrentRevision(currentIntegration.getName(), scope, expectedRevision)) {
                 lease.close();
                 continue;
             }

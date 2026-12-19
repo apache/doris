@@ -930,7 +930,7 @@ public class EditLogAuthenticationIntegrationReplayTest {
         CountDownLatch releaseImgInit = new CountDownLatch(1);
         AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
         pluginManager.registerFactory(new BlockingRecordingPluginFactory(
-                initializedMarkers, closedMarkers, "a_v1", slowInitEntered, releaseSlowInit));
+                initializedMarkers, closedMarkers, "master_v1", slowInitEntered, releaseSlowInit));
         AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
         AuthenticationIntegrationMgr initialMgr = new AuthenticationIntegrationMgr();
 
@@ -946,7 +946,7 @@ public class EditLogAuthenticationIntegrationReplayTest {
 
             // Master-created integrations carry unique runtime tokens from birth and survive unrelated DROP.
             initialMgr.createAuthenticationIntegration(
-                    "slow_a", false, map("type", "recording-block", "marker", "a_v1"), null, CREATE_USER);
+                    "slow_a", false, map("type", "recording-block", "marker", "master_v1"), null, CREATE_USER);
             initialMgr.createAuthenticationIntegration(
                     "fast_b", false, map("type", "recording-block", "marker", "b_v1"), null, CREATE_USER);
             AuthenticationIntegrationMeta slowA = initialMgr.getAuthenticationIntegration("slow_a");
@@ -966,16 +966,14 @@ public class EditLogAuthenticationIntegrationReplayTest {
             releaseSlowInit.countDown();
             AuthenticationOutcome masterOutcome = masterInitFuture.get(5, TimeUnit.SECONDS);
             Assertions.assertTrue(masterOutcome.isSuccess());
-            Assertions.assertEquals("a_v1", masterOutcome.getPrincipal().orElseThrow().getAuthenticator());
-            Assertions.assertEquals(1, Collections.frequency(initializedMarkers, "a_v1"));
-            Assertions.assertFalse(closedMarkers.contains("a_v1"));
+            Assertions.assertEquals("master_v1", masterOutcome.getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals(1, Collections.frequency(initializedMarkers, "master_v1"));
+            Assertions.assertFalse(closedMarkers.contains("master_v1"));
 
             // Image-loaded integrations also receive fresh runtime tokens and survive unrelated DROP.
-            initializedMarkers.clear();
-            closedMarkers.clear();
             AuthenticationIntegrationMgr snapshotMgr = new AuthenticationIntegrationMgr();
             snapshotMgr.replayCreateAuthenticationIntegration(AuthenticationIntegrationMeta.fromCreateSql(
-                    "slow_img", map("type", "recording-block", "marker", "a_v1"), null, CREATE_USER));
+                    "slow_img", map("type", "recording-block", "marker", "image_v1"), null, CREATE_USER));
             snapshotMgr.replayCreateAuthenticationIntegration(AuthenticationIntegrationMeta.fromCreateSql(
                     "drop_img", map("type", "recording-block", "marker", "d_v1"), null, CREATE_USER));
 
@@ -986,9 +984,11 @@ public class EditLogAuthenticationIntegrationReplayTest {
             try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bos.toByteArray()))) {
                 env.loadAuthenticationIntegrations(dis, 42L);
             }
+            Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
+            Assertions.assertTrue(closedMarkers.contains("master_v1"));
 
             pluginManager.registerFactory(new BlockingRecordingPluginFactory(
-                    initializedMarkers, closedMarkers, "a_v1", imgInitEntered, releaseImgInit));
+                    initializedMarkers, closedMarkers, "image_v1", imgInitEntered, releaseImgInit));
             AuthenticationIntegrationMeta slowImg =
                     env.getAuthenticationIntegrationMgr().getAuthenticationIntegration("slow_img");
 
@@ -1007,9 +1007,9 @@ public class EditLogAuthenticationIntegrationReplayTest {
             releaseImgInit.countDown();
             AuthenticationOutcome imgOutcome = imgInitFuture.get(5, TimeUnit.SECONDS);
             Assertions.assertTrue(imgOutcome.isSuccess());
-            Assertions.assertEquals("a_v1", imgOutcome.getPrincipal().orElseThrow().getAuthenticator());
-            Assertions.assertEquals(1, Collections.frequency(initializedMarkers, "a_v1"));
-            Assertions.assertFalse(closedMarkers.contains("a_v1"));
+            Assertions.assertEquals("image_v1", imgOutcome.getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals(1, Collections.frequency(initializedMarkers, "image_v1"));
+            Assertions.assertFalse(closedMarkers.contains("image_v1"));
         } finally {
             releaseSlowInit.countDown();
             releaseImgInit.countDown();

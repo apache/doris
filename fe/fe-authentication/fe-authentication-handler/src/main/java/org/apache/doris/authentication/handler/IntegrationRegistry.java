@@ -21,12 +21,10 @@ import org.apache.doris.authentication.AuthenticationIntegration;
 
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -45,8 +43,8 @@ public class IntegrationRegistry {
     private final Object revisionLock = new Object();
     private final Map<String, AuthenticationIntegration> integrations = new ConcurrentHashMap<>();
     private final List<AuthenticationIntegration> chain = new CopyOnWriteArrayList<>();
-    private final Map<String, Object> revisionTokens = new ConcurrentHashMap<>();
     private volatile AuthenticationIntegration defaultIntegration;
+    private volatile RegistrySnapshot snapshot = RegistrySnapshot.EMPTY;
 
     /**
      * Register an integration.
@@ -59,10 +57,8 @@ public class IntegrationRegistry {
         }
         String name = integration.getName();
         synchronized (revisionLock) {
-            AuthenticationIntegration before = findCurrentLocked(name);
             integrations.put(name, integration);
-            AuthenticationIntegration after = findCurrentLocked(name);
-            updateRevisionTokenLocked(name, before, after);
+            rebuildDirectSnapshotLocked();
         }
     }
 
@@ -76,14 +72,12 @@ public class IntegrationRegistry {
             return;
         }
         synchronized (revisionLock) {
-            AuthenticationIntegration before = findCurrentLocked(name);
             integrations.remove(name);
-            chain.removeIf(i -> i.getName().equals(name));
-            if (defaultIntegration != null && defaultIntegration.getName().equals(name)) {
+            chain.removeIf(i -> i != null && Objects.equals(i.getName(), name));
+            if (defaultIntegration != null && Objects.equals(defaultIntegration.getName(), name)) {
                 defaultIntegration = null;
             }
-            AuthenticationIntegration after = findCurrentLocked(name);
-            updateRevisionTokenLocked(name, before, after);
+            rebuildAllSnapshotsLocked();
         }
     }
 
@@ -122,30 +116,11 @@ public class IntegrationRegistry {
      */
     public void setAuthenticationChain(List<AuthenticationIntegration> chain) {
         synchronized (revisionLock) {
-            Set<String> affectedNames = new HashSet<>();
-            for (AuthenticationIntegration existing : this.chain) {
-                if (existing != null) {
-                    affectedNames.add(existing.getName());
-                }
-            }
-            if (chain != null) {
-                for (AuthenticationIntegration next : chain) {
-                    if (next != null) {
-                        affectedNames.add(next.getName());
-                    }
-                }
-            }
-            Map<String, AuthenticationIntegration> beforeByName = new HashMap<>();
-            for (String name : affectedNames) {
-                beforeByName.put(name, findCurrentLocked(name));
-            }
             this.chain.clear();
             if (chain != null) {
                 this.chain.addAll(chain);
             }
-            for (String name : affectedNames) {
-                updateRevisionTokenLocked(name, beforeByName.get(name), findCurrentLocked(name));
-            }
+            rebuildUnboundSnapshotLocked();
         }
     }
 
@@ -165,75 +140,59 @@ public class IntegrationRegistry {
      */
     public void setDefaultPasswordIntegration(AuthenticationIntegration integration) {
         synchronized (revisionLock) {
-            Set<String> affectedNames = new HashSet<>();
-            if (defaultIntegration != null) {
-                affectedNames.add(defaultIntegration.getName());
-            }
-            if (integration != null) {
-                affectedNames.add(integration.getName());
-            }
-            Map<String, AuthenticationIntegration> beforeByName = new HashMap<>();
-            for (String name : affectedNames) {
-                beforeByName.put(name, findCurrentLocked(name));
-            }
             this.defaultIntegration = integration;
-            for (String name : affectedNames) {
-                updateRevisionTokenLocked(name, beforeByName.get(name), findCurrentLocked(name));
-            }
+            rebuildUnboundSnapshotLocked();
         }
     }
 
     /**
-     * Resolve the current effective integration together with its revision identity token.
+     * Resolve the current effective integration together with its revision identity token for {@code scope}.
      *
      * @param name integration name
-     * @return versioned integration snapshot, or null if not currently registered
+     * @param scope resolution scope matching direct binding or chain/default fallback
+     * @return versioned integration snapshot, or null if not currently registered in {@code scope}
      */
-    public VersionedIntegration resolveCurrent(String name) {
-        if (name == null) {
+    public VersionedIntegration resolveCurrent(String name, CandidateScope scope) {
+        if (name == null || scope == null) {
             return null;
         }
-        synchronized (revisionLock) {
-            AuthenticationIntegration current = findCurrentLocked(name);
-            if (current == null) {
-                return null;
-            }
-            Object token = revisionTokens.computeIfAbsent(name, k -> new Object());
-            return new VersionedIntegration(current, token);
-        }
+        return snapshot.get(name, scope);
     }
 
     /**
-     * Check whether {@code expectedRevision} is still the current revision for {@code name}.
+     * Check whether {@code expectedRevision} is still the current revision for {@code name} in {@code scope}.
      *
      * @param name integration name
+     * @param scope resolution scope
      * @param expectedRevision expected revision token
      * @return true if unchanged
      */
-    public boolean isCurrentRevision(String name, Object expectedRevision) {
-        if (name == null || expectedRevision == null) {
+    public boolean isCurrentRevision(String name, CandidateScope scope, Object expectedRevision) {
+        if (name == null || scope == null || expectedRevision == null) {
             return false;
         }
-        synchronized (revisionLock) {
-            return revisionTokens.get(name) == expectedRevision;
-        }
+        VersionedIntegration current = snapshot.get(name, scope);
+        return current != null && current.getRevisionToken() == expectedRevision;
     }
 
     /**
      * Execute {@code action} atomically under the registry revision lock iff {@code expectedRevision} is current.
      *
      * @param name integration name
+     * @param scope resolution scope
      * @param expectedRevision expected revision token
      * @param action publication action to execute while revision remains current
      * @return true if action executed; false if revision was superseded
      */
-    public boolean runIfCurrentRevision(String name, Object expectedRevision, Runnable action) {
-        if (name == null || expectedRevision == null) {
+    public boolean runIfCurrentRevision(
+            String name, CandidateScope scope, Object expectedRevision, Runnable action) {
+        if (name == null || scope == null || expectedRevision == null) {
             return false;
         }
         Objects.requireNonNull(action, "action");
         synchronized (revisionLock) {
-            if (revisionTokens.get(name) != expectedRevision) {
+            VersionedIntegration current = snapshot.get(name, scope);
+            if (current == null || current.getRevisionToken() != expectedRevision) {
                 return false;
             }
             action.run();
@@ -249,42 +208,105 @@ public class IntegrationRegistry {
             integrations.clear();
             chain.clear();
             defaultIntegration = null;
-            revisionTokens.clear();
+            snapshot = RegistrySnapshot.EMPTY;
         }
     }
 
-    private AuthenticationIntegration findCurrentLocked(String name) {
-        AuthenticationIntegration direct = integrations.get(name);
-        if (direct != null) {
-            return direct;
+    private void rebuildDirectSnapshotLocked() {
+        Map<String, VersionedIntegration> previousDirect = snapshot.directByName;
+        Map<String, VersionedIntegration> nextDirect = buildDirectMapLocked(previousDirect);
+        snapshot = new RegistrySnapshot(nextDirect, snapshot.unboundByName);
+    }
+
+    private void rebuildUnboundSnapshotLocked() {
+        Map<String, VersionedIntegration> previousUnbound = snapshot.unboundByName;
+        Map<String, VersionedIntegration> nextUnbound = buildUnboundMapLocked(previousUnbound);
+        snapshot = new RegistrySnapshot(snapshot.directByName, nextUnbound);
+    }
+
+    private void rebuildAllSnapshotsLocked() {
+        RegistrySnapshot current = snapshot;
+        Map<String, VersionedIntegration> nextDirect = buildDirectMapLocked(current.directByName);
+        Map<String, VersionedIntegration> nextUnbound = buildUnboundMapLocked(current.unboundByName);
+        snapshot = new RegistrySnapshot(nextDirect, nextUnbound);
+    }
+
+    private Map<String, VersionedIntegration> buildDirectMapLocked(
+            Map<String, VersionedIntegration> previousDirect) {
+        if (integrations.isEmpty()) {
+            return Collections.emptyMap();
         }
+        Map<String, VersionedIntegration> nextDirect = new HashMap<>();
+        for (Map.Entry<String, AuthenticationIntegration> entry : integrations.entrySet()) {
+            AuthenticationIntegration value = entry.getValue();
+            if (value != null) {
+                nextDirect.put(entry.getKey(), buildVersioned(value, previousDirect.get(entry.getKey())));
+            }
+        }
+        return Collections.unmodifiableMap(nextDirect);
+    }
+
+    private Map<String, VersionedIntegration> buildUnboundMapLocked(
+            Map<String, VersionedIntegration> previousUnbound) {
+        Map<String, VersionedIntegration> nextUnbound = new HashMap<>();
         for (AuthenticationIntegration entry : chain) {
-            if (entry != null && Objects.equals(entry.getName(), name)) {
-                return entry;
+            if (entry == null) {
+                continue;
+            }
+            String name = entry.getName();
+            if (!nextUnbound.containsKey(name)) {
+                nextUnbound.put(name, buildVersioned(entry, previousUnbound.get(name)));
             }
         }
         AuthenticationIntegration fallback = defaultIntegration;
-        if (fallback != null && Objects.equals(fallback.getName(), name)) {
-            return fallback;
+        if (fallback != null) {
+            String name = fallback.getName();
+            if (!nextUnbound.containsKey(name)) {
+                nextUnbound.put(name, buildVersioned(fallback, previousUnbound.get(name)));
+            }
         }
-        return null;
+        return nextUnbound.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(nextUnbound);
     }
 
-    private void updateRevisionTokenLocked(
-            String name, AuthenticationIntegration before, AuthenticationIntegration after) {
-        if (after == null) {
-            revisionTokens.remove(name);
-        } else if (before == null || !hasSameRuntimeConfig(before, after)) {
-            revisionTokens.put(name, new Object());
-        } else {
-            revisionTokens.computeIfAbsent(name, k -> new Object());
+    private static VersionedIntegration buildVersioned(
+            AuthenticationIntegration current, VersionedIntegration previous) {
+        if (previous != null && hasSameRuntimeConfig(previous.getIntegration(), current)) {
+            return new VersionedIntegration(current, previous.getRevisionToken());
         }
+        return new VersionedIntegration(current, new Object());
     }
 
     private static boolean hasSameRuntimeConfig(
             AuthenticationIntegration left, AuthenticationIntegration right) {
         return Objects.equals(left.getType(), right.getType())
                 && Objects.equals(left.getProperties(), right.getProperties());
+    }
+
+    /**
+     * Scope identifying whether a candidate comes from a direct user binding or the chain/default fallback.
+     */
+    public enum CandidateScope {
+        DIRECT,
+        CHAIN_OR_DEFAULT
+    }
+
+    private static final class RegistrySnapshot {
+        private static final RegistrySnapshot EMPTY = new RegistrySnapshot(
+                Collections.emptyMap(), Collections.emptyMap());
+
+        private final Map<String, VersionedIntegration> directByName;
+        private final Map<String, VersionedIntegration> unboundByName;
+
+        private RegistrySnapshot(
+                Map<String, VersionedIntegration> directByName,
+                Map<String, VersionedIntegration> unboundByName) {
+            this.directByName = directByName;
+            this.unboundByName = unboundByName;
+        }
+
+        private VersionedIntegration get(String name, CandidateScope scope) {
+            return scope == CandidateScope.DIRECT ? directByName.get(name) : unboundByName.get(name);
+        }
     }
 
     /**

@@ -832,7 +832,7 @@ class AuthenticationServiceTest {
             closureWorker.execute(command);
         };
         AuthenticationPluginManager realManager = new AuthenticationPluginManager(
-                new DirectoryPluginRuntimeManager<>(), ClassLoadingPolicy.defaultPolicy(), countingExecutor, 4);
+                new DirectoryPluginRuntimeManager<>(), ClassLoadingPolicy.defaultPolicy(), countingExecutor, 4, 16);
         List<String> closedMarkers = new CopyOnWriteArrayList<>();
         CountDownLatch v1AuthEntered = new CountDownLatch(1);
         CountDownLatch releaseV1Auth = new CountDownLatch(1);
@@ -973,12 +973,78 @@ class AuthenticationServiceTest {
         }
     }
 
+    @Test
+    @DisplayName("UT-SVC-D-006: Direct, chain, and default entries with same name keep independent configs")
+    void testSameNameScopeIsolationAcrossDirectChainAndDefault() throws Exception {
+        IntegrationRegistry realRegistry = new IntegrationRegistry();
+        BindingRegistry realBindings = new BindingRegistry();
+        AuthenticationPluginManager realManager = new AuthenticationPluginManager();
+        realManager.registerFactory(new AuthenticationPluginFactory() {
+            @Override
+            public String name() {
+                return "scoped-service-test";
+            }
+
+            @Override
+            public AuthenticationPlugin create() {
+                return new BlockingServicePlugin(null, null, null, null, null, null, null);
+            }
+        });
+
+        AuthenticationIntegration directCfg = AuthenticationIntegration.builder()
+                .name("shared").type("scoped-service-test").property("marker", "direct").build();
+        AuthenticationIntegration chainCfg = AuthenticationIntegration.builder()
+                .name("shared").type("scoped-service-test").property("marker", "chain").build();
+        AuthenticationIntegration defaultCfg = AuthenticationIntegration.builder()
+                .name("shared").type("scoped-service-test").property("marker", "default").build();
+
+        realRegistry.register(directCfg);
+        realRegistry.setAuthenticationChain(Collections.singletonList(chainCfg));
+        realRegistry.setDefaultPasswordIntegration(defaultCfg);
+        realBindings.register("bound_user", "shared");
+
+        AuthenticationService realService = new AuthenticationService(
+                realRegistry, realManager, new BindingResolver(realRegistry, realBindings), roleMappingEvaluator);
+
+        AuthenticationRequest boundRequest = AuthenticationRequest.builder()
+                .username("bound_user")
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
+                .credential("pw".getBytes(StandardCharsets.UTF_8))
+                .build();
+        AuthenticationRequest unboundRequest = AuthenticationRequest.builder()
+                .username("unbound_user")
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
+                .credential("pw".getBytes(StandardCharsets.UTF_8))
+                .build();
+
+        AuthenticationOutcome chainOutcome = realService.authenticateWithOutcome(unboundRequest);
+        Assertions.assertTrue(chainOutcome.isSuccess());
+        Assertions.assertEquals("chain", chainOutcome.getAuthResult().getPrincipal().getAuthenticator());
+        Assertions.assertEquals("chain", chainOutcome.getIntegration().getProperty("marker", "missing"));
+
+        AuthenticationOutcome boundOutcome = realService.authenticateWithOutcome(boundRequest);
+        Assertions.assertTrue(boundOutcome.isSuccess());
+        Assertions.assertEquals("direct", boundOutcome.getAuthResult().getPrincipal().getAuthenticator());
+        Assertions.assertEquals("direct", boundOutcome.getIntegration().getProperty("marker", "missing"));
+
+        // With an empty chain, unbound authentication falls back to the default entry instead of direct.
+        realRegistry.setAuthenticationChain(Collections.emptyList());
+        AuthenticationOutcome defaultOutcome = realService.authenticateWithOutcome(unboundRequest);
+        Assertions.assertTrue(defaultOutcome.isSuccess());
+        Assertions.assertEquals("default", defaultOutcome.getAuthResult().getPrincipal().getAuthenticator());
+        Assertions.assertEquals("default", defaultOutcome.getIntegration().getProperty("marker", "missing"));
+    }
+
     private void stubPlugin(AuthenticationIntegration integration, AuthenticationPlugin targetPlugin)
             throws AuthenticationException {
         Object revisionToken = new Object();
-        Mockito.when(integrationRegistry.resolveCurrent(integration.getName()))
+        Mockito.when(integrationRegistry.resolveCurrent(
+                        Mockito.eq(integration.getName()), Mockito.any(IntegrationRegistry.CandidateScope.class)))
                 .thenReturn(new IntegrationRegistry.VersionedIntegration(integration, revisionToken));
-        Mockito.when(integrationRegistry.isCurrentRevision(integration.getName(), revisionToken))
+        Mockito.when(integrationRegistry.isCurrentRevision(
+                        Mockito.eq(integration.getName()),
+                        Mockito.any(IntegrationRegistry.CandidateScope.class),
+                        Mockito.eq(revisionToken)))
                 .thenReturn(true);
         Mockito.when(pluginManager.acquireOrCreatePluginLease(
                         Mockito.eq(integration), Mockito.eq(revisionToken), Mockito.any()))
