@@ -17,6 +17,8 @@
 
 #include "cloud/cloud_delta_writer.h"
 
+#include <bthread/bthread.h>
+
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_rowset_builder.h"
 #include "cloud/cloud_storage_engine.h"
@@ -104,7 +106,7 @@ Status CloudDeltaWriter::write(const Block* block, const TabletAddRowsPayload& r
                 (_req.write_req_type == WriteRequestType::GROUP ? 2 : 1);
         while (_memtable_writer->flush_running_count() >= effective_flush_running_count_limit) {
             RETURN_IF_ERROR(_get_load_cancel_status());
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            bthread_usleep(10 * 1000);
         }
     }
     return _memtable_writer->write(block, rows, memtable_flushed);

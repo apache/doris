@@ -26,6 +26,7 @@
 
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_tablet.h"
+#include "common/config.h"
 #include "common/status.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/changelog.h"
@@ -96,17 +97,36 @@ Status CloudEngineCalcDeleteBitmapTask::execute() {
                 tablet_calc_delete_bitmap_ptr->set_tablet_state(partition.tablet_states[i]);
             }
             const auto submit_time_us = MonotonicMicros();
-            auto submit_st = token->submit_func(
-                    [tablet_id, tablet_calc_delete_bitmap_ptr, this, submit_time_us]() {
-                        const auto queue_time_us = MonotonicMicros() - submit_time_us;
-                        auto st = tablet_calc_delete_bitmap_ptr->handle(queue_time_us);
-                        if (st.ok()) {
-                            add_succ_tablet_id(tablet_id);
-                        } else {
-                            LOG(WARNING) << "handle calc delete bitmap fail, st=" << st.to_string();
-                            add_error_tablet_id(tablet_id, st);
-                        }
-                    });
+            const int64_t timeout_ms = _cal_delete_bitmap_req.__isset.timeout_ms
+                                               ? _cal_delete_bitmap_req.timeout_ms
+                                               : 0;
+            auto submit_st = token->submit_func([tablet_id, tablet_calc_delete_bitmap_ptr, this,
+                                                 submit_time_us, timeout_ms]() {
+                const auto queue_time_us = MonotonicMicros() - submit_time_us;
+                // Drop tasks that already waited past the FE-specified timeout before doing
+                // tablet/MS work so stale retry storms drain in O(1). Unset timeout_ms (old FE)
+                // skips the check for rolling-upgrade compatibility.
+                if (timeout_ms > 0 && queue_time_us >= timeout_ms * int64_t {1000}) {
+                    LOG(WARNING) << "drop expired calc delete bitmap task in queue, tablet_id="
+                                 << tablet_id
+                                 << ", txn_id=" << _cal_delete_bitmap_req.transaction_id
+                                 << ", queue_time_us=" << queue_time_us
+                                 << ", timeout_ms=" << timeout_ms;
+                    add_error_tablet_id(tablet_id,
+                                        Status::Error<ErrorCode::TIMEOUT>(
+                                                "calc delete bitmap task expired in queue: {}us "
+                                                "(timeout {}ms)",
+                                                queue_time_us, timeout_ms));
+                    return;
+                }
+                auto st = tablet_calc_delete_bitmap_ptr->handle(queue_time_us);
+                if (st.ok()) {
+                    add_succ_tablet_id(tablet_id);
+                } else {
+                    LOG(WARNING) << "handle calc delete bitmap fail, st=" << st.to_string();
+                    add_error_tablet_id(tablet_id, st);
+                }
+            });
             VLOG_DEBUG << "submit TabletCalcDeleteBitmapTask for tablet=" << tablet_id;
             if (!submit_st.ok()) {
                 // Submission failure overrides worker errors, matching the existing priority.

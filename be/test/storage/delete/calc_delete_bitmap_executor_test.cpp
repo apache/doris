@@ -149,4 +149,38 @@ TEST(CalcDeleteBitmapTokenTest, DestructionWaitsForRunningCallback) {
     destructor.get();
 }
 
+TEST(CalcDeleteBitmapTokenTest, QueueSizeTracksPendingTasks) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    CalcDeleteBitmapExecutor uninitialized;
+    EXPECT_EQ(uninitialized.num_queued_tasks(), 0);
+
+    CalcDeleteBitmapExecutor executor;
+    executor.init("BitmapQueueSizeTest", 1);
+    EXPECT_EQ(executor.num_queued_tasks(), 0);
+
+    auto token = executor.create_token();
+    CountDownLatch entered(1);
+    CountDownLatch release(1);
+    Defer cleanup {[&] {
+        release.count_down();
+        static_cast<void>(token->wait());
+    }};
+
+    ASSERT_TRUE(token->submit_func([&] {
+                         entered.count_down();
+                         release.wait();
+                         return Status::OK();
+                     }).ok());
+    ASSERT_TRUE(entered.wait_for(std::chrono::seconds(10)));
+
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(token->submit_func([] { return Status::OK(); }).ok());
+    }
+    EXPECT_EQ(executor.num_queued_tasks(), 3);
+
+    release.count_down();
+    ASSERT_TRUE(token->wait().ok());
+    EXPECT_EQ(executor.num_queued_tasks(), 0);
+}
+
 } // namespace doris

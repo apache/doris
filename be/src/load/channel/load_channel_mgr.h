@@ -66,6 +66,12 @@ public:
     // cancel all tablet stream for 'load_id' load
     Status cancel(const PTabletWriterCancelRequest& request);
 
+    std::shared_ptr<LoadChannel> get_load_channel(const UniqueId& load_id) {
+        std::lock_guard<std::mutex> lock(_lock);
+        auto it = _load_channels.find(load_id);
+        return it != _load_channels.end() ? it->second : nullptr;
+    }
+
     void stop();
 
     std::vector<std::string> get_all_load_channel_ids() {

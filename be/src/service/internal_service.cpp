@@ -86,10 +86,12 @@
 #include "io/fs/stream_load_pipe.h"
 #include "io/io_common.h"
 #include "load/channel/eos_completion.h"
+#include "load/channel/load_channel.h"
 #include "load/channel/load_channel_mgr.h"
 #include "load/channel/load_stream_mgr.h"
 #include "load/delta_writer/delta_writer.h"
 #include "load/group_commit/wal/wal_manager.h"
+#include "load/memtable/memtable_memory_limiter.h"
 #include "load/routine_load/routine_load_task_executor.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
@@ -542,6 +544,43 @@ void PInternalService::tablet_writer_add_block(google::protobuf::RpcController* 
                                                const PTabletWriterAddBlockRequest* request,
                                                PTabletWriterAddBlockResult* response,
                                                google::protobuf::Closure* done) {
+    if (config::is_cloud_mode() && config::enable_delete_bitmap_backpressure &&
+        request->has_block()) {
+        auto channel = _exec_env->load_channel_mgr()->get_load_channel(UniqueId(request->id()));
+        if (channel != nullptr && channel->is_unique_mow()) {
+            if (channel->is_cancelled()) {
+                brpc::ClosureGuard closure_guard(done);
+                channel->cancel_status().to_protobuf(response->mutable_status());
+                return;
+            }
+            if (controller != nullptr && controller->IsCanceled()) {
+                brpc::ClosureGuard closure_guard(done);
+                Status::Cancelled(
+                        "tablet_writer_add_block rpc cancelled before delete bitmap backpressure")
+                        .to_protobuf(response->mutable_status());
+                return;
+            }
+            // Wait in brpc bthread before submitting to _heavy_work_pool so delete bitmap
+            // backpressure yields the bthread worker and never occupies heavy pool pthreads.
+            _exec_env->memtable_memory_limiter()->handle_delete_bitmap_backpressure(
+                    [channel, controller]() {
+                        return channel->is_cancelled() ||
+                               (controller != nullptr && controller->IsCanceled());
+                    });
+            if (channel->is_cancelled()) {
+                brpc::ClosureGuard closure_guard(done);
+                channel->cancel_status().to_protobuf(response->mutable_status());
+                return;
+            }
+            if (controller != nullptr && controller->IsCanceled()) {
+                brpc::ClosureGuard closure_guard(done);
+                Status::Cancelled(
+                        "tablet_writer_add_block rpc cancelled during delete bitmap backpressure")
+                        .to_protobuf(response->mutable_status());
+                return;
+            }
+        }
+    }
     int64_t submit_task_time_ns = MonotonicNanos();
     bool ret = _heavy_work_pool.try_offer([request, response, done, submit_task_time_ns, this]() {
         int64_t wait_execution_time_ns = MonotonicNanos() - submit_task_time_ns;

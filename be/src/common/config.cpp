@@ -912,6 +912,12 @@ DEFINE_mBool(enable_table_memtable_flush_backpressure, "true");
 // Max pending flush memtables for one table on this BE before blocking new writes.
 DEFINE_mInt32(table_memtable_flush_pending_count_limit, "10");
 
+// Whether to isolate lockless BE close-phase delete bitmap precalculation onto
+// LoadCalcDeleteBitmapThreadPool (away from lock-holding FE commit tasks) in cloud mode.
+DEFINE_mBool(enable_delete_bitmap_pool_isolation, "true");
+// Whether to enable delete bitmap thread pool backpressure for MoW table writes in cloud mode.
+DEFINE_mBool(enable_delete_bitmap_backpressure, "true");
+
 // config for tablet meta checkpoint
 DEFINE_mInt32(tablet_meta_checkpoint_min_new_rowsets_num, "10");
 DEFINE_mInt32(tablet_meta_checkpoint_min_interval_secs, "600");
