@@ -149,16 +149,8 @@ int ResourceManager::init() {
     }
 
     std::unique_lock l(mtx_);
-    for (auto& [inst_id, inst] : instances) {
-        // Match refresh_instance(): a rollback target replaces its predecessor.
-        if (!inst.has_successor_instance_id()) {
-            for (const auto& c : inst.clusters()) {
-                add_cluster_to_index_no_lock(inst_id, c);
-            }
-        }
-        if (inst.has_multi_version_status()) {
-            instance_multi_version_status_[inst_id] = inst.multi_version_status();
-        }
+    for (const auto& [inst_id, inst] : instances) {
+        refresh_instance_no_lock(inst_id, inst);
     }
 
     return 0;
@@ -1534,11 +1526,16 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
 
 void ResourceManager::refresh_instance(const std::string& instance_id,
                                        const InstanceInfoPB& instance) {
+    std::lock_guard l(mtx_);
+    refresh_instance_no_lock(instance_id, instance);
+}
+
+void ResourceManager::refresh_instance_no_lock(const std::string& instance_id,
+                                               const InstanceInfoPB& instance) {
     bool is_successor_instance = instance.has_original_instance_id();
     std::string predecessor_instance_id =
             is_successor_instance ? instance.predecessor_instance_id() : "";
 
-    std::lock_guard l(mtx_);
     for (auto i = node_info_.begin(); i != node_info_.end();) {
         // erase all nodes belong to this instance_id
         if (i->second.instance_id == instance_id ||

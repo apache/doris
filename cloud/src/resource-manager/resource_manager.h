@@ -275,6 +275,7 @@ public:
 
 private:
     void add_cluster_to_index_no_lock(const std::string& instance_id, const ClusterPB& cluster);
+    void refresh_instance_no_lock(const std::string& instance_id, const InstanceInfoPB& instance);
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 

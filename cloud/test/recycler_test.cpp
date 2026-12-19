@@ -5240,6 +5240,147 @@ TEST(CheckerTest, safe_exit) {
     checker_->stop();
 }
 
+TEST(RecyclerTest, SharedResourceManagerRefreshDoesNotOverwriteWithStalePB) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    const std::string inst_id = "inst_b_stale_pb";
+    auto write_instance = [&](const InstanceInfoPB& inst) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key(inst.instance_id()), inst.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    };
+
+    InstanceInfoPB stale_pb;
+    stale_pb.set_instance_id(inst_id);
+    stale_pb.set_status(InstanceInfoPB::NORMAL);
+    stale_pb.set_source_instance_id("inst_a");
+    stale_pb.set_source_snapshot_id(Versionstamp(1000).to_string());
+    stale_pb.add_obj_info()->set_id("1");
+    ASSERT_NO_FATAL_FAILURE(write_instance(stale_pb));
+
+    auto shared_rm = std::make_shared<ResourceManager>(txn_kv);
+    ASSERT_EQ(shared_rm->init(), 0);
+
+    std::string source_instance_id;
+    Versionstamp source_snapshot_version;
+    ASSERT_TRUE(shared_rm->get_source_snapshot_info(inst_id, &source_instance_id,
+                                                    &source_snapshot_version));
+    EXPECT_EQ(source_instance_id, "inst_a");
+    EXPECT_EQ(source_snapshot_version, Versionstamp(1000));
+
+    // Simulate snapshot compaction completing and watcher refreshing shared cache.
+    InstanceInfoPB compacted_pb = stale_pb;
+    compacted_pb.set_snapshot_compact_status(SnapshotCompactStatus::SNAPSHOT_COMPACT_DONE);
+    ASSERT_NO_FATAL_FAILURE(write_instance(compacted_pb));
+    ASSERT_EQ(shared_rm->refresh_instance(inst_id).first, MetaServiceCode::OK);
+    EXPECT_FALSE(shared_rm->get_source_snapshot_info(inst_id, &source_instance_id,
+                                                     &source_snapshot_version));
+
+    // Consuming a queued stale PB must not overwrite shared_rm with stale_pb.
+    {
+        auto lazy_committer = std::make_shared<TxnLazyCommitter>(txn_kv, shared_rm);
+        InstanceRecycler recycler(txn_kv, stale_pb, thread_group, lazy_committer, shared_rm);
+        ASSERT_EQ(recycler.init(), 0);
+        EXPECT_FALSE(shared_rm->get_source_snapshot_info(inst_id, &source_instance_id,
+                                                         &source_snapshot_version));
+    }
+
+    {
+        InstanceChecker checker(txn_kv, inst_id, shared_rm);
+        ASSERT_EQ(checker.init(stale_pb), 0);
+        EXPECT_FALSE(shared_rm->get_source_snapshot_info(inst_id, &source_instance_id,
+                                                         &source_snapshot_version));
+    }
+}
+
+TEST(CheckerTest, StandaloneCtorInitsPrivateResourceManager) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    const std::string inst_id = "inst_checker_standalone_init";
+    InstanceInfoPB inst_pb;
+    inst_pb.set_instance_id(inst_id);
+    inst_pb.set_status(InstanceInfoPB::NORMAL);
+    inst_pb.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_ENABLED);
+    inst_pb.set_source_instance_id("inst_source");
+    inst_pb.set_source_snapshot_id(Versionstamp(1234).to_string());
+    inst_pb.add_obj_info()->set_id("1");
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key(inst_id), inst_pb.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    InstanceChecker checker(txn_kv, inst_id);
+    ASSERT_EQ(checker.init(inst_pb), 0);
+
+    std::string source_instance_id;
+    Versionstamp source_snapshot_version;
+    ASSERT_TRUE(checker.resource_mgr()->get_source_snapshot_info(inst_id, &source_instance_id,
+                                                                 &source_snapshot_version));
+    EXPECT_EQ(source_instance_id, "inst_source");
+    EXPECT_EQ(source_snapshot_version, Versionstamp(1234));
+    EXPECT_TRUE(checker.resource_mgr()->is_version_read_enabled(inst_id));
+}
+
+TEST(CheckerTest, OwnedAndSharedResourceManagerInit) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    auto shared_rm = std::make_shared<ResourceManager>(txn_kv);
+    ASSERT_EQ(shared_rm->init(), 0);
+
+    const std::string inst_id = "inst_checker_start_init_err";
+    InstanceInfoPB inst_pb;
+    inst_pb.set_instance_id(inst_id);
+    inst_pb.set_status(InstanceInfoPB::NORMAL);
+    inst_pb.add_obj_info()->set_id("1");
+
+    int init_calls = 0;
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "ResourceManager:init:get_err",
+            [&](auto&& args) {
+                ++init_calls;
+                *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
+            },
+            &guard);
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        sp->disable_processing();
+    };
+
+    {
+        Checker owned_checker(txn_kv);
+        EXPECT_GT(init_calls, 0);
+    }
+
+    init_calls = 0;
+    {
+        Checker shared_checker(txn_kv, shared_rm);
+        ASSERT_EQ(shared_checker.start(), 0);
+        EXPECT_EQ(init_calls, 0);
+        shared_checker.stop();
+    }
+
+    init_calls = 0;
+    {
+        InstanceChecker owned_inst_checker(txn_kv, inst_id);
+        EXPECT_GT(init_calls, 0);
+    }
+
+    init_calls = 0;
+    {
+        InstanceChecker shared_inst_checker(txn_kv, inst_id, shared_rm);
+        ASSERT_EQ(shared_inst_checker.init(inst_pb), 0);
+        EXPECT_EQ(init_calls, 0);
+    }
+}
+
 TEST(CheckerTest, normal_inverted_check) {
     auto txn_kv = std::make_shared<MemTxnKv>();
     ASSERT_EQ(txn_kv->init(), 0);

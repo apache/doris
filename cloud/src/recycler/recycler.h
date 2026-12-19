@@ -52,6 +52,7 @@ class Server;
 namespace doris::cloud {
 class TxnKv;
 class InstanceRecycler;
+class MetaServerInstanceWatcher;
 class StorageVaultAccessor;
 class Checker;
 class SimpleThreadPool;
@@ -98,6 +99,8 @@ public:
 
     const std::shared_ptr<SnapshotManager>& snapshot_manager() const { return snapshot_manager_; }
 
+    const std::shared_ptr<ResourceManager>& resource_manager() const { return resource_mgr_; }
+
 private:
     void recycle_callback();
 
@@ -130,7 +133,9 @@ private:
 
     RecyclerThreadPoolGroup _thread_pool_group;
 
+    std::shared_ptr<ResourceManager> resource_mgr_;
     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer_;
+    std::unique_ptr<MetaServerInstanceWatcher> instance_watcher_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
     std::shared_ptr<SnapshotDataMigrator> snapshot_data_migrator_;
     std::shared_ptr<SnapshotChainCompactor> snapshot_chain_compactor_;
@@ -307,6 +312,11 @@ public:
     explicit InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
                               RecyclerThreadPoolGroup thread_pool_group,
                               std::shared_ptr<TxnLazyCommitter> txn_lazy_committer);
+
+    explicit InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
+                              RecyclerThreadPoolGroup thread_pool_group,
+                              std::shared_ptr<TxnLazyCommitter> txn_lazy_committer,
+                              std::shared_ptr<ResourceManager> resource_mgr);
     ~InstanceRecycler();
 
     std::string_view instance_id() const { return instance_id_; }
