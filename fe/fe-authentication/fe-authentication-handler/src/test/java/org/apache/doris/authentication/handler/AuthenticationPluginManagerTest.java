@@ -50,11 +50,13 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -770,8 +772,7 @@ public class AuthenticationPluginManagerTest {
                 new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
                 new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
                 2,
-                2,
-                4);
+                2);
         boundedManager.registerFactory(new BlockingClosePluginFactory(
                 initialized, closed, slowCloseEntered, releaseSlowCloses, fastCloseDone));
 
@@ -814,16 +815,19 @@ public class AuthenticationPluginManagerTest {
                     () -> boundedManager.getPlugin(slowA3));
             Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, capacityEx.getFailureType());
 
-            // Unrelated fast_b remains unaffected while total retiring count is below maxTotalRetiring.
+            // Unrelated fast_b remains unaffected while slow_a is saturated.
             Assertions.assertNotNull(boundedManager.getPlugin(fastB2));
 
-            // Saturating both workers and hitting maxTotalRetiring (4) bounds unrelated cold init too.
+            // Saturating both workers and hitting maxRetiringPerIntegration on slow_b too still must not
+            // abort unrelated healthy cold provider other_c.
             boundedManager.getPlugin(slowB1);
             boundedManager.getPlugin(slowB2);
             boundedManager.removePlugin("slow_b");
-            AuthenticationException globalCapacityEx = Assertions.assertThrows(AuthenticationException.class,
-                    () -> boundedManager.getPlugin(otherC1));
-            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, globalCapacityEx.getFailureType());
+            AuthenticationException slowBCapacityEx = Assertions.assertThrows(AuthenticationException.class,
+                    () -> boundedManager.getPlugin(AuthenticationIntegration.builder()
+                            .name("slow_b").type("blocking-close").property("endpoint", "sb3").build()));
+            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, slowBCapacityEx.getFailureType());
+            Assertions.assertNotNull(boundedManager.getPlugin(otherC1));
         } finally {
             releaseSlowCloses.countDown();
         }
@@ -839,12 +843,13 @@ public class AuthenticationPluginManagerTest {
     void testRetirementQueueRecoversAfterLinkageError() throws Exception {
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
         AtomicBoolean firstCloseThrew = new AtomicBoolean(false);
+        CountDownLatch v1CloseEntered = new CountDownLatch(1);
+        CountDownLatch releaseV1Throw = new CountDownLatch(1);
         AuthenticationPluginManager manager = new AuthenticationPluginManager(
                 new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
                 new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
                 1,
-                4,
-                8);
+                4);
         manager.registerFactory(new AuthenticationPluginFactory() {
             @Override
             public String name() {
@@ -863,11 +868,21 @@ public class AuthenticationPluginManagerTest {
 
                     @Override
                     public void close() {
-                        closed.add(marker);
                         if ("v1".equals(marker)) {
+                            v1CloseEntered.countDown();
+                            try {
+                                if (!releaseV1Throw.await(5, TimeUnit.SECONDS)) {
+                                    throw new AssertionError("Timed out waiting to release v1 close()");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError("Interrupted during v1 close()", e);
+                            }
+                            closed.add(marker);
                             firstCloseThrew.set(true);
                             throw new LinkageError("Simulated linkage error in close");
                         }
+                        closed.add(marker);
                     }
 
                     @Override
@@ -902,19 +917,27 @@ public class AuthenticationPluginManagerTest {
                 .name("flaky").type("error-close").property("marker", "v4").build();
 
         AuthenticationPluginManager.PluginLease lease1 = manager.acquireOrCreatePluginLease(v1, new Object(), null);
+        manager.removePlugin("flaky");
         AuthenticationPluginManager.PluginLease lease2 = manager.acquireOrCreatePluginLease(v2, new Object(), null);
         manager.removePlugin("flaky");
-        // Retire both v1 and v2 into the queue together before releasing leases.
-        lease1.close();
-        lease2.close();
+        try {
+            // Start v1's close and deterministically enqueue v2 while v1 is still running inside close().
+            lease1.close();
+            Assertions.assertTrue(v1CloseEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for v1 close() to enter");
+            lease2.close();
+        } finally {
+            releaseV1Throw.countDown();
+        }
         Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
         Assertions.assertTrue(firstCloseThrew.get());
+        Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2")));
 
         // Subsequent retirements for the same integration must still schedule and close cleanly.
         manager.getPlugin(v3);
         manager.removePlugin("flaky");
         Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2", "v3")));
+        Assertions.assertTrue(closed.contains("v3"));
         Assertions.assertNotNull(manager.getPlugin(v4));
     }
 
@@ -927,8 +950,7 @@ public class AuthenticationPluginManagerTest {
                 new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
                 new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
                 2,
-                2,
-                8);
+                2);
         manager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
 
         AuthenticationIntegration v1 = AuthenticationIntegration.builder()
@@ -958,6 +980,134 @@ public class AuthenticationPluginManagerTest {
         Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
         Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2")));
         Assertions.assertNotNull(manager.getPlugin(v3));
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-034: Worker start failure retains pending closes without aborting removal")
+    void testWorkerStartFailurePreservesPendingClosesAndDoesNotAbortRemoval() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        AtomicBoolean failSubmissions = new AtomicBoolean(true);
+        AtomicInteger failedAttempts = new AtomicInteger(0);
+        ExecutorService backing = Executors.newSingleThreadExecutor();
+        Executor flakyExecutor = command -> {
+            if (failSubmissions.get()) {
+                failedAttempts.incrementAndGet();
+                throw new OutOfMemoryError("unable to create native thread");
+            }
+            backing.execute(command);
+        };
+        AuthenticationPluginManager manager = new AuthenticationPluginManager(
+                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
+                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
+                flakyExecutor,
+                4);
+        manager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
+
+        try {
+            AuthenticationIntegration i1 = AuthenticationIntegration.builder()
+                    .name("int_a").type("recording-config").property("endpoint", "v1").build();
+            AuthenticationIntegration i2 = AuthenticationIntegration.builder()
+                    .name("int_b").type("recording-config").property("endpoint", "v2").build();
+            manager.getPlugin(i1);
+            manager.getPlugin(i2);
+
+            Assertions.assertDoesNotThrow(() -> manager.removePlugin("int_a"));
+            Assertions.assertDoesNotThrow(manager::clearCache);
+            Assertions.assertTrue(failedAttempts.get() > 0);
+            Assertions.assertTrue(closed.isEmpty());
+            Assertions.assertFalse(manager.awaitPendingClosures(50, TimeUnit.MILLISECONDS));
+            Assertions.assertTrue(closed.isEmpty());
+
+            failSubmissions.set(false);
+            Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
+            Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2")));
+        } finally {
+            backing.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-035: Retirement capacity is reserved before concurrent cold init begins")
+    void testRetirementCapacityReservedBeforeConcurrentColdInit() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch v1InitEntered = new CountDownLatch(1);
+        CountDownLatch releaseV1Init = new CountDownLatch(1);
+        AuthenticationPluginManager manager = new AuthenticationPluginManager(
+                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
+                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
+                2,
+                1);
+        manager.registerFactory(new BlockingInitPluginFactory(
+                initialized, closed, "v1", v1InitEntered, releaseV1Init));
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("res_int").type("blocking-init").property("endpoint", "v1").build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("res_int").type("blocking-init").property("endpoint", "v2").build();
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<AuthenticationPlugin> first = executor.submit(() -> manager.getPlugin(v1));
+            Assertions.assertTrue(v1InitEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for v1 initialize() to enter");
+
+            AuthenticationException ex = Assertions.assertThrows(AuthenticationException.class,
+                    () -> manager.getPlugin(v2));
+            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, ex.getFailureType());
+
+            releaseV1Init.countDown();
+            Assertions.assertNotNull(first.get(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(Collections.singletonList("v1"), initialized);
+            Assertions.assertTrue(closed.isEmpty());
+        } finally {
+            releaseV1Init.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("UT-HANDLER-PM-036: Explicit reload reuses concurrent same-config initialization")
+    void testReloadPluginReusesConcurrentSameConfigInit() throws Exception {
+        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
+        List<String> closed = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch v2InitEntered = new CountDownLatch(1);
+        CountDownLatch releaseV2Init = new CountDownLatch(1);
+        AuthenticationPluginManager manager = new AuthenticationPluginManager();
+        manager.registerFactory(new BlockingInitPluginFactory(
+                initialized, closed, "v2", v2InitEntered, releaseV2Init));
+
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("reload_int").type("blocking-init").property("endpoint", "v1").build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("reload_int").type("blocking-init").property("endpoint", "v2").build();
+
+        manager.getPlugin(v1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<AuthenticationPlugin> lookupFuture = executor.submit(() -> manager.getPlugin(v2));
+            Assertions.assertTrue(v2InitEntered.await(5, TimeUnit.SECONDS),
+                    "Timed out waiting for v2 initialize() to enter");
+
+            Future<?> reloadFuture = executor.submit(() -> {
+                manager.reloadPlugin(v2);
+                return null;
+            });
+            Assertions.assertTrue(manager.awaitInFlightWaiters(1, 5, TimeUnit.SECONDS),
+                    "Timed out waiting for reloadPlugin() to join in-flight initialization");
+
+            releaseV2Init.countDown();
+            AuthenticationPlugin lookedUp = lookupFuture.get(5, TimeUnit.SECONDS);
+            reloadFuture.get(5, TimeUnit.SECONDS);
+            Assertions.assertSame(lookedUp, manager.getPlugin(v2));
+            Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(1, Collections.frequency(initialized, "v2"));
+            Assertions.assertEquals(Collections.singletonList("v1"), closed);
+        } finally {
+            releaseV2Init.countDown();
+            executor.shutdownNow();
+        }
     }
 
     private static void createServiceOnlyJar(Path jarPath, String providerClassName) throws IOException {

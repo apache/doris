@@ -151,6 +151,9 @@ public class AuthenticationService {
                 lastFailureResult = AuthenticationResult.failure(wrapped);
                 continue;
             }
+            if (resolved == null) {
+                continue;
+            }
             try (LeasedCandidate active = resolved) {
                 AuthenticationIntegration currentIntegration = active.integration;
                 AuthenticationPlugin candidatePlugin = active.lease.getPlugin();
@@ -237,13 +240,17 @@ public class AuthenticationService {
             IntegrationRegistry.VersionedIntegration current =
                     integrationRegistry.resolveCurrent(candidate.getName(), scope);
             if (current == null) {
-                throw new AuthenticationException(
-                        "Authentication integration not found: " + candidate.getName(),
-                        AuthenticationFailureType.MISCONFIGURED);
+                if (scope == IntegrationRegistry.CandidateScope.DIRECT) {
+                    throw new AuthenticationException(
+                            "Authentication integration not found: " + candidate.getName(),
+                            AuthenticationFailureType.MISCONFIGURED);
+                }
+                return null;
             }
             AuthenticationIntegration currentIntegration = current.getIntegration();
             Object expectedRevision = current.getRevisionToken();
             AuthenticationPluginManager.PluginLease lease = pluginManager.acquireOrCreatePluginLease(
+                    scope,
                     currentIntegration,
                     expectedRevision,
                     publishAction -> integrationRegistry.runIfCurrentRevision(

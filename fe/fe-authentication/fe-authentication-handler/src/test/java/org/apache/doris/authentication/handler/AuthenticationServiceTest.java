@@ -832,7 +832,7 @@ class AuthenticationServiceTest {
             closureWorker.execute(command);
         };
         AuthenticationPluginManager realManager = new AuthenticationPluginManager(
-                new DirectoryPluginRuntimeManager<>(), ClassLoadingPolicy.defaultPolicy(), countingExecutor, 4, 16);
+                new DirectoryPluginRuntimeManager<>(), ClassLoadingPolicy.defaultPolicy(), countingExecutor, 4);
         List<String> closedMarkers = new CopyOnWriteArrayList<>();
         CountDownLatch v1AuthEntered = new CountDownLatch(1);
         CountDownLatch releaseV1Auth = new CountDownLatch(1);
@@ -979,6 +979,8 @@ class AuthenticationServiceTest {
         IntegrationRegistry realRegistry = new IntegrationRegistry();
         BindingRegistry realBindings = new BindingRegistry();
         AuthenticationPluginManager realManager = new AuthenticationPluginManager();
+        List<String> closedMarkers = new CopyOnWriteArrayList<>();
+        List<BlockingServicePlugin> createdPlugins = new CopyOnWriteArrayList<>();
         realManager.registerFactory(new AuthenticationPluginFactory() {
             @Override
             public String name() {
@@ -987,7 +989,7 @@ class AuthenticationServiceTest {
 
             @Override
             public AuthenticationPlugin create() {
-                return new BlockingServicePlugin(null, null, null, null, null, null, null);
+                return new BlockingServicePlugin(closedMarkers, null, null, null, null, null, createdPlugins);
             }
         });
 
@@ -1017,15 +1019,22 @@ class AuthenticationServiceTest {
                 .credential("pw".getBytes(StandardCharsets.UTF_8))
                 .build();
 
-        AuthenticationOutcome chainOutcome = realService.authenticateWithOutcome(unboundRequest);
-        Assertions.assertTrue(chainOutcome.isSuccess());
-        Assertions.assertEquals("chain", chainOutcome.getAuthResult().getPrincipal().getAuthenticator());
-        Assertions.assertEquals("chain", chainOutcome.getIntegration().getProperty("marker", "missing"));
+        for (int i = 0; i < 2; i++) {
+            AuthenticationOutcome chainOutcome = realService.authenticateWithOutcome(unboundRequest);
+            Assertions.assertTrue(chainOutcome.isSuccess());
+            Assertions.assertEquals("chain", chainOutcome.getAuthResult().getPrincipal().getAuthenticator());
+            Assertions.assertEquals("chain", chainOutcome.getIntegration().getProperty("marker", "missing"));
 
-        AuthenticationOutcome boundOutcome = realService.authenticateWithOutcome(boundRequest);
-        Assertions.assertTrue(boundOutcome.isSuccess());
-        Assertions.assertEquals("direct", boundOutcome.getAuthResult().getPrincipal().getAuthenticator());
-        Assertions.assertEquals("direct", boundOutcome.getIntegration().getProperty("marker", "missing"));
+            AuthenticationOutcome boundOutcome = realService.authenticateWithOutcome(boundRequest);
+            Assertions.assertTrue(boundOutcome.isSuccess());
+            Assertions.assertEquals("direct", boundOutcome.getAuthResult().getPrincipal().getAuthenticator());
+            Assertions.assertEquals("direct", boundOutcome.getIntegration().getProperty("marker", "missing"));
+        }
+
+        Assertions.assertEquals(2, createdPlugins.size());
+        Assertions.assertTrue(closedMarkers.isEmpty());
+        Assertions.assertEquals(2, createdPlugins.get(0).getAuthCount());
+        Assertions.assertEquals(2, createdPlugins.get(1).getAuthCount());
 
         // With an empty chain, unbound authentication falls back to the default entry instead of direct.
         realRegistry.setAuthenticationChain(Collections.emptyList());
@@ -1033,6 +1042,71 @@ class AuthenticationServiceTest {
         Assertions.assertTrue(defaultOutcome.isSuccess());
         Assertions.assertEquals("default", defaultOutcome.getAuthResult().getPrincipal().getAuthenticator());
         Assertions.assertEquals("default", defaultOutcome.getIntegration().getProperty("marker", "missing"));
+    }
+
+    @Test
+    @DisplayName("UT-SVC-D-007: Unbound chain skips removed candidate while missing direct binding fails")
+    void testUnboundChainSkipsRemovedCandidateAndDirectBindingStillFails() throws Exception {
+        IntegrationRegistry realRegistry = new IntegrationRegistry();
+        BindingRegistry realBindings = new BindingRegistry();
+        AuthenticationPluginManager realManager = new AuthenticationPluginManager();
+        realManager.registerFactory(new AuthenticationPluginFactory() {
+            @Override
+            public String name() {
+                return "chain-skip-test";
+            }
+
+            @Override
+            public AuthenticationPlugin create() {
+                return new BlockingServicePlugin(null, null, null, null, null, null, null);
+            }
+        });
+
+        AuthenticationIntegration first = AuthenticationIntegration.builder()
+                .name("first").type("chain-skip-test").property("marker", "first").build();
+        AuthenticationIntegration second = AuthenticationIntegration.builder()
+                .name("second").type("chain-skip-test").property("marker", "second").build();
+        realRegistry.register(first);
+        realRegistry.register(second);
+        realRegistry.setAuthenticationChain(Arrays.asList(first, second));
+        realBindings.register("bound_gone", "first");
+
+        BindingResolver removingResolver = new BindingResolver(realRegistry, realBindings) {
+            @Override
+            public List<AuthenticationIntegration> resolveCandidates(String username, AuthenticationRequest request) {
+                if ("unbound_user".equals(username)) {
+                    realRegistry.unregister("first");
+                    return Arrays.asList(first, second);
+                }
+                return Collections.singletonList(first);
+            }
+
+            @Override
+            public boolean hasUserBinding(String username) {
+                return "bound_gone".equals(username);
+            }
+        };
+
+        AuthenticationService realService = new AuthenticationService(
+                realRegistry, realManager, removingResolver, roleMappingEvaluator);
+
+        AuthenticationRequest unboundRequest = AuthenticationRequest.builder()
+                .username("unbound_user")
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
+                .credential("pw".getBytes(StandardCharsets.UTF_8))
+                .build();
+        AuthenticationOutcome outcome = realService.authenticateWithOutcome(unboundRequest);
+        Assertions.assertTrue(outcome.isSuccess());
+        Assertions.assertEquals("second", outcome.getAuthResult().getPrincipal().getAuthenticator());
+
+        AuthenticationRequest boundRequest = AuthenticationRequest.builder()
+                .username("bound_gone")
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
+                .credential("pw".getBytes(StandardCharsets.UTF_8))
+                .build();
+        AuthenticationException ex = Assertions.assertThrows(AuthenticationException.class,
+                () -> realService.authenticateWithOutcome(boundRequest));
+        Assertions.assertEquals(AuthenticationFailureType.MISCONFIGURED, ex.getFailureType());
     }
 
     private void stubPlugin(AuthenticationIntegration integration, AuthenticationPlugin targetPlugin)
@@ -1047,7 +1121,10 @@ class AuthenticationServiceTest {
                         Mockito.eq(revisionToken)))
                 .thenReturn(true);
         Mockito.when(pluginManager.acquireOrCreatePluginLease(
-                        Mockito.eq(integration), Mockito.eq(revisionToken), Mockito.any()))
+                        Mockito.any(),
+                        Mockito.eq(integration),
+                        Mockito.eq(revisionToken),
+                        Mockito.any()))
                 .thenAnswer(invocation -> AuthenticationPluginManager.PluginLease.unmanagedForTest(targetPlugin));
     }
 

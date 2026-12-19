@@ -105,18 +105,17 @@ public class AuthenticationPluginManager {
      */
     private final List<String> apiVersionRejections = new CopyOnWriteArrayList<>();
 
+    private static final Object DEFAULT_SCOPE = new Object();
     private static final Object DIRECT_GENERATION_TOKEN = new Object();
     private static final int DEFAULT_MAX_RETIREMENT_WORKERS = 8;
     private static final int DEFAULT_MAX_RETIRING_PER_INTEGRATION = 4;
-    private static final int DEFAULT_MAX_TOTAL_RETIRING = 64;
 
-    /** Plugin instances by integration name */
-    private final Map<String, ManagedPlugin> pluginByIntegration = new ConcurrentHashMap<>();
+    /** Plugin instances keyed by (cache scope, integration name) */
+    private final Map<CacheKey, ManagedPlugin> pluginByIntegration = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<InFlightKey, CompletableFuture<ManagedPlugin>> inFlightInits =
             new ConcurrentHashMap<>();
     private final Object retirementMonitor = new Object();
-    private final Map<String, PerIntegrationCloseQueue> closeQueues = new HashMap<>();
-    private int totalRetiringCount = 0;
+    private final Map<CacheKey, PerIntegrationCloseQueue> closeQueues = new HashMap<>();
     private int pendingClosures = 0;
     private final Object inFlightWaiterMonitor = new Object();
     private int inFlightWaiters = 0;
@@ -125,7 +124,6 @@ public class AuthenticationPluginManager {
     private final ClassLoadingPolicy classLoadingPolicy;
     private final Executor retirementExecutor;
     private final int maxRetiringPerIntegration;
-    private final int maxTotalRetiring;
 
     private static Executor createRetirementExecutor(int maxWorkers) {
         ThreadPoolExecutor executor = new ThreadPoolExecutor(
@@ -154,26 +152,23 @@ public class AuthenticationPluginManager {
     public AuthenticationPluginManager(DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager,
             ClassLoadingPolicy classLoadingPolicy) {
         this(runtimeManager, classLoadingPolicy,
-                DEFAULT_MAX_RETIREMENT_WORKERS, DEFAULT_MAX_RETIRING_PER_INTEGRATION, DEFAULT_MAX_TOTAL_RETIRING);
+                DEFAULT_MAX_RETIREMENT_WORKERS, DEFAULT_MAX_RETIRING_PER_INTEGRATION);
     }
 
     AuthenticationPluginManager(DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager,
             ClassLoadingPolicy classLoadingPolicy,
             int maxRetirementWorkers,
-            int maxRetiringPerIntegration,
-            int maxTotalRetiring) {
+            int maxRetiringPerIntegration) {
         this(runtimeManager,
                 classLoadingPolicy,
                 createRetirementExecutor(validatePositive(maxRetirementWorkers, "maxRetirementWorkers")),
-                maxRetiringPerIntegration,
-                maxTotalRetiring);
+                maxRetiringPerIntegration);
     }
 
     AuthenticationPluginManager(DirectoryPluginRuntimeManager<AuthenticationPluginFactory> runtimeManager,
             ClassLoadingPolicy classLoadingPolicy,
             Executor retirementExecutor,
-            int maxRetiringPerIntegration,
-            int maxTotalRetiring) {
+            int maxRetiringPerIntegration) {
         this.runtimeManager = Objects.requireNonNull(runtimeManager, "runtimeManager");
         this.classLoadingPolicy = classLoadingPolicy != null
                 ? classLoadingPolicy
@@ -181,8 +176,6 @@ public class AuthenticationPluginManager {
         this.retirementExecutor = Objects.requireNonNull(retirementExecutor, "retirementExecutor");
         this.maxRetiringPerIntegration = validatePositive(
                 maxRetiringPerIntegration, "maxRetiringPerIntegration");
-        this.maxTotalRetiring = validatePositive(
-                maxTotalRetiring, "maxTotalRetiring");
 
         ServiceLoader.load(AuthenticationPluginFactory.class)
                 .forEach(factory -> {
@@ -332,8 +325,20 @@ public class AuthenticationPluginManager {
      * @return active plugin lease, or null if absent or config-mismatched
      */
     public PluginLease acquireCachedPluginLease(AuthenticationIntegration integration) {
+        return acquireCachedPluginLease(DEFAULT_SCOPE, integration);
+    }
+
+    /**
+     * Acquire a lease on the cached plugin in {@code cacheScope} if present and its runtime config matches.
+     *
+     * @param cacheScope independent cache scope isolating entries that share an integration name
+     * @param integration authentication integration
+     * @return active plugin lease, or null if absent or config-mismatched
+     */
+    public PluginLease acquireCachedPluginLease(Object cacheScope, AuthenticationIntegration integration) {
+        Objects.requireNonNull(cacheScope, "cacheScope");
         Objects.requireNonNull(integration, "integration");
-        ManagedPlugin existing = pluginByIntegration.get(integration.getName());
+        ManagedPlugin existing = pluginByIntegration.get(new CacheKey(cacheScope, integration.getName()));
         if (existing != null && existing.matchesConfig(integration)) {
             return existing.tryAcquireLease();
         }
@@ -344,7 +349,7 @@ public class AuthenticationPluginManager {
      * Acquire an active lease for an already cached plugin or initialize one via single-flight coordination.
      *
      * <p>Factory creation, validation, and initialization run outside both cache locks and share at most one
-     * in-flight attempt per {@code (integration name, type, properties, generationToken)}.
+     * in-flight attempt per {@code (cache scope, integration name, type, properties, generationToken)}.
      *
      * @param integration authentication integration
      * @param generationToken caller-supplied generation token used to coalesce identical cold loads
@@ -355,15 +360,36 @@ public class AuthenticationPluginManager {
     public PluginLease acquireOrCreatePluginLease(
             AuthenticationIntegration integration, Object generationToken, PublicationGuard publicationGuard)
             throws AuthenticationException {
+        return acquireOrCreatePluginLease(DEFAULT_SCOPE, integration, generationToken, publicationGuard);
+    }
+
+    /**
+     * Acquire an active lease for a cached plugin in {@code cacheScope} or initialize one via single-flight.
+     *
+     * @param cacheScope independent cache scope isolating entries that share an integration name
+     * @param integration authentication integration
+     * @param generationToken caller-supplied generation token used to coalesce identical cold loads
+     * @param publicationGuard optional guard executed when publishing into the cache (may be null)
+     * @return active lease, or null if publication was rejected by {@code publicationGuard} or immediately retired
+     * @throws AuthenticationException if plugin creation/initialization fails
+     */
+    public PluginLease acquireOrCreatePluginLease(
+            Object cacheScope,
+            AuthenticationIntegration integration,
+            Object generationToken,
+            PublicationGuard publicationGuard)
+            throws AuthenticationException {
+        Objects.requireNonNull(cacheScope, "cacheScope");
         Objects.requireNonNull(integration, "integration");
         Objects.requireNonNull(generationToken, "generationToken");
 
-        PluginLease cached = acquireCachedPluginLease(integration);
+        PluginLease cached = acquireCachedPluginLease(cacheScope, integration);
         if (cached != null) {
             return cached;
         }
 
-        InFlightKey key = new InFlightKey(integration, generationToken);
+        CacheKey cacheKey = new CacheKey(cacheScope, integration.getName());
+        InFlightKey key = new InFlightKey(cacheKey, integration, generationToken);
         CompletableFuture<ManagedPlugin> ownFuture = new CompletableFuture<>();
         CompletableFuture<ManagedPlugin> existingFuture = inFlightInits.putIfAbsent(key, ownFuture);
         if (existingFuture != null) {
@@ -376,8 +402,9 @@ public class AuthenticationPluginManager {
         ManagedPlugin displaced = null;
         PluginLease winnerLease = null;
         boolean published = false;
+        boolean reservationHeld = false;
         try {
-            PluginLease rechecked = acquireCachedPluginLease(integration);
+            PluginLease rechecked = acquireCachedPluginLease(cacheScope, integration);
             if (rechecked != null) {
                 published = true;
                 inFlightInits.remove(key, ownFuture);
@@ -385,14 +412,17 @@ public class AuthenticationPluginManager {
                 return rechecked;
             }
 
+            reserveRetirementCapacity(cacheKey);
+            reservationHeld = true;
+
             AuthenticationPlugin plugin = createAndInit(integration);
-            created = new ManagedPlugin(integration, plugin, this);
+            created = new ManagedPlugin(cacheKey, integration, plugin, this);
             ManagedPlugin candidate = created;
 
             PublishOutcome publishOutcome = new PublishOutcome();
             Runnable publishAction = () -> {
                 synchronized (pluginByIntegration) {
-                    ManagedPlugin existing = pluginByIntegration.get(integration.getName());
+                    ManagedPlugin existing = pluginByIntegration.get(cacheKey);
                     if (existing != null && existing.matchesConfig(integration)) {
                         PluginLease existingLease = existing.tryAcquireLease();
                         if (existingLease != null) {
@@ -403,7 +433,7 @@ public class AuthenticationPluginManager {
                         }
                     }
                     PluginLease candidateLease = candidate.tryAcquireLease();
-                    pluginByIntegration.put(integration.getName(), candidate);
+                    pluginByIntegration.put(cacheKey, candidate);
                     publishOutcome.active = candidate;
                     publishOutcome.winnerLease = candidateLease;
                     publishOutcome.displaced = existing;
@@ -417,7 +447,8 @@ public class AuthenticationPluginManager {
             if (!current) {
                 inFlightInits.remove(key, ownFuture);
                 ownFuture.complete(null);
-                candidate.retire();
+                reservationHeld = false;
+                candidate.retire(true);
                 published = true;
                 return null;
             }
@@ -429,14 +460,23 @@ public class AuthenticationPluginManager {
             inFlightInits.remove(key, ownFuture);
             ownFuture.complete(active);
             if (displaced != null) {
-                displaced.retire();
+                reservationHeld = false;
+                displaced.retire(true);
+            } else {
+                reservationHeld = false;
+                releaseRetirementReservation(cacheKey);
             }
             return winnerLease;
         } catch (Throwable t) {
             inFlightInits.remove(key, ownFuture);
             ownFuture.completeExceptionally(t);
             if (created != null && !published) {
-                created.retire();
+                boolean consume = reservationHeld;
+                reservationHeld = false;
+                created.retire(consume);
+            } else if (reservationHeld) {
+                reservationHeld = false;
+                releaseRetirementReservation(cacheKey);
             }
             if (t instanceof AuthenticationException) {
                 throw (AuthenticationException) t;
@@ -561,7 +601,13 @@ public class AuthenticationPluginManager {
      */
     public AuthenticationPlugin createPlugin(AuthenticationIntegration integration) throws AuthenticationException {
         Objects.requireNonNull(integration, "integration");
-        return createAndInit(integration);
+        CacheKey cacheKey = new CacheKey(DEFAULT_SCOPE, integration.getName());
+        reserveRetirementCapacity(cacheKey);
+        try {
+            return createAndInit(integration);
+        } finally {
+            releaseRetirementReservation(cacheKey);
+        }
     }
 
     /**
@@ -573,10 +619,11 @@ public class AuthenticationPluginManager {
     public void installPlugin(AuthenticationIntegration integration, AuthenticationPlugin plugin) {
         Objects.requireNonNull(integration, "integration");
         Objects.requireNonNull(plugin, "plugin");
-        ManagedPlugin replacement = new ManagedPlugin(integration, plugin, this);
+        CacheKey cacheKey = new CacheKey(DEFAULT_SCOPE, integration.getName());
+        ManagedPlugin replacement = new ManagedPlugin(cacheKey, integration, plugin, this);
         ManagedPlugin previous;
         synchronized (pluginByIntegration) {
-            previous = pluginByIntegration.put(integration.getName(), replacement);
+            previous = pluginByIntegration.put(cacheKey, replacement);
         }
         if (previous != null && previous.plugin != plugin) {
             previous.retire();
@@ -584,7 +631,6 @@ public class AuthenticationPluginManager {
     }
 
     private AuthenticationPlugin createAndInit(AuthenticationIntegration integration) throws AuthenticationException {
-        ensureRetirementCapacity(integration.getName());
         AuthenticationPluginFactory factory = factories.get(integration.getType());
         if (factory == null) {
             throw new AuthenticationException(
@@ -607,27 +653,34 @@ public class AuthenticationPluginManager {
         return value;
     }
 
-    private void ensureRetirementCapacity(String integrationName) throws AuthenticationException {
+    private void reserveRetirementCapacity(CacheKey cacheKey) throws AuthenticationException {
         synchronized (retirementMonitor) {
-            PerIntegrationCloseQueue queue = closeQueues.get(integrationName);
-            int integrationRetiring = queue == null ? 0 : queue.retiringCount;
-            if (integrationRetiring >= maxRetiringPerIntegration) {
+            PerIntegrationCloseQueue queue = closeQueues.computeIfAbsent(
+                    cacheKey, k -> new PerIntegrationCloseQueue());
+            int committed = queue.retiringCount + queue.reservedAdmissions;
+            if (committed >= maxRetiringPerIntegration) {
+                cleanupQueueIfIdleLocked(cacheKey, queue);
                 throw new AuthenticationException(
-                        "Too many retiring plugin instances for integration '" + integrationName + "' ("
-                                + integrationRetiring + "/" + maxRetiringPerIntegration + ")",
+                        "Too many retiring plugin instances for integration '" + cacheKey.integrationName + "' ("
+                                + committed + "/" + maxRetiringPerIntegration + ")",
                         AuthenticationFailureType.SOURCE_UNAVAILABLE);
             }
-            if (totalRetiringCount >= maxTotalRetiring) {
-                throw new AuthenticationException(
-                        "Too many retiring plugin instances across integrations ("
-                                + totalRetiringCount + "/" + maxTotalRetiring + ")",
-                        AuthenticationFailureType.SOURCE_UNAVAILABLE);
+            queue.reservedAdmissions++;
+        }
+    }
+
+    private void releaseRetirementReservation(CacheKey cacheKey) {
+        synchronized (retirementMonitor) {
+            PerIntegrationCloseQueue queue = closeQueues.get(cacheKey);
+            if (queue != null) {
+                queue.reservedAdmissions = Math.max(0, queue.reservedAdmissions - 1);
+                cleanupQueueIfIdleLocked(cacheKey, queue);
             }
         }
     }
 
     /**
-     * Refresh plugin instance for one integration by retiring existing cache entry and recreating outside locks.
+     * Refresh plugin instance for one integration by retiring existing cache entry and recreating via single-flight.
      *
      * @param integration authentication integration
      * @throws AuthenticationException if plugin creation fails
@@ -635,8 +688,10 @@ public class AuthenticationPluginManager {
     public void reloadPlugin(AuthenticationIntegration integration) throws AuthenticationException {
         Objects.requireNonNull(integration, "integration");
         removePlugin(integration.getName());
-        AuthenticationPlugin plugin = createAndInit(integration);
-        installPlugin(integration, plugin);
+        try (PluginLease ignored = getPluginLease(integration)) {
+            // Single-flight lease acquisition reuses any concurrent same-config initialization
+            // rather than replacing a freshly installed instance already used by another caller.
+        }
     }
 
     /**
@@ -647,16 +702,17 @@ public class AuthenticationPluginManager {
      */
     public boolean retirePluginIfConfigMismatch(AuthenticationIntegration expected) {
         Objects.requireNonNull(expected, "expected");
+        CacheKey cacheKey = new CacheKey(DEFAULT_SCOPE, expected.getName());
         ManagedPlugin mismatched;
         synchronized (pluginByIntegration) {
-            ManagedPlugin cached = pluginByIntegration.get(expected.getName());
+            ManagedPlugin cached = pluginByIntegration.get(cacheKey);
             if (cached == null) {
                 return false;
             }
             if (cached.matchesConfig(expected)) {
                 return true;
             }
-            mismatched = pluginByIntegration.remove(expected.getName());
+            mismatched = pluginByIntegration.remove(cacheKey);
         }
         if (mismatched != null) {
             mismatched.retire();
@@ -665,7 +721,7 @@ public class AuthenticationPluginManager {
     }
 
     /**
-     * Remove plugin instance from cache and retire it asynchronously once active leases complete.
+     * Remove plugin instance from cache across all scopes and retire each asynchronously once active leases complete.
      *
      * @param integrationName integration name
      */
@@ -673,51 +729,84 @@ public class AuthenticationPluginManager {
         if (integrationName == null) {
             return;
         }
-        ManagedPlugin removed;
+        List<ManagedPlugin> removed = new ArrayList<>();
         synchronized (pluginByIntegration) {
-            removed = pluginByIntegration.remove(integrationName);
+            List<CacheKey> matchingKeys = new ArrayList<>();
+            for (CacheKey key : pluginByIntegration.keySet()) {
+                if (integrationName.equals(key.integrationName)) {
+                    matchingKeys.add(key);
+                }
+            }
+            for (CacheKey key : matchingKeys) {
+                ManagedPlugin entry = pluginByIntegration.remove(key);
+                if (entry != null) {
+                    removed.add(entry);
+                }
+            }
         }
-        if (removed != null) {
-            removed.retire();
+        for (ManagedPlugin entry : removed) {
+            entry.retire();
         }
     }
 
-    private void recordRetirement(String integrationName) {
+    private void recordRetirement(CacheKey cacheKey, boolean consumeReservation) {
         synchronized (retirementMonitor) {
             PerIntegrationCloseQueue queue = closeQueues.computeIfAbsent(
-                    integrationName, k -> new PerIntegrationCloseQueue());
+                    cacheKey, k -> new PerIntegrationCloseQueue());
+            if (consumeReservation) {
+                queue.reservedAdmissions = Math.max(0, queue.reservedAdmissions - 1);
+            }
             queue.retiringCount++;
-            totalRetiringCount++;
         }
     }
 
-    private void enqueueRetiredClose(String integrationName, AuthenticationPlugin plugin) {
-        PerIntegrationCloseQueue queue;
-        boolean shouldSubmit = false;
+    private void enqueueRetiredClose(CacheKey cacheKey, AuthenticationPlugin plugin) {
+        List<QueueTask> toSchedule = new ArrayList<>();
         synchronized (retirementMonitor) {
-            queue = closeQueues.computeIfAbsent(integrationName, k -> new PerIntegrationCloseQueue());
+            PerIntegrationCloseQueue queue = closeQueues.computeIfAbsent(
+                    cacheKey, k -> new PerIntegrationCloseQueue());
             queue.pending.addLast(plugin);
             pendingClosures++;
             if (!queue.running) {
                 queue.running = true;
-                shouldSubmit = true;
+                toSchedule.add(new QueueTask(cacheKey, queue));
+            }
+            claimUnscheduledQueuesLocked(toSchedule);
+        }
+        for (QueueTask task : toSchedule) {
+            submitDrainTask(task.key, task.queue);
+        }
+    }
+
+    private void claimUnscheduledQueuesLocked(List<QueueTask> out) {
+        for (Map.Entry<CacheKey, PerIntegrationCloseQueue> entry : closeQueues.entrySet()) {
+            PerIntegrationCloseQueue candidate = entry.getValue();
+            if (!candidate.running && !candidate.pending.isEmpty()) {
+                candidate.running = true;
+                out.add(new QueueTask(entry.getKey(), candidate));
             }
         }
-        if (shouldSubmit) {
-            submitDrainTask(integrationName, queue);
+    }
+
+    private void scheduleUnscheduledQueues() {
+        List<QueueTask> toSchedule = new ArrayList<>();
+        synchronized (retirementMonitor) {
+            claimUnscheduledQueuesLocked(toSchedule);
+        }
+        for (QueueTask task : toSchedule) {
+            submitDrainTask(task.key, task.queue);
         }
     }
 
-    private void cleanupQueueIfIdleLocked(String integrationName, PerIntegrationCloseQueue queue) {
-        if (!queue.running && queue.pending.isEmpty() && queue.retiringCount == 0) {
-            closeQueues.remove(integrationName, queue);
+    private void cleanupQueueIfIdleLocked(CacheKey cacheKey, PerIntegrationCloseQueue queue) {
+        if (!queue.running && queue.pending.isEmpty() && queue.retiringCount == 0 && queue.reservedAdmissions == 0) {
+            closeQueues.remove(cacheKey, queue);
         }
     }
 
-    private void onClosureFinished(String integrationName, PerIntegrationCloseQueue queue) {
+    private void onClosureFinished(CacheKey cacheKey, PerIntegrationCloseQueue queue) {
         synchronized (retirementMonitor) {
             queue.retiringCount = Math.max(0, queue.retiringCount - 1);
-            totalRetiringCount = Math.max(0, totalRetiringCount - 1);
             pendingClosures = Math.max(0, pendingClosures - 1);
             if (pendingClosures == 0) {
                 retirementMonitor.notifyAll();
@@ -725,70 +814,80 @@ public class AuthenticationPluginManager {
         }
     }
 
-    private void submitDrainTask(String integrationName, PerIntegrationCloseQueue queue) {
+    private void submitDrainTask(CacheKey cacheKey, PerIntegrationCloseQueue queue) {
         try {
-            retirementExecutor.execute(() -> drainCloseQueue(integrationName, queue));
+            retirementExecutor.execute(() -> drainCloseQueues(cacheKey, queue));
         } catch (Throwable t) {
             synchronized (retirementMonitor) {
-                int dropped = queue.pending.size();
-                queue.pending.clear();
                 queue.running = false;
-                queue.retiringCount = Math.max(0, queue.retiringCount - dropped);
-                totalRetiringCount = Math.max(0, totalRetiringCount - dropped);
-                pendingClosures = Math.max(0, pendingClosures - dropped);
-                cleanupQueueIfIdleLocked(integrationName, queue);
-                if (pendingClosures == 0) {
-                    retirementMonitor.notifyAll();
-                }
+                cleanupQueueIfIdleLocked(cacheKey, queue);
             }
             LOG.warn("Failed to schedule async close for integration '{}': {}",
-                    integrationName, t.toString(), t);
-            if (t instanceof Error) {
-                throw (Error) t;
-            }
+                    cacheKey.integrationName, t.toString(), t);
         }
     }
 
-    private void drainCloseQueue(String integrationName, PerIntegrationCloseQueue queue) {
+    private void drainCloseQueues(CacheKey initialKey, PerIntegrationCloseQueue initialQueue) {
+        CacheKey currentKey = initialKey;
+        PerIntegrationCloseQueue currentQueue = initialQueue;
         boolean exitedNormally = false;
         try {
             while (true) {
                 AuthenticationPlugin next;
                 synchronized (retirementMonitor) {
-                    next = queue.pending.pollFirst();
+                    next = currentQueue.pending.pollFirst();
                     if (next == null) {
-                        queue.running = false;
-                        cleanupQueueIfIdleLocked(integrationName, queue);
+                        currentQueue.running = false;
+                        cleanupQueueIfIdleLocked(currentKey, currentQueue);
+                        QueueTask stolen = claimOneUnscheduledQueueLocked();
+                        if (stolen != null) {
+                            currentKey = stolen.key;
+                            currentQueue = stolen.queue;
+                            continue;
+                        }
                         exitedNormally = true;
                         return;
                     }
                 }
                 try {
-                    closePluginSafely(integrationName, next);
+                    closePluginSafely(currentKey.integrationName, next);
                 } catch (Throwable t) {
                     LOG.warn("Authentication plugin close aborted for integration '{}': {}",
-                            integrationName, t.toString(), t);
+                            currentKey.integrationName, t.toString(), t);
                     throw t;
                 } finally {
-                    onClosureFinished(integrationName, queue);
+                    onClosureFinished(currentKey, currentQueue);
                 }
             }
         } finally {
             if (!exitedNormally) {
-                boolean shouldReschedule = false;
+                List<QueueTask> toSchedule = new ArrayList<>();
                 synchronized (retirementMonitor) {
-                    if (!queue.pending.isEmpty()) {
-                        shouldReschedule = true;
+                    if (!currentQueue.pending.isEmpty()) {
+                        currentQueue.running = true;
+                        toSchedule.add(new QueueTask(currentKey, currentQueue));
                     } else {
-                        queue.running = false;
-                        cleanupQueueIfIdleLocked(integrationName, queue);
+                        currentQueue.running = false;
+                        cleanupQueueIfIdleLocked(currentKey, currentQueue);
+                        claimUnscheduledQueuesLocked(toSchedule);
                     }
                 }
-                if (shouldReschedule) {
-                    submitDrainTask(integrationName, queue);
+                for (QueueTask task : toSchedule) {
+                    submitDrainTask(task.key, task.queue);
                 }
             }
         }
+    }
+
+    private QueueTask claimOneUnscheduledQueueLocked() {
+        for (Map.Entry<CacheKey, PerIntegrationCloseQueue> entry : closeQueues.entrySet()) {
+            PerIntegrationCloseQueue candidate = entry.getValue();
+            if (!candidate.running && !candidate.pending.isEmpty()) {
+                candidate.running = true;
+                return new QueueTask(entry.getKey(), candidate);
+            }
+        }
+        return null;
     }
 
     /**
@@ -802,6 +901,7 @@ public class AuthenticationPluginManager {
     public boolean awaitPendingClosures(long timeout, TimeUnit unit) throws InterruptedException {
         Objects.requireNonNull(unit, "unit");
         long deadlineNanos = System.nanoTime() + unit.toNanos(Math.max(0L, timeout));
+        scheduleUnscheduledQueues();
         synchronized (retirementMonitor) {
             while (pendingClosures > 0) {
                 long remainingNanos = deadlineNanos - System.nanoTime();
@@ -928,14 +1028,52 @@ public class AuthenticationPluginManager {
         private ManagedPlugin displaced;
     }
 
-    private static final class InFlightKey {
+    private static final class CacheKey {
+        private final Object scope;
         private final String integrationName;
+
+        private CacheKey(Object scope, String integrationName) {
+            this.scope = Objects.requireNonNull(scope, "scope");
+            this.integrationName = Objects.requireNonNull(integrationName, "integrationName");
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof CacheKey)) {
+                return false;
+            }
+            CacheKey other = (CacheKey) obj;
+            return Objects.equals(scope, other.scope)
+                    && Objects.equals(integrationName, other.integrationName);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(scope, integrationName);
+        }
+    }
+
+    private static final class QueueTask {
+        private final CacheKey key;
+        private final PerIntegrationCloseQueue queue;
+
+        private QueueTask(CacheKey key, PerIntegrationCloseQueue queue) {
+            this.key = key;
+            this.queue = queue;
+        }
+    }
+
+    private static final class InFlightKey {
+        private final CacheKey cacheKey;
         private final String type;
         private final Map<String, String> properties;
         private final Object generationToken;
 
-        private InFlightKey(AuthenticationIntegration integration, Object generationToken) {
-            this.integrationName = integration.getName();
+        private InFlightKey(CacheKey cacheKey, AuthenticationIntegration integration, Object generationToken) {
+            this.cacheKey = cacheKey;
             this.type = integration.getType();
             this.properties = integration.getProperties();
             this.generationToken = generationToken;
@@ -950,7 +1088,7 @@ public class AuthenticationPluginManager {
                 return false;
             }
             InFlightKey other = (InFlightKey) obj;
-            return Objects.equals(integrationName, other.integrationName)
+            return Objects.equals(cacheKey, other.cacheKey)
                     && Objects.equals(type, other.type)
                     && Objects.equals(properties, other.properties)
                     && Objects.equals(generationToken, other.generationToken);
@@ -958,7 +1096,7 @@ public class AuthenticationPluginManager {
 
         @Override
         public int hashCode() {
-            return Objects.hash(integrationName, type, properties, generationToken);
+            return Objects.hash(cacheKey, type, properties, generationToken);
         }
     }
 
@@ -966,10 +1104,11 @@ public class AuthenticationPluginManager {
         private final Deque<AuthenticationPlugin> pending = new ArrayDeque<>();
         private boolean running = false;
         private int retiringCount = 0;
+        private int reservedAdmissions = 0;
     }
 
     private static final class ManagedPlugin {
-        private final String integrationName;
+        private final CacheKey cacheKey;
         private final String type;
         private final Map<String, String> properties;
         private final AuthenticationPlugin plugin;
@@ -977,9 +1116,9 @@ public class AuthenticationPluginManager {
         private final AtomicInteger refCount = new AtomicInteger(1);
         private final AtomicBoolean retired = new AtomicBoolean(false);
 
-        private ManagedPlugin(AuthenticationIntegration integration, AuthenticationPlugin plugin,
+        private ManagedPlugin(CacheKey cacheKey, AuthenticationIntegration integration, AuthenticationPlugin plugin,
                 AuthenticationPluginManager owner) {
-            this.integrationName = integration.getName();
+            this.cacheKey = cacheKey;
             this.type = integration.getType();
             this.properties = integration.getProperties();
             this.plugin = Objects.requireNonNull(plugin, "plugin");
@@ -1006,16 +1145,22 @@ public class AuthenticationPluginManager {
 
         private void releaseLease() {
             if (refCount.decrementAndGet() == 0) {
-                owner.enqueueRetiredClose(integrationName, plugin);
+                owner.enqueueRetiredClose(cacheKey, plugin);
             }
         }
 
         private void retire() {
+            retire(false);
+        }
+
+        private void retire(boolean consumeReservation) {
             if (retired.compareAndSet(false, true)) {
-                owner.recordRetirement(integrationName);
+                owner.recordRetirement(cacheKey, consumeReservation);
                 if (refCount.decrementAndGet() == 0) {
-                    owner.enqueueRetiredClose(integrationName, plugin);
+                    owner.enqueueRetiredClose(cacheKey, plugin);
                 }
+            } else if (consumeReservation) {
+                owner.releaseRetirementReservation(cacheKey);
             }
         }
     }
