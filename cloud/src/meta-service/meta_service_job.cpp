@@ -146,16 +146,26 @@ static inline bool may_conflict_by_type(TabletCompactionJobPB::CompactionType a,
     return is_rowset_compaction_family(a) && is_rowset_compaction_family(b);
 }
 
-static void remove_delete_bitmap_update_lock(std::unique_ptr<Transaction>& txn,
-                                             const std::string& instance_id, int64_t table_id,
-                                             int64_t tablet_id, int64_t lock_id,
-                                             int64_t lock_initiator, std::string use_version);
+static bool release_aborted_job_lock(Transaction& txn, const std::string& instance_id,
+                                     int64_t table_id, int64_t lock_id, int64_t initiator,
+                                     MetaServiceCode& code, std::string& msg) {
+    std::string release_msg;
+    auto result =
+            release_delete_bitmap_lock(txn, instance_id, table_id, lock_id, initiator, release_msg);
+    // Job cleanup can proceed when the original holder is already gone.
+    if (result == MetaServiceCode::OK || result == MetaServiceCode::LOCK_EXPIRED) {
+        return true;
+    }
+    code = result;
+    msg = std::move(release_msg);
+    return false;
+}
 
 void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringstream& ss,
                           std::unique_ptr<Transaction>& txn, const StartTabletJobRequest* request,
                           StartTabletJobResponse* response, std::string& instance_id,
-                          bool& need_commit, bool is_versioned_read, ResourceManager* resource_mgr,
-                          const std::string& use_version) {
+                          bool& need_commit, bool is_versioned_read,
+                          ResourceManager* resource_mgr) {
     auto& compaction = request->job().compaction(0);
     if (!compaction.has_id() || compaction.id().empty()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
@@ -313,9 +323,11 @@ void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringst
                 INSTANCE_LOG(INFO)
                         << "replace stale STOP_TOKEN, tablet_id=" << tablet_id
                         << " new_job_id=" << compaction.id() << " stale_job=" << proto_to_json(c);
-                remove_delete_bitmap_update_lock(txn, instance_id, table_id, tablet_id,
-                                                 SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID,
-                                                 c.delete_bitmap_lock_initiator(), use_version);
+                if (!release_aborted_job_lock(*txn, instance_id, table_id,
+                                              SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID,
+                                              c.delete_bitmap_lock_initiator(), code, msg)) {
+                    return;
+                }
             }
             // fail all existing compactions
             compactions.Clear();
@@ -627,10 +639,8 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
     };
 
     if (!request->job().compaction().empty()) {
-        std::string use_version =
-                delete_bitmap_lock_white_list_->get_delete_bitmap_lock_version(instance_id);
         start_compaction_job(code, msg, ss, txn, request, response, instance_id, need_commit,
-                             is_versioned_read, resource_mgr_.get(), use_version);
+                             is_versioned_read, resource_mgr_.get());
         return;
     }
 
@@ -638,197 +648,6 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
         start_schema_change_job(code, msg, ss, txn, request, response, instance_id, need_commit,
                                 is_versioned_read, resource_mgr_.get());
         return;
-    }
-}
-
-static bool check_and_remove_delete_bitmap_update_lock(
-        MetaServiceCode& code, std::string& msg, std::stringstream& ss,
-        std::unique_ptr<Transaction>& txn, std::string& instance_id, int64_t table_id,
-        int64_t tablet_id, int64_t lock_id, int64_t lock_initiator, std::string use_version) {
-    VLOG_DEBUG << "check_and_remove_delete_bitmap_update_lock table_id=" << table_id
-               << " tablet_id=" << tablet_id << " lock_id=" << lock_id
-               << " initiator=" << lock_initiator << " use_version=" << use_version;
-    std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
-    std::string lock_val;
-    TxnErrorCode err = txn->get(lock_key, &lock_val);
-    LOG(INFO) << "get delete bitmap update lock info, table_id=" << table_id
-              << " tablet_id=" << tablet_id << " lock_id=" << lock_id
-              << " initiator=" << lock_initiator << " key=" << hex(lock_key) << " err=" << err;
-    if (err != TxnErrorCode::TXN_OK) {
-        ss << "failed to get delete bitmap update lock key, instance_id=" << instance_id
-           << " table_id=" << table_id << " key=" << hex(lock_key) << " err=" << err;
-        msg = ss.str();
-        code = cast_as<ErrCategory::READ>(err);
-        return false;
-    }
-    DeleteBitmapUpdateLockPB lock_info;
-    if (!lock_info.ParseFromString(lock_val)) [[unlikely]] {
-        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-        msg = "failed to parse DeleteBitmapUpdateLockPB";
-        return false;
-    }
-    if (lock_info.lock_id() != lock_id) {
-        ss << "lock id not match, locked by lock_id=" << lock_info.lock_id();
-        msg = ss.str();
-        code = MetaServiceCode::LOCK_EXPIRED;
-        return false;
-    }
-    if (use_version == "v2" && is_job_delete_bitmap_lock_id(lock_id)) {
-        // when upgrade ms, prevent old ms get delete bitmap update lock
-        if (lock_info.initiators_size() > 0) {
-            ss << "compaction lock has " << lock_info.initiators_size() << " initiators";
-            msg = ss.str();
-            code = MetaServiceCode::LOCK_EXPIRED;
-            return false;
-        }
-        std::string tablet_job_key = mow_tablet_job_key({instance_id, table_id, lock_initiator});
-        std::string tablet_job_val;
-        err = txn->get(tablet_job_key, &tablet_job_val);
-        if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            ss << "lock initiator " << lock_initiator << " not exist";
-            msg = ss.str();
-            code = MetaServiceCode::LOCK_EXPIRED;
-            return false;
-        } else if (err != TxnErrorCode::TXN_OK) {
-            ss << "failed to get tablet job key, instance_id=" << instance_id
-               << " table_id=" << table_id << " tablet_id=" << tablet_id
-               << " initiator=" << lock_initiator << " key=" << hex(tablet_job_key)
-               << " err=" << err;
-            msg = ss.str();
-            code = cast_as<ErrCategory::READ>(err);
-            return false;
-        }
-        txn->remove(tablet_job_key);
-        INSTANCE_LOG(INFO) << "remove tablet job lock, table_id=" << table_id
-                           << " tablet_id=" << tablet_id << " lock_id=" << lock_id
-                           << " initiator=" << lock_initiator << " key=" << hex(tablet_job_key);
-        // may left a lock key for -1
-        return true;
-    } else {
-        // TODO does not check expired time
-        bool found = false;
-        auto initiators = lock_info.mutable_initiators();
-        for (auto iter = initiators->begin(); iter != initiators->end(); iter++) {
-            if (*iter == lock_initiator) {
-                initiators->erase(iter);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            ss << "lock initiator " << lock_initiator << " not exist";
-            msg = ss.str();
-            code = MetaServiceCode::LOCK_EXPIRED;
-            return false;
-        }
-        if (initiators->empty()) {
-            INSTANCE_LOG(INFO) << "remove delete bitmap lock, table_id=" << table_id
-                               << " tablet_id=" << tablet_id << " lock_id=" << lock_id
-                               << " key=" << hex(lock_key);
-            txn->remove(lock_key);
-            return true;
-        }
-        lock_info.SerializeToString(&lock_val);
-        if (lock_val.empty()) {
-            code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
-            msg = "pb serialization error";
-            return false;
-        }
-        INSTANCE_LOG(INFO) << "remove delete bitmap lock initiator, table_id=" << table_id
-                           << " tablet_id=" << tablet_id << ", key=" << hex(lock_key)
-                           << " lock_id=" << lock_id << " initiator=" << lock_initiator
-                           << " initiators_size=" << lock_info.initiators_size();
-        txn->put(lock_key, lock_val);
-    }
-    return true;
-}
-
-static void remove_delete_bitmap_update_lock_v1(std::unique_ptr<Transaction>& txn,
-                                                const std::string& instance_id, int64_t table_id,
-                                                int64_t tablet_id, int64_t lock_id,
-                                                int64_t lock_initiator) {
-    std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
-    std::string lock_val;
-    TxnErrorCode err = txn->get(lock_key, &lock_val);
-    LOG(INFO) << "get remove delete bitmap update lock info, table_id=" << table_id
-              << " key=" << hex(lock_key) << " err=" << err << " initiator=" << lock_initiator;
-    if (err != TxnErrorCode::TXN_OK) {
-        LOG(WARNING) << "failed to get delete bitmap update lock key, instance_id=" << instance_id
-                     << " table_id=" << table_id << " key=" << hex(lock_key) << " err=" << err;
-        return;
-    }
-    DeleteBitmapUpdateLockPB lock_info;
-    if (!lock_info.ParseFromString(lock_val)) [[unlikely]] {
-        LOG(WARNING) << "failed to parse DeleteBitmapUpdateLockPB, instance_id=" << instance_id
-                     << " table_id=" << table_id << " key=" << hex(lock_key);
-        return;
-    }
-    if (lock_info.lock_id() != lock_id) {
-        return;
-    }
-    bool found = false;
-    auto initiators = lock_info.mutable_initiators();
-    for (auto iter = initiators->begin(); iter != initiators->end(); iter++) {
-        if (*iter == lock_initiator) {
-            initiators->erase(iter);
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
-        INSTANCE_LOG(WARNING) << "failed to find lock_initiator, table_id=" << table_id
-                              << " tablet_id=" << tablet_id << " lock_id=" << lock_id
-                              << " initiator=" << lock_initiator << " key=" << hex(lock_key);
-        return;
-    }
-    if (initiators->empty()) {
-        INSTANCE_LOG(INFO) << "remove delete bitmap lock, table_id=" << table_id
-                           << " tablet_id=" << tablet_id << " lock_id=" << lock_id
-                           << " initiator=" << lock_initiator << " key=" << hex(lock_key);
-        txn->remove(lock_key);
-        return;
-    }
-    lock_info.SerializeToString(&lock_val);
-    if (lock_val.empty()) {
-        INSTANCE_LOG(WARNING) << "failed to seiralize lock_info, table_id=" << table_id
-                              << " key=" << hex(lock_key);
-        return;
-    }
-    INSTANCE_LOG(INFO) << "remove delete bitmap lock initiator, table_id=" << table_id
-                       << " tablet_id=" << tablet_id << " key=" << hex(lock_key)
-                       << " lock_id=" << lock_id << " initiator=" << lock_initiator
-                       << " initiators_size=" << lock_info.initiators_size();
-    txn->put(lock_key, lock_val);
-}
-
-static void remove_delete_bitmap_update_lock(std::unique_ptr<Transaction>& txn,
-                                             const std::string& instance_id, int64_t table_id,
-                                             int64_t tablet_id, int64_t lock_id,
-                                             int64_t lock_initiator, std::string use_version) {
-    VLOG_DEBUG << "remove_delete_bitmap_update_lock table_id=" << table_id
-               << " initiator=" << lock_initiator << " tablet_id=" << tablet_id
-               << " lock_id=" << lock_id << " use_version=" << use_version;
-    if (use_version == "v2" && is_job_delete_bitmap_lock_id(lock_id)) {
-        std::string tablet_job_key = mow_tablet_job_key({instance_id, table_id, lock_initiator});
-        std::string tablet_job_val;
-        TxnErrorCode err = txn->get(tablet_job_key, &tablet_job_val);
-        if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            remove_delete_bitmap_update_lock_v1(txn, instance_id, table_id, tablet_id, lock_id,
-                                                lock_initiator);
-        } else if (err != TxnErrorCode::TXN_OK) {
-            INSTANCE_LOG(WARNING) << "failed to get tablet job key, instance_id=" << instance_id
-                                  << " table_id=" << table_id << " initiator=" << lock_initiator
-                                  << " key=" << hex(tablet_job_key) << " err=" << err;
-            return;
-        } else {
-            txn->remove(tablet_job_key);
-            INSTANCE_LOG(INFO) << "remove tablet job key, table_id=" << table_id
-                               << ", key=" << hex(tablet_job_key)
-                               << " initiator=" << lock_initiator;
-        }
-    } else {
-        remove_delete_bitmap_update_lock_v1(txn, instance_id, table_id, tablet_id, lock_id,
-                                            lock_initiator);
     }
 }
 
@@ -1021,8 +840,8 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
                             const FinishTabletJobRequest* request,
                             FinishTabletJobResponse* response, TabletJobInfoPB& recorded_job,
                             std::string& instance_id, std::string& job_key, bool& need_commit,
-                            std::string& use_version, bool is_versioned_read,
-                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr,
+                            bool is_versioned_read, bool is_versioned_write, TxnKv* txn_kv,
+                            ResourceManager* resource_mgr,
                             int64_t& compaction_recycle_rowset_kv_put_count) {
     //==========================================================================
     //                                check
@@ -1053,6 +872,15 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
            << " given_job=" << proto_to_json(compaction);
         code = MetaServiceCode::INVALID_ARGUMENT;
         msg = ss.str();
+        return;
+    }
+
+    if (compaction.has_delete_bitmap_lock_initiator() &&
+        recorded_compaction->has_delete_bitmap_lock_initiator() &&
+        compaction.delete_bitmap_lock_initiator() !=
+                recorded_compaction->delete_bitmap_lock_initiator()) {
+        code = MetaServiceCode::LOCK_EXPIRED;
+        msg = "delete bitmap lock initiator does not match the recorded compaction job";
         return;
     }
 
@@ -1092,17 +920,20 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
     //                               Abort
     //==========================================================================
     if (request->action() == FinishTabletJobRequest::ABORT || abort_compaction) {
+        const auto& holder = recorded_compaction->has_delete_bitmap_lock_initiator()
+                                     ? *recorded_compaction
+                                     : compaction;
+        if (holder.has_delete_bitmap_lock_initiator() &&
+            !release_aborted_job_lock(*txn, instance_id, table_id, COMPACTION_DELETE_BITMAP_LOCK_ID,
+                                      holder.delete_bitmap_lock_initiator(), code, msg)) {
+            return;
+        }
         // TODO(gavin): mv tmp rowsets to recycle or remove them directly
         recorded_job.mutable_compaction()->erase(recorded_compaction);
         auto job_val = recorded_job.SerializeAsString();
         txn->put(job_key, job_val);
         INSTANCE_LOG(INFO) << "abort tablet compaction job, tablet_id=" << tablet_id
                            << " key=" << hex(job_key);
-        if (compaction.has_delete_bitmap_lock_initiator()) {
-            remove_delete_bitmap_update_lock(
-                    txn, instance_id, table_id, tablet_id, COMPACTION_DELETE_BITMAP_LOCK_ID,
-                    compaction.delete_bitmap_lock_initiator(), use_version);
-        }
         need_commit = true;
         return;
     }
@@ -1291,11 +1122,10 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
 
     // remove delete bitmap update lock for MoW table
     if (compaction.has_delete_bitmap_lock_initiator()) {
-        bool success = check_and_remove_delete_bitmap_update_lock(
-                code, msg, ss, txn, instance_id, table_id, tablet_id,
-                COMPACTION_DELETE_BITMAP_LOCK_ID, compaction.delete_bitmap_lock_initiator(),
-                use_version);
-        if (!success) {
+        code = release_delete_bitmap_lock(*txn, instance_id, table_id,
+                                          COMPACTION_DELETE_BITMAP_LOCK_ID,
+                                          compaction.delete_bitmap_lock_initiator(), msg);
+        if (code != MetaServiceCode::OK) {
             return;
         }
     }
@@ -1596,8 +1426,7 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
                                const FinishTabletJobRequest* request,
                                FinishTabletJobResponse* response, TabletJobInfoPB& recorded_job,
                                std::string& instance_id, std::string& job_key, bool& need_commit,
-                               std::string& use_version, bool is_versioned_read,
-                               bool is_versioned_write, TxnKv* txn_kv,
+                               bool is_versioned_read, bool is_versioned_write, TxnKv* txn_kv,
                                ResourceManager* resource_mgr) {
     //==========================================================================
     //                                check
@@ -1724,6 +1553,15 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
         return;
     }
 
+    if (schema_change.has_delete_bitmap_lock_initiator() &&
+        recorded_schema_change.has_delete_bitmap_lock_initiator() &&
+        schema_change.delete_bitmap_lock_initiator() !=
+                recorded_schema_change.delete_bitmap_lock_initiator()) {
+        code = MetaServiceCode::LOCK_EXPIRED;
+        msg = "delete bitmap lock initiator does not match the recorded schema change job";
+        return;
+    }
+
     if (request->action() != FinishTabletJobRequest::COMMIT &&
         request->action() != FinishTabletJobRequest::ABORT) {
         SS << "unsupported action, tablet_id=" << tablet_id << " action=" << request->action();
@@ -1762,6 +1600,18 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
                     recorded_schema_change.new_tablet_idx().index_id() &&
             schema_change.new_tablet_idx().tablet_id() ==
                     recorded_schema_change.new_tablet_idx().tablet_id()) {
+            // A BE can supply the initiator when registration preceded locking.
+            // Use it only for the same execution of the schema-change job.
+            const auto& holder = recorded_schema_change.has_delete_bitmap_lock_initiator()
+                                         ? recorded_schema_change
+                                         : schema_change;
+            if (holder.has_delete_bitmap_lock_initiator() &&
+                schema_change.initiator() == recorded_schema_change.initiator() &&
+                !release_aborted_job_lock(*txn, instance_id, new_table_id,
+                                          SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID,
+                                          holder.delete_bitmap_lock_initiator(), code, msg)) {
+                return;
+            }
             // remove schema change
             recorded_job.clear_schema_change();
             auto job_val = recorded_job.SerializeAsString();
@@ -1826,11 +1676,10 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
 
     // process mow table, check lock
     if (new_tablet_meta.enable_unique_key_merge_on_write()) {
-        bool success = check_and_remove_delete_bitmap_update_lock(
-                code, msg, ss, txn, instance_id, new_table_id, new_tablet_id,
-                SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID, schema_change.delete_bitmap_lock_initiator(),
-                use_version);
-        if (!success) {
+        code = release_delete_bitmap_lock(*txn, instance_id, new_table_id,
+                                          SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID,
+                                          schema_change.delete_bitmap_lock_initiator(), msg);
+        if (code != MetaServiceCode::OK) {
             return;
         }
 
@@ -2146,7 +1995,6 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
 
 void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobResponse* response,
                         std::string& instance_id, std::unique_ptr<Transaction>& txn, TxnKv* txn_kv,
-                        DeleteBitmapLockWhiteList* delete_bitmap_lock_white_list,
                         ResourceManager* resource_mgr, MetaServiceCode& code, std::string& msg,
                         std::stringstream& ss) {
     bool is_versioned_read = resource_mgr->is_version_read_enabled(instance_id);
@@ -2216,22 +2064,17 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
                    << " job=" << proto_to_json(recorded_job);
         FinishTabletJobRequest_Action action = request->action();
 
-        std::string use_version =
-                delete_bitmap_lock_white_list->get_delete_bitmap_lock_version(instance_id);
-        LOG(INFO) << "finish_tablet_job instance_id=" << instance_id
-                  << " use_version=" << use_version;
         int64_t compaction_recycle_rowset_kv_put_count = 0;
         if (!request->job().compaction().empty()) {
             // Process compaction commit
             process_compaction_job(code, msg, ss, txn, request, response, recorded_job, instance_id,
-                                   job_key, need_commit, use_version, is_versioned_read,
-                                   is_versioned_write, txn_kv, resource_mgr,
-                                   compaction_recycle_rowset_kv_put_count);
+                                   job_key, need_commit, is_versioned_read, is_versioned_write,
+                                   txn_kv, resource_mgr, compaction_recycle_rowset_kv_put_count);
         } else if (request->job().has_schema_change()) {
             // Process schema change commit
             process_schema_change_job(code, msg, ss, txn, request, response, recorded_job,
-                                      instance_id, job_key, need_commit, use_version,
-                                      is_versioned_read, is_versioned_write, txn_kv, resource_mgr);
+                                      instance_id, job_key, need_commit, is_versioned_read,
+                                      is_versioned_write, txn_kv, resource_mgr);
         }
 
         if (!need_commit) return;
@@ -2293,8 +2136,8 @@ void MetaServiceImpl::finish_tablet_job(::google::protobuf::RpcController* contr
         msg = "no valid job specified";
         return;
     }
-    _finish_tablet_job(request, response, instance_id, txn, txn_kv_.get(),
-                       delete_bitmap_lock_white_list_.get(), resource_mgr_.get(), code, msg, ss);
+    _finish_tablet_job(request, response, instance_id, txn, txn_kv_.get(), resource_mgr_.get(),
+                       code, msg, ss);
 }
 
 #undef SS

@@ -20,6 +20,7 @@
 #include <set>
 #include <string>
 
+#include "common/lexical_util.h"
 #include "meta-store/codec.h"
 
 namespace doris::cloud {
@@ -354,11 +355,24 @@ void meta_delete_bitmap_update_lock_key(const MetaDeleteBitmapUpdateLockInfo& in
     encode_int64(std::get<2>(in), out);                   // partition_id
 }
 
-void mow_tablet_job_key(const MowTabletJobInfo& in, std::string* out) {
+static void encode_mow_tablet_job_prefix(const MowTabletJobInfo& in, std::string* out) {
     encode_prefix(in, out);                           // 0x01 "meta" ${instance_id}
     encode_bytes(META_KEY_INFIX_MOW_TABLET_JOB, out); // "mow_tablet_job"
     encode_int64(std::get<1>(in), out);               // table_id
-    encode_int64(std::get<2>(in), out);               // initiator
+}
+
+void mow_tablet_job_key(const MowTabletJobInfo& in, std::string* out) {
+    encode_mow_tablet_job_prefix(in, out);
+    encode_int64(std::get<2>(in), out); // initiator
+}
+
+std::pair<std::string, std::string> mow_tablet_job_key_range(const std::string& instance_id,
+                                                             int64_t table_id) {
+    std::string begin;
+    encode_mow_tablet_job_prefix({instance_id, table_id, 0}, &begin);
+    // The full table prefix includes jobs whose initiator is INT64_MAX.
+    auto end = lexical_end(begin);
+    return {std::move(begin), std::move(end)};
 }
 
 void packed_file_key(const PackedFileKeyInfo& in, std::string* out) {

@@ -37,7 +37,6 @@
 #include <vector>
 
 #include "common/bvars.h"
-#include "meta-service/delete_bitmap_lock_white_list.h"
 #include "meta-service/txn_lazy_committer.h"
 #include "meta-store/versionstamp.h"
 #include "recycler/snapshot_chain_compactor.h"
@@ -727,7 +726,6 @@ private:
 
     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
-    std::shared_ptr<DeleteBitmapLockWhiteList> delete_bitmap_lock_white_list_;
     std::shared_ptr<ResourceManager> resource_mgr_;
 
     TabletRecyclerMetricsContext tablet_metrics_context_;
