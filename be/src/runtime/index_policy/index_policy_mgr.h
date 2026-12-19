@@ -53,7 +53,8 @@ public:
     // front of every analyzer.
     AnalyzerProviderPtr get_analyzer_provider_by_name(const std::string& name,
                                                       std::string* resolved_name = nullptr,
-                                                      std::string* legacy_name = nullptr);
+                                                      std::string* legacy_name = nullptr,
+                                                      int64_t* resolved_policy_id = nullptr);
     // The per-character part of a named analyzer or normalizer, which prefix and wildcard terms
     // go through instead of analysis: its char filters and the token filters that neither split
     // nor drop tokens. nullptr for an analyzer that has neither.
