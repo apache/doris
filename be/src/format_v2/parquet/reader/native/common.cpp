@@ -260,12 +260,32 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
                 // A definition-level run has constant nullness, so its filter bytes can produce
                 // the final read types without initializing and rescanning the data map.
                 const auto null_bit = static_cast<uint8_t>(is_null);
-                for (size_t i = 0; i < run_length; ++i) {
+                size_t i = 0;
+#ifdef __AVX2__
+                // A long definition run needs one population count per vector, not a
+                // widened 64-bit addition for every byte in the physical row mask.
+                const auto reject_bit = _mm256_set1_epi8(FILTERED_CONTENT);
+                const auto null_bits = _mm256_set1_epi8(null_bit);
+                for (; i + 32 <= run_length; i += 32) {
+                    const auto flags = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                            filter + filter_map_index + map_index + i));
+                    const auto rejected = _mm256_cmpeq_epi8(flags, _mm256_setzero_si256());
+                    const auto types =
+                            _mm256_or_si256(null_bits, _mm256_and_si256(rejected, reject_bit));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(run_data + i), types);
+                    num_read += 32 - std::popcount(
+                                             static_cast<uint32_t>(_mm256_movemask_epi8(rejected)));
+                }
+#endif
+                // A scalar run fits in uint16_t, including on builds without AVX2.
+                uint16_t tail_kept = 0;
+                for (; i < run_length; ++i) {
                     const bool keep = filter[filter_map_index + map_index + i] != 0;
                     run_data[i] = static_cast<DataReadType>(null_bit +
                                                             (keep ? CONTENT : FILTERED_CONTENT));
-                    num_read += keep;
+                    tail_kept += keep;
                 }
+                num_read += tail_kept;
             } else {
                 std::fill_n(run_data, run_length, is_null ? FILTERED_NULL : FILTERED_CONTENT);
             }
@@ -372,14 +392,16 @@ void ColumnSelectVector::consume_filtered_non_null_selection(ParquetSelection& s
     for (; _num_values - row >= 32; row += 32) {
         const auto data =
                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(_data_map.data() + row));
-        uint32_t keep = static_cast<uint32_t>(
+        const uint32_t keep = static_cast<uint32_t>(
                 _mm256_movemask_epi8(_mm256_cmpeq_epi8(data, _mm256_setzero_si256())));
-        while (keep != 0) {
-            const auto first = std::countr_zero(keep);
-            const auto count = std::countr_one(keep >> first);
-            append(row + first, count);
-            const auto end = first + count;
-            keep = end == 32 ? 0 : (keep >> end) << end;
+        // Pair run starts and ends without a dependent variable shift per range.
+        uint32_t starts = keep & ~(keep << 1);
+        uint32_t ends = keep & ~(keep >> 1);
+        while (starts != 0) {
+            const auto first = std::countr_zero(starts);
+            append(row + first, static_cast<size_t>(std::countr_zero(ends) - first + 1));
+            starts &= starts - 1;
+            ends &= ends - 1;
         }
     }
 #endif

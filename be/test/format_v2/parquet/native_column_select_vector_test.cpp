@@ -117,6 +117,39 @@ TEST(NativeColumnSelectVectorTest, MatchesPerRowReferenceAcrossFilterAndNullPatt
     }
 }
 
+TEST(NativeColumnSelectVectorTest, LongNullRunsWithOffsetMatchScalarReference) {
+    using namespace column_select_vector_test;
+    ColumnSelectVector selection;
+    for (uint16_t length : {31, 32, 33, 65, 65535}) {
+        SCOPED_TRACE(length);
+        const std::vector<uint16_t> runs {length, length, length, length};
+        const size_t count = 4 * length;
+        std::vector<uint8_t> bytes {0, 1};
+        std::vector<ReadType> expected;
+        NullMap nulls {1};
+        NullMap expected_nulls {1};
+        for (size_t i = 0; i < count; ++i) {
+            const bool is_null = (i / length) % 2 != 0;
+            const bool keep = i % 3 != 0;
+            bytes.push_back(keep ? (i % 2 ? 0xff : 1) : 0);
+            if (keep) {
+                expected_nulls.push_back(is_null);
+                expected.push_back(is_null ? ReadType::NULL_DATA : ReadType::CONTENT);
+            } else {
+                expected.push_back(is_null ? ReadType::FILTERED_NULL : ReadType::FILTERED_CONTENT);
+            }
+        }
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(bytes.data(), bytes.size(), false).ok());
+        ASSERT_TRUE(selection.init(runs, count, &nulls, &filter, filter_offset, nullptr).ok());
+        EXPECT_EQ(selection.num_values(), count);
+        EXPECT_EQ(selection.num_nulls(), count / 2);
+        EXPECT_EQ(selection.num_filtered(), (count + 2) / 3);
+        EXPECT_EQ(nulls, expected_nulls);
+        check_read_types(selection, expected);
+    }
+}
+
 TEST(NativeColumnSelectVectorTest, ReusesSelectionForAnEmptyFilteredSlice) {
     const uint8_t filter_bytes[] {1, 0, 1};
     FilterMap filter;
