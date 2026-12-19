@@ -4046,8 +4046,8 @@ public class Env {
     private static void addMTMVPropertyInfo(MTMV mtmv, StringBuilder sb) {
         Map<String, String> mvProperties = mtmv.getMvProperties();
         for (Entry<String, String> entry : mvProperties.entrySet()) {
-            sb.append(",\n\"").append(entry.getKey()).append("\" = \"");
-            sb.append(entry.getValue()).append("\"");
+            sb.append(",\n\"").append(entry.getKey()).append("\" = ");
+            sb.append(SqlLiteralUtils.quoteStringLiteral(entry.getValue()));
         }
     }
 

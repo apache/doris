@@ -20,6 +20,7 @@ package org.apache.doris.mtmv;
 import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
@@ -34,8 +35,14 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.ImmutableMap;
@@ -44,6 +51,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.Collections;
 import java.util.List;
@@ -236,6 +244,91 @@ class MTMVPropertyUtilTest {
                         String.valueOf(IvmUtil.MAX_IVM_MINMAX_TOP_K + 1)));
         Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
                 () -> MTMVPropertyUtil.analyzeProperty(topK, "abc"));
+    }
+
+    @Test
+    void testParseAndAnalyzeRefreshHintsValid() {
+        String key = PropertyAnalyzer.PROPERTIES_REFRESH_HINTS;
+        Assertions.assertTrue(NereidsParser.parseRefreshHints(null).isEmpty());
+        Assertions.assertTrue(NereidsParser.parseRefreshHints("").isEmpty());
+        MTMVPropertyUtil.analyzeProperty(key, "");
+
+        Map<String, String> single = NereidsParser.parseRefreshHints(
+                "SET_VAR(query_timeout=600, parallel_pipeline_task_num=2)");
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "600", "parallel_pipeline_task_num", "2"), single);
+        MTMVPropertyUtil.analyzeProperty(key, "SET_VAR(query_timeout=600, parallel_pipeline_task_num=2)");
+
+        // Multiple SET_VAR blocks (space- or comma-separated) with case-insensitive last-wins semantics.
+        Map<String, String> multi = NereidsParser.parseRefreshHints(
+                "SET_VAR(query_timeout=100) SET_VAR(QUERY_TIMEOUT=600, exec_mem_limit=2147483648)");
+        Assertions.assertEquals(ImmutableMap.of("QUERY_TIMEOUT", "600", "exec_mem_limit", "2147483648"), multi);
+        MTMVPropertyUtil.analyzeProperty(key,
+                "SET_VAR(query_timeout=100), SET_VAR(QUERY_TIMEOUT=600, exec_mem_limit=2147483648)");
+
+        // Decoding stored refresh_hints is independent of ambient NO_BACKSLASH_ESCAPES SQL mode.
+        String escapedHint = "SET_VAR(query_timeout=\"6\\1\")";
+        Map<String, String> defaultModeParsed = SqlModeHelper.withSqlMode(
+                SqlModeHelper.MODE_DEFAULT, () -> NereidsParser.parseRefreshHints(escapedHint));
+        Map<String, String> noBackslashModeParsed = SqlModeHelper.withSqlMode(
+                SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> NereidsParser.parseRefreshHints(escapedHint));
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "61"), defaultModeParsed);
+        Assertions.assertEquals(defaultModeParsed, noBackslashModeParsed);
+    }
+
+    @Test
+    void testParseAndAnalyzeRefreshHintsInvalid() {
+        String key = PropertyAnalyzer.PROPERTIES_REFRESH_HINTS;
+        List<String> invalidHints = Lists.newArrayList(
+                "   ",
+                "/*+ SET_VAR(query_timeout=600) */",
+                "/*+ SET_VAR(exec_mem_limit=100) */ SET_VAR(query_timeout=600)",
+                "SET_VAR(query_timeout=600) */",
+                "SET_VAR(query_timeout=600) */ extra",
+                "SET_VAR(query_timeout=600) */ /* unclosed",
+                "SET_VAR(query_timeout=600) @@@",
+                "LEADING(t1 t2)",
+                "USE_MV(mv1)",
+                "SET_VAR()",
+                "SET_VAR(123)",
+                "SET_VAR(query_timeout=null)",
+                "SET_VAR(non_existent_var=1)",
+                "SET_VAR(query_timeout='not_a_number')",
+                "SET_VAR(time_zone='UTC')",
+                "SET_VAR(cloud_enable_multi_cluster_sync_load=true)"
+        );
+        for (String invalid : invalidHints) {
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> MTMVPropertyUtil.analyzeProperty(key, invalid),
+                    "Expected refresh_hints to reject: " + invalid);
+        }
+    }
+
+    @Test
+    void testAnalyzeRefreshHintsEnforcesCallerRbac() {
+        AccessControllerManager originalAccessManager = Env.getCurrentEnv().getAccessManager();
+        ConnectContext callerCtx = new ConnectContext();
+        callerCtx.setEnv(Env.getCurrentEnv());
+        callerCtx.setThreadLocalInfo();
+        try {
+            AccessControllerManager mockAccess = Mockito.mock(AccessControllerManager.class);
+            Mockito.when(mockAccess.checkWorkloadGroupPriv(callerCtx, "restricted_wg", PrivPredicate.USAGE))
+                    .thenReturn(false);
+            Mockito.when(mockAccess.checkWorkloadGroupPriv(callerCtx, "allowed_wg", PrivPredicate.USAGE))
+                    .thenReturn(true);
+            Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", mockAccess);
+
+            org.apache.doris.nereids.exceptions.AnalysisException ex = Assertions.assertThrows(
+                    org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> MTMVPropertyUtil.analyzeProperty(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS,
+                            "SET_VAR(workload_group='restricted_wg')"));
+            Assertions.assertTrue(ex.getMessage().contains("Access denied"), ex.getMessage());
+
+            MTMVPropertyUtil.analyzeProperty(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS,
+                    "SET_VAR(workload_group='allowed_wg')");
+        } finally {
+            Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", originalAccessManager);
+            ConnectContext.remove();
+        }
     }
 
     private static final class PartitionSpec {
