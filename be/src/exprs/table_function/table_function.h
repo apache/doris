@@ -28,6 +28,8 @@
 
 namespace doris {
 
+class ColumnArray;
+
 constexpr auto COMBINATOR_SUFFIX_OUTER = "_outer";
 
 class TableFunction {
@@ -36,7 +38,9 @@ public:
 
     struct BlockFastPathContext {
         const UInt8* array_nullmap_data = nullptr;
-        const IColumn::Offsets64* offsets_ptr = nullptr;
+        // Borrowed until process_close(). get_data_ptr() preserves the element null map,
+        // while nested_col below contains only the values used for range copies.
+        const ColumnArray* array_col = nullptr;
         ColumnPtr nested_col = nullptr;
         const UInt8* nested_nullmap_data = nullptr;
         bool generate_row_index = false;

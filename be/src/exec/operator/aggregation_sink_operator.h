@@ -157,6 +157,7 @@ public:
 
     Status prepare(RuntimeState* state) override;
 
+    LargeBlockInput large_block_input() const override;
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
 
     DataDistribution required_data_distribution(RuntimeState* state) const override {

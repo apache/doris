@@ -96,6 +96,9 @@ Status Pipeline::add_operator(OperatorPtr& op, const int parallelism) {
 Status Pipeline::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(_operators.back()->prepare(state));
     RETURN_IF_ERROR(_sink->prepare(state));
+    // Local exchanges have already been inserted. Never propagate this permission
+    // through another operator, even if a COUNT consumes its output later.
+    _operators.back()->configure_large_block_output(_sink->large_block_input());
     _name.append(std::to_string(id()));
     _name.push_back('-');
     for (auto& op : _operators) {

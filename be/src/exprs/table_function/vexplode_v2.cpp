@@ -120,7 +120,7 @@ Status VExplodeV2TableFunction::prepare_block_fast_path(Block* /*block*/, Runtim
         return Status::InternalError("vexplode block fast path not initialized");
     }
     ctx->array_nullmap_data = detail.array_nullmap_data;
-    ctx->offsets_ptr = detail.offsets_ptr;
+    ctx->array_col = detail.array_col;
     ctx->nested_col = detail.nested_col;
     ctx->nested_nullmap_data = detail.nested_nullmap_data;
     ctx->generate_row_index = _generate_row_index;

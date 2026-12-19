@@ -27,10 +27,13 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_numbers.h"
+#include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_nullable.h"
 #include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/operator/operator.h"
 #include "exprs/table_function/table_function_factory.h"
@@ -52,6 +55,10 @@ Status TableFunctionLocalState::init(RuntimeState* state, LocalStateInfo& info) 
     _init_function_timer = ADD_TIMER(custom_profile(), "InitTableFunctionTime");
     _process_rows_timer = ADD_TIMER(custom_profile(), "ProcessRowsTime");
     _filter_timer = ADD_TIMER(custom_profile(), "FilterTime");
+    _zero_copy_blocks = ADD_COUNTER(custom_profile(), "ZeroCopyBlocks", TUnit::UNIT);
+    _zero_copy_rows = ADD_COUNTER(custom_profile(), "ZeroCopyRows", TUnit::UNIT);
+    _large_zero_copy_blocks = ADD_COUNTER(custom_profile(), "LargeZeroCopyBlocks", TUnit::UNIT);
+    _large_zero_copy_rows = ADD_COUNTER(custom_profile(), "LargeZeroCopyRows", TUnit::UNIT);
     return Status::OK();
 }
 
@@ -182,81 +189,128 @@ bool TableFunctionLocalState::_can_use_block_fast_path() const {
 }
 
 void TableFunctionLocalState::_reset_block_fast_path_state() {
-    _block_fast_path_prepared = false;
-    _block_fast_path_enabled = false;
+    _expansion = Expansion::UNPREPARED;
     _block_fast_path_ctx = {};
     _block_fast_path_row = 0;
     _block_fast_path_in_row_offset = 0;
 }
 
 Status TableFunctionLocalState::_prepare_block_fast_path(RuntimeState* state) {
-    if (_block_fast_path_prepared) {
+    if (_expansion != Expansion::UNPREPARED) {
         return Status::OK();
     }
 
     RETURN_IF_ERROR(
             _fns[0]->prepare_block_fast_path(_child_block.get(), state, &_block_fast_path_ctx));
-    if (_block_fast_path_ctx.offsets_ptr == nullptr ||
+    if (_block_fast_path_ctx.array_col == nullptr ||
         _block_fast_path_ctx.nested_col.get() == nullptr) {
         return Status::InternalError("block fast path context is invalid");
     }
 
-    const auto child_rows = cast_set<int64_t>(_block_fast_path_ctx.offsets_ptr->size());
+    const auto child_rows = cast_set<int64_t>(_block_fast_path_ctx.array_col->size());
     if (child_rows != cast_set<int64_t>(_child_block->rows())) {
         return Status::InternalError("block fast path offsets size mismatch");
     }
 
     _block_fast_path_row = _cur_child_offset;
     _block_fast_path_in_row_offset = 0;
-    _block_fast_path_enabled = _has_contiguous_block_fast_path_suffix();
-    _block_fast_path_prepared = true;
+    // Choose once per input block. A later pull may start in the middle of an array,
+    // so it must keep copying ranges even when the remaining rows fit in one batch.
+    const auto visible_rows = _contiguous_element_count();
+    if (!visible_rows) {
+        _expansion = Expansion::ROW_WISE;
+    } else if (_can_share_elements(state, *visible_rows)) {
+        _expansion = Expansion::SHARE_ELEMENTS;
+    } else {
+        _expansion = Expansion::COPY_RANGES;
+    }
     return Status::OK();
 }
 
-bool TableFunctionLocalState::_has_contiguous_block_fast_path_suffix() const {
-    const auto& offsets = *_block_fast_path_ctx.offsets_ptr;
-    const auto child_rows = cast_set<int64_t>(offsets.size());
-    int64_t child_row = _block_fast_path_row;
-    uint64_t in_row_offset = _block_fast_path_in_row_offset;
-    uint64_t expected_next_nested_idx = 0;
-    bool found_nested_range = false;
-
-    while (child_row < child_rows) {
-        if (_block_fast_path_ctx.array_nullmap_data &&
-            _block_fast_path_ctx.array_nullmap_data[child_row]) {
-            child_row++;
-            in_row_offset = 0;
-            continue;
-        }
-
-        const uint64_t prev_off = child_row == 0 ? 0 : offsets[child_row - 1];
-        const uint64_t cur_off = offsets[child_row];
-        const uint64_t nested_len = cur_off - prev_off;
-        if (in_row_offset >= nested_len) {
-            child_row++;
-            in_row_offset = 0;
-            continue;
-        }
-
-        const uint64_t nested_start = prev_off + in_row_offset;
-        if (!found_nested_range) {
-            found_nested_range = true;
-        } else if (nested_start != expected_next_nested_idx) {
-            return false;
-        }
-        expected_next_nested_idx = cur_off;
-        child_row++;
-        in_row_offset = 0;
+std::optional<size_t> TableFunctionLocalState::_contiguous_element_count() const {
+    const auto& offsets = _block_fast_path_ctx.array_col->get_offsets();
+    const auto* nulls = _block_fast_path_ctx.array_nullmap_data;
+    if (!nulls || !simd::contain_one(nulls, offsets.size())) {
+        return offsets.back() - offsets[_block_fast_path_row - 1];
     }
 
-    return true;
+    // A NULL parent can hide physical elements. With offsets [1, 3, 4] and the
+    // first row NULL, [1, 4) is contiguous but sharing [0, 4) would leak a value.
+    // A hidden middle range instead requires the row-wise path.
+    size_t count = 0;
+    size_t end = 0;
+    for (size_t row = _block_fast_path_row; row < offsets.size(); ++row) {
+        const auto begin = offsets[row - 1];
+        if (nulls[row] || offsets[row] == begin) {
+            continue;
+        }
+        if (count != 0 && begin != end) {
+            return std::nullopt;
+        }
+        end = offsets[row];
+        count += end - begin;
+    }
+    return count;
+}
+
+bool TableFunctionLocalState::_can_share_elements(RuntimeState* state, size_t visible_rows) const {
+    const auto& p = _parent->cast<TableFunctionOperatorX>();
+    // An old FE omits child_slot_ids. Even COUNT(*) then needs placeholder columns.
+    // Only an explicit empty list means the generator owns the entire output block.
+    if (!p._child_slot_ids || !p._child_slot_ids->empty() || _fns[0]->is_outer() ||
+        _block_fast_path_ctx.generate_row_index || !_expand_conjuncts_ctxs.empty() ||
+        !_conjuncts.empty()) {
+        return false;
+    }
+
+    const auto& elements = _block_fast_path_ctx.array_col->get_data_ptr();
+    if (visible_rows == 0 || visible_rows != elements->size()) {
+        return false;
+    }
+    // ARRAY_DISTINCT reserves for every input element before deduplication.
+    // For example, 1,024 arrays of 1,024 repeated nullable INTs produce only
+    // 5 KiB of values and null flags, but their padded buffers occupy 10 MiB.
+    // Even a single batch can leave that allocation in the task's reusable
+    // output while the next array is built. Copy just the live ranges instead.
+    //
+    // Allow small buffers (including several 4 KiB initial allocations) and
+    // ordinary power-of-two growth. Fall back only when at least three quarters
+    // of a larger allocation is unused. Apply this to both batch sizes.
+    constexpr size_t small_buffer_bytes = 16 * 1024;
+    constexpr size_t max_capacity_ratio = 4;
+    const auto allocated_bytes = elements->allocated_bytes();
+    const auto used_bytes = elements->byte_size();
+    if (allocated_bytes > small_buffer_bytes &&
+        used_bytes <= allocated_bytes / max_capacity_ratio) {
+        return false;
+    }
+
+    if (visible_rows > cast_set<size_t>(state->batch_size())) {
+        // 1,356 arrays of 1,234 nullable INTs occupy about 8 MiB, but would require
+        // 206 pulls at batch_size=8160. Share the whole column only across a negotiated
+        // edge. Bound both work per pull and retained data for variable-width elements.
+        constexpr size_t max_rows = 2 * 1024 * 1024;
+        constexpr size_t max_bytes = 16 * 1024 * 1024;
+        if (p._large_block_output == LargeBlockInput::DISABLED || visible_rows > max_rows ||
+            used_bytes > max_bytes) {
+            return false;
+        }
+    }
+
+    // Exclude conversions (e.g. VARIANT to ARRAY) and changes in element nullability.
+    const auto& input_type = _vfn_ctxs[0]->root()->children()[0]->data_type();
+    const auto& output_type = p._output_slots[0]->type();
+    return input_type->get_primitive_type() == TYPE_ARRAY &&
+           assert_cast<const DataTypeArray*>(remove_nullable(input_type).get())
+                   ->get_nested_type()
+                   ->equals(*output_type) &&
+           elements->is_nullable() == output_type->is_nullable();
 }
 
 Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
         RuntimeState* state, std::vector<MutableColumnPtr>& columns) {
     auto& p = _parent->cast<TableFunctionOperatorX>();
-    DCHECK(_block_fast_path_prepared);
-    DCHECK(_block_fast_path_enabled);
+    DCHECK(_expansion == Expansion::COPY_RANGES);
 
     const auto remaining_capacity =
             state->batch_size() - cast_set<int>(columns[p._first_fn_column]->size());
@@ -264,7 +318,7 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
         return Status::OK();
     }
 
-    const auto& offsets = *_block_fast_path_ctx.offsets_ptr;
+    const auto& offsets = _block_fast_path_ctx.array_col->get_offsets();
     const auto child_rows = cast_set<int64_t>(offsets.size());
 
     int64_t child_row = _block_fast_path_row;
@@ -467,18 +521,11 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
 
     _block_fast_path_row = child_row;
     _block_fast_path_in_row_offset = in_row_offset;
-    _cur_child_offset = child_row >= child_rows ? -1 : child_row;
-
     if (child_row >= child_rows) {
-        for (TableFunction* fn : _fns) {
-            fn->process_close();
-        }
-        _child_block->clear_column_data(_parent->cast<TableFunctionOperatorX>()
-                                                ._child->operator_row_desc_after_projection()
-                                                .num_slots());
-        _reset_block_fast_path_state();
+        _finish_child_block();
+    } else {
+        _cur_child_offset = child_row;
     }
-
     return Status::OK();
 }
 
@@ -490,6 +537,32 @@ Status TableFunctionLocalState::get_expanded_block(RuntimeState* state, Block* o
     }
 
     auto& p = _parent->cast<TableFunctionOperatorX>();
+    if (_can_use_block_fast_path()) {
+        RETURN_IF_CANCELLED(state);
+        RETURN_IF_ERROR(_prepare_block_fast_path(state));
+        if (_expansion == Expansion::SHARE_ELEMENTS) {
+            // For [[10, NULL], [], [20]] the original nullable element column already
+            // is the result [10, NULL, 20]. Publish it before clearing the child so
+            // Block::clear_column_data sees the shared subcolumn and detaches it.
+            const auto& elements = _block_fast_path_ctx.array_col->get_data_ptr();
+            if (output_block->mem_reuse()) {
+                output_block->replace_by_position(0, elements);
+            } else {
+                const auto* slot = p._output_slots[0];
+                output_block->insert({elements, slot->type(), slot->col_name()});
+            }
+            COUNTER_UPDATE(_zero_copy_blocks, 1);
+            COUNTER_UPDATE(_zero_copy_rows, elements->size());
+            if (elements->size() > cast_set<size_t>(state->batch_size())) {
+                COUNTER_UPDATE(_large_zero_copy_blocks, 1);
+                COUNTER_UPDATE(_large_zero_copy_rows, elements->size());
+            }
+            _finish_child_block();
+            *eos = _child_eos;
+            return Status::OK();
+        }
+    }
+
     auto scoped_mutable_block =
             VectorizedUtils::build_scoped_mutable_mem_reuse_block(output_block, p._output_slots);
     auto& m_block = scoped_mutable_block.mutable_block();
@@ -501,21 +574,9 @@ Status TableFunctionLocalState::get_expanded_block(RuntimeState* state, Block* o
         }
     }
 
-    bool use_slow_path = true;
-    if (_can_use_block_fast_path()) {
-        RETURN_IF_CANCELLED(state);
-        RETURN_IF_ERROR(_prepare_block_fast_path(state));
-        if (_block_fast_path_enabled) {
-            // Only use fast path when the remaining nested suffix stays contiguous for the rest of
-            // the child block. This keeps fast-path progress entirely inside local state and avoids
-            // re-synchronizing the table function cursor when a later batch would otherwise fall
-            // back to the row-wise path.
-            RETURN_IF_ERROR(_get_expanded_block_block_fast_path(state, columns));
-            use_slow_path = false;
-        }
-    }
-
-    if (use_slow_path) {
+    if (_expansion == Expansion::COPY_RANGES) {
+        RETURN_IF_ERROR(_get_expanded_block_block_fast_path(state, columns));
+    } else {
         bool skip_child_row = false;
         while (columns[p._first_fn_column]->size() < state->batch_size()) {
             RETURN_IF_CANCELLED(state);
@@ -790,24 +851,30 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
     return Status::OK();
 }
 
+void TableFunctionLocalState::_finish_child_block() {
+    for (TableFunction* fn : _fns) {
+        fn->process_close();
+    }
+    _cur_child_offset = -1;
+    // The outer join still needs the input to emit unmatched rows after filtering.
+    if (!_need_to_handle_outer_conjuncts) {
+        // Keep the fast path's nested_col reference through clear_column_data().
+        // For example, SUM(x) over EXPLODE of a projected ARRAY copies ranges
+        // into the output. Without this reference the child can clear its ARRAY
+        // in place and retain its capacity while building the next one. Keeping
+        // the elements shared makes the child replace the ARRAY with an empty clone.
+        _child_block->clear_column_data(_parent->cast<TableFunctionOperatorX>()
+                                                ._child->operator_row_desc_after_projection()
+                                                .num_slots());
+    }
+    _reset_block_fast_path_state();
+}
+
 void TableFunctionLocalState::process_next_child_row() {
     _cur_child_offset++;
 
     if (_cur_child_offset >= _child_block->rows()) {
-        // release block use count.
-        for (TableFunction* fn : _fns) {
-            fn->process_close();
-        }
-
-        // if there are any _expand_conjuncts_ctxs and it's outer, don't clear child block here,
-        // because we still need _child_block to output NULL rows for outer table function
-        if (!_need_to_handle_outer_conjuncts) {
-            _child_block->clear_column_data(_parent->cast<TableFunctionOperatorX>()
-                                                    ._child->operator_row_desc_after_projection()
-                                                    .num_slots());
-        }
-        _cur_child_offset = -1;
-        _reset_block_fast_path_state();
+        _finish_child_block();
         return;
     }
 
