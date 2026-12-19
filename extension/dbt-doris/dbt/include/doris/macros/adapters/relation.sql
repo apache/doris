@@ -223,3 +223,18 @@
 {% macro catalog_source(catalog,database,table) -%}
   `{{catalog}}`.`{{database}}`.`{{table}}`
 {%- endmacro %}
+
+{#--
+  A temporary relation (an incremental or partition model's __dbt_tmp table) is dropped at the end of
+  the run. If auto analyze queues it first, the collector later finds it gone and logs an error with a
+  stack trace, so turn auto analyze off for it. Doris accepts auto_analyze_policy only in ALTER TABLE
+  (2.1.9, 3.0.3 and later); older versions reject it, so set the doris_disable_auto_analyze_on_temp_tables
+  var to false there.
+--#}
+{% macro doris__disable_auto_analyze(relation) -%}
+  {% if var('doris_disable_auto_analyze_on_temp_tables', true) %}
+    {% call statement('disable_auto_analyze') %}
+      alter table {{ relation }} set ("auto_analyze_policy" = "disable")
+    {% endcall %}
+  {% endif %}
+{%- endmacro %}
