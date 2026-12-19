@@ -258,6 +258,28 @@ using PrimaryKeyBoundsVariant =
         std::variant<std::monostate, PrimaryKeyBounds<UInt8>, PrimaryKeyBounds<UInt16>,
                      PrimaryKeyBounds<UInt32>, PrimaryKeyBounds<UInt64>, PrimaryKeyBounds<UInt128>>;
 
+inline void reset_primary_key_bounds_cursor(PrimaryKeyBoundsVariant& bounds) {
+    std::visit(
+            [](auto& b) {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(b)>, std::monostate>) {
+                    b.scanned_rows = 0;
+                }
+            },
+            bounds);
+}
+
+inline void shift_primary_key_bounds_for_mock_row(PrimaryKeyBoundsVariant& bounds,
+                                                  size_t expected_rows) {
+    std::visit(
+            [expected_rows](auto& b) {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(b)>, std::monostate>) {
+                    DORIS_CHECK(b.scanned_rows == expected_rows);
+                    ++b.scanned_rows;
+                }
+            },
+            bounds);
+}
+
 // Scan unsigned primary join keys in [start, num_rows) and widen `bounds`.
 // Reused across ASOF EOS reservation (which scans the accumulated prefix, e.g.
 // rows [1, N)) and direct-mapping selection (which extends only the appended

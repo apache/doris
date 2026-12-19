@@ -624,6 +624,175 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAccountsForSparseDirectMappingHead
               estimate_asof_index_bytes<uint64_t>(3, 3, false, rows + 1));
 }
 
+TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexInspectsPendingEosBlock) {
+    auto* state = _helper.runtime_state.get();
+    auto key_type = std::make_shared<DataTypeInt32>();
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN, {TPrimitiveType::INT},
+                                              {false}, {false});
+    auto [probe, sink] = _helper.create_operators(node);
+    sink->_build_expr_ctxs.push_back(
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, key_type, "k")));
+    sink->_serialize_null_into_key = {false};
+    sink->_is_null_safe_eq_join = {false};
+    sink->_asof_build_side_expr = std::make_shared<VExprContext>(
+            VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
+
+    constexpr size_t prefix_rows = (1U << 18) + 1; // mock row 0 + 262,144 zeros
+    auto shared = HashJoinSharedState::create_shared();
+    shared->hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
+    shared->build_exprs_size = 1;
+    HashJoinBuildSinkLocalState local(sink.get(), state);
+    local._shared_state = shared.get();
+    local._build_expr_ctxs = sink->_build_expr_ctxs;
+    local._build_col_ids = {0};
+    local._build_side_mutable_block = MutableBlock(
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(prefix_rows, 0)));
+
+    // Outlier key (1 << 23) in the final EOS block disables dense direct mapping, so reservation
+    // must budget hashed entry growth (with <= 2 groups) without mutating cached prefix bounds.
+    Block outlier_eos = ColumnHelper::create_block<DataTypeInt32>({1 << 23});
+    const size_t outlier_total_rows = prefix_rows + 1;
+    const size_t outlier_heads =
+            hash_join_table_calc_bucket_size(outlier_total_rows + 1) * sizeof(uint32_t);
+    const size_t outlier_index = sink->get_asof_reserve_mem_size(
+            local._build_side_mutable_block, outlier_total_rows, local._build_col_ids,
+            &local._build_key_bounds, &outlier_eos);
+    EXPECT_EQ(outlier_index, estimate_asof_index_bytes<uint64_t>(outlier_total_rows, 2, false,
+                                                                 outlier_total_rows));
+    EXPECT_GT(outlier_index,
+              estimate_asof_index_bytes<uint64_t>(outlier_total_rows, 1, true, outlier_total_rows));
+    EXPECT_GE(local.get_reserve_mem_size(state, true, &outlier_eos), outlier_heads + outlier_index);
+    ASSERT_TRUE(std::holds_alternative<PrimaryKeyBounds<UInt32>>(local._build_key_bounds));
+    const auto& cached = std::get<PrimaryKeyBounds<UInt32>>(local._build_key_bounds);
+    EXPECT_EQ(cached.scanned_rows, prefix_rows);
+    EXPECT_EQ(cached.min_key, 0U);
+    EXPECT_EQ(cached.max_key, 0U);
+
+    // Compact final EOS block keeps dense estimation using the combined key range.
+    Block compact_eos = ColumnHelper::create_block<DataTypeInt32>({0, 5});
+    const size_t compact_total_rows = prefix_rows + 2;
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(local._build_side_mutable_block, compact_total_rows,
+                                              local._build_col_ids, &local._build_key_bounds,
+                                              &compact_eos),
+              estimate_asof_index_bytes<uint64_t>(compact_total_rows, 3, true, compact_total_rows));
+
+    // Empty final EOS block keeps dense estimation with zero pending rows.
+    Block empty_eos;
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(local._build_side_mutable_block, prefix_rows,
+                                              local._build_col_ids, &local._build_key_bounds,
+                                              &empty_eos),
+              estimate_asof_index_bytes<uint64_t>(prefix_rows, 1, true, prefix_rows));
+
+    // Empty accumulated build block (first and only batch arrives at EOS): empty EOS must not
+    // underflow hash_join_table_calc_bucket_size(0), and non-empty EOS inspects the pending keys.
+    {
+        HashJoinBuildSinkLocalState empty_local(sink.get(), state);
+        empty_local._shared_state = shared.get();
+        empty_local._build_expr_ctxs = sink->_build_expr_ctxs;
+        const size_t empty_reserved = empty_local.get_reserve_mem_size(state, true, &empty_eos);
+        EXPECT_LT(empty_reserved, 1024U);
+        const size_t single_batch_rows = 1 + compact_eos.rows();
+        const size_t single_batch_heads =
+                hash_join_table_calc_bucket_size(single_batch_rows + 1) * sizeof(uint32_t);
+        EXPECT_EQ(empty_local.get_reserve_mem_size(state, true, &compact_eos),
+                  single_batch_heads + estimate_asof_index_bytes<uint64_t>(
+                                               single_batch_rows, 2, false, single_batch_rows));
+    }
+
+    // Exact hashed bucket-size cliff: rows = 7 * 2^17 has calc_bucket_size(rows) == 2^20,
+    // while JoinHashTable::prepare_build() allocates calc_bucket_size(rows + 1) == 2^21.
+    {
+        constexpr size_t cliff_rows = 7U * (1U << 17);
+        HashJoinBuildSinkLocalState cliff_local(sink.get(), state);
+        cliff_local._shared_state = shared.get();
+        cliff_local._build_expr_ctxs = sink->_build_expr_ctxs;
+        cliff_local._build_col_ids = {0};
+        std::vector<int32_t> cliff_keys(cliff_rows, 0);
+        cliff_keys.back() = 1 << 23;
+        cliff_local._build_side_mutable_block =
+                MutableBlock(ColumnHelper::create_block<DataTypeInt32>(cliff_keys));
+        EXPECT_EQ(hash_join_table_calc_bucket_size(cliff_rows), 1U << 20);
+        EXPECT_EQ(hash_join_table_calc_bucket_size(cliff_rows + 1), 1U << 21);
+        const size_t cliff_index =
+                estimate_asof_index_bytes<uint64_t>(cliff_rows, cliff_rows, false, cliff_rows);
+        EXPECT_GE(cliff_local.get_reserve_mem_size(state, true, &empty_eos),
+                  (1U << 21) * sizeof(uint32_t) + cliff_index);
+    }
+
+    // Computed (non-VSlotRef) key with a non-empty EOS block falls back to non-dense without
+    // evaluating the key expression during estimation.
+    auto computed_expr = std::make_shared<testing::StrictMock<MockAsofBuildExpr>>(key_type);
+    sink->_build_expr_ctxs[0] = std::make_shared<VExprContext>(computed_expr);
+    EXPECT_EQ(
+            sink->get_asof_reserve_mem_size(local._build_side_mutable_block, compact_total_rows,
+                                            local._build_col_ids, &local._build_key_bounds,
+                                            &compact_eos),
+            estimate_asof_index_bytes<uint64_t>(compact_total_rows, 3, false, compact_total_rows));
+}
+
+TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexExcludesNullTimestampsOnRecovery) {
+    auto key_type = std::make_shared<DataTypeInt32>();
+    auto time_type = make_nullable(std::make_shared<DataTypeDateTimeV2>());
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN, {TPrimitiveType::INT},
+                                              {false}, {false});
+    auto [probe, sink] = _helper.create_operators(node);
+    sink->_build_expr_ctxs.push_back(
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, key_type, "k")));
+    sink->_serialize_null_into_key = {false};
+    sink->_is_null_safe_eq_join = {false};
+    sink->_asof_build_side_expr =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(1, 1, -1, time_type, "t"));
+
+    constexpr size_t rows = 1U << 18;
+    using TimeField = DataTypeDateTimeV2::FieldType;
+    auto key_col = ColumnHelper::create_column<DataTypeInt32>(std::vector<int32_t>(rows, 42));
+    auto all_null_time = ColumnHelper::create_nullable_column<DataTypeDateTimeV2>(
+            std::vector<TimeField>(rows, TimeField {}), std::vector<uint8_t>(rows, 1));
+    MutableBlock all_null_recovered(
+            Block {{key_col, key_type, "k"}, {all_null_time, time_type, "t"}});
+
+    // Recovered partition with all-NULL timestamps needs only bucket_nums scratch.
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(all_null_recovered, rows), rows * sizeof(uint32_t));
+
+    // Normal EOS build does not scan the timestamp column's null map.
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(all_null_recovered, rows, std::array {0}),
+              estimate_asof_index_bytes<uint64_t>(rows, 1, true, rows));
+
+    // Partial NULL timestamps size entry/search arrays for valid time rows and bucket scratch
+    // for all rows.
+    std::vector<uint8_t> half_nulls(rows, 0);
+    std::fill(half_nulls.begin(), half_nulls.begin() + rows / 2, 1);
+    auto half_null_time = ColumnHelper::create_nullable_column<DataTypeDateTimeV2>(
+            std::vector<TimeField>(rows, TimeField {}), half_nulls);
+    MutableBlock half_null_recovered(
+            Block {{key_col, key_type, "k"}, {half_null_time, time_type, "t"}});
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(half_null_recovered, rows),
+              estimate_asof_index_bytes<uint64_t>(rows / 2, 1, true, rows));
+
+    // ColumnConst all-NULL timestamp slot in a recovered partition resolves in O(1).
+    auto const_null_time = ColumnConst::create(
+            ColumnHelper::create_nullable_column<DataTypeDateTimeV2>({TimeField {}}, {1}), rows);
+    MutableBlock const_null_recovered(
+            Block {{key_col, key_type, "k"}, {std::move(const_null_time), time_type, "t"}});
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(const_null_recovered, rows), rows * sizeof(uint32_t));
+
+    // Sparse direct-mapping head excess is still budgeted even when all timestamps are NULL.
+    constexpr size_t sparse_rows = 40000;
+    std::vector<int32_t> sparse_keys(sparse_rows, 100000000);
+    sparse_keys.back() = 108000000;
+    auto sparse_key_col = ColumnHelper::create_column<DataTypeInt32>(sparse_keys);
+    auto sparse_null_time = ColumnHelper::create_nullable_column<DataTypeDateTimeV2>(
+            std::vector<TimeField>(sparse_rows, TimeField {}),
+            std::vector<uint8_t>(sparse_rows, 1));
+    MutableBlock sparse_recovered(
+            Block {{sparse_key_col, key_type, "k"}, {sparse_null_time, time_type, "t"}});
+    constexpr size_t direct_slots = 8000001U + 3U;
+    const size_t expected_extra =
+            (direct_slots - hash_join_table_calc_bucket_size(sparse_rows)) * sizeof(uint32_t);
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(sparse_recovered, sparse_rows),
+              expected_extra + sparse_rows * sizeof(uint32_t));
+}
+
 TEST_F(HashJoinBuildSinkTest, MaterializeAsofKeyWithoutEvaluatingMockRow) {
     for (const auto join_op : {TJoinOp::ASOF_LEFT_INNER_JOIN, TJoinOp::ASOF_LEFT_OUTER_JOIN}) {
         for (bool nullable : {false, true}) {

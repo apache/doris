@@ -36,6 +36,7 @@
 #include "exec/pipeline/pipeline_task.h"
 #include "exprs/vslot_ref.h"
 #include "util/pretty_printer.h"
+#include "util/simd/bits.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -147,25 +148,38 @@ Status HashJoinBuildSinkLocalState::terminate(RuntimeState* state) {
     return JoinBuildSinkLocalState::terminate(state);
 }
 
-size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
-        const MutableBlock& block, size_t rows, std::span<const int> key_ids,
-        PrimaryKeyBoundsVariant* cached_bounds) const {
+size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
+                                                             std::span<const int> key_ids,
+                                                             PrimaryKeyBoundsVariant* cached_bounds,
+                                                             const Block* pending_block) const {
     DCHECK(is_asof_join(_join_op));
-    // Recovered blocks contain input slots only. A computed key is not available
-    // until the inner sink evaluates it, so allow one group per row in that case.
-    // Only the materialized build block starts with a mock row.
+    DORIS_CHECK(_asof_build_side_expr);
+    // Materialized build blocks pass evaluated key_ids (and start with mock row 0)
+    // or a pending EOS input block. Recovered spill blocks pass neither and contain
+    // input slots starting at row 0 without mock row 0.
+    const bool is_recovery = key_ids.empty() && pending_block == nullptr;
     const size_t first_row = key_ids.empty() ? 0 : 1;
+    const size_t pending_block_rows = pending_block != nullptr ? pending_block->rows() : 0;
     const IColumn* key = nullptr;
+    const IColumn* pending_key = nullptr;
     DataTypePtr key_type;
-    if (block.rows() > first_row && _build_expr_ctxs.size() == 1) {
+    if (_build_expr_ctxs.size() == 1) {
         const auto& expr = _build_expr_ctxs.front()->root();
-        if (!key_ids.empty()) {
-            key = block.get_column_by_position(key_ids.front()).get();
-            key_type = expr->data_type();
-        } else if (expr->is_slot_ref()) {
+        key_type = expr->data_type();
+        if (block.rows() > first_row) {
+            if (!key_ids.empty()) {
+                key = block.get_column_by_position(key_ids.front()).get();
+            } else if (expr->is_slot_ref()) {
+                const auto* slot = assert_cast<const VSlotRef*>(expr.get());
+                key = block.get_column_by_position(slot->column_id()).get();
+            }
+        }
+        if (pending_block_rows > 0 && expr->is_slot_ref()) {
             const auto* slot = assert_cast<const VSlotRef*>(expr.get());
-            key = block.get_column_by_position(slot->column_id()).get();
-            key_type = expr->data_type();
+            if (slot->column_id() >= 0 &&
+                static_cast<size_t>(slot->column_id()) < pending_block->columns()) {
+                pending_key = pending_block->get_by_position(slot->column_id()).column.get();
+            }
         }
     }
 
@@ -175,23 +189,48 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
     size_t max_groups = rows;
     size_t direct_heads_extra = 0;
     bool dense = false;
-    if (key) {
+    if (key != nullptr || pending_key != nullptr) {
         PrimaryKeyBoundsVariant local_bounds;
         auto& bounds = cached_bounds ? *cached_bounds : local_bounds;
-        if (const auto stats =
-                    update_primary_key_bounds_for_type(key_type, *key, first_row, bounds)) {
+        std::optional<PrimaryKeyRangeStats> stats;
+        size_t observed_rows = 0;
+        size_t prefix_range = 0;
+        if (key != nullptr) {
+            stats = update_primary_key_bounds_for_type(key_type, *key, first_row, bounds);
+            observed_rows = block.rows() - first_row;
+            if (stats.has_value()) {
+                prefix_range = stats->range;
+            }
+        }
+        size_t unseen_pending_rows = 0;
+        if (!is_recovery) {
+            unseen_pending_rows = pending_block != nullptr
+                                          ? pending_block_rows
+                                          : (rows <= block.rows() ? 0 : rows - block.rows());
+        }
+        size_t scanned_pending_rows = 0;
+        if (pending_key != nullptr && (key == nullptr || stats.has_value())) {
+            // Inspect the pending EOS slot on a local copy so cached prefix bounds stay
+            // aligned with `block` across retries and later _hash_table_init() extension.
+            PrimaryKeyBoundsVariant combined_bounds = bounds;
+            reset_primary_key_bounds_cursor(combined_bounds);
+            const auto combined_stats =
+                    update_primary_key_bounds_for_type(key_type, *pending_key, 0, combined_bounds);
+            if (combined_stats.has_value()) {
+                stats = combined_stats;
+                observed_rows += pending_block_rows;
+                scanned_pending_rows = pending_block_rows;
+                unseen_pending_rows = 0;
+            }
+        }
+        if (stats.has_value()) {
             const bool keep_null_key =
                     _is_null_safe_eq_join.size() == 1 && _is_null_safe_eq_join.front();
-            // Recovered partitions have no remaining unread build file; EOS build blocks may
-            // still receive one final batch of up to (rows - block.rows()) rows.
-            const size_t pending_rows =
-                    key_ids.empty() || rows <= block.rows() ? 0 : rows - block.rows();
-            const size_t observed_rows = block.rows() - first_row;
             if (!keep_null_key && stats->non_null_rows < observed_rows) {
                 // Ordinary equality skips NULL build keys before inserting group entries or
                 // search arrays (e.g. 4M NULL keys in a recovered partition need only bucket
                 // scratch). Keep bucket_rows = rows while sizing entries/search for eligible rows.
-                eligible_rows = std::min(rows, stats->non_null_rows + pending_rows);
+                eligible_rows = std::min(rows, stats->non_null_rows + unseen_pending_rows);
                 max_groups = eligible_rows;
             }
             if (stats->allow_direct_mapping) {
@@ -199,17 +238,53 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
                 // = (range + 1) + 2 slots (up to ~32 MiB). Callers already budgeted hashed heads
                 // by row count; add any direct-mapping excess for sparse nullable/non-nullable keys.
                 const size_t direct_slots = stats->range + 3;
-                const size_t hashed_slots = hash_join_table_calc_bucket_size(rows);
+                const size_t hashed_slots = hash_join_table_calc_bucket_size(
+                        pending_block != nullptr ? rows + 1 : rows);
                 if (direct_slots > hashed_slots) {
                     direct_heads_extra = (direct_slots - hashed_slots) * sizeof(uint32_t);
                 }
             }
             const size_t null_group = keep_null_key ? 1 : 0;
-            max_groups = std::min(eligible_rows, pending_rows + stats->range + null_group);
-            // An all-NULL prefix (range == 0) does not qualify for direct mapping.
-            // Recovered blocks lack mock row 0 until the inner sink prepends it.
-            const size_t build_slots = block.rows() + (1 - first_row);
-            dense = stats->range > 0 && use_dense_asof_grouping(build_slots, stats->range + 1);
+            // Distinct non-NULL keys cannot exceed the combined key span nor
+            // prefix_range + scanned_pending_rows (e.g. 1M zeros + 1 outlier key -> <= 2 groups).
+            const size_t observed_key_bound =
+                    scanned_pending_rows > 0
+                            ? std::min(stats->range, prefix_range + scanned_pending_rows)
+                            : stats->range;
+            max_groups =
+                    std::min(eligible_rows, unseen_pending_rows + observed_key_bound + null_group);
+            // Select the dense estimate only when every build key has been observed; an
+            // unseen pending EOS batch could widen the range and fall back to hashed growth.
+            const size_t build_slots =
+                    is_recovery ? block.rows() + 1
+                                : (block.rows() == 0 ? 1 : block.rows()) + pending_block_rows;
+            dense = unseen_pending_rows == 0 && stats->range > 0 &&
+                    use_dense_asof_grouping(build_slots, stats->range + 1);
+        }
+    }
+    if (is_recovery && block.rows() > 0) {
+        // On spill recovery the partition is already in memory; exclude known NULL ASOF
+        // timestamps via SIMD null-map count (normal EOS avoids this extra full-column scan).
+        const auto& time_expr = _asof_build_side_expr->root();
+        if (time_expr->data_type()->is_nullable() && time_expr->is_slot_ref()) {
+            const auto* time_slot = assert_cast<const VSlotRef*>(time_expr.get());
+            if (time_slot->column_id() >= 0 &&
+                static_cast<size_t>(time_slot->column_id()) < block.columns()) {
+                const IColumn* time_col =
+                        block.get_column_by_position(time_slot->column_id()).get();
+                size_t valid_time_rows = block.rows();
+                if (const auto* const_col = check_and_get_column<ColumnConst>(time_col)) {
+                    valid_time_rows = const_col->is_null_at(0) ? 0 : block.rows();
+                } else if (const auto* nullable = check_and_get_column<ColumnNullable>(time_col)) {
+                    const auto& null_map = nullable->get_null_map_data();
+                    valid_time_rows = simd::count_zero_num(
+                            reinterpret_cast<const int8_t*>(null_map.data()), null_map.size());
+                }
+                if (valid_time_rows < eligible_rows) {
+                    eligible_rows = valid_time_rows;
+                    max_groups = std::min(max_groups, eligible_rows);
+                }
+            }
         }
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
@@ -221,6 +296,11 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
 }
 
 size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) {
+    return get_reserve_mem_size(state, eos, nullptr);
+}
+
+size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                         const Block* in_block) {
     if (!_should_build_hash_table) {
         return 0;
     }
@@ -244,14 +324,20 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
     }
 
     if (eos) {
-        const size_t rows = build_block_rows + state->batch_size();
-        const auto bucket_size = hash_join_table_calc_bucket_size(rows);
+        auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
+        const bool is_asof = is_asof_join(p._join_op);
+        const size_t rows =
+                is_asof && in_block != nullptr
+                        ? (build_block_rows == 0 ? 1 : build_block_rows) + in_block->rows()
+                        : build_block_rows + state->batch_size();
+        // JoinHashTable::prepare_build() sizes hashed `first[]` via calc_bucket_size(num_elem + 1).
+        const auto bucket_size =
+                hash_join_table_calc_bucket_size(is_asof && in_block != nullptr ? rows + 1 : rows);
 
         size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
-        if (is_asof_join(p._join_op)) {
-            size_to_reserve += p.get_asof_reserve_mem_size(_build_side_mutable_block, rows,
-                                                           _build_col_ids, &_build_key_bounds);
+        if (is_asof) {
+            size_to_reserve += p.get_asof_reserve_mem_size(
+                    _build_side_mutable_block, rows, _build_col_ids, &_build_key_bounds, in_block);
         } else {
             size_to_reserve += rows * sizeof(uint32_t); // JoinHashTable::next
         }
@@ -972,6 +1058,12 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
 size_t HashJoinBuildSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos) {
     auto& local_state = get_local_state(state);
     return local_state.get_reserve_mem_size(state, eos);
+}
+
+size_t HashJoinBuildSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                        const Block* block) {
+    auto& local_state = get_local_state(state);
+    return local_state.get_reserve_mem_size(state, eos, block);
 }
 
 size_t HashJoinBuildSinkOperatorX::get_memory_usage(RuntimeState* state) const {

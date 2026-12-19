@@ -53,6 +53,12 @@ public:
     Status close(RuntimeState* state, Status exec_status) override;
 
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
+    [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                            const Block* block);
+
+    void set_recovered_build_key_bounds(PrimaryKeyBoundsVariant bounds) {
+        _build_key_bounds = std::move(bounds);
+    }
 
 protected:
     Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs,
@@ -129,10 +135,12 @@ public:
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
+    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override;
 
     size_t get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
                                      std::span<const int> key_ids = {},
-                                     PrimaryKeyBoundsVariant* cached_bounds = nullptr) const;
+                                     PrimaryKeyBoundsVariant* cached_bounds = nullptr,
+                                     const Block* pending_block = nullptr) const;
 
     [[nodiscard]] size_t get_memory_usage(RuntimeState* state) const;
 

@@ -24,6 +24,7 @@
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/partitioned_hash_join_sink_operator.h"
@@ -1177,14 +1178,74 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartiti
     local->_current_partition = JoinSpillPartitionInfo(build_file, nullptr, 0);
     EXPECT_EQ(probe->get_reserve_mem_size(state), overhead);
 
-    // Once build_file is exhausted, the ASOF index budget is included.
+    // Once build_file is exhausted, the ASOF index budget is included and key bounds are cached.
     local->_current_partition.build_file.reset();
     const auto reserved = probe->get_reserve_mem_size(state);
     EXPECT_GE(reserved, overhead + rows * 28);
     // A single repeated key must not reserve a group object for every row.
     EXPECT_LT(reserved, overhead + rows * sizeof(AsofIndexGroup<uint64_t>));
+    ASSERT_TRUE(
+            std::holds_alternative<PrimaryKeyBounds<UInt32>>(local->_recovered_build_key_bounds));
+    const auto& cached = std::get<PrimaryKeyBounds<UInt32>>(local->_recovered_build_key_bounds);
+    EXPECT_EQ(cached.scanned_rows, rows);
+    EXPECT_EQ(cached.min_key, 42U);
+    EXPECT_EQ(cached.max_key, 42U);
+
+    // Poison row 0 to prove reservation retry and inner-sink reuse do not rescan recovered keys.
+    assert_cast<ColumnInt32*>(local->_recovered_build_block->get_column_by_position(0).get())
+            ->get_data()[0] = 1 << 25;
+    EXPECT_EQ(probe->get_reserve_mem_size(state), reserved);
+    {
+        auto shifted = local->_recovered_build_key_bounds;
+        shift_primary_key_bounds_for_mock_row(shifted, rows);
+        auto inner_shared = HashJoinSharedState::create_shared();
+        inner_shared->hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
+        inner_shared->build_exprs_size = 1;
+        sink->_serialize_null_into_key = {false};
+        HashJoinBuildSinkLocalState inner_sink(sink.get(), state);
+        inner_sink._shared_state = inner_shared.get();
+        inner_sink._build_expr_ctxs = sink->_build_expr_ctxs;
+        inner_sink._build_col_ids = {0};
+        inner_sink.set_recovered_build_key_bounds(std::move(shifted));
+
+        // Prepend mock row 0 before the poisoned recovered rows and verify O(1) direct mapping.
+        std::vector<int32_t> merged_vals(rows + 1, 42);
+        merged_vals[0] = 0;
+        merged_vals[1] = 1 << 25;
+        Block merged = ColumnHelper::create_block<DataTypeInt32>(merged_vals);
+        ColumnRawPtrs raw_ptrs {merged.get_by_position(0).column.get()};
+        ASSERT_TRUE(inner_sink._hash_table_init(state, raw_ptrs, nullptr).ok());
+        ASSERT_TRUE(std::holds_alternative<DirectPrimaryTypeHashTableContext<UInt32>>(
+                inner_shared->hash_table_variant_vector.front()->method_variant));
+        const auto& direct = std::get<DirectPrimaryTypeHashTableContext<UInt32>>(
+                inner_shared->hash_table_variant_vector.front()->method_variant);
+        EXPECT_EQ(direct._min_key, 42U);
+        EXPECT_EQ(direct._max_key, 42U);
+    }
+
     local->_current_partition.build_finished = true;
     EXPECT_EQ(probe->get_reserve_mem_size(state), baseline);
+
+    // A recovered partition with all-NULL nullable timestamps budgets only bucket_nums scratch.
+    auto null_time_type = make_nullable(std::make_shared<DataTypeDateTimeV2>());
+    sink->_asof_build_side_expr =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(1, 1, -1, null_time_type, "t"));
+    using TimeField = DataTypeDateTimeV2::FieldType;
+    auto key_col = ColumnHelper::create_column<DataTypeInt32>(std::vector<int32_t>(rows, 42));
+    auto null_time_col = ColumnHelper::create_nullable_column<DataTypeDateTimeV2>(
+            std::vector<TimeField>(rows, TimeField {}), std::vector<uint8_t>(rows, 1));
+    local->_recovered_build_block = MutableBlock::create_unique(
+            Block {{key_col, std::make_shared<DataTypeInt32>(), "region"},
+                   {null_time_col, null_time_type, "t"}});
+    local->_recovered_build_key_bounds = std::monostate {};
+    local->_current_partition.build_finished = false;
+    const auto null_time_overhead = baseline + local->_recovered_build_block->allocated_bytes() +
+                                    hash_join_table_calc_bucket_size(rows) * sizeof(uint32_t);
+    EXPECT_EQ(probe->get_reserve_mem_size(state), null_time_overhead + rows * sizeof(uint32_t));
+    ASSERT_TRUE(
+            std::holds_alternative<PrimaryKeyBounds<UInt32>>(local->_recovered_build_key_bounds));
+    ASSERT_TRUE(local->close(state).ok());
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(local->_recovered_build_key_bounds));
 }
 
 TEST_F(PartitionedHashJoinProbeOperatorTest, RecoverBuildBlocksFromDiskEmpty) {
