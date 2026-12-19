@@ -18,6 +18,7 @@
 package org.apache.doris.rpc;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.PBackendServiceGrpc;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -30,12 +31,16 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public class BackendServiceClient {
     public static final Logger LOG = LogManager.getLogger(BackendServiceClient.class);
     private static final BackendServiceClientChannelProvider CHANNEL_PROVIDER =
             BackendServiceClientChannelProviderFactory.create();
+    // Forces the shutdown of the channels that shutdownAsync() retires.
+    private static final ScheduledThreadPoolExecutor RETIRED_CHANNEL_TERMINATOR =
+            ThreadPoolManager.newDaemonScheduledThreadPool(1, "retired_grpc_channel_terminator", false);
     private final TNetworkAddress address;
     private final PBackendServiceGrpc.PBackendServiceFutureStub stub;
     private final PBackendServiceGrpc.PBackendServiceBlockingStub blockingStub;
@@ -222,6 +227,17 @@ public class BackendServiceClient {
     public Future<InternalService.PRequestCdcClientResult> requestCdcClient(
             InternalService.PRequestCdcClientRequest request, int timeoutSec) {
         return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).requestCdcClient(request);
+    }
+
+    // Start closing before returning to the DNS listener. The gRPC callback pool can discard work
+    // under load, so neither starting nor enforcing shutdown should depend on that pool.
+    void shutdownAsync() {
+        channel.shutdown();
+        RETIRED_CHANNEL_TERMINATOR.schedule(() -> {
+            if (!channel.isTerminated()) {
+                channel.shutdownNow();
+            }
+        }, 5, TimeUnit.SECONDS);
     }
 
     public void shutdown() {
