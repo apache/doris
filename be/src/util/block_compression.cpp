@@ -39,12 +39,15 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <orc/Exceptions.hh>
 #include <ostream>
 
 #include "absl/strings/substitute.h"
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/factory_creator.h"
+#include "cpp/sync_point.h"
 #include "exec/common/endian.h"
 #include "runtime/thread_context.h"
 #include "util/decompressor.h"
@@ -126,16 +129,9 @@ public:
                     input.size, LZ4_MAX_INPUT_SIZE);
         }
 
-        std::unique_ptr<Context> context;
-        RETURN_IF_ERROR(_acquire_compression_ctx(context));
-        bool compress_failed = false;
-        Defer defer {[&] {
-            if (!compress_failed) {
-                _release_compression_ctx(std::move(context));
-            }
-        }};
-
         try {
+            std::unique_ptr<Context> context;
+            RETURN_IF_ERROR(_acquire_compression_ctx(context));
             Slice compressed_buf;
             size_t max_len = max_compressed_len(input.size);
             if (max_len > MAX_COMPRESSION_BUFFER_SIZE_FOR_REUSE) {
@@ -163,7 +159,6 @@ public:
                     context->ctx, input.data, compressed_buf.data, static_cast<int>(input.size),
                     static_cast<int>(compressed_buf.size), ACCELARATION);
             if (compressed_len == 0) {
-                compress_failed = true;
                 return Status::InvalidArgument("Output buffer's capacity is not enough, size={}",
                                                compressed_buf.size);
             }
@@ -172,9 +167,21 @@ public:
                 output->assign_copy(reinterpret_cast<uint8_t*>(compressed_buf.data),
                                     compressed_len);
             }
+            // Growing the pool may allocate. Return only on success and inside
+            // the try block, never from a destructor during stack unwinding.
+            _release_compression_ctx(std::move(context));
+        } catch (const Exception& e) {
+            // Compaction uses the memory status to size its next attempt.
+            if (e.code() == ErrorCode::MEM_ALLOC_FAILED) {
+                return Status::MemoryLimitExceeded(e.to_string());
+            }
+            return Status::Error<false>(e.code(), e.to_string());
+        } catch (const std::bad_alloc&) {
+            return Status::MemoryLimitExceeded("Failed to allocate LZ4 compression memory");
+        } catch (const std::exception& e) {
+            return Status::InternalError("Fail to do LZ4Block compress due to exception: {}",
+                                         e.what());
         } catch (...) {
-            // Do not set compress_failed to release context
-            DCHECK(!compress_failed);
             return Status::InternalError("Fail to do LZ4Block compress due to exception");
         }
         return Status::OK();
@@ -196,14 +203,15 @@ private:
     // reuse LZ4 compress stream
     Status _acquire_compression_ctx(std::unique_ptr<Context>& out) {
         std::lock_guard<std::mutex> l(_ctx_mutex);
-        if (_ctx_pool.empty()) {
+        bool reuse = !_ctx_pool.empty();
+        auto create_stream = &LZ4_createStream;
+        TEST_SYNC_POINT_CALLBACK("Lz4BlockCompression::acquire", &reuse, &create_stream);
+        if (!reuse) {
             std::unique_ptr<Context> localCtx = Context::create_unique();
-            if (localCtx.get() == nullptr) {
-                return Status::InvalidArgument("new LZ4 context error");
-            }
-            localCtx->ctx = LZ4_createStream();
+            localCtx->ctx = create_stream();
+            // LZ4_createStream takes no arguments: null means allocation failed.
             if (localCtx->ctx == nullptr) {
-                return Status::InvalidArgument("LZ4_createStream error");
+                return Status::MemoryLimitExceeded("LZ4_createStream failed");
             }
             out = std::move(localCtx);
             return Status::OK();

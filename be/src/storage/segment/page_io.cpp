@@ -41,8 +41,10 @@
 #include "runtime/runtime_profile.h"
 #include "storage/cache/page_cache.h"
 #include "storage/olap_common.h"
+#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h"
 #include "storage/segment/page_handle.h"
+#include "util/bitmap.h"
 #include "util/block_compression.h"
 #include "util/coding.h"
 #include "util/concurrency_stats.h"
@@ -129,10 +131,36 @@ std::string file_cache_key_str(const std::string& seg_path) {
     return file_cache_key_from_path(seg_path).to_string();
 }
 
+static Status validate_dense_null_page(const Slice& body, const PageFooterPB& footer,
+                                       DenseNullBitmapView* prepared) {
+    const auto& data_footer = footer.data_page_footer();
+    if (footer.type() != DATA_PAGE || data_footer.num_values() == 0 ||
+        data_footer.nullmap_size() > body.size) {
+        return Status::Corruption("Invalid dense NULL page: {} rows, {} map bytes, {} body bytes",
+                                  data_footer.num_values(), data_footer.nullmap_size(), body.size);
+    }
+    if (data_footer.nullmap_size() > 0) {
+        const Slice encoded_nullmap(body.data + body.size - data_footer.nullmap_size(),
+                                    data_footer.nullmap_size());
+        // A value pre-decoder may replace the page buffer. Only an owned, inflated
+        // bitmap can be handed to ParsedPage; bind raw bits to the final page there.
+        DenseNullBitmapView temporary;
+        auto* view = prepared && encoded_nullmap.size < BitmapSize(data_footer.num_values())
+                             ? prepared
+                             : &temporary;
+        return view->init(encoded_nullmap, data_footer.num_values(), /*validate_flags=*/true);
+    }
+    return Status::OK();
+}
+
 Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle* handle,
                                          Slice* body, PageFooterPB* footer) {
     opts.sanity_check();
     opts.stats->total_pages_num++;
+    if (opts.dense_null_view) {
+        // Each attempt, including retries and cache hits, starts with no borrowed bits.
+        opts.dense_null_view->reset();
+    }
 
     auto cache = StoragePageCache::instance();
     PageCacheHandle cache_handle;
@@ -253,6 +281,22 @@ Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle
         page_slice = Slice(page->data(), footer->uncompressed_size() + footer_size + 4);
     }
 
+    // Validate dense NULL pages once before pre-decoding or admitting them into PageCache.
+    // The bit-packed/LZ4 nullmap stays compact inside PageCache; every value pre-decoder
+    // copies the trailing [nullmap][footer][footer_size] bytes through unchanged.
+    const bool footer_is_dense =
+            footer->has_data_page_footer() && footer->data_page_footer().is_dense_null();
+    if (footer_is_dense) {
+        if (footer->type() != DATA_PAGE || !opts.is_adaptive_dense_column) {
+            return Status::Corruption(
+                    "Dense NULL page flag set on non-adaptive page (type={}, file={})",
+                    footer->type(), opts.file_reader->path().native());
+        }
+        RETURN_IF_ERROR(
+                validate_dense_null_page(Slice(page_slice.data, page_slice.size - footer_size - 4),
+                                         *footer, opts.dense_null_view));
+    }
+
     if (opts.pre_decode) {
         const auto* encoding_info = opts.encoding_info;
         if (footer->type() == DICTIONARY_PAGE) {
@@ -272,7 +316,7 @@ Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle
                 SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().page_io_pre_decode);
                 RETURN_IF_ERROR(pre_decoder->decode(
                         &page, &page_slice,
-                        footer->data_page_footer().nullmap_size() + footer_size + 4,
+                        size_t(footer->data_page_footer().nullmap_size()) + footer_size + 4,
                         opts.use_page_cache, opts.type, opts.file_reader->path().native()));
             }
         }

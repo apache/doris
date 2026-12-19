@@ -308,6 +308,27 @@ TEST_F(BitShufflePageTest, TestBitShuffleInt32BlockEncoderEqual) {
             segment_v2::BitShufflePageDecoder<FieldType::OLAP_FIELD_TYPE_INT>>(ints.get(), size);
 }
 
+TEST_F(BitShufflePageTest, CompressionFailureDoesNotFinishPage) {
+    using Builder = segment_v2::BitshufflePageBuilder<FieldType::OLAP_FIELD_TYPE_INT>;
+    for (int64_t error : {-1, -81}) {
+        PageBuilderOptions options;
+        options.data_page_size = 4096;
+        Builder builder(options);
+        ASSERT_TRUE(builder.init().ok());
+        int32_t value = 0;
+        size_t count = 1;
+        ASSERT_TRUE(builder.add(reinterpret_cast<const uint8_t*>(&value), &count).ok());
+        ASSERT_EQ(count, 1);
+        OwnedSlice page;
+        auto st = builder._finish(&page,
+                                  [error](void*, void*, size_t, size_t, size_t) { return error; });
+        EXPECT_EQ(st.code(),
+                  error == -1 ? ErrorCode::MEM_LIMIT_EXCEEDED : ErrorCode::INTERNAL_ERROR);
+        EXPECT_TRUE(page.slice().empty());
+        EXPECT_FALSE(builder._finished);
+    }
+}
+
 TEST_F(BitShufflePageTest, TestBitShuffleInt32BlockEncoderMaxNumberEqual) {
     const uint32_t size = 10000;
 

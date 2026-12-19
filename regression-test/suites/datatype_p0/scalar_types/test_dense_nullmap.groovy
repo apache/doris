@@ -1,0 +1,409 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_dense_nullmap", "p0,nonConcurrent") {
+    // In normal CI p0 runs (phase == null), temporarily toggle the mutable BE config on
+    // for loading and restore it before running queries, so dense segments are genuinely
+    // written and then read back with the default write flag off. The isolated BE restart
+    // check is regression-test/script/run_dense_nullmap.sh; never restart a shared BE.
+    def phase = System.getenv("DORIS_DENSE_NULLMAP_PHASE")
+    if (phase != null) {
+        assertTrue(phase in ["write", "reopen"])
+        def backends = sql_return_maparray("SHOW BACKENDS")
+        assertEquals(1, backends.size())
+        def settings = sql_return_maparray("SHOW BACKEND CONFIG LIKE 'enable_experimental_dense_nullmap' FROM ${backends[0].BackendId}")
+        assertEquals(1, settings.size())
+        assertEquals(phase == "write" ? "true" : "false", settings[0].Value)
+    }
+
+    def createAndLoad = {
+        sql "DROP TABLE IF EXISTS test_dense_nullmap"
+        sql """
+            CREATE TABLE test_dense_nullmap (
+                id BIGINT NOT NULL,
+                v INT NULL,
+                w BIGINT NULL,
+                b BOOLEAN NULL,
+                d DOUBLE NULL,
+                dt DATEV2 NULL,
+                dec DECIMAL(18, 2) NULL,
+                c CHAR(12) NULL,
+                s VARCHAR(64) NULL,
+                t STRING NULL,
+                arr ARRAY<INT> NULL,
+                INDEX idx_v(v) USING INVERTED,
+                INDEX idx_w(w) USING INVERTED,
+                INDEX idx_s(s) USING INVERTED
+            ) DUPLICATE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES (
+                "replication_num" = "1",
+                "disable_auto_compaction" = "true",
+                "storage_format" = "V2",
+                "storage_page_size" = "4096",
+                "bloom_filter_columns" = "v,w,s"
+            )
+        """
+        for (int part = 0; part < 2; ++part) {
+            sql """
+                INSERT INTO test_dense_nullmap
+                SELECT number + ${part * 8193},
+                       CASE WHEN number < 2048 THEN CAST(number - 1024 AS INT)
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, CAST(number AS INT), NULL)
+                            ELSE IF(number < 7168, NULL, CAST(-number AS INT)) END,
+                       CAST(CASE WHEN number < 2048 THEN number * 1000000000
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, number * -1000000000, NULL)
+                            ELSE IF(number < 7168, NULL, number * 1000000000) END AS BIGINT),
+                       CASE WHEN number < 2048 THEN (number % 3 = 0)
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, (number % 5 = 0), NULL)
+                            ELSE IF(number < 7168, NULL, (number % 2 = 1)) END,
+                       CASE WHEN number < 2048 THEN CAST(number AS DOUBLE) * 0.5
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, CAST(-number AS DOUBLE) * 0.25, NULL)
+                            ELSE IF(number < 7168, NULL, CAST(number AS DOUBLE) * 1.5) END,
+                       CASE WHEN number < 2048 THEN DATE_ADD(CAST('2024-01-01' AS DATEV2), INTERVAL CAST(number % 365 AS INT) DAY)
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, DATE_ADD(CAST('2025-01-01' AS DATEV2), INTERVAL CAST(number % 180 AS INT) DAY), NULL)
+                            ELSE IF(number < 7168, NULL, CAST('2026-06-15' AS DATEV2)) END,
+                       CASE WHEN number < 2048 THEN CAST(number AS DECIMAL(18, 2)) + 0.25
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, CAST(-number AS DECIMAL(18, 2)) - 0.75, NULL)
+                            ELSE IF(number < 7168, NULL, CAST(number AS DECIMAL(18, 2))) END,
+                       CASE WHEN number < 2048 THEN CONCAT('c', CAST(number % 17 AS STRING))
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, IF(number % 10 = 0, '', CONCAT('k', CAST(number % 11 AS STRING))), NULL)
+                            ELSE IF(number < 7168, NULL, 'tail') END,
+                       CASE WHEN number < 2048 THEN CONCAT('v_', CAST(number % 31 AS STRING))
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, IF(number % 8 = 0, '', CONCAT('m_', CAST(number % 29 AS STRING))), NULL)
+                            ELSE IF(number < 7168, NULL, CONCAT('z_', CAST(number AS STRING))) END,
+                       CASE WHEN number < 2048 THEN CONCAT('str_', CAST(number AS STRING))
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, CONCAT('alt_', CAST(number AS STRING)), NULL)
+                            ELSE IF(number < 7168, NULL, CONCAT('end_', CAST(number AS STRING))) END,
+                       CASE WHEN number < 2048 THEN ARRAY(CAST(number AS INT), NULL)
+                            WHEN number < 4096 THEN NULL
+                            WHEN number < 6144 THEN IF(number % 2 = 0, ARRAY(NULL, CAST(number AS INT)), ARRAY())
+                            ELSE ARRAY(CAST(-number AS INT)) END
+                FROM numbers("number" = "8193")
+            """
+        }
+
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_v3"
+        sql """
+            CREATE TABLE test_dense_nullmap_v3 (
+                id BIGINT NOT NULL,
+                v INT NULL,
+                s VARCHAR(64) NULL,
+                b BOOLEAN NULL
+            ) DUPLICATE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES (
+                "replication_num" = "1",
+                "disable_auto_compaction" = "true",
+                "storage_format" = "V3",
+                "storage_page_size" = "4096"
+            )
+        """
+        sql """
+            INSERT INTO test_dense_nullmap_v3
+            SELECT number,
+                   CASE WHEN number < 2048 THEN CAST(number - 1024 AS INT)
+                        WHEN number < 4096 THEN NULL
+                        WHEN number < 6144 THEN IF(number % 2 = 0, CAST(number AS INT), NULL)
+                        ELSE IF(number < 7168, NULL, CAST(-number AS INT)) END,
+                   CASE WHEN number < 2048 THEN CONCAT('v3_', CAST(number % 19 AS STRING))
+                        WHEN number < 4096 THEN NULL
+                        WHEN number < 6144 THEN IF(number % 2 = 0, CONCAT('h_', CAST(number AS STRING)), NULL)
+                        ELSE IF(number < 7168, NULL, 'end') END,
+                   CASE WHEN number < 4096 THEN (number % 2 = 0)
+                        ELSE IF(number % 3 = 0, NULL, TRUE) END
+            FROM numbers("number" = "8193")
+        """
+
+        // Keep NULL first. In separate dictionaries, neither the literal empty string nor
+        // the leading-NUL value should be shadowed by a dictionary word for the NULL row.
+        for (def format in ["V2", "V3"]) {
+            sql "DROP TABLE IF EXISTS test_dense_nullmap_char_${format}"
+            sql """
+                CREATE TABLE test_dense_nullmap_char_${format} (
+                    id INT NOT NULL,
+                    c CHAR(4) NULL,
+                    c_nul CHAR(4) NULL,
+                    arr ARRAY<INT> NULL,
+                    mp MAP<INT, INT> NULL
+                ) DUPLICATE KEY(id)
+                DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1", "storage_format" = "${format}")
+            """
+            sql """
+                INSERT INTO test_dense_nullmap_char_${format}
+                SELECT number + 1,
+                       CASE WHEN number = 0 THEN NULL WHEN number = 1 THEN '' ELSE 'a' END,
+                       CASE WHEN number = 0 THEN NULL
+                            WHEN number = 1 THEN UNHEX(CONCAT('005', CAST(number + 7 AS STRING)))
+                            ELSE 'a' END,
+                       CASE WHEN number = 0 THEN [] WHEN number = 1 THEN [11,22,33] ELSE [42] END,
+                       CASE WHEN number = 0 THEN map() WHEN number = 1 THEN map(51,61,52,62)
+                            ELSE map(53,63) END
+                FROM numbers("number" = "3")
+            """
+        }
+    }
+
+    if (phase == null) {
+        setBeConfigTemporary(["enable_experimental_dense_nullmap": true]) {
+            createAndLoad()
+        }
+    } else if (phase == "write") {
+        createAndLoad()
+        // Physical page inspection only: no need for these fixtures on a shared cluster.
+        sql "set enable_agg_state=true"
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_agg"
+        sql """
+            CREATE TABLE test_dense_nullmap_agg (
+                id INT NOT NULL, st AGG_STATE<avg(INT NOT NULL)> GENERIC, v INT SUM NULL
+            ) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
+        """
+        sql "INSERT INTO test_dense_nullmap_agg SELECT 1, avg_state(CAST(1 AS INT)), 2"
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_pages"
+        sql """
+            CREATE TABLE test_dense_nullmap_pages (
+                id INT NOT NULL, empty_items ARRAY<VARCHAR(8)>,
+                v VARIANT<properties("variant_max_subcolumns_count" = "3")>
+            ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
+        """
+        sql """INSERT INTO test_dense_nullmap_pages
+               VALUES (1, [], parse_to_variant('{"a":1,"b":2,"c":3,"d":4}'))"""
+    }
+
+    if (phase != null) {
+        // SQL results alone cannot distinguish a dense segment from a legacy one.
+        def manifest = new File(System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
+        def be = new File(System.getProperty("DORIS_HOME"), "output/be")
+        def tool = new File(be, "lib/meta_tool")
+        def dump = { File segment, List options, int expectedExit = 0 ->
+            def args = [tool.absolutePath, "--operation=show_segment_data", "--logtostderr",
+                        "--file=" + segment.absolutePath] + options
+            def process = new ProcessBuilder(args).redirectErrorStream(true).start()
+            def output = process.inputStream.text
+            assertEquals(expectedExit, process.waitFor(), output)
+            return output
+        }
+        def segmentFiles = { String tableName ->
+            def tablets = sql_return_maparray("SHOW TABLETS FROM ${tableName}")
+            assertEquals(1, tablets.size())
+            def tablet = tablets[0].TabletId
+            def segments = []
+            new File(be, "storage/data").eachDir { shard ->
+                def dir = new File(shard, tablet.toString())
+                if (dir.isDirectory()) {
+                    dir.eachFileRecurse { if (it.name.endsWith(".dat")) segments.add(it) }
+                }
+            }
+            assertFalse(segments.isEmpty())
+            manifest.append(segments.collect { it.canonicalPath }.sort().join("\n") + "\n")
+            return segments
+        }
+        def inspectTable = { String tableName, List<String> expectedEncodings ->
+            def segments = segmentFiles(tableName)
+            segments.each { segment ->
+                def output = dump(segment, ["--rows=0"])
+                def encodings = output.findAll(/encoding=([A-Z0-9_()]+)/) { match, name -> name }
+                logger.info("${phase} ${tableName}: ${segment} ${encodings}")
+                assertEquals(expectedEncodings, encodings)
+            }
+            return segments
+        }
+        inspectTable("test_dense_nullmap", [
+            "BIT_SHUFFLE",
+            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
+            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
+            "ADAPTIVE_DENSE_NULLS(RLE)",
+            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
+            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
+            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
+            "DICT_ENCODING", // CHAR keeps compact NULLs
+            "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
+            "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
+            "UNKNOWN", // ARRAY outer meta uses DEFAULT_ENCODING
+            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)", // ARRAY item INT
+            "BIT_SHUFFLE", // ARRAY length UNSIGNED_BIGINT
+            "BIT_SHUFFLE" // ARRAY outer nullmap TINYINT
+        ])
+        inspectTable("test_dense_nullmap_v3", [
+            "PLAIN",
+            "ADAPTIVE_DENSE_NULLS(PLAIN)",
+            "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
+            "ADAPTIVE_DENSE_NULLS(RLE)"
+        ])
+        for (def format in ["V2", "V3"]) {
+            def plain = format == "V2" ? "BIT_SHUFFLE" : "PLAIN"
+            def dense = "ADAPTIVE_DENSE_NULLS(" + plain + ")"
+            def files = inspectTable("test_dense_nullmap_char_${format}", [
+                plain, "DICT_ENCODING", "DICT_ENCODING",
+                "UNKNOWN", dense, "BIT_SHUFFLE", plain,
+                "UNKNOWN", dense, dense, "BIT_SHUFFLE", plain
+            ])
+            // Only ARRAY elements and MAP keys/values use two-digit integers in this fixture.
+            assertEquals(1, files.size())
+            def elements = { List options ->
+                dump(files[0], options).findAll(/(?m)^ +\[\d+\] (\d\d)$/) { line, value -> value.toInteger() }
+            }
+            assertEquals([11, 22, 33, 42, 51, 52, 53, 61, 62, 63], elements(["--rows=-1"]))
+            assertEquals([], elements(["--rows=1"]))
+            assertEquals([11, 22, 33, 51, 52, 61, 62], elements(["--row_start=1", "--rows=1"]))
+            assertEquals([42, 53, 63], elements(["--row_start=2", "--rows=1"]))
+        }
+        inspectTable("test_dense_nullmap_agg", ["PLAIN", "PLAIN_ENCODING_V3", "ADAPTIVE_DENSE_NULLS(PLAIN)"])
+
+        def scan = ["--rows=0", "--scan_segment_pages=true"]
+        def files = segmentFiles("test_dense_nullmap_pages")
+        assertEquals(1, files.size())
+        def report = dump(files[0], scan)
+        assertTrue(report.contains("__DORIS_VARIANT_SPARSE__"), report)
+        // The empty element dictionary has no ordinal index. The VARIANT root has
+        // both an ordinal index and physical children. Neither dictionary may be skipped.
+        def dictionaries = report.findAll(/Dictionary Page: offset=(\d+), size=(\d+)/) {
+            line, offset, size -> [offset.toLong(), size.toLong()]
+        }
+        assertTrue(dictionaries.size() >= 2, report)
+        def root = report.substring(report.indexOf("type=VARIANT"), report.indexOf("__DORIS_VARIANT_SPARSE__"))
+        assertTrue(root.contains("summary pages=1 valid=1"), root)
+        assertTrue(root.contains("dict offset=" + dictionaries[1][0]), root)
+        dictionaries.take(2).each { page ->
+            def copy = File.createTempFile("dense_nullmap_crc", ".dat", manifest.parentFile)
+            try {
+                copy.bytes = files[0].bytes
+                new RandomAccessFile(copy, "rw").withCloseable { file ->
+                    def last = page[0] + page[1] - 1
+                    file.seek(last)
+                    def crc = file.readUnsignedByte()
+                    file.seek(last)
+                    file.writeByte(crc ^ 1)
+                }
+                def failure = dump(copy, scan, 1)
+                assertTrue(failure.contains("dict_bad=true"), failure)
+            } finally {
+                copy.delete()
+            }
+        }
+    }
+
+    for (def format in ["V2", "V3"]) {
+        // Keep comparisons on the CHAR slot rather than rewriting them to length(c).
+        "qt_char_eq_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c = '' ORDER BY id
+        """
+        "qt_char_ne_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c <> '' ORDER BY id
+        """
+        "qt_char_gt_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c > '' ORDER BY id"
+        "qt_char_le_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c <= '' ORDER BY id"
+        "qt_char_a_${format}" "SELECT id FROM test_dense_nullmap_char_${format} WHERE c = 'a' ORDER BY id"
+        "qt_char_nul_eq_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c_nul = '' ORDER BY id
+        """
+        "qt_char_nul_ne_${format}" """
+            SELECT /*+ SET_VAR(disable_nereids_expression_rules='STRING_EMPTY_TO_LENGTH') */
+                   id FROM test_dense_nullmap_char_${format} WHERE c_nul <> '' ORDER BY id
+        """
+    }
+
+    qt_totals """
+        SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v),
+               COUNT(w), SUM(w), MIN(w), MAX(w),
+               COUNT(b), SUM(IF(b, 1, 0)),
+               COUNT(d), ROUND(SUM(d), 2),
+               COUNT(dt), MIN(dt), MAX(dt),
+               COUNT(dec), SUM(dec),
+               COUNT(c), MIN(c), MAX(c),
+               COUNT(s), SUM(LENGTH(s)),
+               COUNT(t), SUM(LENGTH(t)),
+               COUNT(arr), SUM(ARRAY_SIZE(arr))
+        FROM test_dense_nullmap
+    """
+    // Swapping two non-NULL rows preserves totals. Check every id and all its
+    // values, including NULL positions, on the same files after reopen.
+    qt_alignment """
+        WITH src AS (
+            SELECT id, id % 8193 AS i, v, w, b, d, dt, dec, c, s, t, arr FROM test_dense_nullmap
+        ), expected AS (
+            SELECT id, v, w, b, d, dt, dec, c, s, t, arr,
+                   CASE WHEN i < 2048 THEN i - 1024
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN i
+                        WHEN i >= 7168 THEN -i END AS ev,
+                   CASE WHEN i < 2048 OR i >= 7168 THEN i * 1000000000
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN i * -1000000000 END AS ew,
+                   CASE WHEN i < 2048 THEN (i % 3 = 0)
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN (i % 5 = 0)
+                        WHEN i >= 7168 THEN (i % 2 = 1) END AS eb,
+                   CASE WHEN i < 2048 THEN CAST(i AS DOUBLE) * 0.5
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN CAST(-i AS DOUBLE) * 0.25
+                        WHEN i >= 7168 THEN CAST(i AS DOUBLE) * 1.5 END AS ed,
+                   CASE WHEN i < 2048 THEN DATE_ADD(CAST('2024-01-01' AS DATEV2), INTERVAL CAST(i % 365 AS INT) DAY)
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN DATE_ADD(CAST('2025-01-01' AS DATEV2), INTERVAL CAST(i % 180 AS INT) DAY)
+                        WHEN i >= 7168 THEN CAST('2026-06-15' AS DATEV2) END AS edt,
+                   CASE WHEN i < 2048 THEN CAST(i AS DECIMAL(18, 2)) + 0.25
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN CAST(-i AS DECIMAL(18, 2)) - 0.75
+                        WHEN i >= 7168 THEN CAST(i AS DECIMAL(18, 2)) END AS edec,
+                   CASE WHEN i < 2048 THEN CONCAT('c', CAST(i % 17 AS STRING))
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN IF(i % 10 = 0, '', CONCAT('k', CAST(i % 11 AS STRING)))
+                        WHEN i >= 7168 THEN 'tail' END AS ec,
+                   CASE WHEN i < 2048 THEN CONCAT('v_', CAST(i % 31 AS STRING))
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN IF(i % 8 = 0, '', CONCAT('m_', CAST(i % 29 AS STRING)))
+                        WHEN i >= 7168 THEN CONCAT('z_', CAST(i AS STRING)) END AS es,
+                   CASE WHEN i < 2048 THEN CONCAT('str_', CAST(i AS STRING))
+                        WHEN i BETWEEN 4096 AND 6143 AND i % 2 = 0 THEN CONCAT('alt_', CAST(i AS STRING))
+                        WHEN i >= 7168 THEN CONCAT('end_', CAST(i AS STRING)) END AS et,
+                   CASE WHEN i < 2048 THEN ARRAY(CAST(i AS INT), NULL)
+                        WHEN i BETWEEN 4096 AND 6143 THEN IF(i % 2 = 0, ARRAY(NULL, CAST(i AS INT)), ARRAY())
+                        WHEN i >= 6144 THEN ARRAY(CAST(-i AS INT)) END AS earr
+            FROM src
+        )
+        SELECT MIN(id), MAX(id), COUNT(DISTINCT id),
+               SUM(IF((v <=> ev) AND (w <=> ew) AND (b <=> eb) AND (d <=> ed)
+                      AND (dt <=> edt) AND (dec <=> edec) AND (c <=> ec)
+                      AND (s <=> es) AND (t <=> et) AND (arr <=> earr), 0, 1))
+        FROM expected
+    """
+    qt_nulls "SELECT id DIV 2048 AS p, v IS NULL AS n, COUNT(*) FROM test_dense_nullmap GROUP BY p, n ORDER BY p, n"
+    qt_boundaries """
+        SELECT id, v, w, b, d, dt, dec, c, s, t, arr FROM test_dense_nullmap
+        WHERE id IN (0, 1024, 2047, 2048, 4095, 4096, 4097, 6143, 6144,
+                     7167, 7168, 8191, 8192, 8193, 10241, 12289, 15361, 16385)
+        ORDER BY id
+    """
+    qt_null_filter "SELECT COUNT(*), SUM(id) FROM test_dense_nullmap WHERE v IS NULL"
+    qt_value_filter "SELECT COUNT(*), SUM(v), SUM(w), COUNT(s) FROM test_dense_nullmap WHERE v IS NOT NULL"
+    qt_sparse "SELECT id, v, w, c, s FROM test_dense_nullmap WHERE v IN (-8192, -1) OR w = -4096000000000 OR s = 'z_8192' ORDER BY id"
+    qt_zero "SELECT COUNT(*), MIN(id), MAX(id) FROM test_dense_nullmap WHERE v = 0"
+    qt_empty_str "SELECT COUNT(*), MIN(id), MAX(id) FROM test_dense_nullmap WHERE s = '' OR c = ''"
+    qt_v3 """
+        SELECT COUNT(*), COUNT(v), SUM(v), COUNT(s), SUM(LENGTH(s)), COUNT(b), SUM(IF(b, 1, 0))
+        FROM test_dense_nullmap_v3
+    """
+    qt_v3_sparse "SELECT id, v, s, b FROM test_dense_nullmap_v3 WHERE id IN (0, 2047, 2048, 4096, 4097, 7168, 8192) ORDER BY id"
+}
