@@ -108,7 +108,7 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
 
 TEST(ParquetNonNullSelectionTest, MatchesScalarReferenceForPartialBlocks) {
     constexpr uint16_t batch_sizes[] = {0, 1, 31, 32, 33, 63, 64, 65, 257};
-    // Reuse one output through empty, dense and fragmented batches, as the reader does.
+    // Exercise the helper with the same output across empty, dense and fragmented batches.
     ParquetSelection actual;
     for (const uint16_t rows : batch_sizes) {
         for (size_t phase = 0; phase < 32; ++phase) {
