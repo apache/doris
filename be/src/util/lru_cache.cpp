@@ -191,6 +191,21 @@ LRUCache::~LRUCache() {
     prune();
 }
 
+static PrunedInfo free_pruned_entries(LRUHandle* head) {
+    PrunedInfo info;
+    while (head != nullptr) {
+        auto* value = static_cast<LRUCacheValueBase*>(head->value);
+        const auto retained = value == nullptr ? 0 : value->release_for_prune();
+        DCHECK_LE(retained, head->total_size);
+        ++info.pruned_count;
+        info.pruned_size += head->total_size - retained;
+        auto* next = head->next;
+        head->free();
+        head = next;
+    }
+    return info;
+}
+
 PrunedInfo LRUCache::set_capacity(size_t capacity) {
     LRUHandle* last_ref_list = nullptr;
     {
@@ -203,16 +218,7 @@ PrunedInfo LRUCache::set_capacity(size_t capacity) {
         _evict_from_lru(0, &last_ref_list);
     }
 
-    int64_t pruned_count = 0;
-    int64_t pruned_size = 0;
-    while (last_ref_list != nullptr) {
-        ++pruned_count;
-        pruned_size += last_ref_list->total_size;
-        LRUHandle* next = last_ref_list->next;
-        last_ref_list->free();
-        last_ref_list = next;
-    }
-    return {pruned_count, pruned_size};
+    return free_pruned_entries(last_ref_list);
 }
 
 uint64_t LRUCache::get_lookup_count() {
@@ -243,6 +249,15 @@ size_t LRUCache::get_usage() {
 size_t LRUCache::get_capacity() {
     std::lock_guard l(_mutex);
     return _capacity;
+}
+
+size_t LRUCache::max_entry_charge(const CacheKey& key) {
+    const size_t capacity = get_capacity();
+    if (_type != LRUCacheType::SIZE) {
+        return capacity;
+    }
+    const size_t handle_size = sizeof(LRUHandle) - 1 + key.size();
+    return capacity > handle_size ? capacity - handle_size : 0;
 }
 
 size_t LRUCache::get_element_count() {
@@ -487,6 +502,11 @@ bool LRUCache::_check_element_count_limit() {
 // and key is removed from the visits list.
 // 2. Return true. If key not in visits list, insert it into visits list.
 bool LRUCache::_lru_k_insert_visits_list(size_t total_size, visits_lru_cache_key visits_key) {
+    // An entry larger than the shard capacity can never be admitted; reject before
+    // evicting existing visit history for unrelated keys.
+    if (total_size > _capacity) {
+        return true;
+    }
     if (_usage + total_size > _capacity ||
         _check_element_count_limit()) { // this line no lock required
         auto it = _visits_lru_cache_map.find(visits_key);
@@ -633,16 +653,7 @@ PrunedInfo LRUCache::prune() {
             to_remove_head = old;
         }
     }
-    int64_t pruned_count = 0;
-    int64_t pruned_size = 0;
-    while (to_remove_head != nullptr) {
-        ++pruned_count;
-        pruned_size += to_remove_head->total_size;
-        LRUHandle* next = to_remove_head->next;
-        to_remove_head->free();
-        to_remove_head = next;
-    }
-    return {pruned_count, pruned_size};
+    return free_pruned_entries(to_remove_head);
 }
 
 PrunedInfo LRUCache::prune_if(CachePrunePredicate pred, bool lazy_mode) {
@@ -675,16 +686,7 @@ PrunedInfo LRUCache::prune_if(CachePrunePredicate pred, bool lazy_mode) {
             p = next;
         }
     }
-    int64_t pruned_count = 0;
-    int64_t pruned_size = 0;
-    while (to_remove_head != nullptr) {
-        ++pruned_count;
-        pruned_size += to_remove_head->total_size;
-        LRUHandle* next = to_remove_head->next;
-        to_remove_head->free();
-        to_remove_head = next;
-    }
-    return {pruned_count, pruned_size};
+    return free_pruned_entries(to_remove_head);
 }
 
 void LRUCache::for_each_entry(const std::function<void(const LRUHandle*)>& visitor) {
@@ -793,6 +795,11 @@ PrunedInfo ShardedLRUCache::set_capacity(size_t capacity) {
 size_t ShardedLRUCache::get_capacity() {
     std::lock_guard l(_mutex);
     return _capacity;
+}
+
+size_t ShardedLRUCache::max_entry_charge(const CacheKey& key) {
+    const uint32_t hash = _hash_slice(key);
+    return _shards[_shard(hash)]->max_entry_charge(key);
 }
 
 Cache::Handle* ShardedLRUCache::insert(const CacheKey& key, void* value, size_t charge,

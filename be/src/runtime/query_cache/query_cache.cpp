@@ -17,11 +17,14 @@
 
 #include "runtime/query_cache/query_cache.h"
 
+#include <atomic>
 #include <limits>
 
 #include "cloud/config.h"
+#include "common/exception.h"
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset.h"
@@ -67,24 +70,59 @@ int64_t QueryCacheHandle::get_cache_total_rows() {
     return ((QueryCache::CacheValue*)(result_ptr))->total_rows;
 }
 
-void QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
-                        const std::vector<int>& slot_orders, int64_t cache_size,
-                        int64_t delta_count) {
+Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
+                          const std::vector<int>& slot_orders, int64_t cache_size,
+                          int64_t delta_count, int64_t entry_max_bytes) {
+    DorisMetrics::instance()->query_cache_write_back_total->increment(1);
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
+    // A disabled BE uses a dummy LRU, and an entry larger than its target shard
+    // can never be retained. Skip before staging blocks or copying digests.
+    const size_t shard_max = max_entry_charge(key);
+    if (shard_max == 0 || entry_max_bytes <= 0 || cache_size < 0 || cache_size > entry_max_bytes) {
+        return Status::OK();
+    }
+    const size_t effective_max_bytes = std::min(static_cast<size_t>(entry_max_bytes), shard_max);
+    const auto cache_bytes = static_cast<size_t>(cache_size);
+    if (cache_bytes > effective_max_bytes) {
+        return Status::OK();
+    }
+    const size_t budget = effective_max_bytes - cache_bytes;
+    bool has_digests = false;
+    bool fits = false;
+    // Reject over-budget single- or multi-digest entries before copying blocks or digests.
+    RETURN_IF_CATCH_EXCEPTION(fits = QuantileState::cache_digests_fit(res, budget, &has_digests));
+    if (!fits) {
+        return Status::OK();
+    }
+
     CacheResult cache_result;
     for (auto& block_data : res) {
         cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());
         ScopedMutableBlock scoped_mutable_block(cache_result.back().get());
         auto& mutable_block = scoped_mutable_block.mutable_block();
-        auto st = mutable_block.merge(*block_data);
-        DORIS_CHECK(st.ok());
+        RETURN_IF_ERROR(mutable_block.merge(*block_data));
     }
-    auto cache_value_ptr = std::make_unique<QueryCache::CacheValue>(
-            version, std::move(cache_result), slot_orders, delta_count, cache_size);
 
-    QueryCacheHandle(this, LRUCachePolicy::insert(key, (void*)cache_value_ptr.release(), cache_size,
-                                                  cache_size, CachePriority::NORMAL));
-    DorisMetrics::instance()->query_cache_write_back_total->increment(1);
+    // Charge each retained digest once to the entry, including aliases across blocks.
+    // Its buffers are already accounted by the cache allocator. Only the original
+    // estimate belongs in the LRU's manual value tracking.
+    std::shared_ptr<std::atomic<size_t>> digest_bytes;
+    if (has_digests) {
+        RETURN_IF_CATCH_EXCEPTION(
+                fits = QuantileState::own_cache_digests(cache_result, budget, digest_bytes));
+        if (!fits) {
+            return Status::OK();
+        }
+    }
+    const auto retained = digest_bytes ? digest_bytes->load(std::memory_order_relaxed) : 0;
+    const auto charge = cache_size + static_cast<int64_t>(retained);
+    auto cache_value_ptr = std::make_unique<QueryCache::CacheValue>(
+            version, std::move(cache_result), slot_orders, delta_count, charge);
+    cache_value_ptr->digest_bytes = std::move(digest_bytes);
+
+    QueryCacheHandle handle(this, LRUCachePolicy::insert(key, cache_value_ptr.release(), charge,
+                                                         cache_size, CachePriority::NORMAL));
+    return Status::OK();
 }
 
 bool QueryCache::lookup(const CacheKey& key, int64_t version, doris::QueryCacheHandle* handle) {

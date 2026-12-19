@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -29,6 +30,8 @@
 
 namespace doris {
 
+class Block;
+class MutableBlock;
 class TDigest;
 
 const static int QUANTILE_STATE_EXPLICIT_MAX_NUM = 2048;
@@ -48,10 +51,29 @@ public:
     QuantileState();
     explicit QuantileState(float compression);
     explicit QuantileState(const Slice& slice);
-    QuantileState& operator=(const QuantileState& other) = default;
-    QuantileState(const QuantileState& other) = default;
+    QuantileState& operator=(const QuantileState& other);
+    QuantileState(const QuantileState& other);
     QuantileState& operator=(QuantileState&& other) noexcept = default;
     QuantileState(QuantileState&& other) noexcept = default;
+
+    // Charge the newly retained rows [first_row, end) to the current limiter.
+    // The destination block must own its columns, including nested columns.
+    static void own_batch_digests(MutableBlock& block, size_t first_row);
+
+    // Deduplicate reader-local views of the same cached pending digest within a hit block
+    // so aliased rows compress once and observe the same state.
+    static void share_cache_views(MutableBlock& block);
+
+    // Check whether the compact byte total of all distinct native digests fits
+    // the remaining entry budget without copying any digest buffers.
+    static bool cache_digests_fit(const std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
+                                  bool* has_digests = nullptr);
+
+    // Each distinct digest in an entry has one immutable snapshot. On failure to
+    // fit the budget, discard the unpublished blocks. The counter follows readers
+    // that keep a snapshot alive after eviction.
+    static bool own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
+                                  std::shared_ptr<std::atomic<size_t>>& digest_bytes);
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;
@@ -79,6 +101,7 @@ private:
     // Copies share a digest until the first sample write. Concurrent const
     // operations are supported; mutating the same state requires exclusive access.
     struct TDigestHolder;
+    struct DigestCopies;
     TDigest& _mutable_tdigest();
     void _add_to_digest(TDigest& digest, double value) const;
     size_t _explicit_limit() const;

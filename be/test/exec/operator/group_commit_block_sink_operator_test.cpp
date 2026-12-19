@@ -19,20 +19,82 @@
 
 #include <gtest/gtest.h>
 
+#include <thread>
+
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/value/quantile_state.h"
 #include "exec/sink/vtablet_block_convertor.h"
+#include "load/group_commit/group_commit_mgr.h"
+#include "runtime/thread_context.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
+#include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 
 namespace doris {
+
+static void consume_queued_quantile(LoadBlockQueue& queue, RuntimeState& state,
+                                    const MemTrackerLimiter& consumer) {
+    Block result;
+    bool found = false;
+    bool eos = false;
+    ASSERT_TRUE(queue.get_block(&state, &result, &found, &eos, nullptr).ok());
+    ASSERT_TRUE(found);
+    const auto& column = assert_cast<const ColumnQuantileState&>(*result.get_by_position(0).column);
+    EXPECT_EQ(4095, column.get_element(0).get_value_by_percentile(1));
+    EXPECT_EQ(0, consumer.consumption());
+}
+
+DORIS_TEST_CONFIG(GroupCommitQuantileStateTest, ConsumerAndCancellationReleaseProducerBuffers) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::group_commit_wait_replay_wal_finish = false;
+}
+
+TEST(GroupCommitQuantileStateTest, ConsumerAndCancellationReleaseProducerBuffers) {
+    MockRuntimeState state;
+    auto producer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "producer");
+    auto consumer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "consumer");
+    for (bool cancel : {false, true}) {
+        UniqueId id(1, 2);
+        std::string label = "quantile";
+        auto bytes = std::make_shared<std::atomic_size_t>(0);
+        LoadBlockQueue queue(id, label, 1, 1, 1, bytes, false, 60000, 1024 * 1024);
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(producer);
+            auto column = ColumnQuantileState::create();
+            auto& row = column->get_data().emplace_back();
+            for (int i = 0; i < 4096; ++i) {
+                row.add_value(i);
+            }
+            auto block = std::make_shared<Block>();
+            block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+            ASSERT_TRUE(queue.add_block(&state, std::move(block), false, id).ok());
+        }
+        ASSERT_GT(producer->consumption(), 0);
+        ASSERT_GT(bytes->load(), 0);
+        std::thread worker([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(consumer);
+            if (cancel) {
+                queue.cancel(Status::Cancelled("cancel queued block"));
+                return;
+            }
+            consume_queued_quantile(queue, state, *consumer);
+        });
+        worker.join();
+        EXPECT_EQ(0, bytes->load());
+        EXPECT_EQ(0, consumer->consumption());
+        EXPECT_EQ(0, producer->consumption());
+    }
+}
 
 class GroupCommitAnnValidationTest : public testing::Test {
 protected:

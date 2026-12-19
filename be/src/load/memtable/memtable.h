@@ -38,7 +38,9 @@
 #include "storage/tablet/tablet_schema.h"
 
 namespace doris {
+class IColumn;
 
+class ReservedMemoryToken;
 class SlotDescriptor;
 class TabletSchema;
 struct TabletAddRowsPayload;
@@ -277,6 +279,7 @@ private:
                           std::function<int(RowInBlock*, RowInBlock*)> cmp);
     template <bool is_final>
     void _finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, int row_pos);
+    void _add_aggregate_value(RowInBlock* dst, size_t cid, const IColumn* column, size_t row_pos);
     void _init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block);
     void _clear_row_agg(RowInBlock* row);
 
@@ -310,6 +313,9 @@ private:
     int32_t _seq_col_unique_id {-1};
 
     bool _is_partial_update_and_auto_inc = false;
+    // Non-null only during shrink_memtable_by_agg() when the caller holds an
+    // active reservation on _resource_ctx->memory_context()->mem_tracker().
+    ReservedMemoryToken* _active_task_reservation = nullptr;
 }; // class MemTable
 
 } // namespace doris

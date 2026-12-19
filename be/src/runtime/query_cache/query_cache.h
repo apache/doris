@@ -122,6 +122,17 @@ public:
         // limits (a merged entry can only be larger than the cached one).
         int64_t total_bytes;
         int64_t total_rows;
+        // Only entries with native digests need a count shared with their readers.
+        std::shared_ptr<std::atomic<size_t>> digest_bytes;
+
+        size_t release_for_prune() override {
+            if (!digest_bytes) {
+                return 0;
+            }
+            // Drop all aliases in this entry before counting surviving buffers.
+            result.clear();
+            return digest_bytes->load(std::memory_order_relaxed);
+        }
 
         CacheValue(int64_t v, CacheResult&& r, const std::vector<int>& so, int64_t dc = 0,
                    int64_t bytes = 0)
@@ -244,6 +255,11 @@ public:
         return LRUCachePolicy::reset_initial_capacity(adjust_weighted);
     }
 
+    void prune_all(bool force) override {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
+        LRUCachePolicy::prune_all(force);
+    }
+
     void prune_stale() override {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
         LRUCachePolicy::prune_stale();
@@ -257,8 +273,9 @@ public:
     // not in the cache at all.
     bool lookup_any_version(const CacheKey& key, QueryCacheHandle* handle);
 
-    void insert(const CacheKey& key, int64_t version, CacheResult& result,
-                const std::vector<int>& solt_orders, int64_t cache_size, int64_t delta_count = 0);
+    Status insert(const CacheKey& key, int64_t version, CacheResult& result,
+                  const std::vector<int>& slot_orders, int64_t cache_size, int64_t delta_count = 0,
+                  int64_t entry_max_bytes = INT64_MAX);
 };
 
 // The per-fragment-instance decision of how the query cache participates in the
