@@ -4278,7 +4278,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         String label = request.getLabelName();
         TGetSnapshotResult result = new TGetSnapshotResult();
         result.setStatus(new TStatus(TStatusCode.OK));
-        Snapshot snapshot = Env.getCurrentEnv().getBackupHandler().getSnapshot(label);
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(request.getDb());
+        Snapshot snapshot = db == null ? null
+                : Env.getCurrentEnv().getBackupHandler().getSnapshot(db.getId(), label);
         if (snapshot == null) {
             result.getStatus().setStatusCode(TStatusCode.SNAPSHOT_NOT_EXIST);
             result.getStatus().addToErrorMsgs(String.format("snapshot %s not exist", label));
