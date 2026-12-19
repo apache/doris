@@ -589,26 +589,26 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
     return Status::OK();
 }
 
-bool VariantColumnReader::has_prefix_path(const PathInData& relative_path,
-                                          OlapReaderStatistics* stats,
-                                          const io::IOContext* io_ctx) const {
+Status VariantColumnReader::has_prefix_path(const PathInData& relative_path, bool* has_prefix,
+                                            OlapReaderStatistics* stats,
+                                            const io::IOContext* io_ctx) const {
     std::shared_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
-    return _has_prefix_path_unlocked(relative_path, stats, io_ctx);
+    return _has_prefix_path_unlocked(relative_path, has_prefix, stats, io_ctx);
 }
 
-bool VariantColumnReader::_has_prefix_path_unlocked(const PathInData& relative_path,
-                                                    OlapReaderStatistics* stats,
-                                                    const io::IOContext* io_ctx) const {
+Status VariantColumnReader::_has_prefix_path_unlocked(const PathInData& relative_path,
+                                                      bool* has_prefix, OlapReaderStatistics* stats,
+                                                      const io::IOContext* io_ctx) const {
+    *has_prefix = true;
     if (relative_path.empty()) {
-        return true;
+        return Status::OK();
     }
-    const std::string path = relative_path.get_path();
     const std::string dot_prefix = relative_path.get_path() + ".";
 
     // 1) exact node exists and has children.
     if (const auto* node = _subcolumns_meta_info->find_exact(relative_path)) {
         if (!node->children.empty()) {
-            return true;
+            return Status::OK();
         }
     }
 
@@ -616,19 +616,15 @@ bool VariantColumnReader::_has_prefix_path_unlocked(const PathInData& relative_p
     // example sparse columns path: a.b.c, a.b.e, access prefix: a.b.
     // then we must read the sparse columns
     if (_statistics->has_prefix_path_in_sparse_column(dot_prefix)) {
-        return true;
+        return Status::OK();
     }
 
-    // 3) Check external meta store (if available).
+    // Use the strict prefix "p." so "a.b" does not match "a.bc".
     if (_ext_meta_reader && _ext_meta_reader->available()) {
-        bool has = false;
-        // Pass strict prefix `p.` to avoid false positives like `a.b` matching `a.bc`.
-        if (_ext_meta_reader->has_prefix(dot_prefix, &has, stats, io_ctx).ok() && has) {
-            return true;
-        }
+        return _ext_meta_reader->has_prefix(dot_prefix, has_prefix, stats, io_ctx);
     }
-
-    return false;
+    *has_prefix = false;
+    return Status::OK();
 }
 
 bool VariantColumnReader::_need_read_flat_leaves(const StorageReadOptions* opts,
@@ -865,7 +861,6 @@ Status VariantColumnReader::_try_build_external_leaf_plan(ReadPlan* plan, int32_
     std::shared_ptr<ColumnReader> leaf_column_reader;
     Status st = column_reader_cache->get_path_column_reader(
             col_uid, relative_path, &leaf_column_reader, stats, nullptr, io_ctx);
-    DCHECK(!_has_prefix_path_unlocked(relative_path, stats, io_ctx));
     if (st.ok()) {
         plan->kind = ReadKind::LEAF;
         plan->type = leaf_column_reader->get_vec_data_type();
@@ -956,7 +951,9 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
     // Check if path is prefix, example sparse columns path: a.b.c, a.b.e, access prefix: a.b.
     // Or access root path. If sparse stats reached the configured limit, an exact sparse path can
     // still have unrecorded sparse children such as a.b.c.
-    const bool has_prefix_path = _has_prefix_path_unlocked(relative_path, opt->stats, &opt->io_ctx);
+    bool has_prefix_path = false;
+    RETURN_IF_ERROR(
+            _has_prefix_path_unlocked(relative_path, &has_prefix_path, opt->stats, &opt->io_ctx));
     const bool sparse_stats_may_have_unrecorded_children =
             exceeded_sparse_column_limit && existed_in_sparse_column;
     if (has_prefix_path || sparse_stats_may_have_unrecorded_children) {
@@ -1532,13 +1529,11 @@ Status VariantColumnReader::load_external_meta_once(OlapReaderStatistics* stats,
     if (!_ext_meta_reader || !_ext_meta_reader->available()) {
         return Status::OK();
     }
-    // Ensure only one writer can populate `_subcolumns_meta_info` / `_statistics`
-    // while readers of these structures hold shared locks.
-    std::unique_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
-    // A partial merge may already have modified the tree/statistics. Rebuild the
-    // cached reader after any failure instead of retrying that shared state.
-    return _load_with_health_check([&] {
-        return _external_meta_load_once.call([&] {
+    return _external_meta_load_once.call([&] {
+        // Only the initial merge mutates the tree and statistics. Publish reader
+        // health before releasing the lock, even if the merge fails partway.
+        std::unique_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
+        return _load_with_health_check([&] {
             const auto& root_col = _tablet_schema->column_by_uid(_root_unique_id);
             VariantStatistics* variant_stats =
                     variant_util::should_record_variant_path_stats(root_col) ? _statistics.get()
