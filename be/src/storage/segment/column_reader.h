@@ -373,6 +373,19 @@ public:
         return Status::NotSupported("read_by_rowids not implement");
     }
 
+    enum class RowidSeekStats { NONE, COUNT, COUNT_AND_TIME };
+
+    // Scalar file readers account for seeks made during deferred predicate reads.
+    virtual Status read_by_rowids_with_seek_stats(const rowid_t* rowids, size_t count,
+                                                  MutableColumnPtr& dst,
+                                                  RowidSeekStats seek_stats) {
+        return read_by_rowids(rowids, count, dst);
+    }
+
+    // Allow seek + next_batch for contiguous rowids when it returns the same values
+    // without opening streams that read_by_rowids would skip.
+    virtual bool supports_sequential_read_for_rowids() const { return false; }
+
     virtual ordinal_t get_current_ordinal() const = 0;
 
     virtual Status get_row_ranges_by_zone_map(
@@ -432,6 +445,12 @@ public:
     virtual void remove_pruned_sub_iterators() {};
 
     virtual Status init_prefetcher(const SegmentPrefetchParams& params) { return Status::OK(); }
+
+    virtual bool uses_legacy_prefetch() const { return false; }
+
+    // Page-driven read-ahead reserves shared budget until its ranges are consumed. Predicate
+    // grouping checks this before prepare_read_ahead(), so the adapter reports resource ownership.
+    virtual bool uses_page_read_ahead() const { return false; }
 
     virtual Status prepare_read_ahead(const ColumnReadAheadHint& hint) { return Status::OK(); }
 
@@ -583,6 +602,9 @@ public:
 
     Status seek_to_ordinal(ordinal_t ord) override;
 
+    // Legacy prefetch advances at the per-page seeks in read_by_rowids.
+    bool supports_sequential_read_for_rowids() const override { return !uses_legacy_prefetch(); }
+
     Status seek_to_page_start();
 
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override;
@@ -591,6 +613,10 @@ public:
 
     Status read_by_rowids(const rowid_t* rowids, const size_t count,
                           MutableColumnPtr& dst) override;
+
+    Status read_by_rowids_with_seek_stats(const rowid_t* rowids, size_t count,
+                                          MutableColumnPtr& dst,
+                                          RowidSeekStats seek_stats) override;
 
     Status set_access_paths(const TColumnAccessPaths& all_access_paths,
                             const TColumnAccessPaths& predicate_access_paths) override;
@@ -618,6 +644,7 @@ public:
     bool is_all_dict_encoding() const override { return _is_all_dict_encoding; }
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
+    bool uses_legacy_prefetch() const override { return _enable_prefetch; }
     void collect_prefetchers(
             std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
             PrefetcherInitMethod init_method) override;
@@ -639,6 +666,7 @@ protected:
 
 private:
     Status _seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page) const;
+    Status _seek_for_rowid_read(rowid_t rowid, RowidSeekStats seek_stats);
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
     Status _read_dict_data();
@@ -837,6 +865,9 @@ public:
                           MutableColumnPtr& dst) override;
 
     Status seek_to_ordinal(ordinal_t ord) override;
+
+    // read_by_rowids already reads each contiguous run with seek + next_batch.
+    bool supports_sequential_read_for_rowids() const override { return true; }
 
     ordinal_t get_current_ordinal() const override {
         if (read_null_map_only() && _null_iterator) {

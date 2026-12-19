@@ -111,23 +111,16 @@ struct BinaryColumnCache {
         return binary_column_iterator->init(opts);
     }
 
-    Status seek_to_ordinal(ordinal_t ord) {
-        // in the different batch, we need to reset the state to SEEKED_NEXT_BATCHED
-        if (state == State::SEEKED_NEXT_BATCHED && offset == ord) {
-            return Status::OK();
-        }
-        reset(State::SEEKED_NEXT_BATCHED);
-        RETURN_IF_ERROR(binary_column_iterator->seek_to_ordinal(ord));
-        offset = ord;
-        return Status::OK();
-    }
+    Status seek_to_ordinal(ordinal_t ord, OlapReaderStatistics& stats);
 
     Status next_batch(size_t* _n, bool* _has_null) {
         // length is 0, means data is not cached, need to read from iterator
         if (length != 0) {
             DCHECK(state == State::SEEKED_NEXT_BATCHED);
-            *_n = length;
-            return Status::OK();
+            if (length == *_n) {
+                return Status::OK();
+            }
+            RETURN_IF_ERROR(binary_column_iterator->seek_to_ordinal(offset));
         }
         binary_column->clear();
         DCHECK(state == State::SEEKED_NEXT_BATCHED);
