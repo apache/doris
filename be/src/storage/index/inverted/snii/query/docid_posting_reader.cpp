@@ -38,23 +38,21 @@ using reader::LogicalIndexReader;
 
 namespace {
 
-Status decode_flat_docs(const DictEntry& entry, Slice dd_region, std::vector<uint32_t>* docids) {
+Status decode_flat_docs(const DictEntry& entry, Slice dd_region, uint64_t doc_count,
+                        std::vector<uint32_t>* docids) {
     RETURN_IF_ERROR(format::decode_dd_region(dd_region, entry.dd_meta, /*win_base=*/0, docids));
-    if (docids->size() != entry.df) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                "docid_posting_reader: posting doc count differs from df");
-    }
-    return Status::OK();
+    return reader::check_flat_docids(*docids, entry, doc_count);
 }
 
-Status decode_inline_docs(const DictEntry& entry, std::vector<uint32_t>* docids) {
+Status decode_inline_docs(const DictEntry& entry, uint64_t doc_count,
+                          std::vector<uint32_t>* docids) {
     if (entry.dd_meta.disk_len > entry.frq_bytes.size()) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "docid_posting_reader: inline dd region exceeds frq bytes");
     }
     return decode_flat_docs(
             entry, Slice(entry.frq_bytes.data(), static_cast<size_t>(entry.dd_meta.disk_len)),
-            docids);
+            doc_count, docids);
 }
 
 Status validate_windowed_docs_prefix(const DictEntry& entry) {
@@ -131,21 +129,30 @@ Status window_dd_slice(Slice dd_block, const WindowMeta& meta, Slice* out) {
 }
 
 Status decode_flat_plan(const io::BatchRangeFetcher& fetcher, const FlatPlan& plan,
-                        std::vector<uint32_t>* out) {
-    return decode_flat_docs(*plan.entry, fetcher.get(plan.handle), out);
+                        uint64_t doc_count, std::vector<uint32_t>* out) {
+    return decode_flat_docs(*plan.entry, fetcher.get(plan.handle), doc_count, out);
 }
 
-Status decode_window_prefix_plan(const io::BatchRangeFetcher& fetcher, const WindowPlan& plan,
-                                 index_query::DocIdSink* sink) {
-    const DictEntry& entry = plan.posting->entry;
-    const Slice prefix = fetcher.get(plan.prefix_handle);
+// Opens the prelude at the head of a windowed docs prefix and checks its window directory, so no
+// window reaches the sink before the directory is known to be sound.
+Status open_prefix_prelude(Slice prefix, const DictEntry& entry, uint64_t doc_count,
+                           FrqPreludeReader* prelude) {
     if (entry.prelude_len > prefix.size()) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "docid_posting_reader: short docs prefix");
     }
-    const size_t prelude_len = static_cast<size_t>(entry.prelude_len);
+    RETURN_IF_ERROR(FrqPreludeReader::open(
+            prefix.subslice(0, static_cast<size_t>(entry.prelude_len)), prelude));
+    return reader::check_window_directory(*prelude, entry, doc_count);
+}
+
+Status decode_window_prefix_plan(const io::BatchRangeFetcher& fetcher, const WindowPlan& plan,
+                                 uint64_t doc_count, index_query::DocIdSink* sink) {
+    const DictEntry& entry = plan.posting->entry;
+    const Slice prefix = fetcher.get(plan.prefix_handle);
     FrqPreludeReader prelude;
-    RETURN_IF_ERROR(FrqPreludeReader::open(prefix.subslice(0, prelude_len), &prelude));
+    RETURN_IF_ERROR(open_prefix_prelude(prefix, entry, doc_count, &prelude));
+    const auto prelude_len = static_cast<size_t>(entry.prelude_len);
     const uint64_t dd_block_len = prelude.dd_block_len();
     if (dd_block_len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) - prelude_len) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
@@ -176,6 +183,7 @@ Status decode_window_prefix_plan(const io::BatchRangeFetcher& fetcher, const Win
         positions.clear();
         RETURN_IF_ERROR(reader::decode_window_slices(meta, dd_region, Slice(),
                                                      /*want_positions=*/false, &docs, &positions));
+        RETURN_IF_ERROR(reader::check_window_docids(docs, meta, w));
         RETURN_IF_ERROR(sink->append_sorted(docs));
     }
     return Status::OK();
@@ -199,9 +207,10 @@ Status read_docid_posting(const LogicalIndexReader& idx, const DictEntry& entry,
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("docid_posting_reader: null sink");
     }
     ResolvedDocidPosting posting {entry, frq_base, prx_base};
+    const uint64_t doc_count = idx.stats().doc_count;
     if (posting.entry.kind == DictEntryKind::kInline) {
         std::vector<uint32_t> docs;
-        RETURN_IF_ERROR(decode_inline_docs(posting.entry, &docs));
+        RETURN_IF_ERROR(decode_inline_docs(posting.entry, doc_count, &docs));
         return sink->append_sorted(docs);
     }
 
@@ -211,7 +220,7 @@ Status read_docid_posting(const LogicalIndexReader& idx, const DictEntry& entry,
         plan.posting = &posting;
         RETURN_IF_ERROR(plan_window_prefix(idx, &plan, &docs_fetcher));
         if (docs_fetcher.pending() > 0) RETURN_IF_ERROR(docs_fetcher.fetch());
-        return decode_window_prefix_plan(docs_fetcher, plan, sink);
+        return decode_window_prefix_plan(docs_fetcher, plan, doc_count, sink);
     }
 
     FlatPlan plan;
@@ -220,7 +229,7 @@ Status read_docid_posting(const LogicalIndexReader& idx, const DictEntry& entry,
     RETURN_IF_ERROR(plan_flat_docs(idx, posting, &docs_fetcher, &plan));
     if (docs_fetcher.pending() > 0) RETURN_IF_ERROR(docs_fetcher.fetch());
     std::vector<uint32_t> docs;
-    RETURN_IF_ERROR(decode_flat_plan(docs_fetcher, plan, &docs));
+    RETURN_IF_ERROR(decode_flat_plan(docs_fetcher, plan, doc_count, &docs));
     return sink->append_sorted(docs);
 }
 
@@ -235,6 +244,7 @@ Status emit_docid_postings_streamed(const LogicalIndexReader& idx,
     std::vector<FlatPlan> flat_plans;
     std::vector<WindowPlan> window_plans;
     io::BatchRangeFetcher docs_fetcher(idx.reader());
+    const uint64_t doc_count = idx.stats().doc_count;
     // One scratch buffer reused across flat/inline postings: clear() keeps capacity,
     // so at most one growth total instead of a fresh vector per posting.
     std::vector<uint32_t> scratch;
@@ -243,7 +253,7 @@ Status emit_docid_postings_streamed(const LogicalIndexReader& idx,
         const ResolvedDocidPosting& posting = postings[i];
         if (posting.entry.kind == DictEntryKind::kInline) {
             scratch.clear();
-            RETURN_IF_ERROR(decode_inline_docs(posting.entry, &scratch));
+            RETURN_IF_ERROR(decode_inline_docs(posting.entry, doc_count, &scratch));
             RETURN_IF_ERROR(sink->append_sorted(scratch));
             continue;
         }
@@ -259,11 +269,11 @@ Status emit_docid_postings_streamed(const LogicalIndexReader& idx,
 
     for (const FlatPlan& plan : flat_plans) {
         scratch.clear();
-        RETURN_IF_ERROR(decode_flat_plan(docs_fetcher, plan, &scratch));
+        RETURN_IF_ERROR(decode_flat_plan(docs_fetcher, plan, doc_count, &scratch));
         RETURN_IF_ERROR(sink->append_sorted(scratch));
     }
     for (const WindowPlan& plan : window_plans) {
-        RETURN_IF_ERROR(decode_window_prefix_plan(docs_fetcher, plan, sink));
+        RETURN_IF_ERROR(decode_window_prefix_plan(docs_fetcher, plan, doc_count, sink));
     }
     return Status::OK();
 }

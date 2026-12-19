@@ -42,11 +42,13 @@ inline constexpr uint8_t kZstd = 1u << 0;
 // SampledTermIndex[i]'s first_term corresponds to DictBlockDirectory[i] (see design spec
 // "sampled dict index"). The read path issues a single range read over [offset, offset+length).
 struct BlockRef {
-    uint64_t offset = 0;     // absolute byte offset of the block within the container
-    uint64_t length = 0;     // ON-DISK byte length of the block (compressed when kZstd)
-    uint32_t n_entries = 0;  // number of DictEntry records within this block
-    uint8_t flags = 0;       // block-level flags (block_ref_flags::*)
-    uint32_t checksum = 0;   // crc32c of the block's UNCOMPRESSED content (verified after read)
+    uint64_t offset = 0;    // absolute byte offset of the block within the container
+    uint64_t length = 0;    // ON-DISK byte length of the block (compressed when kZstd)
+    uint32_t n_entries = 0; // number of DictEntry records within this block
+    uint8_t flags = 0;      // block-level flags (block_ref_flags::*)
+    // crc32c of the uncompressed block including its own crc32c footer. That is the same CRC-32C
+    // residue for every intact block, so readers check the footer and the block's identity instead.
+    uint32_t checksum = 0;
     uint64_t uncomp_len = 0; // uncompressed block byte length (stored only when kZstd set)
 };
 

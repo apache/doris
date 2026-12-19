@@ -1536,6 +1536,19 @@ static bool combines_index_results(const VExpr& expr) {
             expr.children(), [](const VExprSPtr& child) { return combines_index_results(*child); });
 }
 
+// A virtual slot evaluates the expression of its column.
+static bool contains_match(const VExpr& expr) {
+    if (expr.is_virtual_slot_ref()) {
+        const auto& virtual_expr =
+                assert_cast<const VirtualSlotRef*>(&expr)->get_virtual_column_expr();
+        DORIS_CHECK(virtual_expr != nullptr);
+        return contains_match(*virtual_expr);
+    }
+    return expr.node_type() == TExprNodeType::MATCH_PRED ||
+           std::ranges::any_of(expr.children(),
+                               [](const VExprSPtr& child) { return contains_match(*child); });
+}
+
 // TODO: optimization when all expr can not evaluate by inverted/ann index,
 void SegmentIterator::_refresh_candidate_pushdown() {
     if (_index_query_context == nullptr || _index_query_context->candidate_rows != nullptr) {
@@ -1627,7 +1640,13 @@ Status SegmentIterator::_apply_index_expr() {
         // further down consumes none, and deliberately names none.
         expr_ctx->set_approx_index_result_consumer(expr_ctx->root().get());
         if (Status st = evaluate_with_candidate_policy(expr_ctx, /*filters=*/true); !st.ok()) {
-            if (_downgrade_without_index(st) || st.code() == ErrorCode::NOT_IMPLEMENTED_ERROR) {
+            // A MATCH evaluated on the rows gets no BM25 score, so a scored scan fails on a
+            // corrupt index rather than score its matches 0.
+            const bool loses_scores = _score_runtime != nullptr &&
+                                      st.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>() &&
+                                      contains_match(*expr_ctx->root());
+            if (!loses_scores &&
+                (_downgrade_without_index(st) || st.code() == ErrorCode::NOT_IMPLEMENTED_ERROR)) {
                 continue;
             } else {
                 // other code is not to be handled, we should just break
