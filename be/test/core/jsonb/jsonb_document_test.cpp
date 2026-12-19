@@ -24,6 +24,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/types.h"
 #include "util/jsonb_utils.h"
@@ -318,6 +319,39 @@ TEST_F(JsonbDocumentTest, jsonb_path_member_to_string_escapes_control_characters
     std::string round_trip;
     ASSERT_TRUE(path.to_string(&round_trip));
     EXPECT_EQ(round_trip, expected_path);
+}
+
+TEST_F(JsonbDocumentTest, jsonb_path_quote_must_start_member_leg) {
+    // A double quote opens a quoted member only when it is the first character of the leg.
+    // In $.aaaa"b" the quote used to move leg_ptr past itself while leg_len kept the
+    // unquoted prefix's length, so the leg covered the closing quote and bytes past the end
+    // of the path string; JSON_INSERT/JSON_SET then copied those bytes into the result key.
+    for (std::string path_str : {"$.aaaa\"b\"", "$.aa\"b\"", "$.a\"b\""}) {
+        JsonbPath path;
+        EXPECT_FALSE(path.seek(path_str.data(), path_str.size())) << path_str;
+    }
+
+    // Quoted members that start the leg keep parsing, including escaped characters, and
+    // every accepted leg stays inside the path string.
+    struct Case {
+        std::string path;
+        std::string key;
+    };
+    const std::vector<Case> cases = {
+            {R"($."a b")", "a b"},
+            {R"($."a.b")", "a.b"},
+            {R"($."a\nb")", std::string("a\nb")},
+    };
+    for (const auto& c : cases) {
+        std::string path_str = c.path;
+        JsonbPath path;
+        ASSERT_TRUE(path.seek(path_str.data(), path_str.size())) << c.path;
+        ASSERT_EQ(path.get_leg_vector_size(), 1) << c.path;
+        const auto* leg = path.get_leg_from_leg_vector(0);
+        EXPECT_GE(leg->leg_ptr, path_str.data()) << c.path;
+        EXPECT_LE(leg->leg_ptr + leg->leg_len, path_str.data() + path_str.size()) << c.path;
+        EXPECT_EQ(std::string(leg->leg_ptr, leg->leg_len), c.key) << c.path;
+    }
 }
 
 TEST_F(JsonbDocumentTest, jsonb_path_member_to_string_escapes_all_control_forms) {
