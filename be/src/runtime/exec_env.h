@@ -277,6 +277,14 @@ public:
     ThreadPool* obj_storage_upload_thread_pool() { return _obj_storage_upload_thread_pool.get(); }
     ThreadPool* lazy_release_obj_pool() { return _lazy_release_obj_pool.get(); }
     ThreadPool* non_block_close_thread_pool();
+    // Pools for the object storage writes of compaction and schema change. Null in tools and
+    // tests that do not create them; such writes then use the two pools above.
+    ThreadPool* compaction_obj_storage_upload_thread_pool() {
+        return _compaction_obj_storage_upload_thread_pool.get();
+    }
+    ThreadPool* compaction_non_block_close_thread_pool() {
+        return _compaction_non_block_close_thread_pool.get();
+    }
     ThreadPool* obj_storage_file_system_thread_pool() {
         return _obj_storage_file_system_thread_pool.get();
     }
@@ -525,6 +533,8 @@ private:
     // Pool to use a new thread to release object
     std::unique_ptr<ThreadPool> _lazy_release_obj_pool;
     std::unique_ptr<ThreadPool> _non_block_close_thread_pool;
+    std::unique_ptr<ThreadPool> _compaction_obj_storage_upload_thread_pool;
+    std::unique_ptr<ThreadPool> _compaction_non_block_close_thread_pool;
     std::unique_ptr<ThreadPool> _obj_storage_file_system_thread_pool;
     // for java-udf to close
     std::unique_ptr<ThreadPool> _udf_close_workers_thread_pool;
