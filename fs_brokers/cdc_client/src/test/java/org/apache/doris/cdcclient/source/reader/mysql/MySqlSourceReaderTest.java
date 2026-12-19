@@ -22,9 +22,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.doris.cdcclient.source.reader.mysql.debezium.MySqlConvertedRowEmitter;
+import org.apache.doris.cdcclient.source.reader.mysql.debezium.MySqlParallelEventProcessor.ConvertedRow;
 import org.apache.doris.cdcclient.source.reader.oceanbase.OceanBaseSourceReader;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.JobBaseConfig;
@@ -36,21 +39,34 @@ import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffsetKind;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlBinlogSplit;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplit;
+import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.data.Struct;
 import org.junit.jupiter.api.Test;
 
+import java.io.Serializable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.sql.Types;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.debezium.connector.mysql.MySqlOffsetContext;
+import io.debezium.connector.mysql.MySqlPartition;
+import io.debezium.data.Envelope;
+import io.debezium.data.Envelope.Operation;
 import io.debezium.relational.Column;
+import io.debezium.relational.StructGenerator;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableEditor;
 import io.debezium.relational.TableId;
+import io.debezium.relational.TableSchema;
 import io.debezium.relational.history.TableChanges;
+import io.debezium.util.Clock;
 
 public class MySqlSourceReaderTest {
 
@@ -187,6 +203,85 @@ public class MySqlSourceReaderTest {
         assertFalse(
                 config.getDbzConfiguration()
                         .getBoolean(EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT));
+    }
+
+    @Test
+    void preconvertedPrimaryKeyUpdateKeepsDeleteAndCreateOrder() throws Exception {
+        var config = sourceConfig("initial").getMySqlConnectorConfig();
+        MySqlOffsetContext offset = MySqlOffsetContext.initial(config);
+        TableId table = new TableId("testdb", null, "t_test");
+        offset.event(table, Instant.EPOCH);
+        Schema schema = SchemaBuilder.struct().optional().field("id", Schema.INT32_SCHEMA).build();
+        Envelope envelope = Envelope.defineSchema().withName("testdb.t_test.Envelope")
+                .withRecord(schema).withSource(offset.getSourceInfoSchema()).build();
+        StructGenerator noReconversion = data -> {
+            throw new AssertionError("publisher converted a row twice");
+        };
+        TableSchema bound = new TableSchema(table, schema, noReconversion, envelope, schema, noReconversion);
+        Struct before = new Struct(schema).put("id", 1);
+        Struct after = new Struct(schema).put("id", 2);
+        var emitter = new MySqlConvertedRowEmitter(
+                new MySqlPartition(config.getLogicalName()), offset, Clock.SYSTEM, Operation.UPDATE,
+                new Serializable[] {1}, new Serializable[] {2}, new ConvertedRow(before, after, before, after, null));
+        List<Operation> operations = new ArrayList<>();
+        emitter.emitChangeRecords(bound, (partition, ignored, op, key, value, position, headers) -> {
+            operations.add(op);
+            assertSame(op == Operation.DELETE ? before : after, key);
+            assertSame(key, value.getStruct(op == Operation.DELETE ? "before" : "after"));
+            assertSame(offset, position);
+            assertNotNull(headers);
+        });
+        assertEquals(List.of(Operation.DELETE, Operation.CREATE), operations);
+    }
+
+    @Test
+    void failedConversionRethrowsOriginalErrorWithoutEmittingARow() throws Exception {
+        var config = sourceConfig("initial").getMySqlConnectorConfig();
+        var offset = MySqlOffsetContext.initial(config);
+        var failure = new IllegalArgumentException("invalid column value");
+        var emitter = new MySqlConvertedRowEmitter(
+                new MySqlPartition(config.getLogicalName()), offset, Clock.SYSTEM, Operation.CREATE,
+                null, new Serializable[] {1}, new ConvertedRow(null, null, null, null, failure));
+        Schema schema = SchemaBuilder.struct().field("id", Schema.INT32_SCHEMA).build();
+        var table = new TableSchema(new TableId("testdb", null, "t_test"),
+                schema, row -> null, null, schema, row -> null);
+        var thrown = assertThrows(IllegalArgumentException.class, () -> emitter.emitChangeRecords(
+                table, (partition, ignored, op, key, value, position, headers) -> {
+                    throw new AssertionError("failed conversion emitted a row");
+                }));
+        assertSame(failure, thrown);
+    }
+
+    @Test
+    void binlogSettingsDoNotAffectSnapshotBackfill() throws Exception {
+        MySqlSourceReader reader =
+                new MySqlSourceReader() {
+                    @Override
+                    boolean isPolarDb(MySqlSourceConfig config, String jobId) {
+                        return false;
+                    }
+                };
+        Map<String, String> settings =
+                Map.of(DataSourceConfigKeys.EVENT_PARSER_THREADS, "4",
+                        DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY, "32",
+                        DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "true");
+        var snapshot = sourceConfig(reader, "initial", settings, true, false).getDbzConfiguration();
+        assertNull(snapshot.getString(DataSourceConfigKeys.EVENT_PARSER_THREADS));
+        assertNull(snapshot.getString(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY));
+        assertNull(snapshot.getString(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES));
+        var binlog = sourceConfig(reader, "initial", settings, true, true).getDbzConfiguration();
+        assertEquals("4", binlog.getString(DataSourceConfigKeys.EVENT_PARSER_THREADS));
+        assertEquals("32", binlog.getString(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY));
+        assertEquals("true", binlog.getString(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES));
+    }
+
+    @Test
+    void streamingReaderUsesDefaultBinlogSettings() throws Exception {
+        var defaults = sourceConfig(new MySqlSourceReader(), "initial", Map.of(), false, true)
+                .getDbzConfiguration();
+        assertEquals("1", defaults.getString(DataSourceConfigKeys.EVENT_PARSER_THREADS));
+        assertEquals("128", defaults.getString(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY));
+        assertEquals("false", defaults.getString(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES));
     }
 
     @Test
@@ -347,6 +442,16 @@ public class MySqlSourceReaderTest {
             Map<String, String> overrides,
             boolean detectPolarDb)
             throws Exception {
+        return sourceConfig(reader, offset, overrides, detectPolarDb, false);
+    }
+
+    private MySqlSourceConfig sourceConfig(
+            MySqlSourceReader reader,
+            String offset,
+            Map<String, String> overrides,
+            boolean detectPolarDb,
+            boolean isStreamingReader)
+            throws Exception {
         Map<String, String> cfg = new HashMap<>();
         cfg.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost:3306/testdb");
         cfg.put(DataSourceConfigKeys.USER, "u");
@@ -357,9 +462,9 @@ public class MySqlSourceReaderTest {
         cfg.putAll(overrides);
         Method m =
                 MySqlSourceReader.class.getDeclaredMethod(
-                        "generateMySqlConfig", Map.class, String.class, int.class, boolean.class);
+                        "generateMySqlConfig", Map.class, String.class, int.class, boolean.class, boolean.class);
         m.setAccessible(true);
-        return (MySqlSourceConfig) m.invoke(reader, cfg, "job-1", 0, detectPolarDb);
+        return (MySqlSourceConfig) m.invoke(reader, cfg, "job-1", 0, detectPolarDb, isStreamingReader);
     }
 
     private static Map<String, Object> snapshotOffset(String tableId, String splitKey) {

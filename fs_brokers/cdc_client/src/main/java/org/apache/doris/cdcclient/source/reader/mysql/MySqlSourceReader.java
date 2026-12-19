@@ -106,6 +106,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.mysql.cj.conf.ConnectionUrl;
 import com.mysql.cj.conf.PropertyKey;
+import io.debezium.config.Configuration;
 import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlPartition;
@@ -873,21 +874,24 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     private BinlogSplitReader getBinlogSplitReader(JobBaseConfig config) {
-        MySqlSourceConfig sourceConfig = getSourceConfig(config, 0);
-        LOG.info(
-                "MySQL CDC binlog reader for job {} using server_id={}",
-                config.getJobId(),
-                sourceConfig.getServerIdRange().getStartServerId());
-        final MySqlConnection jdbcConnection = DebeziumUtils.createMySqlConnection(sourceConfig);
-        final BinaryLogClient binaryLogClient =
-                DebeziumUtils.createBinaryClient(sourceConfig.getDbzConfiguration());
-        final StatefulTaskContext statefulTaskContext =
-                new StatefulTaskContext(sourceConfig, binaryLogClient, jdbcConnection);
+        MySqlSourceConfig sourceConfig =
+                generateMySqlConfig(config.getConfig(), config.getJobId(), 0, true, true);
+        final Configuration dbzConfig = sourceConfig.getDbzConfiguration();
         int readerTag = Math.abs(config.getJobId().hashCode());
         LOG.info(
-                "create binlog reader for job {}, thread tag = binlog-reader-{}",
+                "MySQL CDC binlog reader for job {} using server_id={}, thread=binlog-reader-{},"
+                        + " event_parser_threads={}, event_parser_queue_capacity={},"
+                        + " parse_only_included_tables={}",
                 config.getJobId(),
-                readerTag);
+                sourceConfig.getServerIdRange().getStartServerId(),
+                readerTag,
+                dbzConfig.getString(DataSourceConfigKeys.EVENT_PARSER_THREADS),
+                dbzConfig.getString(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY),
+                dbzConfig.getString(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES));
+        final MySqlConnection jdbcConnection = DebeziumUtils.createMySqlConnection(sourceConfig);
+        final BinaryLogClient binaryLogClient = DebeziumUtils.createBinaryClient(dbzConfig);
+        final StatefulTaskContext statefulTaskContext =
+                new StatefulTaskContext(sourceConfig, binaryLogClient, jdbcConnection);
         return new BinlogSplitReader(statefulTaskContext, readerTag);
     }
 
@@ -896,7 +900,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     private MySqlSourceConfig getSourceConfig(JobBaseConfig config, int subtaskId) {
-        return generateMySqlConfig(config.getConfig(), config.getJobId(), subtaskId, true);
+        return generateMySqlConfig(config.getConfig(), config.getJobId(), subtaskId, true, false);
     }
 
     private MySqlSourceConfig generateMySqlConfig(JobBaseConfig config) {
@@ -906,11 +910,15 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     // Per-subtask config so each reader binds a distinct server_id from the resolved range.
     private MySqlSourceConfig generateMySqlConfig(
             Map<String, String> cdcConfig, String jobId, int subtaskId) {
-        return generateMySqlConfig(cdcConfig, jobId, subtaskId, false);
+        return generateMySqlConfig(cdcConfig, jobId, subtaskId, false, false);
     }
 
     private MySqlSourceConfig generateMySqlConfig(
-            Map<String, String> cdcConfig, String jobId, int subtaskId, boolean detectPolarDb) {
+            Map<String, String> cdcConfig,
+            String jobId,
+            int subtaskId,
+            boolean detectPolarDb,
+            boolean isStreamingReader) {
         MySqlSourceConfigFactory configFactory = new MySqlSourceConfigFactory();
         // Stream snapshot rows instead of buffering the entire split in Connector/J.
         configFactory.fetchSize(Integer.MIN_VALUE);
@@ -1002,6 +1010,23 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         configFactory.jdbcProperties(jdbcProperteis);
 
         Properties dbzProps = ConfigUtil.getDefaultDebeziumProps();
+        // Snapshot backfill also reads binlog, but must stop at the split's high watermark.
+        if (isStreamingReader) {
+            dbzProps.setProperty(
+                    DataSourceConfigKeys.EVENT_PARSER_THREADS,
+                    cdcConfig.getOrDefault(
+                            DataSourceConfigKeys.EVENT_PARSER_THREADS,
+                            DataSourceConfigKeys.EVENT_PARSER_THREADS_DEFAULT));
+            dbzProps.setProperty(
+                    DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY,
+                    cdcConfig.getOrDefault(
+                            DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY,
+                            DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY_DEFAULT));
+            dbzProps.setProperty(
+                    DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES,
+                    cdcConfig.getOrDefault(
+                            DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "false"));
+        }
         // Do not override KEEP_ALIVE_INTERVAL_MS: connection liveness is independent from CDC
         // progress heartbeats.
         dbzProps.setProperty(

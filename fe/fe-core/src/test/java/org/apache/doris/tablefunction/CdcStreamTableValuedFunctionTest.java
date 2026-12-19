@@ -131,6 +131,31 @@ public class CdcStreamTableValuedFunctionTest {
     }
 
     @Test
+    public void testMySqlBinlogOptions() throws Exception {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.EVENT_PARSER_THREADS, "4");
+        properties.put(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY, "32");
+        properties.put(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "true");
+        CdcStreamTableValuedFunction function = new CdcStreamTableValuedFunction(properties);
+        FetchRecordRequest request = OBJECT_MAPPER.readValue(
+                function.getBackendConnectProperties().get("http.payload"), FetchRecordRequest.class);
+        Assertions.assertEquals("4", request.getConfig().get(DataSourceConfigKeys.EVENT_PARSER_THREADS));
+        Assertions.assertEquals("32", request.getConfig().get(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY));
+        Assertions.assertEquals("true", request.getConfig().get(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES));
+        properties.put(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY, "65537");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> CdcStreamTableValuedFunction.validateProperties(properties));
+        properties.remove(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY);
+        properties.put(DataSourceConfigKeys.EVENT_PARSER_THREADS, "0");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> CdcStreamTableValuedFunction.validateProperties(properties));
+        properties.put(DataSourceConfigKeys.EVENT_PARSER_THREADS, "1");
+        properties.put(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "yes");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> CdcStreamTableValuedFunction.validateProperties(properties));
+    }
+
+    @Test
     public void testMysqlJdbcUrlIsNormalizedInPayload() throws Exception {
         CdcStreamTableValuedFunction function = new CdcStreamTableValuedFunction(baseProperties());
 
