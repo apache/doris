@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -51,7 +52,13 @@ public:
     void inc_runtime(uint64_t delta_time) { _runtime += delta_time; }
 
     void adjust_runtime(uint64_t vruntime) {
-        this->_runtime = uint64_t(double(vruntime) * _level_factor);
+        const auto runtime_floor = uint64_t(double(vruntime) * _level_factor);
+        auto current = _runtime.load(std::memory_order_relaxed);
+        // Workers add runtime without the queue mutex. If an increment wins the race,
+        // recheck the new value so applying the floor never rolls it back.
+        while (current < runtime_floor &&
+               !_runtime.compare_exchange_weak(current, runtime_floor, std::memory_order_relaxed)) {
+        }
     }
 
     bool empty() { return _queue.empty(); }
@@ -84,10 +91,16 @@ public:
     }
 
 private:
-    PipelineTaskSPtr _try_take_unprotected(bool is_steal);
+    PipelineTaskSPtr _try_take_unprotected(bool is_steal, const std::unique_lock<std::mutex>& lock);
+    void _push_to_sub_queue(const PipelineTaskSPtr& task, const std::unique_lock<std::mutex>& lock);
+
     static constexpr auto LEVEL_QUEUE_TIME_FACTOR = 2;
     static constexpr size_t SUB_QUEUE_LEVEL = 6;
     SubTaskQueue _sub_queues[SUB_QUEUE_LEVEL];
+    // Failed acquisitions wait outside the runnable levels until the batch is due.
+    static constexpr std::chrono::milliseconds PENALTY_INTERVAL {1};
+    std::queue<PipelineTaskSPtr> _penalty_queue;
+    std::chrono::steady_clock::time_point _penalty_deadline;
     // 1s, 3s, 10s, 60s, 300s
     uint64_t _queue_level_limit[SUB_QUEUE_LEVEL - 1] = {1000000000, 3000000000, 10000000000,
                                                         60000000000, 300000000000};
@@ -96,8 +109,7 @@ private:
     std::atomic<size_t> _total_task_size = 0;
     bool _closed;
 
-    // used to adjust vruntime of a queue when it's not empty
-    // protected by lock _work_size_mutex
+    // Virtual runtime floor for a subqueue becoming nonempty, protected by _work_size_mutex.
     uint64_t _queue_level_min_vruntime = 0;
 
     int _compute_level(uint64_t real_runtime);
@@ -135,6 +147,7 @@ private:
     std::atomic<bool> _closed;
 
     int _core_size;
-    static constexpr auto WAIT_CORE_TASK_TIMEOUT_MS = 100;
+    // A push only wakes the target queue. Periodically retry stealing from busy peers.
+    static constexpr auto WAIT_CORE_TASK_TIMEOUT_MS = 5;
 };
 } // namespace doris

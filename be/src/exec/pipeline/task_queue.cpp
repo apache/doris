@@ -18,6 +18,7 @@
 #include "exec/pipeline/task_queue.h"
 
 // IWYU pragma: no_include <bits/chrono.h>
+#include <algorithm>
 #include <chrono> // IWYU pragma: keep
 #include <memory>
 #include <string>
@@ -66,6 +67,7 @@ void PriorityTaskQueue::close() {
         for (auto& sub_queue : _sub_queues) {
             tasks_to_release.emplace_back(sub_queue.take_all());
         }
+        tasks_to_release.emplace_back().swap(_penalty_queue);
     }
     for (auto& tasks : tasks_to_release) {
         while (!tasks.empty()) {
@@ -75,9 +77,26 @@ void PriorityTaskQueue::close() {
     }
 }
 
-PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal) {
+PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(
+        bool is_steal, const std::unique_lock<std::mutex>& lock) {
+    DCHECK(lock.owns_lock());
+    DCHECK_EQ(lock.mutex(), &_work_size_mutex);
     if (_total_task_size == 0 || _closed) {
         return nullptr;
+    }
+
+    if (!_penalty_queue.empty()) {
+        if (std::chrono::steady_clock::now() >= _penalty_deadline) {
+            // Entries are already counted and timed. Recompute their levels using
+            // the runtime charged by the previous worker while they were waiting.
+            while (!_penalty_queue.empty()) {
+                _push_to_sub_queue(_penalty_queue.front(), lock);
+                _penalty_queue.pop();
+            }
+        } else if (_total_task_size == _penalty_queue.size()) {
+            // No runnable level yet. Let the worker steal or wait before retrying.
+            return nullptr;
+        }
     }
 
     double min_vruntime = 0;
@@ -115,39 +134,58 @@ int PriorityTaskQueue::_compute_level(uint64_t runtime) {
 PipelineTaskSPtr PriorityTaskQueue::try_take(bool is_steal) {
     // TODO other efficient lock? e.g. if get lock fail, return null_ptr
     std::unique_lock<std::mutex> lock(_work_size_mutex);
-    return _try_take_unprotected(is_steal);
+    return _try_take_unprotected(is_steal, lock);
 }
 
 PipelineTaskSPtr PriorityTaskQueue::take(uint32_t timeout_ms) {
     std::unique_lock<std::mutex> lock(_work_size_mutex);
-    auto task = _try_take_unprotected(false);
-    if (task) {
+    auto task = _try_take_unprotected(false, lock);
+    if (task || _closed) {
         return task;
-    } else {
-        if (timeout_ms > 0) {
-            _wait_task.wait_for(lock, std::chrono::milliseconds(timeout_ms));
-        } else {
-            _wait_task.wait(lock);
-        }
-        return _try_take_unprotected(false);
     }
+    auto timeout = std::chrono::milliseconds(timeout_ms);
+    if (!_penalty_queue.empty()) {
+        // Zero normally means wait indefinitely. Retries must wake even without a new push.
+        timeout = timeout_ms == 0 ? PENALTY_INTERVAL : std::min(timeout, PENALTY_INTERVAL);
+    }
+    if (timeout.count() > 0) {
+        _wait_task.wait_for(lock, timeout);
+    } else {
+        _wait_task.wait(lock);
+    }
+    return _try_take_unprotected(false, lock);
+}
+
+void PriorityTaskQueue::_push_to_sub_queue(const PipelineTaskSPtr& task,
+                                           const std::unique_lock<std::mutex>& lock) {
+    DCHECK(lock.owns_lock());
+    DCHECK_EQ(lock.mutex(), &_work_size_mutex);
+    auto level = _compute_level(task->get_runtime_ns());
+    // An idle subqueue should not gain priority while empty. adjust_runtime checks the
+    // floor atomically with respect to workers charging their last time slice.
+    if (_sub_queues[level].empty()) {
+        _sub_queues[level].adjust_runtime(_queue_level_min_vruntime);
+    }
+    _sub_queues[level].push_back(task);
 }
 
 Status PriorityTaskQueue::push(PipelineTaskSPtr task) {
-    auto level = _compute_level(task->get_runtime_ns());
     std::unique_lock<std::mutex> lock(_work_size_mutex);
     if (_closed) {
         return Status::InternalError("WorkTaskQueue closed");
     }
 
-    // update empty queue's  runtime, to avoid too high priority
-    if (_sub_queues[level].empty() &&
-        double(_queue_level_min_vruntime) > _sub_queues[level].get_vruntime()) {
-        _sub_queues[level].adjust_runtime(_queue_level_min_vruntime);
-    }
-
     task->put_in_runnable_queue();
-    _sub_queues[level].push_back(task);
+    if (task->is_penalized()) {
+        task->set_penalized(false);
+        // Later retries join the same batch without postponing earlier ones.
+        if (_penalty_queue.empty()) {
+            _penalty_deadline = std::chrono::steady_clock::now() + PENALTY_INTERVAL;
+        }
+        _penalty_queue.push(task);
+    } else {
+        _push_to_sub_queue(task, lock);
+    }
     _total_task_size++;
     DorisMetrics::instance()->pipeline_task_queue_size->increment(1);
     _wait_task.notify_one();
@@ -183,7 +221,7 @@ PipelineTaskSPtr MultiCoreTaskQueue::take(int core_id) {
         if (task) {
             break;
         }
-        task = _prio_task_queues[core_id].take(WAIT_CORE_TASK_TIMEOUT_MS /* timeout_ms */);
+        task = _prio_task_queues[core_id].take(WAIT_CORE_TASK_TIMEOUT_MS);
         if (task) {
             break;
         }
@@ -225,12 +263,11 @@ Status MultiCoreTaskQueue::push_back(PipelineTaskSPtr task, int core_id) {
 }
 
 void MultiCoreTaskQueue::update_statistics(PipelineTask* task, int64_t time_spent) {
-    // if the task not execute but exception early close, core_id == -1
-    // should not do update_statistics
-    if (auto core_id = task->get_thread_id(_core_size); core_id >= 0) {
-        task->inc_runtime_ns(time_spent);
-        _prio_task_queues[core_id].inc_sub_queue_runtime(task->get_queue_level(), time_spent);
-    }
+    const auto [core_id, queue_level] = task->current_dispatch();
+    DCHECK_GE(core_id, 0);
+    DCHECK_LT(core_id, _core_size);
+    task->inc_runtime_ns(time_spent);
+    _prio_task_queues[core_id].inc_sub_queue_runtime(queue_level, time_spent);
 }
 
 } // namespace doris
